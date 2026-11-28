@@ -272,3 +272,24 @@ fn flooding_session_cannot_starve_its_input_or_a_second_session() {
         peer_ack && flood_ack
     });
 }
+
+#[test]
+fn backend_captures_child_birth_before_reader_start_and_deferred_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = BackendSettings {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        working_directory: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let mut eager = Backend::new(settings.clone()).unwrap();
+    let mut deferred = Backend::new_deferred(settings);
+    assert!(deferred.child_identity().is_none());
+    deferred.initialize_deferred(80, 24, 1, 1).unwrap();
+    for backend in [&mut eager, &mut deferred] {
+        let identity = backend.child_identity().unwrap();
+        assert_eq!(Some(identity.pid), backend.child_pid());
+        gitterm_core::worker_process::verify_identity(identity).unwrap();
+        backend.cancel();
+    }
+}

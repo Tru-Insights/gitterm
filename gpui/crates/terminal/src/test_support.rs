@@ -2,7 +2,7 @@
 use crate::{Backend, BackendSettings};
 use alacritty_terminal::{
     event::{OnResize, WindowSize},
-    tty::{self, ChildEvent, EventedPty, EventedReadWrite},
+    tty::{ChildEvent, EventedPty, EventedReadWrite},
 };
 use polling::{Event, PollMode, Poller};
 use std::{
@@ -152,11 +152,11 @@ fn flood_observer_detects_each_bad_byte_across_pattern_and_tail_boundaries() {
 }
 
 pub struct ObservedPty {
-    pty: tty::Pty,
+    pty: crate::pty::OwnedPty,
     reader: Reader,
 }
 impl ObservedPty {
-    pub fn new(mut pty: tty::Pty, counts: Arc<Counts>) -> Self {
+    pub fn new(mut pty: crate::pty::OwnedPty, counts: Arc<Counts>) -> Self {
         let file = pty
             .reader()
             .try_clone()

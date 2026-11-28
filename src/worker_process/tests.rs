@@ -313,3 +313,140 @@ fn unpublished_rollback_revokes_a_late_recorder_before_harness_start() {
     assert!(!path.parent().unwrap().exists());
     assert!(record_process(&path, std::process::id()).is_err());
 }
+
+#[cfg(unix)]
+struct RealChild(std::process::Child);
+#[cfg(unix)]
+impl Drop for RealChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(unix)]
+fn real_child(dir: &std::path::Path, script: &str, group: bool) -> RealChild {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new("/bin/sh");
+    command.current_dir(dir).args(["-c", script]);
+    if group {
+        command.process_group(0);
+    }
+    RealChild(command.spawn().unwrap())
+}
+
+#[test]
+#[cfg(unix)]
+fn real_child_identity_is_captured_at_spawn_and_records_native_birth() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = real_child(dir.path(), "exec /bin/sleep 30", true);
+    let identity = capture_identity(child.0.id()).unwrap();
+    assert!(!identity.birth.is_empty());
+    record_process(&dir.path().join("launch.json"), child.0.id()).unwrap();
+    let recorded: LaunchIdentity =
+        serde_json::from_slice(&std::fs::read(dir.path().join("launch.json")).unwrap()).unwrap();
+    assert_eq!(identity, recorded);
+    verify_identity(&identity).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn real_worker_stop_sends_term_waits_iced_grace_then_kills_survivor() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = real_child(
+        dir.path(),
+        "trap 'echo term > term' TERM; echo ready > ready; while :; do :; done",
+        true,
+    );
+    let mut process = WorkerProcess::new().unwrap();
+    process.persisted_identity = Some(capture_identity(child.0.id()).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !dir.path().join("ready").exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = std::time::Instant::now();
+    process.stop().unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("term")).unwrap(),
+        "term\n"
+    );
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[test]
+#[cfg(unix)]
+fn real_stale_birth_and_exited_child_refuse_group_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = real_child(dir.path(), "exec /bin/sleep 30", true);
+    let identity = capture_identity(child.0.id()).unwrap();
+    let mut stale = identity.clone();
+    stale.birth.push_str("-stale");
+    assert!(kill_owned_group(&stale)
+        .unwrap_err()
+        .contains("no longer matches"));
+    assert!(kill_owned_process(&stale)
+        .unwrap_err()
+        .contains("no longer matches"));
+    assert!(child.0.try_wait().unwrap().is_none());
+    kill_owned_group(&identity).unwrap();
+    child.0.wait().unwrap();
+    assert!(kill_owned_group(&identity)
+        .unwrap_err()
+        .contains("vanished"));
+    assert!(kill_owned_process(&identity)
+        .unwrap_err()
+        .contains("vanished"));
+}
+
+#[test]
+#[cfg(unix)]
+fn real_child_cannot_authorize_signalling_a_group_it_does_not_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = real_child(dir.path(), "exec /bin/sleep 30", false);
+    let identity = capture_identity(child.0.id()).unwrap();
+    assert!(kill_owned_group(&identity)
+        .unwrap_err()
+        .contains("no longer leads"));
+    assert!(child.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn f1_reaped_or_unrelated_group_never_receives_a_signal() {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "exit 0"]).process_group(0);
+    let mut group = OwnedProcessGroup::new(command.spawn().unwrap(), true);
+    group.wait().unwrap();
+    assert!(
+        group.kill().is_err(),
+        "reaped handle retained signal authority"
+    );
+
+    let mut command = std::process::Command::new("/bin/sleep");
+    command.arg("30").process_group(0);
+    let unrelated = OwnedProcessGroup::new(command.spawn().unwrap(), true);
+    // Model numeric PGID reuse deterministically, using only our own fixture.
+    // The retired handle must refuse even when its old number is a live group.
+    group.pid = unrelated.pid();
+    assert!(group.kill().is_err());
+    assert!(unrelated.exit_status().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn f1_child_spawned_without_new_group_never_authorizes_group_signal() {
+    // A child in our inherited group cannot authorize killpg either.
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("0.1")
+        .spawn()
+        .unwrap();
+    let non_leader = OwnedProcessGroup::new(child, false);
+    assert!(non_leader.kill().is_err());
+    assert!(non_leader.exit_status().unwrap().is_none());
+    non_leader.wait().unwrap();
+}

@@ -50,6 +50,9 @@ Checked before copying on 2026-11-18:
   `alacritty/src/display/hint.rs`. Preserve that attribution and
   [Alacritty's Apache-2.0 notice](licenses/Alacritty-Apache-2.0). Alacritty
   terminal 0.25.1 and GPUI remain dependencies with their own licences.
+- `src/pty.rs` adapts Alacritty terminal 0.25.1's Unix PTY launch setup,
+  retaining the same Apache-2.0 notice. Local child ownership replaces its
+  unconditional PID-only destructor signals (TRU-274).
 
 These permissive terms permit this adaptation with their notices retained;
 no incompatible licence was found. [SOURCES.json](SOURCES.json) records SHA256
@@ -60,6 +63,7 @@ its package checksum remains pinned in `gpui/Cargo.lock`.
 | Destination | Input and adaptation |
 | --- | --- |
 | `src/backend.rs` | Fork `src/backend.rs` from the commit above, including its snapshot tests, mouse encoders, selection, geometry, regex/history/search helpers and Alacritty PTY construction (TRU-282 moves scheduling into the bounded `session` worker). Replace Iced `Size` with `LayoutSize`, Iced modifiers with GPUI modifiers (Control correctly supplies mouse modifier 16), remove Tokio event channel, retain viewport snapshots, add deferred interaction/resize/config application, explicit busy results, inclusive extraction, ordered asynchronous input and app-owned URL result. |
+| `src/pty.rs` | Alacritty terminal 0.25.1 `src/tty/unix.rs`: preserve openpty, session, controlling-terminal and environment setup; own the child through a shared process-group handle, capture native birth at spawn, verify before single-child teardown signals, and stop surviving group members before reaping. `rustix-openpty` is the same allocator already resolved for Alacritty. |
 | `src/settings.rs` | Fork `src/settings.rs`: **only** `BackendSettings` and its `Default` implementation. Use `$SHELL` with zsh fallback; add the small geometry value type. No font/theme settings copied. |
 | `src/backend.rs::paste` | Adapt fork `src/view.rs`'s `BindingAction::Paste` arm: CRLF/LF normalization and mode-2004 envelope. Clipboard acquisition lives in GPUI; additionally strip ESC to prevent pasted content from ending the envelope. |
 | `src/events.rs` | New replacement for the fork proxy: send terminal replies directly to the bounded per-session input queue; coalesce UI-only effects. No copied Tokio bridge or Iced actions module. |
@@ -67,7 +71,7 @@ its package checksum remains pinned in `gpui/Cargo.lock`.
 | `src/render.rs` | Published xterm `src/render.rs`, including renderer tests except its old TerminalState ingest test. Paint immutable viewport cells/colors/cursor/selection instead of locking live Term; preserve geometric glyphs/font fallback/preedit and append combining marks. |
 | `src/colors.rs`, `src/glyphs.rs`, `src/input.rs` | Published files and their tests, with attribution headers/formatting. No new emulator or key-encoding scheme. |
 | `src/mouse.rs` | Only published `pixel_to_cell` helper; other xterm mouse/selection encoders are omitted because the fork supplies them. |
-| `src/test_support.rs`, `*_tests.rs` | Port TRU-276's real-PTY query, zsh, reader-observer/RSS, history and headless entity probes into this implementation. Observer delegates polling/writes/child events to the real Alacritty PTY, and counts every byte actually returned to its parser. Clipboard is a thread-local fixture in tests; no OS clipboard or synthetic OS input. |
+| `src/test_support.rs`, `*_tests.rs` | Port TRU-276's real-PTY query, zsh, reader-observer/RSS, history and headless entity probes into this implementation. Observer delegates polling/writes/child events to the same guarded Unix PTY, and counts every byte actually returned to its parser. Clipboard is a thread-local fixture in tests; no OS clipboard or synthetic OS input. |
 
 Fork reads used `git show 261234b:<path>` from
 `/Users/t.trewin/GitRepo/iced_term_fork`. Its already dirty `src/backend.rs` and
@@ -76,7 +80,7 @@ In particular its uncommitted URL delimiter work is **not** in this crate.
 
 ## Ownership and limits
 
-The crate's `session` worker owns the Alacritty PTY and parser. Reading/parsing
+The crate's `session` worker owns the Unix PTY and Alacritty parser. Reading/parsing
 and partial writes each have a 64 KiB budget per turn. The read buffer is 64 KiB;
 a busy foreground lock retains these bytes for retry, while cancellation stays
 responsive. Interrupted polling retries; registration/read/write/resize-interest
@@ -113,8 +117,22 @@ remain compatibility helpers for tests and non-UI callers. UI/service consumers 
 Do not treat this prototype as complete GitTerm integration.
 
 `Backend::cancel` is idempotent and joins the reader. View drop calls the same
-path. On Unix, cleanup kills an unreaped owned child before Alacritty's PTY Drop
-waits, so a HUP-ignoring shell cannot leak a thread or zombie. Normal child exit
+path. On Unix, cleanup verifies the captured native birth before killing a live
+child. The PTY and task host share ownership of the actual unreaped `Child`:
+`waitid(WNOWAIT)` reports exit without releasing the PID. This reserves the PGID
+even after its leader exits, when macOS no longer exposes its birth identity.
+Group signals and reaping share a lock; cleanup stops surviving group members
+before reaping, and a reaped handle can never signal a reused PGID.
+
+Missing or changed birth identities refuse the live-child signal and report the
+refusal. A reaper retains ownership until natural exit, then cleans the reserved
+group and reaps. If its thread cannot start, cleanup retains the child and waits
+synchronously. The shared Codex runner also retains its leader while reading
+output: cancel and timeout kill the reserved group before reaping; normal runner
+completion preserves detached descendants as before.
+Final workers and unpublished launch rollback retain core's Iced sequence:
+owned ancestry, birth checks before every signal, TERM, two-second grace, KILL.
+Normal child exit
 retains its numeric exit code; signal exits report that the code is unavailable
 (the PTY API exposes only `Option<i32>`). Exit and I/O-error state persist after
 callbacks run, paint a banner, and reject subsequent input. The dead child's PTY

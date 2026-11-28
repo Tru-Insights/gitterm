@@ -9,7 +9,6 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line, Point as Cell},
-    tty,
 };
 use gpui_kit::{
     AppContext, EntityInputHandler, KeyDownEvent, Keystroke, MouseDownEvent, MouseUpEvent,
@@ -352,15 +351,15 @@ os.write(1,bytes.fromhex('{tail}'))
         total = TOTAL,
         tail = hex(TAIL)
     );
-    let options = tty::Options {
-        shell: Some(tty::Shell::new(
-            "/usr/bin/python3".into(),
-            vec!["-u".into(), "-c".into(), script],
-        )),
+    let fixture = tempfile::tempdir().unwrap();
+    let options = BackendSettings {
+        program: "/usr/bin/python3".into(),
+        args: vec!["-u".into(), "-c".into(), script],
+        working_directory: Some(fixture.path().into()),
         ..Default::default()
     };
     let counts = Arc::new(Counts::default());
-    let pty = tty::new(
+    let pty = crate::pty::OwnedPty::new(
         &options,
         crate::backend::TerminalSize::default().into(),
         278,
@@ -386,7 +385,7 @@ os.write(1,bytes.fromhex('{tail}'))
     let mut warm_rss = None;
     let mut max_after_warm = 0;
     // Deliberately never pump GPUI or render. Byte observation happens directly
-    // inside Alacritty's real PTY reader; it cannot hide a foreground byte queue.
+    // inside the real PTY reader; it cannot hide a foreground byte queue.
     while counts.bytes.load(Ordering::Acquire) < TOTAL + TAIL.len() {
         let bytes = counts.bytes.load(Ordering::Acquire);
         let rss = rss_kib();

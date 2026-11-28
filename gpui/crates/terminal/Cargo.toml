@@ -13,6 +13,8 @@ gpui-kit = { version = "=0.11.0", default-features = false, features = ["compone
 parking_lot = "0.12"
 arboard = "3"
 polling = "3"
+# Same PTY allocator as Alacritty; local ownership avoids its PID-only Drop.
+rustix-openpty = "=0.2.0"
 libc = "0.2"
 tempfile = "3"
 
