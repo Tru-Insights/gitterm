@@ -66,6 +66,7 @@ pub(crate) struct RemoteSessions {
 
 pub(crate) struct RemoteState {
     pub client: Arc<dyn RemoteClient>,
+    pub running_chats: crate::remote_client::RunningChats,
     pub homes: Rc<RefCell<HashMap<Machine, String>>>,
     pub last_dirs: Rc<RefCell<HashMap<Machine, String>>>,
     pub picker: Option<(Entity<FolderPicker>, Subscription)>,
@@ -89,6 +90,7 @@ impl Default for RemoteState {
             client: Arc::new(crate::remote_client::AgentClient),
             #[cfg(test)]
             client: Arc::new(crate::remote_client::Offline),
+            running_chats: Default::default(),
             homes: Default::default(),
             last_dirs: Default::default(),
             picker: None,
@@ -141,9 +143,12 @@ fn remote_workspace_index(
         .workspaces
         .iter()
         .enumerate()
-        .filter(|(_, w)| key.matches(w))
+        .filter(|(_, w)| key.matches(w) && w.location == *location)
         .map(|(i, _)| i)
         .collect();
+    if indices.is_empty() && file.workspaces.iter().any(|w| key.matches(w)) {
+        return Err("Remote workspace changed before saving its terminals".into());
+    }
     if indices.len() != 1 {
         return Err(format!(
             "Remote workspace {} is missing or ambiguous",
@@ -151,9 +156,6 @@ fn remote_workspace_index(
         ));
     }
     let index = indices[0];
-    if file.workspaces[index].location != *location {
-        return Err("Remote workspace changed before saving its terminals".into());
-    }
     Ok(index)
 }
 
@@ -555,7 +557,7 @@ impl Shell {
         .detach();
     }
 
-    fn mount_remote_folder_browser(
+    pub(crate) fn mount_remote_folder_browser(
         &mut self,
         workspace: crate::WorkspaceId,
         window: &mut Window,
@@ -1276,6 +1278,7 @@ impl Shell {
         Ok(Some(crate::chat::remote::Binding {
             agent,
             client: self.remote.client.clone(),
+            running_chats: self.remote.running_chats.clone(),
         }))
     }
 
@@ -1346,6 +1349,7 @@ impl Shell {
             window,
             cx,
         );
+        self.persist_remote_tabs(self.active(cx).workspace.id, cx);
     }
 
     fn open_remote_attach_terminal(
@@ -1356,13 +1360,10 @@ impl Shell {
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(host) = cx
+    ) -> Option<Entity<crate::pane::Pane>> {
+        let host = cx
             .try_global::<crate::task_host::GpuiTaskHost>()
-            .map(|h| h.0.clone())
-        else {
-            return;
-        };
+            .map(|h| h.0.clone())?;
         let tab = gitterm_core::workspace_config::WorkspaceTabConfig {
             dir: cwd.to_string_lossy().into_owned(),
             startup_command: Some(command),
@@ -1382,13 +1383,15 @@ impl Shell {
         }) {
             Ok(mut launched) => {
                 launched.title = title;
-                self.adopt_task_terminal_in(workspace, &host, &launched, window, cx);
-                self.persist_remote_tabs(workspace, cx);
+                self.adopt_task_terminal_in(workspace, &host, &launched, window, cx)
             }
-            Err(error) => self.owner.update(cx, |owner, cx| {
-                owner.error = Some(format!("Remote terminal: {error}"));
-                cx.notify();
-            }),
+            Err(error) => {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Remote terminal: {error}"));
+                    cx.notify();
+                });
+                None
+            }
         }
     }
 
@@ -1408,9 +1411,7 @@ impl Shell {
             return false;
         };
         let Some(WorkspaceLocationConfig::RemoteAgent {
-            remote_id,
-            workspace_id,
-            root,
+            remote_id, root, ..
         }) = self.remote_agent_location(&saved)
         else {
             return false;
@@ -1420,17 +1421,6 @@ impl Shell {
         }
         if !self.live_chat_enabled(cx) {
             self.preview_unavailable("Remote terminal", cx);
-            return true;
-        }
-        let admitted = cx
-            .try_global::<crate::task_host::GpuiTaskHost>()
-            .ok_or_else(|| "Live task host unavailable".to_string())
-            .and_then(|host| host.0.read(cx).authorize_remote_session());
-        if let Err(error) = admitted {
-            self.owner.update(cx, |owner, cx| {
-                owner.error = Some(error);
-                cx.notify();
-            });
             return true;
         }
         let Some(remote) = self.fresh_remote_launch_config(&remote_id, cx) else {
@@ -1460,9 +1450,210 @@ impl Shell {
             remote_dir,
             saved.claude_in_chrome,
         );
+        if let Err(error) = self.start_remote_agent_session(workspace, launch, None, window, cx) {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(error.to_string());
+                cx.notify();
+            });
+        }
+        true
+    }
+
+    pub(crate) fn remote_runs_claude_chat(&self, remote_id: &str) -> bool {
+        matches!(self.remote.connections.get(remote_id), Some(Connection::Connected { capabilities })
+            if capabilities.iter().any(|c| c == "claude_chat"))
+    }
+
+    pub(crate) fn resume_remote_indexed_chat(
+        &mut self,
+        id: &gitterm_core::chats::ChatRef,
+        entry: gitterm_core::chats::ChatIndexEntry,
+        mode: crate::find_sidebar::ResumeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use crate::find_sidebar::ResumeMode;
+        use gitterm_core::{
+            chats::{ChatEntryResume, ChatMachine, can_resume_as_chat},
+            remote::folders::{ChatWorkspace, chat_workspace},
+        };
+        let remote_id = id.remote_id.as_deref().expect("remote indexed chat");
+        let agent = self
+            .fresh_remote_launch_config(remote_id, cx)
+            .ok_or_else(|| {
+                anyhow::anyhow!("no config for remote {remote_id}; cannot resume {}", id.id)
+            })?;
+        if mode == ResumeMode::Chat {
+            let machine = ChatMachine::Remote {
+                claude_chat: self.remote_runs_claude_chat(remote_id),
+            };
+            anyhow::ensure!(
+                can_resume_as_chat(&entry, machine, false),
+                "cannot resume {} as a chat: only a Claude chat whose directory exists, on this Mac or on an agent that runs Claude chats, can be (backend {}, machine {machine:?}, remote {:?}, dead cwd {})",
+                id.id,
+                entry.backend.label(),
+                id.remote_id,
+                entry.dead_cwd
+            );
+        } else {
+            anyhow::ensure!(
+                !entry.dead_cwd,
+                "not resuming {}: recorded cwd {} is gone on {remote_id}",
+                id.id,
+                entry.cwd.display()
+            );
+        }
+        let catalog = self
+            .owner
+            .read(cx)
+            .iced_catalog()
+            .ok_or_else(|| anyhow::anyhow!("Workspace catalog unavailable"))?;
+        let states = &self.workspaces;
+        let locations = |open| {
+            catalog
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, w)| {
+                    let on_bar = states.iter().any(|s| {
+                        s.workspace.id == crate::WorkspaceId(i as u64 + 1)
+                            && (s.on_bar() || s.parked.as_ref().is_some_and(|p| p.running))
+                    });
+                    match &w.location {
+                        Some(WorkspaceLocationConfig::RemoteAgent {
+                            remote_id, root, ..
+                        }) if on_bar == open => Some((i, remote_id.as_str(), root.as_str())),
+                        _ => None,
+                    }
+                })
+        };
+        let closed = catalog
+            .closed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| match &w.location {
+                Some(WorkspaceLocationConfig::RemoteAgent {
+                    remote_id, root, ..
+                }) => Some((
+                    catalog.workspaces.len() + i,
+                    remote_id.as_str(),
+                    root.as_str(),
+                )),
+                _ => None,
+            });
+        let target = chat_workspace(
+            locations(true),
+            locations(false).chain(closed),
+            remote_id,
+            &entry.cwd,
+            entry.repo_root.as_deref(),
+        );
+        let workspace = match target {
+            ChatWorkspace::Open(i) => crate::WorkspaceId(i as u64 + 1),
+            ChatWorkspace::Closed(_) | ChatWorkspace::Create => {
+                anyhow::ensure!(
+                    cx.try_global::<crate::workspace_config::LiveWorkspaces>()
+                        .is_some(),
+                    "Live workspace persistence owner unavailable"
+                );
+                let running = self
+                    .workspaces
+                    .iter()
+                    .filter(|s| s.parked.as_ref().is_some_and(|p| p.running))
+                    .filter_map(|s| self.owner.read(cx).iced_workspace(s.workspace.id))
+                    .map(gitterm_core::workspace_config::WorkspaceTarget::of)
+                    .collect();
+                self.change_live_workspace(
+                    crate::workspace_config::LiveWorkspaceAction::RemoteChatFolder {
+                        remote_id: remote_id.into(),
+                        cwd: entry.cwd.clone(),
+                        repo_root: entry.repo_root.clone(),
+                        running,
+                    },
+                    crate::sessions::WorkspaceCompletion::ResumeChat(Box::new(
+                        crate::sessions::IndexedResume {
+                            id: id.clone(),
+                            entry: Some(entry),
+                            mode,
+                            work_sidebar: false,
+                        },
+                    )),
+                    window,
+                    cx,
+                );
+                return Ok(());
+            }
+        };
+        if !self.workspace(workspace).on_bar() {
+            self.reopen_workspace(workspace, window, cx);
+        }
+        self.select_workspace_id(workspace, window, cx);
+        if mode == ResumeMode::Chat {
+            return self.open_saved_live_chat(workspace, &id.id, Some(entry), window, cx);
+        }
+        let kind = entry.backend.label().to_string();
+        let base = agent
+            .session_commands
+            .get(&kind)
+            .map(String::as_str)
+            .unwrap_or(&kind);
+        let launch = gitterm_core::remote::launch::AgentSessionLaunch {
+            cwd: entry.cwd.to_string_lossy().into_owned(),
+            command: vec![
+                "/bin/sh".into(),
+                "-lc".into(),
+                entry
+                    .resume_command_with(base)
+                    .map_err(anyhow::Error::msg)?,
+            ],
+            kind,
+            env: vec![],
+            cols: 120,
+            rows: 32,
+        };
+        self.start_remote_agent_session(workspace, launch, Some(entry), window, cx)
+    }
+
+    fn start_remote_agent_session(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        launch: gitterm_core::remote::launch::AgentSessionLaunch,
+        resume: Option<gitterm_core::chats::ChatIndexEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use gitterm_core::remote::launch;
+        anyhow::ensure!(
+            self.live_chat_enabled(cx),
+            "Conversation resume not available in preview"
+        );
+        let host = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .ok_or_else(|| anyhow::anyhow!("Live task host unavailable"))?;
+        host.0
+            .read(cx)
+            .authorize_remote_session()
+            .map_err(anyhow::Error::msg)?;
+        let saved = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Remote workspace unavailable"))?;
+        let Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id,
+            workspace_id,
+            ..
+        }) = self.remote_agent_location(&saved)
+        else {
+            anyhow::bail!("Remote workspace unavailable");
+        };
+        let remote = self
+            .fresh_remote_launch_config(&remote_id, cx)
+            .ok_or_else(|| anyhow::anyhow!("Remote agent configuration unavailable"))?;
         let kind = launch.kind.clone();
-        let runtime_uid = state.runtime_uid;
-        let workspace_id = workspace_id.clone();
+        let runtime_uid = self.workspace(workspace).runtime_uid;
+        let chat_id = resume.as_ref().map(|entry| entry.id.clone());
         let client = self.remote.client.clone();
         let store = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -1472,15 +1663,24 @@ impl Shell {
             dir: saved.dir.clone(),
         };
         let location = saved.location.clone();
+        let kind_for_start = kind.clone();
+        let running_chats = self.remote.running_chats.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let store = store.ok_or_else(|| "Live workspace store unavailable".to_string())?;
                     validate_remote_launch(&store, &key, &location)?;
+                    if kind_for_start == "claude" && let Some(chat) = &chat_id {
+                        match running_chats.lookup(client.as_ref(), &remote, chat) {
+                            Ok(Some(_)) => return Ok((remote, String::new(), true)),
+                            Ok(None) => {},
+                            Err(error) => return Err(error),
+                        }
+                    }
                     client
                         .start_session(&remote, workspace_id, launch)
-                        .map(|id| (remote, id))
+                        .map(|id| (remote, id, false))
                 })
                 .await;
             let mut result = Some(result);
@@ -1497,7 +1697,20 @@ impl Shell {
                     if shell.owner.read(cx).workspace_save_pending { return false; }
                     let Some(result) = result.take() else { return true; };
                     match result {
-                        Ok((remote, id)) => {
+                        Ok((remote, id, running)) => {
+                            if running {
+                                if let Some(entry) = resume.clone() {
+                                    eprintln!("[chats] {} is running on {}; opening its chat instead of a second process", entry.id, remote.id);
+                                    let chat = gitterm_core::chats::ChatRef::new(Some(&remote.id), &entry.id);
+                                    if let Err(error) = shell.resume_remote_indexed_chat(&chat, entry, crate::find_sidebar::ResumeMode::Chat, window, cx) {
+                                        shell.owner.update(cx, |owner, cx| {
+                                            owner.error = Some(format!("Resume chat: {error:#}"));
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                                return true;
+                            }
                             let Some(remote) = shell.fresh_remote_launch_config(&remote.id, cx) else {
                                 shell.owner.update(cx, |owner, cx| {
                                     owner.error = Some(format!("Remote session {id} started but its agent configuration is unavailable"));
@@ -1518,7 +1731,7 @@ impl Shell {
                                 first.make_ascii_uppercase();
                             }
                             label = format!("{label} @ {}", remote.name);
-                            shell.open_remote_attach_terminal(
+                            let pane = shell.open_remote_attach_terminal(
                                 workspace,
                                 command,
                                 dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
@@ -1526,6 +1739,10 @@ impl Shell {
                                 window,
                                 cx,
                             );
+                            if let Some(pane) = pane {
+                                pane.update(cx, |pane, _| pane.chat_session_id = resume.as_ref().map(|e| e.id.clone()));
+                                shell.persist_remote_tabs(workspace, cx);
+                            }
                         }
                         Err(error) => shell.owner.update(cx, |owner, cx| {
                             owner.error = Some(format!("Could not start remote session: {error}"));
@@ -1541,7 +1758,7 @@ impl Shell {
             }
         })
         .detach();
-        true
+        Ok(())
     }
 
     pub(crate) fn restore_remote_terminals(

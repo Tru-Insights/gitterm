@@ -6,6 +6,7 @@ use gitterm_core::remote::config::RemoteAgentConfig;
 pub(crate) struct Binding {
     pub agent: RemoteAgentConfig,
     pub client: Arc<dyn crate::remote_client::RemoteClient>,
+    pub running_chats: crate::remote_client::RunningChats,
 }
 /// A close must outlive a canceled history load and even the pane itself.
 /// The application's shutdown queue owns this lookup, stop, and completion.
@@ -23,8 +24,8 @@ impl PendingStop {
             .context("Missing saved remote chat id")?;
         let Some(id) = self
             .remote
-            .client
-            .running_chat(&self.remote.agent, id)
+            .running_chats
+            .lookup(self.remote.client.as_ref(), &self.remote.agent, id)
             .map_err(anyhow::Error::msg)
             .context("List running remote chat for close")?
         else {
@@ -209,7 +210,9 @@ impl ChatPane {
         let load = cx.background_executor().spawn(async move {
             let events = remote.client.chat_history(&remote.agent, &id)?;
             let running = if attach_running {
-                remote.client.running_chat(&remote.agent, &id)
+                remote
+                    .running_chats
+                    .lookup(remote.client.as_ref(), &remote.agent, &id)
             } else {
                 Ok(None)
             };

@@ -115,12 +115,19 @@ impl crate::remote_client::RemoteClient for Client {
     ) -> std::result::Result<Vec<AgentEvent>, String> {
         Ok(self.0.history.lock().unwrap().clone())
     }
-    fn running_chat(
+    fn running_chats(
         &self,
         _: &RemoteAgentConfig,
-        _: &str,
-    ) -> std::result::Result<Option<String>, String> {
-        Ok(self.0.running.lock().unwrap().clone())
+    ) -> std::result::Result<Vec<(String, String)>, String> {
+        Ok(self
+            .0
+            .running
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|chat| ("placeholder-session".into(), chat))
+            .into_iter()
+            .collect())
     }
     fn handshake(
         &self,
@@ -244,6 +251,7 @@ impl Fixture {
             Some(remote::Binding {
                 agent: self.agent.clone(),
                 client: Arc::new(Client(self.fake.clone())),
+                running_chats: Default::default(),
             }),
             window,
             cx,

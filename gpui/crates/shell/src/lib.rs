@@ -622,6 +622,9 @@ impl Shell {
             theme::set_chat_width(width, cx);
         }
         shell.sync_log_mirroring(cx);
+        if shell.active_chat_pane(cx).is_some() {
+            shell.focus_active_chat_composer(window, cx);
+        }
         Ok(shell)
     }
     fn sync_content_selection(&self, cx: &mut Context<Self>) {
@@ -1070,7 +1073,9 @@ impl Shell {
         self.persist_live_selection(id, None, cx);
         self.sync_git_visibility(false, cx);
         self.sync_content_selection(cx);
-        self.focus.focus(window, cx);
+        if !self.focus_active_chat_composer(window, cx) {
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
     fn select_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1121,6 +1126,9 @@ impl Shell {
             self.show_workspace_pane(workspace, &pane, window, cx);
         }
         self.load_active_iced_history(window, cx);
+        if self.active_chat_pane(cx).is_some() {
+            self.focus_active_chat_composer(window, cx);
+        }
         Some(workspace)
     }
     fn new_claude_chat(
@@ -4157,6 +4165,21 @@ impl Shell {
         )
         .then(|| pane.clone())
     }
+    fn focus_active_chat_composer(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(pane) = self.active_chat_pane(cx) else {
+            return false;
+        };
+        let view = match &pane.read(cx).content {
+            pane::PaneContent::Chat(view) => Some(view.clone()),
+            _ => None,
+        };
+        if let Some(view) = view {
+            view.update(cx, |view, cx| view.focus_composer(window, cx));
+            true
+        } else {
+            false
+        }
+    }
     fn active_agent_tab(&self, cx: &App) -> bool {
         let strip = self.strip_input(cx);
         strip
@@ -5748,7 +5771,11 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                         shell
                     }
                 });
-                shell.focus_handle(cx).focus(window, cx);
+                shell.update(cx, |shell, cx| {
+                    if !shell.focus_active_chat_composer(window, cx) {
+                        shell.focus_handle(cx).focus(window, cx);
+                    }
+                });
                 cx.new(|cx| Root::new(shell, window, cx))
             },
         );
@@ -6583,6 +6610,24 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use gpui_component::dock::{InsertTarget, PaneRef};
+
+    #[gpui::test]
+    fn shell_open_with_active_chat_focuses_composer(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(Rc::new(data::SampleData), dir.path(), window, cx).unwrap()
+        });
+        cx.update(|window, cx| {
+            let pane = shell
+                .read(cx)
+                .active_chat_pane(cx)
+                .expect("sample active chat");
+            let view = chat(&pane, cx);
+            assert!(view.read(cx).composer_focus_handle(cx).is_focused(window));
+        });
+    }
 
     #[test]
     fn test_teardown_releases_window_terminals_before_the_next_test() {

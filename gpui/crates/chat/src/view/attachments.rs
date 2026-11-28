@@ -279,7 +279,10 @@ fn prepare(source: Source, renderer: gpui::SvgRenderer) -> Result<Prepared, Stri
 }
 
 impl ChatView {
-    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn composer_focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.composer.read(cx).focus_handle(cx).clone()
+    }
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.read(cx).focus_handle(cx).focus(window, cx);
     }
     pub(crate) fn render_attachments(&self, cx: &mut Context<Self>) -> impl IntoElement {
