@@ -15656,7 +15656,18 @@ impl App {
             return Task::none();
         };
         let cwd = entry.cwd.clone();
-        let command = entry.resume_command();
+        let command = match entry.resume_command() {
+            Ok(command) => command,
+            Err(error) => {
+                self.remote_sessions_error = Some(error.clone());
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.files.error = Some(error.clone());
+                    tab.status
+                        .reduce(StatusEvent::SetError(error), status_now!());
+                }
+                return Task::none();
+            }
+        };
         let repo_root = entry.repo_root.clone();
         let repo_name = entry.group_name();
         let root_id = entry.root_id.clone();
@@ -15909,7 +15920,18 @@ impl App {
             .get(&kind)
             .cloned()
             .unwrap_or_else(|| kind.clone());
-        let command = entry_snapshot.resume_command_with(&base);
+        let command = match entry_snapshot.resume_command_with(&base) {
+            Ok(command) => command,
+            Err(error) => {
+                self.remote_sessions_error = Some(error.clone());
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.files.error = Some(error.clone());
+                    tab.status
+                        .reduce(StatusEvent::SetError(error), status_now!());
+                }
+                return Task::none();
+            }
+        };
         let client = remote_agent_client_config(agent);
 
         let mut tasks = Vec::new();
@@ -44702,7 +44724,7 @@ impl App {
                     text(format!(
                         "starts an agentd session on {} running {}",
                         machine_name.as_deref().unwrap_or("the remote"),
-                        entry.resume_command()
+                        entry.resume_command().unwrap_or_else(|error| error)
                     ))
                     .size(font_small - 1.0)
                     .color(theme.text_secondary()),
@@ -44711,7 +44733,7 @@ impl App {
                 actions = actions.push(
                     text(format!(
                         "runs {} in the recorded directory",
-                        entry.resume_command()
+                        entry.resume_command().unwrap_or_else(|error| error)
                     ))
                     .size(font_small - 1.0)
                     .color(theme.text_secondary()),

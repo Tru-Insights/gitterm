@@ -300,40 +300,51 @@ pub struct ChatPreview {
 
 /// Shared resume command construction for a chat backend.
 pub trait ChatBackendResume {
-    fn resume_command(&self, base: &str, id: &str) -> String;
+    fn resume_command(&self, base: &str, id: &str) -> Result<String, String>;
 }
 
 impl ChatBackendResume for ChatBackend {
     /// Shell command that resumes conversation `id` using harness
     /// launch command `base`. Must run in the conversation's recorded
     /// cwd.
-    fn resume_command(&self, base: &str, id: &str) -> String {
-        match self {
+    fn resume_command(&self, base: &str, id: &str) -> Result<String, String> {
+        // Claude's filename stem, Codex's session_meta.id and pi's session.id
+        // are identifiers, never shell fragments or paths.
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "Invalid conversation ID {id:?}: expected ASCII letters, digits, '-', '_' or '.'"
+            ));
+        }
+        Ok(match self {
             ChatBackend::Claude => format!("{base} --resume {id}"),
             ChatBackend::Codex => format!("{base} resume {id}"),
             // pi resumes a specific session via --session (`--resume`
             // is the interactive picker).
             ChatBackend::Pi => format!("{base} --session {id}"),
-        }
+        })
     }
 }
 
 /// Shared resume command construction for an indexed conversation.
 pub trait ChatEntryResume {
-    fn resume_command(&self) -> String;
-    fn resume_command_with(&self, base: &str) -> String;
+    fn resume_command(&self) -> Result<String, String>;
+    fn resume_command_with(&self, base: &str) -> Result<String, String>;
 }
 
 impl ChatEntryResume for ChatIndexEntry {
     /// Shell command that resumes this conversation. Must run in the
     /// conversation's recorded cwd (or the rescue dir when cwd is dead).
-    fn resume_command(&self) -> String {
+    fn resume_command(&self) -> Result<String, String> {
         self.resume_command_with(self.backend.label())
     }
     /// Resume command with an explicit harness binary/launch command —
     /// remote machines resolve the binary through the remote's
     /// session_commands map (agent daemons run with a minimal PATH).
-    fn resume_command_with(&self, base: &str) -> String {
+    fn resume_command_with(&self, base: &str) -> Result<String, String> {
         self.backend.resume_command(base, &self.id)
     }
 }
@@ -529,6 +540,49 @@ mod tests {
         assert_eq!(QueryMatch::Title.label(), None);
     }
     #[test]
+    fn resume_f1_valid_id_shapes_preserve_command_bytes_and_injection_is_refused() {
+        for (backend, id, expected) in [
+            (
+                ChatBackend::Claude,
+                "00000000-0000-4000-8000-000000000001",
+                "custom --resume 00000000-0000-4000-8000-000000000001",
+            ),
+            (
+                ChatBackend::Codex,
+                "019e0000-0000-7000-8000-000000000002",
+                "custom resume 019e0000-0000-7000-8000-000000000002",
+            ),
+            (
+                ChatBackend::Pi,
+                "019f0000-0000-7000-8000-000000000003",
+                "custom --session 019f0000-0000-7000-8000-000000000003",
+            ),
+            (
+                ChatBackend::Pi,
+                "session_A.1-2",
+                "custom --session session_A.1-2",
+            ),
+        ] {
+            assert_eq!(backend.resume_command("custom", id).unwrap(), expected);
+            for invalid in [
+                "session; printf injected",
+                "",
+                "a b",
+                "a\ncommand",
+                "$(id)",
+                "`id`",
+                "a/b",
+                "a'",
+                "é",
+            ] {
+                assert!(backend
+                    .resume_command("custom", invalid)
+                    .unwrap_err()
+                    .contains("Invalid conversation ID"));
+            }
+        }
+    }
+    #[test]
     fn resume_commands_match_iced() {
         for (backend, id, expected) in [
             (ChatBackend::Claude, "fixture", "claude --resume fixture"),
@@ -551,7 +605,7 @@ mod tests {
                 facts: None,
                 root_id: None,
             };
-            assert_eq!(entry.resume_command(), expected);
+            assert_eq!(entry.resume_command().unwrap(), expected);
             assert_eq!(
                 entry.resume_command_with("custom"),
                 backend.resume_command("custom", id)

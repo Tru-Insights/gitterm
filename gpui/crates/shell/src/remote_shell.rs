@@ -66,6 +66,7 @@ pub(crate) struct RemoteSessions {
 
 pub(crate) struct RemoteState {
     pub client: Arc<dyn RemoteClient>,
+    pub running_chats: crate::remote_client::RunningChats,
     pub homes: Rc<RefCell<HashMap<Machine, String>>>,
     pub last_dirs: Rc<RefCell<HashMap<Machine, String>>>,
     pub picker: Option<(Entity<FolderPicker>, Subscription)>,
@@ -89,6 +90,7 @@ impl Default for RemoteState {
             client: Arc::new(crate::remote_client::AgentClient),
             #[cfg(test)]
             client: Arc::new(crate::remote_client::Offline),
+            running_chats: Default::default(),
             homes: Default::default(),
             last_dirs: Default::default(),
             picker: None,
@@ -141,9 +143,12 @@ fn remote_workspace_index(
         .workspaces
         .iter()
         .enumerate()
-        .filter(|(_, w)| key.matches(w))
+        .filter(|(_, w)| key.matches(w) && w.location == *location)
         .map(|(i, _)| i)
         .collect();
+    if indices.is_empty() && file.workspaces.iter().any(|w| key.matches(w)) {
+        return Err("Remote workspace changed before saving its terminals".into());
+    }
     if indices.len() != 1 {
         return Err(format!(
             "Remote workspace {} is missing or ambiguous",
@@ -151,9 +156,6 @@ fn remote_workspace_index(
         ));
     }
     let index = indices[0];
-    if file.workspaces[index].location != *location {
-        return Err("Remote workspace changed before saving its terminals".into());
-    }
     Ok(index)
 }
 
@@ -1276,6 +1278,7 @@ impl Shell {
         Ok(Some(crate::chat::remote::Binding {
             agent,
             client: self.remote.client.clone(),
+            running_chats: self.remote.running_chats.clone(),
         }))
     }
 
@@ -1599,7 +1602,9 @@ impl Shell {
             command: vec![
                 "/bin/sh".into(),
                 "-lc".into(),
-                entry.resume_command_with(base),
+                entry
+                    .resume_command_with(base)
+                    .map_err(anyhow::Error::msg)?,
             ],
             kind,
             env: vec![],
@@ -1659,6 +1664,7 @@ impl Shell {
         };
         let location = saved.location.clone();
         let kind_for_start = kind.clone();
+        let running_chats = self.remote.running_chats.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
@@ -1666,12 +1672,10 @@ impl Shell {
                     let store = store.ok_or_else(|| "Live workspace store unavailable".to_string())?;
                     validate_remote_launch(&store, &key, &location)?;
                     if kind_for_start == "claude" && let Some(chat) = &chat_id {
-                        match client.running_chat(&remote, chat) {
+                        match running_chats.lookup(client.as_ref(), &remote, chat) {
                             Ok(Some(_)) => return Ok((remote, String::new(), true)),
                             Ok(None) => {},
-                            // Iced resumes using its last observed running list
-                            // even if a refresh fails. Keep that launch behavior.
-                            Err(error) => eprintln!("[chats] cannot list running chat {chat} on {}: {error}", remote.id),
+                            Err(error) => return Err(error),
                         }
                     }
                     client

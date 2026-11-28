@@ -2734,7 +2734,7 @@ impl crate::Shell {
                 .0
                 .clone();
             let tab = gitterm_core::workspace_config::WorkspaceTabConfig {
-                startup_command: Some(entry.resume_command()),
+                startup_command: Some(entry.resume_command().map_err(anyhow::Error::msg)?),
                 chat_session_id: Some(id.id.clone()),
                 tab_kind: None,
                 agent_config: None,
