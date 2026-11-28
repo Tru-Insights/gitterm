@@ -190,7 +190,7 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
         let s = shell.read(cx);
         let input = s.strip_input(cx);
         assert_eq!(input.workspace, Some(WorkspaceId(2)));
-        assert_eq!(input.sessions.iter().map(|t| t.display_title.as_str()).collect::<Vec<_>>(), ["Shell", "/fixture/work", "/fixture/work"]);
+        assert_eq!(input.sessions.iter().map(|t| t.display_title.as_str()).collect::<Vec<_>>(), ["work", "work", "work"]);
         assert!(input.sessions[1..].iter().all(|session| session.chat_title.is_none()));
         assert_eq!(input.active, Some(input.sessions[1].id));
         let state = s.active(cx);
@@ -538,4 +538,53 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
     {
         assert_eq!(std::fs::read(source.join(name)).unwrap(), bytes);
     }
+}
+
+/// Iced `tab_display_title`: indexed chat, stripped terminal topic, repo fallback.
+#[gpui::test]
+fn tru274_item1_tab_titles_follow_iced_for_every_tab_kind(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = fixture_with(cx, false, |file| {
+        file["workspaces"] = serde_json::json!([{
+            "name":"Smoke", "abbrev":"S", "dir":"/fixture/repo", "color":"blue", "tabs":[
+                {"dir":"/fixture/repo", "tab_kind":"agent", "agent_config":{"backend":"claude","model":"default"}},
+                {"dir":"/fixture/repo", "tab_kind":"agent", "agent_config":{"backend":"claude","model":"default"}, "chat_session_id":"fixture-chat"},
+                {"dir":"/fixture/repo"},
+                {"dir":"/fixture/repo", "tab_kind":"terminal"}
+            ]
+        }]);
+    });
+    cx.read(|cx| {
+        let input = shell.read(cx).strip_input(cx);
+        assert_eq!(
+            input
+                .sessions
+                .iter()
+                .map(|s| s.label(false))
+                .collect::<Vec<_>>(),
+            ["repo"; 4]
+        );
+    });
+    shell.update(cx, |shell, cx| {
+        let state = &mut shell.workspaces[0];
+        state.sessions[1].title = "Indexed chat".into();
+        state.panes[&session_pane_id(state.sessions[1].id)]
+            .update(cx, |pane, _| pane.title = "Indexed chat".into());
+        state.panes[&session_pane_id(state.sessions[2].id)].update(cx, |pane, _| {
+            pane.terminal_title = Some("✳ Terminal topic".into())
+        });
+        state.panes[&session_pane_id(state.sessions[3].id)]
+            .update(cx, |pane, _| pane.terminal_title = Some("✳  ".into()));
+    });
+    cx.read(|cx| {
+        let input = shell.read(cx).strip_input(cx);
+        assert_eq!(
+            input
+                .sessions
+                .iter()
+                .map(|s| s.label(false))
+                .collect::<Vec<_>>(),
+            ["repo", "Indexed chat", "Terminal topic", "repo"]
+        );
+    });
 }

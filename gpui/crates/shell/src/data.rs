@@ -443,11 +443,7 @@ pub(crate) fn iced_sessions_with_key(
                     &identity,
                 ))),
                 title: tab.chat_session_id.clone().unwrap_or_else(|| {
-                    if tab.tab_kind.as_deref() == Some("agent") {
-                        "Agent".into()
-                    } else {
-                        "Shell".into()
-                    }
+                    gitterm_core::checkout_name::repo_name(std::path::Path::new(&tab.dir))
                 }),
                 kind: if tab.tab_kind.as_deref() == Some("agent") {
                     SessionKind::Chat
@@ -470,7 +466,7 @@ pub(crate) fn iced_sessions_with_key(
             id: SessionId(crate::layout::stable_path_hash(std::path::Path::new(
                 &format!("{key}:default"),
             ))),
-            title: "Shell".into(),
+            title: gitterm_core::checkout_name::repo_name(std::path::Path::new(&saved.dir)),
             kind: SessionKind::Terminal,
         });
     }

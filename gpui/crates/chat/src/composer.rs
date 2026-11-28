@@ -693,6 +693,25 @@ impl ComposerState {
         ]
     }
 
+    /// Iced leaves `.activity` hidden until activity starts or finishes.
+    pub fn activity_visible(&self) -> bool {
+        !self.status.is_empty() && self.status != "Ready"
+    }
+
+    /// Iced's `__setTabId` names native harnesses; Pi has no harness descriptor.
+    pub fn placeholder(&self, read_only: bool) -> String {
+        use gitterm_core::chat::types::AgentBackend;
+        if read_only {
+            return "Read-only chat".into();
+        }
+        let name = match self.backend {
+            Some(AgentBackend::Claude) => "Claude",
+            Some(AgentBackend::Acp(agent)) => agent.label(),
+            Some(AgentBackend::Pi) | None => "the agent",
+        };
+        format!("Message {name}... (Enter to send, Shift+Enter for newline)")
+    }
+
     pub fn status_at(&self, now: u64) -> String {
         let mut status = self.status.clone();
         let mut meta = Vec::new();
@@ -799,7 +818,7 @@ mod ui {
     };
     use gpui_component::{
         Disableable,
-        button::Button,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Textarea, TextareaState},
     };
 
@@ -848,6 +867,7 @@ mod ui {
             let disabled = unavailable.is_some();
             let owner = cx.entity().downgrade();
             let draft = input.read(cx).value();
+            let focused = !disabled && input.read(cx).focus_handle(cx).is_focused(window);
             let show_slash = !disabled
                 && input.read(cx).focus_handle(cx).is_focused(window)
                 && input.read(cx).selected_range().start == draft.len();
@@ -859,10 +879,12 @@ mod ui {
                     view.focus_composer(window, cx);
                 }))
                 .children(self.notice.iter().map(|notice| div().text_color(rgb(palette.err)).child(notice.clone())))
-                .child(div().id("composer-input").debug_selector(|| "composer-input".into()).child(Textarea::new(input).disabled(disabled)
+                .child(div().id("composer-input").debug_selector(|| "composer-input".into()).rounded(px(6.)).child(Textarea::new(input).disabled(disabled)
                     .on_paste(move |item, _, cx| owner.update(cx, |view, cx| view.paste_images(item, cx)).unwrap_or(false))
-                    .bg(rgb(palette.alt))
-                    .text_size(px(appearance.size(13.5))).border_color(rgb(palette.strong)).rounded(px(6.))))
+                    .appearance(false).border_1().min_h(px(56.)).max_h(px(200.)).bg(rgb(palette.alt)).text_color(rgb(palette.fg))
+                    .px(px(10.)).py(px(8.))
+                    .text_size(px(appearance.size(13.5))).border_color(rgb(if focused { palette.accent } else { palette.strong })).rounded(px(6.)))
+                    .when(focused, |frame| frame.shadow(vec![gpui::BoxShadow { color: rgb(palette.accent).into(), offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }])))
                 .children(show_slash.then(|| {
                     let matches = self.slash_matches(&draft);
                     let waiting = !self.commands_ready && !self.slash_dismissed && draft.starts_with('/') && !draft[1..].chars().any(char::is_whitespace);
@@ -906,9 +928,9 @@ mod ui {
                         .when(disabled, |send| send.opacity(0.4))
                         .on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
                         match self.send_tooltip(disabled || self.pending_request) { Some(tip) => send.tooltip(tip), None => send } })
-                    .child(Button::new("stop").debug_selector(|| "composer-stop".into()).child(div().text_size(px(appearance.size(13.))).child("Stop")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.err)).text_color(rgb(palette.base))
+                    .child(Button::new("stop").custom(ButtonCustomVariant::new(cx).color(rgb(palette.err).into()).foreground(rgb(palette.base).into()).hover(rgb(palette.err).into()).active(rgb(palette.err).into())).debug_selector(|| "composer-stop".into()).child(div().text_size(px(appearance.size(13.))).child("Stop")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.err)).text_color(rgb(palette.base)).border_1().border_color(rgb(palette.err)).rounded(px(6.))
                         .disabled(disabled || !self.streaming)
-                        .when(disabled, |stop| stop.opacity(0.4))
+                        .when(disabled || !self.streaming, |stop| stop.opacity(0.4))
                         .on_click(cx.listener(|view, _, _, cx| view.stop(cx)))))
                 .child(div().id("composer-chips").relative().flex().flex_wrap().gap(px(4.))
                     .font_family("Menlo").text_size(px(appearance.size(12.))).text_color(rgb(palette.muted))
@@ -921,7 +943,10 @@ mod ui {
                         }
                         let mut chip = Button::new(gpui::SharedString::from(format!("composer-{id}")))
                             .debug_selector(move || format!("composer-{id}"))
-                            .child(div().font_family("Menlo").text_size(px(appearance.size(12.))).child(label))
+                            .child(div().flex().items_center().gap(px(5.)).font_family("Menlo").text_size(px(appearance.size(12.)))
+                                .children((id == "checkout").then(|| div().id("composer-checkout-icon").debug_selector(|| "composer-checkout-icon".into()).size(px(12.)).flex_none()
+                                    .child(gpui_component::Icon::default().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 4.2c0-.7.5-1.2 1.2-1.2h3.4l1.6 1.7h5.6c.7 0 1.2.5 1.2 1.2v6.4c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2z"/></svg>"#.as_slice()).size(px(12.)))))
+                                .child(div().id(gpui::SharedString::from(format!("composer-{id}-label"))).debug_selector(move || format!("composer-{id}-label")).child(label)))
                             .disabled(match id {
                                 "review" => !matches!(self.backend, Some(gitterm_core::chat::types::AgentBackend::Claude)),
                                 "checkout" => false,

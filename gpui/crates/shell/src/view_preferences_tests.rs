@@ -677,3 +677,63 @@ fn gap3_sidebar_release_outside_window_saves_iced_width(cx: &mut TestAppContext)
     expected.sidebar_width = 400.;
     saved(root.path(), store.as_ref().unwrap(), &expected);
 }
+
+/// Iced `view_bottom_panel` needs only console_expanded, even with no terminals.
+#[gpui::test]
+fn tru274_item6_live_empty_bottom_panel_follows_shared_settings(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let settings = DesktopSettings {
+        console_expanded: true,
+        console_height: 200.,
+        ..Default::default()
+    };
+    let (root, store, shell, cx) = fixture(cx, true, &settings);
+    assert!(
+        cx.debug_bounds("standalone-bottom-panel").is_some(),
+        "fresh Live panel"
+    );
+    shell.update(cx, |shell, cx| {
+        for state in &mut shell.workspaces {
+            state.store.regions.bottom_opened = false;
+            state.store.regions.bottom_visible = false;
+            state.store.regions.bottom_height = 380.;
+            state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
+        }
+    });
+    let iced = workspace_config::load_iced_settings_from(&root.path().join("v6"));
+    let restored = cx.update(|window, cx| cx.new(|cx| build(root.path(), &iced, window, cx)));
+    restored.update_in(cx, |shell, window, cx| {
+        for index in 0..shell.workspaces.len() {
+            shell.select_workspace(index, window, cx);
+            shell.refresh_bottom_panel(window, cx);
+            let input = &shell.bottom.read(cx).input;
+            assert!(
+                input.visible(),
+                "shared expanded overrides stale bottom_opened"
+            );
+            assert_eq!(input.panel_height(), 200.);
+            assert!(
+                input.tabs.is_empty(),
+                "empty panel must not create a terminal"
+            );
+            assert_eq!(
+                input
+                    .controls(false)
+                    .iter()
+                    .map(|c| c.label.as_str())
+                    .collect::<Vec<_>>(),
+                ["▼", "+", "", "Mirror:off"]
+            );
+        }
+        shell.open_bottom_terminal(window, cx);
+        shell.refresh_bottom_panel(window, cx);
+        assert!(!shell.bottom.read(cx).input.visible());
+    });
+    let mut collapsed = settings;
+    collapsed.console_expanded = false;
+    saved(root.path(), store.as_ref().unwrap(), &collapsed);
+    assert_eq!(
+        bottom_panel::EMPTY_MESSAGE,
+        "Press + for a terminal, or ▶ to run a repo's command"
+    );
+}

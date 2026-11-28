@@ -83,6 +83,8 @@ impl Shell {
                 regions.chat_width = None;
                 regions.bottom_height = bottom_height;
                 regions.bottom_visible = settings.console_expanded;
+                // Iced shows even an empty panel whenever console_expanded is true.
+                regions.bottom_opened = true;
             }
             regions.resize_sidebar(width);
         }
@@ -299,6 +301,7 @@ impl Shell {
             {
                 state.store.regions.bottom_height = input.height;
                 state.store.regions.bottom_visible = input.expanded;
+                state.store.regions.bottom_opened = true;
                 state.store.regions.resize_sidebar(self.sidebar_width);
             }
         }
