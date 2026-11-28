@@ -32,7 +32,7 @@ fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppC
     shell.update_in(vcx, |shell, window, cx| {
         sidebar_index(shell, entries);
         let owner = shell.find_owner(cx);
-        shell.find_outcome(&owner, &FindOutcome::Resume { id: ChatRef::local("placeholder-cli"), mode: ResumeMode::Session }, window, cx);
+        shell.find_outcome(&owner, &FindOutcome::Open { id: ChatRef::local("placeholder-cli") }, window, cx);
         assert!(shell.owner.read(cx).error.is_none(), "{:?}", shell.owner.read(cx).error);
     });
     wait_until(vcx, |_| fake.file("ready", 1).exists());

@@ -15507,37 +15507,35 @@ impl App {
         cwd: &Path,
         repo_root: Option<&Path>,
     ) -> usize {
-        let contains = |dir: &Path| {
-            cwd.starts_with(dir) || repo_root.is_some_and(|root| root.starts_with(dir))
+        use gitterm_core::remote::folders::{chat_workspace, ChatWorkspace};
+        let target = chat_workspace(
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, ws)| match &ws.location {
+                    WorkspaceLocation::RemoteAgent {
+                        remote_id, root, ..
+                    } => Some((idx, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                }),
+            self.closed_workspace_configs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cfg)| match &cfg.location {
+                    Some(config::WorkspaceLocationConfig::RemoteAgent {
+                        remote_id, root, ..
+                    }) => Some((idx, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                }),
+            remote_id,
+            cwd,
+            repo_root,
+        );
+        let closed_idx = match target {
+            ChatWorkspace::Open(idx) => return idx,
+            ChatWorkspace::Closed(idx) => Some(idx),
+            ChatWorkspace::Create => None,
         };
-        // The deepest root wins, so a broad workspace (say one rooted at
-        // "/") doesn't swallow chats whose repo has its own workspace.
-        if let Some(idx) = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, ws)| match &ws.location {
-                WorkspaceLocation::RemoteAgent {
-                    remote_id: rid,
-                    root,
-                    ..
-                } if rid == remote_id && contains(Path::new(root)) => {
-                    Some((idx, Path::new(root).components().count()))
-                }
-                _ => None,
-            })
-            .max_by_key(|(_, depth)| *depth)
-            .map(|(idx, _)| idx)
-        {
-            return idx;
-        }
-        let closed_idx = self.closed_workspace_configs.iter().position(|cfg| {
-            matches!(
-                &cfg.location,
-                Some(config::WorkspaceLocationConfig::RemoteAgent { remote_id: rid, root, .. })
-                    if rid == remote_id && contains(Path::new(root))
-            )
-        });
         let mut workspace = if let Some(closed_idx) = closed_idx {
             let cfg = self.closed_workspace_configs.remove(closed_idx);
             let mut ws = Workspace::new(cfg.name.clone(), PathBuf::from(&cfg.dir), cfg.color);

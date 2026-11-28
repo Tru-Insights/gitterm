@@ -32,6 +32,41 @@ pub fn folder_workspace<'a>(
         .map(|(index, _)| *index)
 }
 
+/// Iced's indexed-chat ownership rule. Remote paths are compared lexically;
+/// they must never be canonicalized against the desktop's filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatWorkspace {
+    Open(usize),
+    Closed(usize),
+    Create,
+}
+
+pub fn chat_workspace<'a>(
+    open: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
+    closed: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
+    remote_id: &str,
+    cwd: &Path,
+    repo_root: Option<&Path>,
+) -> ChatWorkspace {
+    let contains = |id: &str, root: &str| {
+        id == remote_id
+            && (cwd.starts_with(root) || repo_root.is_some_and(|path| path.starts_with(root)))
+    };
+    if let Some((index, _, _)) = open
+        .into_iter()
+        .filter(|(_, id, root)| contains(id, root))
+        .max_by_key(|(_, _, root)| Path::new(root).components().count())
+    {
+        return ChatWorkspace::Open(index);
+    }
+    closed
+        .into_iter()
+        .find(|(_, id, root)| contains(id, root))
+        .map_or(ChatWorkspace::Create, |(index, _, _)| {
+            ChatWorkspace::Closed(index)
+        })
+}
+
 pub fn workspace_name(remote_name: &str, root: &str) -> String {
     let name = root
         .trim_end_matches('/')
@@ -43,6 +78,40 @@ pub fn workspace_name(remote_name: &str, root: &str) -> String {
 }
 
 impl WorkspacesFile {
+    /// Open/reopen/create the owner of an indexed remote conversation.
+    pub fn open_remote_chat_workspace(
+        &mut self,
+        remote_id: &str,
+        cwd: &Path,
+        repo_root: Option<&Path>,
+        running: &[WorkspaceTarget],
+    ) -> Result<WorkspaceConfig, String> {
+        let open = |w: &WorkspaceConfig| w.active || running.iter().any(|t| t.matches(w));
+        let locations = |is_open| {
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, w)| match &w.location {
+                    Some(WorkspaceLocationConfig::RemoteAgent {
+                        remote_id, root, ..
+                    }) if open(w) == is_open => Some((i, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                })
+        };
+        let root =
+            match chat_workspace(locations(true), locations(false), remote_id, cwd, repo_root) {
+                ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
+                ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
+                    Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
+                    _ => unreachable!(),
+                },
+                ChatWorkspace::Create => repo_root.unwrap_or(cwd).to_string_lossy().into_owned(),
+            };
+        // No open owner matched either path, so the picker cannot prefer a
+        // broader active workspace. It supplies Iced's fresh browser tab.
+        self.open_remote_folder(remote_id, "", &root, false, usize::MAX, running)
+    }
+
     /// Iced's create_remote_workspace_at / open_remote_folder_tab saved form.
     /// Browser tabs have no startup command; this never starts a remote process.
     pub fn open_remote_folder(
@@ -406,5 +475,85 @@ mod tests {
         assert_eq!(chosen.tabs.len(), 1);
         assert_eq!(chosen.tabs[0].dir, "/srv/project/sub");
         assert_eq!(chosen.extra["future"], 17);
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[test]
+    fn remote_chat_workspace_matches_iced_open_closed_and_create() {
+        let cwd = Path::new("/srv/worktrees/topic/nested");
+        let repo = Some(Path::new("/srv/project"));
+        let open = [
+            (0, "other-mac", "/"),
+            (1, "remote-mac", "/srv"),
+            (2, "remote-mac", "/srv/project"),
+        ];
+        let closed = [(3, "remote-mac", "/srv/worktrees/topic")];
+        assert_eq!(
+            chat_workspace(open, closed, "remote-mac", cwd, repo),
+            ChatWorkspace::Open(2)
+        );
+        // Equal depths select the last open workspace; closed ownership keeps
+        // Iced's first match, rather than sorting closed roots by depth.
+        assert_eq!(
+            chat_workspace(
+                [(1, "remote-mac", "/srv"), (2, "remote-mac", "/srv")],
+                [],
+                "remote-mac",
+                cwd,
+                repo
+            ),
+            ChatWorkspace::Open(2)
+        );
+        assert_eq!(
+            chat_workspace(
+                [],
+                [(1, "remote-mac", "/srv"), (2, "remote-mac", "/srv/project")],
+                "remote-mac",
+                cwd,
+                repo
+            ),
+            ChatWorkspace::Closed(1)
+        );
+        assert_eq!(
+            chat_workspace([(0, "other-mac", "/")], [], "remote-mac", cwd, repo),
+            ChatWorkspace::Create
+        );
+        assert_eq!(
+            chat_workspace([(0, "remote-mac", "/srv/pro")], [], "remote-mac", cwd, repo),
+            ChatWorkspace::Create
+        );
+    }
+
+    #[test]
+    fn remote_chat_workspace_reopen_resets_tabs_but_keeps_iced_settings() {
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{
+            "name":"project","abbrev":"PR","dir":"/srv/project","color":"blue","active":false,
+            "location":{"kind":"remote_agent","remote_id":"remote-mac","workspace_id":"placeholder-workspace","root":"/srv/project"},
+            "env_overrides":{"PLACEHOLDER":"retained"},"chats":["placeholder-root"],"guidelines_off":true,
+            "tabs":[{"dir":"/srv/project/old","startup_command":"placeholder-command"}]
+        }]})).unwrap();
+        let owner = file
+            .open_remote_chat_workspace(
+                "remote-mac",
+                Path::new("/srv/worktrees/topic"),
+                Some(Path::new("/srv/project")),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(file.workspaces.len(), 1);
+        assert!(owner.active);
+        assert!(owner.guidelines_off);
+        assert_eq!(owner.chats, ["placeholder-root"]);
+        assert_eq!(owner.env_overrides["PLACEHOLDER"], "retained");
+        assert_eq!(owner.tabs.len(), 1);
+        assert_eq!(owner.tabs[0].dir, "/srv/project");
+        assert!(owner.tabs[0].startup_command.is_none());
+        assert!(
+            matches!(owner.location, Some(WorkspaceLocationConfig::RemoteAgent { ref workspace_id, .. }) if workspace_id == "placeholder-workspace")
+        );
     }
 }

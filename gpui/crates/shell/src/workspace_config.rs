@@ -914,6 +914,12 @@ impl gpui::Global for LiveWorkspaces {}
 
 #[derive(Clone)]
 pub(crate) enum LiveWorkspaceAction {
+    RemoteChatFolder {
+        remote_id: String,
+        cwd: PathBuf,
+        repo_root: Option<PathBuf>,
+        running: Vec<gitterm_core::workspace_config::WorkspaceTarget>,
+    },
     ChatFolder {
         name: String,
         dir: PathBuf,
@@ -990,13 +996,16 @@ pub(crate) fn save_live_workspace(
             let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
             let target = match &action {
-                LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } => None,
+                LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
                 LiveWorkspaceAction::Park { key, .. } | LiveWorkspaceAction::Resume { key, .. } | LiveWorkspaceAction::Done(key) | LiveWorkspaceAction::Return { key, .. } => Some(key),
             };
             if let Some(key) = target && file.workspaces.iter().filter(|w| key.matches(w)).count() > 1 {
                 return Err(format!("Several saved workspaces are named {} in {}; this workspace cannot be changed in Live.", key.name, key.dir));
             }
             let mut workspace = match action {
+                LiveWorkspaceAction::RemoteChatFolder { remote_id, cwd, repo_root, running } => {
+                    file.open_remote_chat_workspace(&remote_id, &cwd, repo_root.as_deref(), &running)?
+                }
                 LiveWorkspaceAction::ChatFolder { name, dir } => {
                     use gitterm_core::settings::WorkspaceColor as C;
                     let colors = [C::Lavender, C::Blue, C::Green, C::Peach, C::Pink, C::Yellow, C::Red, C::Teal];

@@ -197,9 +197,26 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
 
 #[derive(Default)]
 struct Golive19Remote {
+    histories: std::sync::Mutex<Vec<String>>,
+    running: std::sync::Mutex<Option<String>>,
     starts: std::sync::Mutex<Vec<(String, gitterm_core::remote::launch::AgentSessionLaunch)>>,
 }
 impl crate::remote_client::RemoteClient for Golive19Remote {
+    fn chat_history(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+        id: &str,
+    ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
+        self.histories.lock().unwrap().push(id.into());
+        Ok(vec![])
+    }
+    fn running_chat(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+        _: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(self.running.lock().unwrap().clone())
+    }
     fn start_session(
         &self,
         _: &gitterm_core::remote::config::RemoteAgentConfig,
@@ -723,4 +740,176 @@ fn parity_live_usage_pin_clear_updates_host_and_iced_saved_json(cx: &mut TestApp
         assert_eq!(disk, expected);
     }
     host.update(vcx, |h,cx| h.quit(cx));
+}
+
+
+// The Find outcome runs against a fake agent and an inert PTY. Remote paths
+// deliberately do not exist locally; ownership must be entirely lexical.
+fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
+    use crate::find_sidebar::{FindOutcome, ResumeMode};
+    use gitterm_core::chats::{ChatBackend, ChatEntryResume, ChatRef};
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let remote = json!({"id":"remote-mac","name":"remote-mac","endpoint":"http://remote.example:7777","auth":{"type":"token","token_ref":"env:PLACEHOLDER_TOKEN"},"session_commands":{"codex":"/opt/placeholder/bin/codex --model placeholder","claude":"/opt/placeholder/bin/claude --model placeholder"}});
+    let local = json!({"name":"Local","abbrev":"LO","dir":git.repo,"color":"blue","tabs":[]});
+    let owner = json!({"name":"project","abbrev":"PR","dir":"/srv/project","color":"green","active":case != "reopen","location":{"kind":"remote_agent","remote_id":"remote-mac","workspace_id":"00000000-0000-0000-0000-000000000002","root":"/srv/project"},"tabs":[],"env_overrides":{"PLACEHOLDER":"retained"},"chats":["placeholder-owner"]});
+    let mut workspaces = vec![local];
+    if case != "create" { workspaces.push(owner); }
+    // An active broad root must not beat a deeper owner, even when selected.
+    if case == "reuse" {
+        workspaces.push(json!({"name":"Broad","abbrev":"BR","dir":"/srv","color":"peach","location":{"kind":"remote_agent","remote_id":"remote-mac","workspace_id":"placeholder-broad","root":"/srv"},"tabs":[]}));
+    }
+    std::fs::write(fixture.iced.join("workspaces.json"), serde_json::to_vec(&json!({"active_workspace":0,"remote_agents":[remote],"workspaces":workspaces})).unwrap()).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let specs = golive19_capture(&host, cx);
+    let (shell, vcx) = golive19_shell(&fixture, &host, cx);
+    // The initial local workspace opens its own inert terminal.
+    specs.borrow_mut().clear();
+    let client = Arc::new(Golive19Remote::default());
+    if case == "running" { *client.running.lock().unwrap() = Some("placeholder-running".into()); }
+    let backend = if matches!(case, "chat" | "claude-session" | "running" | "errors") { ChatBackend::Claude } else if case == "pi" { ChatBackend::Pi } else { ChatBackend::Codex };
+    let id = ChatRef::new(Some("remote-mac"), "00000000-0000-0000-0000-000000000001");
+    let mut entry = sidebar_entry(&id.id, Path::new("/srv/worktrees/placeholder/nested"), backend);
+    entry.repo_root = Some("/srv/project".into());
+    entry.dead_cwd = false;
+    let expected = entry.resume_command_with(match backend {
+        ChatBackend::Codex => "/opt/placeholder/bin/codex --model placeholder",
+        ChatBackend::Claude => "/opt/placeholder/bin/claude --model placeholder",
+        ChatBackend::Pi => "pi",
+    });
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.set_remote_client(client.clone());
+        shell.remote.connections.insert("remote-mac".into(), crate::remote_shell::Connection::Connected { capabilities: vec!["claude_chat".into()] });
+        if case == "errors" {
+            let mut dead = entry.clone();
+            dead.dead_cwd = true;
+            let expected = format!("not resuming {}: recorded cwd {} is gone on remote-mac", id.id, dead.cwd.display());
+            for mode in [ResumeMode::Session, ResumeMode::RecreateDirectory] {
+                assert_eq!(shell.resume_indexed_chat(&id, Some(dead.clone()), mode, None, window, cx).unwrap_err().to_string(), expected);
+            }
+            shell.remote.connections.remove("remote-mac");
+            let error = shell.resume_indexed_chat(&id, Some(entry.clone()), ResumeMode::Chat, None, window, cx).unwrap_err().to_string();
+            assert!(error.contains("only a Claude chat whose directory exists, on this Mac or on an agent that runs Claude chats"), "{error}");
+            let missing = ChatRef::new(Some("remote-missing"), &id.id);
+            assert_eq!(shell.resume_indexed_chat(&missing, Some(entry.clone()), ResumeMode::Session, None, window, cx).unwrap_err().to_string(), format!("no config for remote remote-missing; cannot resume {}", id.id));
+            return;
+        }
+        if case == "reuse" { shell.select_workspace_id(crate::WorkspaceId(3), window, cx); }
+        if case == "open" {
+            use gitterm_core::find::state::{Intent, Effect};
+            let mut state = shell.find_state.borrow_mut();
+            let effects = state.reduce(Intent::LoadIndex { machine: id.remote_id.clone(), force: true, now: Instant::now() });
+            let stamp = effects.into_iter().find_map(|e| if let Effect::LoadIndex(stamp) = e { Some(stamp) } else { None }).unwrap();
+            state.reduce(Intent::IndexFinished { stamp, result: Ok(vec![entry.clone()]), now: Instant::now() });
+            drop(state);
+            let owner = shell.find_owner(cx);
+            shell.find_outcome(&owner, &FindOutcome::Open { id: id.clone() }, window, cx);
+        } else {
+            shell.resume_indexed_chat(&id, Some(entry.clone()), if case == "chat" { ResumeMode::Chat } else { ResumeMode::Session }, None, window, cx).unwrap();
+        }
+        assert!(shell.owner.read(cx).error.is_none(), "{:?}", shell.owner.read(cx).error);
+    });
+    if case == "errors" {
+        assert!(client.starts.lock().unwrap().is_empty());
+        assert!(specs.borrow().is_empty());
+        host.update(vcx, |host, cx| host.quit(cx));
+        return;
+    }
+    let native = matches!(case, "chat" | "running");
+    wait_until(vcx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        shell.read_with(cx, |s, cx| assert!(s.owner.read(cx).error.is_none(), "{:?}", s.owner.read(cx).error));
+        (if native { !client.histories.lock().unwrap().is_empty() } else { specs.borrow().len() == 1 })
+            && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
+    });
+    shell.update_in(vcx, |shell, window, cx| {
+        assert!(shell.owner.read(cx).error.is_none(), "{:?}", shell.owner.read(cx).error);
+        let workspace = shell.active(cx).workspace.id;
+        let saved = shell.owner.read(cx).iced_workspace(workspace).unwrap();
+        assert_eq!(saved.name, "project");
+        assert_eq!(saved.dir, "/srv/project");
+        assert_eq!(shell.workspaces.iter().filter(|s| s.workspace.name == "project").count(), 1);
+        if case == "reopen" { assert_eq!(saved.env_overrides["PLACEHOLDER"], "retained"); assert_eq!(saved.chats, ["placeholder-owner"]); }
+        let count = shell.active(cx).sessions.len();
+        let session = shell.active(cx).active_session.unwrap();
+        let pane = shell.active(cx).panes[&crate::session_pane_id(session)].read(cx);
+        if native {
+            let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else { panic!("remote native Claude chat expected"); };
+            assert!(chat.read(cx).is_remote());
+            assert!(chat.read(cx).matches_chat(&id.id));
+            assert_eq!(chat.read(cx).cwd(), entry.cwd);
+        } else {
+            assert_eq!(pane.chat_session_id.as_deref(), Some(id.id.as_str()));
+        }
+        // Registry focus takes precedence over the requested mode or index.
+        shell.resume_indexed_chat(&id, None, ResumeMode::Chat, None, window, cx).unwrap();
+        assert_eq!(shell.active(cx).sessions.len(), count);
+        assert_eq!(shell.active(cx).active_session, Some(session));
+    });
+    let calls = client.starts.lock().unwrap();
+    if native {
+        assert!(calls.is_empty(), "native/running Claude must not start an agentd CLI");
+        assert!(specs.borrow().is_empty());
+    } else {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, if case == "create" { "/srv/project" } else { "00000000-0000-0000-0000-000000000002" });
+        assert_eq!(calls[0].1.command, ["/bin/sh", "-lc", expected.as_str()]);
+        assert_eq!(calls[0].1.cwd, entry.cwd.to_string_lossy());
+        assert_eq!(calls[0].1.kind, backend.label());
+        assert!(calls[0].1.env.is_empty());
+        assert_eq!((calls[0].1.cols, calls[0].1.rows), (120, 32));
+        let disk: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+        let owner = disk.workspaces.iter().find(|w| w.name == "project").unwrap();
+        assert!(owner.tabs.iter().any(|t| t.chat_session_id.as_deref() == Some(&id.id)));
+    }
+    drop(calls);
+    golive19_stop(&shell, vcx);
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn remote_resume_codex_session_creates_owning_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_codex_session_creates_owning_workspace") { return; }
+    remote_resume_case("create", cx);
+}
+#[gpui::test]
+fn remote_resume_codex_session_reuses_deepest_open_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_codex_session_reuses_deepest_open_workspace") { return; }
+    remote_resume_case("reuse", cx);
+}
+#[gpui::test]
+fn remote_resume_codex_session_reopens_closed_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_codex_session_reopens_closed_workspace") { return; }
+    remote_resume_case("reopen", cx);
+}
+#[gpui::test]
+fn remote_resume_claude_chat_keeps_native_route(cx: &mut TestAppContext) {
+    if child("remote_resume_claude_chat_keeps_native_route") { return; }
+    remote_resume_case("chat", cx);
+}
+#[gpui::test]
+fn remote_resume_claude_session_uses_agentd(cx: &mut TestAppContext) {
+    if child("remote_resume_claude_session_uses_agentd") { return; }
+    remote_resume_case("claude-session", cx);
+}
+#[gpui::test]
+fn remote_resume_running_claude_joins_native_chat(cx: &mut TestAppContext) {
+    if child("remote_resume_running_claude_joins_native_chat") { return; }
+    remote_resume_case("running", cx);
+}
+#[gpui::test]
+fn remote_resume_pi_session_uses_kind_fallback(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_uses_kind_fallback") { return; }
+    remote_resume_case("pi", cx);
+}
+#[gpui::test]
+fn find_remote_resume_codex_open_uses_session(cx: &mut TestAppContext) {
+    if child("find_remote_resume_codex_open_uses_session") { return; }
+    remote_resume_case("open", cx);
+}
+
+#[gpui::test]
+fn remote_resume_errors_match_iced_without_starting_processes(cx: &mut TestAppContext) {
+    if child("remote_resume_errors_match_iced_without_starting_processes") { return; }
+    remote_resume_case("errors", cx);
 }
