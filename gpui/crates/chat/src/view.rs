@@ -259,7 +259,7 @@ impl ChatView {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .submit_on_enter(true)
-                .placeholder(COMPOSER_PLACEHOLDER)
+                .placeholder(crate::composer::ComposerState::default().placeholder(false))
         });
         subscriptions.push(
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
@@ -1819,20 +1819,15 @@ impl Focusable for ChatView {
         self.focus.clone()
     }
 }
-/// Iced's prompt placeholders: a writable chat, then `readOnlyReason` set.
-const COMPOSER_PLACEHOLDER: &str = "Message… (Enter to send, Shift+Enter for newline)";
-const READ_ONLY_PLACEHOLDER: &str = "Read-only chat";
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
         let palette = self.appearance.palette();
         // `set_read_only` has no window; the placeholder follows it here.
-        let placeholder = if self.read_only_reason.is_some() {
-            READ_ONLY_PLACEHOLDER
-        } else {
-            COMPOSER_PLACEHOLDER
-        };
-        if self.composer.read(cx).presentation().placeholder().as_ref() != placeholder {
+        let placeholder = self
+            .composer_state
+            .placeholder(self.read_only_reason.is_some());
+        if self.composer.read(cx).presentation().placeholder().as_ref() != placeholder.as_str() {
             self.composer.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx)
             });
@@ -2082,7 +2077,8 @@ impl Render for ChatView {
                     // Iced shows no activity until a turn runs, and a
                     // read-only chat never runs one: no `Ready` there.
                     .children(
-                        (self.read_only_reason.is_none() || self.composer_state.status != "Ready")
+                        self.composer_state
+                            .activity_visible()
                             .then(|| self.composer_state.render_activity(self.appearance)),
                     )
                     .child(self.pending_panel(window, cx))
