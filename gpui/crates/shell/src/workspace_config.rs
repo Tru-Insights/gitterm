@@ -914,6 +914,12 @@ impl gpui::Global for LiveWorkspaces {}
 
 #[derive(Clone)]
 pub(crate) enum LiveWorkspaceAction {
+    RemoteChatFolder {
+        remote_id: String,
+        cwd: PathBuf,
+        repo_root: Option<PathBuf>,
+        running: Vec<gitterm_core::workspace_config::WorkspaceTarget>,
+    },
     ChatFolder {
         name: String,
         dir: PathBuf,
@@ -990,13 +996,16 @@ pub(crate) fn save_live_workspace(
             let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
             let target = match &action {
-                LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } => None,
+                LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
                 LiveWorkspaceAction::Park { key, .. } | LiveWorkspaceAction::Resume { key, .. } | LiveWorkspaceAction::Done(key) | LiveWorkspaceAction::Return { key, .. } => Some(key),
             };
             if let Some(key) = target && file.workspaces.iter().filter(|w| key.matches(w)).count() > 1 {
                 return Err(format!("Several saved workspaces are named {} in {}; this workspace cannot be changed in Live.", key.name, key.dir));
             }
             let mut workspace = match action {
+                LiveWorkspaceAction::RemoteChatFolder { remote_id, cwd, repo_root, running } => {
+                    file.open_remote_chat_workspace(&remote_id, &cwd, repo_root.as_deref(), &running)?
+                }
                 LiveWorkspaceAction::ChatFolder { name, dir } => {
                     use gitterm_core::settings::WorkspaceColor as C;
                     let colors = [C::Lavender, C::Blue, C::Green, C::Peach, C::Pink, C::Yellow, C::Red, C::Teal];
@@ -1149,28 +1158,25 @@ pub(crate) fn save_live_workspace(
             };
             // Mirror Iced's open-then-closed full-document order. Running parks are
             // saved closed too; their runtime ownership stays exclusively in Shell.
-            let key = park::Key {
-                name: workspace.name.clone(),
-                dir: workspace.dir.clone(),
-            };
+            let identity = gitterm_core::workspace_config::WorkspaceTarget::of(&workspace);
             if !file.workspaces.iter().any(|w| {
-                key.matches(w) && w.done_at == workspace.done_at && w.active == workspace.active
+                identity.matches(w) && w.done_at == workspace.done_at && w.active == workspace.active
             }) {
                 file.workspaces.push(workspace.clone());
             }
             file.workspaces.sort_by_key(|w| !w.active);
             if let Some(ordinal) = returning_at {
-                let index = file.workspaces.iter().position(|w| w.active && key.matches(w)).expect("returned workspace");
+                let index = file.workspaces.iter().position(|w| w.active && identity.matches(w)).expect("returned workspace");
                 let returned = file.workspaces.remove(index);
                 let at = ordinal.min(file.workspaces.iter().filter(|w| w.active).count());
                 file.workspaces.insert(at, returned);
             }
-            if let Some(selected) = active.as_ref().or(workspace.active.then_some(&key)) {
+            if active.is_some() || workspace.active {
                 file.active_workspace = file
                     .workspaces
                     .iter()
                     .filter(|w| w.active)
-                    .position(|w| selected.matches(w))
+                    .position(|w| active.as_ref().map_or_else(|| identity.matches(w), |selected| selected.matches(w)))
                     .unwrap_or_else(|| {
                         previous_active.min(
                             file.workspaces
@@ -1186,7 +1192,7 @@ pub(crate) fn save_live_workspace(
             if let Some(saved) = file
                 .workspaces
                 .iter()
-                .find(|w| key.matches(w) && w.active == workspace.active)
+                .find(|w| identity.matches(w) && w.active == workspace.active)
             {
                 workspace = saved.clone();
             }

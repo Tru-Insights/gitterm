@@ -1881,6 +1881,16 @@ impl crate::Shell {
                                     owner.stopped_workspaces.remove(&id);
                                 });
                                 shell.select_workspace_id(id, window, cx);
+                                if resume.as_ref().is_some_and(|r| r.id.remote_id.is_some())
+                                    && let Err(error) =
+                                        shell.mount_remote_folder_browser(id, window, cx)
+                                {
+                                    shell.owner.update(cx, |owner, cx| {
+                                        owner.error = Some(format!("Open workspace: {error:#}"));
+                                        cx.notify();
+                                    });
+                                    return;
+                                }
                                 shell.restore_live_workspace_sessions(id, window, cx);
                                 if let Some(request) = resume {
                                     if let Err(error) = shell.resume_indexed_chat(
@@ -2545,34 +2555,13 @@ impl crate::Shell {
             }
             return Ok(());
         }
-        if id.remote_id.is_some() {
-            // Remote paths belong to the agent; retain its native resume path
-            // without applying local directory checks or folder ownership.
-            let workspace = self
-                .active_workspace(cx)
-                .filter(|&workspace| {
-                    self.owner
-                        .read(cx)
-                        .iced_workspace(workspace)
-                        .and_then(crate::workspace_config::workspace_remote_id)
-                        == id.remote_id
-                })
-                .or_else(|| {
-                    self.workspaces
-                        .iter()
-                        .find(|state| {
-                            self.owner
-                                .read(cx)
-                                .iced_workspace(state.workspace.id)
-                                .and_then(crate::workspace_config::workspace_remote_id)
-                                == id.remote_id
-                        })
-                        .map(|state| state.workspace.id)
-                })
+        if let Some(remote_id) = &id.remote_id {
+            let entry = indexed
+                .or_else(|| self.indexed_chat(id, cx))
                 .ok_or_else(|| {
-                    anyhow::anyhow!("Open a workspace on this remote machine to resume its chat.")
+                    anyhow::anyhow!("cannot resume {}: not in {remote_id}'s index", id.id)
                 })?;
-            return self.open_saved_live_chat(workspace, &id.id, indexed, window, cx);
+            return self.resume_remote_indexed_chat(id, entry, mode, window, cx);
         }
         // ACP sessions have recorded tab configuration, not Claude index metadata.
         let acp_workspace = self.owner.read(cx).iced_catalog().and_then(|catalog| {
@@ -2745,7 +2734,7 @@ impl crate::Shell {
                 .0
                 .clone();
             let tab = gitterm_core::workspace_config::WorkspaceTabConfig {
-                startup_command: Some(entry.resume_command()),
+                startup_command: Some(entry.resume_command().map_err(anyhow::Error::msg)?),
                 chat_session_id: Some(id.id.clone()),
                 tab_kind: None,
                 agent_config: None,

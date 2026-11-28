@@ -2820,8 +2820,11 @@ impl crate::Shell {
         session: &crate::data::Session,
         cx: &gpui::App,
     ) -> Option<ChatRef> {
-        // Remote workspaces are intentionally absent from this local-only host.
-        let cwd = self.data.terminal_cwd(workspace.workspace.id, cx)?;
+        let remote_id = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace.workspace.id)
+            .and_then(crate::workspace_config::workspace_remote_id);
         if self.live_chat_enabled(cx)
             && let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id))
             && let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content
@@ -2829,7 +2832,7 @@ impl crate::Shell {
             return view
                 .read(cx)
                 .chat_session_id()
-                .map(|id| ChatRef::local(&id));
+                .map(|id| ChatRef::new(remote_id.as_deref(), &id));
         }
         if let Some(saved) = self.owner.read(cx).iced_workspace(workspace.workspace.id)
             && let Some(index) = self
@@ -2843,18 +2846,24 @@ impl crate::Shell {
                 .get(index)
                 .and_then(|t| t.chat_session_id.as_deref())
         {
-            return Some(ChatRef::new(None, id));
+            return Some(ChatRef::new(remote_id.as_deref(), id));
         }
         let pane = workspace
             .panes
             .get(&crate::session_pane_id(session.id))?
             .read(cx);
         if let Some(id) = &pane.chat_session_id {
-            return Some(ChatRef::local(id));
+            return Some(ChatRef::new(remote_id.as_deref(), id));
         }
         let crate::pane::PaneContent::PreviewChat(view) = &pane.content else {
             return None;
         };
+        // Only the legacy local history fallback needs a desktop cwd.
+        // Remote identity comes from the workspace, never a local path lookup.
+        if remote_id.is_some() {
+            return None;
+        }
+        let cwd = self.data.terminal_cwd(workspace.workspace.id, cx)?;
         self.owner
             .read(cx)
             .chat_history(Some(&cwd))
@@ -2863,7 +2872,7 @@ impl crate::Shell {
                 let id = saved.session_id.as_deref().unwrap_or(&saved.uid);
                 view.read(cx)
                     .matches_chat(id)
-                    .then(|| ChatRef::new(None, id))
+                    .then(|| ChatRef::new(remote_id.as_deref(), id))
             })
     }
 
@@ -3104,7 +3113,7 @@ impl crate::Shell {
                     id,
                     name: remote.name.clone(),
                     status: status.label().into(),
-                    claude_chat: false,
+                    claude_chat: self.remote_runs_claude_chat(&remote.id),
                 }
             }))
             .collect(),
@@ -3528,6 +3537,12 @@ impl crate::Shell {
             let indexed = entry(&self.find_state.borrow(), id).cloned();
             let mode = match outcome {
                 FindOutcome::Resume { mode, .. } => *mode,
+                _ if indexed
+                    .as_ref()
+                    .is_some_and(|e| e.backend != ChatBackend::Claude) =>
+                {
+                    ResumeMode::Session
+                }
                 _ => ResumeMode::Chat,
             };
             match self.resume_indexed_chat(id, indexed, mode, None, window, cx) {

@@ -21,6 +21,9 @@ use gitterm_core::{
     },
 };
 
+/// Conversation id and agent chat id pairs, from the complete running list.
+pub type RunningChatList = Vec<(String, String)>;
+
 /// Blocking calls, run on the background executor. Errors are user-facing.
 pub trait RemoteClient: Send + Sync {
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String>;
@@ -85,11 +88,7 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
         Err("Remote chat history unavailable".into())
     }
-    fn running_chat(
-        &self,
-        _remote: &RemoteAgentConfig,
-        _id: &str,
-    ) -> Result<Option<String>, String> {
+    fn running_chats(&self, _remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         Err("Remote running chats unavailable".into())
     }
     /// Iced's picker source: the remote's whole filesystem (root "/").
@@ -110,6 +109,50 @@ pub trait RemoteClient: Send + Sync {
     }
     fn revoke_phone(&self, _remote: &RemoteAgentConfig, _id: String) -> Result<bool, String> {
         Err("phone revocation unavailable".into())
+    }
+}
+
+/// Last successful running list per machine, shared by resume and native chats.
+/// Like Iced, a refresh failure retains observations; a successful empty list
+/// clears them. With no observation, a lookup failure must stop the launch.
+#[derive(Clone, Default)]
+pub(crate) struct RunningChats(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, RunningChatList>>>,
+);
+
+impl RunningChats {
+    pub(crate) fn lookup(
+        &self,
+        client: &dyn RemoteClient,
+        remote: &RemoteAgentConfig,
+        id: &str,
+    ) -> Result<Option<String>, String> {
+        let refreshed = client.running_chats(remote);
+        let mut observed = self
+            .0
+            .lock()
+            .map_err(|error| format!("Running chat observations: {error}"))?;
+        match refreshed {
+            Ok(chats) => {
+                observed.insert(remote.id.clone(), chats);
+            }
+            Err(error) if observed.contains_key(&remote.id) => {
+                eprintln!(
+                    "[remote-chat] could not list running chats on {} (keeping the last list): {error}",
+                    remote.id
+                );
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot list running chats on {}: {error}",
+                    remote.id
+                ));
+            }
+        }
+        Ok(observed
+            .get(&remote.id)
+            .and_then(|chats| chats.iter().find(|(session, _)| session == id))
+            .map(|(_, chat)| chat.clone()))
     }
 }
 
@@ -244,7 +287,7 @@ impl RemoteClient for AgentClient {
             })
             .collect())
     }
-    fn running_chat(&self, remote: &RemoteAgentConfig, id: &str) -> Result<Option<String>, String> {
+    fn running_chats(&self, remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
         block_on(async {
             let handshake = backend
@@ -256,15 +299,15 @@ impl RemoteClient for AgentClient {
                 .iter()
                 .any(|c| c == gitterm_core::harness::remote_chat::CLAUDE_CHAT_PERSISTENT_CAPABILITY)
             {
-                return Ok(None);
+                return Ok(vec![]);
             }
             Ok(backend
                 .list_claude_chats()
                 .await
                 .map_err(|error| error.to_string())?
                 .into_iter()
-                .find(|chat| chat.claude_session_id == id)
-                .map(|chat| chat.chat_id))
+                .map(|chat| (chat.claude_session_id, chat.chat_id))
+                .collect())
         })?
     }
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {

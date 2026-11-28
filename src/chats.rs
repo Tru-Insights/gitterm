@@ -428,7 +428,7 @@ mod tests {
                 facts: None,
                 root_id: None,
             };
-            assert_eq!(entry.resume_command(), expected);
+            assert_eq!(entry.resume_command().unwrap(), expected);
             assert_eq!(
                 entry.resume_command_with("custom"),
                 backend.resume_command("custom", id)

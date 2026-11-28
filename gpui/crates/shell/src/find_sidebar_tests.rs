@@ -1620,11 +1620,11 @@ fn find_sidebar_remote_resume_keeps_machine_routing_without_local_directory_chec
             for (machine, expected) in [
                 (
                     "placeholder-missing",
-                    "Open a workspace on this remote machine",
+                    "no config for remote placeholder-missing",
                 ),
                 (
                     "placeholder-remote",
-                    "No remote agent named placeholder-remote",
+                    "no config for remote placeholder-remote",
                 ),
             ] {
                 let id = ChatRef {

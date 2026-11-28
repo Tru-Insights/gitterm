@@ -15507,37 +15507,35 @@ impl App {
         cwd: &Path,
         repo_root: Option<&Path>,
     ) -> usize {
-        let contains = |dir: &Path| {
-            cwd.starts_with(dir) || repo_root.is_some_and(|root| root.starts_with(dir))
+        use gitterm_core::remote::folders::{chat_workspace, ChatWorkspace};
+        let target = chat_workspace(
+            self.workspaces
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, ws)| match &ws.location {
+                    WorkspaceLocation::RemoteAgent {
+                        remote_id, root, ..
+                    } => Some((idx, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                }),
+            self.closed_workspace_configs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cfg)| match &cfg.location {
+                    Some(config::WorkspaceLocationConfig::RemoteAgent {
+                        remote_id, root, ..
+                    }) => Some((idx, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                }),
+            remote_id,
+            cwd,
+            repo_root,
+        );
+        let closed_idx = match target {
+            ChatWorkspace::Open(idx) => return idx,
+            ChatWorkspace::Closed(idx) => Some(idx),
+            ChatWorkspace::Create => None,
         };
-        // The deepest root wins, so a broad workspace (say one rooted at
-        // "/") doesn't swallow chats whose repo has its own workspace.
-        if let Some(idx) = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, ws)| match &ws.location {
-                WorkspaceLocation::RemoteAgent {
-                    remote_id: rid,
-                    root,
-                    ..
-                } if rid == remote_id && contains(Path::new(root)) => {
-                    Some((idx, Path::new(root).components().count()))
-                }
-                _ => None,
-            })
-            .max_by_key(|(_, depth)| *depth)
-            .map(|(idx, _)| idx)
-        {
-            return idx;
-        }
-        let closed_idx = self.closed_workspace_configs.iter().position(|cfg| {
-            matches!(
-                &cfg.location,
-                Some(config::WorkspaceLocationConfig::RemoteAgent { remote_id: rid, root, .. })
-                    if rid == remote_id && contains(Path::new(root))
-            )
-        });
         let mut workspace = if let Some(closed_idx) = closed_idx {
             let cfg = self.closed_workspace_configs.remove(closed_idx);
             let mut ws = Workspace::new(cfg.name.clone(), PathBuf::from(&cfg.dir), cfg.color);
@@ -15658,7 +15656,18 @@ impl App {
             return Task::none();
         };
         let cwd = entry.cwd.clone();
-        let command = entry.resume_command();
+        let command = match entry.resume_command() {
+            Ok(command) => command,
+            Err(error) => {
+                self.remote_sessions_error = Some(error.clone());
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.files.error = Some(error.clone());
+                    tab.status
+                        .reduce(StatusEvent::SetError(error), status_now!());
+                }
+                return Task::none();
+            }
+        };
         let repo_root = entry.repo_root.clone();
         let repo_name = entry.group_name();
         let root_id = entry.root_id.clone();
@@ -15911,7 +15920,18 @@ impl App {
             .get(&kind)
             .cloned()
             .unwrap_or_else(|| kind.clone());
-        let command = entry_snapshot.resume_command_with(&base);
+        let command = match entry_snapshot.resume_command_with(&base) {
+            Ok(command) => command,
+            Err(error) => {
+                self.remote_sessions_error = Some(error.clone());
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.files.error = Some(error.clone());
+                    tab.status
+                        .reduce(StatusEvent::SetError(error), status_now!());
+                }
+                return Task::none();
+            }
+        };
         let client = remote_agent_client_config(agent);
 
         let mut tasks = Vec::new();
@@ -44704,7 +44724,7 @@ impl App {
                     text(format!(
                         "starts an agentd session on {} running {}",
                         machine_name.as_deref().unwrap_or("the remote"),
-                        entry.resume_command()
+                        entry.resume_command().unwrap_or_else(|error| error)
                     ))
                     .size(font_small - 1.0)
                     .color(theme.text_secondary()),
@@ -44713,7 +44733,7 @@ impl App {
                 actions = actions.push(
                     text(format!(
                         "runs {} in the recorded directory",
-                        entry.resume_command()
+                        entry.resume_command().unwrap_or_else(|error| error)
                     ))
                     .size(font_small - 1.0)
                     .color(theme.text_secondary()),
