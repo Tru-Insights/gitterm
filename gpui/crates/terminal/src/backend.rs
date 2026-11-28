@@ -204,6 +204,8 @@ pub struct Backend {
     /// names the child's process group.
     child_pid: Option<u32>,
     child_identity: Option<gitterm_core::worker_process::LaunchIdentity>,
+    #[cfg(unix)]
+    child_group: Option<crate::TerminalProcessGroup>,
     pending_settings: Option<BackendSettings>,
     startup_output_pending: bool,
     deferred_resize: Option<(usize, usize)>,
@@ -255,6 +257,8 @@ impl Backend {
         let child_pid = pty.child_pid();
         #[cfg(unix)]
         let child_identity = pty.identity.clone();
+        #[cfg(unix)]
+        let child_group = pty.child.clone();
         #[cfg(not(unix))]
         let pty = tty::new(&pty_config, size.into(), 278)?;
         #[cfg(not(unix))]
@@ -264,6 +268,7 @@ impl Backend {
         #[cfg(unix)]
         {
             backend.child_identity = child_identity;
+            backend.child_group = Some(child_group);
         }
         Ok(backend)
     }
@@ -283,6 +288,8 @@ impl Backend {
             session: None,
             child_pid: None,
             child_identity: None,
+            #[cfg(unix)]
+            child_group: None,
             integration: None,
             pending_settings: Some(settings),
             startup_output_pending: false,
@@ -333,6 +340,7 @@ impl Backend {
         {
             self.child_pid = Some(pty.child_pid());
             self.child_identity = pty.identity.clone();
+            self.child_group = Some(pty.child.clone());
         }
         #[cfg(not(unix))]
         let pty = tty::new(&pty_config, size.into(), 278)?;
@@ -401,6 +409,8 @@ impl Backend {
             session: Some(session),
             child_pid: None,
             child_identity: None,
+            #[cfg(unix)]
+            child_group: None,
             integration: None,
             pending_settings: None,
             startup_output_pending: false,
@@ -945,6 +955,12 @@ impl Backend {
     /// launch that failed.
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    /// Shutdown authority retained with the owned PTY child.
+    #[cfg(unix)]
+    pub fn child_group(&self) -> Option<&crate::TerminalProcessGroup> {
+        self.child_group.as_ref()
     }
 
     /// Birth identity captured before the PTY reader starts.

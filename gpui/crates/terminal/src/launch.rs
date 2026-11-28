@@ -305,9 +305,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// Kill only the group led by the child captured at terminal spawn.
-pub fn kill_process_group(
-    identity: &gitterm_core::worker_process::LaunchIdentity,
-) -> io::Result<()> {
-    gitterm_core::worker_process::kill_owned_group(identity).map_err(io::Error::other)
+/// Kill only while the terminal retains its unreaped child and PGID.
+pub fn kill_process_group(group: &crate::TerminalProcessGroup) -> io::Result<()> {
+    group.kill()
 }

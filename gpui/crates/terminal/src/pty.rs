@@ -5,7 +5,9 @@ use alacritty_terminal::{
     event::{OnResize, WindowSize},
     tty::{self, EventedPty},
 };
-use gitterm_core::worker_process::{LaunchIdentity, capture_identity, kill_owned_process};
+#[cfg(test)]
+use gitterm_core::worker_process::kill_owned_process;
+use gitterm_core::worker_process::{LaunchIdentity, OwnedProcessGroup, capture_identity};
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::{
     openpty,
@@ -22,7 +24,7 @@ use std::{
 };
 
 pub(crate) struct OwnedPty {
-    child: Option<Child>,
+    pub(crate) child: Arc<OwnedProcessGroup<Child>>,
     file: File,
     pub(crate) identity: Option<LaunchIdentity>,
     exited: bool,
@@ -114,28 +116,26 @@ impl OwnedPty {
             }
         };
         Ok(Self {
-            child: Some(child),
+            child: Arc::new(OwnedProcessGroup::new(child)),
             file: File::from(master),
             identity,
             exited: false,
         })
     }
     pub fn child_pid(&self) -> u32 {
-        self.child.as_ref().unwrap().id()
+        self.child.pid()
     }
 }
-impl Drop for OwnedPty {
-    fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
+impl OwnedPty {
+    fn teardown_with(&mut self, spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>) {
+        let child = self.child.clone();
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) => {}
             Err(error) => {
                 eprintln!(
                     "[terminal] inspect child {} before teardown: {error}",
-                    child.id()
+                    child.pid()
                 );
             }
         }
@@ -145,30 +145,51 @@ impl Drop for OwnedPty {
             .identity
             .as_ref()
             .ok_or_else(|| "missing launch identity".to_string())
-            .and_then(kill_owned_process);
+            .and_then(|identity| child.kill_child(identity));
         if let Err(error) = killed {
             eprintln!("[terminal] refuse child teardown signal: {error}");
             // A host group kill may still be in flight. A nonblocking wait
             // can miss that exit, while blocking here could strand the reader
             // on a genuinely live, unverified child. Retain ownership in a
-            // reaper that only waits and never sends a signal.
-            if let Err(error) = std::thread::Builder::new()
-                .name("terminal child reap".into())
-                .spawn(move || {
-                    if let Err(error) = child.wait() {
-                        eprintln!("[terminal] reap child {}: {error}", child.id());
-                    }
-                })
-            {
-                eprintln!("[terminal] start child reaper: {error}");
-            }
+            // reaper that waits for the leader to exit before group cleanup.
+            reap_child(child, spawn);
             return;
         }
         if let Err(error) = child.wait() {
-            eprintln!("[terminal] reap child {}: {error}", child.id());
+            eprintln!("[terminal] reap child {}: {error}", child.pid());
         }
     }
 }
+impl Drop for OwnedPty {
+    fn drop(&mut self) {
+        self.teardown_with(|work| {
+            std::thread::Builder::new()
+                .name("terminal child reap".into())
+                .spawn(work)
+                .map(|_| ())
+        });
+    }
+}
+
+// Keep a second owner until thread startup succeeds. On failure the closure
+// is dropped, but the child remains ours and must be waited here.
+fn reap_child(
+    child: Arc<OwnedProcessGroup<Child>>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let pending = child.clone();
+    if let Err(error) = spawn(Box::new(move || {
+        if let Err(error) = pending.wait() {
+            eprintln!("[terminal] reap child {}: {error}", pending.pid());
+        }
+    })) {
+        eprintln!("[terminal] start child reaper, waiting synchronously: {error}");
+        if let Err(error) = child.wait() {
+            eprintln!("[terminal] reap child {}: {error}", child.pid());
+        }
+    }
+}
+
 impl tty::EventedReadWrite for OwnedPty {
     type Reader = File;
     type Writer = File;
@@ -199,7 +220,7 @@ impl EventedPty for OwnedPty {
         if self.exited {
             return None;
         }
-        match self.child.as_mut().unwrap().try_wait() {
+        match self.child.exit_status() {
             Ok(Some(status)) => {
                 self.exited = true;
                 Some(tty::ChildEvent::Exited(status.code()))
@@ -308,6 +329,51 @@ while not os.path.exists('finish') and time.monotonic() < deadline:
         std::fs::write(dir.path().join("finish"), "placeholder").unwrap();
         crate::test_support::wait(|| unsafe { libc::kill(pid as i32, 0) } == -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn f2_reaper_spawn_failure_still_reaps_refused_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pty = OwnedPty::new(
+            &crate::BackendSettings {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "trap '' HUP; echo ready > ready; while [ ! -f finish ]; do /bin/sleep 0.01; done".into(),
+                ],
+                working_directory: Some(dir.path().into()),
+                ..Default::default()
+            },
+            WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 1,
+                cell_height: 1,
+            },
+            286,
+        )
+        .unwrap();
+        crate::test_support::wait(|| dir.path().join("ready").exists());
+        let pid = pty.child_pid();
+        pty.identity.as_mut().unwrap().birth.push_str("-stale");
+        assert!(kill_owned_process(pty.identity.as_ref().unwrap()).is_err());
+        let mut attempted = false;
+        pty.teardown_with(|work| {
+            attempted = true;
+            std::fs::write(dir.path().join("finish"), "placeholder").unwrap();
+            drop(work);
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert!(attempted, "must exercise failed reaper startup");
+        assert_eq!(
+            unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        drop(pty);
     }
 
     #[test]

@@ -34,3 +34,8 @@ mod tool_tests;
 #[cfg(test)]
 #[path = "../../../test_app.rs"]
 mod test_app;
+
+/// Shutdown authority backed by the terminal's actual unreaped child.
+#[cfg(unix)]
+pub type TerminalProcessGroup =
+    std::sync::Arc<gitterm_core::worker_process::OwnedProcessGroup<std::process::Child>>;

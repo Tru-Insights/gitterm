@@ -121,7 +121,7 @@ fn terminal_conversation_id(command: &str) -> Option<String> {
 /// reaps the killed child.
 pub(crate) struct HostTerminal {
     view: Entity<TerminalView>,
-    group: Option<gitterm_core::worker_process::LaunchIdentity>,
+    group: Option<gitterm_terminal::TerminalProcessGroup>,
 }
 impl HostTerminal {
     /// The terminal, now someone else's to stop.
@@ -2392,7 +2392,7 @@ fn spawn_terminal_launch(
             cwd.display()
         ));
     }
-    let group = backend.child_identity().cloned();
+    let group = backend.child_group().cloned();
     Ok(HostTerminal { view, group })
 }
 

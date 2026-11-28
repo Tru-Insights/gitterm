@@ -738,6 +738,40 @@ fn unadopted_terminal_killed_at_shutdown(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn f1_task_host_cleanup_stops_descendant_after_leader_exits(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let launches = Launches::start(cx);
+    for name in ["claude", "codex"] {
+        let path = launches.agent.dir.path().join(name);
+        let script = std::fs::read_to_string(&path).unwrap();
+        let script = script.replace(
+            "wait\n",
+            &format!(
+                "while [ ! -f '{}/release' ]; do /bin/sleep 0.01; done\nexit 0\n",
+                launches.agent.dir.path().display(),
+            ),
+        );
+        // Keep the descendant alive when the session leader exits its PTY.
+        std::fs::write(path, script.replace("echo run", "trap '' HUP\necho run")).unwrap();
+    }
+    let task = launches.create(cx);
+    launches.launch(&task, Some("Codex"), cx).unwrap();
+    wait_until(cx, |_| launches.agent.started(1));
+    let descendant = launches.agent.descendant(1);
+    let pid: u32 = launches.agent.pid(1).parse().unwrap();
+    assert!(exists(&descendant));
+    std::fs::write(launches.agent.dir.path().join("release"), "placeholder").unwrap();
+    wait_until(cx, |_| {
+        gitterm_core::worker_process::capture_identity(pid).is_err()
+    });
+    // Natural PTY cleanup may already have stopped the reserved group.
+    // Quit must also be safe if the reader has not yet observed the exit.
+    launches.runs.owner.update(cx, |owner, cx| owner.quit(cx));
+    wait_until(cx, |_| !exists(&descendant));
+    assert!(launches.host_terminals(cx).is_empty());
+}
+
+#[gpui::test]
 fn shell_adopts_launched_terminal_into_a_pane(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let launches = Launches::start(cx);

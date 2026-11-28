@@ -63,7 +63,7 @@ its package checksum remains pinned in `gpui/Cargo.lock`.
 | Destination | Input and adaptation |
 | --- | --- |
 | `src/backend.rs` | Fork `src/backend.rs` from the commit above, including its snapshot tests, mouse encoders, selection, geometry, regex/history/search helpers and Alacritty PTY construction (TRU-282 moves scheduling into the bounded `session` worker). Replace Iced `Size` with `LayoutSize`, Iced modifiers with GPUI modifiers (Control correctly supplies mouse modifier 16), remove Tokio event channel, retain viewport snapshots, add deferred interaction/resize/config application, explicit busy results, inclusive extraction, ordered asynchronous input and app-owned URL result. |
-| `src/pty.rs` | Alacritty terminal 0.25.1 `src/tty/unix.rs`: preserve openpty, session, controlling-terminal and environment setup; own the child directly, capture native birth at spawn, verify before teardown signals, and reap natural exits without signalling. `rustix-openpty` is the same allocator already resolved for Alacritty. |
+| `src/pty.rs` | Alacritty terminal 0.25.1 `src/tty/unix.rs`: preserve openpty, session, controlling-terminal and environment setup; own the child through a shared process-group handle, capture native birth at spawn, verify before single-child teardown signals, and stop surviving group members before reaping. `rustix-openpty` is the same allocator already resolved for Alacritty. |
 | `src/settings.rs` | Fork `src/settings.rs`: **only** `BackendSettings` and its `Default` implementation. Use `$SHELL` with zsh fallback; add the small geometry value type. No font/theme settings copied. |
 | `src/backend.rs::paste` | Adapt fork `src/view.rs`'s `BindingAction::Paste` arm: CRLF/LF normalization and mode-2004 envelope. Clipboard acquisition lives in GPUI; additionally strip ESC to prevent pasted content from ending the envelope. |
 | `src/events.rs` | New replacement for the fork proxy: send terminal replies directly to the bounded per-session input queue; coalesce UI-only effects. No copied Tokio bridge or Iced actions module. |
@@ -117,12 +117,19 @@ remain compatibility helpers for tests and non-UI callers. UI/service consumers 
 Do not treat this prototype as complete GitTerm integration.
 
 `Backend::cancel` is idempotent and joins the reader. View drop calls the same
-path. On Unix, cleanup verifies the captured native birth before killing and
-reaping a live child, so a HUP-ignoring shell cannot strand the reader. An exited
-child is reaped without signalling. Missing or changed identities refuse explicit
-signals and report the refusal; a wait-only reaper retains child ownership until
-exit, and closing the owned PTY file remains safe. The task
-host also checks birth and group leadership before killing a terminal group.
+path. On Unix, cleanup verifies the captured native birth before killing a live
+child. The PTY and task host share ownership of the actual unreaped `Child`:
+`waitid(WNOWAIT)` reports exit without releasing the PID. This reserves the PGID
+even after its leader exits, when macOS no longer exposes its birth identity.
+Group signals and reaping share a lock; cleanup stops surviving group members
+before reaping, and a reaped handle can never signal a reused PGID.
+
+Missing or changed birth identities refuse the live-child signal and report the
+refusal. A reaper retains ownership until natural exit, then cleans the reserved
+group and reaps. If its thread cannot start, cleanup retains the child and waits
+synchronously. The shared Codex runner also retains its leader while reading
+output: cancel and timeout kill the reserved group before reaping; normal runner
+completion preserves detached descendants as before.
 Final workers and unpublished launch rollback retain core's Iced sequence:
 owned ancestry, birth checks before every signal, TERM, two-second grace, KILL.
 Normal child exit

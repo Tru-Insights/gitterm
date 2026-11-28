@@ -68,6 +68,226 @@ pub fn kill_owned_group(identity: &LaunchIdentity) -> Result<(), String> {
     }
 }
 
+/// An owned, unreaped child pins its PID, and thus its process-group ID.
+/// All waits and signals share this lock; after reaping, even a retained
+/// handle has no signal authority. Unlike a birth lookup this works for
+/// zombie leaders on macOS. Never expose the child for outside reaping.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct OwnedProcessGroup<C> {
+    state: std::sync::Mutex<GroupState<C>>,
+    pid: u32,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct GroupState<C> {
+    child: C,
+    grouped: bool,
+    status: Option<std::process::ExitStatus>,
+}
+
+#[cfg(unix)]
+mod child_handle {
+    pub trait Sealed {}
+    impl Sealed for std::process::Child {}
+    impl Sealed for tokio::process::Child {}
+}
+
+#[cfg(unix)]
+pub trait GroupChild: child_handle::Sealed {
+    fn pid(&self) -> u32;
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+}
+
+#[cfg(unix)]
+impl GroupChild for std::process::Child {
+    fn pid(&self) -> u32 {
+        self.id()
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+}
+
+#[cfg(unix)]
+impl GroupChild for tokio::process::Child {
+    fn pid(&self) -> u32 {
+        self.id().expect("new child has not been reaped")
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+}
+
+#[cfg(unix)]
+impl<C: GroupChild> OwnedProcessGroup<C> {
+    pub fn new(child: C) -> Self {
+        let pid = child.pid();
+        // A child can only lead a group bearing its own (still reserved) PID.
+        let grouped = unsafe { libc::getpgid(pid as i32) } == pid as i32;
+        Self {
+            state: std::sync::Mutex::new(GroupState {
+                child,
+                grouped,
+                status: None,
+            }),
+            pid,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<C>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn kill(&self) -> std::io::Result<()> {
+        let state = self.lock();
+        self.kill_locked(&state)
+    }
+
+    /// Keep the PID reserved through the birth check and single-child signal.
+    pub fn kill_child(&self, identity: &LaunchIdentity) -> Result<(), String> {
+        let state = self.lock();
+        if state.status.is_some() || identity.pid != self.pid {
+            return Err("refuse signal: child already reaped or identity PID differs".into());
+        }
+        verify_identity(identity)?;
+        signal_unix(self.pid, Signal::Kill)
+    }
+
+    fn kill_locked(&self, state: &GroupState<C>) -> std::io::Result<()> {
+        if !state.grouped || state.status.is_some() {
+            return Err(std::io::Error::other(
+                "refuse signal: no owned unreaped group leader",
+            ));
+        }
+        child_exit_status(self.pid)?;
+        // No wait can run under this lock. The unreaped child prevents PID
+        // and PGID reuse even when its birth identity is no longer readable.
+        if unsafe { libc::killpg(self.pid as i32, libc::SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    /// Observe an exit without freeing its PID. No SIGCHLD hook reaps here.
+    pub fn exit_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let state = self.lock();
+        if let Some(status) = state.status {
+            return Ok(Some(status));
+        }
+        child_exit_status(self.pid)
+    }
+
+    pub fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.reap(true)
+    }
+
+    fn reap(&self, stop_group: bool) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut state = self.lock();
+        if let Some(status) = state.status {
+            return Ok(Some(status));
+        }
+        if child_exit_status(self.pid)?.is_none() {
+            return Ok(None);
+        }
+        // End surviving descendants before releasing our PGID reservation.
+        if stop_group && state.grouped {
+            if let Err(error) = self.kill_locked(&state) {
+                // A signal failure must not leak a zombie. Reaping also
+                // retires the handle, so no later stop can target a reused ID.
+                eprintln!(
+                    "[process-group] stop group {} before reap: {error}",
+                    self.pid
+                );
+            }
+        }
+        let status = state.child.try_wait()?;
+        state.status = status;
+        Ok(status)
+    }
+
+    pub fn wait(&self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The runner has finished reading all output, or already sent its stop.
+    /// Preserve normal runner completion: reaping alone never kills a group.
+    pub async fn wait_async(&self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.reap(false)? {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl OwnedProcessGroup<tokio::process::Child> {
+    pub fn take_stdin(&self) -> Option<tokio::process::ChildStdin> {
+        self.lock().child.stdin.take()
+    }
+    pub fn take_stdout(&self) -> Option<tokio::process::ChildStdout> {
+        self.lock().child.stdout.take()
+    }
+    pub fn take_stderr(&self) -> Option<tokio::process::ChildStderr> {
+        self.lock().child.stderr.take()
+    }
+}
+
+#[cfg(unix)]
+fn child_exit_status(pid: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let code = unsafe { info.si_status() };
+    let raw = if info.si_code == libc::CLD_EXITED {
+        code << 8
+    } else if info.si_code == libc::CLD_DUMPED {
+        code | 0x80
+    } else {
+        code
+    };
+    Ok(Some(std::process::ExitStatus::from_raw(raw)))
+}
+
 pub struct WorkerProcess {
     dir: PathBuf,
     pub persisted_identity: Option<LaunchIdentity>,

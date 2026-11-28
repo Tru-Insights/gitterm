@@ -411,3 +411,38 @@ fn real_child_cannot_authorize_signalling_a_group_it_does_not_lead() {
         .contains("no longer leads"));
     assert!(child.0.try_wait().unwrap().is_none());
 }
+
+#[test]
+#[cfg(unix)]
+fn f1_reaped_or_unrelated_group_never_receives_a_signal() {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "exit 0"]).process_group(0);
+    let mut group = OwnedProcessGroup::new(command.spawn().unwrap());
+    group.wait().unwrap();
+    assert!(
+        group.kill().is_err(),
+        "reaped handle retained signal authority"
+    );
+
+    let mut command = std::process::Command::new("/bin/sleep");
+    command.arg("30").process_group(0);
+    let unrelated = OwnedProcessGroup::new(command.spawn().unwrap());
+    // Model numeric PGID reuse deterministically, using only our own fixture.
+    // The retired handle must refuse even when its old number is a live group.
+    group.pid = unrelated.pid();
+    assert!(group.kill().is_err());
+    assert!(unrelated.exit_status().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+
+    // A child in our inherited group cannot authorize killpg either.
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("0.1")
+        .spawn()
+        .unwrap();
+    let non_leader = OwnedProcessGroup::new(child);
+    assert!(non_leader.kill().is_err());
+    assert!(non_leader.exit_status().unwrap().is_none());
+    non_leader.wait().unwrap();
+}
