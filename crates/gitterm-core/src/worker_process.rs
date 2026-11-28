@@ -12,6 +12,62 @@ pub const RECORD_LAUNCH_ARG: &str = "--record-worker-launch";
 
 pub use crate::tasks::model::LaunchIdentity;
 
+/// Capture immediately after spawning, before the child can be reaped.
+pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(format!("refuse invalid child PID {pid}"));
+    }
+    let process = SystemProcesses
+        .current(pid)?
+        .ok_or_else(|| format!("child process {pid} vanished before identity capture"))?;
+    Ok(LaunchIdentity {
+        pid,
+        birth: process.birth,
+    })
+}
+
+/// A missing or reused PID never grants signal authority.
+pub fn verify_identity(identity: &LaunchIdentity) -> Result<(), String> {
+    let current = capture_identity(identity.pid)?;
+    if current != *identity {
+        return Err(format!(
+            "refuse signal: birth identity for PID {} no longer matches",
+            identity.pid
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn kill_owned_process(identity: &LaunchIdentity) -> Result<(), String> {
+    verify_identity(identity)?;
+    signal_unix(identity.pid, Signal::Kill)
+}
+
+/// Only the group led by this verified launch may be signalled.
+#[cfg(unix)]
+pub fn kill_owned_group(identity: &LaunchIdentity) -> Result<(), String> {
+    verify_identity(identity)?;
+    let pid = identity.pid as libc::pid_t;
+    // SAFETY: getpgid inspects a validated positive PID.
+    if unsafe { libc::getpgid(pid) } != pid {
+        return Err(format!(
+            "refuse signal: child {pid} no longer leads its process group"
+        ));
+    }
+    // Recheck birth after inspecting group leadership, immediately before signalling.
+    verify_identity(identity)?;
+    // SAFETY: the captured child still leads this group.
+    if unsafe { libc::killpg(pid, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "kill child group {pid}: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
 pub struct WorkerProcess {
     dir: PathBuf,
     pub persisted_identity: Option<LaunchIdentity>,

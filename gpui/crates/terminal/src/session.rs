@@ -278,83 +278,53 @@ fn drive<T: EventedPty + OnResize>(
     }
 }
 
-/// Alacritty's Unix PTY Drop sends HUP and waits indefinitely. Kill an owned,
-/// unreaped child first so shells which ignore HUP cannot strand the worker.
 #[cfg(unix)]
-pub(crate) struct OwnedPty {
-    pty: tty::Pty,
-    reaped: bool,
-}
-#[cfg(unix)]
-impl OwnedPty {
-    pub fn new(pty: tty::Pty) -> Self {
-        Self { pty, reaped: false }
-    }
-}
-#[cfg(unix)]
-impl Drop for OwnedPty {
-    fn drop(&mut self) {
-        if !self.reaped {
-            // This is solely the child owned by this PTY, never a discovered process.
-            unsafe {
-                libc::kill(self.pty.child().id() as i32, libc::SIGKILL);
-            }
-        }
-        // Pty::drop waits/reaps after this function returns.
-    }
-}
-#[cfg(unix)]
-impl tty::EventedReadWrite for OwnedPty {
-    type Reader = <tty::Pty as tty::EventedReadWrite>::Reader;
-    type Writer = <tty::Pty as tty::EventedReadWrite>::Writer;
-    unsafe fn register(
-        &mut self,
-        poll: &Arc<Poller>,
-        event: PollEvent,
-        mode: PollMode,
-    ) -> io::Result<()> {
-        unsafe { self.pty.register(poll, event, mode) }
-    }
-    fn reregister(
-        &mut self,
-        poll: &Arc<Poller>,
-        event: PollEvent,
-        mode: PollMode,
-    ) -> io::Result<()> {
-        self.pty.reregister(poll, event, mode)
-    }
-    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
-        self.pty.deregister(poll)
-    }
-    fn reader(&mut self) -> &mut Self::Reader {
-        self.pty.reader()
-    }
-    fn writer(&mut self) -> &mut Self::Writer {
-        self.pty.writer()
-    }
-}
-#[cfg(unix)]
-impl EventedPty for OwnedPty {
-    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
-        let event = self.pty.next_child_event();
-        if event.is_some() {
-            self.reaped = true;
-        }
-        event
-    }
-}
-#[cfg(unix)]
-impl OnResize for OwnedPty {
-    fn on_resize(&mut self, size: WindowSize) {
-        self.pty.on_resize(size);
-    }
-}
+pub(crate) use crate::pty::OwnedPty;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Backend, BackendSettings, test_support::wait};
     use std::fs::File;
+
+    #[test]
+    fn natural_exit_is_reaped_without_signalling_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pty = OwnedPty::new(
+            &BackendSettings {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exit 7".into()],
+                working_directory: Some(dir.path().into()),
+                ..Default::default()
+            },
+            WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 1,
+                cell_height: 1,
+            },
+            283,
+        )
+        .unwrap();
+        let mut pty = pty;
+        let pid = pty.child_pid();
+        wait(|| {
+            matches!(
+                pty.next_child_event(),
+                Some(tty::ChildEvent::Exited(Some(7)))
+            )
+        });
+        drop(pty);
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
 
     struct BrokenReader;
     impl Read for BrokenReader {
@@ -413,9 +383,10 @@ mod tests {
     #[test]
     fn pty_read_and_registration_errors_stop_worker_reap_child_and_persist() {
         for registration_error in [false, true] {
-            let pty = tty::new(
-                &tty::Options {
-                    shell: Some(tty::Shell::new("/bin/sleep".into(), vec!["60".into()])),
+            let pty = OwnedPty::new(
+                &BackendSettings {
+                    program: "/bin/sleep".into(),
+                    args: vec!["60".into()],
                     ..Default::default()
                 },
                 WindowSize {
@@ -427,11 +398,11 @@ mod tests {
                 282,
             )
             .unwrap();
-            let pid = pty.child().id() as i32;
+            let pid = pty.child_pid() as i32;
             let mut backend = Backend::with_pty(
                 BackendSettings::default(),
                 BrokenPty {
-                    pty: OwnedPty::new(pty),
+                    pty,
                     reader: BrokenReader,
                     registration_error,
                 },

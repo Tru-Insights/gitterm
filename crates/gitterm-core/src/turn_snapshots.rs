@@ -231,6 +231,9 @@ async fn git_run(
             }
             #[cfg(unix)]
             if let Some(pid) = child_id.and_then(|pid| i32::try_from(pid).ok()) {
+                // This failure path precedes a successful child.wait(): the
+                // owned, unreaped child pins its PID/group against reuse. Keep
+                // cleanup here, before releasing the snapshot writer lock.
                 // SAFETY: this is the separate group created for this Git child.
                 if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
                     let e = std::io::Error::last_os_error();

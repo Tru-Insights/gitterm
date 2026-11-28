@@ -285,7 +285,7 @@ pub struct CodexStop {
     /// The spawned Codex's process group, from its spawn until its reap.
     /// The spawn and [`Self::stop`] hold this lock, so a stop either finds
     /// the group or keeps Codex from starting.
-    group: std::sync::Arc<Mutex<Option<u32>>>,
+    group: std::sync::Arc<Mutex<Option<crate::worker_process::LaunchIdentity>>>,
 }
 
 impl CodexStop {
@@ -300,8 +300,8 @@ impl CodexStop {
         let group = lock_group(&self.group);
         self.signal.cancel();
         #[cfg(unix)]
-        if let Some(pid) = *group {
-            kill_group(pid);
+        if let Some(identity) = group.as_ref() {
+            kill_group(identity);
         }
         #[cfg(not(unix))]
         let _ = group;
@@ -311,35 +311,41 @@ impl CodexStop {
         self.signal.is_cancelled()
     }
 
-    /// After the child is reaped, so a later stop signals no recycled id.
-    // shortcut: a stop in the instant between the reap and this clear
-    // signals a group id that is already free (ESRCH, unless the id was
-    // recycled within that instant); closing it needs reaping under the lock.
+    /// Clear after reap; a concurrent stop also checks the captured birth.
     fn reaped(&self) {
         *lock_group(&self.group) = None;
     }
 }
 
-fn lock_group(group: &Mutex<Option<u32>>) -> std::sync::MutexGuard<'_, Option<u32>> {
+fn lock_group(
+    group: &Mutex<Option<crate::worker_process::LaunchIdentity>>,
+) -> std::sync::MutexGuard<'_, Option<crate::worker_process::LaunchIdentity>> {
     group
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// SIGKILL to the process group `pid` leads; a group already gone is fine.
+/// Kill only the group still led by this captured launch.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else {
-        return;
-    };
-    // SAFETY: killpg only sends a signal; the group is the one this runner
-    // created for the child.
-    if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            eprintln!("[codex-runner] could not kill process group {pid}: {error}");
+fn kill_group(identity: &crate::worker_process::LaunchIdentity) {
+    if let Err(error) = crate::worker_process::kill_owned_group(identity) {
+        eprintln!("[codex-runner] refuse process group kill: {error}");
+    }
+}
+
+fn capture_child_identity(
+    child: &tokio::process::Child,
+) -> Option<crate::worker_process::LaunchIdentity> {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        match crate::worker_process::capture_identity(pid) {
+            Ok(identity) => return Some(identity),
+            Err(error) => eprintln!("[codex-runner] capture child identity: {error}"),
         }
     }
+    #[cfg(not(unix))]
+    let _ = child;
+    None
 }
 
 impl CodexEnvironment {
@@ -540,15 +546,14 @@ async fn run_inner(
     if let Some(BeforeSpawn(check)) = &environment.before_spawn {
         check(&run.cwd).map_err(|message| CodexRunError::Refused { message })?;
     }
-    let mut child = spawn_unless_stopped(&mut command, environment.stop.as_ref()).map_err(
-        |error| match error {
+    let (mut child, identity) = spawn_unless_stopped(&mut command, environment.stop.as_ref())
+        .map_err(|error| match error {
             None => CodexRunError::Stopped,
             Some(source) => CodexRunError::Io {
                 context: format!("start {} in {}", program.display(), run.cwd.display()),
                 source,
             },
-        },
-    )?;
+        })?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| missing_pipe("stderr"))?;
@@ -604,7 +609,7 @@ async fn run_inner(
         Some(stop) => tokio::select! {
             finished = limited => finished,
             () = stop.signal.cancelled() => {
-                stop_process_tree(&mut child, child_id).await;
+                stop_process_tree(&mut child, child_id, identity.as_ref()).await;
                 stop.reaped();
                 log.append(&serde_json::json!({"type": "gitterm.stopped"}).to_string())?;
                 return Err(CodexRunError::Stopped);
@@ -613,7 +618,7 @@ async fn run_inner(
     };
     let Some(((stdin_result, stream, stderr_tail), status)) = finished else {
         let limit = run.time_limit.unwrap_or_default();
-        stop_process_tree(&mut child, child_id).await;
+        stop_process_tree(&mut child, child_id, identity.as_ref()).await;
         if let Some(stop) = &environment.stop {
             stop.reaped();
         }
@@ -747,27 +752,44 @@ async fn run_inner(
 fn spawn_unless_stopped(
     command: &mut tokio::process::Command,
     stop: Option<&CodexStop>,
-) -> Result<tokio::process::Child, Option<std::io::Error>> {
+) -> Result<
+    (
+        tokio::process::Child,
+        Option<crate::worker_process::LaunchIdentity>,
+    ),
+    Option<std::io::Error>,
+> {
     let Some(stop) = stop else {
-        return command.spawn().map_err(Some);
+        let child = command.spawn().map_err(Some)?;
+        let identity = capture_child_identity(&child);
+        return Ok((child, identity));
     };
     let mut group = lock_group(&stop.group);
     if stop.is_stopped() {
         return Err(None);
     }
     let child = command.spawn().map_err(Some)?;
-    *group = child.id();
-    Ok(child)
+    let identity = capture_child_identity(&child);
+    *group = identity.clone();
+    Ok((child, identity))
 }
 
 /// Kills Codex at its time limit or on a stop: its process group on Unix
 /// (it was started as the group leader), its process tree on Windows, then
 /// reaps the child. Failures are logged; the run ends as stopped either way.
-async fn stop_process_tree(child: &mut tokio::process::Child, child_id: Option<u32>) {
+async fn stop_process_tree(
+    child: &mut tokio::process::Child,
+    child_id: Option<u32>,
+    identity: Option<&crate::worker_process::LaunchIdentity>,
+) {
     #[cfg(unix)]
-    if let Some(pid) = child_id {
-        kill_group(pid);
+    if let Some(identity) = identity {
+        kill_group(identity);
+    } else {
+        eprintln!("[codex-runner] refuse process group kill: missing birth identity");
     }
+    #[cfg(not(unix))]
+    let _ = identity;
     #[cfg(windows)]
     if let Some(pid) = child_id {
         match tokio::process::Command::new("taskkill")
@@ -786,7 +808,7 @@ async fn stop_process_tree(child: &mut tokio::process::Child, child_id: Option<u
             }
         }
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     let _ = child_id;
     if let Err(error) = child.kill().await {
         if error.kind() != std::io::ErrorKind::InvalidInput {
@@ -1308,7 +1330,7 @@ async fn stopped_git_output(
     #[cfg(unix)]
     command.process_group(0);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match spawn_unless_stopped(command, Some(stop)) {
+    let (mut child, identity) = match spawn_unless_stopped(command, Some(stop)) {
         Ok(child) => child,
         Err(None) => return Err(CodexRunError::Stopped),
         Err(Some(source)) => return Ok(Err(source)),
@@ -1332,7 +1354,7 @@ async fn stopped_git_output(
     // polled again; a requested stop wins over git's (killed) exit.
     let stopped = result.is_none() || stop.signal.is_cancelled();
     if stopped {
-        stop_process_tree(&mut child, child_id).await;
+        stop_process_tree(&mut child, child_id, identity.as_ref()).await;
     }
     stop.reaped();
     if stopped {

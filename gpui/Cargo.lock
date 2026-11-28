@@ -2698,6 +2698,7 @@ dependencies = [
  "mach2 0.6.0",
  "parking_lot",
  "polling",
+ "rustix-openpty",
  "tempfile",
 ]
 

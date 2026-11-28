@@ -6,6 +6,8 @@ mod glyphs;
 mod input;
 mod launch;
 mod mouse;
+#[cfg(unix)]
+mod pty;
 pub mod render;
 mod reports;
 mod services;

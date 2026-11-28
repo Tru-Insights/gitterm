@@ -200,9 +200,10 @@ pub struct Backend {
     size: TerminalSize,
     applied_size: TerminalSize,
     session: Option<Session>,
-    /// The PTY child's pid; alacritty starts it with `setsid`, so it also
+    /// The PTY child's pid; the launcher uses `setsid`, so it also
     /// names the child's process group.
     child_pid: Option<u32>,
+    child_identity: Option<gitterm_core::worker_process::LaunchIdentity>,
     pending_settings: Option<BackendSettings>,
     startup_output_pending: bool,
     deferred_resize: Option<(usize, usize)>,
@@ -236,6 +237,7 @@ impl Backend {
         cell_height: u16,
     ) -> Result<Self> {
         let size = TerminalSize::for_grid(cols, rows, cell_width, cell_height);
+        #[cfg(not(unix))]
         let pty_config = tty::Options {
             shell: Some(tty::Shell::new(
                 settings.program.clone(),
@@ -247,12 +249,22 @@ impl Backend {
             #[cfg(windows)]
             escape_args: true,
         };
-        let pty = tty::new(&pty_config, size.into(), 278)?;
-        let child_pid = pty.child().id();
         #[cfg(unix)]
-        let pty = crate::session::OwnedPty::new(pty);
+        let pty = crate::session::OwnedPty::new(&settings, size.into(), 278)?;
+        #[cfg(unix)]
+        let child_pid = pty.child_pid();
+        #[cfg(unix)]
+        let child_identity = pty.identity.clone();
+        #[cfg(not(unix))]
+        let pty = tty::new(&pty_config, size.into(), 278)?;
+        #[cfg(not(unix))]
+        let child_pid = pty.child().id();
         let mut backend = Self::with_pty_sized(settings, pty, size)?;
         backend.child_pid = Some(child_pid);
+        #[cfg(unix)]
+        {
+            backend.child_identity = child_identity;
+        }
         Ok(backend)
     }
 
@@ -270,6 +282,7 @@ impl Backend {
             applied_size: size,
             session: None,
             child_pid: None,
+            child_identity: None,
             integration: None,
             pending_settings: Some(settings),
             startup_output_pending: false,
@@ -302,6 +315,7 @@ impl Backend {
             return Ok(false);
         };
         let size = TerminalSize::for_grid(cols, rows, cell_width, cell_height);
+        #[cfg(not(unix))]
         let pty_config = tty::Options {
             shell: Some(tty::Shell::new(
                 settings.program.clone(),
@@ -313,10 +327,19 @@ impl Backend {
             #[cfg(windows)]
             escape_args: true,
         };
-        let pty = tty::new(&pty_config, size.into(), 278)?;
-        self.child_pid = Some(pty.child().id());
         #[cfg(unix)]
-        let pty = crate::session::OwnedPty::new(pty);
+        let pty = crate::session::OwnedPty::new(&settings, size.into(), 278)?;
+        #[cfg(unix)]
+        {
+            self.child_pid = Some(pty.child_pid());
+            self.child_identity = pty.identity.clone();
+        }
+        #[cfg(not(unix))]
+        let pty = tty::new(&pty_config, size.into(), 278)?;
+        #[cfg(not(unix))]
+        {
+            self.child_pid = Some(pty.child().id());
+        }
         let config = term::Config {
             scrolling_history: settings.scrollback_lines,
             ..Default::default()
@@ -377,6 +400,7 @@ impl Backend {
             applied_size: size,
             session: Some(session),
             child_pid: None,
+            child_identity: None,
             integration: None,
             pending_settings: None,
             startup_output_pending: false,
@@ -921,6 +945,11 @@ impl Backend {
     /// launch that failed.
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    /// Birth identity captured before the PTY reader starts.
+    pub fn child_identity(&self) -> Option<&gitterm_core::worker_process::LaunchIdentity> {
+        self.child_identity.as_ref()
     }
 
     /// Idempotent: stops and joins the reader, and reaps the owned child.

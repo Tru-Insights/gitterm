@@ -10,6 +10,9 @@ use std::{cell::RefCell, rc::Rc};
 /// records its pid in `child-n` last, and waits for it.
 struct FakeAgent {
     dir: tempfile::TempDir,
+    identities: RefCell<
+        std::collections::HashMap<usize, Vec<gitterm_core::worker_process::LaunchIdentity>>,
+    >,
 }
 impl FakeAgent {
     fn new() -> Self {
@@ -32,7 +35,10 @@ wait
             std::fs::write(&program, &script).unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        Self { dir }
+        Self {
+            dir,
+            identities: RefCell::default(),
+        }
     }
     fn search_path(&self) -> std::ffi::OsString {
         let git = std::process::Command::new("sh")
@@ -57,7 +63,26 @@ wait
     }
     /// Start `run` recorded everything (its descendant's pid comes last).
     fn started(&self, run: usize) -> bool {
-        self.read("child", run).is_some()
+        if self.read("child", run).is_none() {
+            return false;
+        }
+        // The fixture waits for its sleep child; capture once on startup,
+        // never from stale PID files when cleanup runs after host shutdown.
+        self.identities.borrow_mut().entry(run).or_insert_with(|| {
+            [self.pid(run), self.descendant(run)]
+                .into_iter()
+                .filter_map(|pid| {
+                    match gitterm_core::worker_process::capture_identity(pid.parse().unwrap()) {
+                        Ok(identity) => Some(identity),
+                        Err(error) => {
+                            eprintln!("fixture child identity: {error}");
+                            None
+                        }
+                    }
+                })
+                .collect()
+        });
+        true
     }
     fn pid(&self, run: usize) -> String {
         self.read("pid", run).unwrap().trim().to_string()
@@ -204,10 +229,14 @@ impl Launches {
     }
     /// Kills a still-running fake start, so no test leaves a child.
     fn kill(&self, run: usize) {
-        for pid in [self.agent.pid(run), self.agent.descendant(run)] {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pid])
-                .status();
+        let identities = self.agent.identities.borrow();
+        for identity in identities
+            .get(&run)
+            .expect("observe fixture startup before cleanup")
+        {
+            if let Err(error) = gitterm_core::worker_process::kill_owned_process(identity) {
+                eprintln!("fixture cleanup skipped: {error}");
+            }
         }
     }
 }

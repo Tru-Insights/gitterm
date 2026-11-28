@@ -121,7 +121,7 @@ fn terminal_conversation_id(command: &str) -> Option<String> {
 /// reaps the killed child.
 pub(crate) struct HostTerminal {
     view: Entity<TerminalView>,
-    group: Option<u32>,
+    group: Option<gitterm_core::worker_process::LaunchIdentity>,
 }
 impl HostTerminal {
     /// The terminal, now someone else's to stop.
@@ -130,10 +130,10 @@ impl HostTerminal {
         self.view.clone()
     }
     fn kill(&mut self) {
-        if let Some(pid) = self.group.take()
-            && let Err(error) = gitterm_terminal::kill_process_group(pid)
+        if let Some(identity) = self.group.take()
+            && let Err(error) = gitterm_terminal::kill_process_group(&identity)
         {
-            eprintln!("[tasks] could not stop task terminal group {pid}: {error}");
+            eprintln!("[tasks] could not stop task terminal group: {error}");
         }
     }
 }
@@ -2383,7 +2383,7 @@ fn spawn_terminal_launch(
             })
     });
     let backend = view.read(cx).backend();
-    let Some(pid) = backend.child_pid() else {
+    if backend.child_pid().is_none() {
         let error = backend
             .status_message()
             .unwrap_or_else(|| "the task terminal did not start".into());
@@ -2391,11 +2391,9 @@ fn spawn_terminal_launch(
             "Prepared {}, but the agent terminal could not start: {error}",
             cwd.display()
         ));
-    };
-    Ok(HostTerminal {
-        view,
-        group: Some(pid),
-    })
+    }
+    let group = backend.child_identity().cloned();
+    Ok(HostTerminal { view, group })
 }
 
 /// The saved entry of workspace `name` in Iced's workspaces file.
