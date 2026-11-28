@@ -122,10 +122,13 @@ impl GroupChild for tokio::process::Child {
 
 #[cfg(unix)]
 impl<C: GroupChild> OwnedProcessGroup<C> {
-    pub fn new(child: C) -> Self {
+    /// `grouped` records spawn provenance: true only when the successful
+    /// spawn requested a new group (`process_group(0)`, `setpgid(0, 0)`, or
+    /// `setsid`). Never infer it from a leader that may already have exited:
+    /// macOS cannot look up a zombie's group, but its PID is still reserved.
+    /// Children spawned into an inherited group must pass false.
+    pub fn new(child: C, grouped: bool) -> Self {
         let pid = child.pid();
-        // A child can only lead a group bearing its own (still reserved) PID.
-        let grouped = unsafe { libc::getpgid(pid as i32) } == pid as i32;
         Self {
             state: std::sync::Mutex::new(GroupState {
                 child,

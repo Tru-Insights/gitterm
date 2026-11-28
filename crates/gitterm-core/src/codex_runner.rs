@@ -548,12 +548,6 @@ async fn run_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Its own process group, so the time limit or a stop ends what Codex
-    // started too (the npm `codex` is a Node shim around the native binary).
-    #[cfg(unix)]
-    if run.time_limit.is_some() || environment.stop.is_some() {
-        command.process_group(0);
-    }
     for var in GIT_LOCATION_VARS {
         command.env_remove(var);
     }
@@ -561,15 +555,19 @@ async fn run_inner(
     if let Some(BeforeSpawn(check)) = &environment.before_spawn {
         check(&run.cwd).map_err(|message| CodexRunError::Refused { message })?;
     }
-    let mut child = spawn_unless_stopped(&mut command, environment.stop.as_ref()).map_err(
-        |error| match error {
-            None => CodexRunError::Stopped,
-            Some(source) => CodexRunError::Io {
-                context: format!("start {} in {}", program.display(), run.cwd.display()),
-                source,
-            },
+    // Its own process group lets a time limit or stop end descendants too.
+    let mut child = spawn_unless_stopped(
+        &mut command,
+        environment.stop.as_ref(),
+        run.time_limit.is_some() || environment.stop.is_some(),
+    )
+    .map_err(|error| match error {
+        None => CodexRunError::Stopped,
+        Some(source) => CodexRunError::Io {
+            context: format!("start {} in {}", program.display(), run.cwd.display()),
+            source,
         },
-    )?;
+    })?;
     #[cfg(unix)]
     let (stdin, stdout, stderr) = (child.take_stdin(), child.take_stdout(), child.take_stderr());
     #[cfg(not(unix))]
@@ -771,20 +769,35 @@ async fn run_inner(
 fn spawn_unless_stopped(
     command: &mut tokio::process::Command,
     stop: Option<&CodexStop>,
+    grouped: bool,
+) -> Result<RunnerChild, Option<std::io::Error>> {
+    #[cfg(unix)]
+    if grouped {
+        command.process_group(0);
+    }
+    spawn_unless_stopped_with(stop, grouped, || command.spawn())
+}
+
+fn spawn_unless_stopped_with(
+    stop: Option<&CodexStop>,
+    grouped: bool,
+    spawn: impl FnOnce() -> std::io::Result<tokio::process::Child>,
 ) -> Result<RunnerChild, Option<std::io::Error>> {
     let mut group = stop.map(|stop| lock_group(&stop.group));
     if stop.is_some_and(CodexStop::is_stopped) {
         return Err(None);
     }
-    let child = command.spawn().map_err(Some)?;
+    let child = spawn().map_err(Some)?;
     #[cfg(unix)]
-    let child = std::sync::Arc::new(crate::worker_process::OwnedProcessGroup::new(child));
+    let child = std::sync::Arc::new(crate::worker_process::OwnedProcessGroup::new(
+        child, grouped,
+    ));
     #[cfg(unix)]
     if let Some(group) = group.as_mut() {
         **group = Some(std::sync::Arc::downgrade(&child));
     }
     #[cfg(not(unix))]
-    let _ = &mut group;
+    let _ = (&mut group, grouped);
     Ok(child)
 }
 
@@ -1335,10 +1348,8 @@ async fn stopped_git_output(
     command: &mut tokio::process::Command,
     stop: &CodexStop,
 ) -> Result<std::io::Result<std::process::Output>, CodexRunError> {
-    #[cfg(unix)]
-    command.process_group(0);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match spawn_unless_stopped(command, Some(stop)) {
+    let mut child = match spawn_unless_stopped(command, Some(stop), true) {
         Ok(child) => child,
         Err(None) => return Err(CodexRunError::Stopped),
         Err(Some(source)) => return Ok(Err(source)),
@@ -2514,6 +2525,75 @@ mod tests {
             assert!(
                 group.kill().is_err(),
                 "reaped group must lose signal authority"
+            );
+        }
+
+        #[tokio::test]
+        async fn f1_runner_cancel_stops_descendant_when_leader_exits_before_capture() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "trap '' HUP; /bin/sleep 30 & echo $! > sleep.pid; exit 0",
+                ])
+                .current_dir(dir.path())
+                .process_group(0);
+            let stop = CodexStop::new();
+            let mut descendant = None;
+            let mut group = spawn_unless_stopped_with(Some(&stop), true, || {
+                let child = command.spawn()?;
+                let pid = child.id().unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+                    assert_eq!(
+                        unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid,
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        },
+                        0
+                    );
+                    if unsafe { info.si_pid() } != 0 {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "leader exit deadline");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let descendant_pid = std::fs::read_to_string(dir.path().join("sleep.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                descendant = Some(Descendant(
+                    crate::worker_process::capture_identity(descendant_pid).unwrap(),
+                ));
+                // The leader is still unreaped, but macOS cannot rediscover its group.
+                #[cfg(target_os = "macos")]
+                assert_eq!(unsafe { libc::getpgid(pid as i32) }, -1);
+                Ok(child)
+            })
+            .unwrap();
+            let pid = descendant.as_ref().unwrap().0.pid;
+            assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
+            stop.stop();
+            let leader = child_id(&group);
+            stop_process_tree(&mut group, leader).await;
+            stop.reaped();
+            for _ in 0..500 {
+                if unsafe { libc::kill(pid as i32, 0) } == -1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                unsafe { libc::kill(pid as i32, 0) },
+                -1,
+                "descendant survived cancellation after leader exited before capture"
             );
         }
 

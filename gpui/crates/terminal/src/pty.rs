@@ -35,6 +35,15 @@ impl OwnedPty {
         size: WindowSize,
         window_id: u64,
     ) -> io::Result<Self> {
+        Self::new_with(config, size, window_id, Command::spawn)
+    }
+
+    fn new_with(
+        config: &crate::BackendSettings,
+        size: WindowSize,
+        window_id: u64,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
         let winsize = Winsize {
             ws_row: size.num_lines,
             ws_col: size.num_cols,
@@ -103,20 +112,21 @@ impl OwnedPty {
         {
             return Err(io::Error::last_os_error());
         }
-        let child = command
-            .spawn()
+        let child = spawn(&mut command)
             .map_err(|e| io::Error::new(e.kind(), format!("spawn PTY {}: {e}", config.program)))?;
         let identity = match capture_identity(child.id()) {
             Ok(identity) => Some(identity),
             Err(error) => {
                 // A very short-lived child may already be a zombie (macOS
-                // does not expose its birth). It can be reaped, never signalled.
-                eprintln!("[terminal] child identity unavailable; no explicit signals: {error}");
+                // does not expose its birth). Single-child signals are refused;
+                // the owned group remains reserved until cleanup reaps it.
+                eprintln!("[terminal] child identity unavailable; no single-child signal: {error}");
                 None
             }
         };
+        // Successful spawn confirms the pre_exec setsid created our group.
         Ok(Self {
-            child: Arc::new(OwnedProcessGroup::new(child)),
+            child: Arc::new(OwnedProcessGroup::new(child, true)),
             file: File::from(master),
             identity,
             exited: false,
@@ -291,6 +301,83 @@ fn shell_user() -> io::Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f1_pty_cleanup_stops_descendant_when_leader_exits_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        struct Descendant(LaunchIdentity);
+        impl Drop for Descendant {
+            fn drop(&mut self) {
+                let _ = kill_owned_process(&self.0);
+            }
+        }
+        let mut descendant = None;
+        let pty = OwnedPty::new_with(
+            &crate::BackendSettings {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "trap '' HUP; /bin/sleep 30 & echo $! > sleep.pid; exit 0".into(),
+                ],
+                working_directory: Some(dir.path().into()),
+                ..Default::default()
+            },
+            WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 1,
+                cell_height: 1,
+            },
+            287,
+            |command| {
+                let child = command.spawn()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+                    assert_eq!(
+                        unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                child.id(),
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        },
+                        0
+                    );
+                    if unsafe { info.si_pid() } != 0 {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "leader exit deadline");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let pid = std::fs::read_to_string(dir.path().join("sleep.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                descendant = Some(Descendant(capture_identity(pid).unwrap()));
+                #[cfg(target_os = "macos")]
+                assert_eq!(unsafe { libc::getpgid(child.id() as i32) }, -1);
+                Ok(child)
+            },
+        )
+        .unwrap();
+        let pid = descendant.as_ref().unwrap().0.pid;
+        assert!(pty.child.exit_status().unwrap().is_some());
+        #[cfg(target_os = "macos")]
+        assert!(pty.identity.is_none(), "leader exited before birth capture");
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
+        drop(pty);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant survived cleanup after leader exited before capture"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn refused_teardown_reaps_child_when_it_exits_without_signalling() {
