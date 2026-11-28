@@ -437,3 +437,179 @@ fn cards_collapse_their_margins_into_their_neighbours(cx: &mut TestAppContext) {
     // max(card 8, prompt 4), not 8 + 4.
     assert_eq!(f32::from(after.top() - card.bottom()), 8.);
 }
+
+/// TRU-274 item 2: Iced's `.activity` starts hidden and stays visible after a turn.
+#[gpui::test]
+fn tru274_item2_activity_hidden_until_a_turn(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update_in(cx, |view, _, cx| view.set_read_only(None, cx));
+    draw(cx);
+    assert!(cx.debug_bounds("chat-activity").is_none());
+    chat.update(cx, |view, cx| {
+        view.append_event(
+            HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            },
+            cx,
+        )
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("chat-activity").is_some());
+    chat.update(cx, |view, cx| {
+        let completed = HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: serde_json::Value::Null,
+            cost_usd: None,
+            rate_limit: None,
+        };
+        view.fixture_composer
+            .conversation
+            .push(gitterm_core::chat::state::AgentEvent::Harness(
+                completed.clone(),
+            ));
+        view.append_event(completed, cx)
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("chat-activity").is_some());
+    assert_eq!(
+        chat.read_with(cx, |view, _| view.composer_state.status.clone()),
+        "Done"
+    );
+}
+
+/// TRU-274 item 3: `__setTabId` + `harnessName`, including Pi's null harness.
+#[gpui::test]
+fn tru274_item3_placeholder_names_the_backend(cx: &mut TestAppContext) {
+    use gitterm_core::chat::types::{AcpAgent, AgentBackend};
+    let (chat, cx) = setup(vec![], cx);
+    for (backend, name) in [
+        (AgentBackend::Claude, "Claude"),
+        (AgentBackend::Pi, "the agent"),
+        (AgentBackend::Acp(AcpAgent::Antigravity), "Antigravity"),
+        (AgentBackend::Acp(AcpAgent::OpenCode), "OpenCode"),
+        (AgentBackend::Acp(AcpAgent::Gemini), "Gemini"),
+    ] {
+        chat.update(cx, |view, cx| {
+            view.set_read_only(None, cx);
+            view.composer_state.backend = Some(backend);
+            cx.notify();
+        });
+        draw(cx);
+        chat.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.composer.read(cx).presentation().placeholder().as_ref(),
+                format!("Message {name}... (Enter to send, Shift+Enter for newline)")
+            )
+        });
+    }
+    chat.update(cx, |view, cx| {
+        view.set_read_only(Some("Fixture history".into()), cx)
+    });
+    draw(cx);
+    chat.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.composer.read(cx).presentation().placeholder().as_ref(),
+            "Read-only chat"
+        )
+    });
+}
+
+/// TRU-274 item 4: `refreshComposer` disables Stop at idle; `button:disabled` is .4.
+#[gpui::test]
+fn tru274_item4_stop_dims_and_only_dispatches_while_running(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    let stops = Rc::new(Cell::new(0));
+    let received = stops.clone();
+    chat.update(cx, |view, cx| {
+        view.set_intent_callback(
+            Rc::new(move |intent, _| {
+                if matches!(intent, ChatIntent::Stop) {
+                    received.set(received.get() + 1);
+                }
+                Receipt::rejected("Fixture receipt")
+            }),
+            cx,
+        )
+    });
+    for (running, opacity, expected) in [(false, 0.4, 0), (true, 1., 1), (false, 0.4, 1)] {
+        chat.update(cx, |view, cx| {
+            view.set_read_only(None, cx);
+            view.composer_state.streaming = running;
+            view.turn_running = running;
+            cx.notify();
+        });
+        draw(cx);
+        let bounds = cx.debug_bounds("composer-stop").unwrap();
+        let color: gpui::Background = rgb(ChatAppearance::default().palette().err)
+            .opacity(opacity)
+            .into();
+        let painted = cx.update(|window, _| {
+            window.painted_quads().iter().any(|quad| {
+                quad.background == color
+                    && (quad.bounds.size.width.0 / window.scale_factor()
+                        - f32::from(bounds.size.width))
+                    .abs()
+                        < 1.
+            })
+        });
+        assert!(painted, "Stop fill must use opacity {opacity}");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert_eq!(stops.get(), expected);
+    }
+}
+
+/// TRU-274 item 5: the exact Iced folder SVG is 12px with a 5px chip gap.
+#[gpui::test]
+fn tru274_item5_checkout_has_folder_icon_and_spacing(cx: &mut TestAppContext) {
+    let (_chat, cx) = setup(vec![], cx);
+    draw(cx);
+    let icon = cx
+        .debug_bounds("composer-checkout-icon")
+        .expect("folder icon");
+    let label = cx.debug_bounds("composer-checkout-label").unwrap();
+    assert_eq!(icon.size, size(px(12.), px(12.)));
+    assert_eq!(label.left() - icon.right(), px(5.));
+}
+
+/// Iced `#prompt` has a strong 1px border, replaced by accent on focus.
+#[gpui::test]
+fn tru274_input_border_follows_iced_focus(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update(cx, |view, cx| {
+        view.set_intent_callback(Rc::new(|_, _| Receipt::rejected("fixture")), cx)
+    });
+    for focused in [false, true, false] {
+        chat.update_in(cx, |view, window, cx| {
+            view.set_read_only(None, cx);
+            if focused {
+                view.composer.read(cx).focus_handle(cx).focus(window, cx);
+            } else {
+                view.focus.focus(window, cx);
+            }
+            cx.notify();
+        });
+        draw(cx);
+        let input = cx.debug_bounds("composer-input").unwrap();
+        assert!(input.size.height >= px(56.));
+        let palette = ChatAppearance::default().palette();
+        let expected: gpui::Hsla = rgb(if focused {
+            palette.accent
+        } else {
+            palette.strong
+        })
+        .into();
+        let painted = cx.update(|window, _| {
+            window.painted_quads().iter().any(|quad| {
+                quad.border_color == expected
+                    && (quad.bounds.size.width.0 / window.scale_factor()
+                        - f32::from(input.size.width))
+                    .abs()
+                        < 1.
+                    && (quad.border_widths.top.0 / window.scale_factor() - 1.).abs() < 0.01
+            })
+        });
+        assert!(painted, "Iced input border with focused={focused}");
+    }
+}

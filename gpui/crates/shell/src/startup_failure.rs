@@ -7,6 +7,21 @@ fn detail(error: &str, label: &str, root: &std::path::Path) -> String {
     format!("{error}\n\n{label}: {}", root.display())
 }
 
+/// Iced's wording when the other app holds the state root (src/main.rs
+/// show_state_lock_alert); other startup failures keep the generic prompt.
+fn prompt_text(error: &str, label: &str, root: &std::path::Path) -> (&'static str, String) {
+    if error.contains("already in use") {
+        return (
+            "GitTerm V6 is already open",
+            format!(
+                "Another GitTerm window is using {}. Quit it first (GitTerm V6 or GitTerm GPUI in Live mode), then open this one again.",
+                root.display()
+            ),
+        );
+    }
+    ("GitTerm GPUI could not start", detail(error, label, root))
+}
+
 fn installed_executable() -> bool {
     std::env::current_exe()
         .ok()
@@ -54,12 +69,12 @@ fn root_for_message() -> (&'static str, std::path::PathBuf) {
     }
 }
 
-struct StartupFailure(String);
+struct StartupFailure(String, &'static str);
 impl StartupFailure {
     fn prompt(&self, window: &mut Window, cx: &mut App) -> impl Future<Output = ()> + use<> {
         let answer = window.prompt(
             gpui::PromptLevel::Critical,
-            "GitTerm GPUI could not start",
+            self.1,
             Some(&self.0),
             &["Quit"],
             cx,
@@ -77,9 +92,9 @@ impl Render for StartupFailure {
 
 pub(crate) fn show(cx: &mut App, error: &str) {
     let (label, root) = root_for_message();
-    let message = detail(error, label, &root);
+    let (title, message) = prompt_text(error, label, &root);
     let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
-        let failure = StartupFailure(message);
+        let failure = StartupFailure(message, title);
         let answer = failure.prompt(window, cx);
         cx.spawn(async move |_| {
             answer.await;
@@ -117,6 +132,23 @@ mod tests {
     }
 
     #[test]
+    fn state_root_in_use_uses_iceds_alert_wording() {
+        let root = std::path::Path::new("/tmp/v6");
+        let (title, text) = super::prompt_text(
+            "GitTerm state root is already in use: /tmp/v6",
+            "V6 state root",
+            root,
+        );
+        assert_eq!(title, "GitTerm V6 is already open");
+        assert_eq!(
+            text,
+            "Another GitTerm window is using /tmp/v6. Quit it first (GitTerm V6 or GitTerm GPUI in Live mode), then open this one again."
+        );
+        let (title, _) = super::prompt_text("could not open state", "V6 state root", root);
+        assert_eq!(title, "GitTerm GPUI could not start");
+    }
+
+    #[test]
     fn startup_failure_uses_the_v6_state_root_label_in_live_mode() {
         let text = super::detail(
             "could not open state",
@@ -133,11 +165,14 @@ mod tests {
         use gpui::AppContext as _;
         let view = cx.update(|cx| {
             cx.open_window(gpui::WindowOptions::default(), |window, cx| {
-                let failure = super::StartupFailure(super::detail(
-                    "startup refused",
-                    "Preview root",
-                    std::path::Path::new("/tmp/preview"),
-                ));
+                let failure = super::StartupFailure(
+                    super::detail(
+                        "startup refused",
+                        "Preview root",
+                        std::path::Path::new("/tmp/preview"),
+                    ),
+                    "GitTerm GPUI could not start",
+                );
                 // Exercise the production presentation path without its exit task.
                 let _answer = failure.prompt(window, cx);
                 cx.new(|_| failure)

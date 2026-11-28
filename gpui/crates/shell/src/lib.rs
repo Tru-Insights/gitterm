@@ -2941,14 +2941,20 @@ impl Shell {
                     session_strip::Session {
                         id: s.id,
                         kind: s.kind,
-                        display_title: if untitled {
-                            tab.unwrap().dir.clone()
-                        } else {
-                            state.unwrap().panes[&session_pane_id(s.id)]
-                                .read(cx)
-                                .tab_title()
+                        display_title: {
+                            let pane = state.unwrap().panes[&session_pane_id(s.id)].read(cx);
+                            let topic = pane.notification_terminal_title()
+                                .map(gitterm_core::attention_notifications::strip_title_status_glyphs)
+                                .filter(|title| !title.is_empty());
+                            topic.map(str::to_owned).unwrap_or_else(|| {
+                                if untitled {
+                                    gitterm_core::checkout_name::repo_name(std::path::Path::new(&tab.unwrap().dir))
+                                } else {
+                                    pane.tab_title()
+                                }
+                            })
                         },
-                        chat_title: (s.kind == data::SessionKind::Chat && !untitled)
+                        chat_title: (s.kind == data::SessionKind::Chat && !untitled && tab.is_none_or(|tab| tab.chat_session_id.is_some()))
                             .then(|| s.title.clone()),
                         task_session_label: task.and_then(|task| {
                             tab.and_then(|tab| tab.task_session_id.as_ref())

@@ -1253,7 +1253,7 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
     cx.simulate_resize(size(px(1200.), px(900.)));
     chat.update_in(cx, |view, _, cx| {
         view.set_preview(cx);
-        // A writable composer: a read-only one hides the idle activity row.
+        // A writable composer still hides Iced's idle activity row.
         view.set_read_only(None, cx);
         view.set_roster(
             vec![roster::RosterEntry {
@@ -1282,12 +1282,12 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
     for pair in bounds.windows(2) {
         assert!(pair[0].origin.x < pair[1].origin.x);
     }
-    let status = cx.debug_bounds("chat-activity").unwrap();
+    assert!(cx.debug_bounds("chat-activity").is_none());
     let send = cx.debug_bounds("composer-send").unwrap();
     let worker = cx
         .debug_bounds("roster-worker-1")
         .expect("host-fed worker rendered");
-    assert!(status.origin.y < send.origin.y);
+
     assert!(send.origin.y < bounds[0].origin.y);
     assert!(bounds[0].origin.y < worker.origin.y);
     let intents = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -3826,11 +3826,11 @@ fn native_chat_composer_unchanged(cx: &mut TestAppContext) {
         assert!(!input.is_disabled());
         assert_eq!(
             input.placeholder().as_ref(),
-            "Message… (Enter to send, Shift+Enter for newline)"
+            "Message the agent... (Enter to send, Shift+Enter for newline)"
         );
     });
     assert!(cx.debug_bounds("chat-read-only-note").is_none());
-    assert!(cx.debug_bounds("chat-activity").is_some());
+    assert!(cx.debug_bounds("chat-activity").is_none());
     assert!(cx.debug_bounds("composer-send").is_some());
     assert!(cx.debug_bounds("composer-stop").is_some());
 }
