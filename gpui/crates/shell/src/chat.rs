@@ -458,6 +458,11 @@ impl EventEmitter<SavedChat> for ChatPane {}
 impl EventEmitter<TurnEnded> for ChatPane {}
 impl EventEmitter<gitterm_gpui_chat::model::roster::RosterOutcome> for ChatPane {}
 impl ChatPane {
+    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view
+            .update(cx, |view, cx| view.focus_composer(window, cx));
+    }
+
     pub(crate) fn tab_context(&self) -> Option<(crate::WorkspaceId, crate::data::SessionId)> {
         self.tab_context
     }
