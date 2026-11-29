@@ -629,6 +629,18 @@ impl LivePrs {
                     let _held = lock.lock().map_err(|_| "parent facts lock poisoned")?;
                     if chat_facts::load_facts(&path)?.is_none() {
                         chat_facts::write_facts(&path, &chat_facts::ChatFacts::default())?;
+                        // PR-only facts have not scanned the transcript. Its
+                        // catch-up compares mtimes, just like workspace PR catch-up.
+                        std::fs::File::options()
+                            .write(true)
+                            .open(&path)
+                            .and_then(|file| file.set_modified(std::time::SystemTime::UNIX_EPOCH))
+                            .map_err(|error| {
+                                format!(
+                                    "cannot backdate {} modification time: {error}",
+                                    path.display()
+                                )
+                            })?;
                     }
                     Ok(())
                 })();
@@ -1523,13 +1535,27 @@ pub(crate) mod tests {
     }
     #[test]
     fn row84_ev275_worker_transcript_pr_attaches_to_parent_once() {
-        worker_attribution(true);
+        worker_attribution(true, false);
     }
     #[test]
     fn tru274_review_f1_worker_pr_establishes_unflushed_coordinator_facts() {
-        worker_attribution(false);
+        worker_attribution(false, false);
     }
-    fn worker_attribution(saved_parent: bool) {
+    #[test]
+    fn tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale() {
+        crate::work_background::tests::fixture_process(
+            "pr_live::tests::tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale",
+            |root| {
+                std::fs::write(
+                    root.join("bin/git"),
+                    "#!/bin/sh\ncase \"$*\" in\n  '--no-optional-locks worktree list --porcelain') printf 'worktree %s\\nbranch refs/heads/example\\n\\n' \"$PWD\" ;;\n  *) exit 99 ;;\nesac\n",
+                )
+                .unwrap();
+                worker_attribution(false, true);
+            },
+        );
+    }
+    fn worker_attribution(saved_parent: bool, catch_up: bool) {
         use gitterm_core::tasks::*;
         let (dir, live, _) = fixture();
         let home = dir.path().join("home");
@@ -1547,6 +1573,36 @@ pub(crate) mod tests {
         .unwrap();
         if saved_parent {
             chat_facts::write_facts(&facts, &chat_facts::ChatFacts::default()).unwrap();
+        }
+        let coordinator = transcript.with_file_name("parent-chat.jsonl");
+        let checkout = dir.path().join("example-checkout");
+        let plan = checkout.join("notes/plan.md");
+        if catch_up {
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            let lines = [
+                serde_json::json!({"type":"user","message":{"content":"Implement TEST-42"}}),
+                serde_json::json!({"type":"assistant","timestamp":"2026-11-29T09:00:00Z",
+                    "message":{"content":[{"type":"tool_use","id":"write-plan","name":"Write",
+                        "input":{"file_path":plan}}]}}),
+            ];
+            std::fs::write(
+                &coordinator,
+                lines
+                    .iter()
+                    .map(serde_json::Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            // Ensure the fixture transcript predates the PR-only facts write.
+            std::fs::File::options()
+                .write(true)
+                .open(&coordinator)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                )
+                .unwrap();
         }
         let at = "2026-11-29T10:00:00Z";
         let mut worker = Delegation::new_requested(
@@ -1607,5 +1663,29 @@ pub(crate) mod tests {
         std::fs::write(transcript, b"invalid transcript").unwrap();
         live.scan_workers(&store, &[], &home, at.parse().unwrap());
         assert_eq!(chat_facts::load_facts(&facts).unwrap().unwrap(), recorded);
+        if catch_up {
+            chat_facts::runtime::flush_live(
+                facts.parent().unwrap(),
+                gitterm_core::chats::ChatBackend::Claude,
+                "parent-chat",
+                chat_facts::runtime::RawFacts::default(),
+                vec![],
+                Some(&coordinator),
+                chat_facts::runtime::FactPaths {
+                    home: Some(&home),
+                    repos: &[],
+                },
+            )
+            .unwrap();
+            let caught = chat_facts::load_facts(&facts).unwrap().unwrap();
+            assert_eq!(caught.issue_keys, ["TEST-42"]);
+            assert_eq!(caught.documents, [plan]);
+            assert_eq!(caught.checkouts.len(), 1);
+            assert_eq!(caught.checkouts[0].dir, checkout.canonicalize().unwrap());
+            assert_eq!(caught.checkouts[0].edits, 1);
+            assert!(caught.backfilled && caught.documents_backfilled);
+            assert_eq!(caught.prs, recorded.prs);
+            assert_eq!(caught.live_created_prs, recorded.live_created_prs);
+        }
     }
 }
