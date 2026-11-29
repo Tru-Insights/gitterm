@@ -79,7 +79,7 @@ pub(crate) struct RemoteState {
     connection_generations: HashMap<String, u64>,
     pub sessions: RemoteSessions,
     pub remotes: Vec<RemoteAgentConfig>,
-    /// One handshake per configured agent id this session.
+    /// Connecting/connected agents suppress automatic retries, as in Iced.
     pub connections: HashMap<String, Connection>,
 }
 
@@ -343,7 +343,10 @@ impl Shell {
             last_dirs: self.remote.last_dirs.clone(),
             start_hint,
         };
-        let picker = cx.new(|cx| FolderPicker::new(purpose, remote_id, facts, window, cx));
+        if let Some(id) = remote_id.as_deref() {
+            self.ensure_remote_connection(id, false, cx);
+        }
+        let picker = cx.new(|cx| FolderPicker::new_managed(purpose, remote_id, facts, window, cx));
         let subscription = cx.subscribe_in(
             &picker,
             window,
@@ -405,6 +408,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match outcome {
+            FolderPickerOutcome::MachineSelected(machine) => {
+                if let Some(id) = machine {
+                    self.ensure_remote_connection(id, false, cx);
+                }
+            }
             FolderPickerOutcome::Cancel => self.close_folder_picker(window, cx),
             FolderPickerOutcome::ConnectMachine => self.open_connect_form(window, cx),
             FolderPickerOutcome::NativeDialog { purpose } => {
@@ -412,6 +420,7 @@ impl Shell {
                 self.drop_folder_picker(window, cx);
                 self.pick_folder(
                     crate::folder_picker::native_dialog_title(*purpose),
+                    *purpose,
                     window,
                     cx,
                 );
@@ -433,7 +442,13 @@ impl Shell {
                 // Today's behaviour for a folder on this Mac.
                 self.drop_folder_picker(window, cx);
                 let sheet = self.new_work_sheet.clone();
-                self.finish_folder_pick(Ok(Some(PathBuf::from(dir))), sheet, window, cx);
+                self.finish_local_folder_pick(
+                    Ok(Some(PathBuf::from(dir))),
+                    sheet,
+                    *purpose,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -780,49 +795,98 @@ impl Shell {
         cx.notify();
     }
 
-    /// Handshake each configured agent not yet asked, off the UI thread, as
-    /// Iced connects its remotes: the bar shows the answer and the machine
-    /// menu offers "Pair a phone…" when the agent serves phones. Same client
-    /// and token lookup as the folder picker's handshake.
-    ///
-    /// shortcut: a failed handshake is not retried (the menu's Reconnect… is
-    /// a preview notice) and an edited endpoint keeps the first answer; retry
-    /// when the preview gets Reconnect.
+    /// Startup's configured agents. Subsequent automatic triggers retry errors,
+    /// without a timer delay; Iced suppresses only Connecting and Connected.
     pub(crate) fn connect_remotes(&mut self, cx: &mut Context<Self>) {
-        let remotes: Vec<_> = self
+        for remote in self.remote.remotes.clone() {
+            if !self.remote.connections.contains_key(&remote.id) {
+                self.ensure_remote_connection(&remote.id, false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn ensure_active_remote_connection(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .active_workspace(cx)
+            .and_then(|id| self.owner.read(cx).iced_workspace(id))
+            .and_then(|saved| self.remote_agent_location(saved))
+            .and_then(|location| match location {
+                WorkspaceLocationConfig::RemoteAgent { remote_id, .. } => Some(remote_id),
+                _ => None,
+            });
+        if let Some(id) = id {
+            self.ensure_remote_connection(&id, false, cx);
+        }
+    }
+
+    pub(crate) fn ensure_remote_connection(
+        &mut self,
+        id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force
+            && matches!(
+                self.remote.connections.get(id),
+                Some(Connection::Connecting | Connection::Connected { .. })
+            )
+        {
+            return;
+        }
+        let Some(remote) = self
             .remote
             .remotes
             .iter()
-            .filter(|remote| !self.remote.connections.contains_key(&remote.id))
+            .find(|remote| remote.id == id)
             .cloned()
-            .collect();
-        for remote in remotes {
-            let generation = self.remote.begin_connection(&remote.id);
-            let client = self.remote.client.clone();
-            cx.spawn(async move |shell, cx| {
-                let id = remote.id.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { client.handshake(&remote) })
-                    .await;
-                let connection = match result {
+        else {
+            return;
+        };
+        let generation = self.remote.begin_connection(id);
+        let client = self.remote.client.clone();
+        cx.spawn(async move |shell, cx| {
+            let request = remote.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.handshake(&request) })
+                .await;
+            _ = shell.update(cx, |shell, cx| {
+                if !shell.remote.remotes.iter().any(|saved| {
+                    serde_json::to_value(saved).ok() == serde_json::to_value(&remote).ok()
+                }) {
+                    return;
+                }
+                let connection = match &result {
                     Ok(handshake) => Connection::Connected {
-                        capabilities: handshake.capabilities,
+                        capabilities: handshake.capabilities.clone(),
                     },
                     Err(error) => {
-                        eprintln!("[remote] handshake with {id} failed: {error}");
+                        eprintln!("[remote] handshake with {} failed: {error}", remote.id);
                         Connection::Unreachable
                     }
                 };
-                _ = shell.update(cx, |shell, cx| {
-                    if !shell.remote.finish_connection(&id, generation, connection) {
-                        return;
+                if !shell
+                    .remote
+                    .finish_connection(&remote.id, generation, connection)
+                {
+                    return;
+                }
+                if let Ok(handshake) = result
+                    && !handshake.home_dir.is_empty()
+                {
+                    shell
+                        .remote
+                        .homes
+                        .borrow_mut()
+                        .insert(Some(remote.id), handshake.home_dir);
+                    if let Some(picker) = shell.folder_picker() {
+                        picker.update(cx, |_, cx| cx.notify());
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The saved facts with each configured agent's connection applied:
@@ -1089,6 +1153,7 @@ impl Shell {
                 .find(|r| r.id == id)
                 .cloned()
         });
+        let remote_id = remote.as_ref().map(|remote| remote.id.clone());
         let client = self.remote.client.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
@@ -1101,6 +1166,11 @@ impl Shell {
                 })
                 .await;
             _ = shell.update_in(cx, |shell, window, cx| {
+                if result.is_ok()
+                    && let Some(remote_id) = remote_id
+                {
+                    shell.ensure_remote_connection(&remote_id, false, cx);
+                }
                 shell.reduce_find(
                     gitterm_core::find::state::Intent::IndexFinished {
                         stamp,
@@ -2633,5 +2703,258 @@ mod parity_live_controls_tests {
             )
         });
         assert_eq!(snapshot(&f.iced()), before);
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::remote_shell_tests::{FakeRemote, draw, fixture};
+    use gitterm_core::{
+        chats::ChatIndexEntry,
+        remote::{
+            client::RemoteAgentHandshake, phone_panel::PairedPhoneInfo, source::SourceDirListing,
+            ssh_sessions::RemoteSessionsSnapshot,
+        },
+    };
+    use gpui::TestAppContext;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Flaky {
+        fail: AtomicBool,
+        fail_index: AtomicBool,
+        attempts: AtomicUsize,
+        reads: FakeRemote,
+    }
+    impl RemoteClient for Flaky {
+        fn handshake(&self, r: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                Err("fixture Mac is offline".into())
+            } else {
+                self.reads.handshake(r)
+            }
+        }
+        fn list_dir(&self, r: &RemoteAgentConfig, d: String) -> SourceDirListing {
+            self.reads.list_dir(r, d)
+        }
+        fn list_chats(&self, r: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
+            if self.fail_index.load(Ordering::SeqCst) {
+                Err("fixture index unavailable".into())
+            } else {
+                self.reads.list_chats(r)
+            }
+        }
+        fn list_sessions(&self, h: &RemoteHostConfig) -> RemoteSessionsSnapshot {
+            self.reads.list_sessions(h)
+        }
+        fn list_phones(&self, r: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
+            self.reads.list_phones(r)
+        }
+    }
+    fn settle(
+        f: &crate::remote_shell_tests::Fixture,
+        attempts: usize,
+        fake: &Flaky,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            draw(cx);
+            if fake.attempts.load(Ordering::SeqCst) >= attempts
+                && f.shell.read_with(cx, |s, _| {
+                    !matches!(
+                        s.remote.connections.get("mini"),
+                        Some(Connection::Connecting)
+                    )
+                })
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "remote trigger did not retry"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), attempts);
+    }
+    #[gpui::test]
+    fn tru274_row94_workspace_select_retries_offline_mac_and_suppresses_connected(
+        cx: &mut TestAppContext,
+    ) {
+        workspace_selection_retry(false, cx);
+    }
+
+    #[gpui::test]
+    fn tru274_review_f6_same_remote_workspace_selection_does_not_retry(cx: &mut TestAppContext) {
+        workspace_selection_retry(true, cx);
+    }
+
+    fn workspace_selection_retry(reselect: bool, cx: &mut TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let fake = Arc::new(Flaky::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        let source = f.iced();
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap())
+                .unwrap();
+        file.workspaces[1].remote_session = None;
+        file.workspaces[1].location = Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id: "mini".into(),
+            workspace_id: "fixture".into(),
+            root: "/srv/fixture".into(),
+        });
+        std::fs::write(
+            source.join("workspaces.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        f.shell.update(cx, |s, cx| {
+            s.owner
+                .update(cx, |o, cx| o.apply_desktop_document(&source, file, cx));
+            s.set_remote_client(fake.clone());
+            s.remote.connections.remove("mini");
+            s.connect_remotes(cx);
+            // Automatic triggers while connecting must not supersede the attempt.
+            s.connect_remotes(cx);
+        });
+        settle(&f, 1, &fake, cx);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.select_workspace_id(crate::WorkspaceId(2), window, cx)
+        });
+        settle(&f, 2, &fake, cx);
+        if reselect {
+            f.shell.update_in(cx, |s, window, cx| {
+                s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+            });
+            settle(&f, 2, &fake, cx);
+        }
+        fake.fail.store(false, Ordering::SeqCst);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.select_workspace_id(crate::WorkspaceId(1), window, cx);
+            s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        });
+        settle(&f, 3, &fake, cx);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.select_workspace_id(crate::WorkspaceId(1), window, cx);
+            s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        });
+        draw(cx);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 3);
+        assert!(f.shell.read_with(cx, |s, _| matches!(
+            s.remote.connections.get("mini"),
+            Some(Connection::Connected { .. })
+        )));
+    }
+    #[gpui::test]
+    fn tru274_review_f5_failed_index_does_not_start_handshake(cx: &mut TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let fake = Arc::new(Flaky::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        fake.fail_index.store(true, Ordering::SeqCst);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote
+                .connections
+                .insert("mini".into(), Connection::Unreachable);
+            s.reduce_find(
+                gitterm_core::find::state::Intent::LoadIndex {
+                    machine: Some("mini".into()),
+                    now: std::time::Instant::now(),
+                    force: true,
+                },
+                window,
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            draw(cx);
+            if f.shell.read_with(cx, |s, _| {
+                s.find_state
+                    .borrow()
+                    .index(&Some("mini".into()))
+                    .is_some_and(|i| i.error.is_some())
+                    && !matches!(
+                        s.remote.connections.get("mini"),
+                        Some(Connection::Connecting)
+                    )
+            }) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "index did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fake.attempts.load(Ordering::SeqCst),
+            0,
+            "failed index reads must not retry the handshake"
+        );
+    }
+
+    #[gpui::test]
+    fn tru274_ev359_picker_machine_and_index_load_retry_without_timed_backoff(
+        cx: &mut TestAppContext,
+    ) {
+        let _app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let fake = Arc::new(Flaky::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        f.shell.update(cx, |s, _| {
+            s.set_remote_client(fake.clone());
+            s.remote
+                .connections
+                .insert("mini".into(), Connection::Unreachable);
+            // A known home must not suppress reconnection of an offline Mac.
+            s.remote
+                .homes
+                .borrow_mut()
+                .insert(Some("mini".into()), "/home/fixture".into());
+        });
+        f.shell.update_in(cx, |s, window, cx| {
+            s.open_folder_picker(
+                FolderPickerPurpose::OpenFolder,
+                Some("mini".into()),
+                window,
+                cx,
+            )
+        });
+        settle(&f, 1, &fake, cx);
+        let picker = f
+            .shell
+            .read_with(cx, |s, _| s.folder_picker().unwrap().clone());
+        picker.update_in(cx, |p, window, cx| {
+            p.select_machine(None, window, cx);
+            p.select_machine(Some("mini".into()), window, cx);
+        });
+        settle(&f, 2, &fake, cx);
+        fake.fail.store(false, Ordering::SeqCst);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.load_remote_index(
+                gitterm_core::find::state::IndexStamp {
+                    machine: Some("mini".into()),
+                    generation: 1,
+                },
+                window,
+                cx,
+            )
+        });
+        settle(&f, 3, &fake, cx);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.load_remote_index(
+                gitterm_core::find::state::IndexStamp {
+                    machine: Some("mini".into()),
+                    generation: 2,
+                },
+                window,
+                cx,
+            )
+        });
+        draw(cx);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 3);
     }
 }

@@ -483,6 +483,17 @@ impl Render for GitView {
             .flex_col()
             .gap_2()
             .p_2();
+        if let Some(note) = self.data.local_owner().and_then(|owner| {
+            let owner = owner.read(cx);
+            owner
+                .model
+                .active_sessions
+                .get(&self.workspace)
+                .and_then(|id| owner.model.session_contexts.get(id))
+                .and_then(|tab| tab.follow.note.clone())
+        }) {
+            header = header.child(div().text_color(rgb(p.subtext0)).text_sm().child(note));
+        }
         let status = self.data.status(self.workspace, cx);
         match self.mode {
             Mode::Changes => {

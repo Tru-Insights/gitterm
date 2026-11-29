@@ -43,6 +43,7 @@ pub type Machine = Option<String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FolderPickerOutcome {
+    MachineSelected(Machine),
     Cancel,
     /// "Use this folder": the picker is done; the host acts on `dir`.
     Confirm {
@@ -72,6 +73,7 @@ pub struct PickerFacts {
 const MAX_RECENT_FOLDERS: usize = 8;
 
 pub struct FolderPicker {
+    managed_connection: bool,
     purpose: FolderPickerPurpose,
     facts: PickerFacts,
     remote_id: Machine,
@@ -94,6 +96,25 @@ impl FolderPicker {
         purpose: FolderPickerPurpose,
         remote_id: Machine,
         facts: PickerFacts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(purpose, remote_id, facts, false, window, cx)
+    }
+    pub(crate) fn new_managed(
+        purpose: FolderPickerPurpose,
+        remote_id: Machine,
+        facts: PickerFacts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(purpose, remote_id, facts, true, window, cx)
+    }
+    fn build(
+        purpose: FolderPickerPurpose,
+        remote_id: Machine,
+        facts: PickerFacts,
+        managed_connection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -120,6 +141,7 @@ impl FolderPicker {
                 },
             );
         let mut picker = Self {
+            managed_connection,
             purpose,
             facts,
             remote_id: None,
@@ -196,12 +218,15 @@ impl FolderPicker {
         self.awaiting_home = last.is_none() && home.is_none() && remote_id.is_some();
         if let Some(remote) = remote_id
             .as_deref()
-            .filter(|_| home.is_none())
+            .filter(|_| home.is_none() && !self.managed_connection)
             .and_then(|id| self.remote(id))
         {
             self.learn_home(remote, window, cx);
         }
         self.remote_id = remote_id.clone();
+        if self.managed_connection {
+            cx.emit(FolderPickerOutcome::MachineSelected(remote_id.clone()));
+        }
         // Keep `files` (and its seq) so a listing still in flight for the
         // previous machine is dropped, not applied here.
         self.files.entries.clear();
@@ -426,7 +451,14 @@ fn shown_name(dir: &Path) -> String {
 }
 
 impl Render for FolderPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.awaiting_home
+            && let Some(home) = self.home(&self.remote_id)
+        {
+            self.awaiting_home = false;
+            self.set_path_input(home.clone(), window, cx);
+            self.list(Self::path_for(&self.remote_id, home), false, window, cx);
+        }
         let p = Palette::current(cx);
         let small = UI_FONT_SIZE - 1.;
         let dark = p.base == 0x1e1e2e;

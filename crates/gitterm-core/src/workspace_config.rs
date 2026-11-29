@@ -346,7 +346,15 @@ impl WorkspacesFile {
         target: &WorkspaceTarget,
         edit: DesktopSessionEdit,
     ) -> Result<(), String> {
-        let index = target.index(self)?;
+        self.edit_desktop_sessions_for_session(target, None, edit)
+    }
+    pub fn edit_desktop_sessions_for_session(
+        &mut self,
+        target: &WorkspaceTarget,
+        session_uid: Option<&str>,
+        edit: DesktopSessionEdit,
+    ) -> Result<(), String> {
+        let index = target.index_for_session(self, session_uid)?;
         if !matches!(edit, DesktopSessionEdit::Select(_))
             && self
                 .repos
@@ -726,11 +734,25 @@ impl WorkspaceTarget {
                 == self.legacy_session.as_deref()
     }
     pub fn index<C>(&self, file: &WorkspacesFile<C>) -> Result<usize, String> {
-        let mut matches = file
-            .workspaces
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.active && self.matches(w));
+        self.index_for_session(file, None)
+    }
+
+    /// A mounted tab disambiguates folder workspaces with the same name/root.
+    /// Legacy callers keep the strict name/root ambiguity guard.
+    pub fn index_for_session<C>(
+        &self,
+        file: &WorkspacesFile<C>,
+        session_uid: Option<&str>,
+    ) -> Result<usize, String> {
+        let mut matches = file.workspaces.iter().enumerate().filter(|(_, w)| {
+            w.active
+                && self.matches(w)
+                && session_uid.is_none_or(|uid| {
+                    w.tabs
+                        .iter()
+                        .any(|tab| tab.session_uid.as_deref() == Some(uid))
+                })
+        });
         let index = matches
             .next()
             .map(|(i, _)| i)
@@ -1472,5 +1494,34 @@ mod initial_workspace_tests {
         assert!(tab.tab_kind.is_none() && tab.startup_command.is_none());
         assert!(!fixture.path().join("workspaces.json").exists());
         assert_eq!(initial_workspace(Path::new("/")).name, "Home");
+    }
+}
+
+#[cfg(test)]
+mod workspace_target_tests {
+    use super::*;
+    #[test]
+    fn mounted_folder_target_uses_tab_identity_without_weakening_legacy_ambiguity() {
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
+            {"name":"Folder","abbrev":"FO","dir":"/fixture/repo","color":"blue","tabs":[{"dir":"/fixture/repo","session_uid":"first"}]},
+            {"name":"Folder","abbrev":"FO","dir":"/fixture/repo","color":"green","tabs":[{"dir":"/fixture/repo","session_uid":"second"}]}
+        ]})).unwrap();
+        let legacy = WorkspaceTarget::of(&file.workspaces[0]);
+        assert_eq!(
+            legacy.index(&file).unwrap_err(),
+            "Workspace identity is ambiguous"
+        );
+        assert_eq!(legacy.index_for_session(&file, Some("second")).unwrap(), 1);
+        file.workspaces[0].tabs[0].session_uid = Some("second".into());
+        assert_eq!(
+            legacy.index_for_session(&file, Some("second")).unwrap_err(),
+            "Workspace identity is ambiguous"
+        );
+        assert_eq!(
+            legacy
+                .index_for_session(&file, Some("missing"))
+                .unwrap_err(),
+            "Workspace is no longer open"
+        );
     }
 }

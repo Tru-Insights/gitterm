@@ -1641,8 +1641,7 @@ impl crate::Shell {
                 {
                     // Force the existing connection path to begin a new generation,
                     // so an earlier attempt cannot overwrite the retry's answer.
-                    self.remote.connections.remove(id);
-                    self.connect_remotes(cx);
+                    self.ensure_remote_connection(id, true, cx);
                 } else {
                     self.bar_error(format!("Remote agent config not found for {id}"), cx);
                 }
