@@ -914,6 +914,12 @@ impl gpui::Global for LiveWorkspaces {}
 
 #[derive(Clone)]
 pub(crate) enum LiveWorkspaceAction {
+    LocalFolder {
+        dir: PathBuf,
+        new_workspace: bool,
+        active: Option<gitterm_core::workspace_config::WorkspaceTarget>,
+        session_uid: String,
+    },
     RemoteChatFolder {
         remote_id: String,
         cwd: PathBuf,
@@ -991,18 +997,25 @@ pub(crate) fn save_live_workspace(
         None
     };
     let folder = created.clone();
+    let local_uid = match &action {
+        LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
+        _ => None,
+    };
     let result = store
         .transact_workspaces(move |file| {
             let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
             let target = match &action {
-                LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
+                LiveWorkspaceAction::LocalFolder { .. } | LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
                 LiveWorkspaceAction::Park { key, .. } | LiveWorkspaceAction::Resume { key, .. } | LiveWorkspaceAction::Done(key) | LiveWorkspaceAction::Return { key, .. } => Some(key),
             };
             if let Some(key) = target && file.workspaces.iter().filter(|w| key.matches(w)).count() > 1 {
                 return Err(format!("Several saved workspaces are named {} in {}; this workspace cannot be changed in Live.", key.name, key.dir));
             }
             let mut workspace = match action {
+                LiveWorkspaceAction::LocalFolder { dir, new_workspace, active, session_uid } => {
+                    open_local_folder(file, &dir, new_workspace, active.as_ref(), session_uid)?
+                }
                 LiveWorkspaceAction::RemoteChatFolder { remote_id, cwd, repo_root, running } => {
                     file.open_remote_chat_workspace(&remote_id, &cwd, repo_root.as_deref(), &running)?
                 }
@@ -1164,7 +1177,14 @@ pub(crate) fn save_live_workspace(
             }) {
                 file.workspaces.push(workspace.clone());
             }
-            file.workspaces.sort_by_key(|w| !w.active);
+            if local_uid.is_some() {
+                file.workspaces.sort_by_key(|w| (!w.active, workspace_remote_id(w).is_some() || w.is_legacy_remote()));
+            } else {
+                file.workspaces.sort_by_key(|w| !w.active);
+            }
+            let selected_workspace = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
+                local_uid.as_ref().map_or_else(|| identity.matches(w), |uid| w.tabs.iter().any(|tab| tab.session_uid.as_ref() == Some(uid)))
+            };
             if let Some(ordinal) = returning_at {
                 let index = file.workspaces.iter().position(|w| w.active && identity.matches(w)).expect("returned workspace");
                 let returned = file.workspaces.remove(index);
@@ -1176,7 +1196,7 @@ pub(crate) fn save_live_workspace(
                     .workspaces
                     .iter()
                     .filter(|w| w.active)
-                    .position(|w| active.as_ref().map_or_else(|| identity.matches(w), |selected| selected.matches(w)))
+                    .position(|w| active.as_ref().map_or_else(|| selected_workspace(w), |selected| selected.matches(w)))
                     .unwrap_or_else(|| {
                         previous_active.min(
                             file.workspaces
@@ -1192,7 +1212,7 @@ pub(crate) fn save_live_workspace(
             if let Some(saved) = file
                 .workspaces
                 .iter()
-                .find(|w| identity.matches(w) && w.active == workspace.active)
+                .find(|w| selected_workspace(w) && w.active == workspace.active)
             {
                 workspace = saved.clone();
             }
@@ -1218,6 +1238,175 @@ pub(crate) fn save_live_workspace(
         }
     }
     result
+}
+
+// Iced's FolderSelected/open_local_folder_tab and WorkspaceCreated saved effects.
+fn open_local_folder(
+    file: &mut gitterm_core::workspace_config::WorkspacesFile,
+    dir: &Path,
+    new_workspace: bool,
+    active: Option<&gitterm_core::workspace_config::WorkspaceTarget>,
+    session_uid: String,
+) -> Result<gitterm_core::workspace_config::WorkspaceConfig, String> {
+    use gitterm_core::{settings::WorkspaceColor as C, workspace_config::WorkspaceTabConfig};
+    let local = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
+        matches!(
+            w.location,
+            None | Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. })
+        ) && !w.is_legacy_remote()
+    };
+    let selected = if new_workspace {
+        file.workspaces
+            .iter()
+            .position(|w| !w.active && w.chats.is_empty() && Path::new(&w.dir) == dir)
+    } else {
+        active
+            .and_then(|target| {
+                file.workspaces
+                    .iter()
+                    .position(|w| w.active && local(w) && target.matches(w))
+            })
+            .or_else(|| {
+                file.workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        w.active && local(w) && w.chats.is_empty() && dir.starts_with(&w.dir)
+                    })
+                    .max_by_key(|(_, w)| Path::new(&w.dir).components().count())
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                file.workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        !w.active && local(w) && w.chats.is_empty() && dir.starts_with(&w.dir)
+                    })
+                    .max_by_key(|(_, w)| Path::new(&w.dir).components().count())
+                    .map(|(i, _)| i)
+            })
+    };
+    let open_at = selected.filter(|&index| file.workspaces[index].active && !new_workspace);
+    let mut workspace = if let Some(index) = selected {
+        let mut saved = file.workspaces.remove(index);
+        if !new_workspace && !saved.active && saved.done_at.is_none() {
+            let state = gitterm_core::park::State {
+                open: file
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.active)
+                    .map(|w| gitterm_core::park::OpenWorkspace {
+                        target: gitterm_core::park::Target {
+                            uid: 0,
+                            tabs: vec![],
+                        },
+                        key: gitterm_core::park::Key {
+                            name: w.name.clone(),
+                            dir: w.dir.clone(),
+                        },
+                        running: None,
+                        remote_id: workspace_remote_id(w),
+                        conversations: w
+                            .tabs
+                            .iter()
+                            .filter_map(|tab| tab.chat_session_id.clone())
+                            .collect(),
+                    })
+                    .collect(),
+                closed: vec![],
+            };
+            let gitterm_core::park::Effect::FilteredRestore { indices, .. } =
+                state.reduce(gitterm_core::park::Intent::FilterRestore {
+                    remote_id: None,
+                    tabs: saved
+                        .tabs
+                        .iter()
+                        .map(|tab| tab.session_identity())
+                        .collect(),
+                    active_tab: saved.active_tab,
+                })
+            else {
+                unreachable!("filter restore effect")
+            };
+            saved.tabs = saved
+                .tabs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, tab)| indices.contains(&i).then_some(tab))
+                .collect();
+        }
+        if new_workspace {
+            saved.location = Some(
+                gitterm_core::remote::config::WorkspaceLocationConfig::Local {
+                    root: dir.to_string_lossy().into_owned(),
+                },
+            );
+            saved.remote_session = None;
+            saved.home = Some(saved.dir.clone());
+        }
+        if new_workspace || saved.done_at.is_some() {
+            saved.tabs.clear();
+            saved.bottom_terminals.clear();
+        }
+        saved.active = true;
+        saved.parked = None;
+        saved.done_at = None;
+        saved
+    } else {
+        let colors = [
+            C::Lavender,
+            C::Blue,
+            C::Green,
+            C::Peach,
+            C::Pink,
+            C::Yellow,
+            C::Red,
+            C::Teal,
+        ];
+        let used: Vec<_> = file
+            .workspaces
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| w.color)
+            .collect();
+        let color = colors
+            .iter()
+            .copied()
+            .find(|c| !used.contains(c))
+            .unwrap_or(colors[used.len() % colors.len()]);
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if new_workspace {
+                    "Workspace".into()
+                } else {
+                    dir.to_string_lossy().into_owned()
+                }
+            });
+        let mut workspace = new_work_config(&name, dir, color, Default::default());
+        workspace.run_command = gitterm_core::workspace_config::detect_run_command(dir);
+        workspace
+    };
+    workspace.tabs.push(WorkspaceTabConfig::from_terminal(
+        dir,
+        dir,
+        new_workspace.then_some("claude"),
+        &gitterm_core::session::Target {
+            tab_id: 0,
+            session_uid,
+            task_id: None,
+            task_session_id: None,
+        },
+        None,
+        false,
+    ));
+    workspace.active_tab = Some(workspace.tabs.len() - 1);
+    // Existing open workspaces keep their bar position; newly opened ones append.
+    let at = open_at.unwrap_or_else(|| file.workspaces.iter().filter(|w| w.active).count());
+    file.workspaces.insert(at, workspace.clone());
+    Ok(workspace)
 }
 
 use gitterm_core::workspace_config::new_work_config;
@@ -1851,6 +2040,88 @@ mod review_regressions {
                 .run_command
                 .as_deref(),
             Some("placeholder run")
+        );
+    }
+}
+
+#[cfg(test)]
+mod folder_parity_tests {
+    use super::*;
+    use gitterm_core::{
+        desktop_store::DesktopStore,
+        workspace_config::{WorkspaceTarget, WorkspacesFile},
+    };
+
+    #[test]
+    fn tru274_folder_from_remote_restores_filters_tabs_and_normalizes_machine_order() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("chosen");
+        let child = folder.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        git2::Repository::init(&folder).unwrap();
+        let mut expected: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
+            {"name":"Remote","abbrev":"R","dir":"/srv/fixture","color":"green","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"fixture","root":"/srv/fixture"},"tabs":[]},
+            {"name":"Local","abbrev":"L","dir":root.path().join("other"),"color":"blue","tabs":[{"dir":root.path(),"tab_kind":"agent","chat_session_id":"already-open"}]},
+            {"name":"Closed","abbrev":"CL","dir":folder,"color":"pink","active":false,"parked":{"note":"later","parked_at":"2026-11-29T00:00:00Z"},"env":{"PLACEHOLDER":"retained"},"tabs":[{"dir":folder,"tab_kind":"agent","chat_session_id":"already-open"},{"dir":folder,"session_uid":"retained-terminal"}],"bottom_terminals":[{"dir":folder}]}
+        ]})).unwrap();
+        expected.normalize_repos();
+        std::fs::write(
+            root.path().join("workspaces.json"),
+            serde_json::to_vec_pretty(&expected).unwrap(),
+        )
+        .unwrap();
+        let active = WorkspaceTarget::of(&expected.workspaces[0]);
+        let store = DesktopStore::open(root.path()).unwrap();
+        let opened = save_live_workspace(
+            &store,
+            LiveWorkspaceAction::LocalFolder {
+                dir: child.clone(),
+                new_workspace: false,
+                active: Some(active),
+                session_uid: "new-folder-tab".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(opened.workspace.name, "Closed");
+        assert_eq!(opened.workspace.tabs.len(), 2);
+        assert_eq!(
+            opened.workspace.tabs[0].session_uid.as_deref(),
+            Some("retained-terminal")
+        );
+        assert_eq!(opened.workspace.tabs[1].dir, child.to_string_lossy());
+        assert!(opened.workspace.tabs[1].startup_command.is_none());
+        assert_eq!(opened.workspace.bottom_terminals.len(), 1);
+        assert!(opened.workspace.parked.is_none());
+        let mut restored = expected.workspaces.remove(2);
+        restored.active = true;
+        restored.parked = None;
+        restored.active_tab = Some(1);
+        restored.tabs.remove(0);
+        restored.tabs.push(
+            gitterm_core::workspace_config::WorkspaceTabConfig::from_terminal(
+                &child,
+                &child,
+                None,
+                &gitterm_core::session::Target {
+                    tab_id: 0,
+                    session_uid: "new-folder-tab".into(),
+                    task_id: None,
+                    task_session_id: None,
+                },
+                None,
+                false,
+            ),
+        );
+        expected.workspaces.push(restored);
+        expected
+            .workspaces
+            .sort_by_key(|w| workspace_remote_id(w).is_some());
+        expected.active_workspace = 1;
+        expected.normalize_repos();
+        assert_eq!(
+            std::fs::read(root.path().join("workspaces.json")).unwrap(),
+            serde_json::to_vec_pretty(&expected).unwrap()
         );
     }
 }

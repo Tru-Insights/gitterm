@@ -739,6 +739,7 @@ impl Shell {
     pub(crate) fn pick_folder(
         &mut self,
         prompt: &str,
+        purpose: workspace_sheet::FolderPickerPurpose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -761,7 +762,11 @@ impl Shell {
                 Err(error) => Err(error.into()),
             };
             _ = this.update_in(cx, |this, window, cx| {
-                this.finish_folder_pick(picked, sheet, window, cx)
+                if purpose == workspace_sheet::FolderPickerPurpose::OpenFolder {
+                    this.finish_folder_pick(picked, sheet, window, cx);
+                } else {
+                    this.finish_local_folder_pick(picked, sheet, purpose, window, cx);
+                }
             });
         })
         .detach();
@@ -775,11 +780,31 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_local_folder_pick(
+            picked,
+            sheet,
+            workspace_sheet::FolderPickerPurpose::OpenFolder,
+            window,
+            cx,
+        );
+    }
+    pub(crate) fn finish_local_folder_pick(
+        &mut self,
+        picked: Result<Option<std::path::PathBuf>>,
+        sheet: Option<Entity<workspace_sheet::WorkspaceSheet>>,
+        purpose: workspace_sheet::FolderPickerPurpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = chat::policy::is_live(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = match picked {
                 Ok(Some(path)) => {
                     cx.background_executor()
-                        .spawn(async move { workspace_config::local_folder(&path).map(Some) })
+                        .spawn(async move {
+                            workspace_config::local_folder(&path)
+                                .map(|resolved| Some(if live { path } else { resolved }))
+                        })
                         .await
                 }
                 Ok(None) => Ok(None),
@@ -805,7 +830,11 @@ impl Shell {
                 }
                 let result = result.and_then(|folder| {
                     if let Some(folder) = folder {
-                        this.add_folder(folder, window, cx)?;
+                        if chat::policy::is_live(cx) {
+                            this.use_local_folder(purpose, folder, window, cx);
+                        } else {
+                            this.add_folder(folder, window, cx)?;
+                        }
                     }
                     Ok(())
                 });
@@ -1063,6 +1092,7 @@ impl Shell {
         self.owner.update(cx, |owner, cx| {
             owner.dispatch(Intent::Activate(id), Instant::now(), cx)
         });
+        self.ensure_active_remote_connection(cx);
         self.refresh_saved_facts(cx);
         self.selected_task = self
             .active(cx)
@@ -1396,6 +1426,7 @@ impl Shell {
             return;
         };
         let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
+        let session_uid = saved.tabs.iter().find_map(|tab| tab.session_uid.clone());
         let Some(store) = cx
             .try_global::<workspace_config::LiveWorkspaces>()
             .map(|s| s.0.clone())
@@ -1427,12 +1458,13 @@ impl Shell {
         // Enqueue on the UI turn so a later action cannot overtake this edit.
         let receipt = store.edit_runtime_workspaces(move |file| {
             if !mounted.is_empty() {
-                file.edit_desktop_sessions(
+                file.edit_desktop_sessions_for_session(
                     &target,
+                    session_uid.as_deref(),
                     gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
                 )?;
             }
-            file.edit_desktop_sessions(&target, edit)
+            file.edit_desktop_sessions_for_session(&target, session_uid.as_deref(), edit)
         });
         // Iced add_bottom_terminal also saves the expanded console setting.
         let settings = expand_console
@@ -2423,7 +2455,7 @@ fn adopt_view(
         view.add_title_callback(move |_, cx, title| {
             _ = title_pane.update(cx, |pane, cx| {
                 if pane.session.as_ref() == Some(&title_target) {
-                    pane.terminal_title = Some(title.into());
+                    pane.terminal_title_changed(title, cx);
                     cx.notify();
                 }
             });
@@ -2439,8 +2471,7 @@ fn adopt_view(
         view.add_cwd_callback(move |_, cx, cwd| {
             _ = cwd_pane.update(cx, |pane, cx| {
                 if pane.session.as_ref() == Some(&cwd_target) {
-                    pane.terminal_cwd = Some(cwd.into());
-                    pane.terminal_saved_dir = None;
+                    pane.terminal_directory_changed(cwd, cx);
                     cx.notify();
                 }
             });

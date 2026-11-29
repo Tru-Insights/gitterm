@@ -2372,7 +2372,18 @@ fn spawn_terminal_launch(
                                     .needs_input
                                     .store(title.starts_with('✳'), Ordering::Relaxed);
                             }
-                            launched.title = Some(title);
+                            launched.title = Some(title.clone());
+                        }
+                        if live
+                            && let Some(task_id) = owner
+                                .launched
+                                .get(&session)
+                                .map(|launched| launched.task_id.clone())
+                            && let Err(error) = owner.writable_store().and_then(|store| {
+                                crate::pane::record_terminal_progress(store, &task_id, &title)
+                            })
+                        {
+                            owner.notice = Some(format!("Save terminal progress: {error}"));
                         }
                     });
                 });

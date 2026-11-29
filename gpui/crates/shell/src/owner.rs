@@ -687,6 +687,43 @@ impl WorkspaceOwner {
             client: self.source_client.clone(),
         }))
     }
+    pub(crate) fn terminal_directory_changed(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        session: crate::SessionId,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .model
+            .workspaces
+            .iter()
+            .any(|w| w.id == workspace && w.remote)
+        {
+            return;
+        }
+        let Some(tab) = self.model.session_contexts.get_mut(&session) else {
+            return;
+        };
+        if tab.terminal_dir.as_ref() == Some(&cwd) && tab.cwd == cwd {
+            return;
+        }
+        tab.terminal_dir = Some(cwd.clone());
+        tab.cwd = cwd.clone();
+        tab.repo = cwd;
+        if self.model.active_sessions.get(&workspace) == Some(&session) {
+            let root = tab.panel_root();
+            self.dispatch(
+                Intent::ContextChanged { workspace, root },
+                Instant::now(),
+                cx,
+            );
+        } else {
+            self.model.invalidate_session_status(session);
+        }
+        cx.notify();
+    }
+
     fn complete_context_status(
         &mut self,
         workspace: crate::data::WorkspaceId,
@@ -701,19 +738,84 @@ impl WorkspaceOwner {
             .unwrap_or_default()
             == context
         {
+            if let Some(tab) = self
+                .model
+                .active_sessions
+                .get(&workspace)
+                .and_then(|id| self.model.session_contexts.get_mut(id))
+            {
+                let was_following = tab.follow.panel_root().is_some();
+                if tab.follow.check_removed(std::path::Path::is_dir) && was_following {
+                    let root = tab.panel_root();
+                    if self.model.active() == Some(workspace) {
+                        self.dispatch(
+                            Intent::ContextChanged { workspace, root },
+                            Instant::now(),
+                            cx,
+                        );
+                    } else if let Some(local) =
+                        self.model.workspaces.iter_mut().find(|w| w.id == workspace)
+                    {
+                        local.root = root;
+                        local.checked = false;
+                        local
+                            .status
+                            .reduce(gitterm_core::status::StatusEvent::Reset, Instant::now());
+                        *self.status_contexts.entry(workspace).or_default() += 1;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if snapshot.error.is_none()
+                    && tab.task_root.is_none()
+                    && tab.panel_repo.is_none()
+                    && tab.follow.panel_root().is_none()
+                {
+                    tab.repo = snapshot.repo_path.clone();
+                }
+            }
+            self.model
+                .accept_current_status_root(workspace, &snapshot.repo_path);
             self.dispatch(Intent::Completed(snapshot), Instant::now(), cx);
         }
     }
 
     pub fn dispatch(&mut self, intent: Intent, now: Instant, cx: &mut Context<Self>) {
-        if let Intent::ContextChanged { workspace, .. } = &intent {
-            *self.status_contexts.entry(*workspace).or_default() += 1;
+        let changed_context = match &intent {
+            Intent::ContextChanged { workspace, root } => self
+                .model
+                .workspaces
+                .iter()
+                .find(|w| w.id == *workspace)
+                .filter(|w| w.root != *root)
+                .map(|_| *workspace),
+            Intent::SelectSession {
+                workspace,
+                session,
+                root,
+            } => (self.model.active_sessions.get(workspace) != Some(session)
+                || self
+                    .model
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == *workspace && w.root != *root))
+            .then_some(*workspace),
+            _ => None,
+        };
+        if let Some(workspace) = changed_context {
+            *self.status_contexts.entry(workspace).or_default() += 1;
         }
         let completed = match &intent {
             Intent::Completed(snapshot) => Some(crate::data::WorkspaceId(snapshot.tab_id as u64)),
             _ => None,
         };
-        let refresh_files = matches!(intent, Intent::SelectIndex(_) | Intent::Activate(_));
+        let refresh_files = matches!(
+            intent,
+            Intent::SelectIndex(_)
+                | Intent::Activate(_)
+                | Intent::ContextChanged { .. }
+                | Intent::SelectSession { .. }
+        );
         for command in self.model.dispatch(intent, now) {
             if let Command::Status { owner, command } = command
                 && let Some(executor) = &self.executor
@@ -811,11 +913,24 @@ impl WorkspaceOwner {
                 .iter()
                 .find(|w| Some(w.id) == self.model.active())
         {
-            let request = self
-                .files
-                .entry(workspace.id)
-                .or_default()
-                .refresh(workspace.id, workspace.folder.clone());
+            let request = self.files.entry(workspace.id).or_default().refresh(
+                workspace.id,
+                self.model
+                    .active_sessions
+                    .get(&workspace.id)
+                    .and_then(|id| self.model.session_contexts.get(id))
+                    .map(|tab| {
+                        if tab.follow.panel_root().is_some()
+                            || tab.task_root.is_some()
+                            || tab.panel_repo.is_some()
+                        {
+                            tab.panel_root()
+                        } else {
+                            tab.cwd.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| workspace.folder.clone()),
+            );
             self.run_file_job(request, cx);
         }
         cx.notify();
@@ -1005,7 +1120,7 @@ impl WorkspaceOwner {
     ) -> anyhow::Result<crate::data::WorkspaceId> {
         anyhow::ensure!(
             self.iced_catalog().is_none(),
-            "Workspaces come from Iced; add work in Iced GitTerm"
+            "Live folders must be saved through the Live workspace store"
         );
         let mut folders = self.model.folders();
         if !folders.contains(&folder) {
@@ -1079,6 +1194,23 @@ impl WorkspaceOwner {
         claims_new_chats: bool,
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
+        self.publish_workspace_inner(saved, claims_new_chats, false, cx)
+    }
+    pub(crate) fn publish_folder_workspace(
+        &mut self,
+        saved: crate::workspace_config::LiveWorkspaceSaved,
+        new_workspace: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::WorkspaceId> {
+        self.publish_workspace_inner(saved, false, new_workspace, cx)
+    }
+    fn publish_workspace_inner(
+        &mut self,
+        saved: crate::workspace_config::LiveWorkspaceSaved,
+        claims_new_chats: bool,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::WorkspaceId> {
         let catalog = self
             .store
             .as_mut()
@@ -1090,7 +1222,8 @@ impl WorkspaceOwner {
             .workspaces
             .iter()
             .position(|w| {
-                w.name == workspace.name
+                !append
+                    && w.name == workspace.name
                     && w.dir == workspace.dir
                     && w.location == workspace.location
                     && w.remote_session.as_ref().map(|s| &s.session_name)
@@ -1200,6 +1333,154 @@ mod task_panel_status_tests {
                 o.model.workspaces[0].root,
                 PathBuf::from("/tmp/placeholder-other")
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gitterm_core::worktree_follow::{ActiveWorktree, FollowDecision};
+
+    #[gpui::test]
+    fn tru274_row93_removed_follow_discards_status_and_returns_to_root(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let linked = temp.path().join("worker");
+        let repo = git2::Repository::init(&root).unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .unwrap();
+        let commit = repo.find_commit(oid).unwrap();
+        let reference = repo
+            .branch("worker", &commit, false)
+            .unwrap()
+            .into_reference();
+        repo.worktree(
+            "worker",
+            &linked,
+            Some(git2::WorktreeAddOptions::new().reference(Some(&reference))),
+        )
+        .unwrap();
+        let session = crate::SessionId(41);
+        let mut model = WorkspaceStatus::default();
+        let workspace = model.add(root.clone(), Instant::now());
+        let mut follow = gitterm_core::worktree_follow::WorktreeFollow::default();
+        follow.apply(
+            FollowDecision::Follow(ActiveWorktree {
+                path: linked.clone(),
+                branch: Some("worker".into()),
+            }),
+            Some("worker".into()),
+        );
+        model.active_sessions.insert(workspace, session);
+        model.session_contexts.insert(
+            session,
+            crate::data::SessionContext {
+                cwd: root.clone(),
+                terminal_dir: Some(root.clone()),
+                repo: root.clone(),
+                task_root: None,
+                task_context: false,
+                panel_repo: None,
+                follow,
+                observed_events: 0,
+                follow_listing: false,
+                follow_pending: vec![],
+            },
+        );
+        let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));
+        owner.update(cx, |o, cx| {
+            o.dispatch(Intent::Activate(workspace), Instant::now(), cx);
+            o.dispatch(
+                Intent::ContextChanged {
+                    workspace,
+                    root: linked.clone(),
+                },
+                Instant::now(),
+                cx,
+            )
+        });
+        std::fs::remove_dir_all(&linked).unwrap();
+        let stale = gitterm_core::status::GitStatusSnapshot {
+            tab_id: workspace.0 as usize,
+            repo_path: linked,
+            repo_name: "worker".into(),
+            branch_name: "worker".into(),
+            is_git_repo: true,
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![],
+            error: Some("removed".into()),
+        };
+        owner.update(cx, |o, cx| {
+            o.complete_context_status(workspace, 1, stale, cx);
+            assert_eq!(o.model.workspaces[0].root, root);
+            assert!(!o.model.workspaces[0].checked);
+            assert_eq!(
+                o.model.session_contexts[&session].follow.note.as_deref(),
+                Some("worktree worker is gone; back to the workspace root")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn tru274_row41_previous_session_completion_cannot_replace_current_poll(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let mut model = WorkspaceStatus::default();
+        let workspace = model.add(temp.path().into(), Instant::now());
+        let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));
+        owner.update(cx, |o, cx| {
+            o.dispatch(
+                Intent::SelectSession {
+                    workspace,
+                    session: crate::SessionId(41),
+                    root: temp.path().into(),
+                },
+                Instant::now(),
+                cx,
+            );
+            let previous = o
+                .status_contexts
+                .get(&workspace)
+                .copied()
+                .unwrap_or_default();
+            o.dispatch(
+                Intent::SelectSession {
+                    workspace,
+                    session: crate::SessionId(42),
+                    root: temp.path().into(),
+                },
+                Instant::now(),
+                cx,
+            );
+            let snapshot = || gitterm_core::status::GitStatusSnapshot {
+                tab_id: workspace.0 as usize,
+                repo_path: temp.path().into(),
+                repo_name: "fixture".into(),
+                branch_name: "fixture".into(),
+                is_git_repo: true,
+                staged: vec![],
+                unstaged: vec![],
+                untracked: vec![],
+                error: None,
+            };
+            o.complete_context_status(workspace, previous, snapshot(), cx);
+            assert!(
+                !o.model.workspaces[0].checked,
+                "a previous session's result must be discarded"
+            );
+            let current = o.status_contexts[&workspace];
+            o.complete_context_status(workspace, current, snapshot(), cx);
+            assert!(o.model.workspaces[0].checked);
         });
     }
 }

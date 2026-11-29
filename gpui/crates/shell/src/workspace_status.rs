@@ -185,6 +185,21 @@ impl WorkspaceStatus {
                 .collect(),
         }
     }
+    // The owner has matched the job's context generation. A current cd may
+    // legitimately rediscover a toplevel visited by an earlier tab/context.
+    pub(crate) fn accept_current_status_root(
+        &mut self,
+        workspace: WorkspaceId,
+        root: &std::path::Path,
+    ) {
+        if let Some(roots) = self.context_roots.get_mut(&workspace) {
+            roots.remove(root);
+        }
+    }
+    pub(crate) fn invalidate_session_status(&mut self, session: crate::data::SessionId) {
+        self.session_status.remove(&session);
+    }
+
     pub fn dispatch(&mut self, intent: Intent, now: Instant) -> Vec<Command> {
         match intent {
             Intent::SelectIndex(_) | Intent::Activate(_) => {

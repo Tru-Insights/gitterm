@@ -3151,7 +3151,7 @@ impl crate::Shell {
                         shell.open_connect_form(window, cx);
                         return;
                     }
-                    FolderPickerOutcome::Cancel => {}
+                    FolderPickerOutcome::MachineSelected(_) | FolderPickerOutcome::Cancel => {}
                 }
                 shell.remote.picker = None;
                 shell.focus.focus(window, cx);
