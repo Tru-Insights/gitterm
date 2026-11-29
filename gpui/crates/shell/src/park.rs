@@ -330,6 +330,16 @@ impl Shell {
                     .iter_mut()
                     .find(|state| state.runtime_uid == target.uid)
                     .unwrap();
+                if let Some(work) = cx.try_global::<crate::work_background::LiveWork>()
+                    && let Some(saved) = self.owner.read(cx).iced_workspace(state.workspace.id)
+                {
+                    work.parked(
+                        saved,
+                        self.owner.read(cx).iced_catalog().is_some_and(|c| {
+                            c.claims.contains(&(state.workspace.id.0 as usize - 1))
+                        }),
+                    );
+                }
                 // Live has just promoted this inventory into the shared DTOs.
                 // Retaining its preview copy would restore each terminal twice.
                 if cx
@@ -345,7 +355,9 @@ impl Shell {
                         {
                             let view = view.clone();
                             let target = view.read(cx).target();
-                            view.update(cx, |view, cx| view.close(cx));
+                            if !view.update(cx, |view, cx| view.stop_runtime(cx)) {
+                                return;
+                            }
                             self.owner.update(cx, |owner, _| {
                                 owner.chats.remove(&target.session_uid);
                             });

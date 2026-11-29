@@ -1009,3 +1009,6 @@ mod tests {
         cx.run_until_parked();
     }
 }
+
+#[cfg(test)]
+mod publication_tests;

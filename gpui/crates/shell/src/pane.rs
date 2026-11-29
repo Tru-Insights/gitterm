@@ -73,8 +73,43 @@ pub struct Pane {
     _release: Subscription,
 }
 impl Pane {
+    pub(crate) fn terminal_title_changed(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.terminal_title = Some(title.into());
+        if let Some(cwd) = title_directory(title, dirs::home_dir().as_deref()) {
+            self.terminal_directory_changed(&cwd, cx);
+        }
+    }
+
+    pub(crate) fn terminal_directory_changed(
+        &mut self,
+        cwd: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_cwd = Some(cwd.into());
+        self.terminal_saved_dir = None;
+        if let Some(owner) = self.data.local_owner()
+            && let Some(session) = self
+                .id
+                .strip_prefix("session-")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map(crate::SessionId)
+        {
+            owner.update(cx, |owner, cx| {
+                owner.terminal_directory_changed(self.workspace, session, cwd.into(), cx)
+            });
+        }
+    }
+
     pub(crate) fn workspace_dir(&self, cx: &App) -> Option<std::path::PathBuf> {
-        self.data.terminal_cwd(self.workspace, cx)
+        self.data
+            .local_owner()
+            .and_then(|owner| {
+                owner
+                    .read(cx)
+                    .iced_workspace(self.workspace)
+                    .map(|saved| saved.dir.clone().into())
+            })
+            .or_else(|| self.data.terminal_cwd(self.workspace, cx))
     }
     pub fn new(
         id: String,
@@ -184,7 +219,7 @@ impl Pane {
                                     if pane.session != title_target {
                                         return;
                                     }
-                                    pane.terminal_title = Some(title.to_string());
+                                    pane.terminal_title_changed(title, cx);
                                     cx.notify();
                                 });
                             })
@@ -202,8 +237,7 @@ impl Pane {
                                     if pane.session != cwd_target {
                                         return;
                                     }
-                                    pane.terminal_cwd = Some(cwd.to_path_buf());
-                                    pane.terminal_saved_dir = None;
+                                    pane.terminal_directory_changed(cwd, cx);
                                     cx.notify();
                                 });
                             })
@@ -541,4 +575,72 @@ impl crate::Shell {
             ),
         )
     }
+}
+
+// Iced's TabState::extract_dir_from_title: only existing absolute/home paths.
+fn title_directory(title: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let try_path = |s: &str| {
+        let s = s.trim();
+        let path = if s == "~" {
+            home?.to_path_buf()
+        } else if let Some(rest) = s.strip_prefix("~/") {
+            home?.join(rest)
+        } else if s.starts_with('/') {
+            s.into()
+        } else {
+            return None;
+        };
+        path.is_dir().then_some(path)
+    };
+    if let Some((start, _)) = title.split_once(" (")
+        && let Some(path) = try_path(start)
+    {
+        return Some(path);
+    }
+    if let Some(path) = try_path(title) {
+        return Some(path);
+    }
+    for sep in ['—', ':'] {
+        for part in title.split(sep) {
+            let part = part.split_once(" (").map_or(part, |(start, _)| start);
+            if let Some(path) = try_path(part) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn record_terminal_progress(
+    store: &mut gitterm_core::tasks::TaskStore,
+    task_id: &str,
+    title: &str,
+) -> Result<(), String> {
+    let line = gitterm_core::attention_notifications::strip_title_status_glyphs(title);
+    if line.is_empty() || line.starts_with('/') || line.starts_with('~') {
+        return Ok(());
+    }
+    let Some(line) = line
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+    else {
+        return Ok(());
+    };
+    let line = if line.chars().count() > 120 {
+        format!("{}…", line.chars().take(120).collect::<String>().trim_end())
+    } else {
+        line.into()
+    };
+    let mut progress = store
+        .get(task_id)
+        .ok_or_else(|| format!("Task {task_id} is no longer saved"))?
+        .progress
+        .clone()
+        .unwrap_or_default();
+    progress.last_update_line = Some(line);
+    store
+        .update_progress(task_id, progress, None, &chrono::Utc::now().to_rfc3339())
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }

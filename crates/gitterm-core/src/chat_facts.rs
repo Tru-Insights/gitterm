@@ -1020,6 +1020,14 @@ fn root_of(
     root
 }
 
+// Runtime facade for the unchanged Iced worker-PR scanner.
+#[cfg(feature = "runtime")]
+pub(crate) use crate::work::pr_created::created_prs;
+#[cfg(feature = "runtime")]
+pub use crate::work::pr_created::is_gh_pr_create;
+#[cfg(feature = "runtime")]
+pub use runtime::{record_worker_prs, tool_result_text, write_facts};
+
 #[cfg(test)]
 mod tests {
     use super::*;

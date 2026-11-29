@@ -471,11 +471,10 @@ fn finding_f5_recoverable_error_and_exit_before_turn(cx: &mut gpui::TestAppConte
     cx.run_until_parked();
     pane.update(cx, |pane, cx| {
         assert!(
-            pane.resume_error
-                .as_deref()
-                .unwrap()
-                .contains("before the turn started")
+            pane.resume_error.is_none(),
+            "An exited Claude can resume on the next send"
         );
+        assert!(!pane.awaiting_resume);
         assert!(pane.controller.runtime.is_none());
         pane.fresh_chat(cx);
         assert!(pane.resume_error.is_none());

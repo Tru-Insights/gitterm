@@ -514,3 +514,309 @@ fn tru274_f7_failed_inventory_save_is_retried_by_drain(cx: &mut TestAppContext) 
     golive19_stop(&shell, cx);
     host.update(cx, |host, cx| host.quit(cx));
 }
+
+fn tru274_open_folder_case(name: &str, picker: bool, cx: &mut TestAppContext) {
+    if child(name) { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    let folder = git.repo.join("chosen folder");
+    std::fs::create_dir(&folder).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    if picker {
+        shell.update_in(cx, |s, window, cx| s.open_folder_picker(crate::workspace_sheet::FolderPickerPurpose::OpenFolder, None, window, cx));
+        let view = shell.read_with(cx, |s, _| s.folder_picker().unwrap().clone());
+        view.update_in(cx, |p, window, cx| p.navigate(gitterm_core::remote::source::SourcePath::Local(folder.clone()), window, cx));
+        wait_until(cx, |cx| view.read_with(cx, |p, _| !p.files().loading && p.files().error.is_none()));
+        view.update(cx, |p, cx| p.confirm(cx));
+    } else {
+        // The native-dialog result handler, with a synthetic chosen path.
+        shell.update_in(cx, |s, window, cx| s.finish_folder_pick(Ok(Some(folder.clone())), None, window, cx));
+    }
+    wait_until(cx, |cx| shell.read_with(cx, |s, cx| {
+        let owner = s.owner.read(cx);
+        assert!(owner.error.is_none(), "{:?}", owner.error);
+        owner.iced_workspace(crate::WorkspaceId(1)).unwrap().tabs.len() == 3
+    }));
+    tru274_wait(&shell, cx);
+    let tab = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId(1)).unwrap().tabs[2].clone());
+    assert_eq!(tab.dir, folder.to_string_lossy());
+    assert_eq!(tab.startup_command, None);
+    assert_eq!(tab.repo_dir.as_deref(), Some(folder.to_str().unwrap()));
+    expected.workspaces.sort_by_key(|w| !w.active);
+    expected.workspaces[0].tabs.push(tab);
+    expected.workspaces[0].active_tab = Some(2);
+    tru274_assert_iced_bytes(&fixture, &expected);
+    assert_eq!(shell.read_with(cx, |s, _| s.workspaces.len()), 2);
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}
+
+#[gpui::test]
+fn tru274_ev12_local_folder_matches_iced_saved_bytes(cx: &mut TestAppContext) {
+    tru274_open_folder_case("tru274_ev12_local_folder_matches_iced_saved_bytes", false, cx);
+}
+#[gpui::test]
+fn tru274_ev136_confirm_opens_local_terminal(cx: &mut TestAppContext) {
+    tru274_open_folder_case("tru274_ev136_confirm_opens_local_terminal", true, cx);
+}
+#[gpui::test]
+fn tru274_ev139_native_chosen_opens_local_terminal(cx: &mut TestAppContext) {
+    tru274_open_folder_case("tru274_ev139_native_chosen_opens_local_terminal", false, cx);
+}
+
+#[gpui::test]
+fn tru274_ev128_workspace_created_restores_folder_settings_and_claude(cx: &mut TestAppContext) {
+    if child("tru274_ev128_workspace_created_restores_folder_settings_and_claude") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    // A closed folder owns no chats. Creating from it restores settings but
+    // starts one fresh claude terminal, as WorkspaceCreated does in Iced.
+    let mut restored = expected.workspaces.remove(1);
+    restored.tabs.clear();
+    restored.bottom_terminals.clear();
+    restored.active = true;
+    restored.active_tab = Some(0);
+    restored.location = Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root: restored.dir.clone() });
+    // Live keeps unknown DTO fields while applying Iced's known settings.
+    let (host, _) = golive19_start(&fixture, cx);
+    let specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    shell.update_in(cx, |s, window, cx| s.open_folder_picker(crate::workspace_sheet::FolderPickerPurpose::NewWorkspace, None, window, cx));
+    let picker = shell.read_with(cx, |s, _| s.folder_picker().unwrap().clone());
+    picker.update_in(cx, |p, window, cx| p.navigate(gitterm_core::remote::source::SourcePath::Local(git.repo.clone()), window, cx));
+    wait_until(cx, |cx| picker.read_with(cx, |p, _| !p.files().loading && p.files().error.is_none()));
+    picker.update(cx, |p, cx| p.confirm(cx));
+    wait_until(cx, |cx| shell.read_with(cx, |s, cx| {
+        let owner = s.owner.read(cx);
+        assert!(owner.error.is_none(), "{:?}", owner.error);
+        owner.iced_catalog().unwrap().workspaces.len() == 3
+    }));
+    tru274_wait(&shell, cx);
+    let saved = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId(3)).unwrap().clone());
+    assert_eq!(saved.name, "Closed");
+    assert_eq!(saved.tabs.len(), 1);
+    assert_eq!(saved.tabs[0].startup_command.as_deref(), Some("claude"));
+    assert!(saved.chats.is_empty());
+    assert!(specs.borrow().iter().any(|spec| spec.env.get("GITTERM_STARTUP_CMD").is_some_and(|command| command.contains("claude"))));
+    restored.tabs = saved.tabs.clone();
+    expected.workspaces.push(restored);
+    expected.active_workspace = 2;
+    expected.normalize_repos();
+    tru274_assert_iced_bytes(&fixture, &expected);
+    // Iced allows another folder workspace at the same path/name. Its fresh
+    // tab must select the new record rather than the older matching folder.
+    let duplicate = git.repo.join("duplicate");
+    std::fs::create_dir(&duplicate).unwrap();
+    for count in [4, 5] {
+        shell.update_in(cx, |s, window, cx| s.open_folder_picker(crate::workspace_sheet::FolderPickerPurpose::NewWorkspace, None, window, cx));
+        let picker = shell.read_with(cx, |s, _| s.folder_picker().unwrap().clone());
+        picker.update_in(cx, |p, window, cx| p.navigate(gitterm_core::remote::source::SourcePath::Local(duplicate.clone()), window, cx));
+        wait_until(cx, |cx| picker.read_with(cx, |p, _| !p.files().loading && p.files().error.is_none()));
+        picker.update(cx, |p, cx| p.confirm(cx));
+        wait_until(cx, |cx| shell.read_with(cx, |s, cx| s.owner.read(cx).iced_catalog().unwrap().workspaces.len() == count));
+        tru274_wait(&shell, cx);
+        assert_eq!(shell.read_with(cx, |s, cx| s.active_workspace(cx)), Some(crate::WorkspaceId(count as u64)));
+    }
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}
+
+fn tru274_terminal_title(
+    terminal: &Entity<gitterm_terminal::TerminalView>,
+    title: &str,
+    cx: &mut gpui::VisualTestContext,
+) {
+    terminal.read_with(cx, |v, _| assert!(v.write_input_bytes(format!("\x1b]2;{title}\x07\n").as_bytes())));
+    // An inert cat PTY echoes OSC bytes. Drain the real terminal event adapter.
+    for _ in 0..20 {
+        cx.run_until_parked();
+        cx.update(|window, cx| terminal.update(cx, |v, cx| v.process_events(window, cx)));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppContext) {
+    if child("tru274_row41_terminal_cd_moves_files_git_and_resets_polling") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    tru274_document(&fixture, &git.repo);
+    let other = fixture.iced.parent().unwrap().join("other-repo");
+    git2::Repository::init(&other).unwrap();
+    let cwd = other.join("nested");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("visible.txt"), "fixture").unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    let (owner, session, terminal) = shell.read_with(cx, |s, cx| {
+        let session = s.active(cx).active_session.unwrap();
+        let pane = s.active(cx).panes[&crate::session_pane_id(session)].read(cx);
+        let crate::pane::PaneContent::Terminal(terminal) = &pane.content else { panic!("terminal mounted") };
+        (s.owner.clone(), session, terminal.clone())
+    });
+    tru274_terminal_title(&terminal, &format!("{} (shell)", cwd.display()), cx);
+    wait_until(cx, |cx| owner.read_with(cx, |o, _| o.model.session_contexts[&session].cwd == cwd && o.model.workspaces[0].checked));
+    owner.read_with(cx, |o, _| {
+        assert_eq!(o.model.session_contexts[&session].terminal_dir.as_ref(), Some(&cwd));
+        assert_eq!(o.model.workspaces[0].root, other);
+        assert!(o.model.workspaces[0].status.is_git_repo);
+        assert_eq!(o.files[&crate::WorkspaceId(1)].root, cwd);
+    });
+    // A duplicate title must not reset an already completed poll.
+    tru274_terminal_title(&terminal, &cwd.to_string_lossy(), cx);
+    assert!(owner.read_with(cx, |o, _| o.model.workspaces[0].checked));
+    let nested = git.repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for destination in [&git.repo, &nested, &cwd] {
+        tru274_terminal_title(&terminal, &destination.to_string_lossy(), cx);
+        wait_until(cx, |cx| owner.read_with(cx, |o, _| {
+            o.model.workspaces[0].checked && o.model.session_contexts[&session].cwd == *destination
+        }));
+        owner.read_with(cx, |o, _| {
+            let expected = if destination.starts_with(&git.repo) { &git.repo } else { &other };
+            assert_eq!(&o.model.workspaces[0].root, expected);
+            assert_eq!(&o.files[&crate::WorkspaceId(1)].root, destination);
+        });
+    }
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}
+
+#[gpui::test]
+fn tru274_ev5_worker_change_title_records_progress_line(cx: &mut TestAppContext) {
+    if child("tru274_ev5_worker_change_title_records_progress_line") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, false);
+    let (host, sender) = start(&fixture, cx);
+    host.update(cx, |host, _| {
+        host.pause_live_worker_tick();
+        host.terminal_spec_hook = Some(Box::new(|spec| {
+            spec.program = "/bin/sh".into();
+            spec.args = vec!["-c".into(), "exec /bin/cat".into()];
+        }));
+    });
+    let created = create(cx, &sender, &git.repo);
+    let task_id = created["task_id"].as_str().unwrap();
+    let launched = launch_live(cx, &sender, task_id, "Codex").unwrap();
+    let session = launched["session_id"].as_str().unwrap();
+    let terminal = host.update(cx, |host, _| host.take_terminal(session)).unwrap();
+    let (_, cx) = cx.add_window_view(|window, cx| gpui_component::Root::new(terminal.clone(), window, cx));
+    let title = format!("◑ {}", "é".repeat(130));
+    tru274_terminal_title(&terminal, &title, cx);
+    let line = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
+    assert_eq!(line.as_deref(), Some(format!("{}…", "é".repeat(120)).as_str()));
+    tru274_terminal_title(&terminal, "/tmp/placeholder-shell", cx);
+    let after = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
+    assert_eq!(after, line, "a shell cwd is not worker progress");
+    host.update(cx, |h, _| h.shutdown());
+}
+
+#[gpui::test]
+fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut TestAppContext) {
+    if child("tru274_review_f3_open_folder_targets_second_identical_workspace") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    expected.workspaces.retain(|w| w.active);
+    expected.workspaces[1].name = expected.workspaces[0].name.clone();
+    expected.active_workspace = 1;
+    std::fs::write(fixture.iced.join("workspaces.json"), serde_json::to_vec_pretty(&expected).unwrap()).unwrap();
+    let folder = git.repo.join("chosen");
+    std::fs::create_dir(&folder).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    // Both duplicates have live panes before publication; preserve the first one's entities.
+    shell.update_in(cx, |s, window, cx| {
+        s.select_workspace_id(crate::WorkspaceId(1), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId(1), window, cx);
+        s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId(2), window, cx);
+    });
+    let first_live = shell.read_with(cx, |s, cx| {
+        let state = s.workspace(crate::WorkspaceId(1));
+        assert!(!state.panes.is_empty());
+        (state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(),
+         state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(),
+         state.active_session)
+    });
+    shell.update_in(cx, |s, window, cx| s.use_local_folder(crate::workspace_sheet::FolderPickerPurpose::OpenFolder, folder.clone(), window, cx));
+    tru274_wait(&shell, cx);
+    let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+    assert_eq!(saved.workspaces[0].tabs.len(), 2, "the first duplicate must remain untouched");
+    assert_eq!(saved.workspaces[1].tabs.len(), 3);
+    assert_eq!(saved.active_workspace, 1);
+    shell.read_with(cx, |s, cx| {
+        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId(2)));
+        let state = s.workspace(crate::WorkspaceId(1));
+        assert_eq!(state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(), first_live.0);
+        assert_eq!(state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(), first_live.1);
+        assert_eq!(state.active_session, first_live.2);
+        let catalog = s.owner.read(cx).iced_catalog().unwrap();
+        assert_eq!(catalog.active, saved.active_workspace);
+        assert_eq!(serde_json::to_value(&catalog.workspaces).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
+        assert_eq!(serde_json::to_value(&catalog.closed).unwrap(), serde_json::json!([]));
+        assert_eq!(serde_json::to_value(&catalog.repos).unwrap(), serde_json::to_value(&saved.repos).unwrap());
+    });
+    expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
+    expected.workspaces[1].active_tab = Some(2);
+    tru274_assert_iced_bytes(&fixture, &expected);
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}
+
+#[gpui::test]
+fn tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes(cx: &mut TestAppContext) {
+    if child("tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    expected.workspaces.retain(|w| w.active);
+    let env = std::collections::HashMap::from([("PLACEHOLDER".to_string(), "fixture".to_string())]);
+    for workspace in &mut expected.workspaces {
+        workspace.env = env.clone();
+        workspace.run_command = Some("fixture-run --custom".into());
+    }
+    expected.repos[0].env = env.clone();
+    expected.repos[0].run_command = Some("fixture-run --custom".into());
+    // Exercise the legacy input too: Iced normalizes it before opening repos.
+    let mut input = expected.clone();
+    input.repos.clear();
+    for workspace in &mut input.workspaces {
+        workspace.repos.clear();
+        workspace.home = None;
+    }
+    std::fs::write(fixture.iced.join("workspaces.json"), serde_json::to_vec_pretty(&input).unwrap()).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    shell.update_in(cx, |s, window, cx| s.use_local_folder(crate::workspace_sheet::FolderPickerPurpose::NewWorkspace, git.repo.clone(), window, cx));
+    tru274_wait(&shell, cx);
+    let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+    // WorkspaceCreated -> RepoRegistry::attach keeps the existing home repo;
+    // workspace_config writes the effective env and shared run command.
+    let mut created = gitterm_core::workspace_config::new_work_config(git.repo.file_name().unwrap().to_str().unwrap(), &git.repo, gitterm_core::settings::WorkspaceColor::Lavender, Default::default());
+    created.env = env;
+    created.run_command = Some("fixture-run --custom".into());
+    created.tabs = saved.workspaces[2].tabs.clone();
+    expected.workspaces.push(created);
+    expected.active_workspace = 2;
+    expected.normalize_repos();
+    tru274_assert_iced_bytes(&fixture, &expected);
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}

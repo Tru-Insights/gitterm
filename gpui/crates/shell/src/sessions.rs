@@ -1035,7 +1035,14 @@ impl crate::Shell {
                     if state.panes.get(&crate::session_pane_id(id)) != Some(&pane) {
                         continue;
                     }
+                    let current = match &pane.read(cx).content {
+                        crate::pane::PaneContent::PreviewChat(chat) => {
+                            chat.read(cx).chat_session_id()
+                        }
+                        _ => pane.read(cx).chat_session_id.clone(),
+                    };
                     if let Some(session) = state.sessions.iter_mut().find(|s| s.id == id)
+                        && current.as_deref() == Some(&conversation)
                         && session.title == previous
                     {
                         session.title = title.clone();
@@ -1748,6 +1755,7 @@ pub(crate) struct IndexedResume {
 }
 
 pub(crate) enum WorkspaceCompletion {
+    LocalFolder { new_workspace: bool },
     ResumeChat(Box<IndexedResume>),
     Park(gitterm_core::park::Effect),
     Open { created: bool },
@@ -1764,6 +1772,47 @@ impl crate::Shell {
 }
 
 impl crate::Shell {
+    pub(crate) fn use_local_folder(
+        &mut self,
+        purpose: crate::workspace_sheet::FolderPickerPurpose,
+        dir: std::path::PathBuf,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let active = self.active_workspace(cx).and_then(|id| {
+            self.owner.read(cx).iced_workspace(id).map(|saved| {
+                let uid = self.workspace(id).active_session.and_then(|session| {
+                    self.workspace(id)
+                        .panes
+                        .get(&crate::session_pane_id(session))
+                        .and_then(|pane| {
+                            pane.read(cx)
+                                .session
+                                .as_ref()
+                                .map(|target| target.session_uid.clone())
+                        })
+                });
+                (
+                    gitterm_core::workspace_config::WorkspaceTarget::of(saved),
+                    uid,
+                )
+            })
+        });
+        self.change_live_workspace(
+            crate::workspace_config::LiveWorkspaceAction::LocalFolder {
+                dir,
+                new_workspace: purpose == crate::workspace_sheet::FolderPickerPurpose::NewWorkspace,
+                active,
+                session_uid: fresh_target().session_uid,
+            },
+            WorkspaceCompletion::LocalFolder {
+                new_workspace: purpose == crate::workspace_sheet::FolderPickerPurpose::NewWorkspace,
+            },
+            window,
+            cx,
+        );
+    }
+
     pub(crate) fn change_live_workspace(
         &mut self,
         action: crate::workspace_config::LiveWorkspaceAction,
@@ -1782,8 +1831,17 @@ impl crate::Shell {
         }
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
+        let folder_session = match &action {
+            crate::workspace_config::LiveWorkspaceAction::LocalFolder {
+                new_workspace: false,
+                active: Some((_, uid)),
+                ..
+            } => uid.clone(),
+            _ => None,
+        };
         let selected = match &completion {
             WorkspaceCompletion::Open { .. }
+            | WorkspaceCompletion::LocalFolder { .. }
             | WorkspaceCompletion::ResumeChat(_)
             | WorkspaceCompletion::Park(gitterm_core::park::Effect::Return {
                 activate: true,
@@ -1823,10 +1881,21 @@ impl crate::Shell {
                         });
                     }
                     Ok(saved) => {
+                        shell.cleanup_done_snapshots(&saved, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {
-                            owner.publish_workspace(saved, claims_new_chats, cx)
+                            if let WorkspaceCompletion::LocalFolder { new_workspace } = &completion
+                            {
+                                owner.publish_folder_workspace(
+                                    saved,
+                                    *new_workspace,
+                                    folder_session.as_deref(),
+                                    cx,
+                                )
+                            } else {
+                                owner.publish_workspace(saved, claims_new_chats, cx)
+                            }
                         });
                         match completion {
                             WorkspaceCompletion::Park(effect) => {
@@ -1845,11 +1914,14 @@ impl crate::Shell {
                                 }
                             }
                             completion @ (WorkspaceCompletion::Open { .. }
+                            | WorkspaceCompletion::LocalFolder { .. }
                             | WorkspaceCompletion::ResumeChat(_)) => {
                                 let created = matches!(
                                     completion,
                                     WorkspaceCompletion::Open { created: true }
                                 );
+                                let local_folder =
+                                    matches!(completion, WorkspaceCompletion::LocalFolder { .. });
                                 let resume = match completion {
                                     WorkspaceCompletion::ResumeChat(request) => Some(request),
                                     _ => None,
@@ -1890,6 +1962,9 @@ impl crate::Shell {
                                         cx.notify();
                                     });
                                     return;
+                                }
+                                if local_folder {
+                                    shell.reconcile_stopped_workspace(id, window, cx);
                                 }
                                 shell.restore_live_workspace_sessions(id, window, cx);
                                 if let Some(request) = resume {

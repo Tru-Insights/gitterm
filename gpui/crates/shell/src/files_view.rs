@@ -40,6 +40,7 @@ pub(crate) struct FilesView {
     selected_file: Option<PathBuf>,
     samples: Vec<FileNode>,
     session: Option<SessionId>,
+    terminal_dir: Option<PathBuf>,
     navigation: HashMap<Option<SessionId>, Navigation>,
     chat_observers: HashMap<EntityId, Subscription>,
 }
@@ -127,6 +128,7 @@ impl FilesView {
             selected_file: None,
             samples: vec![],
             session: None,
+            terminal_dir: None,
             navigation: HashMap::new(),
             chat_observers: HashMap::new(),
         };
@@ -311,7 +313,7 @@ impl FilesView {
         self.sync_worktree_chats(cx);
         self.actions.clear();
         if let Some(owner) = self.owner.clone() {
-            let (session, root, initial, overridden) = {
+            let (session, root, initial, terminal_dir, overridden) = {
                 let owner = owner.read(cx);
                 let session = owner.model.active_sessions.get(&self.workspace).copied();
                 let tab = session.and_then(|id| owner.model.session_contexts.get(&id));
@@ -323,6 +325,7 @@ impl FilesView {
                         tab.map(|tab| tab.panel_root())
                     },
                     tab.map(|tab| tab.cwd.clone()),
+                    tab.and_then(|tab| tab.terminal_dir.clone()),
                     tab.is_some_and(|tab| {
                         tab.task_root.is_some()
                             || tab.panel_repo.is_some()
@@ -330,6 +333,20 @@ impl FilesView {
                     }),
                 )
             };
+            if !self.remote
+                && session == self.session
+                && (terminal_dir != self.terminal_dir
+                    || terminal_dir
+                        .as_ref()
+                        .is_some_and(|cwd| initial.as_ref() == Some(cwd) && self.directory != *cwd))
+                && !overridden
+                && let Some(cwd) = initial.as_ref()
+            {
+                self.directory = cwd.clone();
+                self.browsing_root = None;
+                self.selected_file = None;
+            }
+            self.terminal_dir = terminal_dir;
             if session != self.session {
                 self.navigation.insert(
                     self.session,
@@ -347,8 +364,12 @@ impl FilesView {
                     self.browsing_root = nav.browsing_root.clone();
                     self.selected_file = nav.selected_file.clone();
                 } else {
-                    self.directory = if overridden { root.clone() } else { initial }
-                        .unwrap_or_else(|| self.directory.clone());
+                    self.directory = if overridden {
+                        root.clone()
+                    } else {
+                        initial.clone()
+                    }
+                    .unwrap_or_else(|| self.directory.clone());
                     self.source_root = root.clone().unwrap_or_else(|| self.source_root.clone());
                     self.browsing_root = None;
                     self.selected_file = None;
@@ -358,7 +379,7 @@ impl FilesView {
                 && root != self.source_root
             {
                 if !self.directory.starts_with(&root)
-                    || self.directory.starts_with(&self.source_root)
+                    || (overridden && self.directory.starts_with(&self.source_root))
                 {
                     self.directory = root.clone();
                 }

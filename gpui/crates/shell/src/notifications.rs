@@ -38,6 +38,10 @@ pub(crate) struct ChatAttention {
     pub(crate) wake: Option<WakeReason>,
 }
 impl ChatAttention {
+    #[cfg(test)]
+    pub(crate) fn test_reason(&self) -> Option<AttentionReason> {
+        self.reason
+    }
     pub(crate) fn event(&mut self, event: &HarnessEvent, pending: bool) {
         match event {
             HarnessEvent::RuntimeRequest { request_id, .. } => {
@@ -113,6 +117,7 @@ pub(crate) struct Notifications {
     notifier: NeedsYouNotifier<Target>,
     pub(crate) enabled: bool,
     panes: Vec<PaneSnapshot>,
+    pub(crate) active_task: Option<String>,
     pulse_bright: bool,
     pulse_task: Option<gpui::Task<()>>,
     pub(crate) woke: std::collections::HashMap<u64, WakeReason>,
@@ -123,6 +128,7 @@ impl Notifications {
             notifier: NeedsYouNotifier::new(now),
             enabled: true,
             panes: vec![],
+            active_task: None,
             pulse_bright: false,
             pulse_task: None,
             woke: Default::default(),
@@ -213,12 +219,20 @@ impl Shell {
             .work_sidebars
             .get(&state.workspace.id)
             .map(|s| s.read(cx));
-        let tasks = sidebar
+        // Acknowledgements reach chrome before the next Work facts refresh.
+        let live_store = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|h| h.0.read(cx))
+            .filter(|host| !host.host().services().is_preview())
+            .and_then(|host| host.host().store().as_ref());
+        let tasks = live_store
             .map(|s| s.tasks())
+            .or_else(|| sidebar.map(|s| s.tasks()))
             .or_else(|| self.roster_facts.as_ref().map(|f| f.tasks.as_slice()))
             .unwrap_or_default();
-        let workers = sidebar
-            .map(|s| s.workers())
+        let workers = live_store
+            .map(|s| s.delegations())
+            .or_else(|| sidebar.map(|s| s.workers()))
             .or_else(|| self.roster_facts.as_ref().map(|f| f.workers.as_slice()))
             .unwrap_or_default();
         let target = state
@@ -293,6 +307,7 @@ impl Shell {
             return;
         }
         let active = self.owner.read(cx).model.active();
+        let active_task = self.active_task_context(cx);
         let mut panes = Vec::new();
         for state in &self.workspaces {
             for session in &state.sessions {
@@ -349,6 +364,7 @@ impl Shell {
                 .map(|w| w.runtime_uid);
             let state = owner.notifications.as_mut().unwrap();
             state.panes = panes;
+            state.active_task = active_task;
             if let Some(uid) = active_uid {
                 state.woke.remove(&uid);
             }
@@ -395,6 +411,18 @@ impl WorkspaceOwner {
     }
 
     fn notification_scripts(&mut self, now: Instant, cx: &mut Context<Self>) -> Vec<String> {
+        // Iced acknowledges the task context on every Tick, even with the
+        // notification setting off or the sidebar showing Git/Files.
+        if let Some(task) = self
+            .notifications
+            .as_ref()
+            .and_then(|s| s.active_task.clone())
+            && let Some(host) = cx
+                .try_global::<crate::task_host::GpuiTaskHost>()
+                .map(|h| h.0.clone())
+        {
+            host.update(cx, |host, cx| host.acknowledge_task_attention(&task, cx));
+        }
         let Some(state) = self.notifications.as_mut().filter(|s| s.enabled) else {
             return vec![];
         };
@@ -505,6 +533,38 @@ impl WorkspaceOwner {
 /// A report is an event, not a scan of durable blocked records: restored
 /// results do not become new parent attention after the grace period.
 pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App) {
+    parent_attention(
+        parent,
+        if status == HandoffStatus::Blocked {
+            AttentionReason::DelegationBlocked(DelegationKind::Implement)
+        } else {
+            AttentionReason::DelegationReady(DelegationKind::Implement)
+        },
+        cx,
+    );
+}
+
+pub(crate) fn worker_time_limit_reached(parent: &str, cx: &mut App) {
+    parent_attention(
+        parent,
+        AttentionReason::DelegationFailed(DelegationKind::Implement),
+        cx,
+    );
+}
+
+pub(crate) fn run_finished(parent: &str, kind: DelegationKind, completed: bool, cx: &mut App) {
+    parent_attention(
+        parent,
+        if completed {
+            AttentionReason::DelegationReady(kind)
+        } else {
+            AttentionReason::DelegationFailed(kind)
+        },
+        cx,
+    );
+}
+
+fn parent_attention(parent: &str, reason: AttentionReason, cx: &mut App) {
     let Some(owner) = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()
         .and_then(|source| source.owner.upgrade())
@@ -524,13 +584,9 @@ pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App)
         })
         });
         if !front {
-            chat.update(cx, |chat, _| {
-                chat.notification_attention
-                    .set(if status == HandoffStatus::Blocked {
-                        AttentionReason::DelegationBlocked(DelegationKind::Implement)
-                    } else {
-                        AttentionReason::DelegationReady(DelegationKind::Implement)
-                    });
+            chat.update(cx, |chat, cx| {
+                chat.notification_attention.set(reason);
+                cx.notify();
             });
         }
     });
@@ -678,6 +734,31 @@ mod tests {
             owner.notifications.as_mut().unwrap().enabled = true
         });
         assert_eq!(poll(104, vcx).len(), 1);
+        for kind in [DelegationKind::Review, DelegationKind::Consult] {
+            for completed in [false, true] {
+                chat.update(vcx, |chat, _| chat.notification_attention.visit());
+                owner.update(vcx, |owner, _| {
+                    owner.notifications.as_mut().unwrap().panes[0].front = true;
+                });
+                vcx.update(|_, cx| run_finished(&uid, kind, completed, cx));
+                assert_eq!(
+                    chat.read_with(vcx, |chat, _| chat.notification_attention.test_reason()),
+                    None
+                );
+                owner.update(vcx, |owner, _| {
+                    owner.notifications.as_mut().unwrap().panes[0].front = false;
+                });
+                vcx.update(|_, cx| run_finished(&uid, kind, completed, cx));
+                assert_eq!(
+                    chat.read_with(vcx, |chat, _| chat.notification_attention.test_reason()),
+                    Some(if completed {
+                        AttentionReason::DelegationReady(kind)
+                    } else {
+                        AttentionReason::DelegationFailed(kind)
+                    })
+                );
+            }
+        }
     }
 
     #[test]

@@ -1003,3 +1003,77 @@ fn remote_parity_live_files_view_navigation_preserves_terminal_context(cx: &mut 
         )
     });
 }
+
+#[gpui::test]
+fn tru274_row41_cd_subfolder_survives_repo_toplevel_discovery(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let root = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    let cwd = root.path().join("nested");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("visible.txt"), "fixture").unwrap();
+    let (view, owner, cx) = setup(cx, root.path(), config.path());
+    let session = crate::data::SessionId(41);
+    let workspace = crate::data::WorkspaceId(1);
+    owner.update(cx, |o, cx| {
+        o.model.session_contexts.insert(
+            session,
+            crate::data::SessionContext {
+                cwd: root.path().into(),
+                terminal_dir: Some(root.path().into()),
+                repo: root.path().into(),
+                task_root: None,
+                task_context: false,
+                panel_repo: None,
+                follow: Default::default(),
+                observed_events: 0,
+                follow_listing: false,
+                follow_pending: vec![],
+            },
+        );
+        o.dispatch(
+            Intent::SelectSession {
+                workspace,
+                session,
+                root: root.path().into(),
+            },
+            Instant::now(),
+            cx,
+        );
+    });
+    draw(cx);
+    owner.update(cx, |o, cx| {
+        let tab = o.model.session_contexts.get_mut(&session).unwrap();
+        tab.cwd = cwd.clone();
+        tab.terminal_dir = Some(cwd.clone());
+        tab.repo = cwd.clone();
+        o.dispatch(
+            Intent::ContextChanged {
+                workspace,
+                root: cwd.clone(),
+            },
+            Instant::now(),
+            cx,
+        );
+    });
+    wait_for(&view, "visible.txt", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.directory.clone()), cwd);
+    // The collector discovers the toplevel. Files must retain the cwd beneath it.
+    owner.update(cx, |o, cx| {
+        o.model.session_contexts.get_mut(&session).unwrap().repo = root.path().into();
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.directory.clone()), cwd);
+
+    // Browsing Files changes the tracked directory; the next terminal title
+    // returns it to the shell even when the reported terminal cwd repeats.
+    view.update(cx, |v, cx| v.navigate(root.path().into(), cx));
+    owner.update(cx, |o, cx| {
+        o.model.session_contexts.get_mut(&session).unwrap().cwd = cwd.clone();
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.directory.clone()), cwd);
+}

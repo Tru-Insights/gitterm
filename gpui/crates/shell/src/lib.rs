@@ -86,6 +86,7 @@ pub mod tasks;
 mod terminal_setup;
 mod theme;
 pub mod usage;
+mod work_background;
 pub mod work_sidebar;
 pub mod workspace_bar;
 pub mod workspace_config;
@@ -208,6 +209,7 @@ pub struct Shell {
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
     chat_backfill_running: bool,
+    overview_reads: find_sidebar::OverviewReads,
     work_state: Rc<RefCell<gitterm_core::work::state::State>>,
     saved_facts: workspace_bar::SavedFactsCache,
     saved_facts_error: Option<workspace_bar::News>,
@@ -447,11 +449,23 @@ impl Shell {
                 shell.usage_intent(intent.clone(), cx);
             },
         ));
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active()
+                && let Some(prs) = cx.try_global::<pr_live::LivePrs>()
+            {
+                prs.window_focused(Instant::now());
+            }
+        }));
         // A fixture task launch's terminal becomes a pane here (H5b B10b).
         if let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            subscriptions.push(
+                cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
+                    shell.refresh_saved_facts(cx)
+                }),
+            );
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,
@@ -459,10 +473,41 @@ impl Shell {
                     shell.adopt_task_terminal(host, launched, window, cx);
                 },
             ));
+            subscriptions.push(cx.observe(&host, |_, _, cx| {
+                if let Some(prs) = cx.try_global::<pr_live::LivePrs>() {
+                    prs.request_worker_scan(cx);
+                }
+            }));
             subscriptions.push(cx.subscribe(
                 &host,
                 |shell, _, exited: &task_host::TerminalExited, cx| {
                     shell.task_terminal_exited(exited, cx);
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, found: &task_host::TerminalConversationFound, cx| {
+                    let mut changed = Vec::new();
+                    for state in &shell.workspaces {
+                        for pane in state.panes.values() {
+                            if pane.read(cx).session.as_ref().is_some_and(|target| {
+                                target.task_session_id.as_deref() == Some(&found.session_id)
+                            }) {
+                                pane.update(cx, |pane, cx| {
+                                    pane.chat_session_id = Some(found.conversation_id.clone());
+                                    cx.notify();
+                                });
+                                for session in &state.sessions {
+                                    if state.panes.get(&session_pane_id(session.id)) == Some(pane) {
+                                        changed.push((state.workspace.id, session.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (workspace, session) in changed {
+                        shell.persist_live_local_terminal(workspace, session, false, cx);
+                    }
                 },
             ));
             subscriptions.push(cx.subscribe_in(
@@ -551,6 +596,7 @@ impl Shell {
             #[cfg(test)]
             find_home: None,
             chat_backfill_running: false,
+            overview_reads: Default::default(),
             work_state: Default::default(),
             saved_facts: workspace_bar::SavedFactsCache::default(),
             saved_facts_error: None,
@@ -568,6 +614,24 @@ impl Shell {
             #[cfg(test)]
             dock_fixture: false,
         };
+        cx.spawn_in(window, async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                if shell
+                    .update_in(cx, |shell, window, cx| {
+                        shell.poll_chats_overview(window, cx);
+                        shell.auto_tell_pr_news(cx);
+                        shell.poll_shown_issue_titles(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         shell.start_browser_poll(cx);
         shell.reload_remotes(cx);
         shell.selected_task = shell
@@ -604,6 +668,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
+        shell.watch_chat_background(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
         }
@@ -739,6 +804,7 @@ impl Shell {
     pub(crate) fn pick_folder(
         &mut self,
         prompt: &str,
+        purpose: workspace_sheet::FolderPickerPurpose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -761,7 +827,11 @@ impl Shell {
                 Err(error) => Err(error.into()),
             };
             _ = this.update_in(cx, |this, window, cx| {
-                this.finish_folder_pick(picked, sheet, window, cx)
+                if purpose == workspace_sheet::FolderPickerPurpose::OpenFolder {
+                    this.finish_folder_pick(picked, sheet, window, cx);
+                } else {
+                    this.finish_local_folder_pick(picked, sheet, purpose, window, cx);
+                }
             });
         })
         .detach();
@@ -775,11 +845,31 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_local_folder_pick(
+            picked,
+            sheet,
+            workspace_sheet::FolderPickerPurpose::OpenFolder,
+            window,
+            cx,
+        );
+    }
+    pub(crate) fn finish_local_folder_pick(
+        &mut self,
+        picked: Result<Option<std::path::PathBuf>>,
+        sheet: Option<Entity<workspace_sheet::WorkspaceSheet>>,
+        purpose: workspace_sheet::FolderPickerPurpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = chat::policy::is_live(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = match picked {
                 Ok(Some(path)) => {
                     cx.background_executor()
-                        .spawn(async move { workspace_config::local_folder(&path).map(Some) })
+                        .spawn(async move {
+                            workspace_config::local_folder(&path)
+                                .map(|resolved| Some(if live { path } else { resolved }))
+                        })
                         .await
                 }
                 Ok(None) => Ok(None),
@@ -805,7 +895,11 @@ impl Shell {
                 }
                 let result = result.and_then(|folder| {
                     if let Some(folder) = folder {
-                        this.add_folder(folder, window, cx)?;
+                        if chat::policy::is_live(cx) {
+                            this.use_local_folder(purpose, folder, window, cx);
+                        } else {
+                            this.add_folder(folder, window, cx)?;
+                        }
                     }
                     Ok(())
                 });
@@ -1046,10 +1140,8 @@ impl Shell {
         {
             return;
         }
-        if Some(id) != self.active_workspace(cx)
-            || self.new_work_sheet.is_some()
-            || self.settings_sheet.is_some()
-        {
+        let changed = Some(id) != self.active_workspace(cx);
+        if changed || self.new_work_sheet.is_some() || self.settings_sheet.is_some() {
             self.session_picker = None;
             self.picker_subscription = None;
             self.park_sheet = None;
@@ -1063,6 +1155,9 @@ impl Shell {
         self.owner.update(cx, |owner, cx| {
             owner.dispatch(Intent::Activate(id), Instant::now(), cx)
         });
+        if changed {
+            self.ensure_active_remote_connection(cx);
+        }
         self.refresh_saved_facts(cx);
         self.selected_task = self
             .active(cx)
@@ -1164,6 +1259,7 @@ impl Shell {
                     .iced_workspace(workspace)
                     .map(|w| std::path::PathBuf::from(&w.dir))
             })
+            .or_else(|| self.session_working_directory(workspace, cx))
             .or_else(|| self.data.terminal_cwd(workspace, cx));
         let Some(cwd) = cwd else {
             return;
@@ -1396,6 +1492,7 @@ impl Shell {
             return;
         };
         let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
+        let session_uid = saved.tabs.iter().find_map(|tab| tab.session_uid.clone());
         let Some(store) = cx
             .try_global::<workspace_config::LiveWorkspaces>()
             .map(|s| s.0.clone())
@@ -1427,12 +1524,13 @@ impl Shell {
         // Enqueue on the UI turn so a later action cannot overtake this edit.
         let receipt = store.edit_runtime_workspaces(move |file| {
             if !mounted.is_empty() {
-                file.edit_desktop_sessions(
+                file.edit_desktop_sessions_for_session(
                     &target,
+                    session_uid.as_deref(),
                     gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
                 )?;
             }
-            file.edit_desktop_sessions(&target, edit)
+            file.edit_desktop_sessions_for_session(&target, session_uid.as_deref(), edit)
         });
         // Iced add_bottom_terminal also saves the expanded console setting.
         let settings = expand_console
@@ -2423,7 +2521,7 @@ fn adopt_view(
         view.add_title_callback(move |_, cx, title| {
             _ = title_pane.update(cx, |pane, cx| {
                 if pane.session.as_ref() == Some(&title_target) {
-                    pane.terminal_title = Some(title.into());
+                    pane.terminal_title_changed(title, cx);
                     cx.notify();
                 }
             });
@@ -2439,8 +2537,7 @@ fn adopt_view(
         view.add_cwd_callback(move |_, cx, cwd| {
             _ = cwd_pane.update(cx, |pane, cx| {
                 if pane.session.as_ref() == Some(&cwd_target) {
-                    pane.terminal_cwd = Some(cwd.into());
-                    pane.terminal_saved_dir = None;
+                    pane.terminal_directory_changed(cwd, cx);
                     cx.notify();
                 }
             });
@@ -4428,8 +4525,8 @@ impl Shell {
             ))
             .on_action(Self::background(
                 cx,
-                |this, _: &TaskChildLaunchPreset, _, cx| {
-                    this.preview_unavailable("Launch task child preset", cx)
+                |this, action: &TaskChildLaunchPreset, window, cx| {
+                    this.launch_task_child_preset(action.index, window, cx)
                 },
             ))
             .on_action(Self::background(cx, |this, _: &ParkSubmit, _, cx| {
@@ -5701,7 +5798,8 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
             // namespace included), so keep a copy of the one the host gets.
             let chat_services = live_services.as_deref().cloned();
             let started = if let Some(services) = live_services {
-                pr_live::LivePrs::install(services.clone(), cx);
+                pr_live::LivePrs::install(services.clone(), settings.pr_watch.auto_tell, cx);
+                work_background::LiveWork::install(services.state_root(), &settings, cx);
                 task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
             } else {
                 task_host::TaskHostOwner::start_locked(config, host_lock, cx)

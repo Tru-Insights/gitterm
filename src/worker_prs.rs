@@ -23,6 +23,12 @@ pub struct Scan {
     conversation: Option<HarnessConversationRef>,
 }
 
+impl Scan {
+    pub fn parent_chat(&self) -> Option<&str> {
+        self.parent.as_deref()
+    }
+}
+
 /// One catch-up per run plus newly finished workers. Failed reads are tried
 /// again next launch; the in-memory set keeps errors from repeating each tick.
 #[derive(Default)]
@@ -144,17 +150,14 @@ fn scan_one(
         return Ok(None);
     }
     let facts_dir = chat_facts::facts_dir(config);
-    let has_parent = match &scan.parent {
-        Some(parent) => chat_facts::record_worker_prs(&facts_dir, parent, &[])?.is_some(),
-        None => false,
-    };
-    if !has_parent {
-        eprintln!(
-            "[worker-prs] delegation {}: parent has no saved chat facts; skipping",
-            scan.delegation_id
-        );
+    let Some(parent) = scan.parent.as_ref() else {
         mark_scanned(&marker)?;
         return Ok(None);
+    };
+    if chat_facts::record_worker_prs(&facts_dir, parent, &[])?.is_none() {
+        // A live facts flush may still be queued. Never consume this worker
+        // durably before its parent exists; retry on the next launch.
+        return Err(format!("parent {parent} has no saved chat facts yet"));
     }
     // Scans run only for finished delegations, so a missing conversation id
     // never appears later: skip once instead of retrying every launch.
@@ -172,7 +175,6 @@ fn scan_one(
     let transcript = crate::chats::task_conversation_path_under(home, conversation)?;
     let prs = scan_transcript(&transcript, conversation.backend)
         .map_err(|error| format!("cannot read {}: {error}", transcript.display()))?;
-    let parent = scan.parent.as_ref().expect("checked parent above");
     let added = chat_facts::record_worker_prs(&facts_dir, parent, &prs)?.ok_or_else(|| {
         format!(
             "parent {parent} facts disappeared during scan of {}",
@@ -1160,20 +1162,40 @@ GH_TOKEN="$(gh auth token --user example-user)" gh pr create --draft --base deve
     }
 
     #[test]
-    fn parent_without_facts_is_logged_and_skipped_once_without_reading_transcript() {
+    fn tru274_review_f1_missing_parent_facts_never_consumes_scan_marker() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
         let worker = worker(HarnessConversationBackend::Codex);
         let due =
             Scans::default().take_due(std::slice::from_ref(&worker), &[], &HashMap::new(), now());
         assert!(run(due, &config, temp.path()).is_empty());
-        assert!(config
+        assert!(!config
             .join("worker-pr-scans")
             .join(&worker.delegation_id)
             .exists());
         assert!(!facts_dir(&config).exists());
+        let path = parent(&config);
+        transcript(
+            temp.path(),
+            HarnessConversationBackend::Codex,
+            &[
+                call("create", "gh pr create --fill"),
+                output("create", "https://github.com/example/docs/pull/20"),
+            ],
+        );
+        let marker = config.join("worker-pr-scans").join(&worker.delegation_id);
         let due = Scans::default().take_due(&[worker], &[], &HashMap::new(), now());
-        assert!(run(due, &config, temp.path()).is_empty());
+        assert_eq!(
+            run(due, &config, temp.path())[0].1[0].key().id(),
+            "example/docs#20"
+        );
+        assert!(load_facts(&path)
+            .unwrap()
+            .unwrap()
+            .prs
+            .iter()
+            .any(|pr| pr.key().id() == "example/docs#20"));
+        assert!(marker.is_file());
     }
 
     #[test]

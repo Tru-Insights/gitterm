@@ -185,6 +185,21 @@ impl WorkspaceStatus {
                 .collect(),
         }
     }
+    // The owner has matched the job's context generation. A current cd may
+    // legitimately rediscover a toplevel visited by an earlier tab/context.
+    pub(crate) fn accept_current_status_root(
+        &mut self,
+        workspace: WorkspaceId,
+        root: &std::path::Path,
+    ) {
+        if let Some(roots) = self.context_roots.get_mut(&workspace) {
+            roots.remove(root);
+        }
+    }
+    pub(crate) fn invalidate_session_status(&mut self, session: crate::data::SessionId) {
+        self.session_status.remove(&session);
+    }
+
     pub fn dispatch(&mut self, intent: Intent, now: Instant) -> Vec<Command> {
         match intent {
             Intent::SelectIndex(_) | Intent::Activate(_) => {
@@ -264,6 +279,14 @@ impl WorkspaceStatus {
                     if let Some((status, checked)) = self.session_status.get(&session) {
                         local.status = status.clone();
                         local.checked = *checked;
+                        // Leaving the tab invalidated its in-flight generation.
+                        // Replace that request when restoring its cached status.
+                        if local.status.git_status_loading {
+                            local
+                                .status
+                                .reduce(StatusEvent::DiscardCompletion { clear_hash: true }, now);
+                            first = true;
+                        }
                     } else {
                         local.status = GitStatusState::new(local.name.clone(), false, now);
                         local.checked = false;
