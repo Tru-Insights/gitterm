@@ -649,6 +649,86 @@ impl TaskHostOwner {
         .map(drop)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_bound_preparation_behind_save(
+        &mut self,
+        uid: &str,
+        repo: &Path,
+        fail_preparation: bool,
+        cx: &mut Context<Self>,
+    ) -> (String, PathBuf) {
+        let caller = self.delegation_identity(uid, cx).unwrap();
+        let facts = self.worker_facts(uid, true, cx).unwrap();
+        let TaskMutationAction::WorkerAuthorityChecked { id: authority } = self
+            .reduce(
+                TaskMutation::BeginWorkerPreparation { caller: uid.into() },
+                &facts,
+            )
+            .unwrap()
+        else {
+            panic!("worker authority")
+        };
+        let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
+        let presets = settings
+            .agent_presets
+            .iter()
+            .map(|p| gitterm_core::workers::PresetRef {
+                name: &p.name,
+                command: &p.command,
+            })
+            .collect::<Vec<_>>();
+        let worker = PendingWorker {
+            authority,
+            caller: caller.tab,
+            choice: gitterm_core::workers::resolve_worker(
+                &presets,
+                Some("Codex"),
+                None,
+                None,
+                &settings.policy,
+            )
+            .unwrap(),
+            options: Default::default(),
+            targets: vec![repo.into()],
+            authorized: self
+                .authorize_process("delegate_task", &[repo.into()])
+                .unwrap(),
+        };
+        let input = TaskCreate {
+            title: "Placeholder bound worker".into(),
+            objective: "Placeholder objective".into(),
+            repository_path: repo.into(),
+            workspace_name: Some("FX".into()),
+            issue_key: None,
+            base_reference: Some("main".into()),
+            stopping_boundary: StoppingBoundary::ImplementUntilTestsPass,
+            origin: TaskCreateOrigin::Control,
+        };
+        let (commands, mut receiver) = gitterm_core::task_commands::runtime::command_channel();
+        let _response = commands.enqueue((), None).unwrap();
+        let reply = receiver.try_recv().unwrap().reply;
+        let mut pending = self
+            .begin_create_input(Some(reply), Some(uid.into()), input, "delegate_task", None)
+            .unwrap();
+        pending.worker = Some(worker);
+        let resolved =
+            gitterm_core::task_worktree::resolve_task_preparation_blocking(&pending.request)
+                .map_err(|e| e.to_string());
+        self.save_preparing(&mut pending, resolved, cx).unwrap();
+        let prepared = if fail_preparation {
+            Err("Placeholder preparation failed".into())
+        } else {
+            gitterm_core::task_worktree::prepare_task_worktree_blocking(&pending.request)
+                .map_err(|e| e.to_string())
+        };
+        let id = pending.task_id.clone();
+        let path = pending.worktree.clone().unwrap();
+        self.creating += 1;
+        self.acknowledge_task_attention(&id, cx);
+        self.create_prepared(pending, prepared, cx);
+        (id, path)
+    }
+
     /// Iced's `complete_worker_preparation`, after the create's own recheck:
     /// the worker's targets recheck and the prepared worktree passes the
     /// guard, the preparation is saved, and the worker starts.
@@ -659,99 +739,34 @@ impl TaskHostOwner {
         prepared: Result<PreparedTaskWorktree, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| {
-                owner.worker_prepared(pending, worker, prepared, cx)
-            });
-            return;
-        }
         let reply = pending.reply.clone().expect("worker control reply");
         if !self.continues("worker prepared") {
             self.cancel_worker_preparation(worker.authority);
             return reply.send(Err(SHUT_DOWN.to_string()));
         }
         let label = pending.label;
-        let prepared = prepared.and_then(|prepared| {
-            self.host
-                .services()
-                .recheck(&worker.authorized)
-                .map_err(|denied| denied.notice().to_string())?;
-            worker.targets.push(prepared.path.clone());
-            worker.authorized = self.authorize_process(label, &worker.targets)?;
-            Ok(prepared)
-        });
         let id = worker.authority;
-        let uid = worker.caller.session_uid.clone();
-        let mutation = TaskMutation::WorkerPrepared {
-            id,
-            result: prepared.map(Into::into),
-        };
+        let facts = self.task_drain_facts(cx);
         let result = (|| {
-            let mut facts = self.worker_facts(&uid, false, cx)?;
-            facts.existing_paths = pending
-                .worktree
-                .iter()
-                .filter(|path| path.exists())
-                .filter_map(|path| std::fs::canonicalize(path).ok())
-                .collect();
-            if let Some(path) = &pending.worktree
-                && let Ok(path) = normalized_worker_path(path)
-            {
-                facts.preparation_paths.push(path);
-            }
-            if let TaskMutation::WorkerPrepared {
-                result: Ok(prepared),
-                ..
-            } = &mutation
-                && let Ok(checkout) = self
-                    .ceiling_for(&prepared.path, label)
-                    .and_then(|ceiling| worker_checkout_fact(&prepared.path, &ceiling))
-            {
-                facts.checkouts.push(checkout);
-            }
-            let now = chrono::Utc::now().to_rfc3339();
-            match self.reduce(mutation, &facts)? {
-                TaskMutationAction::PersistWorkerPreparation {
-                    task_id, prepared, ..
-                } => {
-                    let saved = self.writable_store().and_then(|store| {
-                        store
-                            .complete_worktree_preparation(&task_id, prepared, &now)
-                            .map_err(|error| error.to_string())
-                    });
-                    let mut facts = self.worker_facts(&uid, false, cx)?;
-                    // A save rechecks only its own task's checkout.
-                    if let Some((_, Some(path))) = self.host.pending_worker_subject(id) {
-                        let path = path.to_path_buf();
-                        facts.checkouts = self
-                            .ceiling_for(&path, label)
-                            .and_then(|ceiling| worker_checkout_fact(&path, &ceiling))
-                            .ok()
-                            .into_iter()
-                            .collect();
-                    }
-                    self.reduce(
-                        TaskMutation::WorkerPreparationSaved { id, result: saved },
-                        &facts,
-                    )
-                }
-                TaskMutationAction::PersistWorkerPreparationFailure {
-                    task_id,
-                    error,
-                    cleanup_path,
-                } => {
-                    let saved = self.writable_store().and_then(|store| {
-                        store
-                            .fail_worktree_preparation(&task_id, error.clone(), cleanup_path, &now)
-                            .map_err(|error| error.to_string())
-                    });
-                    if let Err(store_error) = saved {
-                        eprintln!("GitTerm GPUI could not save the failed task: {store_error}");
-                    }
-                    Err(error)
-                }
-                _ => unreachable!("worker completion effect"),
-            }
+            let path = if prepared.is_ok() {
+                pending
+                    .worktree
+                    .as_deref()
+                    .ok_or("Worker preparation has no destination")?
+            } else {
+                // A failed/rolled-back preparation need not leave a checkout.
+                &pending.request.repository_path
+            };
+            let ceiling = self.ceiling_for(path, label)?;
+            self.writable_store()?;
+            persist_worker_preparation(
+                &mut self.host,
+                &pending,
+                &mut worker,
+                prepared,
+                &facts,
+                &ceiling,
+            )
         })();
         cx.notify();
         match result {
@@ -923,45 +938,8 @@ impl TaskHostOwner {
     /// Iced's `worker_authority_caller` for a GPUI chat pane.
     fn worker_caller(&self, uid: &str, cx: &App) -> Result<WorkerCaller, String> {
         let caller = self.delegation_identity(uid, cx)?;
-        let tab = &caller.tab;
-        if tab.remote {
-            return Err("Remote workers are not supported yet".into());
-        }
-        let canonical = |path: &Path| {
-            std::fs::canonicalize(path)
-                .map_err(|error| format!("resolve worker authority {}: {error}", path.display()))
-        };
-        let checkout = canonical(&tab.cwd)?;
-        // Discovery stops below the caller's fixture, so it cannot leave it.
-        let ceiling = self.ceiling_for(&checkout, "delegate_task")?;
-        // A non-repository workspace home can delegate to listed repos.
-        let repository = worker_repository_identity(&checkout)?;
-        let repository_workdir = if repository.is_some() {
-            Some(canonical(&runs::work_tree(&checkout, &ceiling)?)?)
-        } else {
-            None
-        };
-        let home = canonical(&tab.home)?;
-        Ok(WorkerCaller {
-            target: caller.target,
-            chat_session_id: tab.chat_session_id.clone(),
-            workspace: WorkspaceIdentity {
-                name: tab.workspace.clone(),
-                location: WorkspaceLocationIdentity::Local {
-                    directory: home.clone(),
-                },
-            },
-            repository,
-            repository_workdir,
-            checkout,
-            home,
-            repos: tab
-                .repos
-                .iter()
-                .map(|path| canonical(path))
-                .collect::<Result<_, _>>()?,
-            remote: false,
-        })
+        let ceiling = self.ceiling_for(&caller.tab.cwd, "delegate_task")?;
+        worker_caller_from_identity(caller, &ceiling)
     }
 }
 
@@ -1099,4 +1077,172 @@ fn worker_checkout_fact(path: &Path, ceiling: &Path) -> Result<WorkerCheckout, S
         )
     })?;
     Ok(WorkerCheckout { path, repository })
+}
+
+/// Resolve the captured UI identity on the executing thread; shutdown uses
+/// the same caller checks as the normal completion, with fresh Git facts.
+pub(super) fn worker_caller_from_identity(
+    caller: gitterm_core::delegation_state::Caller,
+    ceiling: &Path,
+) -> Result<WorkerCaller, String> {
+    let tab = &caller.tab;
+    if tab.remote {
+        return Err("Remote workers are not supported yet".into());
+    }
+    let canonical = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map_err(|error| format!("resolve worker authority {}: {error}", path.display()))
+    };
+    let checkout = canonical(&tab.cwd)?;
+    // Discovery stops below the caller's fixture, so it cannot leave it.
+    // A non-repository workspace home can delegate to listed repos.
+    let repository = worker_repository_identity(&checkout)?;
+    let repository_workdir = if repository.is_some() {
+        Some(canonical(&runs::work_tree(&checkout, ceiling)?)?)
+    } else {
+        None
+    };
+    let home = canonical(&tab.home)?;
+    Ok(WorkerCaller {
+        target: caller.target,
+        chat_session_id: tab.chat_session_id.clone(),
+        workspace: WorkspaceIdentity {
+            name: tab.workspace.clone(),
+            location: WorkspaceLocationIdentity::Local {
+                directory: home.clone(),
+            },
+        },
+        repository,
+        repository_workdir,
+        checkout,
+        home,
+        repos: tab
+            .repos
+            .iter()
+            .map(|path| canonical(path))
+            .collect::<Result<_, _>>()?,
+        remote: false,
+    })
+}
+
+pub(super) fn drain_prepared_worker(
+    host: &mut TaskHost,
+    mut pending: PendingCreate,
+    prepared: Result<PreparedTaskWorktree, String>,
+    facts: &super::sessions::DrainFacts,
+    ceiling: &Path,
+) -> Result<(), String> {
+    let mut worker = pending
+        .worker
+        .take()
+        .ok_or("Worker preparation is no longer pending")?;
+    persist_worker_preparation(host, &pending, &mut worker, prepared, facts, ceiling).map(|_| ())
+}
+
+/// The stateful WorkerPrepared/WorkerPreparationSaved pair stays on the same
+/// core authority. Quit discards only StartWorker, after this helper saves.
+fn persist_worker_preparation(
+    host: &mut TaskHost,
+    pending: &PendingCreate,
+    worker: &mut PendingWorker,
+    prepared: Result<PreparedTaskWorktree, String>,
+    source: &super::sessions::DrainFacts,
+    ceiling: &Path,
+) -> Result<TaskMutationAction, String> {
+    let services = host.services().clone();
+    let prepared = prepared.and_then(|prepared| {
+        services
+            .recheck(&worker.authorized)
+            .map_err(|e| e.notice().to_string())?;
+        worker.targets.push(prepared.path.clone());
+        worker.authorized = services
+            .authorize_targets(
+                Class {
+                    label: pending.label,
+                    access: Access::Process,
+                },
+                &worker.targets,
+            )
+            .map_err(|e| e.notice().to_string())?;
+        Ok(prepared)
+    });
+    let id = worker.authority;
+    let uid = &worker.caller.session_uid;
+    let mutation = TaskMutation::WorkerPrepared {
+        id,
+        result: prepared.map(Into::into),
+    };
+    let mut facts = source.worker_facts(uid);
+    facts.existing_paths = pending
+        .worktree
+        .iter()
+        .filter(|path| path.exists())
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    if let Some(path) = &pending.worktree
+        && let Ok(path) = normalized_worker_path(path)
+    {
+        facts.preparation_paths.push(path);
+    }
+    if let TaskMutation::WorkerPrepared {
+        result: Ok(prepared),
+        ..
+    } = &mutation
+        && let Ok(checkout) = worker_checkout_fact(&prepared.path, ceiling)
+    {
+        facts.checkouts.push(checkout);
+    }
+    let action = host
+        .reduce_mutation(
+            TaskMutationCommand {
+                reply: None,
+                mutation,
+            },
+            &facts,
+        )
+        .action?;
+    let now = chrono::Utc::now().to_rfc3339();
+    match action {
+        TaskMutationAction::PersistWorkerPreparation {
+            task_id, prepared, ..
+        } => {
+            let saved = host
+                .store_mut()
+                .as_mut()
+                .ok_or(STORE_UNAVAILABLE)?
+                .complete_worktree_preparation(&task_id, prepared, &now)
+                .map_err(|e| e.to_string());
+            let mut facts = source.worker_facts(uid);
+            if let Some((_, Some(path))) = host.pending_worker_subject(id) {
+                facts.checkouts = worker_checkout_fact(path, ceiling)
+                    .ok()
+                    .into_iter()
+                    .collect();
+            }
+            host.reduce_mutation(
+                TaskMutationCommand {
+                    reply: None,
+                    mutation: TaskMutation::WorkerPreparationSaved { id, result: saved },
+                },
+                &facts,
+            )
+            .action
+        }
+        TaskMutationAction::PersistWorkerPreparationFailure {
+            task_id,
+            error,
+            cleanup_path,
+        } => {
+            if let Err(store_error) = host
+                .store_mut()
+                .as_mut()
+                .ok_or(STORE_UNAVAILABLE)?
+                .fail_worktree_preparation(&task_id, error.clone(), cleanup_path, &now)
+            {
+                eprintln!("GitTerm GPUI could not save the failed task: {store_error}");
+            }
+            Err(error)
+        }
+        _ => Err("Worker completion did not produce a persistence action".into()),
+    }
 }

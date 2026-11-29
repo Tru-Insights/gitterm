@@ -9,13 +9,107 @@ use gitterm_core::{
 };
 use std::collections::HashMap;
 
+enum SaveError {
+    Retry(String),
+    Refused(String),
+}
+impl From<gitterm_core::tasks::TaskStoreError> for SaveError {
+    fn from(error: gitterm_core::tasks::TaskStoreError) -> Self {
+        if matches!(
+            error.operation(),
+            "atomically write" | "create parent directory for"
+        ) {
+            Self::Retry(error.to_string())
+        } else {
+            Self::Refused(error.to_string())
+        }
+    }
+}
+
 type Saved = Result<(TaskStore, Result<bool, String>), String>;
 pub(super) struct PendingSave {
     result: std::sync::mpsc::Receiver<Saved>,
     operation: &'static str,
     show_notice: bool,
     turn: Option<StoreTurn>,
+    persist_on_shutdown: Option<StorePersistence>,
     resume: Option<tokio::sync::oneshot::Sender<TaskStore>>,
+}
+
+type StorePersistence =
+    Box<dyn FnOnce(&mut TaskHost, &mut DrainFacts) -> Result<(), String> + Send>;
+
+#[derive(Default)]
+pub(super) struct DrainFacts {
+    pub(super) terminals: HashMap<String, super::launch::DrainTerminal>,
+    pub(super) chats: Vec<OpenChat>,
+    pub(super) callers: HashMap<String, (gitterm_core::delegation_state::Caller, PathBuf)>,
+}
+
+impl DrainFacts {
+    pub(super) fn task_session_outcome(
+        &self,
+        store: &TaskStore,
+        task_id: &str,
+        ended: Option<gitterm_core::task_host::TaskSessionOutcome>,
+    ) -> Option<gitterm_core::task_host::TaskSessionOutcome> {
+        let linked = self
+            .terminals
+            .iter()
+            .filter(|(_, s)| s.present && s.task_id == task_id)
+            .map(|(id, s)| gitterm_core::task_host::LinkedSession {
+                live: s.live,
+                is_final: store.worker_session_is_final(task_id, Some(id)),
+            })
+            .chain(
+                self.chats
+                    .iter()
+                    .filter(|c| c.task_id.as_deref() == Some(task_id))
+                    .map(|c| gitterm_core::task_host::LinkedSession {
+                        live: None,
+                        is_final: store
+                            .worker_session_is_final(task_id, c.task_session_id.as_deref()),
+                    }),
+            )
+            .collect::<Vec<_>>();
+        gitterm_core::task_host::task_session_signal(&linked, ended)
+    }
+
+    pub(super) fn worker_facts(&self, uid: &str) -> TaskMutationFacts {
+        let callers = self
+            .callers
+            .get(uid)
+            .and_then(|(caller, ceiling)| {
+                super::delegate::worker_caller_from_identity(caller.clone(), ceiling).ok()
+            })
+            .into_iter()
+            .collect();
+        TaskMutationFacts {
+            callers,
+            sessions: self
+                .terminals
+                .values()
+                .filter(|s| s.present)
+                .map(|s| session::State {
+                    target: s.target.clone(),
+                    control: session::TurnControl::Terminal,
+                    task_live: s.live.is_some(),
+                    last_tab: false,
+                })
+                .chain(self.chats.iter().map(OpenChat::session_state))
+                .collect(),
+            working_sessions: self
+                .terminals
+                .values()
+                .filter(|s| {
+                    s.present
+                        && s.live == Some(gitterm_core::task_host::TaskSessionLiveState::Working)
+                })
+                .map(|s| s.target.session_uid.clone())
+                .collect(),
+            ..Default::default()
+        }
+    }
 }
 
 pub(super) type StoreTurn = Box<dyn FnOnce(&mut TaskHostOwner, &mut Context<TaskHostOwner>)>;
@@ -27,6 +121,15 @@ impl TaskHostOwner {
         &mut self,
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Context<Self>) -> Result<R, String> + 'static,
+    ) -> Task<Result<R, String>> {
+        self.with_task_store_or_drain(cx, work, None)
+    }
+
+    fn with_task_store_or_drain<R: 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) -> Result<R, String> + 'static,
+        persist_on_shutdown: Option<StorePersistence>,
     ) -> Task<Result<R, String>> {
         if self.task_store_ready(cx) {
             return Task::ready(work(self, cx));
@@ -45,6 +148,7 @@ impl TaskHostOwner {
             operation: "order task store access",
             show_notice: false,
             turn: Some(turn),
+            persist_on_shutdown,
             resume: Some(resume),
         });
         let (done, finished) = tokio::sync::oneshot::channel();
@@ -73,6 +177,63 @@ impl TaskHostOwner {
         cx.spawn(async move |_, _| receive.await.unwrap_or_else(|_| Err(SHUT_DOWN.into())))
     }
 
+    /// One payload is consumed by either the normal continuation or its
+    /// headless persistence, never both.
+    pub(super) fn with_task_store_persistence<T: Send + 'static, R: 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        data: T,
+        work: impl FnOnce(&mut Self, T, &mut Context<Self>) -> Result<R, String> + 'static,
+        persist: impl FnOnce(T, &mut TaskStore) -> Result<(), String> + Send + 'static,
+    ) -> Task<Result<R, String>> {
+        self.with_task_host_persistence(cx, data, work, move |data, host, _| {
+            persist(data, host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?)
+        })
+    }
+
+    pub(super) fn with_task_host_persistence<T: Send + 'static, R: 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        data: T,
+        work: impl FnOnce(&mut Self, T, &mut Context<Self>) -> Result<R, String> + 'static,
+        persist: impl FnOnce(T, &mut TaskHost, &mut DrainFacts) -> Result<(), String> + Send + 'static,
+    ) -> Task<Result<R, String>> {
+        let data = Arc::new(std::sync::Mutex::new(Some(data)));
+        let drained = data.clone();
+        self.with_task_store_or_drain(
+            cx,
+            move |owner, cx| work(owner, data.lock().unwrap().take().unwrap(), cx),
+            Some(Box::new(move |host, facts| {
+                persist(drained.lock().unwrap().take().unwrap(), host, facts)
+            })),
+        )
+    }
+
+    pub(super) fn task_drain_facts(&self, cx: &App) -> DrainFacts {
+        let terminals = self.drain_terminal_states();
+        let chats = open_chats(cx);
+        let callers = terminals
+            .values()
+            .map(|s| s.target.session_uid.as_str())
+            .chain(chats.iter().map(|c| c.session_uid.as_str()))
+            .chain(
+                self.terminal_callers
+                    .iter()
+                    .map(|c| c.target.session_uid.as_str()),
+            )
+            .filter_map(|uid| {
+                let caller = self.delegation_identity(uid, cx).ok()?;
+                let ceiling = self.ceiling_for(&caller.tab.cwd, "delegate_task").ok()?;
+                Some((uid.to_owned(), (caller, ceiling)))
+            })
+            .collect();
+        DrainFacts {
+            terminals,
+            chats,
+            callers,
+        }
+    }
+
     pub(super) fn defer_task_store(
         &mut self,
         cx: &mut Context<Self>,
@@ -85,9 +246,50 @@ impl TaskHostOwner {
         .detach();
     }
 
+    /// A completed background operation already owes a store write. Its UI
+    /// effects may be cancelled at quit; its persistence stays in FIFO order.
+    pub(super) fn defer_task_store_with_persistence(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        persist: impl FnOnce(&mut TaskStore) -> Result<(), String> + Send + 'static,
+    ) {
+        self.with_task_store_or_drain(
+            cx,
+            move |owner, cx| {
+                work(owner, cx);
+                Ok(())
+            },
+            Some(Box::new(move |host, _| {
+                persist(host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?)
+            })),
+        )
+        .detach();
+    }
+
+    pub(super) fn defer_task_host_persistence(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        persist: impl FnOnce(&mut TaskHost, &mut DrainFacts) -> Result<(), String> + Send + 'static,
+    ) {
+        self.with_task_store_or_drain(
+            cx,
+            move |owner, cx| {
+                work(owner, cx);
+                Ok(())
+            },
+            Some(Box::new(persist)),
+        )
+        .detach();
+    }
+
     pub(crate) fn task_store_ready(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.task_store_turn_running {
-            self.pump_task_store(cx);
+        // Ingress can run inside a Shell or panel update. Only publish save
+        // receipts here: UI turns can update those entities themselves and
+        // must run from the independent completion callback.
+        if self.collect_task_saves() {
+            cx.notify();
         }
         self.task_store_turn_running || self.task_saves.is_empty()
     }
@@ -133,6 +335,43 @@ impl TaskHostOwner {
         }
     }
 
+    /// Persistence is accepted when submitted, not when a foreground callback
+    /// happens to run. The result resolves after the core writer has saved;
+    /// dropping the UI task never cancels the runtime's job.
+    pub(super) fn save_task_store<R: Send + 'static>(
+        &mut self,
+        operation: &'static str,
+        edit: impl FnOnce(&mut TaskStore) -> Result<R, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<R, String>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (published, publication) = tokio::sync::oneshot::channel();
+        let mut edit = Some(edit);
+        let mut send = Some(send);
+        self.enqueue_task_save(
+            operation,
+            true,
+            move |store| {
+                let result = edit.take().expect("single-shot task edit")(store);
+                let saved = result.as_ref().map(|_| true).map_err(Clone::clone);
+                _ = send.take().unwrap().send(result);
+                saved.map_err(SaveError::Refused)
+            },
+            Some(published),
+            cx,
+        );
+        cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+            _ = publication.await;
+            let result = receive.await.unwrap_or_else(|_| Err(SHUT_DOWN.into()));
+            _ = owner.update(cx, |owner, cx| {
+                if owner.collect_task_saves() {
+                    cx.notify();
+                }
+            });
+            result
+        })
+    }
+
     /// Like save_live_plan_limits: enqueue in call order, wait off the UI
     /// thread, and retain the jobs through shutdown. Passing the store along
     /// the FIFO also preserves unsaved delivery receipts; reloading the file
@@ -142,7 +381,8 @@ impl TaskHostOwner {
         &mut self,
         operation: &'static str,
         show_notice: bool,
-        edit: impl FnOnce(&mut TaskStore) -> Result<bool, String> + Send + 'static,
+        mut edit: impl FnMut(&mut TaskStore) -> Result<bool, SaveError> + Send + 'static,
+        published: Option<tokio::sync::oneshot::Sender<()>>,
         cx: &mut Context<Self>,
     ) {
         if !self.is_live() || self.is_shut_down() {
@@ -173,10 +413,14 @@ impl TaskHostOwner {
             operation,
             show_notice,
             turn: None,
+            persist_on_shutdown: None,
             resume: None,
         });
         self.wrote = true;
         let (done, finished) = tokio::sync::oneshot::channel();
+        let stopping = self.task_save_stopping.clone();
+        #[cfg(test)]
+        let failures = self.task_save_failures.clone();
         #[cfg(test)]
         let gate = self.task_save_gate.clone();
         let servers = self.servers.as_mut().unwrap();
@@ -191,9 +435,29 @@ impl TaskHostOwner {
             let saved = match store {
                 Ok(mut store) => tokio::task::spawn_blocking(move || {
                     let _lock = lock;
-                    #[cfg(test)]
-                    let _held = gate.as_ref().map(|gate| gate.lock().unwrap());
-                    let result = edit(&mut store);
+                    // A failed atomic write has not changed this snapshot.
+                    // Retain the edit at its FIFO position until it saves;
+                    // shutdown makes one final attempt and then reports failure.
+                    let result = loop {
+                        #[cfg(test)]
+                        let held = gate.as_ref().map(|gate| gate.lock().unwrap());
+                        let result = edit(&mut store);
+                        #[cfg(test)]
+                        drop(held);
+                        match result {
+                            Err(SaveError::Retry(error)) if !stopping.load(Ordering::Relaxed) => {
+                                #[cfg(test)]
+                                failures.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("GitTerm V6 {operation}; retrying: {error}");
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            result => {
+                                break result.map_err(|error| match error {
+                                    SaveError::Retry(error) | SaveError::Refused(error) => error,
+                                });
+                            }
+                        }
+                    };
                     (store, result)
                 })
                 .await
@@ -204,6 +468,9 @@ impl TaskHostOwner {
                 _ = next.send(store.clone());
             }
             _ = send.send(saved);
+            if let Some(published) = published {
+                _ = published.send(());
+            }
             _ = done.send(());
         }));
         cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
@@ -275,8 +542,9 @@ impl TaskHostOwner {
                 }
                 store
                     .acknowledge_attention(&id, &timestamp)
-                    .map_err(|e| e.to_string())
+                    .map_err(SaveError::from)
             },
+            None,
             cx,
         );
     }
@@ -293,7 +561,10 @@ impl TaskHostOwner {
         self.enqueue_task_save(
             "could not link task conversation history",
             true,
-            move |store| link_task_sessions(store, &index, &open, &timestamp),
+            move |store| {
+                link_task_sessions(store, &index, &open, &timestamp).map_err(SaveError::from)
+            },
+            None,
             cx,
         );
     }
@@ -303,6 +574,7 @@ pub(super) struct DrainSave {
     result: std::sync::mpsc::Receiver<Saved>,
     operation: &'static str,
     resume: Option<tokio::sync::oneshot::Sender<TaskStore>>,
+    persist: Option<StorePersistence>,
 }
 
 pub(super) fn shutdown_task_saves(
@@ -314,26 +586,40 @@ pub(super) fn shutdown_task_saves(
             result: pending.result,
             operation: pending.operation,
             resume: pending.resume,
+            persist: pending.persist_on_shutdown,
         })
         .collect()
 }
 
-/// Quit cannot depend on GPUI callbacks: pass each fence's unchanged snapshot
-/// onward while the reaper joins the same FIFO. Queued MCP turns are cancelled.
-pub(super) fn drain_task_saves(pending: Vec<DrainSave>) {
+/// Drain accepted persistence without GPUI. UI-only turns (including reads
+/// whose reply was cancelled by host.shutdown) forward their unchanged store.
+pub(super) fn drain_task_saves(pending: Vec<DrainSave>, mut host: TaskHost, mut facts: DrainFacts) {
     for pending in pending {
         match pending.result.recv() {
             Ok(Ok((store, result))) => {
                 if let Err(error) = result {
                     eprintln!("GitTerm V6 {}: {error}", pending.operation);
                 }
+                *host.store_mut() = Some(store);
+                if let Some(persist) = pending.persist
+                    && let Err(error) = persist(&mut host, &mut facts)
+                {
+                    eprintln!("GitTerm V6 drain task persistence: {error}");
+                }
                 if let Some(resume) = pending.resume {
-                    _ = resume.send(store);
+                    _ = resume.send(host.store().as_ref().expect("draining task store").clone());
                 }
             }
             Ok(Err(error)) => eprintln!("GitTerm V6 {}: {error}", pending.operation),
             Err(_) => eprintln!("GitTerm V6 {}: task save stopped", pending.operation),
         }
+    }
+    // Core may retain an accepted prompt's receipt in memory after an I/O
+    // failure. A no-op queued edit must not drop that obligation at quit.
+    if let Some(store) = host.store_mut().as_mut()
+        && let Err(error) = store.retry_delivery_acknowledgements()
+    {
+        eprintln!("GitTerm V6 drain delivery acknowledgements: {error}");
     }
 }
 
@@ -342,7 +628,7 @@ fn link_task_sessions(
     index: &[ChatIndexEntry],
     open: &HashMap<String, (String, String)>,
     timestamp: &str,
-) -> Result<bool, String> {
+) -> Result<bool, gitterm_core::tasks::TaskStoreError> {
     let mut grouped: HashMap<&Path, Vec<&ChatIndexEntry>> = HashMap::new();
     for entry in index {
         grouped.entry(&entry.cwd).or_default().push(entry);
@@ -403,7 +689,7 @@ fn link_task_sessions(
     if changed.is_empty() {
         return Ok(false);
     }
-    store.replace_many(changed).map_err(|e| e.to_string())?;
+    store.replace_many(changed)?;
     Ok(true)
 }
 

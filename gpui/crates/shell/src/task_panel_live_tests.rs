@@ -959,3 +959,124 @@ fn task_panel_live_review_lands_in_task_session_with_git_changes(cx: &mut TestAp
     );
     host.update(vcx, |h, cx| h.quit(cx));
 }
+
+#[gpui::test]
+fn tru274_round3_f3_repeated_review_launches_once(cx: &mut TestAppContext) {
+    if child("tru274_round3_f3_repeated_review_launches_once") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, repo_fx) = fixture();
+    golive10_workspace(&fixture, &repo_fx.repo,
+        json!([{"dir":repo_fx.repo,"session_uid":"placeholder-home"}]), json!([]));
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &repo_fx.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let panel = shell.update_in(vcx, |s, w, cx| s.ensure_task_panel(w, cx));
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(vcx, |h, cx| {
+        h.task_save_gate = Some(gate.clone());
+        h.acknowledge_task_attention(id, cx);
+    });
+    panel.update(vcx, |_, cx| {
+        cx.emit(crate::task_panel::TaskPanelOutcome::Review(id.into()));
+        cx.emit(crate::task_panel::TaskPanelOutcome::Review(id.into()));
+    });
+    assert!(panel_record(&host, id, vcx).sessions.is_empty());
+    drop(held);
+    wait_until(vcx, |cx| {
+        shell.read_with(cx, |s, cx| s.task_inputs(cx).open_session(id).is_some())
+    });
+    vcx.run_until_parked();
+    assert_eq!(panel_record(&host, id, vcx).sessions.len(), 1,
+        "two pending Reviews must resolve to one launched session");
+    host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_busy_panel_batch_archive_survives_quit(cx: &mut TestAppContext) {
+    if child("tru274_busy_panel_batch_archive_survives_quit") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, sender) = start(&fixture, cx);
+    let ids = (0..2).map(|index| {
+        dispatch(cx, &sender, TaskControlOperation::Create(req(json!({
+            "title": format!("Placeholder batch task {index}"), "objective":"Placeholder objective",
+            "repository_path": git.repo,
+        })))).unwrap()["task_id"].as_str().unwrap().to_owned()
+    }).collect::<Vec<_>>();
+    host.update(cx, |h, _| {
+        for id in &ids {
+            h.host_mut().store_mut().as_mut().unwrap().record_lifecycle_signal(id, TaskLifecycle::Failed, None, "2026-11-20T12:00:00Z").unwrap();
+        }
+    });
+    let panel = panel_new(&host, cx);
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(cx, |h, cx| { h.task_save_gate = Some(gate.clone()); h.acknowledge_task_attention(&ids[0], cx); });
+    panel_write(&panel, PanelWrite::ArchiveFailed, &panel_inputs(&git.repo), cx);
+    drop(held);
+    host.update(cx, |h, cx| h.quit(cx));
+    let saved = TaskStore::load(fixture.source()).unwrap();
+    for id in ids { assert_eq!(saved.get(&id).unwrap().lifecycle, TaskLifecycle::Archived); }
+}
+
+#[gpui::test]
+fn tru274_busy_panel_resume_uses_newly_linked_conversation(cx: &mut TestAppContext) {
+    if child("tru274_busy_panel_resume_uses_newly_linked_conversation") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let panel = panel_new(&host, cx);
+    let outcomes = cx.new(|cx| {
+        cx.subscribe(&panel, |events: &mut Vec<crate::task_panel::TaskPanelOutcome>, _, event, _| events.push(event.clone())).detach();
+        Vec::new()
+    });
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(cx, |h, _| h.task_save_gate = Some(gate.clone()));
+    cx.update(|cx| crate::task_host::chat_index_loaded(&[placeholder_task_history_entry(Path::new(created["worktree"]["path"].as_str().unwrap()))], cx));
+    panel_write(&panel, PanelWrite::Resume(id.into()), &panel_inputs(&git.repo), cx);
+    assert!(outcomes.read_with(cx, |events, _| !events.iter().any(|event| matches!(event, crate::task_panel::TaskPanelOutcome::Pick(_)))), "Resume used the pre-save snapshot");
+    drop(held);
+    wait_until(cx, |cx| host.read_with(cx, |h, _| h.launched_live("chat-codex-placeholder-chat").is_some()));
+    assert!(outcomes.read_with(cx, |events, _| !events.iter().any(|event| matches!(event, crate::task_panel::TaskPanelOutcome::Pick(_)))));
+    host.update(cx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_failed_archive_keeps_selected_panel(cx: &mut TestAppContext) {
+    if child("tru274_failed_archive_keeps_selected_panel") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let panel = panel_new(&host, cx);
+    let outcomes = cx.new(|cx| {
+        cx.subscribe(&panel, |events: &mut Vec<crate::task_panel::TaskPanelOutcome>, _, event, _| events.push(event.clone())).detach();
+        Vec::new()
+    });
+    let mut inputs = panel_inputs(&git.repo);
+    inputs.selected = Some(id.into());
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(cx, |h, cx| { h.task_save_gate = Some(gate.clone()); h.acknowledge_task_attention(id, cx); });
+    panel_write(&panel, PanelWrite::Archive(id.into()), &inputs, cx);
+    let premature = outcomes.read_with(cx, |events, _| events.contains(&crate::task_panel::TaskPanelOutcome::Back));
+    live_set_mode(&fixture.iced, 0o500);
+    drop(held);
+    wait_until(cx, |cx| panel.read_with(cx, |p, _| p.notice.is_some()));
+    live_set_mode(&fixture.iced, 0o700);
+    assert!(!premature, "Archive navigated before saving");
+    assert!(outcomes.read_with(cx, |events, _| !events.contains(&crate::task_panel::TaskPanelOutcome::Back)), "Failed Archive navigated away");
+    assert_eq!(panel_record(&host, id, cx).lifecycle, TaskLifecycle::Ready);
+    host.update(cx, |h, cx| h.quit(cx));
+}

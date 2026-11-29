@@ -235,7 +235,27 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) {
         if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.card_action(tab_id, action, cx));
+            if self.is_live()
+                && let gitterm_gpui_chat::interactions::TranscriptAction::Dismiss(request) = &action
+            {
+                let id = request.id.clone();
+                let chats = delivery_chats(cx);
+                self.defer_task_host_persistence(
+                    cx,
+                    move |owner, cx| owner.card_action(tab_id, action, cx),
+                    move |host, _| {
+                        host.dismiss_delegation(
+                            &chats,
+                            tab_id,
+                            &id,
+                            &chrono::Utc::now().to_rfc3339(),
+                        )?
+                        .saved
+                    },
+                );
+            } else {
+                self.defer_task_store(cx, move |owner, cx| owner.card_action(tab_id, action, cx));
+            }
             return;
         }
         use gitterm_gpui_chat::interactions::TranscriptAction as A;

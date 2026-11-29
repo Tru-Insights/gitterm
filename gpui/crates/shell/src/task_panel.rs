@@ -1488,6 +1488,80 @@ impl TaskPanel {
         let Some(owner) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) else {
             return;
         };
+        if matches!(write, Write::ArchiveFailed | Write::ArchiveFinished)
+            && !owner.update(cx, |o, cx| o.task_store_ready(cx))
+        {
+            let failed = write == Write::ArchiveFailed;
+            let key = (
+                String::new(),
+                if failed {
+                    "archive_failed"
+                } else {
+                    "archive_finished"
+                },
+            );
+            if !self.in_flight.insert(key.clone()) {
+                return;
+            }
+            let location = inputs.location.clone();
+            let selected = inputs.selected.clone();
+            let job = owner.update(cx, |o, cx| o.archive_batch_from_panel(location, failed, cx));
+            cx.spawn(async move |panel, cx| {
+                let result = job.await;
+                _ = panel.update(cx, |panel, cx| {
+                    panel.in_flight.remove(&key);
+                    match result {
+                        Ok(ids) => {
+                            if selected.as_ref().is_some_and(|id| ids.contains(id)) {
+                                cx.emit(TaskPanelOutcome::Back);
+                            }
+                        }
+                        Err(error) => panel.show_notice(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        if let Write::Resume(task_id) = &write
+            && !owner.update(cx, |o, cx| o.task_store_ready(cx))
+        {
+            let task_id = task_id.clone();
+            let key = (task_id.clone(), "resume");
+            if !self.in_flight.insert(key.clone()) {
+                return;
+            }
+            let inputs = inputs.clone();
+            let lookup = task_id.clone();
+            let job = owner.update(cx, |o, cx| {
+                o.with_task_store(cx, move |o, _| {
+                    Ok(o.host()
+                        .store()
+                        .as_ref()
+                        .and_then(|store| store.get(&lookup))
+                        .and_then(latest_conversation)
+                        .map(str::to_owned))
+                })
+            });
+            cx.spawn(async move |panel, cx| {
+                let result = job.await;
+                _ = panel.update(cx, |panel, cx| {
+                    panel.in_flight.remove(&key);
+                    match result {
+                        Ok(Some(chat_id)) => panel.write_live(
+                            Write::ResumeConversation { task_id, chat_id },
+                            &inputs,
+                            cx,
+                        ),
+                        Ok(None) => cx.emit(TaskPanelOutcome::Pick(task_id)),
+                        Err(error) => panel.show_notice(error, cx),
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let launch_task = match &write {
             Write::Launch { task_id, .. }
             | Write::Resume(task_id)
@@ -1666,6 +1740,16 @@ impl TaskPanel {
             };
             let inputs = inputs.clone();
             let job = owner.update(cx, |o, cx| {
+                if o.is_live()
+                    && !o.task_store_ready(cx)
+                    && let TaskMutation::Close { task_id } = &mutation
+                {
+                    let archived_selected = inputs.selected.as_deref() == Some(task_id);
+                    let result = o
+                        .archive_from_panel(task_id.clone(), cx)
+                        .map(|job| (None, Some(job), archived_selected));
+                    return gpui::Task::ready(result);
+                }
                 o.with_task_store(cx, move |o, cx| {
                     let action = {
                         let mut facts = o.panel_facts(cx);
@@ -1721,14 +1805,16 @@ impl TaskPanel {
                         return;
                     }
                     Ok((publish, job, archived_selected)) => {
+                        let saved = match job { Some(job) => job.await, None => Ok(()) };
+                        let succeeded = saved.is_ok();
                         _ = panel.update(cx, |panel, cx| {
                             if let Some((task_id, action)) = publish {
                                 panel.modal = Some(Modal::Publish { task_id, action, error: None });
                             }
-                            if archived_selected { cx.emit(TaskPanelOutcome::Back); }
+                            if succeeded && archived_selected { cx.emit(TaskPanelOutcome::Back); }
                             cx.notify();
                         });
-                        match job { Some(job) => job.await, None => Ok(()) }
+                        saved
                     }
                     Err(error) => {
                         let error = if let Some(task_id) = archive_id {
@@ -2992,9 +3078,7 @@ impl crate::Shell {
                 .ok_or_else(|| "The task host closed before Stop completed".to_owned())
                 .map(|host| {
                     let task_id = stop.task_id.clone();
-                    host.update(cx, |o, cx| {
-                        o.with_task_store(cx, move |o, cx| o.panel_stop_completed(&task_id, cx))
-                    })
+                    host.update(cx, |o, cx| o.complete_panel_stop(task_id, cx))
                 });
             match result {
                 Ok(job) => {
@@ -3117,7 +3201,7 @@ impl crate::Shell {
                 let job = owner.update(cx, |o, cx| {
                     o.with_task_store(cx, {
                         let task_id = task_id.clone();
-                        move |o, cx| o.launch_from_ui(&task_id, None, cx)
+                        move |o, cx| o.review_from_ui(&task_id, cx)
                     })
                 });
                 cx.spawn_in(window, async move |shell, cx| {
