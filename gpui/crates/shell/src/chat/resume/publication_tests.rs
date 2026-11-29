@@ -94,15 +94,21 @@ fn owner_tru274_f1_confirm_new_chat_in_nonempty_workspace(cx: &mut TestAppContex
     let _test_app = crate::test_app::Cleanup::new(cx);
     let repo = tempfile::tempdir().unwrap();
     let (root, shell, pane, cx) = fixture(cx, repo.path());
+    // Provider claims are process-wide even when each fixture has its own
+    // workspace store. Parallel tests must confirm distinct conversations.
     pane.update(cx, |pane, cx| {
-        pane.confirm_provider_id("confirmed-chat", cx).unwrap()
+        pane.confirm_provider_id("confirmed-nonempty-chat", cx)
+            .unwrap()
     });
     settle(&shell, cx);
     let file = document(root.path());
-    assert_eq!(file.workspaces[0].chats, ["earlier-chat", "confirmed-chat"]);
+    assert_eq!(
+        file.workspaces[0].chats,
+        ["earlier-chat", "confirmed-nonempty-chat"]
+    );
     assert_eq!(
         file.workspaces[0].tabs[1].chat_session_id.as_deref(),
-        Some("confirmed-chat")
+        Some("confirmed-nonempty-chat")
     );
     assert_catalog(&shell, &file, cx);
 }
@@ -113,7 +119,8 @@ fn owner_tru274_ordinary_single_workspace_publication_flows(cx: &mut TestAppCont
     let repo = tempfile::tempdir().unwrap();
     let (root, shell, pane, cx) = fixture(cx, repo.path());
     pane.update(cx, |pane, cx| {
-        pane.confirm_provider_id("confirmed-chat", cx).unwrap()
+        pane.confirm_provider_id("confirmed-publication-chat", cx)
+            .unwrap()
     });
     settle(&shell, cx);
     assert_catalog(&shell, &document(root.path()), cx);
@@ -293,7 +300,8 @@ fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
     let repo = tempfile::tempdir().unwrap();
     let (root, shell, pane, cx) = fixture(cx, repo.path());
     pane.update(cx, |pane, cx| {
-        pane.confirm_provider_id("confirmed-chat", cx).unwrap()
+        pane.confirm_provider_id("confirmed-setting-chat", cx)
+            .unwrap()
     });
     settle(&shell, cx);
     // Keep the close receipt unpublished while the chat setting queues its save.

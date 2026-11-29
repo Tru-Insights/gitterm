@@ -188,12 +188,23 @@ fn shell_with_peer(
     Entity<crate::task_host::TaskHostOwner>,
     &mut gpui::VisualTestContext,
 ) {
+    shell_with_chats(cx, peer, vec![])
+}
+fn shell_with_chats(
+    cx: &mut gpui::TestAppContext,
+    peer: bool,
+    chats: Vec<String>,
+) -> (
+    Entity<crate::Shell>,
+    Entity<crate::task_host::TaskHostOwner>,
+    &mut gpui::VisualTestContext,
+) {
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let base = root();
     let config = base.join("config");
     let repo = base.join("repo");
-    std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"placeholder-caller","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
+    std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"chats":chats,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"placeholder-caller","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
     if peer {
         let path = config.join("workspaces.json");
         let mut file: gitterm_core::workspace_config::WorkspacesFile =
@@ -281,6 +292,77 @@ fn wait(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[gpui::test]
+fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("tru274_first_provider_ack_confirms_mounted_live_chat") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    // Install Live before Shell startup so its ordinary mount_live_chat path
+    // restores the unsent tab; no direct confirmation or runtime injection.
+    let (shell, _host, cx) = shell_with_chats(cx, false, vec!["earlier-chat".into()]);
+    let pane = active(&shell, cx);
+    let claim = pane.read_with(cx, |pane, _| {
+        assert!(pane.controller.live);
+        assert!(pane.saved.session_id.is_none());
+        assert!(pane.controller.runtime.is_none());
+        assert!(pane.persisted_id.is_none());
+        pane.live_claim.clone().unwrap()
+    });
+    let view = pane.read_with(cx, |pane, _| pane.view.clone());
+    let callback = ChatPane::intent_callback(pane.downgrade());
+    for turn in 1..=2 {
+        view.update(cx, |_, cx| {
+            assert_eq!(
+                callback(
+                    ChatIntent::Send {
+                        text: format!("placeholder turn {turn}"),
+                        images: vec![],
+                    },
+                    cx,
+                )
+                .state,
+                gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+            );
+        });
+        wait(cx, |cx| {
+            pane.read_with(cx, |pane, _| {
+                pane.saved.session_id.as_deref() == Some("placeholder-turn-chat")
+                    && pane.user_prompts().len() == turn
+                    && !pane.is_working()
+            })
+        });
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
+            assert!(Arc::ptr_eq(&claim, pane.live_claim.as_ref().unwrap()));
+            assert_eq!(pane.persisted_id.as_deref(), Some("placeholder-turn-chat"));
+            pane.shutdown.drain().unwrap();
+        });
+    }
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(root().join("config/workspaces.json")).unwrap())
+            .unwrap();
+    assert_eq!(file.workspaces[0].tabs.len(), 1);
+    assert_eq!(
+        file.workspaces[0].tabs[0].session_uid.as_deref(),
+        Some("placeholder-caller")
+    );
+    assert_eq!(
+        file.workspaces[0].tabs[0].chat_session_id.as_deref(),
+        Some("placeholder-turn-chat")
+    );
+    assert_eq!(
+        file.workspaces[0].chats,
+        ["earlier-chat", "placeholder-turn-chat"]
+    );
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(&shell.owner.read(cx).chats["placeholder-caller"], &pane);
+        assert!(shell.owner.read(cx).error.is_none());
+    });
+    pane.update(cx, |pane, cx| pane.close(cx));
 }
 
 #[gpui::test]
