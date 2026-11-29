@@ -1047,6 +1047,11 @@ impl Backend {
             .cloned();
     }
 
+    /// PTY output only; grid revisions also include resize, scroll and clear.
+    pub fn output_revision(&self) -> u64 {
+        self.events.output_revision()
+    }
+
     pub fn revision(&self) -> u64 {
         self.events.revision()
     }

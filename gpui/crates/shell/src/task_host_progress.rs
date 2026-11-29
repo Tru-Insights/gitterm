@@ -13,6 +13,7 @@ use std::time::Instant;
 pub(super) struct Pending {
     progress: TaskProgress,
     activity: Option<Instant>,
+    changes: Option<ChangedFilesSummary>,
 }
 
 impl TaskHostOwner {
@@ -60,7 +61,7 @@ impl TaskHostOwner {
     pub(super) fn flush_task_progress(&mut self, cx: &mut Context<Self>) {
         for launched in self.launched.values_mut() {
             if let Some(view) = launched.view.upgrade() {
-                let revision = view.read(cx).backend().revision();
+                let revision = view.read(cx).backend().output_revision();
                 if revision != launched.progress_revision {
                     launched.progress_revision = revision;
                     self.progress
@@ -101,13 +102,16 @@ impl TaskHostOwner {
                         progress.last_activity_at = Some(coarse);
                     }
                 }
-                Some((id.clone(), progress))
+                let changes = pending.changes.clone().filter(|summary| {
+                    summary.changed != task.changes.changed || summary.staged != task.changes.staged
+                });
+                Some((id.clone(), progress, changes))
             })
             .collect();
         let mut changed = false;
         if let Some(store) = self.host.store_mut().as_mut() {
-            for (id, progress) in updates {
-                match store.update_progress(&id, progress, None, &now.to_rfc3339()) {
+            for (id, progress, changes) in updates {
+                match store.update_progress(&id, progress, changes, &now.to_rfc3339()) {
                     Ok(wrote) => changed |= wrote,
                     Err(error) => eprintln!("GitTerm V6 dropped a task progress update: {error}"),
                 }
@@ -124,7 +128,7 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) {
         let now = chrono::Utc::now().to_rfc3339();
-        let Some(store) = self.host.store_mut().as_mut() else {
+        let Some(store) = self.host.store().as_ref() else {
             return;
         };
         for (path, counts) in rows {
@@ -141,16 +145,10 @@ impl TaskHostOwner {
                 staged: u32::try_from(counts[0]).unwrap_or(u32::MAX),
                 checked_at: Some(now.clone()),
             };
-            if task.changes.changed == summary.changed && task.changes.staged == summary.staged {
-                continue;
-            }
-            let (id, progress) = (
-                task.task_id.clone(),
-                task.progress.clone().unwrap_or_default(),
-            );
-            if let Err(error) = store.update_progress(&id, progress, Some(summary), &now) {
-                eprintln!("GitTerm V6 dropped a task progress update: {error}");
-            }
+            self.progress
+                .entry(task.task_id.clone())
+                .or_default()
+                .changes = Some(summary);
         }
         cx.notify();
     }
@@ -158,6 +156,33 @@ impl TaskHostOwner {
 
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_grid_changes_do_not_stamp_activity(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.test_flush_progress(cx);
+        self.progress.remove(id);
+        let launched = self
+            .launched
+            .values_mut()
+            .find(|launched| launched.task_id == id)
+            .unwrap();
+        let view = launched.view.upgrade().unwrap();
+        let before = view.read(cx).backend().revision();
+        view.update(cx, |view, _| {
+            view.backend_mut().resize_cells(57, 17);
+            view.backend_mut().clear_screen();
+            assert!(view.backend_mut().sync());
+        });
+        assert!(view.read(cx).backend().revision() > before);
+        self.test_flush_progress(cx);
+        assert!(
+            !self.progress.contains_key(id),
+            "grid-only changes must not create pending activity"
+        );
+    }
+
     pub(crate) fn test_flush_progress(&mut self, cx: &mut Context<Self>) {
         self.progress_poll = Instant::now() - Duration::from_secs(5);
         self.flush_task_progress(cx);

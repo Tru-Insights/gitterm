@@ -431,21 +431,31 @@ impl ChatPane {
         pane.view.update(cx, |view, cx| {
             view.set_live_launch_settings(&settings, cx);
         });
-        if let Some(id) = id {
-            let (ticket, _) = pane
-                .controller
-                .adapter
-                .begin_history(pane.controller.target.clone(), config)
-                .context("Saved chat history cannot be restored")?;
-            pane.deferred_history = Some((projects, id, ticket));
+        if id.is_some() {
+            pane.controller.config = config.clone();
+            pane.deferred_history = Some((projects, config));
+        } else {
+            pane.controller.seed_launch(&settings);
         }
-        pane.controller.seed_launch(&settings);
         Ok(pane)
     }
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
-        let Some((projects, id, ticket)) = self.deferred_history.take() else {
+        let Some((projects, config)) = self.deferred_history.take() else {
             return;
         };
+        // Delivery can record live messages while this restored tab is hidden.
+        // Admit history at selection, as Iced does, before starting any read.
+        let Some((ticket, id)) = self
+            .controller
+            .adapter
+            .begin_history(self.controller.target.clone(), config)
+        else {
+            return;
+        };
+        // Launch-setting events belong after admission; they are not live output.
+        if let Some(launch) = &self.deferred_live {
+            self.controller.seed_launch(&launch.settings.borrow());
+        }
         self.view.update(cx, |view, cx| {
             view.set_read_only(Some("Restoring saved Claude session…".into()), cx);
         });
@@ -696,6 +706,70 @@ mod tests {
                     .contains("placeholder history")
             );
             assert!(pane.controller.runtime.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn tru274_review_f3_live_delivery_prevents_deferred_history_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        let services = ServiceContext::production(&dir.path().join("live"), "placeholder").unwrap();
+        cx.update(|cx| policy::install_live(services, cx).unwrap());
+        let projects = dir.path().join("placeholder-projects");
+        std::fs::create_dir_all(projects.join("slug")).unwrap();
+        std::fs::write(
+            projects.join("slug/placeholder-history.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"placeholder delivery\"}}\n",
+        )
+        .unwrap();
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            ChatPane::resume_configured(
+                RuntimeShutdown::new(),
+                preview.clone(),
+                workspace(dir.path()),
+                tab(
+                    dir.path(),
+                    "placeholder-caller".into(),
+                    Some("placeholder-history".into()),
+                ),
+                Some(projects),
+                None,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        let expected = pane.update(cx, |pane, cx| {
+            // The unselected pane's delivery receiver records a live exchange.
+            let target = pane.target();
+            let source = pane.controller.adapter.begin_runtime(target.clone());
+            pane.controller
+                .adapter
+                .receive(
+                    &source,
+                    &target,
+                    AgentEvent::Harness(gitterm_core::chat::types::HarnessEvent::TextDelta(
+                        "placeholder delivery".into(),
+                    )),
+                    None,
+                    |_, _| {},
+                )
+                .unwrap();
+            let expected = pane.controller.adapter.state().conversation.len();
+            pane.load_saved_history(cx);
+            assert!(
+                !pane.history_loading,
+                "admission must be checked when selection starts the read"
+            );
+            expected
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.controller.adapter.state().conversation.len(), expected);
+            assert!(pane.resume_error.is_none());
         });
     }
 

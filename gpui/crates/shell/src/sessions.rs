@@ -1907,8 +1907,23 @@ impl crate::Shell {
                                         | gitterm_core::park::Effect::Close { .. }
                                         | gitterm_core::park::Effect::Return { activate: true, .. }
                                 );
+                                let activate = match &effect {
+                                    gitterm_core::park::Effect::Return {
+                                        uid,
+                                        activate: true,
+                                        ..
+                                    } => shell
+                                        .workspaces
+                                        .iter()
+                                        .find(|w| w.runtime_uid == *uid)
+                                        .map(|w| w.workspace.id),
+                                    _ => None,
+                                };
                                 shell.apply_park(effect, window, cx);
                                 shell.select_bar_workspace(cx);
+                                if let Some(id) = activate {
+                                    shell.select_workspace_id(id, window, cx);
+                                }
                                 if close_sheet {
                                     shell.park_sheet = None;
                                     shell.park_subscription = None;

@@ -461,8 +461,7 @@ pub(crate) struct ChatPane {
     history_loading: bool,
     deferred_history: Option<(
         Option<PathBuf>,
-        String,
-        gitterm_core::chat::state::HistoryTicket,
+        gitterm_core::chat::types::AgentBackendConfig,
     )>,
     defaults_loading: bool,
     persisted_id: Option<String>,

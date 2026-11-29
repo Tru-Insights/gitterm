@@ -26,7 +26,7 @@ entrypoint. BG62 and BG116 were also rerun with their final fixtures and failed.
 | BG65 | src/main.rs:18868, :19888, :20090 | Shell observes host changes and refreshes authoritative roster facts immediately instead of waiting for the 15-second poll. | bg65_task_update_refreshes_roster_before_periodic_poll |
 | BG77 | src/main.rs:24541, :7952, :40765 | Visible Tasks rail polls the existing Git-view collector at 15 seconds, displays unmanaged rows and routes actions to existing worktree handlers. | bg77_visible_task_rail_reads_unmanaged_worktrees |
 | BG78 | src/main.rs:8946, :8965 | Final identity pass calls the existing identity persistence path before terminal teardown. | bg78_quit_saves_last_worker_identity |
-| BG79 | src/main.rs:8938; crates/gitterm-core/src/codex_runner.rs:550 | **Deferred product decision**, below. Existing GPUI run-stop policy unchanged. | No test claimed for an unimplemented policy change. |
+| BG79 | src/main.rs:8938; crates/gitterm-core/src/codex_runner.rs:550 | **D28 approved exception**, below. Existing GPUI run-stop policy unchanged. | No test claimed for an unimplemented policy change. |
 | BG101 | src/main.rs:23528, :5350 | Bottom terminals use their real terminal-N browser caller and fixed creation label; closing removes that caller from owner sync/release. | bg101_bottom_browser_caller_is_labelled_and_removed |
 | BG102 / EV373 | src/main.rs:23949 | Browser completion removes availability, shows the error, clears status/action/active operation, and rejects stale poll/action completions. | bg102_ev373_browser_server_exit_removes_availability |
 | BG108 | src/main.rs:14868 | Running parked return queues the shared notification script with exact Back from parked text, excluding NeedsYou and honoring the setting. | bg108_park_return_posts_iced_notification_text |
@@ -47,19 +47,13 @@ Existing selected-history, remote-close, delivery, task-panel and worker tests
 cover the surrounding contracts. The terminal title regression now explicitly
 flushes the five-second progress tick before checking persisted title text.
 
-## BG79 handoff
+## BG79 / D28
 
-Matching Iced would remove GPUI's explicit process-group stop and three-second
-run wait at quit. That removes an existing GPUI cleanup guarantee and intersects
-D4/1b, so no policy is guessed.
-
-1. Match Iced: retain a caller-owned LogWriter, stop/close logging at quit,
-   cancel/drop the runner (its child has kill-on-drop), and rely on the
-   surviving-writer startup barrier for descendants.
-2. Keep GPUI: retain process-group stop and its bounded run wait, documenting
-   this as an approved quit-policy difference.
-
-Neither option is implemented by this lane.
+D28 keeps GPUI's existing explicit Codex process-group stop and three-second
+run wait at quit as an approved parity exception. Matching Iced would remove
+that cleanup guarantee and instead use its caller-owned log close, runner
+drop/kill-on-drop and surviving-writer startup barrier. No quit-process policy
+change is implemented by this lane.
 
 ## Ownership boundary
 
@@ -103,3 +97,66 @@ nice -n 10 scripts/cargo.sh test -j 4 --manifest-path gpui/Cargo.toml -p gitterm
 It ran with `RUST_TEST_THREADS=4`, `TMPDIR=/private/tmp/gitterm-tru274-w6a/tmp`,
 an isolated temporary HOME/config root, and `CARGO_TARGET_DIR` set to this
 worktree's `target/gpui`.
+
+## Review fixes on 25251db (F1–F6)
+
+Base for this follow-up: `25251db`. Six named tests were first run with that
+commit's production code unchanged (only the new tests and a `#[cfg(test)]`
+access helper were added). Every named regression failed at its expected
+assertion; the filtered run exited 101: 12 passed, 6 failed. Those 12 passes
+were existing tests sharing the `tru274_review_` prefix.
+
+| Finding | Iced reference matched | Fix | Named regression | Result on 25251db |
+| --- | --- | --- | --- | --- |
+| F1 | `src/main.rs:9124` `save_shutdown_workspaces`, `:9150` final recapture | Use DesktopStore's existing runtime edit path, retaining the validated final cwd snapshot as dirty after IO failure so `drain` retries it. Keep accepted-close protection. | `tru274_review_f1_quit_snapshot_survives_failed_write` | FAIL: after storage recovers, drain does not recreate workspaces.json with the captured cwd. |
+| F2 | `src/main.rs:14829` `apply_park_return`, `:14882` `settle_active_workspace` | Selecting a Live running park requests an activating return and waits for its successful save completion before selecting/persisting. Existing panes remain owned by the workspace. | `tru274_review_f2_live_park_return_finishes_before_selection` | FAIL: active selection changes while the persisted return is still pending. |
+| F3 | `src/main.rs:33049` `start_agent_history_load`, shared `BeginHistory` admission | Defer `begin_history` and its ticket until selection starts the read. Record initial launch-setting events after admission; live delivery makes admission fail before any transcript read. Use the admitted session id. | `tru274_review_f3_live_delivery_prevents_deferred_history_read` | FAIL: a history read starts after the hidden pane records live delivery. |
+| F4 | `src/main.rs:9926` `workspace_config`, `:20493` remote terminal restoration | In the unchanged legacy-record fallback, persist the complete projected tab, including generated session identity and normalized terminal fields. | `tru274_review_f4_quit_persists_projected_legacy_remote_tab` | FAIL: saved record lacks generated UID/repo_dir and retains fields removed by terminal normalization. |
+| F5 | `src/main.rs:30961` snapshot capture, `:12062` `flush_task_progress` | Keep the latest changed-files summary in pending progress; flush it synchronously with phase/line/activity on the existing five-second cadence. Ignore checked_at-only changes. | `tru274_review_f5_changes_wait_for_progress_flush` | FAIL: capturing a snapshot immediately changes tasks.json. |
+| F6 | `src/main.rs:24295` backend-event activity stamp, `:12062` coarse flush | Advance a separate atomic counter only when PTY bytes are parsed. Task activity observes that counter; resize, clear and scroll invalidations only advance the grid revision. | `tru274_review_f6_grid_edits_do_not_stamp_task_activity` | FAIL: resizing/clearing the terminal creates pending task activity. |
+
+The fixed focused run passed (18 passed, 0 failed). Ordinary selected and lazy
+history regressions also passed (6 passed, 0 failed). The final whole-shell
+run below includes every original test from 25251db and the six new cases.
+
+D22, D26 and D27 remain unchanged: task-store writes are synchronous. D28
+resolves the earlier BG79 handoff in favor of retaining GPUI's Codex
+process-group stop and bounded quit wait. Iced and all W6b-owned files are
+unchanged by these review fixes. All fixtures are placeholders; process tests
+use temporary HOME/config roots and inert test programs. No app was launched.
+
+Follow-up verification notes:
+
+- The first whole-shell run was 1090 passed, 1 failed (EV267). Its test clock
+  advanced once and then stopped worker ticks while waiting for an immediate
+  snapshot write. The corrected fixture keeps simulated ticks advancing while
+  the real five-second debounce elapses; its 15-second deadline and all count
+  assertions are unchanged. The targeted recheck passed in 5.25s.
+- The additional terminal suite initially had 108 passes and one 200 MB parser
+  deadline timeout at default test concurrency. With four test threads it
+  passed all 109 tests in 12.17s, including the same unchanged stress test.
+
+Final review-fix verification (all exit 0):
+
+| Check | Result |
+| --- | --- |
+| Whole GPUI shell lib suite, `RUST_TEST_THREADS=4` | 1091 passed, 0 failed, 0 ignored; 224.52s. Includes all 1085 original tests and six new regressions. |
+| GPUI chat tests | 292 passed, 0 failed, 0 ignored; 39.68s. Doc tests also pass. |
+| GPUI terminal lib suite, `RUST_TEST_THREADS=4` | 109 passed, 0 failed, 0 ignored; 12.17s. |
+| Root `cargo test -j 4` | Workspace unit/integration/doc tests pass; existing ignored tests retained. |
+| Root `cargo build -j 4` | Exit 0. |
+| Root `cargo clippy -j 4 --all-targets -- -D warnings` | Exit 0. |
+| GPUI `scripts/cargo.sh clippy -j 4 --manifest-path gpui/Cargo.toml --all-targets -- -D warnings` | Exit 0 after the final test edit. |
+| Root and GPUI format checks; `git diff --check` | Exit 0. |
+
+Final required suite result lines:
+
+```text
+test result: ok. 1091 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 224.52s
+test result: ok. 292 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.68s
+```
+
+Final checks use `nice -n 10`, `-j 4`, `TMPDIR=/private/tmp/tru274-review-tmp`,
+worktree-local `target` / `target/gpui`, and offline Cargo. The whole shell and
+chat suites were rerun after the EV267 fixture correction. No app/visual run,
+optional Excalidraw feature run, merge or push was performed.

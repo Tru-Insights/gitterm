@@ -996,3 +996,26 @@ fn remote_resume_f3_running_observations_are_machine_scoped_and_replaced_on_succ
     *client.running_error.lock().unwrap() = Some("placeholder transient failure".into());
     assert_eq!(observed.lookup(&client, &a, id).unwrap(), None);
 }
+
+#[gpui::test]
+fn tru274_review_f4_quit_persists_projected_legacy_remote_tab(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_review_f4_quit_persists_projected_legacy_remote_tab") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, _) = fixture();
+    let mut document = review19_document();
+    document["workspaces"][0]["tabs"] = json!([{"dir":"/srv/root/sub","tab_kind":"terminal","agent_config":{"backend":"claude","model":"default"},"worker_shutdown_refused":true,"startup_command":"placeholder-attach","chat_session_id":"placeholder-remote-terminal"}]);
+    review19_write(&fixture, &document);
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, vcx) = golive19_shell(&fixture, &host, cx);
+    let projected = shell.read_with(vcx, |shell, cx| shell.live_workspace_tabs(shell.active(cx).runtime_uid, cx));
+    assert!(projected[0].session_uid.is_some());
+    let save = shell.read_with(vcx, |shell, cx| shell.save_remote_tabs_on_quit(cx));
+    let (sent, received) = std::sync::mpsc::channel();
+    vcx.background_executor.spawn(async move { save.await; sent.send(()).unwrap(); }).detach();
+    wait_until(vcx, |_| received.try_recv().is_ok());
+    assert_eq!(serde_json::to_value(golive19_disk_tabs(&fixture)).unwrap(), serde_json::to_value(&projected).unwrap());
+    golive19_stop(&shell, vcx);
+    host.update(vcx, |host, cx| host.quit(cx));
+}

@@ -1336,7 +1336,7 @@ impl Shell {
         cx.background_executor().spawn(async move {
             if let Some(store) = store {
                 let save = store
-                    .transact_workspaces(move |file| {
+                    .edit_runtime_workspaces(move |file| {
                         for (key, location, tabs, bottom, previous_tabs, previous_bottom) in saves {
                             if !file
                                 .workspaces
@@ -1371,7 +1371,7 @@ impl Shell {
                                         == serde_json::to_value(previous)
                                             .map_err(|e| e.to_string())?
                                 {
-                                    saved.dir = tab.dir;
+                                    *saved = tab;
                                 }
                             }
                             // Bottom terminals have no stable UID. Preserve an accepted
@@ -2435,6 +2435,64 @@ mod parity_live_controls_tests {
     }
     fn disk(f: &Fixture) -> gitterm_core::workspace_config::WorkspacesFile {
         serde_json::from_slice(&std::fs::read(f.iced().join("workspaces.json")).unwrap()).unwrap()
+    }
+
+    #[gpui::test]
+    fn tru274_review_f2_live_park_return_finishes_before_selection(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        enable(&f, cx);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.folder_picker_outcome(
+                &FolderPickerOutcome::Confirm {
+                    purpose: FolderPickerPurpose::OpenFolder,
+                    remote_id: Some("mini".into()),
+                    dir: "/srv/placeholder".into(),
+                },
+                window,
+                cx,
+            )
+        });
+        settle(&f, cx);
+        let id = f.shell.read_with(cx, |s, cx| s.active(cx).workspace.id);
+        let panes = f.shell.read_with(cx, |s, cx| s.active(cx).panes.clone());
+        f.shell.update_in(cx, |s, window, cx| {
+            let target = s.active(cx).park_target(cx);
+            s.park_workspace(&target, gitterm_core::park::Mode::KeepRunning, window, cx);
+        });
+        settle(&f, cx);
+        f.shell.update_in(cx, |s, window, cx| {
+            assert_ne!(s.active_workspace(cx), Some(id));
+            s.select_workspace_id(id, window, cx);
+            assert_ne!(
+                s.active_workspace(cx),
+                Some(id),
+                "selection must wait for the persisted return"
+            );
+        });
+        settle(&f, cx);
+        let store = cx.read(|cx| {
+            cx.global::<crate::workspace_config::LiveWorkspaces>()
+                .0
+                .clone()
+        });
+        store.drain().wait().unwrap();
+        let saved = disk(&f);
+        assert_eq!(
+            saved.workspaces[saved.active_workspace].dir,
+            "/srv/placeholder"
+        );
+        assert!(saved.workspaces[saved.active_workspace].active);
+        f.shell.read_with(cx, |s, cx| {
+            assert_eq!(s.active_workspace(cx), Some(id));
+            assert!(s.active(cx).on_bar());
+            assert_eq!(s.active(cx).panes, panes);
+            assert!(
+                s.owner.read(cx).error.is_none(),
+                "{:?}",
+                s.owner.read(cx).error
+            );
+        });
     }
 
     #[gpui::test]

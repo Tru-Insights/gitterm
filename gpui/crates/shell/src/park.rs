@@ -153,6 +153,15 @@ impl Shell {
         };
         match &state.parked {
             Some(parked) if parked.running => {
+                if cx
+                    .try_global::<crate::workspace_config::LiveWorkspaces>()
+                    .is_some()
+                {
+                    let key = state.park_key(cx);
+                    self.park_intent(None, Intent::Resume(key), window, cx);
+                    // The successful return completion activates and persists selection.
+                    return false;
+                }
                 let uid = state.runtime_uid;
                 self.park_intent(None, Intent::Return { uid, woke: None }, window, cx);
                 true
