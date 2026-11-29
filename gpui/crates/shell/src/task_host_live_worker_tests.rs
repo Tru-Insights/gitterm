@@ -31,7 +31,7 @@ trap 'echo term >> "DIR/term-'"$n"'"; exec /bin/sleep 60' TERM
 read -r placeholder
 exec /bin/sleep 60
 "#.replace("DIR", &trace.path().display().to_string());
-        for name in ["claude", "codex"] {
+        for name in ["claude", "codex", "codex-wrapper"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -57,7 +57,7 @@ exec /bin/sleep 60
     }
     fn ignore_hup(&self) {
         let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin");
-        for name in ["claude", "codex"] {
+        for name in ["claude", "codex", "codex-wrapper"] {
             let path = bin.join(name);
             let script = std::fs::read_to_string(&path).unwrap();
             std::fs::write(

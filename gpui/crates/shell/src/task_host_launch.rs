@@ -2655,7 +2655,7 @@ pub(super) fn claude_transcript_exists(projects: &Path, session_id: &str) -> boo
 }
 
 /// Iced's `preset_conversation_backend`.
-fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {
+pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {
     let name = name.to_lowercase();
     let executable = command
         .split_whitespace()

@@ -174,6 +174,71 @@ fn tru274_row69_startup_records_conversation_and_reports_after_30_seconds(cx: &m
 }
 
 #[gpui::test]
+fn tru274_codex_named_wrapper_startup_records_conversation_and_reports_after_30_seconds(
+    cx: &mut TestAppContext,
+) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_codex_named_wrapper_startup_records_conversation_and_reports_after_30_seconds") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    std::fs::write(
+        fixture.iced.join("settings.json"),
+        serde_json::to_vec(&json!({"agent_presets":[{"name":"Codex","command":"codex-wrapper -m placeholder"}]})).unwrap(),
+    ).unwrap();
+    fresh_limits(&fixture, false);
+    let (owner, sender) = start(&fixture, cx);
+    fake.prepare_recorder(&owner, cx);
+    let created = create(cx, &sender, &git.repo);
+    let task = created["task_id"].as_str().unwrap();
+    let launched = launch_live(cx, &sender, task, "Codex").unwrap();
+    let session = launched["session_id"].as_str().unwrap();
+    wait_until(cx, |_| fake.file("ready", 1).exists());
+    owner.update(cx, |owner, _| owner.own_worker(worker_delegation("watchdog", task, session)));
+
+    let record = stored_task(&owner, task, cx).sessions[0].clone();
+    assert_eq!(record.objective_delivery, gitterm_core::tasks::ObjectiveDeliveryState::Pending);
+    let day = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".codex/sessions")
+        .join(chrono::Local::now().format("%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&day).unwrap();
+    let transcript = [
+        json!({"timestamp":record.created_at,"type":"session_meta","payload":{"id":"placeholder-wrapper-started","cwd":created["worktree"]["path"],"originator":"codex_cli_rs"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("GitTerm task session: {session}")}]}}),
+    ].iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+    std::fs::write(day.join("rollout-placeholder-wrapper.jsonl"), transcript).unwrap();
+    let mut clock = Instant::now();
+    let mut tick = |cx: &mut TestAppContext| {
+        clock += Duration::from_secs(5);
+        owner.update(cx, |owner, cx| owner.poll_task_watchdogs_at(clock, cx));
+    };
+    wait_until(cx, |cx| {
+        tick(cx);
+        stored_task(&owner, task, cx).sessions[0].conversation.is_some()
+    });
+    let confirmed = stored_task(&owner, task, cx).sessions[0].clone();
+    assert_eq!(confirmed.conversation.unwrap().session_id, "placeholder-wrapper-started");
+    assert_eq!(confirmed.objective_delivery, gitterm_core::tasks::ObjectiveDeliveryState::Delivered);
+
+    edit_background_store(&owner, cx, |doc| {
+        doc["tasks"][0]["sessions"][0]["objective_delivery"] = json!("pending");
+        doc["tasks"][0]["sessions"][0]["conversation"] = serde_json::Value::Null;
+        doc["tasks"][0]["sessions"][0]["created_at"] = json!((chrono::Utc::now()-chrono::Duration::seconds(31)).to_rfc3339());
+    });
+    std::fs::remove_file(day.join("rollout-placeholder-wrapper.jsonl")).unwrap();
+    wait_until(cx, |cx| {
+        tick(cx);
+        stored_task(&owner, task, cx).handoff.is_some()
+    });
+    assert!(stored_task(&owner, task, cx).handoff.as_ref().unwrap().summary.starts_with(
+        "Worker stuck at startup: no harness session appeared within 30 seconds\n\nScreen tail:"
+    ));
+    owner.update(cx, |owner, cx| owner.quit(cx));
+}
+
+#[gpui::test]
 fn tru274_row70_stable_prompt_reports_at_60_seconds_once(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     if child("tru274_row70_stable_prompt_reports_at_60_seconds_once") {

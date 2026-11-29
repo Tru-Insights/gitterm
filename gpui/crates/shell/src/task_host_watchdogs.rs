@@ -70,17 +70,7 @@ impl TaskHostOwner {
                             .agent_presets
                             .iter()
                             .find(|p| &p.name == preset_name)
-                            .and_then(|p| {
-                                match gitterm_core::workers::provider_for_command(&p.command) {
-                                    gitterm_core::workers::WorkerProvider::Codex => {
-                                        Some(HarnessConversationBackend::Codex)
-                                    }
-                                    gitterm_core::workers::WorkerProvider::Claude => {
-                                        Some(HarnessConversationBackend::Claude)
-                                    }
-                                    _ => None,
-                                }
-                            })
+                            .and_then(|p| super::launch::preset_backend(&p.name, &p.command))
                     });
                 let unconfirmable_claude = backend == Some(HarnessConversationBackend::Claude)
                     && session.conversation.is_none();
