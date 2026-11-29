@@ -30,7 +30,7 @@ pub(crate) struct Snapshot {
     watch_dirty: bool,
     // Iced's task-branch lookup state: scoped to this admitted root, forgotten
     // outside the 14-day attribution window; refreshed on completion or Refresh.
-    branch_reads:
+    pub(crate) branch_reads:
         HashMap<gitterm_core::work::pr_discovery::TaskBranch, (String, Vec<prs::BranchPr>)>,
 }
 impl Snapshot {
@@ -462,6 +462,16 @@ impl LivePrs {
             }
         }
         Ok(())
+    }
+    /// A finished worker requests its own branch again, as Iced does.
+    pub(crate) fn request_task_branch(
+        &self,
+        branch: &gitterm_core::work::pr_discovery::TaskBranch,
+    ) {
+        if let Some((stamp, _)) = self.snapshot.lock().unwrap().branch_reads.get_mut(branch) {
+            stamp.clear();
+        }
+        self.wake.notify_one();
     }
     pub fn request_refresh(&self) {
         self.refresh_requested.store(true, Ordering::SeqCst);

@@ -661,9 +661,9 @@ fn live_attach_failure_stops_unpublished_fake(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn live_worker_deadline_uses_iced_time_limit_result_and_stop(cx: &mut TestAppContext) {
+fn tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("live_worker_deadline_uses_iced_time_limit_result_and_stop") {
+    if child("tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop") {
         return;
     }
     cx.background_executor.allow_parking();
@@ -671,7 +671,7 @@ fn live_worker_deadline_uses_iced_time_limit_result_and_stop(cx: &mut TestAppCon
     let (fixture, git) = fixture();
     worker_settings(&fixture);
     fresh_limits(&fixture, false);
-    let (_chats, caller) = open_live_caller(&fixture, &git, cx);
+    let (chats, caller) = open_live_caller(&fixture, &git, cx);
     let (owner, sender) = start(&fixture, cx);
     owner.read_with(cx, |owner, _| owner.claude_mcp_servers(&caller));
     fake.prepare_recorder(&owner, cx);
@@ -685,8 +685,36 @@ fn live_worker_deadline_uses_iced_time_limit_result_and_stop(cx: &mut TestAppCon
         Some(&caller),
     )
     .unwrap();
+    chats.owner.update(cx, |owner, _| {
+        owner.notifications = Some(crate::notifications::Notifications::new(Instant::now()))
+    });
     let session = result["task_session_id"].as_str().unwrap();
     let id = result["delegation_id"].as_str().unwrap();
+    let branch = gitterm_core::work::pr_discovery::TaskBranch {
+        repo: "placeholder/repo".into(),
+        branch: "placeholder-branch".into(),
+    };
+    let other = gitterm_core::work::pr_discovery::TaskBranch {
+        repo: "placeholder/other".into(),
+        branch: "other-branch".into(),
+    };
+    let mut snapshot = crate::pr_live::Snapshot::default();
+    snapshot
+        .branch_reads
+        .insert(branch.clone(), ("already-read".into(), vec![]));
+    snapshot
+        .branch_reads
+        .insert(other.clone(), ("unrelated-read".into(), vec![]));
+    let prs = crate::pr_live::LivePrs::with_client(
+        &fixture.iced,
+        snapshot,
+        Arc::new(|| Err("fake PR lookup: must only request on the owner".into())),
+    );
+    cx.update(|cx| cx.set_global(prs.clone()));
+    edit_background_store(&owner, cx, |doc| {
+        doc["tasks"][0]["repository"]["remote_url"] = json!("https://github.com/placeholder/repo");
+        doc["tasks"][0]["branch"] = json!("placeholder-branch");
+    });
     wait_until(cx, |_| fake.file("ready", 1).exists());
     wait_until(cx, |cx| {
         owner.update(cx, |owner, cx| {
@@ -713,6 +741,27 @@ fn live_worker_deadline_uses_iced_time_limit_result_and_stop(cx: &mut TestAppCon
     });
     let saved = TaskStore::load(fixture.source()).unwrap();
     let record = saved.delegation(id).unwrap();
+    settle(cx);
+    let reason = chats.owner.read_with(cx, |owner, cx| {
+        owner.chats[&caller]
+            .read(cx)
+            .notification_attention
+            .test_reason()
+    });
+    assert_eq!(
+        reason,
+        Some(gitterm_core::attention::AttentionReason::DelegationFailed(
+            gitterm_core::tasks::DelegationKind::Implement
+        ))
+    );
+    assert!(
+        prs.read(|snapshot| snapshot.branch_reads[&branch].0.is_empty()),
+        "deadline must request its task branch PR lookup"
+    );
+    assert_eq!(
+        prs.read(|snapshot| snapshot.branch_reads[&other].0.clone()),
+        "unrelated-read"
+    );
     assert!(record.time_limit_reached_at.is_some());
     assert!(record.status.is_final());
     assert!(!record.is_delivered());

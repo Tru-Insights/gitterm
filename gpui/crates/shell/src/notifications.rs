@@ -38,6 +38,10 @@ pub(crate) struct ChatAttention {
     pub(crate) wake: Option<WakeReason>,
 }
 impl ChatAttention {
+    #[cfg(test)]
+    pub(crate) fn test_reason(&self) -> Option<AttentionReason> {
+        self.reason
+    }
     pub(crate) fn event(&mut self, event: &HarnessEvent, pending: bool) {
         match event {
             HarnessEvent::RuntimeRequest { request_id, .. } => {
@@ -505,6 +509,26 @@ impl WorkspaceOwner {
 /// A report is an event, not a scan of durable blocked records: restored
 /// results do not become new parent attention after the grace period.
 pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App) {
+    parent_attention(
+        parent,
+        if status == HandoffStatus::Blocked {
+            AttentionReason::DelegationBlocked(DelegationKind::Implement)
+        } else {
+            AttentionReason::DelegationReady(DelegationKind::Implement)
+        },
+        cx,
+    );
+}
+
+pub(crate) fn worker_time_limit_reached(parent: &str, cx: &mut App) {
+    parent_attention(
+        parent,
+        AttentionReason::DelegationFailed(DelegationKind::Implement),
+        cx,
+    );
+}
+
+fn parent_attention(parent: &str, reason: AttentionReason, cx: &mut App) {
     let Some(owner) = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()
         .and_then(|source| source.owner.upgrade())
@@ -525,12 +549,7 @@ pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App)
         });
         if !front {
             chat.update(cx, |chat, _| {
-                chat.notification_attention
-                    .set(if status == HandoffStatus::Blocked {
-                        AttentionReason::DelegationBlocked(DelegationKind::Implement)
-                    } else {
-                        AttentionReason::DelegationReady(DelegationKind::Implement)
-                    });
+                chat.notification_attention.set(reason);
             });
         }
     });

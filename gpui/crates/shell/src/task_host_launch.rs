@@ -146,14 +146,15 @@ impl Drop for HostTerminal {
 /// A launched session, adopted or not: liveness and the provider it
 /// spends, for worker lookup and plan limits.
 pub(super) struct Launched {
-    task_id: String,
+    pub(super) task_id: String,
+    pub(super) cwd: PathBuf,
     provider: Option<Provider>,
-    view: gpui::WeakEntity<TerminalView>,
+    pub(super) view: gpui::WeakEntity<TerminalView>,
     /// The pane's target, for the reducer's session facts.
     target: session::Target,
     /// Iced's `task_live_state` for the tab: working from an agent's
     /// launch, none once its child exited.
-    live: Option<TaskSessionLiveState>,
+    pub(super) live: Option<TaskSessionLiveState>,
     /// Iced's tab attention `HumanInputRequired`: set when the worker
     /// reports blocked or its turn ends, cleared by any input written to the
     /// terminal (its input callback, off the host).
@@ -163,6 +164,7 @@ pub(super) struct Launched {
     shutdown_refused: bool,
     title: Option<String>,
     process: Option<gitterm_core::worker_process::WorkerProcess>,
+    pub(super) watchdog: super::watchdogs::Watchdog,
 }
 
 pub(super) enum Started {
@@ -440,6 +442,7 @@ impl TaskHostOwner {
             session_id.clone(),
             Launched {
                 task_id: task_id.to_string(),
+                cwd: folder.clone(),
                 provider: launch_provider(&command),
                 view: terminal.view.downgrade(),
                 target: target.clone(),
@@ -448,6 +451,7 @@ impl TaskHostOwner {
                 closing: false,
                 shutdown_refused: false,
                 title: None,
+                watchdog: Default::default(),
                 process: None,
             },
         );
@@ -833,6 +837,7 @@ impl TaskHostOwner {
             session_id.clone(),
             Launched {
                 task_id: task_id.to_string(),
+                cwd: worktree.clone(),
                 provider,
                 view: terminal.view.downgrade(),
                 target: target.clone(),
@@ -841,6 +846,7 @@ impl TaskHostOwner {
                 closing: false,
                 shutdown_refused: false,
                 title: None,
+                watchdog: Default::default(),
                 process,
             },
         );
@@ -1065,6 +1071,9 @@ impl TaskHostOwner {
         let resumed_waiting = self.launched.get(session_id).is_some_and(|launched| {
             gitterm_core::task_host::input_resumes_waiting(launched.live, launched.title.as_deref())
         });
+        if let Some(launched) = self.launched.get_mut(session_id) {
+            launched.watchdog.prompt = Default::default();
+        }
         if !resumed_blocked && !resumed_waiting {
             return;
         }
@@ -1526,6 +1535,7 @@ impl TaskHostOwner {
                 session_id.clone(),
                 Launched {
                     task_id: task.task_id.clone(),
+                    cwd: cwd.clone(),
                     provider: command.as_deref().and_then(launch_provider),
                     view: terminal.view.downgrade(),
                     target: target.clone(),
@@ -1534,6 +1544,7 @@ impl TaskHostOwner {
                     closing: false,
                     shutdown_refused: tab.worker_shutdown_refused,
                     title: None,
+                    watchdog: Default::default(),
                     process,
                 },
             );
@@ -1615,10 +1626,10 @@ impl TaskHostOwner {
         }
         self.poll_live_plan_limits(cx);
         self.persist_live_worker_identities();
-        self.expire_live_worker_limits();
+        self.expire_live_worker_limits(cx);
+        self.poll_task_watchdogs(cx);
         self.close_live_final_workers(cx);
         self.promote_queued_tasks(cx);
-        self.start_queued_runs(cx);
     }
 
     fn discard_unpublished_worker(
@@ -1782,9 +1793,9 @@ impl TaskHostOwner {
         }
     }
 
-    fn expire_live_worker_limits(&mut self) {
+    fn expire_live_worker_limits(&mut self, cx: &mut Context<Self>) {
         let now = chrono::Utc::now();
-        let Some(store) = self.host.store_mut().as_mut() else {
+        let Some(store) = self.host.store().as_ref() else {
             return;
         };
         let expired: Vec<_> = store.delegations().iter().filter_map(|delegation| {
@@ -1795,17 +1806,47 @@ impl TaskHostOwner {
                 Ok(None) => false,
                 Err(error) => { eprintln!("[delegation] cannot restore worker time limit: {error}; stopping worker"); true }
             };
-            expired.then(|| (delegation.delegation_id.clone(), task_id.clone(), delegation.options.time_limit_minutes.unwrap_or_default()))
+            let place = store.get(task_id).and_then(|task| task.worktree.path.as_deref());
+            expired.then(|| (delegation.delegation_id.clone(),
+                gitterm_core::delegations::time_limit_message(delegation.options.time_limit_minutes.unwrap_or_default(), place, true),
+                delegation.parent.session_uid.clone()))
         }).collect();
-        for (id, task, minutes) in expired {
-            let place = store
-                .get(&task)
-                .and_then(|task| task.worktree.path.as_deref());
-            let message = gitterm_core::delegations::time_limit_message(minutes, place, true);
-            if let Err(error) = store.stop_delegation_at_time_limit(&id, message, &now.to_rfc3339())
-            {
+        for (id, message, parent) in expired {
+            eprintln!("[delegation] {id}: {message}");
+            if let Err(error) = self.writable_store().and_then(|store| {
+                store
+                    .stop_delegation_at_time_limit(&id, message, &now.to_rfc3339())
+                    .map_err(|e| e.to_string())
+            }) {
                 eprintln!("[delegation] {id}: {error}");
             }
+            cx.defer(move |cx| crate::notifications::worker_time_limit_reached(&parent, cx));
+            self.request_finished_task_prs(&id, cx);
+        }
+    }
+
+    /// Iced's request_finished_task_prs: invalidate only this recent task branch.
+    pub(super) fn request_finished_task_prs(&self, id: &str, cx: &App) {
+        let Some(prs) = cx.try_global::<crate::pr_live::LivePrs>() else {
+            return;
+        };
+        let Some(store) = self.host.store().as_ref() else {
+            return;
+        };
+        let Some(delegation) = store.delegation(id) else {
+            return;
+        };
+        let uid_to_chat = super::delivery::delivery_chats(cx)
+            .into_iter()
+            .filter_map(|chat| Some((chat.session_uid, chat.chat_session_id?)))
+            .collect();
+        if let Some((_, branch)) = gitterm_core::work::pr_discovery::task_branch(
+            store,
+            delegation,
+            chrono::Utc::now(),
+            &uid_to_chat,
+        ) {
+            prs.request_task_branch(&branch);
         }
     }
 
@@ -2744,6 +2785,55 @@ impl TaskHostOwner {
             .map(|(name, value)| (name.into_string().unwrap(), value.into_string().unwrap()))
             .collect()
     }
+}
+
+/// Iced main.rs:4411/20817: restore oldest queued tasks, fail missing presets.
+pub(super) fn restore_task_launch_queue(host: &mut TaskHost, config: &Path) -> Result<()> {
+    let presets = crate::workspace_config::load_iced_settings_from(config).agent_presets;
+    let store = host.store_mut().as_mut().context(STORE_UNAVAILABLE)?;
+    if !presets.iter().any(|preset| preset.name == "Gemini") {
+        store.migrate_queued_gemini_presets()?;
+    }
+    let mut queued: Vec<_> = store
+        .tasks()
+        .iter()
+        .filter(|task| task.lifecycle == TaskLifecycle::Queued)
+        .map(|task| {
+            (
+                task.task_id.clone(),
+                task.updated_at.clone(),
+                task.harness.clone(),
+            )
+        })
+        .collect();
+    queued.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut launches = Vec::new();
+    for (task_id, _, harness) in queued {
+        let index = match harness.as_ref().map(|harness| &harness.kind) {
+            Some(HarnessKind::TerminalPreset { preset_name }) => presets.iter()
+                .position(|preset| &preset.name == preset_name)
+                .ok_or_else(|| format!("Queued task agent preset {preset_name:?} is unavailable; select an agent to restart it")),
+            _ => Err("Queued task has no supported terminal preset; select an agent to restart it".into()),
+        };
+        match index {
+            Ok(index) => launches.push(gitterm_core::task_host::QueuedTaskLaunch {
+                task_id,
+                preset_idx: Some(index),
+                origin: TaskLaunchOrigin::Agent,
+                user_model_choice: false,
+            }),
+            Err(error) => {
+                store.record_lifecycle_signal(
+                    &task_id,
+                    TaskLifecycle::Failed,
+                    Some(error),
+                    &chrono::Utc::now().to_rfc3339(),
+                )?;
+            }
+        }
+    }
+    host.restore_launch_queue(launches);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -465,6 +465,32 @@ impl Shell {
                     shell.task_terminal_exited(exited, cx);
                 },
             ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, found: &task_host::TerminalConversationFound, cx| {
+                    let mut changed = Vec::new();
+                    for state in &shell.workspaces {
+                        for pane in state.panes.values() {
+                            if pane.read(cx).session.as_ref().is_some_and(|target| {
+                                target.task_session_id.as_deref() == Some(&found.session_id)
+                            }) {
+                                pane.update(cx, |pane, cx| {
+                                    pane.chat_session_id = Some(found.conversation_id.clone());
+                                    cx.notify();
+                                });
+                                for session in &state.sessions {
+                                    if state.panes.get(&session_pane_id(session.id)) == Some(pane) {
+                                        changed.push((state.workspace.id, session.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (workspace, session) in changed {
+                        shell.persist_live_local_terminal(workspace, session, false, cx);
+                    }
+                },
+            ));
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,

@@ -300,7 +300,7 @@ fn live_browser_chat_write_and_cli_descriptors_use_the_host_context(cx: &mut Tes
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let (config, _) = fixture.config();
     let owner = cx
-        .update(|cx| TaskHostOwner::start_live(config, lock, services, cx))
+        .update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx))
         .unwrap();
     cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(owner.clone())));
     let descriptors = owner.read_with(cx, |host, _| host.claude_mcp_servers("fixture-live-chat"));
@@ -3080,6 +3080,11 @@ mod live_writes {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if name == "tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop" {
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(log.contains(": Stopped at the time limit ("), "{log}");
+            assert!(log.contains("GitTerm closed the worker's tab"), "{log}");
+        }
         true
     }
 
@@ -3683,6 +3688,7 @@ mod live_writes {
         owner.update(cx, |owner, _| owner.shutdown());
     }
     include!("task_host_live_worker_tests.rs");
+    include!("task_host_background_tests.rs");
     include!("task_host_live_delivery_tests.rs");
     include!("task_host_live_terminal_tests.rs");
     include!("sidebar_resume_tests.rs");

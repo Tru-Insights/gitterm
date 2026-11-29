@@ -101,12 +101,15 @@ mod panel;
 pub(crate) use panel::StopTask;
 #[path = "task_host_runs.rs"]
 mod runs;
+#[path = "task_host_watchdogs.rs"]
+mod watchdogs;
 pub(crate) use delivery::forward_turn_ends;
 #[cfg(test)]
 pub(crate) use delivery::{DELIVERY_POLL, SubmitHook};
 #[cfg(test)]
 pub(crate) use launch::with_preassigned_session_id as launch_session_id;
 pub(crate) use launch::{FinalWorkerClose, TerminalExited, TerminalLaunched};
+pub(crate) use watchdogs::TerminalConversationFound;
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SEED_STAGING: &str = ".tasks.seed.json";
@@ -336,6 +339,7 @@ pub(crate) struct TaskHostOwner {
         std::collections::HashMap<String, gpui::WeakEntity<gitterm_terminal::TerminalView>>,
     /// Every launched task session, adopted or not.
     launched: std::collections::HashMap<String, launch::Launched>,
+    task_watchdog_poll: std::time::Instant,
     /// Runs on a prepared worktree path before its post-preparation recheck.
     #[cfg(test)]
     pub(crate) before_recheck: Option<RecheckHook>,
@@ -601,7 +605,10 @@ impl TaskHostOwner {
         } else {
             Default::default()
         };
-        let host = TaskHost::new(Some(store), (*services).clone(), sender);
+        let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
+        if live {
+            launch::restore_task_launch_queue(&mut host, &iced_config)?;
+        }
         Ok(cx.new(|cx| {
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let mut commands = commands;
@@ -707,6 +714,7 @@ impl TaskHostOwner {
                 terminals: Default::default(),
                 terminal_conversations: Default::default(),
                 launched: Default::default(),
+                task_watchdog_poll: std::time::Instant::now(),
                 #[cfg(test)]
                 before_recheck: None,
                 #[cfg(test)]
@@ -1145,6 +1153,13 @@ impl TaskHostOwner {
             .get(&task_id)
             .cloned()
             .ok_or_else(|| format!("Task {task_id} disappeared after updating its handoff"))?;
+        if status == HandoffStatus::Progress
+            && let Some(launched) = hosted_session
+                .as_deref()
+                .and_then(|id| self.launched.get_mut(id))
+        {
+            launched.watchdog.prompt = Default::default();
+        }
         if report_to.is_some() {
             // Iced's worker_reported, tab part: the reporting terminal waits
             // for input after `blocked` and claims nothing after `done`, so
