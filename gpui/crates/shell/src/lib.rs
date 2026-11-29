@@ -663,6 +663,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
+        shell.watch_chat_background(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
         }
@@ -1223,6 +1224,7 @@ impl Shell {
                     .iced_workspace(workspace)
                     .map(|w| std::path::PathBuf::from(&w.dir))
             })
+            .or_else(|| self.session_working_directory(workspace, cx))
             .or_else(|| self.data.terminal_cwd(workspace, cx));
         let Some(cwd) = cwd else {
             return;

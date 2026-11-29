@@ -2,6 +2,7 @@
 //! docking/hiding never installs another runtime receiver.
 mod acp;
 mod auth;
+mod background;
 pub(crate) use acp::live_acp_catalog;
 mod checkout;
 mod controls;
@@ -16,6 +17,8 @@ mod provider;
 pub(crate) mod remote;
 pub(crate) mod resume;
 pub(crate) use navigation::{Navigation, navigation, worker_tab_target};
+#[cfg(test)]
+mod background_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
@@ -71,9 +74,11 @@ struct Controller {
     source: RuntimeStamp,
     runtime: Option<OwnedRuntime>,
     ready: bool,
+    just_spawned: bool,
     live: bool,
     remote: bool,
     message: u64,
+    chat_facts: gitterm_core::chat_facts::runtime::LiveFacts,
     correlations: HashMap<CommandCorrelation, AttemptId>,
     config: gitterm_core::chat::types::AgentBackendConfig,
 }
@@ -100,15 +105,19 @@ impl Controller {
                 |_, _| {},
             );
         }
+        let mut chat_facts = gitterm_core::chat_facts::runtime::LiveFacts::default();
+        chat_facts.request_catch_up();
         Self {
             adapter,
             target,
             source,
             runtime: None,
             ready: false,
+            just_spawned: false,
             live: false,
             remote: false,
             message: 0,
+            chat_facts,
             correlations: HashMap::new(),
             config: resume::default_config(),
         }
@@ -161,7 +170,22 @@ impl Controller {
             );
         }
     }
+    #[cfg(test)]
     fn dispatch(&mut self, intent: ChatIntent) -> (Receipt, Update) {
+        self.dispatch_from(
+            intent,
+            gitterm_core::chat_facts::runtime::PromptSource::Human,
+        )
+    }
+    fn dispatch_from(
+        &mut self,
+        intent: ChatIntent,
+        source: gitterm_core::chat_facts::runtime::PromptSource,
+    ) -> (Receipt, Update) {
+        let prompt = match &intent {
+            ChatIntent::Send { text, .. } => Some(text.clone()),
+            _ => None,
+        };
         let answer = match &intent {
             ChatIntent::Answer { answer, .. } => answer.as_ref(),
             intent => intent,
@@ -191,7 +215,7 @@ impl Controller {
             },
             config: self.config.clone(),
             process_running: (self.ready || self.live) && self.runtime.is_some(),
-            just_spawned: self.live && !self.ready && self.message == 1,
+            just_spawned: self.live && self.just_spawned,
             message_id: format!("{}-{}", self.target.session_uid, self.message),
         };
         let prepared = match self.adapter.admit(intent, facts) {
@@ -233,6 +257,12 @@ impl Controller {
             )
         {
             self.correlations.remove(&correlation);
+        }
+        if result.0.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+            && let Some(text) = prompt
+        {
+            self.just_spawned = false;
+            self.chat_facts.observe_prompt(&text, source);
         }
         result
     }
@@ -436,6 +466,7 @@ pub(crate) struct ChatPane {
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
+    facts_home: Option<PathBuf>,
     /// The roster's cards as last projected, before `held` is applied.
     cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
     /// Delegations whose result waits for this chat's turn end.
@@ -604,6 +635,7 @@ impl ChatPane {
             head_read_for: vec![],
             _head_load: None,
             _external_watch: None,
+            facts_home: dirs::home_dir(),
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -718,6 +750,18 @@ impl ChatPane {
         })
     }
     fn dispatch(&mut self, intent: ChatIntent, cx: &mut Context<Self>) -> Receipt {
+        self.dispatch_from(
+            intent,
+            gitterm_core::chat_facts::runtime::PromptSource::Human,
+            cx,
+        )
+    }
+    fn dispatch_from(
+        &mut self,
+        intent: ChatIntent,
+        source: gitterm_core::chat_facts::runtime::PromptSource,
+        cx: &mut Context<Self>,
+    ) -> Receipt {
         if self.defaults_loading {
             return Receipt::rejected("Chat settings are still loading");
         }
@@ -770,13 +814,130 @@ impl ChatPane {
             }
         }
         let sending = matches!(&intent, ChatIntent::Send { .. });
-        let (receipt, update) = self.controller.dispatch(intent);
+        let (receipt, update) = self.controller.dispatch_from(intent, source);
         if sending && receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
             self.notification_attention.working();
         }
         self.pending.push(update);
         self.changed(cx);
+        self.flush_chat_facts(true, cx);
         receipt
+    }
+    /// Capture a job synchronously, so quit can drain it without UI callbacks.
+    fn chat_facts_job(&mut self, force: bool, cx: &gpui::App) -> Option<FactsJob> {
+        use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
+        if !self.controller.live
+            || self.remote.is_some()
+            || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
+        {
+            return None;
+        }
+        let tab = self.live_tab.as_ref()?;
+        let id = tab.tab.chat_session_id.clone()?;
+        let now = std::time::Instant::now();
+        let (pending, catch_up) = match self.controller.chat_facts.take_catch_up(now) {
+            Some(pending) => (pending, true),
+            None => (self.controller.chat_facts.take_due(now, force)?, false),
+        };
+        let dir = facts::facts_dir(tab.services.state_root());
+        let home = self.facts_home.clone();
+        let repos = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .map(|source| {
+                source
+                    .repos
+                    .iter()
+                    .filter(|repo| {
+                        matches!(
+                            repo.location,
+                            None | Some(
+                                gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
+                            )
+                        )
+                    })
+                    .map(|repo| PathBuf::from(&repo.dir))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let children = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .zip(crate::task_panel::host(cx).and_then(|host| host.store().as_ref()))
+            .map(|(source, store)| {
+                facts::links_for_parent(
+                    &crate::data::iced_chat_links(&source.workspaces, store),
+                    &id,
+                )
+            })
+            .unwrap_or_default();
+        Some(Box::new(move || {
+            facts::facts_path(&dir, ChatBackend::Claude, &id)?;
+            #[cfg(not(test))]
+            let transcript = if catch_up {
+                provider::live_transcript_path(&id).map_err(|error| format!("{error:#}"))?
+            } else {
+                None
+            };
+            // Fixture tests never discover a host provider directory.
+            #[cfg(test)]
+            let transcript = {
+                let _ = catch_up;
+                None::<PathBuf>
+            };
+            facts::flush_live(
+                &dir,
+                ChatBackend::Claude,
+                &id,
+                pending,
+                children,
+                transcript.as_deref(),
+                facts::FactPaths {
+                    home: home.as_deref(),
+                    repos: &repos,
+                },
+            )
+            .map(|_| ())
+        }))
+    }
+    fn flush_chat_facts(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(job) = self.chat_facts_job(force, cx) else {
+            return;
+        };
+        let source = self.controller.source.clone();
+        let result = self.shutdown.enqueue_facts(job);
+        cx.spawn(async move |pane, cx| {
+            let result = match result {
+                Ok(receipt) => receipt
+                    .await
+                    .unwrap_or_else(|_| Err("facts queue stopped".into())),
+                Err(error) => Err(error),
+            };
+            _ = pane.update(cx, |pane, cx| {
+                // The collector and its serialized write queue outlive a runtime.
+                // An old runtime's receipt releases the same collector's slot.
+                pane.controller.chat_facts.flush_done();
+                if let Err(error) = result
+                    && pane.controller.source == source
+                {
+                    eprintln!("[chat-facts] GPUI live flush: {error}");
+                    pane.view
+                        .update(cx, |view, cx| view.set_status_error(error, cx));
+                }
+                if pane.controller.chat_facts.has_pending() {
+                    pane.flush_chat_facts(true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn finish_chat_facts(&mut self, cx: &gpui::App) {
+        // Earlier jobs already own their observations and precede this one in
+        // the queue. Don't wait for their UI acknowledgements during quit.
+        self.controller.chat_facts.flush_done();
+        if let Some(job) = self.chat_facts_job(true, cx)
+            && let Err(error) = self.shutdown.enqueue_facts(job)
+        {
+            eprintln!("[chat-facts] final GPUI flush: {error}");
+        }
     }
     fn launch_live(&mut self, cx: &mut Context<Self>) -> Result<()> {
         if matches!(
@@ -856,11 +1017,12 @@ impl ChatPane {
     /// `ChannelAccepted` means the runtime took the prompt, as Iced's
     /// `submit_prompt` Ok does; any other state means nothing was sent.
     pub(crate) fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Receipt {
-        self.dispatch(
+        self.dispatch_from(
             ChatIntent::Send {
                 text,
                 images: vec![],
             },
+            gitterm_core::chat_facts::runtime::PromptSource::Application,
             cx,
         )
     }
@@ -933,6 +1095,7 @@ impl ChatPane {
             head_read_for: vec![],
             _head_load: None,
             _external_watch: None,
+            facts_home: dirs::home_dir(),
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -1066,23 +1229,37 @@ impl ChatPane {
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = &self.controller.runtime {
+            runtime.close_turn_snapshots();
+        }
+        if !self.stop_runtime(cx) {
+            return;
+        }
+        self.cleanup_turn_snapshots(cx);
+        self.view.update(cx, |view, cx| {
+            view.set_read_only(Some("Chat closed".into()), cx)
+        });
+        cx.notify();
+    }
+    /// Explicit Stop also stops remote chats; app quit only detaches them.
+    /// Snapshot deletion belongs to Close/Done, not process teardown.
+    pub(crate) fn stop_runtime(&mut self, cx: &mut Context<Self>) -> bool {
         if let Err(error) = self.stop_restoring_remote() {
             eprintln!("Stop restoring remote chat: {error:#}");
             self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
-            return;
+            return false;
         }
         self.deferred_live = None;
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
         self.controller.ready = false;
+        self.finish_chat_facts(cx);
         self.shutdown_runtime(cx);
-        self.view.update(cx, |view, cx| {
-            view.set_read_only(Some("Chat closed".into()), cx)
-        });
-        cx.notify();
+        true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
+        self.finish_chat_facts(cx);
         self._history_load = None;
         self.history_loading = false;
         self.deferred_live = None;
@@ -1240,6 +1417,16 @@ impl ChatPane {
         if self.controller.live
             && let RuntimeEvent::Harness(event) = &event
         {
+            if self.remote.is_none()
+                && self.controller.config.backend()
+                    == gitterm_core::chat::types::AgentBackend::Claude
+            {
+                self.controller.chat_facts.observe_with_cwd(
+                    event,
+                    self.facts_home.as_deref(),
+                    Some(&self.saved.cwd),
+                );
+            }
             let prs = self.created_prs.observe(event);
             if !prs.is_empty()
                 && let Some(chat) = self
@@ -1304,6 +1491,7 @@ impl ChatPane {
         if history_gap {
             self.reload_remote_history(false, cx);
         }
+        self.flush_chat_facts(turn_ended || exited, cx);
         if turn_ended {
             self.refresh_checkout_head(cx);
             cx.emit(TurnEnded(rate_limit));
@@ -1320,22 +1508,11 @@ impl ChatPane {
                 }
                 return;
             }
-            if self.awaiting_resume && self.remote.is_none() {
-                self.resume_failed(
-                    "Cannot resume saved Claude session: process exited before the turn started"
-                        .into(),
-                    cx,
-                );
-                return;
-            }
-            let stopped = if self.controller.live {
-                "Claude stopped"
-            } else {
-                "Claude preview stopped"
-            };
-            self.view.update(cx, |view, cx| {
-                view.set_read_only(self.remote.is_none().then(|| stopped.into()), cx)
-            });
+            self.awaiting_resume = false;
+            let stopped = (!self.controller.live && self.remote.is_none())
+                .then(|| "Claude preview stopped".into());
+            self.view
+                .update(cx, |view, cx| view.set_read_only(stopped, cx));
         }
     }
     #[cfg(test)]
@@ -1356,12 +1533,21 @@ impl ChatPane {
     ) {
         self.controller.runtime = Some(runtime);
         self.watch_external_runs(cx);
-        if self.controller.remote {
+        self.controller.just_spawned = self.controller.live;
+        if self.controller.remote
+            || (self.controller.live
+                && self.controller.config.backend()
+                    == gitterm_core::chat::types::AgentBackend::Claude)
+        {
+            self.controller.ready = false;
             self.controller.source = self
                 .controller
                 .adapter
                 .begin_runtime(self.controller.target.clone());
             self.controller.correlations.clear();
+            if let Some(launch) = &self.deferred_live {
+                self.controller.seed_launch(&launch.settings.borrow());
+            }
         }
         let source = self.controller.source.clone();
         self.awaiting_resume = self.controller.live && self.saved.session_id.is_some();
@@ -1512,7 +1698,13 @@ impl From<Session> for OwnedRuntime {
 pub(crate) struct RuntimeShutdown {
     sender: std::sync::mpsc::Sender<ShutdownCommand>,
 }
+type FactsJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
 enum ShutdownCommand {
+    SnapshotMaintenance(FactsJob),
+    Facts(
+        FactsJob,
+        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    ),
     Session(OwnedRuntime),
     StopRemote(Box<remote::PendingStop>),
     Persist(
@@ -1535,6 +1727,20 @@ impl RuntimeShutdown {
                 let mut errors = Vec::new();
                 while let Ok(command) = receiver.recv() {
                     match command {
+                        ShutdownCommand::SnapshotMaintenance(job) => {
+                            if let Err(error) = job() {
+                                eprintln!("[turns] cleanup failed: {error}");
+                                errors.push(error);
+                            }
+                        }
+                        ShutdownCommand::Facts(job, reply) => {
+                            let result = job();
+                            if let Err(error) = &result {
+                                eprintln!("[chat-facts] GPUI flush: {error}");
+                                errors.push(error.clone());
+                            }
+                            let _ = reply.send(result);
+                        }
                         ShutdownCommand::StopRemote(stop) => {
                             if let Err(error) = stop.run(&executor) {
                                 let error = format!("Stop restoring remote chat: {error:#}");
@@ -1576,20 +1782,35 @@ impl RuntimeShutdown {
         Arc::new(Self { sender })
     }
     fn enqueue(&self, session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
-        // A closed channel means the child has already exited. Completion still
-        // owns snapshot cleanup and the thread join, so always queue the handle.
-        session.close_turn_snapshots();
+        // Preview has no persistent recorder, and uses this token to cancel
+        // its auth gate. Live quit/Park-Stop must retain snapshots instead.
+        if session._lease.is_some() {
+            session.close_turn_snapshots();
+        }
         let _ = session.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
         self.sender
             .send(ShutdownCommand::Session(session))
             .map_err(|error| match error.0 {
                 ShutdownCommand::Session(session) => session,
-                ShutdownCommand::Drain(_)
+                ShutdownCommand::Facts(..)
+                | ShutdownCommand::SnapshotMaintenance(_)
+                | ShutdownCommand::Drain(_)
                 | ShutdownCommand::Persist(..)
                 | ShutdownCommand::StopRemote(_) => unreachable!(),
                 #[cfg(test)]
                 ShutdownCommand::Wait(_) => unreachable!(),
             })
+    }
+    fn enqueue_facts(
+        &self,
+        job: FactsJob,
+    ) -> std::result::Result<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>, String>
+    {
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(ShutdownCommand::Facts(job, reply))
+            .map_err(|_| "facts queue stopped".to_string())?;
+        Ok(receipt)
     }
     pub(crate) fn drain(&self) -> Result<()> {
         use anyhow::Context as _;

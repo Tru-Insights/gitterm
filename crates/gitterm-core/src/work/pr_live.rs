@@ -479,6 +479,7 @@ mod tests {
             Some(&plan),
             &watch,
             vec![crate::merge_plan::PrRef {
+                extra: Default::default(),
                 repo: "owner/repo".into(),
                 number: 54,
                 url: "https://github.com/owner/repo/pull/54".into(),

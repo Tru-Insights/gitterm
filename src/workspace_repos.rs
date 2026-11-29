@@ -213,6 +213,7 @@ mod tests {
 
     fn touch(dir: &str, edits: u64) -> RepoTouch {
         RepoTouch {
+            extra: Default::default(),
             dir: PathBuf::from(dir),
             edits,
         }
@@ -220,6 +221,7 @@ mod tests {
 
     fn checkout(repo: &str, dir: &str, edits: u64) -> CheckoutTouch {
         CheckoutTouch {
+            extra: Default::default(),
             repo: PathBuf::from(repo),
             dir: PathBuf::from(dir),
             branch: Some("feature".into()),
@@ -296,6 +298,7 @@ mod tests {
             1,
             ChatFacts {
                 repos_touched: vec![RepoTouch {
+                    extra: Default::default(),
                     dir: parent.clone(),
                     edits: 1,
                 }],
@@ -557,6 +560,7 @@ mod tests {
             1,
             ChatFacts {
                 repos_touched: vec![RepoTouch {
+                    extra: Default::default(),
                     dir: agent_made.clone(),
                     edits: 2,
                 }],

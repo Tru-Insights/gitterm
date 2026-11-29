@@ -1188,6 +1188,7 @@ fn parse_branch_prs(repo: &str, bytes: &[u8]) -> Result<Vec<BranchPr>, String> {
             }
             Ok(BranchPr {
                 pr: PrRef {
+                    extra: Default::default(),
                     repo: repo.to_string(),
                     number: pr.number,
                     url: pr.url,

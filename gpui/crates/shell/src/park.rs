@@ -355,7 +355,9 @@ impl Shell {
                         {
                             let view = view.clone();
                             let target = view.read(cx).target();
-                            view.update(cx, |view, cx| view.close(cx));
+                            if !view.update(cx, |view, cx| view.stop_runtime(cx)) {
+                                return;
+                            }
                             self.owner.update(cx, |owner, _| {
                                 owner.chats.remove(&target.session_uid);
                             });

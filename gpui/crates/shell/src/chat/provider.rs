@@ -407,7 +407,7 @@ pub(super) fn start_live(
 
 pub(super) fn start_live_claimed(
     services: &gitterm_core::preview::service::ServiceContext,
-    config: gitterm_core::harness::claude::ClaudeSessionConfig,
+    mut config: gitterm_core::harness::claude::ClaudeSessionConfig,
     preview_root: PathBuf,
     claim: Arc<ConversationClaim>,
     instructions: LiveInstructions,
@@ -424,14 +424,34 @@ pub(super) fn start_live_claimed(
         claim.provider_id(id)?;
     }
     let root = services.state_root().to_path_buf();
+    config.snapshot_facts_dir = Some(gitterm_core::chat_facts::facts_dir(&root));
     let (session, events) = gitterm_core::chat::runtime::Session::spawn_runtime(move |close| {
         use gitterm_core::{guidelines, harness::local_launch};
         if close.is_cancelled() {
             return Err("Claude chat closed before launch".into());
         }
         validate_live_cwd(&config.cwd).map_err(|e| format!("{e:#}"))?;
+        if let Some(id) = &config.resume
+            && live_transcript_path(id)
+                .map_err(|e| format!("{e:#}"))?
+                .is_none()
+        {
+            eprintln!("[agent] Claude session {id} has no transcript; starting a new session");
+            config.resume = None;
+        }
         let program = local_launch::resolve_claude_program()?;
-        let mut launch = local_launch::local_launch(config, program, Box::new(LiveSnapshots));
+        let snapshots = gitterm_core::turn_snapshots::Recorder::new(
+            gitterm_core::turn_snapshots::SnapshotRoots::new(
+                root.join("turn-snapshots"),
+                std::env::temp_dir(),
+            )?,
+            config.cwd.clone(),
+            config.resume.clone(),
+            config.snapshot_facts_dir.clone(),
+            dirs::home_dir(),
+        )
+        .with_close_token(close);
+        let mut launch = local_launch::local_launch(config, program, Box::new(snapshots));
         validate_live_environment(&launch.environment, &preview_root)
             .map_err(|e| format!("{e:#}"))?;
         let guidelines = guidelines::for_launch(
@@ -627,7 +647,45 @@ pub(super) fn live_provider_root() -> Result<PathBuf> {
     Ok(root)
 }
 
+/// Iced's session-existence check and LiveFacts catch-up use the same provider
+/// projects. Directory discovery only; callers run this off the UI thread.
+pub(super) fn live_transcript_path(id: &str) -> Result<Option<PathBuf>> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "Invalid Claude session identity"
+    );
+    let projects = live_provider_root()?.join("projects");
+    let directories = match std::fs::read_dir(&projects) {
+        Ok(directories) => directories,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Read Claude projects {}", projects.display()));
+        }
+    };
+    for directory in directories {
+        let directory = directory.context("Read Claude project")?;
+        if directory.file_type()?.is_dir() {
+            let path = directory.path().join(format!("{id}.jsonl"));
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Find Claude session {}", path.display()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 pub(super) struct LiveSnapshots;
+#[cfg(test)]
 impl gitterm_core::harness::claude::SnapshotRecorder for LiveSnapshots {
     fn observe(&mut self, _: &gitterm_core::chat::types::HarnessEvent) {}
     fn invalidate_end(&mut self) {}

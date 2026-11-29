@@ -74,7 +74,15 @@ pub struct Pane {
 }
 impl Pane {
     pub(crate) fn workspace_dir(&self, cx: &App) -> Option<std::path::PathBuf> {
-        self.data.terminal_cwd(self.workspace, cx)
+        self.data
+            .local_owner()
+            .and_then(|owner| {
+                owner
+                    .read(cx)
+                    .iced_workspace(self.workspace)
+                    .map(|saved| saved.dir.clone().into())
+            })
+            .or_else(|| self.data.terminal_cwd(self.workspace, cx))
     }
     pub fn new(
         id: String,

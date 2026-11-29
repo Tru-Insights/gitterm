@@ -1035,7 +1035,14 @@ impl crate::Shell {
                     if state.panes.get(&crate::session_pane_id(id)) != Some(&pane) {
                         continue;
                     }
+                    let current = match &pane.read(cx).content {
+                        crate::pane::PaneContent::PreviewChat(chat) => {
+                            chat.read(cx).chat_session_id()
+                        }
+                        _ => pane.read(cx).chat_session_id.clone(),
+                    };
                     if let Some(session) = state.sessions.iter_mut().find(|s| s.id == id)
+                        && current.as_deref() == Some(&conversation)
                         && session.title == previous
                     {
                         session.title = title.clone();
@@ -1823,6 +1830,7 @@ impl crate::Shell {
                         });
                     }
                     Ok(saved) => {
+                        shell.cleanup_done_snapshots(&saved, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {

@@ -1197,139 +1197,24 @@ impl IcedWorkData {
     }
 }
 
-// Read-only counterpart of Iced chat_facts::store_links; no facts are written.
+/// Same task/delegation links as Iced, shared by the index and Live writer.
 pub(crate) fn iced_chat_links(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
     store: &gitterm_core::tasks::TaskStore,
 ) -> Vec<gitterm_core::chat_facts::ChildLink> {
-    use gitterm_core::{
-        chat_facts::{ChatChild, ChildKind, ChildLink},
-        tasks::*,
-    };
-    use std::collections::HashMap;
-    let delegations = store.delegations();
-    let tasks = store.tasks();
-    let mut uid_to_chat: HashMap<String, String> = workspaces
+    let mut uid_to_chat: std::collections::HashMap<String, String> = workspaces
         .iter()
         .flat_map(|w| &w.tabs)
         .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
         .collect();
-    for delegation in delegations {
+    for delegation in store.delegations() {
         if let Some(chat) = &delegation.parent.chat_session_id {
             uid_to_chat
                 .entry(delegation.parent.session_uid.clone())
                 .or_insert_with(|| chat.clone());
         }
     }
-    let task_conversations = |task_id: &str| -> Vec<String> {
-        tasks
-            .iter()
-            .find(|task| task.task_id == task_id)
-            .map(|task| {
-                task.sessions
-                    .iter()
-                    .filter_map(|session| session.conversation.as_ref())
-                    .map(|conversation| conversation.session_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut links = Vec::new();
-    for delegation in delegations {
-        let parent = delegation
-            .parent
-            .chat_session_id
-            .clone()
-            .or_else(|| uid_to_chat.get(&delegation.parent.session_uid).cloned());
-        let Some(parent) = parent else {
-            continue;
-        };
-        let kind = match delegation.kind {
-            DelegationKind::Review => ChildKind::Review,
-            DelegationKind::Implement => ChildKind::Worker,
-            DelegationKind::Consult => ChildKind::Consult,
-        };
-        let title = delegation
-            .brief
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| {
-                let mut title: String = line.chars().take(90).collect();
-                if line.chars().count() > 90 {
-                    title.push('…');
-                }
-                title
-            });
-        let child = |session_id: String, kind: ChildKind, task_id: Option<String>| ChatChild {
-            session_id,
-            kind,
-            delegation_id: Some(delegation.delegation_id.clone()),
-            task_id,
-            title: title.clone(),
-        };
-        let children: Vec<ChatChild> = match &delegation.child {
-            DelegationChild::CodexReview { thread_id, .. }
-            | DelegationChild::CodexConsult { thread_id, .. } => thread_id
-                .iter()
-                .map(|thread| child(thread.clone(), kind, None))
-                .collect(),
-            DelegationChild::TaskSession {
-                task_id,
-                conversation,
-                ..
-            } => match conversation {
-                Some(conversation) => vec![child(
-                    conversation.session_id.clone(),
-                    kind,
-                    Some(task_id.clone()),
-                )],
-                None => task_conversations(task_id)
-                    .into_iter()
-                    .map(|session| child(session, kind, Some(task_id.clone())))
-                    .collect(),
-            },
-            DelegationChild::ClaudeSubagent { parent_tool_use_id } => parent_tool_use_id
-                .iter()
-                .map(|id| child(id.clone(), ChildKind::Subagent, None))
-                .collect(),
-        };
-        links.extend(children.into_iter().map(|child| ChildLink {
-            parent: parent.clone(),
-            child,
-        }));
-    }
-    for task in tasks {
-        let Some(creator) = &task.created_by else {
-            continue;
-        };
-        if creator.kind != TaskCreatorKind::Coordinator {
-            continue;
-        }
-        let Some(parent) = creator
-            .session_id
-            .as_ref()
-            .and_then(|uid| uid_to_chat.get(uid))
-        else {
-            continue;
-        };
-        for session in &task.sessions {
-            let Some(conversation) = &session.conversation else {
-                continue;
-            };
-            links.push(ChildLink {
-                parent: parent.clone(),
-                child: ChatChild {
-                    session_id: conversation.session_id.clone(),
-                    kind: ChildKind::Worker,
-                    delegation_id: None,
-                    task_id: Some(task.task_id.clone()),
-                    title: None,
-                },
-            });
-        }
-    }
-    links
+    gitterm_core::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
 }
 
 struct WorkGit(tokio::runtime::Runtime);
@@ -1670,6 +1555,7 @@ mod work_index_tests {
         for (number, id) in owned.iter().enumerate() {
             let facts = ChatFacts {
                 prs: vec![PrRef {
+                    extra: Default::default(),
                     repo: "example/project".into(),
                     number: number as u64 + 1,
                     url: format!("https://github.com/example/project/pull/{}", number + 1),
