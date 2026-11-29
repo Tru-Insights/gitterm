@@ -840,12 +840,29 @@ fn task_panel_live_review_lands_in_task_session_with_git_changes(cx: &mut TestAp
     let path = panel_record(&host, id, cx).worktree.path.unwrap();
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     let panel = shell.update_in(vcx, |s, w, cx| s.ensure_task_panel(w, cx));
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(vcx, |h, cx| {
+        h.task_save_gate = Some(gate.clone());
+        h.acknowledge_task_attention(id, cx);
+    });
     panel.update(vcx, |_, cx| {
         cx.emit(crate::task_panel::TaskPanelOutcome::Review(id.into()))
     });
+    assert!(
+        panel_record(&host, id, vcx).sessions.is_empty(),
+        "Review must wait asynchronously behind the held save"
+    );
+    drop(held);
     wait_until(vcx, |cx| {
         shell.read_with(cx, |s, cx| s.task_inputs(cx).open_session(id).is_some())
     });
+    vcx.run_until_parked();
+    assert_eq!(
+        panel_record(&host, id, vcx).sessions.len(),
+        1,
+        "queued Review must launch exactly one child"
+    );
     shell.read_with(vcx, |s, cx| {
         assert_eq!(s.selected_task.as_deref(), Some(id));
         assert_eq!(

@@ -149,6 +149,12 @@ impl TaskHostOwner {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.codex_run_checked(request, new, authorized, result, reply, label, cx)
+            });
+            return;
+        }
         if !self.continues("checked") {
             return reply.send(Err(SHUT_DOWN.to_string()));
         }
@@ -215,6 +221,10 @@ impl TaskHostOwner {
     /// Iced's `start_queued_delegations`. Admission authorizes each
     /// delegation's own targets (`TaskHost::admit_delegations`).
     pub(crate) fn start_queued_runs(&mut self, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.start_queued_runs(cx));
+            return;
+        }
         let running = self.running_runs();
         let policy = self.policy().evaluation;
         let max_concurrent = self.max_concurrent_runs();
@@ -286,6 +296,12 @@ impl TaskHostOwner {
         result: Result<Authority, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.queued_start_checked(id, check, result, cx)
+            });
+            return;
+        }
         if !self.continues("queued start") {
             return;
         }
@@ -463,6 +479,11 @@ impl TaskHostOwner {
     }
 
     fn run_progress(&mut self, id: &str, event: CodexRunEvent, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            let id = id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| owner.run_progress(&id, event, cx));
+            return;
+        }
         if !self.continues("progress") {
             return;
         }
@@ -492,6 +513,11 @@ impl TaskHostOwner {
 
     /// Iced's `finish_delegation`. A run stopped by shutdown records nothing.
     fn finish_run(&mut self, id: &str, outcome: Outcome, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            let id = id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| owner.finish_run(&id, outcome, cx));
+            return;
+        }
         self.runs.remove(id);
         if !self.continues("finish") {
             return;

@@ -368,6 +368,7 @@ pub(crate) struct TaskHostOwner {
     #[cfg(test)]
     pub(crate) task_save_gate: Option<Arc<std::sync::Mutex<()>>>,
     /// A FIFO of background store mutations and their save acknowledgements.
+    task_store_turn_running: bool,
     task_save_tail: Option<tokio::sync::oneshot::Receiver<TaskStore>>,
     task_saves: std::collections::VecDeque<sessions::PendingSave>,
     _pump: Task<()>,
@@ -743,6 +744,7 @@ impl TaskHostOwner {
                 submit_hook: None,
                 #[cfg(test)]
                 task_save_gate: None,
+                task_store_turn_running: false,
                 task_save_tail: None,
                 task_saves: Default::default(),
                 _pump: pump,
@@ -867,7 +869,11 @@ impl TaskHostOwner {
         &self.panes
     }
     pub(crate) fn host_mut(&mut self) -> &mut TaskHost {
-        self.collect_task_saves(true);
+        self.collect_task_saves();
+        assert!(
+            self.task_store_turn_running || self.task_saves.is_empty(),
+            "mutable host requires an ordered UI turn"
+        );
         &mut self.host
     }
     pub(crate) fn log_state(&self) -> Option<&gitterm_core::log_server::ServerState> {
@@ -901,9 +907,28 @@ impl TaskHostOwner {
             .map(|servers| servers.browser.endpoint().to_string())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_task_saves_finished(&self) -> bool {
+        self.servers
+            .as_ref()
+            .unwrap()
+            .limits_jobs
+            .iter()
+            .all(|job| job.is_finished())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
+        self.execute(envelope, cx);
+    }
+
     /// The gate resolves targets from the store and the calling pane: its
     /// task, and its directory for `merge_plan_set`.
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.execute(envelope, cx));
+            return;
+        }
         let label = classify_operation(&envelope.operation).label;
         let caller = envelope.caller.as_deref().and_then(|uid| {
             open_chats(cx)
@@ -934,6 +959,10 @@ impl TaskHostOwner {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.execute_effect(effect, label, cx));
+            return;
+        }
         match effect {
             // The plan-limits file is read on the background executor, which
             // sends the reply, so the UI thread never waits on it.
@@ -1069,9 +1098,10 @@ impl TaskHostOwner {
         if self.is_shut_down() {
             return Err(SHUT_DOWN.to_string());
         }
-        // Legacy writes reply synchronously. Collect earlier background saves
-        // before they read or replace a task, preserving save-before-reply order.
-        self.collect_task_saves(true);
+        self.collect_task_saves();
+        if !self.task_store_turn_running && !self.task_saves.is_empty() {
+            return Err("task store operation requires an ordered UI turn".into());
+        }
         let preview = self.host.services().is_preview();
         let store = self.host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
         if preview {
@@ -1489,6 +1519,12 @@ impl TaskHostOwner {
         resolved: Result<ResolvedTaskPreparation, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.create_resolved(pending, resolved, cx)
+            });
+            return;
+        }
         if let Err(error) = self.save_preparing(&mut pending, resolved, cx) {
             self.creating -= 1;
             if let Some(worker) = &pending.worker {
@@ -1607,6 +1643,12 @@ impl TaskHostOwner {
         prepared: Result<PreparedTaskWorktree, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.create_prepared(pending, prepared, cx)
+            });
+            return;
+        }
         self.creating -= 1;
         #[cfg(test)]
         if let (Some(hook), Some(path)) = (self.before_recheck.take(), &pending.worktree) {
@@ -1689,7 +1731,10 @@ impl TaskHostOwner {
         mutation: TaskMutation,
         facts: &TaskMutationFacts,
     ) -> Result<TaskMutationAction, String> {
-        self.collect_task_saves(true);
+        self.collect_task_saves();
+        if !self.task_store_turn_running && !self.task_saves.is_empty() {
+            return Err("task mutation requires an ordered UI turn".into());
+        }
         self.host
             .reduce_mutation(
                 TaskMutationCommand {
@@ -1863,6 +1908,7 @@ impl TaskHostOwner {
             self.host.revoke_caller(session);
         }
         self.host.shutdown();
+        let task_saves = sessions::shutdown_task_saves(&mut self.task_saves);
         let unpublished_stops = std::mem::take(&mut self.unpublished_stops);
         let mut runs: Vec<runs::RunHandle> = self.runs.drain().map(|(_, run)| run).collect();
         // On Unix this kills each spawned Codex's group before it returns,
@@ -1888,6 +1934,7 @@ impl TaskHostOwner {
                 // completes. Production also has the shell's outer lock guard.
                 let retained_lock = lock;
                 let result = (|| -> Result<()> {
+                    sessions::drain_task_saves(task_saves);
                     // Save jobs include spawn_blocking writes. Join them before
                     // releasing the lease, independent of UI completions.
                     runtime.block_on(async {

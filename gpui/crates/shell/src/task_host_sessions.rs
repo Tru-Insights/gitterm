@@ -14,13 +14,130 @@ pub(super) struct PendingSave {
     result: std::sync::mpsc::Receiver<Saved>,
     operation: &'static str,
     show_notice: bool,
+    turn: Option<StoreTurn>,
+    resume: Option<tokio::sync::oneshot::Sender<TaskStore>>,
 }
 
+pub(super) type StoreTurn = Box<dyn FnOnce(&mut TaskHostOwner, &mut Context<TaskHostOwner>)>;
+
 impl TaskHostOwner {
+    /// Insert a UI turn in the same FIFO as background saves. Waiting happens
+    /// on the runtime; only a ready snapshot and continuation reach GPUI.
+    pub(crate) fn with_task_store<R: 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) -> Result<R, String> + 'static,
+    ) -> Task<Result<R, String>> {
+        if self.task_store_ready(cx) {
+            return Task::ready(work(self, cx));
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let turn = Box::new(move |owner: &mut Self, cx: &mut Context<Self>| {
+            _ = send.send(work(owner, cx));
+        });
+        let previous = self.task_save_tail.take().expect("pending store tail");
+        let (next, tail) = tokio::sync::oneshot::channel();
+        self.task_save_tail = Some(tail);
+        let (publish, result) = std::sync::mpsc::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        self.task_saves.push_back(PendingSave {
+            result,
+            operation: "order task store access",
+            show_notice: false,
+            turn: Some(turn),
+            resume: Some(resume),
+        });
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let servers = self.servers.as_mut().expect("live task runtime");
+        servers.limits_jobs.retain(|job| !job.is_finished());
+        servers.limits_jobs.push(servers.runtime.spawn(async move {
+            match previous.await {
+                Ok(store) => {
+                    _ = publish.send(Ok((store, Ok(false))));
+                    _ = done.send(());
+                    if let Ok(store) = resumed.await {
+                        _ = next.send(store);
+                    }
+                }
+                Err(_) => {
+                    _ = publish.send(Err("earlier task save stopped".into()));
+                    _ = done.send(());
+                }
+            }
+        }));
+        cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+            _ = finished.await;
+            _ = owner.update(cx, |owner, cx| owner.pump_task_store(cx));
+        })
+        .detach();
+        cx.spawn(async move |_, _| receive.await.unwrap_or_else(|_| Err(SHUT_DOWN.into())))
+    }
+
+    pub(super) fn defer_task_store(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        self.with_task_store(cx, move |owner, cx| {
+            work(owner, cx);
+            Ok(())
+        })
+        .detach();
+    }
+
+    pub(crate) fn task_store_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.task_store_turn_running {
+            self.pump_task_store(cx);
+        }
+        self.task_store_turn_running || self.task_saves.is_empty()
+    }
+
+    fn pump_task_store(&mut self, cx: &mut Context<Self>) {
+        if self.is_shut_down() || self.task_store_turn_running {
+            return;
+        }
+        while !self.task_saves.is_empty() {
+            // Save-only publication can also run without a GPUI context.
+            if self.collect_task_saves() {
+                cx.notify();
+            }
+            let Some(pending) = self.task_saves.front() else {
+                break;
+            };
+            if pending.turn.is_none() {
+                break;
+            }
+            let saved = match pending.result.try_recv() {
+                Ok(saved) => saved,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("task store ordering job stopped".into())
+                }
+            };
+            let mut pending = self.task_saves.pop_front().unwrap();
+            match saved {
+                Ok((store, _)) => {
+                    *self.host.store_mut() = Some(store);
+                    self.task_store_turn_running = true;
+                    pending.turn.take().unwrap()(self, cx);
+                    self.task_store_turn_running = false;
+                    if let Some(store) = self.host.store().as_ref() {
+                        _ = pending.resume.take().unwrap().send(store.clone());
+                    }
+                }
+                Err(error) => self.task_save_error(pending.operation, true, error),
+            }
+        }
+        if self.task_saves.is_empty() {
+            self.task_save_tail = None;
+        }
+    }
+
     /// Like save_live_plan_limits: enqueue in call order, wait off the UI
     /// thread, and retain the jobs through shutdown. Passing the store along
     /// the FIFO also preserves unsaved delivery receipts; reloading the file
-    /// here would lose those. Legacy writes collect the FIFO before saving.
+    /// here would lose those. UI access inserts a turn in the same FIFO
+    /// before reading or saving.
     fn enqueue_task_save(
         &mut self,
         operation: &'static str,
@@ -55,6 +172,8 @@ impl TaskHostOwner {
             result,
             operation,
             show_notice,
+            turn: None,
+            resume: None,
         });
         self.wrote = true;
         let (done, finished) = tokio::sync::oneshot::channel();
@@ -90,31 +209,28 @@ impl TaskHostOwner {
         cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
             _ = finished.await;
             _ = owner.update(cx, |owner, cx| {
-                if !owner.is_shut_down() && owner.collect_task_saves(false) {
-                    cx.notify();
-                }
+                owner.pump_task_store(cx);
             });
         })
         .detach();
     }
 
-    /// Receipt order is also publication order. A synchronous writer calls
-    /// this with wait=true before inspecting the latest store snapshot.
-    pub(super) fn collect_task_saves(&mut self, wait: bool) -> bool {
+    /// Nonblocking publication on ingress closes the save/completion-callback
+    /// gap. A UI fence is reduced only by pump_task_store, with its context.
+    pub(super) fn collect_task_saves(&mut self) -> bool {
+        if self.task_store_turn_running {
+            return false;
+        }
         let mut changed = false;
         while let Some(pending) = self.task_saves.front() {
-            let saved = if wait {
-                pending
-                    .result
-                    .recv()
-                    .unwrap_or_else(|_| Err("task save stopped before acknowledgement".into()))
-            } else {
-                match pending.result.try_recv() {
-                    Ok(saved) => saved,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Err("task save stopped before acknowledgement".into())
-                    }
+            if pending.turn.is_some() {
+                break;
+            }
+            let saved = match pending.result.try_recv() {
+                Ok(saved) => saved,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("task save stopped before acknowledgement".into())
                 }
             };
             let pending = self.task_saves.pop_front().unwrap();
@@ -144,25 +260,19 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn acknowledge_task_attention(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self
-            .host
-            .store()
-            .as_ref()
-            .and_then(|s| s.get(id))
-            .is_none_or(|task| {
-                !task.attention.unread
-                    && task.attention.reason
-                        != Some(gitterm_core::tasks::TaskAttentionReason::CompletedUnread)
-            })
-        {
-            return;
-        }
         let id = id.to_owned();
         let timestamp = chrono::Utc::now().to_rfc3339();
         self.enqueue_task_save(
             "dropped a task attention acknowledgement",
             false,
             move |store| {
+                if store.get(&id).is_none_or(|task| {
+                    !task.attention.unread
+                        && task.attention.reason
+                            != Some(gitterm_core::tasks::TaskAttentionReason::CompletedUnread)
+                }) {
+                    return Ok(false);
+                }
                 store
                     .acknowledge_attention(&id, &timestamp)
                     .map_err(|e| e.to_string())
@@ -186,6 +296,44 @@ impl TaskHostOwner {
             move |store| link_task_sessions(store, &index, &open, &timestamp),
             cx,
         );
+    }
+}
+
+pub(super) struct DrainSave {
+    result: std::sync::mpsc::Receiver<Saved>,
+    operation: &'static str,
+    resume: Option<tokio::sync::oneshot::Sender<TaskStore>>,
+}
+
+pub(super) fn shutdown_task_saves(
+    pending: &mut std::collections::VecDeque<PendingSave>,
+) -> Vec<DrainSave> {
+    pending
+        .drain(..)
+        .map(|pending| DrainSave {
+            result: pending.result,
+            operation: pending.operation,
+            resume: pending.resume,
+        })
+        .collect()
+}
+
+/// Quit cannot depend on GPUI callbacks: pass each fence's unchanged snapshot
+/// onward while the reaper joins the same FIFO. Queued MCP turns are cancelled.
+pub(super) fn drain_task_saves(pending: Vec<DrainSave>) {
+    for pending in pending {
+        match pending.result.recv() {
+            Ok(Ok((store, result))) => {
+                if let Err(error) = result {
+                    eprintln!("GitTerm V6 {}: {error}", pending.operation);
+                }
+                if let Some(resume) = pending.resume {
+                    _ = resume.send(store);
+                }
+            }
+            Ok(Err(error)) => eprintln!("GitTerm V6 {}: {error}", pending.operation),
+            Err(_) => eprintln!("GitTerm V6 {}: task save stopped", pending.operation),
+        }
     }
 }
 

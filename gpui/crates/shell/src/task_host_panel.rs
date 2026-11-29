@@ -65,6 +65,21 @@ impl TaskHostOwner {
         task_id: String,
         cx: &mut Context<Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        if !self.task_store_ready(cx) {
+            let ready = self.with_task_store(cx, move |owner, cx| {
+                owner.create_from_panel(input, task_id, cx)
+            });
+            let (send, receive) = tokio::sync::oneshot::channel();
+            cx.spawn(async move |_, _| {
+                let result = match ready.await {
+                    Ok(receive) => receive.await.unwrap_or_else(|_| Err(SHUT_DOWN.into())),
+                    Err(error) => Err(error),
+                };
+                _ = send.send(result);
+            })
+            .detach();
+            return Ok(receive);
+        }
         let action = TaskMutationAction::PrepareTask(input.clone());
         self.panel_authorize(&action)?;
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -120,6 +135,11 @@ impl TaskHostOwner {
         action: TaskMutationAction,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
+        if !self.task_store_ready(cx) {
+            let ready =
+                self.with_task_store(cx, move |owner, cx| owner.execute_panel_action(action, cx));
+            return Ok(cx.spawn(async move |_, _| ready.await?.await));
+        }
         self.panel_authorize(&action)?;
         let now = chrono::Utc::now().to_rfc3339();
         match action {
@@ -167,11 +187,11 @@ impl TaskHostOwner {
                         gitterm_core::task_worktree::remove_task_worktree_blocking(&repository, &path, false).map_err(|e| e.to_string())?;
                         Ok::<_, String>(task_id)
                     }).await?;
-                    owner.update(cx, |owner, cx| {
+                    owner.update(cx, |owner, cx| owner.with_task_store(cx, move |owner, cx| {
                         let saved = owner.panel_worktree_removed(&result);
                         cx.notify();
                         saved.map_err(|e| format!("Worktree deleted, but the task record could not be updated: {e}"))
-                    }).map_err(|e| e.to_string())?
+                    })).map_err(|e| e.to_string())?.await
                 }));
             }
             TaskMutationAction::Publish {
@@ -218,32 +238,41 @@ impl TaskHostOwner {
                         .and_then(|r| r);
                     owner
                         .update(cx, |owner, cx| {
-                            owner.panel_publishing.remove(&task_id);
-                            cx.notify();
-                            let found = result?;
-                            if let TaskMutationAction::PersistDelivery { delivery, .. } = owner
-                                .reduce(
-                                    TaskMutation::RecordDelivery {
-                                        task_id: task_id.clone(),
-                                        commit_sha: found.local_head,
-                                        pr_url: found.pull_request.as_ref().map(|p| p.url.clone()),
-                                        pr_number: found.pull_request.as_ref().map(|p| p.number),
-                                    },
-                                    &Default::default(),
-                                )?
-                            {
-                                owner
-                                    .writable_store()?
-                                    .record_delivery(
-                                        &task_id,
-                                        delivery,
-                                        &chrono::Utc::now().to_rfc3339(),
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            Ok(())
+                            owner.with_task_store(cx, move |owner, cx| {
+                                owner.panel_publishing.remove(&task_id);
+                                cx.notify();
+                                let found = result?;
+                                if let TaskMutationAction::PersistDelivery { delivery, .. } = owner
+                                    .reduce(
+                                        TaskMutation::RecordDelivery {
+                                            task_id: task_id.clone(),
+                                            commit_sha: found.local_head,
+                                            pr_url: found
+                                                .pull_request
+                                                .as_ref()
+                                                .map(|p| p.url.clone()),
+                                            pr_number: found
+                                                .pull_request
+                                                .as_ref()
+                                                .map(|p| p.number),
+                                        },
+                                        &Default::default(),
+                                    )?
+                                {
+                                    owner
+                                        .writable_store()?
+                                        .record_delivery(
+                                            &task_id,
+                                            delivery,
+                                            &chrono::Utc::now().to_rfc3339(),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                Ok(())
+                            })
                         })
                         .map_err(|e| e.to_string())?
+                        .await
                 }));
             }
             TaskMutationAction::ResumeConversation { task_id, session } => {

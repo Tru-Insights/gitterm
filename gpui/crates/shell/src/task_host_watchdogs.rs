@@ -34,6 +34,10 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn poll_task_watchdogs_at(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.poll_task_watchdogs_at(now, cx));
+            return;
+        }
         // Iced's Tick subscription is five seconds (main.rs:23610).
         if now.saturating_duration_since(self.task_watchdog_poll) < Duration::from_secs(5) {
             return;
@@ -137,6 +141,14 @@ impl TaskHostOwner {
         result: Result<Option<HarnessConversationRef>, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            let task_id = task_id.to_owned();
+            let session_id = session_id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.task_startup_checked(&task_id, &session_id, result, cx)
+            });
+            return;
+        }
         if self.is_shut_down() {
             return;
         }

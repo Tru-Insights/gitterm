@@ -893,6 +893,10 @@ impl TaskHostOwner {
     /// launches while capacity allows, oldest first. A launch that can no
     /// longer start fails its task rather than sitting Queued.
     pub(super) fn promote_queued_tasks(&mut self, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.promote_queued_tasks(cx));
+            return;
+        }
         const LABEL: &str = "task_launch_session";
         if self.host.launch_queue().is_empty() || self.is_shut_down() {
             return;
@@ -942,6 +946,11 @@ impl TaskHostOwner {
     /// observably live ended without reporting an outcome, so it stopped;
     /// the task's other sessions decide its lifecycle with it.
     pub(super) fn terminal_exited(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            let session_id = session_id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| owner.terminal_exited(&session_id, cx));
+            return;
+        }
         let Some(launched) = self.launched.get_mut(session_id) else {
             return;
         };
@@ -1052,6 +1061,11 @@ impl TaskHostOwner {
     /// `resumed_blocked`): input answers a blocked worker or notify-driven
     /// idle, making the session live before its next report arrives.
     pub(super) fn terminal_input(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            let session_id = session_id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| owner.terminal_input(&session_id, cx));
+            return;
+        }
         use gitterm_core::tasks::{DelegationChild, DelegationStatus};
         let Some(task_id) = self
             .launched
@@ -1130,6 +1144,11 @@ impl TaskHostOwner {
     /// reaps its child; a terminal still unadopted is dropped, which kills
     /// its group.
     pub(crate) fn session_closed(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            let session_id = session_id.to_owned();
+            self.defer_task_store(cx, move |owner, cx| owner.session_closed(&session_id, cx));
+            return;
+        }
         self.terminals.remove(session_id);
         let Some(launched) = self.launched.remove(session_id) else {
             return;
@@ -1621,6 +1640,10 @@ impl TaskHostOwner {
     /// Live worker lifecycle tick, separate from the delivery poll. Imported
     /// records carry no process authority and are never adopted or stopped.
     pub(crate) fn live_worker_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| owner.live_worker_tick(cx));
+            return;
+        }
         if !self.is_live() || self.is_shut_down() {
             return;
         }

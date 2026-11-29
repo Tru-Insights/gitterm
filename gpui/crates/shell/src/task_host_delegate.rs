@@ -183,6 +183,12 @@ impl TaskHostOwner {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.delegate_targets_checked(targets, result, reply, label, cx)
+            });
+            return;
+        }
         let authority = targets.authority;
         if !self.continues("delegate checked") {
             self.cancel_worker_preparation(authority);
@@ -653,6 +659,12 @@ impl TaskHostOwner {
         prepared: Result<PreparedTaskWorktree, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.task_store_ready(cx) {
+            self.defer_task_store(cx, move |owner, cx| {
+                owner.worker_prepared(pending, worker, prepared, cx)
+            });
+            return;
+        }
         let reply = pending.reply.clone().expect("worker control reply");
         if !self.continues("worker prepared") {
             self.cancel_worker_preparation(worker.authority);
