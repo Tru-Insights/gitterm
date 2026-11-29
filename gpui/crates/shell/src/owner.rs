@@ -1589,3 +1589,10 @@ mod parity_tests {
         });
     }
 }
+
+#[cfg(test)]
+impl WorkspaceOwner {
+    pub(crate) fn test_git_visible(&self) -> bool {
+        self.git_visible
+    }
+}

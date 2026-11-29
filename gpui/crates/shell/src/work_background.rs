@@ -631,3 +631,27 @@ esac
         assert_eq!(load_focus(temp.path(), folder), Focus::Latest);
     }
 }
+
+#[cfg(test)]
+mod w6b_tests {
+    use super::*;
+    #[test]
+    fn w6b_is2_saved_issue_cache_uses_iced_writer_bytes() {
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let path = issues::IssueTitlesFile::path_in(root.path());
+        let mut cache = issues::IssueTitlesFile::default();
+        let at = chrono::Utc::now().to_rfc3339();
+        cache.absorb(&issues::RoundOutcome { results: vec![("TEST-42".into(), issues::KeyResult::Found { workspace: "fixture".into(), info: issues::parse_issue(&serde_json::json!({"identifier":"TEST-42","title":"Placeholder","url":"https://linear.app/fixture/issue/TEST-42","state":{"name":"Done"}}).to_string()).unwrap() })] }, &at);
+        cache.save(&path).unwrap();
+        let mut state = Issues::load(root.path(), chrono::Utc::now());
+        state
+            .poll(root.path(), &[], Instant::now(), chrono::Utc::now())
+            .unwrap();
+        let expected = root.path().join("iced-cache.json");
+        state.cache.unwrap().save(&expected).unwrap();
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            std::fs::read(expected).unwrap()
+        );
+    }
+}

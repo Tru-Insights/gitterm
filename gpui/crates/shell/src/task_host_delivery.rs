@@ -412,9 +412,19 @@ pub(crate) fn forward_turn_ends(
 ) -> Subscription {
     cx.subscribe(view, |view, event: &crate::chat::TurnEnded, cx| {
         let tab_id = view.read(cx).target().tab_id;
+        let local = view
+            .read(cx)
+            .tab_context()
+            .and_then(|(workspace, _)| {
+                cx.try_global::<crate::work_sidebar::IcedWorkSource>()?
+                    .workspaces
+                    .get(workspace.0.saturating_sub(1) as usize)
+            })
+            .is_some_and(crate::work_background::local)
+            && !view.read(cx).is_remote();
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
             host.update(cx, |host, cx| {
-                if let Some(reading) = &event.0 {
+                if local && let Some(reading) = &event.0 {
                     host.observe_claude_rate_limit(reading, cx);
                 }
                 host.chat_turn_ended(tab_id, cx);

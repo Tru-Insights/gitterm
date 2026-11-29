@@ -1171,6 +1171,7 @@ impl crate::Shell {
         let projects: Option<std::path::PathBuf> = None;
         #[cfg(not(test))]
         let projects = dirs::home_dir().map(|home| home.join(".claude/projects"));
+        let history_id = conversation.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
@@ -1231,8 +1232,7 @@ impl crate::Shell {
                     }
                     Err(error) => pane.update(cx, |p, cx| {
                         p.content = crate::pane::PaneContent::IcedSession(format!(
-                            "{}\nhistory unavailable in preview\n{error}",
-                            p.title
+                            "{history_id}\nhistory unavailable in preview\n{error}"
                         ));
                         cx.notify();
                     }),

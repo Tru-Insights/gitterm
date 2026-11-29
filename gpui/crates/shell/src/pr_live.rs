@@ -429,6 +429,11 @@ impl LivePrs {
                 .groups
                 .insert(crate::workspace_config::iced_layout_key(workspace), groups);
         }
+        prune_unlisted(
+            &mut snapshot.watch,
+            &wanted.iter().map(|(key, _)| key.id()).collect(),
+            chrono::Utc::now(),
+        );
         let result = gitterm_core::work::pr_live::poll_and_save(
             &mut snapshot.watch,
             wanted,
@@ -559,6 +564,10 @@ impl LivePrs {
     }
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+    pub(crate) fn row_opened(&self, id: String, now: Instant) {
+        self.focused.lock().unwrap().request([id].into(), now);
+        self.wake();
     }
     pub fn window_focused(&self, now: Instant) {
         self.focused
@@ -1708,5 +1717,69 @@ pub(crate) mod tests {
             assert_eq!(caught.prs, recorded.prs);
             assert_eq!(caught.live_created_prs, recorded.live_created_prs);
         }
+    }
+}
+
+fn prune_unlisted(
+    watch: &mut prs::WatchFile,
+    listed: &HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    watch.prs.retain(|id, watched| {
+        listed.contains(id)
+            || watched
+                .checked_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| now.signed_duration_since(at).to_std().ok())
+                .is_none_or(|age| age < Duration::from_secs(30 * 24 * 3600))
+    });
+}
+
+#[cfg(test)]
+mod w6b_tests {
+    use super::*;
+    #[test]
+    fn w6b_bg86_prune_unlisted_thirty_day_prs_and_match_iced_writer_bytes() {
+        let (root, live, _) = super::tests::fixture();
+        std::fs::write(root.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","dir":root.path(),"color":"blue","abbrev":"P","tabs":[],"chats":["root"]}]}).to_string()).unwrap();
+        let now = chrono::Utc::now();
+        let mut watch = prs::WatchFile::default();
+        for (number, days) in [(1, 31), (2, 29), (3, 30), (4, 31), (5, -1)] {
+            let key = merge_plan::PrKey {
+                repo: "owner/placeholder".into(),
+                number,
+            };
+            let mut pr = prs::WatchedPr::new(key.clone());
+            pr.checked_at = Some((now - chrono::Duration::days(days)).to_rfc3339());
+            watch.prs.insert(key.id(), pr);
+        }
+        watch.prs.get_mut("owner/placeholder#4").unwrap().checked_at = Some("invalid".into());
+        watch.save(&prs::WatchFile::path_in(root.path())).unwrap();
+        // Only #3 is listed; Iced retains it even on the exact boundary.
+        let plan: merge_plan::MergePlan = serde_json::from_value(serde_json::json!({"root_chat_id":"root", "entries":[{"repo":"owner/placeholder","number":3,"step":1}]})).unwrap();
+        merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+        live.refresh().unwrap();
+        let result = live.snapshot().watch;
+        assert!(!result.prs.contains_key("owner/placeholder#1"));
+        for number in [2, 3, 4, 5] {
+            assert!(
+                result
+                    .prs
+                    .contains_key(&format!("owner/placeholder#{number}"))
+            );
+        }
+        let iced = root.path().join("iced-watch.json");
+        result.save(&iced).unwrap();
+        assert_eq!(
+            std::fs::read(iced).unwrap(),
+            std::fs::read(prs::WatchFile::path_in(root.path())).unwrap()
+        );
+    }
+}
+#[cfg(test)]
+impl LivePrs {
+    pub(crate) fn test_due_pr(&self, id: &str) -> bool {
+        self.focused.lock().unwrap().due.contains(id)
     }
 }

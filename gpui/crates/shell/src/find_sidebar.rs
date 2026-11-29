@@ -3363,6 +3363,15 @@ impl crate::Shell {
                             })
                             .await;
                         _ = shell.update_in(cx, |shell, window, cx| {
+                            if let Ok(index) = &result {
+                                crate::workspace_config::chat_index_loaded(index, cx);
+                                shell.work_state.borrow_mut().reduce(
+                                    gitterm_core::work::state::Intent::IndexChanged {
+                                        visible: None,
+                                        wall_time: std::time::SystemTime::now(),
+                                    },
+                                );
+                            }
                             shell.reduce_find(
                                 Intent::IndexFinished {
                                     stamp,

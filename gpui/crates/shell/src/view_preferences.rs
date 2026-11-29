@@ -101,6 +101,20 @@ impl Shell {
             cx,
         );
         self.refresh_view_appearance(cx);
+        self.content.update(cx, |content, cx| {
+            content.refresh_file_theme(dark, window, cx)
+        });
+        for state in &self.workspaces {
+            for pane in state.panes.values() {
+                let review = match &pane.read(cx).content {
+                    pane::PaneContent::Review(review) => Some(review.clone()),
+                    _ => None,
+                };
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.refresh_theme(cx));
+                }
+            }
+        }
         cx.notify();
     }
 

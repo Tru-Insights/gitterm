@@ -7,10 +7,7 @@ use crate::{
     workspace_bar::AttentionKind,
 };
 use gitterm_core::{
-    attention::{
-        AttentionReason, PULSE_INTERVAL, harness_event_attention_reason,
-        terminal_title_attention_reason,
-    },
+    attention::{AttentionReason, PULSE_INTERVAL, harness_event_attention_reason},
     attention_notifications::{
         INPUT_REQUIRED as INPUT, NeedsYouNotifier, NeedsYouObservation, WORKER_BLOCKED as BLOCKED,
         needs_you_notification_script, strip_title_status_glyphs, terminal_title_shows_working,
@@ -173,7 +170,7 @@ fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
             let reason = if pane.needs_input(cx) {
                 Some(AttentionReason::HumanInputRequired)
             } else {
-                title.and_then(terminal_title_attention_reason)
+                pane.terminal_attention_reason()
             };
             SessionAttention {
                 kind: reason.map(kind),
@@ -458,8 +455,9 @@ impl WorkspaceOwner {
                     )
                 }
                 PaneContent::Terminal(_) => {
-                    let input =
-                        pane.needs_input(cx) || terminal.is_some_and(|t| t.starts_with('✳'));
+                    let input = pane.needs_input(cx)
+                        || pane.terminal_attention_reason()
+                            == Some(AttentionReason::HumanInputRequired);
                     let working = terminal.is_some_and(terminal_title_shows_working)
                         || task
                             .as_ref()

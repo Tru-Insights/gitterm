@@ -322,3 +322,21 @@ fn viewed_file_name_is_muted_and_struck_through_until_unmarked(cx: &mut TestAppC
     });
     assert_eq!(styled(&view, cx), (None, false));
 }
+
+#[gpui::test]
+fn w6b_ev84_theme_rebuilds_open_diff_and_keeps_selection(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    draw(cx);
+    let (before, selected) = view.read_with(cx, |view, _| {
+        (view.diff.clone().unwrap(), view.model.selected)
+    });
+    cx.update(|window, cx| {
+        gpui_component::Theme::change(gpui_component::ThemeMode::Light, Some(window), cx)
+    });
+    view.update(cx, |view, cx| view.refresh_theme(cx));
+    draw(cx);
+    view.read_with(cx, |view, _| {
+        assert_ne!(view.diff.as_ref().unwrap().entity_id(), before.entity_id());
+        assert_eq!(view.model.selected, selected);
+    });
+}

@@ -1742,7 +1742,7 @@ impl TaskHostOwner {
         self.plan_limits.as_ref().map(|state| state.file().clone())
     }
 
-    fn update_live_plan_limits(
+    pub(super) fn update_live_plan_limits(
         &mut self,
         event: gitterm_core::limits::PlanLimitsEvent,
         cx: &mut Context<Self>,
@@ -1761,6 +1761,7 @@ impl TaskHostOwner {
         if drain {
             self.save_live_plan_limits(cx);
         }
+        cx.notify();
     }
 
     fn persist_live_worker_identities(&mut self) {

@@ -57,6 +57,7 @@ pub struct Pane {
     pub(crate) startup_command: Option<String>,
     pub(crate) chat_session_id: Option<String>,
     pub(crate) terminal_title: Option<String>,
+    terminal_input_answered: bool,
     center_terminal: bool,
     pub(crate) exited: bool,
     pub(crate) exit_pending: bool,
@@ -73,7 +74,58 @@ pub struct Pane {
     _release: Subscription,
 }
 impl Pane {
+    pub(crate) fn watch_terminal_input(view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let watched = view.downgrade();
+        view.update(cx, |view, _| {
+            view.add_input_callback(move || {
+                _ = send.send(());
+            })
+        });
+        cx.spawn(async move |pane, cx| {
+            while receive.recv().await.is_some() {
+                if pane.update(cx, |pane, cx| {
+                    if matches!(&pane.content, PaneContent::Terminal(view) if view.downgrade() == watched) { pane.terminal_input(cx); }
+                }).is_err() { break; }
+            }
+        }).detach();
+    }
+    pub(crate) fn terminal_input(&mut self, cx: &mut Context<Self>) {
+        self.terminal_input_answered = true;
+        if let Some(owner) = self.data.local_owner()
+            && let Some(session) = self
+                .id
+                .strip_prefix("session-")
+                .and_then(|s| s.parse().ok())
+                .map(crate::SessionId)
+        {
+            owner.update(cx, |owner, cx| {
+                owner.dispatch(
+                    crate::workspace_status::Intent::Input {
+                        workspace: self.workspace,
+                        session,
+                    },
+                    std::time::Instant::now(),
+                    cx,
+                )
+            });
+        }
+        cx.notify();
+    }
+    pub(crate) fn terminal_attention_reason(
+        &self,
+    ) -> Option<gitterm_core::attention::AttentionReason> {
+        let reason = self
+            .terminal_title
+            .as_deref()
+            .and_then(gitterm_core::attention::terminal_title_attention_reason);
+        reason.filter(|reason| {
+            !self.terminal_input_answered
+                || *reason != gitterm_core::attention::AttentionReason::HumanInputRequired
+        })
+    }
     pub(crate) fn terminal_title_changed(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.terminal_input_answered = false;
         self.terminal_title = Some(title.into());
         if let Some(cwd) = title_directory(title, dirs::home_dir().as_deref()) {
             self.terminal_directory_changed(&cwd, cx);
@@ -268,6 +320,9 @@ impl Pane {
         if let PaneContent::Error(error) = &content {
             eprintln!("{error}");
         }
+        if let PaneContent::Terminal(view) = &content {
+            Self::watch_terminal_input(view, cx);
+        }
         let terminal_events = if matches!(
             kind,
             PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) | PaneKind::Terminal
@@ -315,6 +370,7 @@ impl Pane {
             title,
             content,
             terminal_title: None,
+            terminal_input_answered: false,
             imported_tab: None,
             startup_command: None,
             chat_session_id: None,

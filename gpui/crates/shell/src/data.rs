@@ -449,9 +449,9 @@ pub(crate) fn iced_sessions_with_key(
                 id: SessionId(crate::layout::stable_path_hash(std::path::Path::new(
                     &identity,
                 ))),
-                title: tab.chat_session_id.clone().unwrap_or_else(|| {
-                    gitterm_core::checkout_name::repo_name(std::path::Path::new(&tab.dir))
-                }),
+                title: gitterm_core::checkout_name::repo_name(std::path::Path::new(
+                    tab.repo_dir.as_deref().unwrap_or(&tab.dir),
+                )),
                 kind: if tab.tab_kind.as_deref() == Some("agent") {
                     SessionKind::Chat
                 } else {
@@ -1056,9 +1056,6 @@ impl IcedWorkData {
         );
         data.publish_partial(previous, &mut publish);
         if local && measure_branches {
-            // Iced only lists checkouts owned by the focused work: facts edits,
-            // its child task worktrees, and issue-key matches. A shared repo's
-            // unrelated branches must never be presented as this work's edits.
             let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
             let key_repos: Vec<_> = data
                 .summary
@@ -1113,9 +1110,19 @@ impl IcedWorkData {
                 })
                 .collect();
             data.publish_partial(previous, &mut publish);
-            for branch in &mut data.branches {
-                *branch = git.branch(branch.owned.clone());
-            }
+            let result = git.0.block_on(gitterm_core::workspace_overview::refresh(
+                gitterm_core::work::state::RefreshPlan {
+                    mode: gitterm_core::work::state::RefreshMode::Full,
+                    candidates: data.summary.candidates.clone(),
+                    issue_keys: data.summary.issue_keys.clone(),
+                    key_repos: data.summary.key_repos.clone(),
+                    previous: previous
+                        .map(|data| data.branches.clone())
+                        .unwrap_or_default(),
+                },
+            ));
+            data.branches = result.branches;
+            data.errors.extend(result.errors);
         }
         eprintln!(
             "[work-sidebar] finished {} (workspace {id}): {} branches in {:?}",
@@ -1304,69 +1311,6 @@ impl WorkGit {
             );
         }
         result
-    }
-    fn branch(
-        &self,
-        owned: gitterm_core::work::summary::OwnedBranch,
-    ) -> gitterm_core::work::summary::BranchStatus {
-        use gitterm_core::{git_facts::*, work::summary::*};
-        let mut errors = vec![];
-        let status = if owned.gone {
-            None
-        } else {
-            let mut counts = StatusCounts::default();
-            match self.0.block_on(run_git_lines(
-                &owned.checkout,
-                &[
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                ],
-                GIT_TIMEOUT,
-                |line| counts.observe(line, STATUS_COUNT_CAP),
-            )) {
-                Ok(()) => Some(counts),
-                Err(error) => {
-                    errors.push(error);
-                    None
-                }
-            }
-        };
-        let mut candidates = base_candidates(
-            owned.task.as_ref().map(|t| t.base.as_str()),
-            status
-                .as_ref()
-                .and_then(|s| s.head.as_deref())
-                .or(owned.branch.as_deref()),
-            status.as_ref().and_then(|s| s.upstream.as_deref()),
-        );
-        let (base, vs_base) = if owned.gone {
-            (None, None)
-        } else {
-            match self
-                .0
-                .block_on(measure_bases(&owned.checkout, &mut candidates, &mut 0))
-            {
-                Ok(measured) => choose_nearest(&candidates, &measured)
-                    .map_or((None, None), |(base, counts)| (Some(base), Some(counts))),
-                Err(error) => {
-                    errors.push(error);
-                    (None, None)
-                }
-            }
-        };
-        BranchStatus {
-            owned,
-            base,
-            status,
-            vs_base,
-            error: (!errors.is_empty()).then(|| errors.join("; ")),
-            stamp: GitdirStamp::default(),
-            checked_at: std::time::SystemTime::now(),
-        }
     }
 }
 
@@ -2004,4 +1948,17 @@ mod background_parity_tests {
             },
         );
     }
+}
+
+pub(crate) fn scan_work_documents(
+    request: &gitterm_core::work::documents::ScanRequest,
+) -> Result<gitterm_core::work::documents::ScanResult, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    Ok(gitterm_core::work::documents::scan(
+        request,
+        &mut WorkGit(runtime),
+    ))
 }

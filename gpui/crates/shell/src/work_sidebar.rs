@@ -457,6 +457,72 @@ impl WorkSidebar {
         &self.repo_recency
     }
 
+    pub(crate) fn poll(&mut self, visible: bool, now: std::time::Instant, cx: &mut Context<Self>) {
+        use gitterm_core::work::state::{Effect, Intent};
+        if self.loading {
+            return;
+        }
+        if visible && self.state.borrow().pane(self.workspace.id).is_none() {
+            self.load(false, cx);
+            return;
+        }
+        let effects = self.state.borrow_mut().reduce(Intent::Poll {
+            workspace: self.workspace.id,
+            visible,
+            now,
+            wall_time: std::time::SystemTime::now(),
+        });
+        for effect in effects {
+            match effect {
+                // Visible rounds keep the summary/index current too. Hidden
+                // rounds run only Iced's gitdir-stat-gated branch refresh.
+                Effect::Refresh { .. } if visible => self.load(true, cx),
+                Effect::Refresh { stamp, plan } => {
+                    let read = cx.background_executor().spawn(async move {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("Work refresh runtime")
+                            .block_on(gitterm_core::workspace_overview::refresh(plan))
+                    });
+                    cx.spawn(async move |view, cx| {
+                        let result = read.await;
+                        _ = view.update(cx, |view, cx| {
+                            view.state.borrow_mut().reduce(Intent::RefreshFinished {
+                                stamp,
+                                result,
+                                now: std::time::Instant::now(),
+                                visible,
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Effect::BuildSummary { .. } => self.load(true, cx),
+                Effect::RefreshIndex { .. } => {}
+                Effect::ScanDocuments { .. } if self.loading => {}
+                Effect::ScanDocuments { stamp, request } => {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move { crate::data::scan_work_documents(&request) });
+                    cx.spawn(async move |view, cx| {
+                        let result = read.await;
+                        _ = view.update(cx, |view, cx| {
+                            view.state.borrow_mut().reduce(Intent::DocumentsFinished {
+                                stamp,
+                                result,
+                                now: std::time::Instant::now(),
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
     pub(crate) fn load(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
@@ -654,7 +720,7 @@ impl WorkSidebar {
                     this.loaded_at = Some(std::time::Instant::now());
                     match result {
                         Ok(data) => {
-                            crate::task_host::chat_index_loaded(&data.indexed_chats, cx);
+                            crate::workspace_config::chat_index_loaded(&data.indexed_chats, cx);
                             this.previous_data = Some(data.clone());
                             this.pr_plans = plans;
                             this.pr_accounts = accounts;
@@ -1271,8 +1337,7 @@ impl WorkSidebar {
         rows.push(heading);
         for (group, keys) in groups {
             let fold = Fold::Issues(group.label().into());
-            let expanded =
-                self.open.contains(&fold) == self.collapsed_issue_groups.contains(&group);
+            let expanded = !self.collapsed_issue_groups.contains(&group);
             let mut row = Row::text(group.label());
             row.heading = true;
             row.badges.push(keys.len().to_string());
@@ -1889,6 +1954,78 @@ impl WorkSidebar {
     }
 
     fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if let Action::Toggle(Fold::Issues(label)) = &action
+            && let Some(group) = gitterm_core::issues::IssueGroup::ALL
+                .into_iter()
+                .find(|group| group.label() == label)
+        {
+            if let Some(index) = self
+                .collapsed_issue_groups
+                .iter()
+                .position(|item| *item == group)
+            {
+                self.collapsed_issue_groups.remove(index);
+            } else {
+                self.collapsed_issue_groups.push(group);
+            }
+            if let Some(desktop) = cx
+                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                .cloned()
+                && let Some(saved) = self.source.as_ref().and_then(|source| {
+                    source
+                        .workspaces
+                        .get(self.workspace.id.saturating_sub(1) as usize)
+                })
+            {
+                let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
+                let save_target = target.clone();
+                let receipt = desktop.0.try_edit_workspaces(move |file| {
+                    let index = save_target.index(file)?;
+                    let groups = &mut file.workspaces[index].collapsed_issue_groups;
+                    if let Some(index) = groups.iter().position(|item| *item == group) {
+                        groups.remove(index);
+                    } else {
+                        groups.push(group);
+                    }
+                    Ok(())
+                });
+                let owner = self.source.as_ref().map(|source| source.owner.clone());
+                let root = desktop.0.root().to_path_buf();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { receipt.wait() })
+                        .await;
+                    _ = view.update(cx, |view, cx| match result {
+                        Ok(file) => {
+                            if let Ok(index) = target.index(&file) {
+                                view.collapsed_issue_groups =
+                                    file.workspaces[index].collapsed_issue_groups.clone();
+                            }
+                            if let Some(owner) = &owner {
+                                _ = owner.update(cx, |owner, cx| {
+                                    owner.apply_desktop_document(&root, file, cx)
+                                });
+                            }
+                            if let Some(source) = cx.try_global::<IcedWorkSource>() {
+                                view.source = Some(source.clone());
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => view.notice(format!("Save issue group: {error}"), cx),
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
+            return;
+        }
+        if let Action::Toggle(Fold::Pr(id)) = &action
+            && !self.open.contains(&Fold::Pr(id.clone()))
+            && let Some(prs) = cx.try_global::<crate::pr_live::LivePrs>()
+        {
+            prs.row_opened(id.clone(), std::time::Instant::now());
+        }
         if let Action::LocalPr(control) = action {
             self.local_pr_control(control, cx);
             return;
@@ -2512,7 +2649,15 @@ impl EventEmitter<WorkSidebarOutcome> for WorkSidebar {}
 
 impl Render for WorkSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.load(false, cx);
+        if !self.has_loaded()
+            || self
+                .state
+                .borrow()
+                .pane(self.workspace.id)
+                .is_some_and(|pane| pane.summary_stale)
+        {
+            self.load(false, cx);
+        }
         self.sync_live_prs(cx);
         self.running_chats = self
             .source
@@ -3068,7 +3213,7 @@ impl crate::Shell {
         self.work_catalog_saved(cx);
     }
 
-    fn work_catalog_saved(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn work_catalog_saved(&mut self, cx: &mut Context<Self>) {
         let source = cx.global::<IcedWorkSource>().clone();
         for state in &mut self.workspaces {
             if let Some(saved) = source
@@ -3670,5 +3815,21 @@ impl crate::Shell {
             self.repo_error(format!("Resume moved chat: {error:#}"), cx);
         }
         true
+    }
+}
+
+impl crate::Shell {
+    pub(crate) fn poll_work_overview(&self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        let regions = &self.workspace(workspace).store.regions;
+        let visible =
+            regions.sidebar_mode == crate::SidebarMode::Work && !regions.sidebar_collapsed;
+        if let Some(sidebar) = self.work_sidebars.get(&workspace) {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.poll(visible, std::time::Instant::now(), cx)
+            });
+        }
     }
 }

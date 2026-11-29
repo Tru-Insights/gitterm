@@ -44,6 +44,9 @@
 //! started is delivered into the GPUI chat that requested it, through core's
 //! delivery reducer ([`delivery`]). Imported records are never delivered,
 //! and plain preview delivers nothing.
+#[path = "usage_limits.rs"]
+mod usage_limits;
+
 use anyhow::{Context as _, Result};
 use gitterm_browser::browser_mcp::BrowserMcpConnection;
 use gitterm_core::{

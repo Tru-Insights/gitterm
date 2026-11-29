@@ -4224,3 +4224,94 @@ fn tru274_review_f4_persisted_focus_is_loaded_only_by_background_job(
         assert!(sidebar.error.is_none(), "{:?}", sidebar.error);
     });
 }
+
+#[gpui::test]
+fn w6b_bg119_hidden_overview_uses_gated_refresh_after_sixty_seconds(cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let (view, cx) = cx.add_window_view(|_, _| fixture(true));
+    let before = view.read_with(cx, |view, _| {
+        view.state.borrow().pane(7).unwrap().last_refresh.unwrap()
+    });
+    view.update(cx, |view, cx| {
+        view.poll(false, before + Duration::from_secs(59), cx)
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view
+            .state
+            .borrow()
+            .pane(7)
+            .unwrap()
+            .last_refresh),
+        Some(before)
+    );
+    view.update(cx, |view, cx| {
+        view.poll(false, before + Duration::from_secs(60), cx)
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let state = view.state.borrow();
+        assert!(state.pane(7).unwrap().last_refresh.unwrap() > before);
+        assert!(
+            state
+                .pane(7)
+                .unwrap()
+                .branches
+                .iter()
+                .all(|branch| branch.owned.gone)
+        );
+    });
+}
+
+#[gpui::test]
+fn w6b_ev292_open_pr_row_requests_debounced_immediate_refresh(cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (_root, live, _) = crate::pr_live::tests::fixture();
+    cx.update(|cx| cx.set_global(live.clone()));
+    let (view, cx) = cx.add_window_view(|_, _| fixture(true));
+    view.update_in(cx, |view, window, cx| {
+        view.dispatch(Action::Toggle(Fold::Pr("owner/repo#53".into())), window, cx)
+    });
+    assert!(live.test_due_pr("owner/repo#53"));
+}
+
+#[gpui::test]
+fn w6b_is3_issue_group_toggle_persists_per_workspace(cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let saved: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"Placeholder","dir":"/placeholder/repo","color":"blue","abbrev":"P","tabs":[]})).unwrap();
+    std::fs::write(
+        root.path().join("workspaces.json"),
+        serde_json::json!({"active_workspace":0,"workspaces":[saved]}).to_string(),
+    )
+    .unwrap();
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(root.path()).unwrap();
+    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone())));
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = fixture(true);
+        view.workspace.id = 1;
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(Default::default(), None, cx));
+        view.source = Some(IcedWorkSource {
+            config: root.path().into(),
+            workspaces: vec![saved],
+            repos: vec![],
+            owner: owner.downgrade(),
+        });
+        view
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.dispatch(Action::Toggle(Fold::Issues("Done".into())), window, cx)
+    });
+    cx.run_until_parked();
+    desktop.drain().wait().unwrap();
+    let file = crate::workspace_config::IcedCatalog::read(root.path()).unwrap();
+    assert!(
+        !file.workspaces[0]
+            .collapsed_issue_groups
+            .contains(&gitterm_core::issues::IssueGroup::Done)
+    );
+}

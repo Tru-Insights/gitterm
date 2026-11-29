@@ -142,6 +142,9 @@ impl<H: SurfaceHost> RetainedViewer<H> {
         }
     }
 
+    pub fn origin(&self) -> Option<&Origin> {
+        self.load.as_ref().map(|load| &load.origin)
+    }
     pub fn state(&self) -> State {
         self.state
     }

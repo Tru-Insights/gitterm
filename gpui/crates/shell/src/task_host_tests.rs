@@ -3696,6 +3696,7 @@ mod live_writes {
     include!("remote_terminal_tests.rs");
     include!("local_session_persistence_tests.rs");
     include!("live_focus_tests.rs");
+    include!("w6b_host_tests.rs");
 }
 
 #[gpui::test]

@@ -103,6 +103,7 @@ impl SurfaceHost for WindowHost {
 }
 enum Source {
     Remote {
+        connection: crate::remote_client::source::RemoteSource,
         root: PathBuf,
         relative: PathBuf,
     },
@@ -126,6 +127,7 @@ pub(crate) struct PageRoutes {
 }
 struct Entry {
     source: Source,
+    dark: Option<bool>,
     viewer: RetainedViewer<WindowHost>,
     covers: [Option<CoverId>; 3],
 }
@@ -236,7 +238,11 @@ impl ContentWindow {
             pane,
             dark,
         } = request;
-        if let Some(entry) = self.entries.get(&id) {
+        if let Some(entry) = self
+            .entries
+            .get(&id)
+            .filter(|entry| entry.dark == Some(dark))
+        {
             if matches!(entry.viewer.state(), State::Loading) {
                 return;
             }
@@ -275,8 +281,10 @@ impl ContentWindow {
                 self.entries.insert(
                     id,
                     Entry {
+                        dark: Some(dark),
                         source: if remote.is_some() {
                             Source::Remote {
+                                connection: remote.clone().expect("remote file source"),
                                 root: root.clone(),
                                 relative: relative.clone(),
                             }
@@ -303,8 +311,10 @@ impl ContentWindow {
         self.entries.insert(
             id.clone(),
             Entry {
+                dark: Some(dark),
                 source: if remote.is_some() {
                     Source::Remote {
+                        connection: remote.clone().expect("remote file source"),
                         root: root.clone(),
                         relative: relative.clone(),
                     }
@@ -369,6 +379,7 @@ impl ContentWindow {
         self.entries.insert(
             id.clone(),
             Entry {
+                dark: None,
                 source: Source::Prepared,
                 viewer,
                 covers: [None; 3],
@@ -418,6 +429,7 @@ impl ContentWindow {
         };
         let reused = match self.entries.get(&id) {
             Some(Entry {
+                dark: None,
                 source: Source::Page { store: current, .. },
                 viewer,
                 ..
@@ -447,6 +459,7 @@ impl ContentWindow {
             self.entries.insert(
                 id.clone(),
                 Entry {
+                    dark: None,
                     source: Source::Page {
                         url: url.clone(),
                         store: store.clone(),
@@ -557,6 +570,7 @@ impl ContentWindow {
             | Source::Remote {
                 root: entry_root,
                 relative: entry_relative,
+                ..
             } if entry_root == root && entry_relative == relative => {
                 entry.viewer.document().map(|doc| doc.text.as_str())
             }
@@ -572,7 +586,7 @@ impl ContentWindow {
     }
     pub(crate) fn source(&self, id: &str) -> Option<(PathBuf, PathBuf)> {
         match &self.entries.get(id)?.source {
-            Source::Local { root, relative } | Source::Remote { root, relative } => {
+            Source::Local { root, relative } | Source::Remote { root, relative, .. } => {
                 Some((root.clone(), relative.clone()))
             }
             Source::Page { .. } | Source::Prepared => None,
@@ -589,6 +603,7 @@ impl ContentWindow {
         if let Source::Remote {
             root: entry_root,
             relative: entry_relative,
+            ..
         } = &entry.source
             && root == entry_root
             && relative == entry_relative
@@ -614,6 +629,44 @@ impl ContentWindow {
             .get(&workspace)
             .is_some_and(|visit| visit.pane == pane)
     }
+    pub(crate) fn refresh_file_theme(
+        &mut self,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requests: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let (root, relative, remote) = match &entry.source {
+                    Source::Local { root, relative } => (root.clone(), relative.clone(), None),
+                    Source::Remote {
+                        root,
+                        relative,
+                        connection,
+                    } => (root.clone(), relative.clone(), Some(connection.clone())),
+                    _ => return None,
+                };
+                let origin = entry.viewer.origin()?;
+                Some((
+                    id.clone(),
+                    ContentRequest {
+                        root,
+                        relative,
+                        remote,
+                        workspace: origin.workspace,
+                        pane: origin.pane,
+                        dark,
+                    },
+                ))
+            })
+            .collect();
+        for (id, request) in requests {
+            self.open(id, request, window, cx);
+        }
+    }
+
     pub fn close(&mut self, id: &str) {
         self.visits.retain(|_, visit| visit.pane != id);
         if let Some(mut entry) = self.entries.remove(id) {
@@ -791,6 +844,7 @@ mod tests {
                 content.entries.insert(
                     id.into(),
                     Entry {
+                        dark: None,
                         source: Source::Local {
                             root: root.path().to_owned(),
                             relative: "shared.txt".into(),

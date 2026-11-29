@@ -4,6 +4,8 @@
 //! and persistence. The optional runtime owns status jobs and remote transport;
 //! hosts supply credential resolution and local path display.
 
+extern crate self as gitterm_core;
+
 pub mod attention;
 pub mod attention_notifications;
 #[cfg(unix)]
@@ -130,3 +132,12 @@ pub mod chat_summary;
 pub mod terminal;
 
 pub mod worktree_follow;
+
+// Iced's read-only Work services, shared verbatim with the GPUI host. Their
+// host-specific tests remain in Iced; consumers test the shared runtime here.
+#[cfg(all(feature = "runtime", not(test)))]
+#[path = "../../../src/workspace_overview.rs"]
+pub mod workspace_overview;
+#[cfg(all(feature = "runtime", not(test)))]
+#[path = "../../../src/workspace_repos.rs"]
+pub mod workspace_repos;

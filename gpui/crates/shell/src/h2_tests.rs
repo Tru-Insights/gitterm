@@ -276,7 +276,7 @@ fn strip_titles_resolve_inactive_facts_tabs_and_preserve_saved_titles(cx: &mut T
         // Without its own index entry, a child retains the tab's fallback.
         // The recorded child title is displayed in Chats (43335–43364), not
         // in the session strip (37970–37978).
-        assert_eq!(state.sessions[2].title, "missing-chat");
+        assert_eq!(state.sessions[2].title, "work");
         assert!(
             state
                 .panes

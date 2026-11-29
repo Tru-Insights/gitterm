@@ -810,7 +810,14 @@ impl Shell {
                 match outcome {
                     Outcome::Resume { id } => shell.resume_parked(id.clone(), window, cx),
                     Outcome::ReadyGo(crate::park_sheet::ReadyHome::Open(id)) => {
-                        shell.pick_workspace_id(*id, window, cx)
+                        shell.pick_workspace_id(*id, window, cx);
+                        shell.update_regions(
+                            |regions| {
+                                regions.sidebar_mode = crate::SidebarMode::Work;
+                                regions.sidebar_collapsed = false;
+                            },
+                            cx,
+                        );
                     }
                     Outcome::ReadyGo(crate::park_sheet::ReadyHome::Parked(_)) => {
                         shell.chrome_unavailable("Resume", cx)
