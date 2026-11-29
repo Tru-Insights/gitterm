@@ -1245,6 +1245,7 @@ pub(crate) fn iced_chat_links(
                 title
             });
         let child = |session_id: String, kind: ChildKind, task_id: Option<String>| ChatChild {
+            extra: Default::default(),
             session_id,
             kind,
             delegation_id: Some(delegation.delegation_id.clone()),
@@ -1303,6 +1304,7 @@ pub(crate) fn iced_chat_links(
             links.push(ChildLink {
                 parent: parent.clone(),
                 child: ChatChild {
+                    extra: Default::default(),
                     session_id: conversation.session_id.clone(),
                     kind: ChildKind::Worker,
                     delegation_id: None,
@@ -1608,6 +1610,7 @@ mod work_index_tests {
         for (number, id) in owned.iter().enumerate() {
             let facts = ChatFacts {
                 prs: vec![PrRef {
+                    extra: Default::default(),
                     repo: "example/project".into(),
                     number: number as u64 + 1,
                     url: format!("https://github.com/example/project/pull/{}", number + 1),

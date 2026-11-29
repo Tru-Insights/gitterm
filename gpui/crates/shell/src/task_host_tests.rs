@@ -3726,6 +3726,7 @@ fn live_pr_mcp_set_get_preserves_full_response_and_uses_live_root(cx: &mut TestA
     live.note_live_prs(
         "root",
         &[PrRef {
+            extra: Default::default(),
             repo: "owner/repo".into(),
             number: 54,
             url: "https://github.com/owner/repo/pull/54".into(),

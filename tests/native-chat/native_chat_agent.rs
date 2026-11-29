@@ -305,6 +305,7 @@ fn native_chat_iced_update_trace() {
             images: Vec::new(),
             id: Some("prompt-1".into()),
         },
+        crate::chat_facts::PromptSource::Human,
     ));
     assert!(matches!(inputs.try_recv(),Ok(AgentInput::Prompt(p)) if p == "Synthetic submit"));
     trace.push(capture(&app, "submit-pi"));

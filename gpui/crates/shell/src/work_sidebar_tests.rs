@@ -27,10 +27,12 @@ fn entry(id: &str, title: &str, now: SystemTime) -> ChatIndexEntry {
         facts: Some(ChatFacts {
             repos_touched: vec![
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/repos/api".into(),
                     edits: 7,
                 },
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/repos/home".into(),
                     edits: 2,
                 },
@@ -1603,6 +1605,7 @@ impl IcedFixture {
         std::fs::create_dir(&facts_dir).unwrap();
         let facts = ChatFacts {
             checkouts: vec![gitterm_core::chat_facts::CheckoutTouch {
+                extra: Default::default(),
                 repo: repo.clone(),
                 dir: repo.clone(),
                 branch: Some("main".into()),
@@ -1610,6 +1613,7 @@ impl IcedFixture {
                 last: "2026-01-01T00:00:00Z".into(),
             }],
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: repo.clone(),
                 edits: 3,
             }],
@@ -2308,6 +2312,7 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
         .unwrap()
         .unwrap();
     facts.checkouts.extend((0..178).map(|index| CheckoutTouch {
+        extra: Default::default(),
         repo: fixture.repo.clone(),
         dir: fixture.root.path().join(format!("gone-checkout-{index}")),
         branch: Some(format!("task/test-42-fixture-{index}")),
@@ -2315,6 +2320,7 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
         last: "2026-11-20T12:00:00Z".into(),
     }));
     facts.prs.push(gitterm_core::chat_facts::PrRef {
+        extra: Default::default(),
         repo: "example/project".into(),
         number: 42,
         url: "https://github.com/example/project/pull/42".into(),
@@ -2615,6 +2621,7 @@ fn partial_index_reads_saved_codex_children_and_repo_work_without_writing() {
         .unwrap()
         .unwrap();
     facts.children.push(ChatChild {
+        extra: Default::default(),
         session_id: "saved-worker".into(),
         kind: ChildKind::Worker,
         delegation_id: None,
@@ -2627,6 +2634,7 @@ fn partial_index_reads_saved_codex_children_and_repo_work_without_writing() {
     let child = ChatFacts {
         repo_work: vec![extra.clone()],
         prs: vec![gitterm_core::chat_facts::PrRef {
+            extra: Default::default(),
             repo: "example/extra".into(),
             number: 42,
             url: "https://github.com/example/extra/pull/42".into(),
@@ -2913,6 +2921,7 @@ fn long_chat_entry(id: &str, title: &str) -> ChatIndexEntry {
     let facts = entry.facts.as_mut().unwrap();
     for index in 0..38 {
         facts.children.push(ChatChild {
+            extra: Default::default(),
             session_id: format!("sub-{id}-{index}"),
             kind: ChildKind::Subagent,
             delegation_id: None,
@@ -2922,6 +2931,7 @@ fn long_chat_entry(id: &str, title: &str) -> ChatIndexEntry {
     }
     for kind in [ChildKind::Worker, ChildKind::Review] {
         facts.children.push(ChatChild {
+            extra: Default::default(),
             session_id: format!("{kind:?}-{id}"),
             kind,
             delegation_id: None,
@@ -3562,6 +3572,7 @@ fn tru274_chat_order_is_shared_latest_root_or_child_then_id() {
         .unwrap()
         .children
         .push(gitterm_core::chat_facts::ChatChild {
+            extra: Default::default(),
             session_id: child.id.clone(),
             kind: ChildKind::Worker,
             delegation_id: None,

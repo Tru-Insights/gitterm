@@ -146,6 +146,13 @@ impl LivePrs {
             .unwrap_or_default();
         #[cfg(test)]
         let mut index = Vec::new();
+        let owned = workspaces
+            .iter()
+            .flat_map(|workspace| workspace.chats.iter().cloned())
+            .collect();
+        let hosted = Default::default();
+        chat_facts::runtime::catch_up_workspace_prs(&index, &owned, &hosted, &facts, None);
+        chat_facts::attach_facts(&mut index, &facts);
         for entry in chat_facts::saved_facts_index(&facts, &links, |message| eprintln!("{message}"))
         {
             if !index
@@ -698,6 +705,7 @@ pub(crate) mod tests {
         let mut fifo = pipe.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(lock.try_lock().is_err());
         let pr = PrRef {
+            extra: Default::default(),
             repo: fake.watched.key.repo.clone(),
             number: fake.watched.key.number,
             url: format!(
@@ -849,6 +857,7 @@ pub(crate) mod tests {
         let plan = serde_json::from_value(serde_json::json!({"root_chat_id":"root", "entries":[{"repo":"owner/repo", "number":53,"step":1,"method":"squash"}]})).unwrap();
         merge_plan::write_plan(&merge_plan::plans_dir(dir.path()), &plan).unwrap();
         let found = PrRef {
+            extra: Default::default(),
             repo: "owner/repo".into(),
             number: 54,
             url: "https://github.com/owner/repo/pull/54".into(),
@@ -920,6 +929,7 @@ pub(crate) mod tests {
         live.note_live_prs(
             "root-two",
             &[PrRef {
+                extra: Default::default(),
                 repo: "owner/repo".into(),
                 number: 54,
                 url: "https://github.com/owner/repo/pull/54".into(),
@@ -955,6 +965,7 @@ pub(crate) mod tests {
     fn live_pr_created_facts_join_the_merge_plan_before_polling() {
         let (dir, live, _) = fixture();
         let pr = PrRef {
+            extra: Default::default(),
             repo: "owner/repo".into(),
             number: 54,
             url: "https://github.com/owner/repo/pull/54".into(),

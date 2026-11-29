@@ -619,10 +619,12 @@ mod tests {
         chat.facts = Some(ChatFacts {
             issue_keys: keys(&["PRJ-101"]),
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: repo.clone(),
                 edits: 2,
             }],
             checkouts: vec![CheckoutTouch {
+                extra: Default::default(),
                 repo: repo.clone(),
                 dir: owned_wt.clone(),
                 branch: Some("feature-standby".into()),

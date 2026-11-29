@@ -97,6 +97,7 @@ fn parse_pull_path(path: &str) -> Option<PrRef> {
     }
     let repo = repo.to_string();
     Some(PrRef {
+        extra: Default::default(),
         url: format!("{GITHUB_PULL_PREFIX}{repo}/pull/{number}"),
         repo,
         number,
@@ -1002,6 +1003,7 @@ mod tests {
         assert_eq!(
             pr_urls_in(output),
             vec![PrRef {
+                extra: Default::default(),
                 repo: "acme/api".to_string(),
                 number: 12,
                 url: "https://github.com/acme/api/pull/12".to_string(),

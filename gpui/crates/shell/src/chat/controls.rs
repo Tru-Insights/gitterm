@@ -299,11 +299,12 @@ impl ChatPane {
         let result = self.prepare_review(kind, scope, note);
         match result {
             Ok(ReviewAction::Prompt(prompt)) => {
-                let receipt = self.dispatch(
+                let receipt = self.dispatch_from(
                     ChatIntent::Send {
                         text: prompt,
                         images: vec![],
                     },
+                    gitterm_core::chat_facts::runtime::PromptSource::Application,
                     cx,
                 );
                 match receipt.state {

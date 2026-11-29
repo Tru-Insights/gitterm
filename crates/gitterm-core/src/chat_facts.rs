@@ -70,6 +70,9 @@ pub fn repo_name_byte(byte: u8) -> bool {
 /// A PR a chat created, as recorded in its facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrRef {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// `owner/name`.
     pub repo: String,
     pub number: u64,
@@ -89,6 +92,12 @@ pub struct ChatFacts {
     /// create` Bash result containing a Linear issue URL.
     #[serde(default)]
     pub issue_keys: Vec<String>,
+    /// Version of the human-only issue provenance rule; absent means legacy.
+    #[serde(default, skip_serializing_if = "issue_keys_unversioned")]
+    pub issue_keys_version: u32,
+    /// Keep fields written by newer clients through read/merge/write cycles.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub repos_touched: Vec<RepoTouch>,
     #[serde(default)]
@@ -126,6 +135,12 @@ pub struct ChatFacts {
 /// Markdown paths kept per chat; older ones drop off first.
 pub const DOCUMENTS_CAP: usize = 200;
 
+fn issue_keys_unversioned(version: &u32) -> bool {
+    *version == 0
+}
+
+pub const ISSUE_KEYS_VERSION: u32 = 1;
+
 /// Whether `path` names a markdown file (`.md` / `.markdown`, any case).
 pub fn is_markdown_path(path: &Path) -> bool {
     path.extension()
@@ -136,6 +151,9 @@ pub fn is_markdown_path(path: &Path) -> bool {
 /// A repository (main checkout dir) the chat worked in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoTouch {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     pub dir: PathBuf,
     /// Edit / Write / MultiEdit / NotebookEdit calls inside the repo, any
     /// checkout. Zero when the chat only ran commands there.
@@ -146,6 +164,9 @@ pub struct RepoTouch {
 /// ownership source for step 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutTouch {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// The repository's main checkout.
     pub repo: PathBuf,
     pub dir: PathBuf,
@@ -160,6 +181,9 @@ pub struct CheckoutTouch {
 /// A session this chat started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatChild {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// Harness conversation id of the child; for a Claude subagent, the
     /// Agent tool-use id that launched it (the transcript's `toolUseId`).
     pub session_id: String,
@@ -270,6 +294,7 @@ impl ChatFacts {
         {
             Some(repo) => repo.edits += edit,
             None => self.repos_touched.push(RepoTouch {
+                extra: Default::default(),
                 dir: resolved.repo.clone(),
                 edits: edit,
             }),
@@ -289,6 +314,7 @@ impl ChatFacts {
                 }
             }
             None => self.checkouts.push(CheckoutTouch {
+                extra: Default::default(),
                 repo: resolved.repo.clone(),
                 dir: resolved.checkout.clone(),
                 branch: resolved.branch.clone(),
@@ -486,7 +512,9 @@ fn later(a: &str, b: &str) -> bool {
 
 /// Prefixes that match the key shape but name encodings, hashes and
 /// standards, never issues (`UTF-8`, `SHA-256`).
-const NON_ISSUE_PREFIXES: &[&str] = &["UTF", "ISO", "SHA", "RFC", "HTTP"];
+const NON_ISSUE_PREFIXES: &[&str] = &[
+    "UTF", "ISO", "SHA", "RFC", "HTTP", "PR", "STAGE", "STEP", "GPT",
+];
 
 fn is_non_issue_key(key: &str) -> bool {
     key.split_once('-')

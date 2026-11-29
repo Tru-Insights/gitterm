@@ -6361,7 +6361,7 @@ pub enum Event {
     // Live agent tab (TabKind::Agent) — Step 3 of TRU-29.
     /// User submitted a prompt (text plus any attached images) for the
     /// agent tab with this id.
-    AgentSubmitPrompt(usize, UserPrompt),
+    AgentSubmitPrompt(usize, UserPrompt, chat_facts::PromptSource),
     AgentSubmitDelegations(Submission),
     /// User clicked the stop button on the agent tab with this id.
     AgentStopRequested(usize),
@@ -24909,6 +24909,7 @@ impl App {
                                 images,
                                 id: None,
                             },
+                            chat_facts::PromptSource::Human,
                         ))
                     }
                     AgentIpcMessage::Stop { tab_id } => self
@@ -25084,12 +25085,15 @@ impl App {
             | Event::AgentRuntimeAnswer(..)
             | Event::AgentRuntimeStop(..) => unreachable!("chat ingress normalized above"),
             event @ (Event::AgentSubmitPrompt(..) | Event::AgentSubmitDelegations(..)) => {
-                let (tab_id, prompt, delivery) = match event {
-                    Event::AgentSubmitPrompt(tab_id, prompt) => (tab_id, prompt, None),
+                let (tab_id, prompt, delivery, source) = match event {
+                    Event::AgentSubmitPrompt(tab_id, prompt, source) => {
+                        (tab_id, prompt, None, source)
+                    }
                     Event::AgentSubmitDelegations(submission) => (
                         submission.tab_id,
                         submission.batch.message.clone().into(),
                         Some(submission),
+                        chat_facts::PromptSource::Application,
                     ),
                     _ => unreachable!(),
                 };
@@ -25116,22 +25120,9 @@ impl App {
                 // the first system event arrives).
                 // Claude gets every message with an id, so the CLI reports
                 // its queue state and a queued one can be withdrawn.
+                let facts_prompt_text = prompt.text.clone();
                 let mut prompt = prompt;
                 let mut prompt_markers = Vec::new();
-                // Issue keys the human names feed the chat's facts (TRU-166);
-                // written with the turn's tool calls.
-                for ws in &mut self.workspaces {
-                    if !matches!(ws.location, WorkspaceLocation::Local { .. }) {
-                        continue;
-                    }
-                    if let Some(t) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        if t.agent_session()
-                            .is_some_and(|session| session.backend() == tab::AgentBackend::Claude)
-                        {
-                            t.chat_facts.observe_user_text(&prompt.text);
-                        }
-                    }
-                }
                 let mut echo = tab::AgentEvent::submitted_prompt(&prompt, false);
                 // Images a non-Claude backend could not take (pi has no
                 // image input here); the chat says so instead of dropping
@@ -25569,6 +25560,22 @@ impl App {
                         self.push_delegation_card(id);
                     }
                 }
+                // Issue keys the human names feed the chat's facts (TRU-166);
+                // written with the turn's tool calls.
+                if submitted {
+                    for ws in &mut self.workspaces {
+                        if !matches!(ws.location, WorkspaceLocation::Local { .. }) {
+                            continue;
+                        }
+                        if let Some(t) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if t.agent_session().is_some_and(|session| {
+                                session.backend() == tab::AgentBackend::Claude
+                            }) {
+                                t.chat_facts.observe_prompt(&facts_prompt_text, source);
+                            }
+                        }
+                    }
+                }
                 if let Some(task_id) = task_started {
                     self.apply_task_session_signal(&task_id, None);
                 }
@@ -25950,7 +25957,11 @@ impl App {
                 }
                 let prompt = request.and_then(|r| gitterm::review::review_prompt(&r));
                 return match prompt {
-                    Ok(prompt) => Task::done(Event::AgentSubmitPrompt(tab_id, prompt.into())),
+                    Ok(prompt) => Task::done(Event::AgentSubmitPrompt(
+                        tab_id,
+                        prompt.into(),
+                        chat_facts::PromptSource::Application,
+                    )),
                     Err(e) => {
                         eprintln!("AgentReviewRequested: tab {tab_id}: {e}");
                         agent_webview_note(tab_id, &format!("Review not sent: {e}"));
@@ -25996,7 +26007,11 @@ impl App {
                     return self.request_delegation(new, DelegationOrigin::Page(tab_id));
                 }
                 return match gitterm::review::consult_prompt(&request) {
-                    Ok(prompt) => Task::done(Event::AgentSubmitPrompt(tab_id, prompt.into())),
+                    Ok(prompt) => Task::done(Event::AgentSubmitPrompt(
+                        tab_id,
+                        prompt.into(),
+                        chat_facts::PromptSource::Application,
+                    )),
                     Err(e) => {
                         eprintln!("AgentConsultRequested: tab {tab_id}: {e}");
                         agent_webview_note(tab_id, &format!("Consult not sent: {e}"));
@@ -48993,10 +49008,12 @@ mod tests {
                     facts: Some(chat_facts::ChatFacts {
                         issue_keys: vec!["TRU-268".into(), format!("TRU-{}", 300 + n)],
                         repos_touched: vec![chat_facts::RepoTouch {
+                            extra: Default::default(),
                             dir: repo.clone(),
                             edits: 8,
                         }],
                         checkouts: vec![chat_facts::CheckoutTouch {
+                            extra: Default::default(),
                             repo: repo.clone(),
                             dir: cwd.clone(),
                             branch: Some(task.branch.clone()),
@@ -49186,6 +49203,7 @@ mod tests {
             .unwrap()
             .repos_touched
             .push(chat_facts::RepoTouch {
+                extra: Default::default(),
                 dir: joined.clone(),
                 edits: 1,
             });
@@ -53842,6 +53860,7 @@ mod tests {
         }
         for (dir, edits) in [("/r/auth-service", 32), ("/r/infra", 135), ("/r/socket", 0)] {
             facts.repos_touched.push(chat_facts::RepoTouch {
+                extra: Default::default(),
                 dir: PathBuf::from(dir),
                 edits,
             });
@@ -53853,6 +53872,7 @@ mod tests {
             ("d", chat_facts::ChildKind::Review),
         ] {
             facts.add_child(chat_facts::ChatChild {
+                extra: Default::default(),
                 session_id: id.to_string(),
                 kind,
                 delegation_id: None,
