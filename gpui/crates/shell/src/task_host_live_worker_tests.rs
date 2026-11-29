@@ -1112,3 +1112,406 @@ fn live_explicit_relaunch_attaches_saved_worker_constraints(cx: &mut TestAppCont
     assert!(fake.file("term", 1).exists());
     owner.update(cx, |owner, cx| owner.quit(cx));
 }
+
+// These parity rows exercise persistence and activity, not TERM grace. Keep
+// their fake children finite even if an assertion interrupts normal teardown.
+fn w6a_fake() -> LiveFake {
+    let fake = LiveFake::new();
+    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin");
+    for name in ["claude", "codex", "codex-wrapper"] {
+        let path = bin.join(name);
+        let script = std::fs::read_to_string(&path).unwrap().replace(
+            "read -r placeholder\nexec /bin/sleep 60",
+            "printf 'placeholder activity\n'\nexec /bin/sleep 20",
+        );
+        std::fs::write(path, script).unwrap();
+    }
+    fake
+}
+
+#[gpui::test]
+fn tru274_w6a_it1_input_resumes_interrupted_terminal(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_it1_input_resumes_interrupted_terminal") { return; }
+    cx.background_executor.allow_parking();
+    let fake = w6a_fake();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, false);
+    let (owner, sender) = start(&fixture, cx);
+    fake.prepare_recorder(&owner, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let session = launch_live(cx, &sender, id, "Codex").unwrap()["session_id"].as_str().unwrap().to_string();
+    wait_until(cx, |_| fake.file("ready", 1).exists());
+    owner.update(cx, |owner, cx| {
+        owner.test_set_terminal_idle(&session);
+        owner.host_mut().store_mut().as_mut().unwrap().record_lifecycle_signal(
+            id, TaskLifecycle::Interrupted, None, &chrono::Utc::now().to_rfc3339()
+        ).unwrap();
+        owner.test_terminal_input(&session, cx);
+        assert!(owner.notification_session_working(&session));
+        assert_eq!(owner.host().store().as_ref().unwrap().get(id).unwrap().lifecycle, TaskLifecycle::Running);
+        owner.quit(cx);
+    });
+}
+
+fn w6a_quit_worker(name: &str, cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child(name) { return; }
+    cx.background_executor.allow_parking();
+    let fake = w6a_fake();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, false);
+    let (owner, sender) = start(&fixture, cx);
+    fake.prepare_recorder(&owner, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    launch_live(cx, &sender, id, "Codex").unwrap();
+    wait_until(cx, |_| fake.file("ready", 1).exists());
+    assert!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().sessions[0].launch_identity.is_none());
+    owner.update(cx, |owner, cx| owner.quit(cx));
+    assert!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().sessions[0].launch_identity.is_some());
+}
+
+#[gpui::test]
+fn tru274_w6a_bg78_quit_saves_last_worker_identity(cx: &mut TestAppContext) {
+    w6a_quit_worker("tru274_w6a_bg78_quit_saves_last_worker_identity", cx);
+}
+
+#[gpui::test]
+fn tru274_w6a_bg116_quit_logs_surviving_children(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg116_quit_logs_surviving_children") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, false);
+    let (owner, sender) = start(&fixture, cx);
+    owner.update(cx, |owner, _| {
+        owner.pause_live_worker_tick();
+        owner.terminal_spec_hook = Some(Box::new(|spec| {
+            // No launch recorder: Iced logs an unknown PTY child when no
+            // persisted identity can prove that it has exited.
+            spec.program = "/bin/sh".into();
+            spec.args = vec!["-c".into(), "exec /bin/sleep 20".into()];
+        }));
+    });
+    let created = create(cx, &sender, &git.repo);
+    launch_live(cx, &sender, created["task_id"].as_str().unwrap(), "Codex").unwrap();
+    owner.update(cx, |owner, cx| owner.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg130_quit_removes_only_own_instance(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg130_quit_removes_only_own_instance") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, _) = fixture();
+    let (owner, _) = start(&fixture, cx);
+    let own = fixture.iced.join(format!("instance-{}", std::process::id()));
+    let other = fixture.iced.join("instance-other-placeholder");
+    for dir in [&own, &other] { std::fs::create_dir(dir).unwrap(); std::fs::write(dir.join("instructions.md"), "placeholder").unwrap(); }
+    owner.update(cx, |owner, cx| owner.quit(cx));
+    assert!(!own.exists());
+    assert!(other.join("instructions.md").is_file());
+}
+
+#[gpui::test]
+fn tru274_w6a_ev53_selected_missing_worktree_records_missing(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_ev53_selected_missing_worktree_records_missing") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (owner, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let mut task = owner.read_with(cx, |o, _| o.host().store().as_ref().unwrap().get(id).unwrap().clone());
+    task.worktree.path = Some(fixture.iced.join("missing-placeholder"));
+    owner.update(cx, |owner, _| {
+        owner.host_mut().store_mut().as_mut().unwrap().replace(task).unwrap();
+    });
+    let (shell, vcx) = golive10_shell(&fixture, &owner, cx);
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.activate_task_in(crate::WorkspaceId(1), id, window, cx);
+    });
+    assert_eq!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().worktree.state, gitterm_core::tasks::TaskWorktreeState::Missing);
+    owner.update(vcx, |owner, cx| owner.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_ev267_worktree_snapshot_saves_task_change_counts(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_ev267_worktree_snapshot_saves_task_change_counts") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (owner, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let path = PathBuf::from(created["worktree"]["path"].as_str().unwrap());
+    std::fs::write(path.join("placeholder-staged"), "staged").unwrap();
+    std::fs::write(path.join("placeholder-untracked"), "untracked").unwrap();
+    super::git(&path, &["add", "placeholder-staged"]);
+    let (shell, vcx) = golive10_shell(&fixture, &owner, cx);
+    shell.update(vcx, |s, cx| s.show_task_rail(cx));
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    wait_until(vcx, |_| TaskStore::load(fixture.source()).unwrap().get(id).unwrap().changes.checked_at.is_some());
+    let task = TaskStore::load(fixture.source()).unwrap().get(id).unwrap().clone();
+    assert_eq!((task.changes.changed, task.changes.staged), (1, 1));
+    owner.update(vcx, |owner, cx| owner.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg62_pty_output_saves_activity_on_tick(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg62_pty_output_saves_activity_on_tick") { return; }
+    cx.background_executor.allow_parking();
+    let fake = w6a_fake();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, false);
+    let (owner, sender) = start(&fixture, cx);
+    fake.prepare_recorder(&owner, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    launch_live(cx, &sender, id, "Codex").unwrap();
+    wait_until(cx, |_| fake.file("ready", 1).exists());
+    owner.update(cx, |owner, _| {
+        let store = owner.host_mut().store_mut().as_mut().unwrap();
+        let mut task = store.get(id).unwrap().clone();
+        let old = (chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339();
+        task.created_at = old.clone();
+        for session in &mut task.sessions { session.created_at = old.clone(); }
+        task.progress = None;
+        store.replace(task).unwrap();
+    });
+    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
+    std::thread::sleep(Duration::from_secs(5));
+    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
+    let progress = TaskStore::load(fixture.source()).unwrap().get(id).unwrap().progress.clone().unwrap();
+    assert!(progress.last_activity_at.unwrap().ends_with(":00+00:00"));
+    owner.update(cx, |owner, cx| owner.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg56_startup_prunes_and_saves_phantom_claude_refs(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg56_startup_prunes_and_saves_phantom_claude_refs") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
+    task.sessions.push(req(json!({
+        "task_session_id":"placeholder-session", "label":"Placeholder",
+        "conversation":{"backend":"claude","session_id":"missing-placeholder"},
+        "created_at":task.created_at, "updated_at":task.updated_at
+    })));
+    fixture.write_iced(vec![task], vec![]);
+    let (owner, _) = start(&fixture, cx);
+    let saved = TaskStore::load(fixture.source()).unwrap();
+    assert!(saved.get("placeholder-task").unwrap().sessions[0].conversation.is_none());
+    owner.update(cx, |owner, cx| owner.quit(cx));
+}
+
+fn w6a_terminal_save(name: &str, quit: bool, cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child(name) { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    let tabs = if quit {
+        json!([{"dir":git.repo,"session_uid":"placeholder-shell"}, {"dir":git.repo,"session_uid":"placeholder-pending-close"}])
+    } else { json!([{"dir":git.repo,"session_uid":"placeholder-shell"}]) };
+    golive10_workspace(&fixture, &git.repo, tabs, json!([]));
+    let (config, _) = fixture.config();
+    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
+    let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
+    let services = Arc::new(ServiceContext::production(&fixture.iced, std::process::id().to_string()).unwrap().for_gpui_live());
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
+    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone())));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let cwd = git.repo.join("placeholder-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    shell.update(vcx, |shell, cx| {
+        let pane = shell.active(cx).panes[&crate::session_pane_id(shell.active(cx).active_session.unwrap())].clone();
+        pane.update(cx, |pane, cx| { pane.terminal_directory_changed(&cwd, cx); cx.notify(); });
+    });
+    vcx.run_until_parked();
+    if quit {
+        desktop.try_edit_workspaces(|file| {
+            file.workspaces[0].tabs.retain(|tab| tab.session_uid.as_deref() != Some("placeholder-pending-close"));
+            Ok(())
+        }).wait().unwrap();
+        if fixture.iced.join("settings.json").is_file() { std::fs::remove_file(fixture.iced.join("settings.json")).unwrap(); }
+        std::fs::create_dir(fixture.iced.join("settings.json")).unwrap();
+        assert!(desktop.edit_settings(|settings| settings.theme = "light".into()).wait().is_err());
+        std::fs::remove_dir(fixture.iced.join("settings.json")).unwrap();
+        shell.read_with(vcx, |shell, cx| shell.save_remote_tabs_on_quit(cx)).detach();
+    } else {
+        vcx.executor().advance_clock(Duration::from_millis(1500));
+    }
+    wait_until(vcx, |_| {
+        let file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+        file.workspaces[0].tabs[0].dir == cwd.display().to_string()
+    });
+    if quit {
+        wait_until(vcx, |_| fixture.iced.join("settings.json").is_file());
+        let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(fixture.iced.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["theme"], "light");
+        let saved: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+        assert_eq!(saved.workspaces[0].tabs.len(), 1, "quit must not resurrect the pending close");
+    }
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg49_cwd_change_is_saved_after_debounce(cx: &mut TestAppContext) {
+    w6a_terminal_save("tru274_w6a_bg49_cwd_change_is_saved_after_debounce", false, cx);
+}
+
+#[gpui::test]
+fn tru274_w6a_bg112_quit_saves_local_cwd_and_retries_dirty_settings(cx: &mut TestAppContext) {
+    w6a_terminal_save("tru274_w6a_bg112_quit_saves_local_cwd_and_retries_dirty_settings", true, cx);
+}
+
+#[gpui::test]
+fn tru274_w6a_bg65_task_update_refreshes_roster_before_periodic_poll(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg65_task_update_refreshes_roster_before_periodic_poll") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, sender) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let created = create(vcx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap().to_owned();
+    wait_until(vcx, |cx| shell.read_with(cx, |s, _| s.roster_facts.as_ref().is_some_and(|f| f.tasks.iter().any(|t| t.task_id == id))));
+    settle(vcx);
+    host.update(vcx, |host, cx| {
+        let store = host.host_mut().store_mut().as_mut().unwrap();
+        let mut task = store.get(&id).unwrap().clone();
+        task.title = "Updated placeholder".into();
+        store.replace(task).unwrap();
+        cx.notify();
+    });
+    wait_until(vcx, |cx| shell.read_with(cx, |s, _| s.roster_facts.as_ref().is_some_and(|f|
+        f.tasks.iter().any(|t| t.task_id == id && t.title == "Updated placeholder")
+    )));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg77_visible_task_rail_reads_unmanaged_worktrees(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg77_visible_task_rail_reads_unmanaged_worktrees") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    super::git(&git.repo, &["worktree", "add", "-q", "-b", "placeholder-rail", git.worktree.to_str().unwrap()]);
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update(vcx, |s, cx| s.show_task_rail(cx));
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    let selector: &'static str = Box::leak(format!("rail-Adopt-{}", git.worktree.display()).into_boxed_str());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        if vcx.debug_bounds(selector).is_some() { break; }
+        assert!(Instant::now() < deadline, "unmanaged rail row was not shown");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg101_bottom_browser_caller_is_labelled_and_removed(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg101_bottom_browser_caller_is_labelled_and_removed") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([{"dir":git.repo,"session_uid":"placeholder-main"}]), json!([{"dir":git.repo}]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update(vcx, |s, cx| {
+        let bottom = crate::bottom_pane_ids(s.active(cx), cx)[0].clone();
+        let pane = s.active(cx).panes[&bottom].read(cx);
+        let caller = format!("terminal-{}", pane.session.as_ref().unwrap().tab_id);
+        let expected = format!("{} terminal", git.repo.file_name().unwrap().to_string_lossy());
+        assert_eq!(s.browser_labels(cx).get(&caller), Some(&expected));
+        s.workspaces[0].panes.remove(&bottom);
+        assert!(!s.browser_labels(cx).contains_key(&caller));
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_ev53_discovery_saves_bytes_and_draft_behind_copy(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_ev53_discovery_saves_bytes_and_draft_behind_copy") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = w6a_fake();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    let url = "https://example.invalid/placeholder/pull/1";
+    host.update(cx, |host, _| host.delivery_probe_result = Some(gitterm_core::task_worktree::DeliveryDiscovery {
+        local_head: "a".repeat(40),
+        pull_request: Some(gitterm_core::task_worktree::DiscoveredPullRequest {
+            url: url.into(), number: 1, head_sha: "b".repeat(40), is_draft: true,
+        }),
+    }));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update_in(vcx, |shell, window, cx| shell.activate_task_in(crate::WorkspaceId(1), id, window, cx));
+    wait_until(vcx, |_| TaskStore::load(fixture.source()).unwrap().get(id).unwrap().delivery.commit_sha.is_some());
+    shell.read_with(vcx, |shell, cx| {
+        let saved = TaskStore::load(fixture.source()).unwrap().get(id).unwrap().clone();
+        assert_eq!(saved.delivery.commit_sha, Some("a".repeat(40)));
+        assert_eq!(saved.delivery.pr_url.as_deref(), Some(url));
+        assert_eq!(saved.delivery.pr_number, Some(1));
+        let rows = crate::task_panel::detail_rows(&saved, &shell.task_inputs(cx));
+        assert!(rows.contains(&("DELIVERY", format!("PR #1 · draft · behind local work · {url}"))));
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w6a_bg62_chat_notes_match_iced_phase_and_line(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w6a_bg62_chat_notes_match_iced_phase_and_line") { return; }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    use gitterm_core::chat::{runtime::RuntimeEvent, types::{HarnessEvent, ItemKind}};
+    for (event, phase) in [
+        (HarnessEvent::ItemStarted { id:"placeholder".into(), kind:ItemKind::ToolCall { name:"Read".into(), input:json!({}) } }, "Running Read"),
+        (HarnessEvent::ThinkingDelta("placeholder".into()), "Thinking"),
+        (HarnessEvent::TextDelta(format!("\n  {}  \nignored", "é".repeat(130))), "Responding"),
+    ] {
+        host.update(cx, |host, cx| {
+            host.chat_progress(id, &RuntimeEvent::Harness(event));
+            host.test_flush_progress(cx);
+        });
+        let saved = TaskStore::load(fixture.source()).unwrap().get(id).unwrap().progress.clone().unwrap();
+        assert_eq!(saved.phase.as_deref(), Some(phase));
+        if phase == "Responding" {
+            assert_eq!(saved.last_update_line, Some(format!("{}…", "é".repeat(120))));
+        }
+    }
+    host.update(cx, |host, cx| host.quit(cx));
+}

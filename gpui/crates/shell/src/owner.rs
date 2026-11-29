@@ -498,6 +498,11 @@ impl WorkspaceOwner {
                     .is_some_and(|i| c.claims.contains(&i))
             });
             let save = desktop.transact_workspaces(move |file| {
+                let owned = tab.chat_session_id.as_deref().is_some_and(|id| {
+                    gitterm_core::work::summary::owning_workspace(
+                        file.workspaces.iter().map(|w| w.chats.as_slice()), id, None,
+                    ).is_some()
+                });
                 let mut matches = file
                     .workspaces
                     .iter_mut()
@@ -520,7 +525,7 @@ impl WorkspaceOwner {
                 }) {
                     return Err("Confirmed Claude session already belongs to another tab".into());
                 }
-                if (claim || !workspace.chats.is_empty())
+                if !owned && (claim || !workspace.chats.is_empty())
                     && let Some(id) = &tab.chat_session_id
                     && !workspace.chats.contains(id)
                 {

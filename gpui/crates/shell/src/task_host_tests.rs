@@ -3080,6 +3080,14 @@ mod live_writes {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if name == "tru274_w6a_bg116_quit_logs_surviving_children" {
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                log.contains("[shutdown] owned child still running: kind=worker PTY tab "),
+                "{log}"
+            );
+            assert!(log.contains("launch=None"), "{log}");
+        }
         if name == "tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop" {
             let log = String::from_utf8_lossy(&output.stderr);
             assert!(log.contains(": Stopped at the time limit ("), "{log}");
@@ -3777,5 +3785,46 @@ fn live_pr_mcp_set_get_preserves_full_response_and_uses_live_root(cx: &mut TestA
     let mut expected = set;
     expected.as_object_mut().unwrap().remove("kept_holds");
     assert_eq!(get, expected);
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru274_w6a_bg54_ev69_task_server_exit_settles_ingress_and_clears_tools(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    fixture.write_iced(vec![], vec![]);
+    let (owner, sender) = fixture.start(cx);
+    let jobs = owner.read_with(cx, |owner, _| owner.server_tasks());
+    jobs[1].abort();
+    wait_until(cx, |cx| {
+        owner.read_with(cx, |o, _| o.task_endpoint().is_none())
+    });
+    assert!(
+        sender
+            .enqueue(TaskControlOperation::PlanLimits, None)
+            .is_err()
+    );
+    owner.read_with(cx, |owner, _| {
+        assert_eq!(owner.claude_mcp_servers("placeholder").len(), 1)
+    });
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru274_w6a_bg102_ev373_browser_server_exit_removes_availability(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    fixture.write_iced(vec![], vec![]);
+    let (owner, _) = fixture.start(cx);
+    owner.read_with(cx, |o, _| o.server_tasks())[2].abort();
+    wait_until(cx, |cx| {
+        owner.read_with(cx, |o, _| o.browser_endpoint().is_none())
+    });
+    owner.read_with(cx, |owner, _| {
+        assert!(owner.browser_host().is_none());
+        assert_eq!(owner.claude_mcp_servers("placeholder").len(), 1);
+    });
     owner.update(cx, |owner, _| owner.shutdown());
 }

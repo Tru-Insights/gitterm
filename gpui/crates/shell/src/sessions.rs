@@ -1119,8 +1119,10 @@ impl crate::Shell {
                     .get(&crate::session_pane_id(id))
                 && let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
             {
-                chat.clone()
-                    .update(cx, |chat, cx| chat.load_acp_history(cx));
+                chat.clone().update(cx, |chat, cx| {
+                    chat.load_saved_history(cx);
+                    chat.load_acp_history(cx);
+                });
             }
             return;
         }
@@ -2232,7 +2234,7 @@ impl crate::Shell {
             });
             let Some(tab) = tab else { continue };
             if tab.tab_kind.as_deref() == Some("agent") {
-                if !chats && !remote {
+                if !chats {
                     continue;
                 }
                 if matches!(

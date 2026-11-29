@@ -1294,20 +1294,105 @@ impl Shell {
         .detach();
     }
 
+    pub(crate) fn schedule_cwd_save(&mut self, cx: &mut Context<Self>) {
+        if !self.live_chat_enabled(cx) {
+            return;
+        }
+        self.cwd_save = Some(cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            if let Ok(save) = shell.update(cx, |shell, cx| shell.save_remote_tabs_on_quit(cx)) {
+                save.await;
+            }
+        }));
+    }
+
     pub(crate) fn save_remote_tabs_on_quit(&self, cx: &gpui::App) -> gpui::Task<()> {
         let store = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .map(|store| store.0.clone());
+            .map(|s| s.0.clone());
         let saves: Vec<_> = self
             .workspaces
             .iter()
-            .filter_map(|state| self.remote_tab_save(state.workspace.id, cx))
+            .filter_map(|state| {
+                if state.parked.as_ref().is_some_and(|p| !p.running) {
+                    return None;
+                }
+                let saved = self.owner.read(cx).iced_workspace(state.workspace.id)?;
+                Some((
+                    gitterm_core::park::Key {
+                        name: saved.name.clone(),
+                        dir: saved.dir.clone(),
+                    },
+                    saved.location.clone(),
+                    self.live_workspace_tabs(state.runtime_uid, cx),
+                    self.live_workspace_bottom_terminals(state.runtime_uid, cx),
+                    saved.tabs.clone(),
+                    saved.bottom_terminals.clone(),
+                ))
+            })
             .collect();
         cx.background_executor().spawn(async move {
             if let Some(store) = store {
-                for save in saves {
-                    if let Err(error) = save_remote_tabs(&store, save) {
-                        eprintln!("Save remote terminals on quit: {error}");
+                let save = store
+                    .transact_workspaces(move |file| {
+                        for (key, location, tabs, bottom, previous_tabs, previous_bottom) in saves {
+                            if !file
+                                .workspaces
+                                .iter()
+                                .any(|w| key.matches(w) && w.location == location)
+                            {
+                                continue;
+                            }
+                            let index = remote_workspace_index(file, &key, &location)?;
+                            let workspace = &mut file.workspaces[index];
+                            // A saved close can precede its UI completion. Update only
+                            // still-present identities, so quit cannot resurrect a tab.
+                            for (index, tab) in tabs.into_iter().enumerate() {
+                                let target = workspace.tabs.iter_mut().find(|saved| {
+                                    tab.session_uid.is_some()
+                                        && saved.session_uid == tab.session_uid
+                                });
+                                if let Some(saved) = target {
+                                    saved.dir = tab.dir;
+                                    if matches!(
+                                        location,
+                                        Some(WorkspaceLocationConfig::RemoteAgent { .. })
+                                    ) {
+                                        saved.repo_dir = tab.repo_dir;
+                                        saved.startup_command = tab.startup_command;
+                                        saved.chat_session_id = tab.chat_session_id;
+                                    }
+                                } else if let Some(previous) = previous_tabs.get(index)
+                                    && previous.session_uid.is_none()
+                                    && let Some(saved) = workspace.tabs.get_mut(index)
+                                    && serde_json::to_value(&*saved).map_err(|e| e.to_string())?
+                                        == serde_json::to_value(previous)
+                                            .map_err(|e| e.to_string())?
+                                {
+                                    saved.dir = tab.dir;
+                                }
+                            }
+                            // Bottom terminals have no stable UID. Preserve an accepted
+                            // inventory edit; its normal save already owns that change.
+                            if workspace.bottom_terminals == previous_bottom
+                                && bottom.len() == previous_bottom.len()
+                            {
+                                workspace.bottom_terminals = bottom;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .wait();
+                if let Err(error) = save {
+                    eprintln!("Save workspaces on quit: {error}");
+                }
+                // Two passes, after accepted producers, using the shared full-document
+                // writer. It retries dirty settings as well as workspaces.
+                for _ in 0..2 {
+                    if let Err(error) = store.drain().wait() {
+                        eprintln!("Final desktop save: {error}");
                     }
                 }
             }

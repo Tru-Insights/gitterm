@@ -105,10 +105,16 @@ mod runs;
 mod sessions;
 pub(crate) use sessions::chat_index_loaded;
 
+pub(crate) struct BrowserStopped(pub(crate) String);
+impl gpui::EventEmitter<BrowserStopped> for TaskHostOwner {}
 pub(crate) struct RunOutcomeRecorded;
 impl gpui::EventEmitter<RunOutcomeRecorded> for TaskHostOwner {}
+#[path = "task_host_progress.rs"]
+mod progress;
 #[path = "task_host_watchdogs.rs"]
 mod watchdogs;
+#[cfg(test)]
+pub(crate) use delivery::delivery_chats as test_delivery_chats;
 pub(crate) use delivery::forward_turn_ends;
 #[cfg(test)]
 pub(crate) use delivery::{DELIVERY_POLL, SubmitHook};
@@ -203,7 +209,27 @@ fn direct_store(lock: &HostLock) -> Result<TaskStore> {
         TaskStore::path_for_config_root(lock.root()),
         &chrono::Utc::now().to_rfc3339(),
     )
-    .map(|(store, _)| store)
+    .map(|(mut store, _)| {
+        let tasks: Vec<_> = store
+            .tasks()
+            .iter()
+            .filter_map(|task| {
+                let mut task = task.clone();
+                gitterm_core::task_host::prune_phantom_claude_conversations(&mut task, |id| {
+                    dirs::home_dir().is_some_and(|home| {
+                        launch::claude_transcript_exists(&home.join(".claude/projects"), id)
+                    })
+                })
+                .then_some(task)
+            })
+            .collect();
+        for task in tasks {
+            if let Err(error) = store.replace(task) {
+                eprintln!("GitTerm V6 could not prune a phantom Claude conversation ref: {error}");
+            }
+        }
+        store
+    })
     .context("load and reconcile Live task store directly")
 }
 
@@ -276,7 +302,9 @@ pub(crate) enum Reseed {
 
 struct Servers {
     task_mcp: TaskMcpConnection,
+    task_available: bool,
     browser: BrowserMcpConnection,
+    browser_available: bool,
     log: gitterm_core::log_server::ServerState,
     jobs: Vec<tokio::task::JoinHandle<()>>,
     limits_jobs: Vec<tokio::task::JoinHandle<()>>,
@@ -322,6 +350,8 @@ pub(crate) struct TaskHostOwner {
     /// Creates between their first check and their last save.
     creating: usize,
     panel_publishing: std::collections::HashSet<String>,
+    pub(crate) delivery_probes:
+        std::collections::HashMap<String, gitterm_core::task_worktree::DeliveryDiscovery>,
     /// The preview store holds the host's own writes, which a re-seed from
     /// Iced's file would discard.
     wrote: bool,
@@ -346,6 +376,8 @@ pub(crate) struct TaskHostOwner {
     /// Every launched task session, adopted or not.
     launched: std::collections::HashMap<String, launch::Launched>,
     task_watchdog_poll: std::time::Instant,
+    progress: std::collections::HashMap<String, progress::Pending>,
+    progress_poll: std::time::Instant,
     /// Runs on a prepared worktree path before its post-preparation recheck.
     #[cfg(test)]
     pub(crate) before_recheck: Option<RecheckHook>,
@@ -364,7 +396,10 @@ pub(crate) struct TaskHostOwner {
     /// Replaces writing a delivery into its chat pane.
     #[cfg(test)]
     pub(crate) submit_hook: Option<SubmitHook>,
+    #[cfg(test)]
+    pub(crate) delivery_probe_result: Option<gitterm_core::task_worktree::DeliveryDiscovery>,
     _pump: Task<()>,
+    server_events: Vec<Task<()>>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
     /// None in plain Preview.
@@ -577,17 +612,20 @@ impl TaskHostOwner {
             .await
             .context("bind GPUI log listener timed out")?
         })?;
+        let (task_stopped, task_result) = tokio::sync::oneshot::channel();
+        let (browser_stopped, browser_result) = tokio::sync::oneshot::channel();
         let jobs = vec![
             log_job,
             runtime.spawn(async move {
-                if let Err(error) = task_server.run().await {
-                    eprintln!("{error}");
-                }
+                let result = task_server.run().await.map_err(|error| error.to_string());
+                _ = task_stopped.send(result);
             }),
             runtime.spawn(async move {
-                if let Err(error) = browser_server.run().await {
-                    eprintln!("{error}");
-                }
+                let result = browser_server
+                    .run()
+                    .await
+                    .map_err(|error| error.to_string());
+                _ = browser_stopped.send(result);
             }),
         ];
         let (reap_reply, reaped) = std::sync::mpsc::channel();
@@ -616,6 +654,15 @@ impl TaskHostOwner {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
         Ok(cx.new(|cx| {
+            let mut server_events = Vec::new();
+            for (browser, result) in [(false, task_result), (true, browser_result)] {
+                server_events.push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                    let result = result
+                        .await
+                        .unwrap_or_else(|error| Err(format!("MCP server task stopped: {error}")));
+                    _ = owner.update(cx, |owner, cx| owner.server_stopped(browser, result, cx));
+                }));
+            }
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let mut commands = commands;
                 while let Some(envelope) = commands.next().await {
@@ -700,7 +747,9 @@ impl TaskHostOwner {
                 notice: None,
                 servers: Some(Servers {
                     task_mcp,
+                    task_available: true,
                     browser,
+                    browser_available: true,
                     log,
                     jobs,
                     limits_jobs: Vec::new(),
@@ -712,6 +761,7 @@ impl TaskHostOwner {
                 fixtures,
                 creating: 0,
                 panel_publishing: Default::default(),
+                delivery_probes: Default::default(),
                 wrote: false,
                 runs: Default::default(),
                 own_delegations: Default::default(),
@@ -720,6 +770,8 @@ impl TaskHostOwner {
                 terminals: Default::default(),
                 terminal_conversations: Default::default(),
                 launched: Default::default(),
+                progress: Default::default(),
+                progress_poll: std::time::Instant::now(),
                 task_watchdog_poll: std::time::Instant::now(),
                 #[cfg(test)]
                 before_recheck: None,
@@ -735,7 +787,10 @@ impl TaskHostOwner {
                 terminal_spec_hook: None,
                 #[cfg(test)]
                 submit_hook: None,
+                #[cfg(test)]
+                delivery_probe_result: None,
                 _pump: pump,
+                server_events,
                 _reseed: reseed,
                 _deliver: deliver,
                 _workers: workers,
@@ -754,10 +809,14 @@ impl TaskHostOwner {
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
             self.host.issue_caller(caller);
-            vec![
-                servers.task_mcp.claude_mcp_server(Some(caller)),
-                servers.browser.claude_mcp_server(Some(caller)),
-            ]
+            let mut tools = Vec::new();
+            if servers.task_available {
+                tools.push(servers.task_mcp.claude_mcp_server(Some(caller)));
+            }
+            if servers.browser_available {
+                tools.push(servers.browser.claude_mcp_server(Some(caller)));
+            }
+            tools
         })
     }
 
@@ -767,21 +826,21 @@ impl TaskHostOwner {
     ) -> Vec<gitterm_core::harness::acp::AcpMcpServer> {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
             self.host.issue_caller(caller);
-            vec![
-                servers.task_mcp.acp_mcp_server(Some(caller)),
-                servers.browser.acp_mcp_server(Some(caller)),
-            ]
+            let mut tools = Vec::new();
+            if servers.task_available {
+                tools.push(servers.task_mcp.acp_mcp_server(Some(caller)));
+            }
+            if servers.browser_available {
+                tools.push(servers.browser.acp_mcp_server(Some(caller)));
+            }
+            tools
         })
     }
 
     /// The chrome uses exactly the MCP host's context, engine and runtime.
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
         let servers = self.servers.as_ref()?;
-        if servers
-            .jobs
-            .iter()
-            .any(tokio::task::JoinHandle::is_finished)
-        {
+        if !servers.browser_available {
             return None;
         }
         Some(crate::browser::Host {
@@ -794,9 +853,12 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn browser_environment(&self, caller: &str) -> Vec<(String, String)> {
-        self.servers.as_ref().map_or_else(Vec::new, |servers| {
-            servers.browser.terminal_environment(Some(caller)).into()
-        })
+        self.servers
+            .as_ref()
+            .filter(|servers| servers.browser_available)
+            .map_or_else(Vec::new, |servers| {
+                servers.browser.terminal_environment(Some(caller)).into()
+            })
     }
 
     pub(crate) fn host(&self) -> &TaskHost {
@@ -866,6 +928,7 @@ impl TaskHostOwner {
     pub(crate) fn task_endpoint(&self) -> Option<String> {
         self.servers
             .as_ref()
+            .filter(|servers| servers.task_available)
             .map(|servers| servers.task_mcp.endpoint().to_string())
     }
     #[cfg(test)]
@@ -887,6 +950,7 @@ impl TaskHostOwner {
     pub(crate) fn browser_endpoint(&self) -> Option<String> {
         self.servers
             .as_ref()
+            .filter(|servers| servers.browser_available)
             .map(|servers| servers.browser.endpoint().to_string())
     }
 
@@ -1819,6 +1883,32 @@ impl TaskHostOwner {
         }
     }
 
+    pub(crate) fn server_stopped(
+        &mut self,
+        browser: bool,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(servers) = self.servers.as_mut() else {
+            return;
+        };
+        let error = result.err().unwrap_or_else(|| {
+            format!(
+                "GitTerm V6 {} MCP server stopped before application shutdown",
+                if browser { "browser" } else { "task" }
+            )
+        });
+        eprintln!("{error}");
+        if browser {
+            servers.browser_available = false;
+            cx.emit(BrowserStopped(error));
+        } else {
+            servers.task_available = false;
+            self.host.shutdown();
+        }
+        cx.notify();
+    }
+
     fn raise(&mut self, notice: String, cx: &mut Context<Self>) {
         eprintln!("{notice}");
         self.notice = Some(notice);
@@ -1833,17 +1923,45 @@ impl TaskHostOwner {
         // Dropping each unadopted terminal kills its process group; GPUI
         // reaps the killed child when it releases the terminal.
         self.terminals.clear();
-        self.stop(Vec::new());
+        self.stop(Vec::new(), Vec::new());
     }
 
     /// [`Self::shutdown`] at quit, with the killed terminals' children
     /// reaped on the background thread too.
     pub(crate) fn quit(&mut self, cx: &mut App) {
+        self.persist_live_worker_identities();
+        let children = self.shutdown_children();
         let terminals = self.stop_terminals(cx);
-        self.stop(terminals);
+        self.stop(terminals, children);
     }
 
-    fn stop(&mut self, terminals: Vec<gitterm_terminal::Backend>) {
+    fn shutdown_children(&self) -> Vec<gitterm_core::shutdown::OwnedChild> {
+        use gitterm_core::shutdown::OwnedChild;
+        let mut children: Vec<_> = self.launched.iter().map(|(session, launched)| OwnedChild {
+            kind: format!("worker PTY tab {}", launched.target.tab_id),
+            task_id: Some(launched.task_id.clone()),
+            delegation_id: self.host.store().as_ref().and_then(|store| store.delegations().iter().find_map(|d| {
+                matches!(&d.child, gitterm_core::tasks::DelegationChild::TaskSession { task_session_id: Some(id), .. } if id == session)
+                    .then(|| d.delegation_id.clone())
+            })),
+            identity: launched.process.as_ref().and_then(|p| p.persisted_identity.clone()),
+        }).collect();
+        children.extend(self.runs.keys().map(|id| OwnedChild {
+            kind: "Codex delegation".into(),
+            task_id: None,
+            delegation_id: Some(id.clone()),
+            identity: None,
+        }));
+        children
+    }
+
+    fn stop(
+        &mut self,
+        terminals: Vec<gitterm_terminal::Backend>,
+        children: Vec<gitterm_core::shutdown::OwnedChild>,
+    ) {
+        // Cancel UI receivers before normal server teardown can wake them.
+        self.server_events.clear();
         for session in self.launched.keys() {
             self.host.revoke_caller(session);
         }
@@ -1862,12 +1980,17 @@ impl TaskHostOwner {
             jobs,
             limits_jobs,
             runtime,
+            ..
         }) = self.servers.take()
         {
             drop(task_mcp);
             log.shutdown.notify_one();
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
+            let instance_dir = self.process_root().join(format!(
+                "instance-{}",
+                self.host.services().task_mcp().instance_id()
+            ));
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
@@ -1910,10 +2033,22 @@ impl TaskHostOwner {
                         .await
                         .context("shutdown phase task-host-runs: timeout")
                     })?;
+                    match std::fs::remove_dir_all(&instance_dir) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).with_context(|| {
+                                format!("remove instance {}", instance_dir.display())
+                            });
+                        }
+                    }
                     Ok(())
                 })();
                 if let Err(error) = &result {
                     eprintln!("{error:#}");
+                }
+                for child in children {
+                    child.log_if_running(|line| eprintln!("{line}"));
                 }
                 for run in runs {
                     run.abort.abort();
@@ -2188,6 +2323,71 @@ fn facts_root(
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn tru274_w6a_bg56_prune_write_failure_keeps_store_available() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "GITTERM_W6A_PRUNE_FAILURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let lock = HostLock::acquire(&root).unwrap();
+            let mut task =
+                crate::tasks::fixture_task("placeholder", "Placeholder", "task/placeholder");
+            task.sessions.push(
+                serde_json::from_value(serde_json::json!({
+                    "task_session_id":"placeholder-session","label":"Placeholder",
+                    "conversation":{"backend":"claude","session_id":"missing-placeholder"},
+                    "created_at":task.created_at,"updated_at":task.updated_at
+                }))
+                .unwrap(),
+            );
+            let path = root.join("tasks.json");
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&gitterm_core::tasks::TaskStoreDocument {
+                    tasks: vec![task],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let loaded = direct_store(&lock);
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                loaded.is_ok(),
+                "a prune-save failure must not refuse startup"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            return;
+        }
+        let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root = temp.path().join("state");
+        let home = temp.path().join("home");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_host::live_tests::tru274_w6a_bg56_prune_write_failure_keeps_store_available",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("GitTerm V6 could not prune a phantom Claude conversation ref:")
+        );
+    }
+
     #[gpui::test]
     fn live_uses_direct_store_shared_namespace_and_no_fixture_jobs(cx: &mut gpui::TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);

@@ -97,6 +97,14 @@ pub(crate) struct State {
     _telemetry: Option<gpui::Task<()>>,
 }
 impl State {
+    pub(crate) fn server_stopped(&mut self, error: String) {
+        self.available = false;
+        self.status = None;
+        self.action = None;
+        self.error = Some(error);
+        self.sticky = false;
+        self.telemetry.active_agent_operation = None;
+    }
     pub fn new(cx: &App) -> Self {
         Self {
             available: false,
@@ -119,7 +127,7 @@ impl State {
             .is_some_and(|s| s.state == BrowserState::Running)
     }
     pub fn bar(&self, c: Colors) -> Browser {
-        let (mut hint, mut color) = if !self.available {
+        let (mut hint, mut color) = if !self.available && self.error.is_none() {
             ("Browser unavailable".to_string(), c.red)
         } else if let Some(action) = self.action {
             (
@@ -283,20 +291,51 @@ pub(crate) fn terminal_environment(
     }
 }
 
+pub(crate) fn bottom_label(cwd: &std::path::Path) -> String {
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(cwd);
+    let repo = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    format!("{repo} terminal")
+}
+
 impl Shell {
-    fn browser_labels(&self, cx: &App) -> HashMap<String, String> {
+    pub(crate) fn browser_labels(&self, cx: &App) -> HashMap<String, String> {
         self.workspaces
             .iter()
-            .flat_map(|w| w.panes.values())
-            .filter_map(|p| {
+            .flat_map(|w| {
+                let bottom = crate::bottom_pane_ids(w, cx);
+                w.panes.iter().map(move |(id, p)| (bottom.contains(id), p))
+            })
+            .filter_map(|(bottom, p)| {
                 let p = p.read(cx);
                 let target = match &p.content {
                     crate::pane::PaneContent::PreviewChat(chat) => Some(chat.read(cx).target()),
                     _ => p.session.clone(),
                 }?;
                 Some((
-                    target.session_uid,
-                    p.terminal_title.clone().unwrap_or_else(|| p.title.clone()),
+                    if bottom {
+                        format!("terminal-{}", target.tab_id)
+                    } else {
+                        target.session_uid
+                    },
+                    if bottom {
+                        p.browser_owner_label.clone().unwrap_or_else(|| {
+                            bottom_label(
+                                p.imported_tab
+                                    .as_ref()
+                                    .map(|tab| std::path::Path::new(&tab.dir))
+                                    .or(p.terminal_cwd.as_deref())
+                                    .unwrap_or_else(|| std::path::Path::new("")),
+                            )
+                        })
+                    } else {
+                        p.terminal_title.clone().unwrap_or_else(|| p.title.clone())
+                    },
                 ))
             })
             .collect()
@@ -311,6 +350,9 @@ impl Shell {
                         let telemetry = browser.telemetry().await;
                         if shell
                             .update(cx, |shell, cx| {
+                                if self::host(cx).is_none() {
+                                    return;
+                                }
                                 shell.browser.telemetry(telemetry);
                                 cx.notify();
                             })
@@ -371,6 +413,9 @@ impl Shell {
                     let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
                     if shell
                         .update(cx, |shell, cx| {
+                            if self::host(cx).is_none() {
+                                return;
+                            }
                             match result {
                                 Ok((sync, labels, status, telemetry)) => {
                                     let sync_error = match sync {
@@ -464,6 +509,9 @@ impl Shell {
                 .await
                 .unwrap_or_else(|e| Err(format!("managed browser action failed: {e}")));
             let _ = shell.update(cx, |shell, cx| {
+                if self::host(cx).is_none() {
+                    return;
+                }
                 shell.browser.action = None;
                 match result {
                     Ok(status) => {
@@ -680,6 +728,20 @@ mod tests {
     use super::*;
     use gitterm_browser::browser_control::BrowserViewport;
     use std::time::SystemTime;
+    #[gpui::test]
+    fn tru274_w6a_bg102_server_failure_is_visible_with_controls_off(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut state = State::new(cx);
+            state.available = true;
+            state.action = Some(BrowserAction::Open);
+            state.server_stopped("Placeholder server failure".into());
+            let bar = state.bar(Colors::new(true));
+            assert!(bar.hint.contains("Placeholder server failure"));
+            assert!(!state.available);
+            assert!(state.action.is_none());
+            assert!(state.status.is_none());
+        });
+    }
     fn evidence(id: u64, owner: &str, target: &str, label: &str) -> BrowserEvidence {
         BrowserEvidence {
             id,

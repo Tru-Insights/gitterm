@@ -75,6 +75,14 @@ impl LiveTab {
                         .any(|tab| tab.session_uid.as_deref() == Some(uid))
             })
         });
+        let owned = self.tab.chat_session_id.as_deref().is_some_and(|id| {
+            gitterm_core::work::summary::owning_workspace(
+                file.workspaces.iter().map(|w| w.chats.as_slice()),
+                id,
+                None,
+            )
+            .is_some()
+        });
         let mut matches = file.workspaces.iter_mut().filter(|workspace| {
             workspace.dir == self.workspace_dir
                 && if bound {
@@ -138,6 +146,7 @@ impl LiveTab {
             anyhow::bail!("Confirmed Claude session already belongs to another tab");
         }
         if let Some(id) = id
+            && !owned
             && !workspace.chats.is_empty()
             && !workspace.chats.iter().any(|chat| chat == id)
         {
@@ -298,9 +307,11 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
-        Self::resume_configured(
+        let mut pane = Self::resume_configured(
             shutdown, preview, workspace, tab, projects, None, window, cx,
-        )
+        )?;
+        pane.load_saved_history(cx);
+        Ok(pane)
     }
     #[allow(clippy::too_many_arguments)]
     fn resume_configured(
@@ -420,34 +431,31 @@ impl ChatPane {
         pane.view.update(cx, |view, cx| {
             view.set_live_launch_settings(&settings, cx);
         });
-        if pane.remote.is_some() {
-            pane.controller.config = config.clone();
-            if id.is_some() {
-                pane.reload_remote_history(true, cx);
-            }
-            pane.controller.seed_launch(&settings);
-            return Ok(pane);
+        if let Some(id) = id {
+            let (ticket, _) = pane
+                .controller
+                .adapter
+                .begin_history(pane.controller.target.clone(), config)
+                .context("Saved chat history cannot be restored")?;
+            pane.deferred_history = Some((projects, id, ticket));
         }
-        let history = id
-            .map(|id| {
-                pane.controller
-                    .adapter
-                    .begin_history(pane.controller.target.clone(), config)
-                    .context("Saved chat history cannot be restored")
-                    .map(|(ticket, _)| (id, ticket))
-            })
-            .transpose()?;
         pane.controller.seed_launch(&settings);
-        // Iced restores an unsent tab as a fresh chat, retaining its caller and tab record.
-        let Some((id, ticket)) = history else {
-            return Ok(pane);
+        Ok(pane)
+    }
+    pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
+        let Some((projects, id, ticket)) = self.deferred_history.take() else {
+            return;
         };
-        pane.view.update(cx, |view, cx| {
+        self.view.update(cx, |view, cx| {
             view.set_read_only(Some("Restoring saved Claude session…".into()), cx);
         });
-        pane.history_loading = true;
-        let cwd = pane.saved.cwd.clone();
+        self.history_loading = true;
+        let cwd = self.saved.cwd.clone();
+        let remote = self.remote.clone();
         let load = cx.background_executor().spawn(async move {
+            if let Some(remote) = remote {
+                return remote.client.chat_history(&remote.agent, &id);
+            }
             let projects =
                 projects.ok_or_else(|| "Claude transcript source unavailable".to_string())?;
             gitterm_core::chat::history::load_claude_session(&projects, &id, &cwd).map(|events| {
@@ -464,7 +472,7 @@ impl ChatPane {
                     .collect()
             })
         });
-        pane._history_load = Some(cx.spawn(async move |pane, cx| {
+        self._history_load = Some(cx.spawn(async move |pane, cx| {
             let result = load.await;
             let _ = pane.update(cx, |pane, cx| {
                 pane.history_loading = false;
@@ -479,13 +487,15 @@ impl ChatPane {
                         pane.view
                             .update(cx, |view, cx| view.set_read_only(None, cx));
                         pane.changed(cx);
+                        if pane.remote.is_some() {
+                            pane.attach_running_remote(cx);
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => pane.resume_failed(error, cx),
                 }
             });
         }));
-        Ok(pane)
     }
     pub(super) fn resume_failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.resume_error = Some(error.clone());
@@ -502,6 +512,7 @@ impl ChatPane {
             return;
         }
         self.shutdown_runtime(cx);
+        self.deferred_history = None;
         // Keep the old provider session untouched; only this pane's binding is reset.
         if self.remote.is_none() && !self.saved.cwd.is_dir() {
             let Some(tab) = &self.live_tab else {
@@ -645,6 +656,49 @@ mod tests {
         assert!(live.persist(&refused).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{partial");
     }
+    #[gpui::test]
+    fn tru274_w6a_bg33_saved_local_history_waits_until_selected(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        let services =
+            ServiceContext::production(&dir.path().join("live"), "lazy-history").unwrap();
+        cx.update(|cx| policy::install_live(services, cx).unwrap());
+        let projects = dir.path().join("placeholder-projects");
+        std::fs::create_dir_all(projects.join("slug")).unwrap();
+        std::fs::write(
+            projects.join("slug/placeholder-history.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"placeholder history\"}}\n",
+        )
+        .unwrap();
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            ChatPane::resume_configured(
+                RuntimeShutdown::new(),
+                preview.clone(),
+                workspace(dir.path()),
+                tab(
+                    dir.path(),
+                    "placeholder-caller".into(),
+                    Some("placeholder-history".into()),
+                ),
+                Some(projects),
+                None,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(!pane.history_loading);
+            assert!(
+                !format!("{:?}", pane.controller.adapter.state().conversation)
+                    .contains("placeholder history")
+            );
+            assert!(pane.controller.runtime.is_none());
+        });
+    }
+
     #[gpui::test]
     fn async_history_is_shown_once_claims_before_send_and_requires_explicit_fresh(
         cx: &mut gpui::TestAppContext,

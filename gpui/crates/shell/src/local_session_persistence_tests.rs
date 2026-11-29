@@ -715,6 +715,8 @@ fn tru274_ev5_worker_change_title_records_progress_line(cx: &mut TestAppContext)
     let (_, cx) = cx.add_window_view(|window, cx| gpui_component::Root::new(terminal.clone(), window, cx));
     let title = format!("◑ {}", "é".repeat(130));
     tru274_terminal_title(&terminal, &title, cx);
+    // Iced persists title progress on its five-second Tick.
+    host.update(cx, |host, cx| host.test_flush_progress(cx));
     let line = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
     assert_eq!(line.as_deref(), Some(format!("{}…", "é".repeat(120)).as_str()));
     tru274_terminal_title(&terminal, "/tmp/placeholder-shell", cx);
