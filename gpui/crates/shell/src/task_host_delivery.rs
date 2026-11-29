@@ -42,10 +42,6 @@ impl TaskHostOwner {
     /// now, busy ones keep their held results until their turn ends
     /// ([`Self::chat_turn_ended`]) or a later tick.
     pub(crate) fn deliver_results(&mut self, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.deliver_results(cx));
-            return;
-        }
         if !self.delivers() {
             return;
         }
@@ -75,10 +71,6 @@ impl TaskHostOwner {
     /// Iced's `TurnCompleted` arm: the chat's held results go out as soon
     /// as its turn ends, including those finished since the last tick.
     pub(crate) fn chat_turn_ended(&mut self, tab_id: usize, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.chat_turn_ended(tab_id, cx));
-            return;
-        }
         if self.delivers() {
             let auto_tell = self.auto_tell();
             self.flush_chat(tab_id, auto_tell, cx);
@@ -95,10 +87,6 @@ impl TaskHostOwner {
     /// Iced stops the worker's process with a grace period first; GPUI's
     /// close drops the PTY, which hangs up the child, then reaps it.
     pub(crate) fn close_final_workers(&mut self, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.close_final_workers(cx));
-            return;
-        }
         if !self.delivers() {
             return;
         }
@@ -234,30 +222,6 @@ impl TaskHostOwner {
         action: gitterm_gpui_chat::interactions::TranscriptAction,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            if self.is_live()
-                && let gitterm_gpui_chat::interactions::TranscriptAction::Dismiss(request) = &action
-            {
-                let id = request.id.clone();
-                let chats = delivery_chats(cx);
-                self.defer_task_host_persistence(
-                    cx,
-                    move |owner, cx| owner.card_action(tab_id, action, cx),
-                    move |host, _| {
-                        host.dismiss_delegation(
-                            &chats,
-                            tab_id,
-                            &id,
-                            &chrono::Utc::now().to_rfc3339(),
-                        )?
-                        .saved
-                    },
-                );
-            } else {
-                self.defer_task_store(cx, move |owner, cx| owner.card_action(tab_id, action, cx));
-            }
-            return;
-        }
         use gitterm_gpui_chat::interactions::TranscriptAction as A;
         if !self.is_live() || !self.delivers() {
             return;

@@ -893,10 +893,6 @@ impl TaskHostOwner {
     /// launches while capacity allows, oldest first. A launch that can no
     /// longer start fails its task rather than sitting Queued.
     pub(super) fn promote_queued_tasks(&mut self, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.promote_queued_tasks(cx));
-            return;
-        }
         const LABEL: &str = "task_launch_session";
         if self.host.launch_queue().is_empty() || self.is_shut_down() {
             return;
@@ -946,10 +942,6 @@ impl TaskHostOwner {
     /// observably live ended without reporting an outcome, so it stopped;
     /// the task's other sessions decide its lifecycle with it.
     pub(super) fn terminal_exited(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_terminal_event(session_id, TerminalEvent::Exited, cx);
-            return;
-        }
         let Some(launched) = self.launched.get_mut(session_id) else {
             return;
         };
@@ -1060,10 +1052,6 @@ impl TaskHostOwner {
     /// `resumed_blocked`): input answers a blocked worker or notify-driven
     /// idle, making the session live before its next report arrives.
     pub(super) fn terminal_input(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_terminal_event(session_id, TerminalEvent::Input, cx);
-            return;
-        }
         use gitterm_core::tasks::{DelegationChild, DelegationStatus};
         let Some(task_id) = self
             .launched
@@ -1142,10 +1130,6 @@ impl TaskHostOwner {
     /// reaps its child; a terminal still unadopted is dropped, which kills
     /// its group.
     pub(crate) fn session_closed(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_terminal_event(session_id, TerminalEvent::Closed, cx);
-            return;
-        }
         self.terminals.remove(session_id);
         let Some(launched) = self.launched.remove(session_id) else {
             return;
@@ -1637,10 +1621,6 @@ impl TaskHostOwner {
     /// Live worker lifecycle tick, separate from the delivery poll. Imported
     /// records carry no process authority and are never adopted or stopped.
     pub(crate) fn live_worker_tick(&mut self, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.live_worker_tick(cx));
-            return;
-        }
         if !self.is_live() || self.is_shut_down() {
             return;
         }
@@ -1783,45 +1763,7 @@ impl TaskHostOwner {
         }
     }
 
-    /// Review focuses a session. A queued Review may run before Shell has
-    /// adopted the preceding launch event, so also check host-owned terminals.
-    pub(crate) fn review_from_ui(
-        &mut self,
-        task_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        if self
-            .labelled_panes()
-            .iter()
-            .any(|pane| pane.task_id == task_id)
-            || self
-                .terminal_session_states()
-                .iter()
-                .any(|s| s.target.task_id.as_deref() == Some(task_id))
-            || self
-                .host
-                .launch_queue()
-                .iter()
-                .any(|q| q.task_id == task_id)
-        {
-            return Ok(());
-        }
-        self.launch_from_ui(task_id, None, cx).map(|_| ())
-    }
-
     fn persist_live_worker_identities(&mut self) {
-        if !self.launched.values().any(|launched| {
-            launched
-                .process
-                .as_ref()
-                .is_some_and(|process| process.persisted_identity.is_none())
-        }) {
-            return;
-        }
-        if let Err(error) = self.writable_store() {
-            eprintln!("[tasks] persist worker identities: {error}");
-            return;
-        }
         let Some(store) = self.host.store_mut().as_mut() else {
             return;
         };
@@ -2894,164 +2836,8 @@ pub(super) fn restore_task_launch_queue(host: &mut TaskHost, config: &Path) -> R
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum TerminalEvent {
-    Exited,
-    Input,
-    Closed,
-}
-
-pub(super) struct DrainTerminal {
-    pub(super) task_id: String,
-    pub(super) target: session::Target,
-    pub(super) live: Option<TaskSessionLiveState>,
-    pub(super) title: Option<String>,
-    pub(super) present: bool,
-}
-
-impl TaskHostOwner {
-    pub(super) fn drain_terminal_states(&self) -> std::collections::HashMap<String, DrainTerminal> {
-        self.launched
-            .iter()
-            .map(|(id, l)| {
-                (
-                    id.clone(),
-                    DrainTerminal {
-                        task_id: l.task_id.clone(),
-                        target: l.target.clone(),
-                        live: l.live,
-                        title: l.title.clone(),
-                        present: l.view.upgrade().is_some(),
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn defer_terminal_event(&mut self, id: &str, event: TerminalEvent, cx: &mut Context<Self>) {
-        self.with_task_host_persistence(
-            cx,
-            (id.to_owned(), event),
-            |owner, (id, event), cx| {
-                match event {
-                    TerminalEvent::Exited => owner.terminal_exited(&id, cx),
-                    TerminalEvent::Input => owner.terminal_input(&id, cx),
-                    TerminalEvent::Closed => owner.session_closed(&id, cx),
-                }
-                Ok(())
-            },
-            |(id, event), host, facts| drain_terminal_event(host, facts, &id, event),
-        )
-        .detach();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_input_then_close(
-        &mut self,
-        first: &str,
-        second: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.launched.get_mut(first).unwrap().live = Some(TaskSessionLiveState::AwaitingInput);
-        self.terminal_input(first, cx);
-        self.session_closed(second, cx);
-    }
-}
-
-fn drain_terminal_event(
-    host: &mut TaskHost,
-    facts: &mut super::sessions::DrainFacts,
-    id: &str,
-    event: TerminalEvent,
-) -> Result<(), String> {
-    let Some(terminal) = facts.terminals.get_mut(id) else {
-        return Ok(());
-    };
-    let task_id = terminal.task_id.clone();
-    let mut ended = None;
-    match event {
-        TerminalEvent::Input => {
-            let blocked = host.store().as_ref().is_some_and(|store| store.open_worker_delegations(&task_id).iter().any(|d|
-                d.status == gitterm_core::tasks::DelegationStatus::Blocked
-                    && matches!(&d.child, gitterm_core::tasks::DelegationChild::TaskSession { task_session_id: Some(session), .. } if session == id)));
-            if !blocked
-                && !gitterm_core::task_host::input_resumes_waiting(
-                    terminal.live,
-                    terminal.title.as_deref(),
-                )
-            {
-                return Ok(());
-            }
-            terminal.live = Some(TaskSessionLiveState::Working);
-        }
-        TerminalEvent::Exited | TerminalEvent::Closed => {
-            ended = terminal.live.take().map(|_| (TaskLifecycle::Stopped, None));
-            facts.callers.remove(&terminal.target.session_uid);
-            if matches!(event, TerminalEvent::Closed) {
-                facts.terminals.remove(id);
-            }
-        }
-    }
-    if matches!(event, TerminalEvent::Exited) && ended.is_none() {
-        return Ok(());
-    }
-    let store = host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
-    if let Some((target, detail)) = facts.task_session_outcome(store, &task_id, ended) {
-        store
-            .record_lifecycle_signal(&task_id, target, detail, &chrono::Utc::now().to_rfc3339())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod saved_form_tests {
-    #[test]
-    fn tru274_drain_ignores_exit_that_has_no_live_signal() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tasks.json");
-        let mut store = TaskStore::load(&path).unwrap();
-        let mut task =
-            crate::tasks::fixture_task("placeholder-task", "Placeholder task", "task/placeholder");
-        task.lifecycle = TaskLifecycle::Ready;
-        store.insert(task).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let services = ServiceContext::production(dir.path(), "placeholder")
-            .unwrap()
-            .for_gpui_live();
-        let (commands, _receiver) = gitterm_core::task_commands::runtime::command_channel();
-        let mut host = TaskHost::new(Some(store), services, commands);
-        let mut facts = super::super::sessions::DrainFacts::default();
-        for (id, live) in [
-            ("placeholder-idle", None),
-            ("placeholder-working", Some(TaskSessionLiveState::Working)),
-        ] {
-            facts.terminals.insert(
-                id.into(),
-                DrainTerminal {
-                    task_id: "placeholder-task".into(),
-                    target: session::Target {
-                        tab_id: 0,
-                        session_uid: id.into(),
-                        task_id: Some("placeholder-task".into()),
-                        task_session_id: Some(id.into()),
-                    },
-                    live,
-                    title: None,
-                    present: true,
-                },
-            );
-        }
-        drain_terminal_event(
-            &mut host,
-            &mut facts,
-            "placeholder-idle",
-            TerminalEvent::Exited,
-        )
-        .unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), before);
-    }
-
     use super::*;
     use gitterm_core::tasks::{DelegationRunOptions, ReasoningEffort};
 

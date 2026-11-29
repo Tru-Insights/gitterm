@@ -1267,47 +1267,19 @@ impl crate::Shell {
             let result = work.await;
             let result = match result {
                 Ok(WorktreeResult::Adopt(resolution)) => {
-                    let host = shell
-                        .read_with(cx, |_, cx| {
-                            cx.try_global::<crate::task_host::GpuiTaskHost>()
-                                .map(|h| h.0.clone())
-                        })
-                        .ok()
-                        .flatten();
-                    let save = match host {
-                        Some(host) => {
-                            let shell = shell.clone();
-                            let path = path.clone();
-                            let job = host.update(cx, |host, cx| {
-                                host.with_task_store(cx, move |host, cx| {
-                                    let result = shell
-                                        .update(cx, |shell, cx| {
-                                            shell.adopt_worktree(
-                                                &resolution,
-                                                &saved.name,
-                                                &path,
-                                                Some(host),
-                                                cx,
-                                            )
-                                        })
-                                        .map_err(|e| e.to_string())?;
-                                    cx.notify();
-                                    result
-                                })
-                            });
-                            job.await
-                        }
-                        None => Err("The task store is unavailable".into()),
-                    };
+                    let save = shell.update(cx, |shell, cx| {
+                        shell.adopt_worktree(&resolution, &saved.name, &path, cx)
+                    });
                     match save {
-                        Ok(save) => {
+                        Ok(Ok(save)) => {
                             let result = cx
                                 .background_executor()
                                 .spawn(async move { save.wait().await })
                                 .await;
                             result.map(WorktreeResult::Adopted)
                         }
-                        Err(error) => Err(error),
+                        Ok(Err(error)) => Err(error),
+                        Err(error) => Err(error.to_string()),
                     }
                 }
                 result => result,
@@ -1434,7 +1406,6 @@ impl crate::Shell {
         resolution: &gitterm_core::task_worktree::AdoptedWorktreeResolution,
         name: &str,
         path: &std::path::Path,
-        ordered_host: Option<&mut crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Result<AdoptionSave, String> {
         use gitterm_core::{task_worktree as rules, tasks::*};
@@ -1541,7 +1512,7 @@ impl crate::Shell {
                 });
             }
         }
-        let save_store = |host: &mut crate::task_host::TaskHostOwner| {
+        host.update(cx, |host, cx| {
             let store = host
                 .host_mut()
                 .store_mut()
@@ -1582,14 +1553,9 @@ impl crate::Shell {
                     )
                     .map_err(|e| e.to_string())?;
             }
+            cx.notify();
             Ok::<(), String>(())
-        };
-        if let Some(host) = ordered_host {
-            save_store(host)?;
-        } else {
-            host.update(cx, |host, _| save_store(host))?;
-        }
-        cx.notify();
+        })?;
         let documents: Vec<_> = anchors
             .iter()
             .filter_map(|anchor| match &anchor.source {
@@ -2099,7 +2065,7 @@ mod action_tests {
                 // A runtime session without either durable source is refused.
                 assert!(
                     shell
-                        .adopt_worktree(&resolution, "Placeholder", &linked, None, cx)
+                        .adopt_worktree(&resolution, "Placeholder", &linked, cx)
                         .err()
                         .unwrap()
                         .contains("No persisted anchor")
@@ -2117,7 +2083,7 @@ mod action_tests {
                     },
                 );
                 shell
-                    .adopt_worktree(&resolution, "Placeholder", &linked, None, cx)
+                    .adopt_worktree(&resolution, "Placeholder", &linked, cx)
                     .unwrap()
             })
         });

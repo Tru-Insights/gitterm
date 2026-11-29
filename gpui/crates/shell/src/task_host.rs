@@ -72,7 +72,7 @@ use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task};
 use std::{
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -279,7 +279,6 @@ struct Servers {
     browser: BrowserMcpConnection,
     log: gitterm_core::log_server::ServerState,
     jobs: Vec<tokio::task::JoinHandle<()>>,
-    /// Plan-limit jobs and task-store saves; joined before releasing the lease.
     limits_jobs: Vec<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Runtime,
 }
@@ -365,15 +364,6 @@ pub(crate) struct TaskHostOwner {
     /// Replaces writing a delivery into its chat pane.
     #[cfg(test)]
     pub(crate) submit_hook: Option<SubmitHook>,
-    #[cfg(test)]
-    pub(crate) task_save_gate: Option<Arc<std::sync::Mutex<()>>>,
-    /// A FIFO of background store mutations and their save acknowledgements.
-    task_save_stopping: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
-    task_save_failures: Arc<std::sync::atomic::AtomicUsize>,
-    task_store_turn_running: bool,
-    task_save_tail: Option<tokio::sync::oneshot::Receiver<TaskStore>>,
-    task_saves: std::collections::VecDeque<sessions::PendingSave>,
     _pump: Task<()>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
@@ -745,14 +735,6 @@ impl TaskHostOwner {
                 terminal_spec_hook: None,
                 #[cfg(test)]
                 submit_hook: None,
-                #[cfg(test)]
-                task_save_gate: None,
-                task_save_stopping: Default::default(),
-                #[cfg(test)]
-                task_save_failures: Default::default(),
-                task_store_turn_running: false,
-                task_save_tail: None,
-                task_saves: Default::default(),
                 _pump: pump,
                 _reseed: reseed,
                 _deliver: deliver,
@@ -875,11 +857,6 @@ impl TaskHostOwner {
         &self.panes
     }
     pub(crate) fn host_mut(&mut self) -> &mut TaskHost {
-        self.collect_task_saves();
-        assert!(
-            self.task_store_turn_running || self.task_saves.is_empty(),
-            "mutable host requires an ordered UI turn"
-        );
         &mut self.host
     }
     pub(crate) fn log_state(&self) -> Option<&gitterm_core::log_server::ServerState> {
@@ -913,66 +890,9 @@ impl TaskHostOwner {
             .map(|servers| servers.browser.endpoint().to_string())
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_task_save_failed(&self) -> bool {
-        self.task_save_failures.load(Ordering::Relaxed) > 0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_task_saves_finished(&self) -> bool {
-        self.servers
-            .as_ref()
-            .unwrap()
-            .limits_jobs
-            .iter()
-            .all(|job| job.is_finished())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_prepared_behind_save(
-        &mut self,
-        repo: &Path,
-        cx: &mut Context<Self>,
-    ) -> String {
-        let input = TaskCreate {
-            title: "Placeholder prepared task".into(),
-            objective: "Placeholder objective".into(),
-            repository_path: repo.into(),
-            workspace_name: Some("Placeholder".into()),
-            issue_key: None,
-            base_reference: Some("main".into()),
-            stopping_boundary: StoppingBoundary::ImplementUntilTestsPass,
-            origin: TaskCreateOrigin::Form,
-        };
-        let mut pending = self
-            .begin_create_input(None, None, input, "Create task", None)
-            .unwrap();
-        let resolved =
-            gitterm_core::task_worktree::resolve_task_preparation_blocking(&pending.request)
-                .map_err(|e| e.to_string());
-        self.save_preparing(&mut pending, resolved, cx).unwrap();
-        let prepared =
-            gitterm_core::task_worktree::prepare_task_worktree_blocking(&pending.request)
-                .map_err(|e| e.to_string());
-        let id = pending.task_id.clone();
-        self.creating += 1;
-        self.acknowledge_task_attention(&id, cx);
-        self.create_prepared(pending, prepared, cx);
-        id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
-        self.execute(envelope, cx);
-    }
-
     /// The gate resolves targets from the store and the calling pane: its
     /// task, and its directory for `merge_plan_set`.
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.execute(envelope, cx));
-            return;
-        }
         let label = classify_operation(&envelope.operation).label;
         let caller = envelope.caller.as_deref().and_then(|uid| {
             open_chats(cx)
@@ -1003,10 +923,6 @@ impl TaskHostOwner {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.execute_effect(effect, label, cx));
-            return;
-        }
         match effect {
             // The plan-limits file is read on the background executor, which
             // sends the reply, so the UI thread never waits on it.
@@ -1141,10 +1057,6 @@ impl TaskHostOwner {
         // The host lock is released at shutdown; nothing is saved after it.
         if self.is_shut_down() {
             return Err(SHUT_DOWN.to_string());
-        }
-        self.collect_task_saves();
-        if !self.task_store_turn_running && !self.task_saves.is_empty() {
-            return Err("task store operation requires an ordered UI turn".into());
         }
         let preview = self.host.services().is_preview();
         let store = self.host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
@@ -1302,7 +1214,7 @@ impl TaskHostOwner {
         task_id: &str,
         session_id: &str,
         label: &'static str,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> Result<serde_json::Value, String> {
         let label = if self.is_live() {
             if !self.owns_live_worker_session(task_id, session_id) {
@@ -1563,12 +1475,6 @@ impl TaskHostOwner {
         resolved: Result<ResolvedTaskPreparation, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| {
-                owner.create_resolved(pending, resolved, cx)
-            });
-            return;
-        }
         if let Err(error) = self.save_preparing(&mut pending, resolved, cx) {
             self.creating -= 1;
             if let Some(worker) = &pending.worker {
@@ -1687,65 +1593,6 @@ impl TaskHostOwner {
         prepared: Result<PreparedTaskWorktree, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            let ceiling = if prepared.is_ok() {
-                pending
-                    .worktree
-                    .as_ref()
-                    .map(|path| self.ceiling_for(path, pending.label))
-                    .transpose()
-            } else {
-                self.ceiling_for(&pending.request.repository_path, pending.label)
-                    .map(Some)
-            };
-            self.with_task_host_persistence(
-                cx,
-                (pending, prepared),
-                |owner, (pending, prepared), cx| {
-                    owner.create_prepared(pending, prepared, cx);
-                    Ok(())
-                },
-                move |(mut pending, prepared), host, facts| {
-                    let prepared = match host.services().recheck(&pending.authorized) {
-                        Ok(()) => prepared,
-                        Err(denied) => {
-                            if let Some(worker) = pending.worker.take() {
-                                _ = host.reduce_mutation(
-                                    TaskMutationCommand {
-                                        reply: None,
-                                        mutation: TaskMutation::CancelWorkerPreparation {
-                                            id: worker.authority(),
-                                        },
-                                    },
-                                    &Default::default(),
-                                );
-                            }
-                            Err(denied.notice().to_string())
-                        }
-                    };
-                    if pending.worker.is_some() {
-                        delegate::drain_prepared_worker(
-                            host,
-                            pending,
-                            prepared,
-                            facts,
-                            &ceiling?.ok_or("Worker preparation has no destination")?,
-                        )
-                    } else {
-                        save_prepared_task(
-                            host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?,
-                            &pending.task_id,
-                            prepared.map(Into::into),
-                            pending.worktree,
-                            &chrono::Utc::now().to_rfc3339(),
-                        )
-                        .map(|_| ())
-                    }
-                },
-            )
-            .detach();
-            return;
-        }
         self.creating -= 1;
         #[cfg(test)]
         if let (Some(hook), Some(path)) = (self.before_recheck.take(), &pending.worktree) {
@@ -1767,19 +1614,58 @@ impl TaskHostOwner {
             }
         };
         let cleanup_path = pending.worktree.clone();
+        let facts = TaskMutationFacts {
+            existing_paths: cleanup_path
+                .iter()
+                .filter(|path| path.exists())
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let mutation = TaskMutation::PreparationCompleted {
+            task_id: pending.task_id.clone(),
+            result: prepared.map(Into::into),
+            cleanup_path,
+        };
         let now = chrono::Utc::now().to_rfc3339();
-        let result = self
-            .writable_store()
-            .and_then(|store| {
-                save_prepared_task(
-                    store,
-                    &pending.task_id,
-                    prepared.map(Into::into),
-                    cleanup_path,
-                    &now,
-                )
-            })
-            .and_then(|task| self.task_value(&task));
+        let result = match self.reduce(mutation, &facts) {
+            Ok(TaskMutationAction::PersistPreparation { prepared, .. }) => self
+                .writable_store()
+                .and_then(|store| {
+                    store
+                        .complete_worktree_preparation(&pending.task_id, prepared, &now)
+                        .map_err(|error| error.to_string())?;
+                    store.get(&pending.task_id).cloned().ok_or_else(|| {
+                        format!(
+                            "Task {} disappeared after worktree preparation",
+                            pending.task_id
+                        )
+                    })
+                })
+                .and_then(|task| self.task_value(&task)),
+            Ok(TaskMutationAction::PersistWorkerPreparationFailure {
+                error,
+                cleanup_path,
+                ..
+            }) => {
+                let saved = self.writable_store().and_then(|store| {
+                    store
+                        .fail_worktree_preparation(
+                            &pending.task_id,
+                            error.clone(),
+                            cleanup_path,
+                            &now,
+                        )
+                        .map_err(|error| error.to_string())
+                });
+                if let Err(store_error) = saved {
+                    eprintln!("GitTerm GPUI could not save the failed task: {store_error}");
+                }
+                Err(error)
+            }
+            Ok(_) => Err("task_create: the reducer did not settle the preparation".into()),
+            Err(error) => Err(error),
+        };
         cx.notify();
         pending.respond(result);
     }
@@ -1789,10 +1675,6 @@ impl TaskHostOwner {
         mutation: TaskMutation,
         facts: &TaskMutationFacts,
     ) -> Result<TaskMutationAction, String> {
-        self.collect_task_saves();
-        if !self.task_store_turn_running && !self.task_saves.is_empty() {
-            return Err("task mutation requires an ordered UI turn".into());
-        }
         self.host
             .reduce_mutation(
                 TaskMutationCommand {
@@ -1951,24 +1833,21 @@ impl TaskHostOwner {
         // Dropping each unadopted terminal kills its process group; GPUI
         // reaps the killed child when it releases the terminal.
         self.terminals.clear();
-        self.stop(Vec::new(), sessions::DrainFacts::default());
+        self.stop(Vec::new());
     }
 
     /// [`Self::shutdown`] at quit, with the killed terminals' children
     /// reaped on the background thread too.
     pub(crate) fn quit(&mut self, cx: &mut App) {
-        let facts = self.task_drain_facts(cx);
         let terminals = self.stop_terminals(cx);
-        self.stop(terminals, facts);
+        self.stop(terminals);
     }
 
-    fn stop(&mut self, terminals: Vec<gitterm_terminal::Backend>, facts: sessions::DrainFacts) {
+    fn stop(&mut self, terminals: Vec<gitterm_terminal::Backend>) {
         for session in self.launched.keys() {
             self.host.revoke_caller(session);
         }
-        self.task_save_stopping.store(true, Ordering::Relaxed);
         self.host.shutdown();
-        let task_saves = sessions::shutdown_task_saves(&mut self.task_saves);
         let unpublished_stops = std::mem::take(&mut self.unpublished_stops);
         let mut runs: Vec<runs::RunHandle> = self.runs.drain().map(|(_, run)| run).collect();
         // On Unix this kills each spawned Codex's group before it returns,
@@ -1989,20 +1868,11 @@ impl TaskHostOwner {
             log.shutdown.notify_one();
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
-            // Keep core's bound worker authority, launch queue and reducer
-            // state together through the headless drain.
-            let replacement = TaskHost::new(
-                self.host.store().clone(),
-                self.host.services().clone(),
-                self.host.command_sender(),
-            );
-            let host = std::mem::replace(&mut self.host, replacement);
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
                 let retained_lock = lock;
                 let result = (|| -> Result<()> {
-                    sessions::drain_task_saves(task_saves, host, facts);
                     // Save jobs include spawn_blocking writes. Join them before
                     // releasing the lease, independent of UI completions.
                     runtime.block_on(async {
@@ -2105,63 +1975,6 @@ impl OpenChat {
             task_live: false,
             last_tab: false,
         }
-    }
-}
-
-/// The completed preparation's persistence has no UI dependency, including
-/// the reducer's rollback-path rule and core's atomic failure semantics.
-fn save_prepared_task(
-    store: &mut TaskStore,
-    task_id: &str,
-    prepared: Result<gitterm_core::tasks::CompletedWorktreePreparation, String>,
-    cleanup_path: Option<PathBuf>,
-    now: &str,
-) -> Result<TaskRecord, String> {
-    let facts = TaskMutationFacts {
-        existing_paths: cleanup_path
-            .iter()
-            .filter(|path| path.exists())
-            .cloned()
-            .collect(),
-        ..Default::default()
-    };
-    let mut authority = gitterm_core::tasks::state::TaskAuthority::from(Some(store.clone()));
-    let action = authority
-        .reduce_mutation(
-            TaskMutationCommand {
-                reply: None,
-                mutation: TaskMutation::PreparationCompleted {
-                    task_id: task_id.into(),
-                    result: prepared,
-                    cleanup_path,
-                },
-            },
-            &facts,
-        )
-        .action?;
-    match action {
-        TaskMutationAction::PersistPreparation { prepared, .. } => {
-            store
-                .complete_worktree_preparation(task_id, prepared, now)
-                .map_err(|e| e.to_string())?;
-            store
-                .get(task_id)
-                .cloned()
-                .ok_or_else(|| format!("Task {task_id} disappeared after worktree preparation"))
-        }
-        TaskMutationAction::PersistWorkerPreparationFailure {
-            error,
-            cleanup_path,
-            ..
-        } => {
-            if let Err(store_error) =
-                store.fail_worktree_preparation(task_id, error.clone(), cleanup_path, now)
-            {
-                eprintln!("GitTerm GPUI could not save the failed task: {store_error}");
-            }
-            Err(error)
-        }
-        _ => Err("task_create: the reducer did not settle the preparation".into()),
     }
 }
 

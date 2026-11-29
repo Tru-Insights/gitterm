@@ -1105,41 +1105,6 @@ impl TaskPanel {
         let Some(owner) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) else {
             return;
         };
-        if !owner.update(cx, |o, cx| o.task_store_ready(cx)) {
-            let task_id = task_id.to_owned();
-            let inputs = inputs.clone();
-            let decided = owner.update(cx, |o, cx| {
-                o.with_task_store(cx, {
-                    let task_id = task_id.clone();
-                    move |o, cx| {
-                        let mut facts = o.panel_facts(cx);
-                        facts
-                            .sessions
-                            .extend(inputs.open_sessions.iter().map(|target| session::State {
-                                target: target.clone(),
-                                control: session::TurnControl::Terminal,
-                                task_live: true,
-                                last_tab: false,
-                            }));
-                        o.host_mut()
-                            .reduce_mutation(
-                                TaskMutationCommand {
-                                    reply: None,
-                                    mutation: TaskMutation::InspectDelete { task_id },
-                                },
-                                &facts,
-                            )
-                            .action
-                    }
-                })
-            });
-            cx.spawn(async move |panel, cx| {
-                let decided = decided.await;
-                _ = panel.update(cx, |panel, cx| panel.delete_decided(&task_id, decided, cx));
-            })
-            .detach();
-            return;
-        }
         let decided = owner.update(cx, |o, cx| {
             let mut facts = o.panel_facts(cx);
             facts
@@ -1162,18 +1127,6 @@ impl TaskPanel {
                 )
                 .action
         });
-        self.delete_decided(task_id, decided, cx);
-    }
-
-    fn delete_decided(
-        &mut self,
-        task_id: &str,
-        decided: Result<TaskMutationAction, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(owner) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) else {
-            return;
-        };
         let inspect = match decided {
             Ok(action) => action,
             Err(e) => {
@@ -1488,80 +1441,6 @@ impl TaskPanel {
         let Some(owner) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) else {
             return;
         };
-        if matches!(write, Write::ArchiveFailed | Write::ArchiveFinished)
-            && !owner.update(cx, |o, cx| o.task_store_ready(cx))
-        {
-            let failed = write == Write::ArchiveFailed;
-            let key = (
-                String::new(),
-                if failed {
-                    "archive_failed"
-                } else {
-                    "archive_finished"
-                },
-            );
-            if !self.in_flight.insert(key.clone()) {
-                return;
-            }
-            let location = inputs.location.clone();
-            let selected = inputs.selected.clone();
-            let job = owner.update(cx, |o, cx| o.archive_batch_from_panel(location, failed, cx));
-            cx.spawn(async move |panel, cx| {
-                let result = job.await;
-                _ = panel.update(cx, |panel, cx| {
-                    panel.in_flight.remove(&key);
-                    match result {
-                        Ok(ids) => {
-                            if selected.as_ref().is_some_and(|id| ids.contains(id)) {
-                                cx.emit(TaskPanelOutcome::Back);
-                            }
-                        }
-                        Err(error) => panel.show_notice(error, cx),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        if let Write::Resume(task_id) = &write
-            && !owner.update(cx, |o, cx| o.task_store_ready(cx))
-        {
-            let task_id = task_id.clone();
-            let key = (task_id.clone(), "resume");
-            if !self.in_flight.insert(key.clone()) {
-                return;
-            }
-            let inputs = inputs.clone();
-            let lookup = task_id.clone();
-            let job = owner.update(cx, |o, cx| {
-                o.with_task_store(cx, move |o, _| {
-                    Ok(o.host()
-                        .store()
-                        .as_ref()
-                        .and_then(|store| store.get(&lookup))
-                        .and_then(latest_conversation)
-                        .map(str::to_owned))
-                })
-            });
-            cx.spawn(async move |panel, cx| {
-                let result = job.await;
-                _ = panel.update(cx, |panel, cx| {
-                    panel.in_flight.remove(&key);
-                    match result {
-                        Ok(Some(chat_id)) => panel.write_live(
-                            Write::ResumeConversation { task_id, chat_id },
-                            &inputs,
-                            cx,
-                        ),
-                        Ok(None) => cx.emit(TaskPanelOutcome::Pick(task_id)),
-                        Err(error) => panel.show_notice(error, cx),
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
         let launch_task = match &write {
             Write::Launch { task_id, .. }
             | Write::Resume(task_id)
@@ -1585,30 +1464,6 @@ impl TaskPanel {
         }
         if let Write::Launch { task_id, preset } = &write {
             self.notice = None;
-            if !owner.update(cx, |o, cx| o.task_store_ready(cx)) {
-                let task_id = task_id.clone();
-                let preset = *preset;
-                let job = owner.update(cx, |o, cx| {
-                    o.with_task_store(cx, {
-                        let task_id = task_id.clone();
-                        move |o, cx| o.launch_from_ui(&task_id, preset, cx)
-                    })
-                });
-                cx.spawn(async move |panel, cx| {
-                    let result = job.await;
-                    _ = panel.update(cx, |panel, cx| match result {
-                        Ok(_) => {
-                            panel.modal = None;
-                            panel.notice = preset.map(|_| "Explicit user preset choice overrides plan limits; this may consume remaining allowance or credits.".into());
-                            cx.emit(TaskPanelOutcome::Select(task_id));
-                            cx.notify();
-                        }
-                        Err(error) => panel.show_notice(error, cx),
-                    });
-                })
-                .detach();
-                return;
-            }
             match owner.update(cx, |o, cx| o.launch_from_ui(task_id, *preset, cx)) {
                 Ok(_) => {
                     self.modal = None;
@@ -1738,106 +1593,92 @@ impl TaskPanel {
                 TaskMutation::Close { task_id } => Some(task_id.clone()),
                 _ => None,
             };
-            let inputs = inputs.clone();
-            let job = owner.update(cx, |o, cx| {
-                if o.is_live()
-                    && !o.task_store_ready(cx)
-                    && let TaskMutation::Close { task_id } = &mutation
-                {
-                    let archived_selected = inputs.selected.as_deref() == Some(task_id);
-                    let result = o
-                        .archive_from_panel(task_id.clone(), cx)
-                        .map(|job| (None, Some(job), archived_selected));
-                    return gpui::Task::ready(result);
-                }
-                o.with_task_store(cx, move |o, cx| {
-                    let action = {
-                        let mut facts = o.panel_facts(cx);
-                        facts
-                            .sessions
-                            .extend(inputs.open_sessions.iter().map(|target| session::State {
-                                target: target.clone(),
-                                control: session::TurnControl::Terminal,
-                                task_live: true,
-                                last_tab: false,
-                            }));
-                        facts.conversations = inputs.conversations.clone();
-                        o.panel_resume_facts(&mutation, &mut facts);
-                        o.host_mut()
-                            .reduce_mutation(
-                                TaskMutationCommand {
-                                    reply: None,
-                                    mutation,
-                                },
-                                &facts,
-                            )
-                            .action
-                    }?;
-                    match action {
-                        TaskMutationAction::None => Ok((None, None, false)),
-                        TaskMutationAction::ConfirmPublish { task_id, action } => {
-                            Ok((Some((task_id, action)), None, false))
-                        }
-                        action => {
-                            let archived_selected = matches!(&action,
-                            TaskMutationAction::ArchiveTask { task_id }
-                                if inputs.selected.as_deref() == Some(task_id));
-                            let job = o.execute_panel_action(action, cx)?;
-                            Ok((None, Some(job), archived_selected))
-                        }
-                    }
-                })
+            let action = owner.update(cx, |o, cx| {
+                let mut facts = o.panel_facts(cx);
+                facts
+                    .sessions
+                    .extend(inputs.open_sessions.iter().map(|target| session::State {
+                        target: target.clone(),
+                        control: session::TurnControl::Terminal,
+                        task_live: true,
+                        last_tab: false,
+                    }));
+                facts.conversations = inputs.conversations.clone();
+                o.panel_resume_facts(&mutation, &mut facts);
+                o.host_mut()
+                    .reduce_mutation(
+                        TaskMutationCommand {
+                            reply: None,
+                            mutation,
+                        },
+                        &facts,
+                    )
+                    .action
             });
-            self.in_flight.insert(key.clone());
-            cx.notify();
-            let owner = owner.clone();
-            cx.spawn(async move |panel, cx| {
-                let result = job.await;
-                let result = match result {
-                    Ok((publish, None, _)) => {
-                        _ = panel.update(cx, |panel, cx| {
-                            panel.in_flight.remove(&key);
-                            if let Some((task_id, action)) = publish {
-                                panel.modal = Some(Modal::Publish { task_id, action, error: None });
-                            }
-                            cx.notify();
-                        });
-                        return;
-                    }
-                    Ok((publish, job, archived_selected)) => {
-                        let saved = match job { Some(job) => job.await, None => Ok(()) };
-                        let succeeded = saved.is_ok();
-                        _ = panel.update(cx, |panel, cx| {
-                            if let Some((task_id, action)) = publish {
-                                panel.modal = Some(Modal::Publish { task_id, action, error: None });
-                            }
-                            if succeeded && archived_selected { cx.emit(TaskPanelOutcome::Back); }
-                            cx.notify();
-                        });
-                        saved
-                    }
-                    Err(error) => {
-                        let error = if let Some(task_id) = archive_id {
-                            owner.read_with(cx, |o, _| match o.host().store().as_ref() {
-                                None => "GitTerm's task store is unavailable".into(),
-                                Some(store) if store.get(&task_id).is_none() => format!(
-                                    "failed to archive task store {}: task {task_id} does not exist", store.path().display()),
-                                Some(store) => format!("failed to replace task store {}: {error}", store.path().display()),
-                            })
-                        } else { error };
-                        Err(error)
-                    }
-                };
-                _ = panel.update(cx, |panel, cx| {
-                    panel.in_flight.remove(&key);
-                    if let Err(error) = result { panel.show_notice(error, cx); }
-                    else if panel.modal_operation().as_ref() == Some(&key) {
-                        panel.modal = None;
-                        panel.notice = None;
+            let action = match action {
+                Ok(a) => a,
+                Err(error) => {
+                    let error = if let Some(task_id) = archive_id {
+                        match owner.read(cx).host().store().as_ref() {
+                            None => "GitTerm's task store is unavailable".into(),
+                            Some(store) if store.get(&task_id).is_none() => format!(
+                                "failed to archive task store {}: task {task_id} does not exist",
+                                store.path().display()
+                            ),
+                            Some(store) => format!(
+                                "failed to replace task store {}: {error}",
+                                store.path().display()
+                            ),
+                        }
+                    } else {
+                        error
+                    };
+                    self.show_notice(error, cx);
+                    continue;
+                }
+            };
+            if matches!(action, TaskMutationAction::None) {
+                continue;
+            }
+            if let TaskMutationAction::ConfirmPublish { task_id, action } = action {
+                self.modal = Some(Modal::Publish {
+                    task_id,
+                    action,
+                    error: None,
+                });
+                cx.notify();
+                continue;
+            }
+            let archived_selected = match &action {
+                TaskMutationAction::ArchiveTask { task_id } => {
+                    inputs.selected.as_deref() == Some(task_id)
+                }
+                _ => false,
+            };
+            match owner.update(cx, |o, cx| o.execute_panel_action(action, cx)) {
+                Ok(job) => {
+                    self.in_flight.insert(key.clone());
+                    if archived_selected {
+                        cx.emit(TaskPanelOutcome::Back);
                     }
                     cx.notify();
-                });
-            }).detach();
+                    cx.spawn(async move |panel, cx| {
+                        let result = job.await;
+                        _ = panel.update(cx, |panel, cx| {
+                            panel.in_flight.remove(&key);
+                            if let Err(error) = result {
+                                panel.show_notice(error, cx);
+                            } else if panel.modal_operation().as_ref() == Some(&key) {
+                                panel.modal = None;
+                                panel.notice = None;
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                Err(error) => self.show_notice(error, cx),
+            }
         }
     }
 
@@ -3076,17 +2917,10 @@ impl crate::Shell {
                 .try_global::<GpuiTaskHost>()
                 .map(|h| h.0.clone())
                 .ok_or_else(|| "The task host closed before Stop completed".to_owned())
-                .map(|host| {
-                    let task_id = stop.task_id.clone();
-                    host.update(cx, |o, cx| o.complete_panel_stop(task_id, cx))
+                .and_then(|host| {
+                    host.update(cx, |o, cx| o.panel_stop_completed(&stop.task_id, cx))
                 });
-            match result {
-                Ok(job) => {
-                    cx.spawn(async move |_, _| stop.complete(job.await))
-                        .detach();
-                }
-                Err(error) => stop.complete(Err(error)),
-            }
+            stop.complete(result);
             return;
         }
         let target = stop.targets.remove(0);
@@ -3196,27 +3030,6 @@ impl crate::Shell {
         if let Some(target) = inputs.open_session(task_id) {
             self.focus_open_session(&target.session_uid, window, cx);
         } else if let Some(owner) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) {
-            if !owner.update(cx, |o, cx| o.task_store_ready(cx)) {
-                let task_id = task_id.to_owned();
-                let job = owner.update(cx, |o, cx| {
-                    o.with_task_store(cx, {
-                        let task_id = task_id.clone();
-                        move |o, cx| o.review_from_ui(&task_id, cx)
-                    })
-                });
-                cx.spawn_in(window, async move |shell, cx| {
-                    let result = job.await;
-                    _ = shell.update_in(cx, |shell, window, cx| match result {
-                        Ok(_) => shell.select_task_changes(&task_id, window, cx),
-                        Err(error) => shell.owner.update(cx, |o, cx| {
-                            o.error = Some(error);
-                            cx.notify();
-                        }),
-                    });
-                })
-                .detach();
-                return;
-            }
             match owner.update(cx, |o, cx| o.launch_from_ui(task_id, None, cx)) {
                 Ok(_) => {}
                 Err(e) => {
@@ -3228,10 +3041,6 @@ impl crate::Shell {
                 }
             }
         }
-        self.select_task_changes(task_id, window, cx);
-    }
-
-    fn select_task_changes(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_task = Some(task_id.into());
         self.remember_context(Some(task_id.into()));
         self.sync_task_git_changes(cx);

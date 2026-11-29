@@ -34,10 +34,6 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn poll_task_watchdogs_at(&mut self, now: Instant, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.poll_task_watchdogs_at(now, cx));
-            return;
-        }
         // Iced's Tick subscription is five seconds (main.rs:23610).
         if now.saturating_duration_since(self.task_watchdog_poll) < Duration::from_secs(5) {
             return;
@@ -141,32 +137,6 @@ impl TaskHostOwner {
         result: Result<Option<HarnessConversationRef>, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            let task_id = task_id.to_owned();
-            let session_id = session_id.to_owned();
-            let persist_task = task_id.clone();
-            let persist_session = session_id.clone();
-            let found = result.as_ref().ok().cloned().flatten();
-            self.defer_task_host_persistence(
-                cx,
-                move |owner, cx| owner.task_startup_checked(&task_id, &session_id, result, cx),
-                move |host, facts| {
-                    if facts.terminals.contains_key(&persist_session)
-                        && let Some(conversation) = found
-                    {
-                        save_startup_conversation(
-                            host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?,
-                            &persist_task,
-                            &persist_session,
-                            conversation,
-                            &chrono::Utc::now().to_rfc3339(),
-                        )?;
-                    }
-                    Ok(())
-                },
-            );
-            return;
-        }
         if self.is_shut_down() {
             return;
         }
@@ -174,7 +144,7 @@ impl TaskHostOwner {
             return;
         };
         launched.watchdog.probing = false;
-        let Some(session) = self
+        let Some(mut session) = self
             .host
             .store()
             .as_ref()
@@ -192,14 +162,13 @@ impl TaskHostOwner {
         let now = chrono::Utc::now();
         match result {
             Ok(Some(conversation)) => {
+                session.objective_delivery = ObjectiveDeliveryState::Delivered;
+                session.conversation = Some(conversation.clone());
+                session.updated_at = now.to_rfc3339();
                 if let Err(error) = self.writable_store().and_then(|store| {
-                    save_startup_conversation(
-                        store,
-                        task_id,
-                        session_id,
-                        conversation.clone(),
-                        &now.to_rfc3339(),
-                    )
+                    store
+                        .upsert_session(task_id, session, &now.to_rfc3339())
+                        .map_err(|e| e.to_string())
                 }) {
                     eprintln!("[tasks] confirm startup {task_id}/{session_id}: {error}");
                     self.notice = Some(error);
@@ -489,31 +458,4 @@ fn started_codex_session(
         }
     }
     Ok(None)
-}
-
-fn save_startup_conversation(
-    store: &mut TaskStore,
-    task_id: &str,
-    session_id: &str,
-    conversation: HarnessConversationRef,
-    now: &str,
-) -> Result<(), String> {
-    let Some(mut session) = store
-        .get(task_id)
-        .and_then(|task| {
-            task.sessions
-                .iter()
-                .find(|s| s.task_session_id == session_id)
-        })
-        .filter(|s| s.objective_delivery == ObjectiveDeliveryState::Pending)
-        .cloned()
-    else {
-        return Ok(());
-    };
-    session.objective_delivery = ObjectiveDeliveryState::Delivered;
-    session.conversation = Some(conversation);
-    session.updated_at = now.into();
-    store
-        .upsert_session(task_id, session, now)
-        .map_err(|e| e.to_string())
 }

@@ -54,24 +54,6 @@ pub(super) struct RunHandle {
 }
 
 impl TaskHostOwner {
-    #[cfg(test)]
-    pub(crate) fn test_finish_behind_save(
-        &mut self,
-        id: &str,
-        repo: &Path,
-        cx: &mut Context<Self>,
-    ) {
-        let authorized = self
-            .authorize_process("consult_request", &[repo.into()])
-            .unwrap();
-        self.own_delegations.insert(id.into(), authorized);
-        self.finish_run(
-            id,
-            Err(RunFailure::Failed("Placeholder run result".into())),
-            cx,
-        );
-    }
-
     /// Iced's `request_delegation`, after the fixture guard has authorized
     /// the request's checkout and extra folders.
     pub(super) fn request_codex_run(
@@ -167,12 +149,6 @@ impl TaskHostOwner {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| {
-                owner.codex_run_checked(request, new, authorized, result, reply, label, cx)
-            });
-            return;
-        }
         if !self.continues("checked") {
             return reply.send(Err(SHUT_DOWN.to_string()));
         }
@@ -239,10 +215,6 @@ impl TaskHostOwner {
     /// Iced's `start_queued_delegations`. Admission authorizes each
     /// delegation's own targets (`TaskHost::admit_delegations`).
     pub(crate) fn start_queued_runs(&mut self, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| owner.start_queued_runs(cx));
-            return;
-        }
         let running = self.running_runs();
         let policy = self.policy().evaluation;
         let max_concurrent = self.max_concurrent_runs();
@@ -314,12 +286,6 @@ impl TaskHostOwner {
         result: Result<Authority, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.task_store_ready(cx) {
-            self.defer_task_store(cx, move |owner, cx| {
-                owner.queued_start_checked(id, check, result, cx)
-            });
-            return;
-        }
         if !self.continues("queued start") {
             return;
         }
@@ -497,37 +463,6 @@ impl TaskHostOwner {
     }
 
     fn run_progress(&mut self, id: &str, event: CodexRunEvent, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            let id = id.to_owned();
-            let persist_id = id.clone();
-            let started = match &event {
-                CodexRunEvent::Started { thread_id } => Some(thread_id.clone()),
-                _ => None,
-            };
-            let owned = self.own_delegations.contains_key(&id);
-            self.defer_task_store_with_persistence(
-                cx,
-                move |owner, cx| owner.run_progress(&id, event, cx),
-                move |store| {
-                    if owned
-                        && let Some(thread) = started
-                        && store
-                            .delegation(&persist_id)
-                            .is_some_and(|d| d.status.is_active())
-                    {
-                        store
-                            .mark_delegation_started(
-                                &persist_id,
-                                &thread,
-                                &chrono::Utc::now().to_rfc3339(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
-                },
-            );
-            return;
-        }
         if !self.continues("progress") {
             return;
         }
@@ -557,28 +492,6 @@ impl TaskHostOwner {
 
     /// Iced's `finish_delegation`. A run stopped by shutdown records nothing.
     fn finish_run(&mut self, id: &str, outcome: Outcome, cx: &mut Context<Self>) {
-        if !self.task_store_ready(cx) {
-            let id = id.to_owned();
-            let persist_id = id.clone();
-            let persist_outcome = outcome.clone();
-            let owned = self.own_delegations.contains_key(&id);
-            self.defer_task_store_with_persistence(
-                cx,
-                move |owner, cx| owner.finish_run(&id, outcome, cx),
-                move |store| {
-                    if owned {
-                        save_run_outcome(
-                            store,
-                            &persist_id,
-                            persist_outcome,
-                            &chrono::Utc::now().to_rfc3339(),
-                        )?;
-                    }
-                    Ok(())
-                },
-            );
-            return;
-        }
         self.runs.remove(id);
         if !self.continues("finish") {
             return;
@@ -605,17 +518,53 @@ impl TaskHostOwner {
             return;
         }
         let now = chrono::Utc::now().to_rfc3339();
-        let finished = self
-            .host
-            .store()
-            .as_ref()
-            .and_then(|store| store.delegation(id))
-            .filter(|delegation| delegation.status.is_active())
-            .map(|delegation| (delegation.parent.session_uid.clone(), delegation.kind));
-        let saved = self
-            .writable_store()
-            .and_then(|store| save_run_outcome(store, id, outcome, &now));
-        let completed = saved.as_ref().is_ok_and(|completed| *completed);
+        let mut finished = None;
+        let mut completed = false;
+        let saved = self.writable_store().and_then(|store| {
+            let delegation = store
+                .delegation(id)
+                .ok_or_else(|| format!("delegation {id} is not in the store"))?;
+            if !delegation.status.is_active() {
+                eprintln!(
+                    "[delegation] {id} finished after it was {}; the result is dropped",
+                    delegation.status.label()
+                );
+                return Ok(());
+            }
+            let minutes = delegation.options.time_limit_minutes.unwrap_or_default();
+            let kind = delegation.kind;
+            let parent = delegation.parent.session_uid.clone();
+            finished = Some((parent, kind));
+            let checkout = delegation.run_checkout().to_path_buf();
+            let failed = |store: &mut TaskStore, message: String| {
+                eprintln!("[delegation] {id} failed: {message}");
+                store
+                    .set_delegation_status(id, DelegationStatus::Failed { message }, &now)
+                    .map_err(|error| error.to_string())
+            };
+            match outcome {
+                Ok(outcome) => match store.complete_delegation(id, outcome.result, &now) {
+                    Ok(()) => {
+                        completed = true;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        failed(store, format!("could not store the Codex result: {error}"))
+                    }
+                },
+                Err(RunFailure::TimeLimit) => {
+                    let message = gitterm_core::delegations::time_limit_message(
+                        minutes,
+                        Some(&checkout),
+                        false,
+                    );
+                    store
+                        .stop_delegation_at_time_limit(id, message, &now)
+                        .map_err(|error| error.to_string())
+                }
+                Err(RunFailure::Failed(message)) => failed(store, message),
+            }
+        });
         if let Err(error) = saved {
             eprintln!("[delegation] {id}: {error}");
         }
@@ -935,49 +884,4 @@ pub(super) fn work_tree(checkout: &Path, ceiling: &Path) -> Result<PathBuf, Stri
     let path = String::from_utf8(output.stdout)
         .map_err(|_| format!("delegation checkout {} is not UTF-8", checkout.display()))?;
     Ok(PathBuf::from(path.trim_end_matches('\n')))
-}
-
-/// Core persistence shared by the foreground completion and the quit drain.
-fn save_run_outcome(
-    store: &mut TaskStore,
-    id: &str,
-    outcome: Outcome,
-    now: &str,
-) -> Result<bool, String> {
-    let delegation = store
-        .delegation(id)
-        .ok_or_else(|| format!("delegation {id} is not in the store"))?;
-    if !delegation.status.is_active() {
-        eprintln!(
-            "[delegation] {id} finished after it was {}; the result is dropped",
-            delegation.status.label()
-        );
-        return Ok(false);
-    }
-    let minutes = delegation.options.time_limit_minutes.unwrap_or_default();
-    let checkout = delegation.run_checkout().to_path_buf();
-    let failed = |store: &mut TaskStore, message: String| {
-        eprintln!("[delegation] {id} failed: {message}");
-        store
-            .set_delegation_status(id, DelegationStatus::Failed { message }, now)
-            .map_err(|error| error.to_string())
-    };
-    let completed = match outcome {
-        Ok(outcome) => match store.complete_delegation(id, outcome.result, now) {
-            Ok(()) => Ok(true),
-            Err(error) => {
-                failed(store, format!("could not store the Codex result: {error}")).map(|_| false)
-            }
-        },
-        Err(RunFailure::TimeLimit) => {
-            let message =
-                gitterm_core::delegations::time_limit_message(minutes, Some(&checkout), false);
-            store
-                .stop_delegation_at_time_limit(id, message, now)
-                .map(|_| false)
-                .map_err(|error| error.to_string())
-        }
-        Err(RunFailure::Failed(message)) => failed(store, message).map(|_| false),
-    }?;
-    Ok(completed)
 }

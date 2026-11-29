@@ -452,14 +452,6 @@ fn tru274_w2_row74_tick_acknowledges_only_task_in_view(cx: &mut TestAppContext) 
         });
         vcx.executor().advance_clock(Duration::from_millis(200));
         vcx.run_until_parked();
-        wait_until(vcx, |_| {
-            !TaskStore::load(fixture.source())
-                .unwrap()
-                .get("front")
-                .unwrap()
-                .attention
-                .unread
-        });
         let saved = TaskStore::load(fixture.source()).unwrap();
         assert!(!saved.get("front").unwrap().attention.unread, "{reason}");
         assert!(saved.get("background").unwrap().attention.unread);
@@ -533,15 +525,6 @@ fn tru274_w2_row76_index_load_links_task_conversations(cx: &mut TestAppContext) 
     let sidebar = cx.new(|_| crate::work_sidebar::task_host_index_fixture::seed(data));
     sidebar.update(cx, |s, cx| s.load(true, cx));
     wait_until(cx, |cx| sidebar.read_with(cx, |s, _| s.has_loaded()));
-    wait_until(cx, |_| {
-        TaskStore::load(fixture.source())
-            .unwrap()
-            .get("linked")
-            .unwrap()
-            .sessions
-            .len()
-            == 3
-    });
     let linked = TaskStore::load(fixture.source())
         .unwrap()
         .get("linked")
@@ -730,9 +713,9 @@ fn tru274_f1_task_only_overview_acknowledges_and_launches_preset(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn tru274_f2_ui_enqueues_ordered_task_writes_with_identical_bytes(cx: &mut TestAppContext) {
+fn tru274_sync_index_and_poll_writes_match_core_bytes_and_reload(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_f2_ui_enqueues_ordered_task_writes_with_identical_bytes") {
+    if child("tru274_sync_index_and_poll_writes_match_core_bytes_and_reload") {
         return;
     }
     cx.background_executor.allow_parking();
@@ -743,108 +726,14 @@ fn tru274_f2_ui_enqueues_ordered_task_writes_with_identical_bytes(cx: &mut TestA
     let (host, _) = start(&fixture, cx);
     cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
     let before = std::fs::read(fixture.source()).unwrap();
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention("placeholder-task", cx);
-        assert_eq!(
-            std::fs::read(fixture.source()).unwrap(),
-            before,
-            "poll acknowledgement must only enqueue on the UI thread"
-        );
-    });
-    let entry = placeholder_task_history_entry(&git.worktree);
-    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
-    assert_eq!(
-        std::fs::read(fixture.source()).unwrap(),
-        before,
-        "index linking must only enqueue on the UI thread"
-    );
-    drop(held);
-    wait_until(cx, |cx| {
-        host.read_with(cx, |h, _| {
-            h.host()
-                .store()
-                .as_ref()
-                .unwrap()
-                .get("placeholder-task")
-                .unwrap()
-                .sessions
-                .len()
-                == 1
-        })
-    });
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get("placeholder-task").unwrap();
-    assert!(
-        !task.attention.unread,
-        "queued index write must retain the earlier acknowledgement"
-    );
     let reference_path = fixture._dir.path().join("reference.json");
     std::fs::write(&reference_path, &before).unwrap();
     let mut reference = TaskStore::load(&reference_path).unwrap();
-    reference
-        .acknowledge_attention("placeholder-task", &task.updated_at)
-        .unwrap();
-    let mut expected = reference.get("placeholder-task").unwrap().clone();
-    expected.sessions.push(req(json!({
-        "task_session_id":"chat-codex-placeholder-chat", "label":"Placeholder title",
-        "harness":{"kind":{"kind":"terminal_preset","preset_name":"Codex"}},
-        "conversation":{"backend":"codex","session_id":"placeholder-chat"},
-        "objective_delivery":"unknown", "created_at":task.updated_at,"updated_at":task.updated_at
-    })));
-    expected.updated_at = task.updated_at.clone();
-    reference.replace_many(vec![expected]).unwrap();
-    assert_eq!(
-        std::fs::read(fixture.source()).unwrap(),
-        std::fs::read(&reference_path).unwrap()
-    );
-    let mut next_entry = entry.clone();
-    next_entry.id = "placeholder-next".into();
-    cx.update(|cx| crate::task_host::chat_index_loaded(&[next_entry], cx));
-    let job = host.update(cx, |h, cx| {
-        h.execute_panel_action(
-            gitterm_core::task_commands::TaskMutationAction::ArchiveTask {
-                task_id: "placeholder-task".into(),
-            },
-            cx,
-        )
-        .unwrap()
-    });
-    let (send, receive) = std::sync::mpsc::channel();
-    cx.spawn(async move |_| {
-        _ = send.send(job.await);
-    })
-    .detach();
-    pump_until(cx, &receive).unwrap();
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get("placeholder-task").unwrap();
-    assert_eq!(task.lifecycle, TaskLifecycle::Archived);
-    assert_eq!(
-        task.sessions.len(),
-        2,
-        "completion must include prior queued saves"
-    );
-    settle(cx);
-    assert_eq!(
-        TaskStore::load(fixture.source())
-            .unwrap()
-            .get("placeholder-task")
-            .unwrap()
-            .lifecycle,
-        TaskLifecycle::Archived,
-        "late receipts must not undo a synchronous save"
-    );
-    host.update(cx, |h, cx| h.quit(cx));
-}
-
-fn placeholder_task_history_entry(cwd: &Path) -> gitterm_core::chats::ChatIndexEntry {
-    gitterm_core::chats::ChatIndexEntry {
+    let entry = gitterm_core::chats::ChatIndexEntry {
         id: "placeholder-chat".into(),
         backend: gitterm_core::chats::ChatBackend::Codex,
-        path: cwd.join("placeholder.jsonl"),
-        cwd: cwd.to_path_buf(),
+        path: git.worktree.join("placeholder.jsonl"),
+        cwd: git.worktree.clone(),
         repo_root: None,
         is_worktree: true,
         branch: None,
@@ -855,627 +744,45 @@ fn placeholder_task_history_entry(cwd: &Path) -> gitterm_core::chats::ChatIndexE
         dead_cwd: false,
         root_id: None,
         facts: None,
-    }
-}
+    };
 
-#[gpui::test]
-fn tru274_f2_background_save_failure_and_shutdown_keep_store_contract(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_f2_background_save_failure_and_shutdown_keep_store_contract") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
-    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
-    fixture.write_iced(vec![task], vec![]);
-    let (host, _) = start(&fixture, cx);
-    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
-    let before = std::fs::read(fixture.source()).unwrap();
-    live_set_mode(&fixture.iced, 0o500);
-    host.update(cx, |h, cx| {
-        h.acknowledge_task_attention("placeholder-task", cx)
-    });
-    wait_until(cx, |cx| {
-        host.read_with(cx, |h, _| h.test_task_save_failed())
-    });
-    // The failed receipt never publishes a candidate that did not reach disk.
-    let unread = host.update(cx, |h, _| {
-        h.host()
-            .store()
-            .as_ref()
-            .unwrap()
-            .get("placeholder-task")
-            .unwrap()
-            .attention
-            .unread
-    });
-    live_set_mode(&fixture.iced, 0o700);
-    assert!(unread);
-    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    host.update(cx, |h, _| h.task_save_gate = Some(gate.clone()));
-    host.update(cx, |h, cx| {
-        h.acknowledge_task_attention("placeholder-task", cx)
-    });
-    let (commands, mut receiver) = gitterm_core::task_commands::runtime::command_channel();
-    let pending = commands
-        .enqueue(
-            TaskControlOperation::Get(req(json!({"task_id":"placeholder-task"}))),
-            None,
-        )
-        .unwrap();
-    host.update(cx, |h, cx| h.test_execute(receiver.try_recv().unwrap(), cx));
-    cx.update(|cx| {
-        crate::task_host::chat_index_loaded(&[placeholder_task_history_entry(&git.worktree)], cx)
-    });
-    drop(held);
-    // No UI completion runs between enqueue and quit. The runtime drain must
-    // finish both writes before releasing the lease, without a GPUI callback.
-    host.update(cx, |h, cx| h.quit(cx));
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get("placeholder-task").unwrap();
-    assert!(!task.attention.unread);
-    assert_eq!(task.sessions.len(), 1);
-    let result = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(pending);
-    assert!(result.is_err(), "quit must resolve the queued MCP read");
-}
-
-#[gpui::test]
-fn tru274_f1_store_busy_ui_paths_return_without_waiting(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_f1_store_busy_ui_paths_return_without_waiting") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
-    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
-    fixture.write_iced(vec![task], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let (entered, ready) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let worker_gate = gate.clone();
-    let worker = std::thread::spawn(move || {
-        let _held = worker_gate.lock().unwrap();
-        entered.send(()).unwrap();
-        // Bound the baseline reproduction too: a blocked UI path fails its
-        // assertion instead of hanging the test process on this fake save.
-        _ = released.recv_timeout(Duration::from_millis(500));
-    });
-    ready.recv_timeout(Duration::from_secs(2)).unwrap();
-    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
-    let (commands, mut receiver) = gitterm_core::task_commands::runtime::command_channel();
-    let pending = commands
-        .enqueue(
-            TaskControlOperation::Get(req(json!({"task_id":"placeholder-task"}))),
-            None,
-        )
-        .unwrap();
-    let before = std::fs::read(fixture.source()).unwrap();
-    let began = Instant::now();
-    let job = host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate);
-        h.acknowledge_task_attention("placeholder-task", cx);
-        h.deliver_results(cx);
-        h.live_worker_tick(cx);
-        h.execute_panel_action(
-            gitterm_core::task_commands::TaskMutationAction::ArchiveTask {
-                task_id: "placeholder-task".into(),
-            },
-            cx,
-        )
-        .unwrap()
-    });
-    host.update(cx, |h, cx| h.test_execute(receiver.try_recv().unwrap(), cx));
-    cx.update(|cx| {
-        crate::task_host::chat_index_loaded(&[placeholder_task_history_entry(&git.worktree)], cx)
-    });
-    let elapsed = began.elapsed();
-    let bytes_while_busy = std::fs::read(fixture.source()).unwrap();
-    _ = release.send(());
-    worker.join().unwrap();
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "UI waited for FIFO: {elapsed:?}"
-    );
-    assert_eq!(bytes_while_busy, before, "mutation ran ahead of its save");
-    let (send, receive) = std::sync::mpsc::channel();
-    cx.spawn(async move |_| {
-        _ = send.send(job.await);
-    })
-    .detach();
-    pump_until(cx, &receive).unwrap();
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        _ = send.send(runtime.block_on(pending));
-    });
-    let read = pump_until(cx, &receive).unwrap();
-    assert_eq!(
-        read["lifecycle"], "archived",
-        "read overtook the UI mutation"
-    );
-    assert_eq!(
-        read["sessions"].as_array().unwrap().len(),
-        0,
-        "later index save overtook the read's FIFO position"
-    );
-    wait_until(cx, |cx| {
-        host.read_with(cx, |h, _| {
-            h.host()
-                .store()
-                .as_ref()
-                .unwrap()
-                .get("placeholder-task")
-                .unwrap()
-                .sessions
-                .len()
-                == 1
-        })
-    });
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get("placeholder-task").unwrap();
-    assert!(!task.attention.unread);
-    assert_eq!(task.lifecycle, TaskLifecycle::Archived);
-    host.update(cx, |h, cx| h.quit(cx));
-}
-
-#[gpui::test]
-fn tru274_f2_read_after_save_before_callback_sees_published_task(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_f2_read_after_save_before_callback_sees_published_task") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
-    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
-    fixture.write_iced(vec![task], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let (commands, mut receiver) = gitterm_core::task_commands::runtime::command_channel();
-    let pending = commands
-        .enqueue(
-            TaskControlOperation::Get(req(json!({"task_id":"placeholder-task"}))),
-            None,
-        )
-        .unwrap();
-    host.update(cx, |h, cx| {
-        h.acknowledge_task_attention("placeholder-task", cx);
-        // Stay in this single GPUI callback until the worker has completed.
-        // No save-completion callback can publish the host snapshot here.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !h.test_task_saves_finished() {
-            assert!(Instant::now() < deadline, "fake save did not finish");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            !TaskStore::load(fixture.source())
-                .unwrap()
-                .get("placeholder-task")
-                .unwrap()
-                .attention
-                .unread
-        );
-        assert!(
-            h.host()
-                .store()
-                .as_ref()
-                .unwrap()
-                .get("placeholder-task")
-                .unwrap()
-                .attention
-                .unread,
-            "test must enter the save/callback gap"
-        );
-        h.test_execute(receiver.try_recv().unwrap(), cx);
-    });
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        _ = send.send(runtime.block_on(pending));
-    });
-    let task = pump_until(cx, &receive).unwrap();
-    assert_eq!(
-        task["attention"]["unread"], false,
-        "MCP read captured the store from before an already completed save"
-    );
-    host.update(cx, |h, cx| h.quit(cx));
-}
-
-#[gpui::test]
-fn tru274_round3_f1_ready_turn_does_not_reenter_shell_update(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_round3_f1_ready_turn_does_not_reenter_shell_update") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    fixture.write_iced(vec![task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree)], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
-    vcx.run_until_parked();
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    let called = std::rc::Rc::new(std::cell::Cell::new(false));
-    host.update(vcx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention("placeholder-task", cx);
-        let shell = shell.clone();
-        let called = called.clone();
-        // The same cross-entity update as the adoption continuation in git_view.
-        h.with_task_store(cx, move |_, cx| {
-            shell.update(cx, |_, _| called.set(true));
-            Ok(())
-        }).detach();
-    });
-    drop(held);
-    // Keep foreground completion callbacks parked. Ingress from a real Shell
-    // update must never execute the queued cross-entity continuation inline.
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        shell.update(vcx, |_, cx| {
-            host.update(cx, |h, cx| { h.task_store_ready(cx); });
-        });
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    wait_until(vcx, |_| called.get());
-    host.update(vcx, |h, cx| h.quit(cx));
-}
-
-#[gpui::test]
-fn tru274_round3_f2_accepted_archive_survives_immediate_quit(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_round3_f2_accepted_archive_survives_immediate_quit") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    fixture.write_iced(vec![task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree)], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    let job = host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention("placeholder-task", cx);
-        h.execute_panel_action(gitterm_core::task_commands::TaskMutationAction::ArchiveTask {
-            task_id: "placeholder-task".into(),
-        }, cx).unwrap()
-    });
-    drop(held);
-    // No foreground completion callback runs before shutdown.
-    host.update(cx, |h, cx| h.quit(cx));
-    assert_eq!(TaskStore::load(fixture.source()).unwrap().get("placeholder-task").unwrap().lifecycle,
-        TaskLifecycle::Archived, "accepted archive was discarded at quit");
-    let (send, receive) = std::sync::mpsc::channel();
-    cx.spawn(async move |_| { _ = send.send(job.await); }).detach();
-    pump_until(cx, &receive).unwrap();
-}
-
-#[gpui::test]
-fn tru274_round3_f2_completed_preparation_and_run_survive_quit(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_round3_f2_completed_preparation_and_run_survive_quit") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    let run = req(json!({
-        "delegation_id":"placeholder-run", "kind":"consult",
-        "parent":{"session_uid":"placeholder-parent", "workspace":"Placeholder", "cwd":git.repo},
-        "child":{"runner":"codex_consult"}, "brief":"Placeholder brief",
-        "status":{"state":"running"}, "created_at":"2026-11-20T12:00:00Z",
-        "updated_at":"2026-11-20T12:00:00Z"
-    }));
-    fixture.write_iced(vec![], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    let id = host.update(cx, |h, cx| {
-        h.host_mut().store_mut().as_mut().unwrap().insert_delegation(run).unwrap();
-        h.task_save_gate = Some(gate.clone());
-        let id = h.test_prepared_behind_save(&git.repo, cx);
-        h.test_finish_behind_save("placeholder-run", &git.repo, cx);
-        id
-    });
-    drop(held);
-    host.update(cx, |h, cx| h.quit(cx));
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    assert_eq!(saved.get(&id).unwrap().lifecycle, TaskLifecycle::Ready,
-        "completed preparation was lost with its UI callback");
-    assert!(matches!(saved.delegation("placeholder-run").unwrap().status,
-        gitterm_core::tasks::DelegationStatus::Failed { ref message } if message == "Placeholder run result"),
-        "completed run was lost with its UI callback");
-}
-
-#[gpui::test]
-fn tru274_failed_index_save_retries_without_another_index_event(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_failed_index_save_retries_without_another_index_event") { return; }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    fixture.write_iced(vec![task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree)], vec![]);
-    let (host, _) = start(&fixture, cx);
-    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
-    let before = std::fs::read(fixture.source()).unwrap();
-    live_set_mode(&fixture.iced, 0o500);
-    cx.update(|cx| crate::task_host::chat_index_loaded(&[placeholder_task_history_entry(&git.worktree)], cx));
-    wait_until(cx, |cx| host.read_with(cx, |h, _| h.test_task_save_failed()));
-    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
-    assert!(host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get("placeholder-task").unwrap().sessions.is_empty()));
-    live_set_mode(&fixture.iced, 0o700);
-    wait_until(cx, |cx| host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get("placeholder-task").unwrap().sessions.len() == 1));
-    host.update(cx, |h, cx| h.quit(cx));
-}
-
-#[gpui::test]
-fn tru274_round3_f2_closed_session_survives_quit(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_round3_f2_closed_session_survives_quit") { return; }
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, sender) = start(&fixture, cx);
-    fake.prepare_recorder(&host, cx);
-    let created = create(cx, &sender, &git.repo);
-    let id = created["task_id"].as_str().unwrap();
-    let launched = launch_live(cx, &sender, id, "Codex").unwrap();
-    let session = launched["session_id"].as_str().unwrap();
-    wait_until(cx, |_| fake.file("ready", 1).exists());
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention(id, cx);
-        h.session_closed(session, cx);
-    });
-    drop(held);
-    host.update(cx, |h, cx| h.quit(cx));
-    assert_eq!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().lifecycle, TaskLifecycle::Stopped);
-}
-
-#[gpui::test]
-fn tru274_shutdown_finishes_persistent_background_write_failure(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_shutdown_finishes_persistent_background_write_failure") { return; }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
-    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
-    fixture.write_iced(vec![task], vec![]);
-    let (host, _) = start(&fixture, cx);
-    let before = std::fs::read(fixture.source()).unwrap();
     live_set_mode(&fixture.iced, 0o500);
     host.update(cx, |h, cx| h.acknowledge_task_attention("placeholder-task", cx));
-    wait_until(cx, |cx| host.read_with(cx, |h, _| h.test_task_save_failed()));
-    let began = Instant::now();
-    host.update(cx, |h, cx| h.quit(cx));
+    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
     live_set_mode(&fixture.iced, 0o700);
-    assert!(began.elapsed() < Duration::from_secs(5));
     assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
-    let _released = HostLock::acquire(&fixture.iced).expect("failed retry retained the root lease after quit");
-}
-
-#[gpui::test]
-fn tru274_drain_orders_input_before_sibling_close(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_orders_input_before_sibling_close") { return; }
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, sender) = start(&fixture, cx);
-    fake.prepare_recorder(&host, cx);
-    let created = create(cx, &sender, &git.repo);
-    let id = created["task_id"].as_str().unwrap();
-    let first = launch_live(cx, &sender, id, "Codex").unwrap();
-    wait_until(cx, |_| fake.file("ready", 1).exists());
-    let second = host.update(cx, |h, cx| h.launch_from_ui(id, Some(1), cx)).unwrap();
-    wait_until(cx, |_| fake.file("ready", 2).exists());
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention(id, cx);
-        h.test_input_then_close(first["session_id"].as_str().unwrap(), second["session_id"].as_str().unwrap(), cx);
+    host.read_with(cx, |h, _| {
+        assert_eq!(h.host().store().as_ref().unwrap().tasks(), reference.tasks());
+        assert!(h.notice.as_ref().unwrap().contains("atomically write"));
     });
-    drop(held);
-    host.update(cx, |h, cx| h.quit(cx));
-    assert_eq!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().lifecycle, TaskLifecycle::Running,
-        "later close used the live state from before the queued input");
-}
 
-#[gpui::test]
-fn tru274_drain_dismissal_preserves_queued_worker_lifecycle(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_dismissal_preserves_queued_worker_lifecycle") { return; }
-    let d = LiveDelivery::new(cx);
-    let mut delegation = worker_delegation("placeholder-queued-delegation", "placeholder-queued-task", "unused");
-    delegation.parent.session_uid = d.parent.clone();
-    delegation.parent.chat_session_id = Some("placeholder-chat".into());
-    delegation.parent.cwd = d.git.repo.clone();
-    delegation.status = DelegationStatus::Requested;
-    if let gitterm_core::tasks::DelegationChild::TaskSession { task_session_id, .. } = &mut delegation.child { *task_session_id = None; }
-    d.owner.update(cx, |h, _| {
-        h.pause_live_worker_tick();
-        h.host_mut().store_mut().as_mut().unwrap().insert(task_at("placeholder-queued-task", TaskLifecycle::Queued, &d.git.worktree)).unwrap();
-        h.host_mut().store_mut().as_mut().unwrap().insert_delegation(delegation).unwrap();
-        h.host_mut().restore_launch_queue(vec![gitterm_core::task_host::QueuedTaskLaunch {
-            task_id: "placeholder-queued-task".into(), preset_idx: Some(0),
-            origin: gitterm_core::task_commands::TaskLaunchOrigin::Agent, user_model_choice: false,
-        }]);
-    });
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    d.owner.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention("worker", cx);
-        h.card_action(d.tab, CardAction::Dismiss(gitterm_gpui_chat::interactions::DismissRequest {
-            id: "placeholder-queued-delegation".into(), label: "Cancel".into(), active: true,
-        }), cx);
-    });
-    drop(held);
-    d.owner.update(cx, |h, cx| h.quit(cx));
-    let saved = TaskStore::load(d.fixture.source()).unwrap();
-    assert_eq!(saved.get("placeholder-queued-task").unwrap().lifecycle, TaskLifecycle::Stopped);
-    let delegation = saved.delegation("placeholder-queued-delegation").unwrap();
-    assert_eq!(delegation.status, DelegationStatus::Cancelled);
-    assert!(delegation.dismissed_at.is_some());
-}
+    // The poll's acknowledgement entry point must save before returning.
+    host.update(cx, |h, cx| h.acknowledge_task_attention("placeholder-task", cx));
+    let acknowledged = TaskStore::load(fixture.source()).unwrap();
+    let task = acknowledged.get("placeholder-task").unwrap();
+    assert!(!task.attention.unread);
+    assert!(task.attention.reason.is_none());
+    reference.acknowledge_attention("placeholder-task", &task.updated_at).unwrap();
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), std::fs::read(&reference_path).unwrap());
 
-fn check_worker_drain_authority(cx: &mut TestAppContext, change_caller: bool, redirect: bool) {
-    cx.background_executor.allow_parking();
-    let _fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    let (_chats, caller) = open_live_caller(&fixture, &git, cx);
-    let (host, _) = start(&fixture, cx);
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    let (id, path) = host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.test_bound_preparation_behind_save(&caller, &git.repo, false, cx)
-    });
-    if change_caller {
-        cx.update(|cx| cx.global_mut::<crate::work_sidebar::IcedWorkSource>().workspaces[0].name = "Placeholder changed workspace".into());
-    }
-    if redirect {
-        std::fs::write(path.join(".git"), format!("gitdir: {}\n", git.outside.join(".git").display())).unwrap();
-    }
-    drop(held);
-    host.update(cx, |h, cx| h.quit(cx));
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get(&id).unwrap();
-    assert_eq!(task.lifecycle, if change_caller || redirect { TaskLifecycle::Preparing } else { TaskLifecycle::Ready });
-    assert!(task.sessions.is_empty(), "quit must persist preparation without launching a worker");
-}
-
-#[gpui::test]
-fn tru274_drain_keeps_valid_bound_worker_preparation(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_keeps_valid_bound_worker_preparation") { return; }
-    check_worker_drain_authority(cx, false, false);
-}
-
-#[gpui::test]
-fn tru274_drain_refuses_changed_worker_caller(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_refuses_changed_worker_caller") { return; }
-    check_worker_drain_authority(cx, true, false);
-}
-
-#[gpui::test]
-fn tru274_drain_refuses_redirected_worker_checkout(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_refuses_redirected_worker_checkout") { return; }
-    check_worker_drain_authority(cx, false, true);
-}
-
-fn check_ordinary_terminal_worker_completion(cx: &mut TestAppContext, quit_before_callback: bool) {
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, _) = start(&fixture, cx);
-    fake.prepare_recorder(&host, cx);
-    let uid = "placeholder-ordinary-terminal";
-    host.update(cx, |h, _| {
-        h.claude_mcp_servers(uid);
-        h.terminal_callers.push(gitterm_core::delegation_state::Caller {
-            target: gitterm_core::session::Target { tab_id: 1, session_uid: uid.into(), task_id: None, task_session_id: None },
-            tab: gitterm_core::delegations::CallerTab {
-                session_uid: uid.into(), chat_session_id: None, workspace: "FX".into(),
-                cwd: git.repo.clone(), remote: false, home: git.root.clone(), repos: vec![git.repo.clone()],
-            }, workspace_uid: crate::layout::stable_path_hash(&git.root), local_root: Some(git.root.clone()),
-        });
-    });
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    let (id, _) = host.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.test_bound_preparation_behind_save(uid, &git.repo, false, cx)
-    });
-    drop(held);
-    if !quit_before_callback {
-        wait_until(cx, |_| fake.file("ready", 1).exists());
-        assert_eq!(stored_task(&host, &id, cx).sessions.len(), 1);
-    }
-    host.update(cx, |h, cx| h.quit(cx));
-    let saved = TaskStore::load(fixture.source()).unwrap();
-    let task = saved.get(&id).unwrap();
-    assert_eq!(task.lifecycle, if quit_before_callback { TaskLifecycle::Ready } else { TaskLifecycle::Running });
-}
-
-#[gpui::test]
-fn tru274_ordinary_terminal_worker_completion_retains_caller(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_ordinary_terminal_worker_completion_retains_caller") { return; }
-    check_ordinary_terminal_worker_completion(cx, false);
-}
-
-#[gpui::test]
-fn tru274_ordinary_terminal_worker_preparation_survives_quit(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_ordinary_terminal_worker_preparation_survives_quit") { return; }
-    check_ordinary_terminal_worker_completion(cx, true);
-}
-
-#[gpui::test]
-fn tru274_fixture_preparation_failure_settles_without_destination(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_fixture_preparation_failure_settles_without_destination") { return; }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    let (_chats, caller) = open_live_caller(&fixture, &git, cx);
-    let (host, _) = git.start(&fixture, cx);
-    let (id, path) = host.update(cx, |h, cx| h.test_bound_preparation_behind_save(&caller, &git.repo, true, cx));
-    assert!(!path.exists());
-    let task = stored_task(&host, &id, cx);
-    assert_eq!(task.lifecycle, TaskLifecycle::Failed);
-    assert_eq!(task.last_error.as_deref(), Some("Placeholder preparation failed"));
-    host.update(cx, |h, cx| h.quit(cx));
-}
-
-#[gpui::test]
-fn tru274_drain_retries_accepted_delivery_receipt_after_noop_save(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_drain_retries_accepted_delivery_receipt_after_noop_save") { return; }
-    let d = LiveDelivery::new(cx);
-    d.result("placeholder-receipt", cx);
-    let before = std::fs::read(d.fixture.source()).unwrap();
-    let root = d.fixture.iced.clone();
-    let sent = d.sent.clone();
-    d.owner.update(cx, |h, _| h.submit_hook = Some(Box::new(move |submission| {
-        sent.borrow_mut().push(submission.clone());
-        live_set_mode(&root, 0o500);
-        Some(true)
+    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
+    let linked = TaskStore::load(fixture.source()).unwrap();
+    let task = linked.get("placeholder-task").unwrap();
+    assert!(!task.attention.unread);
+    assert_eq!(task.sessions.len(), 1);
+    let mut expected = reference.get("placeholder-task").unwrap().clone();
+    expected.sessions.push(req(json!({
+        "task_session_id":"chat-codex-placeholder-chat", "label":"Placeholder title",
+        "harness":{"kind":{"kind":"terminal_preset","preset_name":"Codex"}},
+        "conversation":{"backend":"codex","session_id":"placeholder-chat"},
+        "objective_delivery":"unknown", "created_at":task.updated_at,"updated_at":task.updated_at
     })));
-    d.tick(cx);
-    live_set_mode(&d.fixture.iced, 0o700);
-    assert_eq!(std::fs::read(d.fixture.source()).unwrap(), before);
-    assert!(d.record("placeholder-receipt", cx).is_delivered());
-    let gate = Arc::new(std::sync::Mutex::new(()));
-    let held = gate.lock().unwrap();
-    d.owner.update(cx, |h, cx| {
-        h.task_save_gate = Some(gate.clone());
-        h.acknowledge_task_attention("placeholder-missing-task", cx);
+    expected.updated_at = task.updated_at.clone();
+    reference.replace_many(vec![expected]).unwrap();
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), std::fs::read(&reference_path).unwrap());
+    host.read_with(cx, |h, _| {
+        assert_eq!(h.host().store().as_ref().unwrap().tasks(), linked.tasks());
     });
-    drop(held);
-    d.owner.update(cx, |h, cx| h.quit(cx));
-    assert!(TaskStore::load(d.fixture.source()).unwrap().delegation("placeholder-receipt").unwrap().is_delivered());
-    assert_eq!(d.sent.borrow().len(), 1);
+    host.update(cx, |h, cx| h.quit(cx));
+    assert_eq!(TaskStore::load(fixture.source()).unwrap().tasks(), reference.tasks());
 }

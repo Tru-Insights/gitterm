@@ -65,21 +65,6 @@ impl TaskHostOwner {
         task_id: String,
         cx: &mut Context<Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
-        if !self.task_store_ready(cx) {
-            let ready = self.with_task_store(cx, move |owner, cx| {
-                owner.create_from_panel(input, task_id, cx)
-            });
-            let (send, receive) = tokio::sync::oneshot::channel();
-            cx.spawn(async move |_, _| {
-                let result = match ready.await {
-                    Ok(receive) => receive.await.unwrap_or_else(|_| Err(SHUT_DOWN.into())),
-                    Err(error) => Err(error),
-                };
-                _ = send.send(result);
-            })
-            .detach();
-            return Ok(receive);
-        }
         let action = TaskMutationAction::PrepareTask(input.clone());
         self.panel_authorize(&action)?;
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -89,72 +74,6 @@ impl TaskHostOwner {
         pending.request.task_id = task_id;
         self.resolve_create(pending, cx);
         Ok(receive)
-    }
-
-    /// Archive is a persistence command, so accept it into the runtime FIFO
-    /// directly. A pending UI reducer must not be its only owner at quit.
-    pub(crate) fn archive_from_panel(
-        &mut self,
-        task_id: String,
-        cx: &mut Context<Self>,
-    ) -> Result<Task<Result<(), String>>, String> {
-        self.panel_authorize(&TaskMutationAction::ArchiveTask {
-            task_id: task_id.clone(),
-        })?;
-        Ok(self.save_task_store(
-            "archive task",
-            move |store| {
-                // archive performs the same transition validation as Close.
-                store
-                    .archive(&task_id, &chrono::Utc::now().to_rfc3339())
-                    .map_err(|e| e.to_string())
-            },
-            cx,
-        ))
-    }
-
-    pub(crate) fn archive_batch_from_panel(
-        &mut self,
-        location: crate::task_panel::Location,
-        failed: bool,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<String>, String>> {
-        let services = self.host.services().clone();
-        self.save_task_store(
-            "archive task batch",
-            move |store| {
-                let ids = store
-                    .tasks()
-                    .iter()
-                    .filter(|task| {
-                        crate::task_panel::in_workspace(task, &location)
-                            && if failed {
-                                task.lifecycle == TaskLifecycle::Failed
-                            } else {
-                                !task.lifecycle.is_active()
-                                    && task.lifecycle != TaskLifecycle::Archived
-                                    && store.task_worktree_missing(&task.task_id)
-                            }
-                    })
-                    .map(|task| task.task_id.clone())
-                    .collect::<Vec<_>>();
-                for id in &ids {
-                    services
-                        .task_action(
-                            &TaskMutationAction::ArchiveTask {
-                                task_id: id.clone(),
-                            },
-                            None,
-                        )
-                        .map_err(|e| e.notice().to_string())?;
-                    store
-                        .archive(id, &chrono::Utc::now().to_rfc3339())
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(ids)
-            },
-            cx,
-        )
     }
 
     pub(crate) fn owns_fixture_terminal(&self, target: &session::Target) -> bool {
@@ -201,52 +120,6 @@ impl TaskHostOwner {
         action: TaskMutationAction,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
-        if self.is_live()
-            && !self.task_store_ready(cx)
-            && let TaskMutationAction::ArchiveTask { task_id } = &action
-        {
-            self.panel_authorize(&action)?;
-            let task_id = task_id.clone();
-            let now = chrono::Utc::now().to_rfc3339();
-            return Ok(self.save_task_store(
-                "archive task",
-                move |store| store.archive(&task_id, &now).map_err(|e| e.to_string()),
-                cx,
-            ));
-        }
-        if !self.task_store_ready(cx) {
-            self.panel_authorize(&action)?;
-            let ready = self.with_task_host_persistence(
-                cx,
-                action,
-                |owner, action, cx| owner.execute_panel_action(action, cx),
-                |action, host, _| {
-                    if let TaskMutationAction::CancelQueue { task_id } = &action {
-                        host.launch_queue_mut().retain(|q| &q.task_id != task_id);
-                    }
-                    let store = host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
-                    let now = chrono::Utc::now().to_rfc3339();
-                    match action {
-                        TaskMutationAction::ArchiveTask { task_id } => {
-                            store.archive(&task_id, &now).map_err(|e| e.to_string())
-                        }
-                        TaskMutationAction::CancelQueue { task_id } => store
-                            .record_lifecycle_signal(&task_id, TaskLifecycle::Ready, None, &now)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string()),
-                        TaskMutationAction::ClearWorktree { task_id } => {
-                            save_removed_worktree(store, &task_id)
-                        }
-                        TaskMutationAction::ResumeConversation { task_id, session } => store
-                            .upsert_session(&task_id, *session, &now)
-                            .map_err(|e| e.to_string()),
-                        // External/UI effects have not started; quit cancels them.
-                        _ => Ok(()),
-                    }
-                },
-            );
-            return Ok(cx.spawn(async move |_, _| ready.await?.await));
-        }
         self.panel_authorize(&action)?;
         let now = chrono::Utc::now().to_rfc3339();
         match action {
@@ -294,13 +167,11 @@ impl TaskHostOwner {
                         gitterm_core::task_worktree::remove_task_worktree_blocking(&repository, &path, false).map_err(|e| e.to_string())?;
                         Ok::<_, String>(task_id)
                     }).await?;
-                    owner.update(cx, |owner, cx| owner.with_task_store_persistence(cx, result,
-                        |owner, task_id, cx| {
-                            let saved = owner.panel_worktree_removed(&task_id);
-                            cx.notify();
-                            saved.map_err(|e| format!("Worktree deleted, but the task record could not be updated: {e}"))
-                        }, |task_id, store| save_removed_worktree(store, &task_id)
-                    )).map_err(|e| e.to_string())?.await
+                    owner.update(cx, |owner, cx| {
+                        let saved = owner.panel_worktree_removed(&result);
+                        cx.notify();
+                        saved.map_err(|e| format!("Worktree deleted, but the task record could not be updated: {e}"))
+                    }).map_err(|e| e.to_string())?
                 }));
             }
             TaskMutationAction::Publish {
@@ -347,22 +218,32 @@ impl TaskHostOwner {
                         .and_then(|r| r);
                     owner
                         .update(cx, |owner, cx| {
-                            owner.with_task_store_persistence(
-                                cx,
-                                (task_id, result),
-                                |owner, (task_id, result), cx| {
-                                    owner.panel_publishing.remove(&task_id);
-                                    cx.notify();
-                                    let found = result?;
-                                    save_panel_delivery(owner.writable_store()?, &task_id, found)
-                                },
-                                |(task_id, result), store| {
-                                    save_panel_delivery(store, &task_id, result?)
-                                },
-                            )
+                            owner.panel_publishing.remove(&task_id);
+                            cx.notify();
+                            let found = result?;
+                            if let TaskMutationAction::PersistDelivery { delivery, .. } = owner
+                                .reduce(
+                                    TaskMutation::RecordDelivery {
+                                        task_id: task_id.clone(),
+                                        commit_sha: found.local_head,
+                                        pr_url: found.pull_request.as_ref().map(|p| p.url.clone()),
+                                        pr_number: found.pull_request.as_ref().map(|p| p.number),
+                                    },
+                                    &Default::default(),
+                                )?
+                            {
+                                owner
+                                    .writable_store()?
+                                    .record_delivery(
+                                        &task_id,
+                                        delivery,
+                                        &chrono::Utc::now().to_rfc3339(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
                         })
                         .map_err(|e| e.to_string())?
-                        .await
                 }));
             }
             TaskMutationAction::ResumeConversation { task_id, session } => {
@@ -439,7 +320,9 @@ impl TaskHostOwner {
             &Default::default(),
         )?;
         self.panel_authorize(&action)?;
-        save_removed_worktree(self.writable_store()?, task_id)
+        self.writable_store()?
+            .clear_worktree(task_id, &chrono::Utc::now().to_rfc3339())
+            .map_err(|e| e.to_string())
     }
 
     fn stop_panel_tabs(
@@ -459,36 +342,6 @@ impl TaskHostOwner {
                 Err("The shell closed before the task's tabs could be stopped".into())
             })
         })
-    }
-
-    pub(crate) fn complete_panel_stop(
-        &mut self,
-        task_id: String,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<(), String>> {
-        self.with_task_host_persistence(
-            cx,
-            task_id,
-            |owner, id, cx| owner.panel_stop_completed(&id, cx),
-            |id, host, facts| {
-                if !id.is_empty() {
-                    let store = host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
-                    if let Some((target, detail)) =
-                        facts.task_session_outcome(store, &id, Some((TaskLifecycle::Stopped, None)))
-                    {
-                        store
-                            .record_lifecycle_signal(
-                                &id,
-                                target,
-                                detail,
-                                &chrono::Utc::now().to_rfc3339(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-                Ok(())
-            },
-        )
     }
 
     pub(crate) fn panel_stop_completed(
@@ -574,38 +427,4 @@ impl TaskHostOwner {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()))
     }
-}
-
-fn save_removed_worktree(store: &mut TaskStore, task_id: &str) -> Result<(), String> {
-    store
-        .clear_worktree(task_id, &chrono::Utc::now().to_rfc3339())
-        .map_err(|e| e.to_string())
-}
-
-fn save_panel_delivery(
-    store: &mut TaskStore,
-    task_id: &str,
-    found: gitterm_core::task_worktree::DeliveryDiscovery,
-) -> Result<(), String> {
-    let mut authority = gitterm_core::tasks::state::TaskAuthority::from(Some(store.clone()));
-    if let TaskMutationAction::PersistDelivery { delivery, .. } = authority
-        .reduce_mutation(
-            TaskMutationCommand {
-                reply: None,
-                mutation: TaskMutation::RecordDelivery {
-                    task_id: task_id.into(),
-                    commit_sha: found.local_head,
-                    pr_url: found.pull_request.as_ref().map(|p| p.url.clone()),
-                    pr_number: found.pull_request.as_ref().map(|p| p.number),
-                },
-            },
-            &Default::default(),
-        )
-        .action?
-    {
-        store
-            .record_delivery(task_id, delivery, &chrono::Utc::now().to_rfc3339())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
