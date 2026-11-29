@@ -125,6 +125,65 @@ impl crate::Shell {
         .detach();
     }
 
+    /// Iced's mark_parked_done also cleans saved chats with no loaded pane.
+    pub(crate) fn cleanup_done_snapshots(
+        &self,
+        saved: &crate::workspace_config::LiveWorkspaceSaved,
+        cx: &gpui::App,
+    ) {
+        let workspace = &saved.workspace;
+        if workspace.done_at.is_none()
+            || workspace.is_legacy_remote()
+            || !matches!(
+                workspace.location,
+                None | Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. })
+            )
+        {
+            return;
+        }
+        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
+            return;
+        };
+        let chats: Vec<_> = workspace
+            .chats
+            .iter()
+            .cloned()
+            .chain(workspace.tabs.iter().filter_map(|tab| {
+                tab.chat_session_id.clone().or_else(|| {
+                    matches!(
+                        tab.agent_config,
+                        Some(gitterm_core::chat::types::AgentBackendConfig::Pi { .. })
+                    )
+                    .then(|| tab.session_uid.clone())
+                    .flatten()
+                })
+            }))
+            .collect();
+        for chat in self.owner.read(cx).chats.values() {
+            let chat = chat.read(cx);
+            if chat.chat_session_id().is_some_and(|id| chats.contains(&id))
+                && let Some(runtime) = &chat.controller.runtime
+            {
+                runtime.close_turn_snapshots();
+            }
+        }
+        let mut workspaces = source.workspaces.clone();
+        workspaces.extend(saved.closed.clone());
+        workspaces.push(workspace.clone());
+        if let Err(error) = self
+            .owner
+            .read(cx)
+            .chat_shutdown
+            .enqueue_snapshot_maintenance(snapshot_job(
+                source.config.clone(),
+                workspaces,
+                Some(chats),
+            ))
+        {
+            eprintln!("[turns] cleanup failed: {error}");
+        }
+    }
+
     fn sweep_turn_snapshots(&self, cx: &gpui::App) {
         let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
             return;
@@ -155,19 +214,31 @@ impl crate::Shell {
             if !watched.borrow_mut().insert(chat.entity_id()) {
                 continue;
             }
+            self._subscriptions
+                .push(cx.observe_in(&chat, window, move |shell, chat, _, cx| {
+                    let (uid, current) = {
+                        let chat = chat.read(cx);
+                        (chat.target().session_uid, chat.chat_session_id())
+                    };
+                    shell.sync_chat_title_identity(&uid, current, cx);
+                }));
             let titles = titles.clone();
             self._subscriptions.push(cx.subscribe_in(
                 &chat,
                 window,
                 move |shell, chat, _: &TurnEnded, window, cx| {
-                    let chat = chat.read(cx);
-                    if chat.is_remote() {
+                    let (remote, uid, current) = {
+                        let chat = chat.read(cx);
+                        (
+                            chat.is_remote(),
+                            chat.target().session_uid,
+                            chat.chat_session_id(),
+                        )
+                    };
+                    shell.sync_chat_title_identity(&uid, current.clone(), cx);
+                    if remote || current.is_none() {
                         return;
                     }
-                    if chat.chat_session_id().is_none() {
-                        return;
-                    }
-                    let uid = chat.target().session_uid;
                     let untitled =
                         shell
                             .workspaces
@@ -188,6 +259,24 @@ impl crate::Shell {
                     shell.refresh_turn_titles(home, titles.clone(), window, cx);
                 },
             ));
+        }
+    }
+
+    fn sync_chat_title_identity(&self, uid: &str, current: Option<String>, cx: &mut gpui::App) {
+        for pane in self.workspaces.iter().flat_map(|w| w.panes.values()) {
+            if pane
+                .read(cx)
+                .session
+                .as_ref()
+                .is_some_and(|t| t.session_uid == uid)
+                && pane.read(cx).chat_session_id != current
+            {
+                pane.update(cx, |pane, cx| {
+                    pane.chat_session_id = current.clone();
+                    pane.notification_chat_title = None;
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -254,7 +343,14 @@ impl crate::Shell {
                     if workspace.panes.get(&crate::session_pane_id(id)) != Some(&pane) {
                         continue;
                     }
+                    let current = match &pane.read(cx).content {
+                        crate::pane::PaneContent::PreviewChat(chat) => {
+                            chat.read(cx).chat_session_id()
+                        }
+                        _ => None,
+                    };
                     if let Some(session) = workspace.sessions.iter_mut().find(|s| s.id == id)
+                        && current.as_deref() == Some(&conversation)
                         && session.title == previous
                     {
                         session.title = title.clone();

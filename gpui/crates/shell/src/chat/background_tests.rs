@@ -518,3 +518,316 @@ fn row15_ev313_startup_hourly_and_close_cleanup_snapshots(cx: &mut gpui::TestApp
         "closing an idle/restored chat must clean refs"
     );
 }
+
+fn seed_snapshot(repo: &Path, chat: &str) {
+    executor().block_on(async {
+        let oid = gitterm_core::turn_snapshots::snapshot(&roots(), repo)
+            .await
+            .unwrap()
+            .unwrap();
+        gitterm_core::turn_snapshots::save(&roots(), repo, chat, 1, "start", &oid)
+            .await
+            .unwrap();
+    });
+}
+fn snapshot_count(repo: &Path, chat: &str) -> usize {
+    executor()
+        .block_on(gitterm_core::turn_snapshots::turns(&roots(), repo, chat))
+        .unwrap()
+        .len()
+}
+fn send_turn(pane: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
+    pane.update(cx, |pane, cx| {
+        assert_eq!(
+            pane.submit_prompt("placeholder turn".into(), cx).state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |p, _| p.saved.session_id.is_some() && !p.is_working())
+    });
+}
+
+#[gpui::test]
+fn f1_quit_preserves_snapshots_and_close_removes_only_its_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("f1_quit_preserves_snapshots_and_close_removes_only_its_chat") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let repo = repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    send_turn(&pane, cx);
+    seed_snapshot(&repo, "placeholder-other");
+    let shutdown = pane.read_with(cx, |p, _| p.shutdown.clone());
+    pane.update(cx, |p, cx| p.quit_runtime(cx));
+    shutdown.drain().unwrap();
+    assert_eq!(
+        snapshot_count(&repo, "placeholder-turn-chat"),
+        1,
+        "quit must retain snapshots"
+    );
+    pane.update(cx, |p, cx| p.close(cx));
+    shutdown.drain().unwrap();
+    assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 0);
+    assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+}
+
+#[gpui::test]
+fn f1_park_stop_preserves_snapshots(cx: &mut gpui::TestAppContext) {
+    if isolated("f1_park_stop_preserves_snapshots") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let repo = repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    send_turn(&pane, cx);
+    let shutdown = pane.read_with(cx, |p, _| p.shutdown.clone());
+    shell.update_in(cx, |shell, window, cx| {
+        let target = shell.active(cx).park_target(cx);
+        shell.apply_park(
+            gitterm_core::park::Effect::Park {
+                target,
+                mode: gitterm_core::park::Mode::Stop,
+                info: gitterm_core::park::Info::new("", "2026-11-29T00:00:00Z".into()),
+            },
+            window,
+            cx,
+        );
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| {
+            !s.owner.read(cx).workspace_save_pending
+                && s.workspaces.iter().any(|w| w.parked.is_some())
+        })
+    });
+    shutdown.drain().unwrap();
+    assert_eq!(
+        snapshot_count(&repo, "placeholder-turn-chat"),
+        1,
+        "Park-Stop must retain snapshots"
+    );
+}
+
+#[gpui::test]
+fn f2_facts_write_completes_across_runtime_generations(cx: &mut gpui::TestAppContext) {
+    if isolated("f2_facts_write_completes_across_runtime_generations") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    let shutdown = pane.read_with(cx, |p, _| p.shutdown.clone());
+    let (release, gate) = std::sync::mpsc::channel();
+    shutdown.sender.send(ShutdownCommand::Wait(gate)).unwrap();
+    pane.update(cx, |p, cx| {
+        p.saved.session_id = Some("placeholder-old".into());
+        p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
+        p.controller.chat_facts.observe_user_text("OLD-12");
+        p.flush_chat_facts(true, cx);
+        let old = p.controller.source.clone();
+        p.controller.source = p
+            .controller
+            .adapter
+            .begin_runtime(p.controller.target.clone());
+        p.saved.session_id = Some("placeholder-new".into());
+        p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
+        p.controller.chat_facts.observe_user_text("NEW-34");
+        p.receive_runtime_event(
+            &old,
+            RuntimeEvent::Harness(HarnessEvent::TextDelta("stale".into())),
+            cx,
+        );
+        p.flush_chat_facts(true, cx);
+    });
+    release.send(()).unwrap();
+    shutdown.drain().unwrap();
+    let path = |id| {
+        gitterm_core::chat_facts::facts_path(
+            &gitterm_core::chat_facts::facts_dir(&root().join("config")),
+            gitterm_core::chats::ChatBackend::Claude,
+            id,
+        )
+        .unwrap()
+    };
+    wait(cx, |_| path("placeholder-new").exists());
+    shutdown.drain().unwrap();
+    assert_eq!(
+        gitterm_core::chat_facts::load_facts(&path("placeholder-old"))
+            .unwrap()
+            .unwrap()
+            .issue_keys,
+        vec!["OLD-12"]
+    );
+    assert_eq!(
+        gitterm_core::chat_facts::load_facts(&path("placeholder-new"))
+            .unwrap()
+            .unwrap()
+            .issue_keys,
+        vec!["NEW-34"]
+    );
+    pane.update(cx, |p, cx| {
+        p.controller.chat_facts.observe_user_text("NEXT-56");
+        p.flush_chat_facts(true, cx);
+    });
+    wait(cx, |_| {
+        gitterm_core::chat_facts::load_facts(&path("placeholder-new"))
+            .unwrap()
+            .is_some_and(|facts| facts.issue_keys.contains(&"NEXT-56".into()))
+    });
+}
+
+#[gpui::test]
+fn f3_done_unloaded_park_cleans_saved_chats_only(cx: &mut gpui::TestAppContext) {
+    if isolated("f3_done_unloaded_park_cleans_saved_chats_only") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let repo = repo();
+    let (shell, _host, cx) = shell(cx);
+    let shutdown = shell.read_with(cx, |s, cx| s.owner.read(cx).chat_shutdown.clone());
+    shutdown.drain().unwrap();
+    for id in [
+        "placeholder-saved",
+        "placeholder-tab",
+        "placeholder-pi",
+        "placeholder-other",
+    ] {
+        seed_snapshot(&repo, id);
+    }
+    let stopped = serde_json::from_value(serde_json::json!({
+        "name":"Stopped", "abbrev":"S", "color":"blue", "dir":repo,
+        "active":false, "parked":{"note":"placeholder", "parked_at":"2026-11-29T00:00:00Z"},
+        "chats":["placeholder-saved"], "tabs":[
+            {"dir":repo,"chat_session_id":"placeholder-tab","tab_kind":"agent"},
+            {"dir":repo,"session_uid":"placeholder-pi","tab_kind":"agent","agent_config":{"backend":"pi","model":"default"}}
+        ]
+    })).unwrap();
+    let store = cx.update(|_, cx| {
+        cx.global::<crate::workspace_config::LiveWorkspaces>()
+            .0
+            .clone()
+    });
+    store
+        .transact_workspaces(move |file| {
+            file.workspaces.push(stopped);
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.change_live_workspace(
+            crate::workspace_config::LiveWorkspaceAction::Done(gitterm_core::park::Key {
+                name: "Stopped".into(),
+                dir: repo.to_string_lossy().into(),
+            }),
+            crate::sessions::WorkspaceCompletion::Park(gitterm_core::park::Effect::None),
+            window,
+            cx,
+        )
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+    });
+    shell.read_with(cx, |s, cx| {
+        assert!(
+            s.owner.read(cx).error.is_none(),
+            "{:?}",
+            s.owner.read(cx).error
+        )
+    });
+    shutdown.drain().unwrap();
+    for id in ["placeholder-saved", "placeholder-tab", "placeholder-pi"] {
+        assert_eq!(snapshot_count(&repo, id), 0, "Done must clean {id}");
+    }
+    assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+}
+
+#[gpui::test]
+fn f4_fresh_conversation_invalidates_previous_title(cx: &mut gpui::TestAppContext) {
+    if isolated("f4_fresh_conversation_invalidates_previous_title") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let chat = active(&shell, cx);
+    chat.update(cx, |p, cx| {
+        p.saved.session_id = Some("placeholder-missing".into());
+        p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        let pane = s.active_chat_pane(cx).unwrap();
+        pane.update(cx, |p, _| {
+            p.notification_chat_title = Some("Previous conversation title".into());
+            p.title = "Previous conversation title".into();
+        });
+        s.workspaces
+            .iter_mut()
+            .flat_map(|w| &mut w.sessions)
+            .find(|s| s.kind == crate::data::SessionKind::Chat)
+            .unwrap()
+            .title = "Previous conversation title".into();
+    });
+    send_turn(&chat, cx);
+    wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| {
+            s.active_chat_pane(cx)
+                .unwrap()
+                .read(cx)
+                .notification_chat_title
+                .as_deref()
+                == Some("Placeholder first-turn title")
+        })
+    });
+    assert_eq!(
+        chat.read_with(cx, |p, _| p.chat_session_id()).as_deref(),
+        Some("placeholder-turn-chat")
+    );
+    chat.update(cx, |p, cx| p.close(cx));
+}
+
+#[gpui::test]
+fn f1_running_park_done_removes_only_its_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("f1_running_park_done_removes_only_its_chat") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let repo = repo();
+    let (shell, _host, cx) = shell(cx);
+    let chat = active(&shell, cx);
+    send_turn(&chat, cx);
+    seed_snapshot(&repo, "placeholder-other");
+    let shutdown = chat.read_with(cx, |p, _| p.shutdown.clone());
+    shell.update_in(cx, |s, window, cx| {
+        let target = s.active(cx).park_target(cx);
+        let key = s.active(cx).park_key(cx);
+        s.apply_park(
+            gitterm_core::park::Effect::Park {
+                target,
+                mode: gitterm_core::park::Mode::KeepRunning,
+                info: gitterm_core::park::Info::new("", "2026-11-29T00:00:00Z".into()),
+            },
+            window,
+            cx,
+        );
+        s.park_intent(None, gitterm_core::park::Intent::Done(key), window, cx);
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+    });
+    shell.read_with(cx, |s, cx| {
+        assert!(
+            s.owner.read(cx).error.is_none(),
+            "{:?}",
+            s.owner.read(cx).error
+        )
+    });
+    shutdown.drain().unwrap();
+    assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 0);
+    assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+}

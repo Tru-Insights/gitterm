@@ -912,11 +912,12 @@ impl ChatPane {
                 Err(error) => Err(error),
             };
             _ = pane.update(cx, |pane, cx| {
-                if pane.controller.source != source {
-                    return;
-                }
+                // The collector and its serialized write queue outlive a runtime.
+                // An old runtime's receipt releases the same collector's slot.
                 pane.controller.chat_facts.flush_done();
-                if let Err(error) = result {
+                if let Err(error) = result
+                    && pane.controller.source == source
+                {
                     eprintln!("[chat-facts] GPUI live flush: {error}");
                     pane.view
                         .update(cx, |view, cx| view.set_status_error(error, cx));
@@ -1239,6 +1240,9 @@ impl ChatPane {
         self.live_claim = None;
         self.controller.ready = false;
         self.finish_chat_facts(cx);
+        if let Some(runtime) = &self.controller.runtime {
+            runtime.close_turn_snapshots();
+        }
         self.shutdown_runtime(cx);
         self.cleanup_turn_snapshots(cx);
         self.view.update(cx, |view, cx| {
@@ -1770,9 +1774,11 @@ impl RuntimeShutdown {
         Arc::new(Self { sender })
     }
     fn enqueue(&self, session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
-        // A closed channel means the child has already exited. Completion still
-        // owns snapshot cleanup and the thread join, so always queue the handle.
-        session.close_turn_snapshots();
+        // Preview has no persistent recorder, and uses this token to cancel
+        // its auth gate. Live quit/Park-Stop must retain snapshots instead.
+        if session._lease.is_some() {
+            session.close_turn_snapshots();
+        }
         let _ = session.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
         self.sender
             .send(ShutdownCommand::Session(session))
