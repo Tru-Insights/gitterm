@@ -91,6 +91,7 @@ impl LiveWork {
                 cx.background_executor()
                     .spawn(async move { worker.poll_notes() })
                     .await;
+                cx.update(|cx| cx.refresh_windows());
                 if this.stopped.load(Ordering::SeqCst) {
                     break;
                 }
@@ -120,6 +121,13 @@ impl LiveWork {
             let result = work_notes::run(&root, job, self.writer.as_deref());
             self.notes.lock().unwrap().finish(result, clock());
         }
+    }
+    pub fn notes_note(&self, dir: &Path, is_work: bool) -> Option<String> {
+        let notes = self.notes.lock().unwrap();
+        notes
+            .note()
+            .filter(|_| is_work && notes.covers(dir))
+            .map(str::to_owned)
     }
     pub fn parked(
         &self,
@@ -249,10 +257,11 @@ impl Issues {
                         keys: due,
                         prefixes: cache.prefixes.clone(),
                     }));
+                let finished = Instant::now();
                 let mut failures: Vec<(&str, Vec<&str>)> = Vec::new();
                 for (key, value) in &result.results {
                     if let issues::KeyResult::Failed(error) = value {
-                        self.failed.insert(key.clone(), now);
+                        self.failed.insert(key.clone(), finished);
                         if let Some((_, keys)) =
                             failures.iter_mut().find(|(known, _)| *known == error)
                         {
@@ -435,6 +444,58 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    pub(crate) fn with_notes(notes: work_notes::WorkNotes) -> LiveWork {
+        LiveWork {
+            root: notes.root().join("fixture-config"),
+            notes: Arc::new(Mutex::new(notes)),
+            writer: None,
+            notes_serial: Default::default(),
+            issues: Default::default(),
+            focus_serial: Default::default(),
+            focus_pending: Default::default(),
+            stopped: Default::default(),
+            wake: Default::default(),
+        }
+    }
+    #[test]
+    fn tru274_review_f5_linear_failure_backoff_starts_when_round_completes() {
+        fixture_process(
+            "work_background::tests::tru274_review_f5_linear_failure_backoff_starts_when_round_completes",
+            |root| {
+                let mut state = Issues::default();
+                let before = Instant::now();
+                // Simulate a round scheduled twenty minutes earlier, without
+                // making a test sleep or depending on the CLI's wall runtime.
+                let start = before - Duration::from_secs(1200);
+                let wall = "2026-11-29T10:00:00Z".parse().unwrap();
+                let keys = ["TEST-99".into()];
+                state
+                    .poll(&root.join("config"), &keys, start, wall)
+                    .unwrap();
+                let finished = state.failed["TEST-99"];
+                assert!(finished >= before, "failure stamped at scheduling time");
+                let calls = std::fs::read(root.join("linear-calls")).unwrap();
+                state
+                    .poll(
+                        &root.join("config"),
+                        &keys,
+                        finished + Duration::from_secs(599),
+                        wall,
+                    )
+                    .unwrap();
+                assert_eq!(std::fs::read(root.join("linear-calls")).unwrap(), calls);
+                state
+                    .poll(
+                        &root.join("config"),
+                        &keys,
+                        finished + Duration::from_secs(600),
+                        wall,
+                    )
+                    .unwrap();
+                assert!(std::fs::read(root.join("linear-calls")).unwrap().len() > calls.len());
+            },
+        );
+    }
     #[test]
     fn row118_ev276_notes_tick_quiet_push_retry_and_park() {
         fixture_process(
@@ -516,6 +577,7 @@ esac
                     Some("Example title")
                 );
                 assert_eq!(cache.prefixes["TEST"], "fixture");
+                let now = state.failed["TEST-99"];
                 let calls = std::fs::read(root.join("linear-calls")).unwrap();
                 state
                     .poll(

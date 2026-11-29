@@ -289,6 +289,7 @@ pub struct WorkSidebar {
     /// The checkout whose review is shown, as Iced's `open_review_checkout`.
     review_checkout: Option<PathBuf>,
     agent_line: Option<String>,
+    notes_note: Option<String>,
     confirm: Option<PrActionConfirm>,
     live_guard: Option<Result<gitterm_core::work::pr_live::Guard, String>>,
     /// The open panel's focus, for Escape.
@@ -399,6 +400,7 @@ impl WorkSidebar {
             error: None,
             review_checkout: None,
             agent_line: None,
+            notes_note: None,
             confirm: None,
             live_guard: None,
             confirm_focus: None,
@@ -456,6 +458,29 @@ impl WorkSidebar {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
         }
+        let claims = self
+            .source
+            .as_ref()
+            .and_then(|source| source.owner.upgrade())
+            .is_some_and(|owner| {
+                owner.read(cx).iced_catalog().is_some_and(|catalog| {
+                    catalog
+                        .claims
+                        .contains(&(self.workspace.id.saturating_sub(1) as usize))
+                })
+            });
+        self.notes_note = cx
+            .try_global::<crate::work_background::LiveWork>()
+            .and_then(|work| {
+                work.notes_note(
+                    &self.workspace.dir,
+                    self.workspace.local
+                        && gitterm_core::work::catalog::is_work(
+                            &self.workspace.owned_chats,
+                            claims,
+                        ),
+                )
+            });
         let Some(source) = self.source.clone() else {
             return;
         };
@@ -477,15 +502,6 @@ impl WorkSidebar {
             }
             return;
         };
-        if !self.focus_loaded {
-            if saved.chats.is_empty() {
-                self.focus = crate::work_background::load_focus(
-                    &source.config,
-                    std::path::Path::new(&saved.dir),
-                );
-            }
-            self.focus_loaded = true;
-        }
         if self.loading
             || (!force
                 && self
@@ -498,7 +514,8 @@ impl WorkSidebar {
         let id = self.workspace.id;
         let catalog_generation = self.catalog_generation;
         let focus = self.focus.clone();
-        let requested_focus = focus.clone();
+        let mut requested_focus = focus.clone();
+        let load_focus = !self.focus_loaded;
         // The catalog is already loaded. Never display an invented Repos 0
         // while the much larger transcript/Git load is pending.
         self.workspace.local = !saved.is_legacy_remote()
@@ -540,6 +557,11 @@ impl WorkSidebar {
         let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let job = cx.background_executor().spawn(async move {
+            let focus = if load_focus && saved.chats.is_empty() {
+                crate::work_background::load_focus(&source.config, std::path::Path::new(&saved.dir))
+            } else {
+                focus
+            };
             let plans = gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(
                 &source.config,
             ));
@@ -549,16 +571,21 @@ impl WorkSidebar {
                 &tasks,
                 id,
                 &saved,
-                focus,
+                focus.clone(),
                 previous.as_ref(),
                 |data| {
-                    _ = sender.send((Ok(data.clone()), plans.clone(), accounts.clone()));
+                    _ = sender.send((
+                        Ok(data.clone()),
+                        plans.clone(),
+                        accounts.clone(),
+                        focus.clone(),
+                    ));
                 },
             );
-            _ = sender.send((result, plans, accounts));
+            _ = sender.send((result, plans, accounts, focus));
         });
         cx.spawn(async move |view, cx| {
-            while let Some((mut result, plans, accounts)) = receiver.recv().await {
+            while let Some((mut result, plans, accounts, loaded_focus)) = receiver.recv().await {
                 if let (Some(desktop), Ok(data)) = (&desktop, &result)
                     && !data.facts.auto_added.is_empty()
                 {
@@ -617,6 +644,10 @@ impl WorkSidebar {
                     {
                         return false;
                     }
+                    if !this.focus_loaded {
+                        this.focus = loaded_focus.clone();
+                        this.focus_loaded = true;
+                    }
                     this.loaded_at = Some(std::time::Instant::now());
                     match result {
                         Ok(data) => {
@@ -646,6 +677,7 @@ impl WorkSidebar {
                 if !matches!(updated, Ok(true)) {
                     break;
                 }
+                requested_focus = loaded_focus;
             }
             job.await;
             _ = view.update(cx, |this, cx| {
@@ -747,6 +779,7 @@ impl WorkSidebar {
             WorkSidebarOutcome::Focus { focus, .. } => {
                 self.open.remove(&Fold::Focus);
                 self.focus = focus.clone();
+                self.focus_loaded = true;
                 if self.workspace.owned_chats.is_empty()
                     && self.source.is_some()
                     && let Some(work) = cx.try_global::<crate::work_background::LiveWork>().cloned()
@@ -821,6 +854,12 @@ impl WorkSidebar {
         let mut rows = vec![title];
         if let Some(error) = &self.error {
             rows.push(Row::text(error));
+        }
+        if let Some(note) = &self.notes_note {
+            let mut row = Row::text(note);
+            row.small = true;
+            row.quiet = true;
+            rows.push(row);
         }
         self.pull_request_rows(&mut rows);
         self.repo_rows(pane, &mut rows);

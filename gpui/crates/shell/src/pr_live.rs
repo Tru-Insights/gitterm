@@ -216,7 +216,9 @@ impl LivePrs {
         snapshot.accounts = read_accounts(&self.root)?;
         if self.refresh_requested.swap(false, Ordering::SeqCst) {
             for pr in snapshot.watch.prs.values_mut() {
-                pr.checked_at = None;
+                if !pr.done() {
+                    pr.checked_at = None;
+                }
             }
             for (stamp, _) in snapshot.branch_reads.values_mut() {
                 stamp.clear();
@@ -225,7 +227,9 @@ impl LivePrs {
         snapshot.links = links;
         snapshot.index = index;
         for id in self.focused.lock().unwrap().take_due(Instant::now()) {
-            if let Some(pr) = snapshot.watch.prs.get_mut(&id) {
+            if let Some(pr) = snapshot.watch.prs.get_mut(&id)
+                && !pr.done()
+            {
                 pr.checked_at = None;
             }
         }
@@ -603,6 +607,38 @@ impl LivePrs {
             return false;
         }
         let due = scans.take_due(store.delegations(), store.tasks(), &uid_to_chat, now);
+        let due = due
+            .into_iter()
+            .filter(|scan| {
+                let Some(parent) = scan.parent_chat() else {
+                    return true;
+                };
+                let result = (|| -> Result<(), String> {
+                    let dir = chat_facts::facts_dir(&self.root);
+                    if chat_facts::record_worker_prs(&dir, parent, &[])?.is_some() {
+                        return Ok(());
+                    }
+                    // Hosted coordinators may not have flushed observations yet.
+                    // Use the live writer's lock and never replace existing facts.
+                    let path = chat_facts::facts_path(
+                        &dir,
+                        gitterm_core::chats::ChatBackend::Claude,
+                        parent,
+                    )?;
+                    let lock = chat_facts::runtime::facts_write_lock(&path);
+                    let _held = lock.lock().map_err(|_| "parent facts lock poisoned")?;
+                    if chat_facts::load_facts(&path)?.is_none() {
+                        chat_facts::write_facts(&path, &chat_facts::ChatFacts::default())?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    eprintln!("[worker-prs] establish parent {parent}: {error}");
+                    return false;
+                }
+                true
+            })
+            .collect();
         let recorded = gitterm_core::worker_prs::run(due, &self.root, home);
         scans.running = false;
         // The next index/facts read incorporates newly recorded parent PRs.
@@ -1340,6 +1376,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tru274_review_f2_focus_preserves_baseline_completed_pr_retention_on_disk() {
+        let (dir, live, _) = fixture();
+        std::fs::write(
+            dir.path().join("workspaces.json"),
+            br#"{"active_workspace":0,"workspaces":[]}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now();
+        let checked = (now - chrono::Duration::hours(25)).to_rfc3339();
+        let ids = ["owner/repo#54", "owner/repo#55"];
+        {
+            let mut snapshot = live.snapshot.lock().unwrap();
+            for (number, state) in [(54, PrState::Merged), (55, PrState::Closed)] {
+                let mut pr = WatchedPr::new(PrKey::new("owner/repo", number));
+                pr.snapshot.core = Some(PullCore {
+                    state: Some(state),
+                    ..Default::default()
+                });
+                pr.checked_at = Some(checked.clone());
+                assert!(pr.news.is_empty());
+                snapshot.watch.prs.insert(pr.key.id(), pr);
+            }
+            snapshot.open_prs.extend(ids.map(str::to_owned));
+            snapshot
+                .watch
+                .save(&prs::WatchFile::path_in(dir.path()))
+                .unwrap();
+        }
+        live.window_focused(Instant::now());
+        live.refresh().unwrap();
+        for snapshot in [
+            live.snapshot().watch,
+            prs::WatchFile::load(&prs::WatchFile::path_in(dir.path())),
+        ] {
+            for id in ids {
+                assert_eq!(
+                    snapshot.prs[id].checked_at.as_deref(),
+                    Some(checked.as_str())
+                );
+                assert!(!prs::done_pr_shown(snapshot.prs[id].done_at(), now));
+            }
+        }
+        live.request_refresh();
+        live.refresh().unwrap();
+        for id in ids {
+            assert_eq!(
+                live.snapshot().watch.prs[id].checked_at.as_deref(),
+                Some(checked.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn row81_window_focus_refreshes_only_open_prs_and_debounces() {
         let (_dir, live, _) = fixture();
         live.snapshot
@@ -1434,6 +1523,13 @@ pub(crate) mod tests {
     }
     #[test]
     fn row84_ev275_worker_transcript_pr_attaches_to_parent_once() {
+        worker_attribution(true);
+    }
+    #[test]
+    fn tru274_review_f1_worker_pr_establishes_unflushed_coordinator_facts() {
+        worker_attribution(false);
+    }
+    fn worker_attribution(saved_parent: bool) {
         use gitterm_core::tasks::*;
         let (dir, live, _) = fixture();
         let home = dir.path().join("home");
@@ -1449,7 +1545,9 @@ pub(crate) mod tests {
             "parent-chat",
         )
         .unwrap();
-        chat_facts::write_facts(&facts, &chat_facts::ChatFacts::default()).unwrap();
+        if saved_parent {
+            chat_facts::write_facts(&facts, &chat_facts::ChatFacts::default()).unwrap();
+        }
         let at = "2026-11-29T10:00:00Z";
         let mut worker = Delegation::new_requested(
             NewDelegation {
