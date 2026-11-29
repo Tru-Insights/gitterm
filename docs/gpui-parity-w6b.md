@@ -81,3 +81,43 @@ CARGO_TARGET_DIR and `/private/tmp/tru274-w6b` as TMPDIR; GPUI uses
 `scripts/cargo.sh`. The sandbox prints `nice: setpriority: Operation not permitted`
 and still executes Cargo; the reported exit codes are Cargo's real results.
 No visual app rehearsal was performed (explicitly prohibited).
+
+## Review corrections on faed1ee (F1–F3)
+
+The three named regressions were run together against faed1ee with only their
+test additions present: exit 101, `0 passed; 3 failed; 1081 filtered out`.
+Each failed at its intended behavioral assertion, rather than compilation.
+With the corrections they pass together: exit 0, `3 passed; 0 failed; 1081
+filtered out` (0.18 s).
+
+| Finding | Iced reference matched | Correction | Named test and faed1ee result |
+| --- | --- | --- | --- |
+| F1 | `src/config.rs:1594` uses defaults on refused settings; `src/main.rs:20719` retains that config; `src/main.rs:9835` refuses saves. | Fresh-chat launch-default snapshot maps refused settings to default chat selections, while DesktopStore still refuses writes. Snapshot transport errors still fail. | `w6b_review_f1_malformed_settings_load_fresh_chat_defaults`: faed1ee rejects an empty prompt with `Load chat settings: parse …`; fixed reaches normal `The prompt is empty` validation without starting a provider. Also checks model/effort defaults, refused settings edits and exact malformed bytes. |
+| F2 | `src/main.rs:30420`–`:30443` clears the in-flight overview refresh and records completion even when its outcome contains errors. | Carry the visible poll's stamp/mode through the background load; complete a failed refresh using the existing branch rows and the load error, releasing its reservation for the next interval. | `w6b_review_f2_visible_poll_retries_after_task_read_failure`: faed1ee fails `recovered file must be retried on the next visible poll`; fixed retains prior task rows, retries after restoring the temporary tasks file, and clears the error. |
+| F3 | `src/workspace_overview.rs:220`–`:234`, `:289`–`:353` discovers once for Full, then measures those owned rows. | After publishing discovery/ownership, use Gated with those freshly discovered rows as `previous`. Their blank stamps force measurement while avoiding a second discovery. | `w6b_review_f3_measured_load_lists_worktrees_once_like_iced`: the existing `work_background::tests::fixture_process` recording git helper counts actual spawned worktree-list commands. faed1ee spawns **2**, Iced **1**; fixed spawns **1** and matches Iced ownership/status. |
+
+The only W6a integration edit in these corrections is the settings-snapshot
+match expression inside `chat/controls.rs::load_launch_defaults`. No other chat
+implementation, task host/panel, park, lifetime, Iced source, dependency or
+configuration changes. Tests use only placeholder data and temporary roots;
+no application, provider, screen control, network service or real transcripts.
+
+Correction verification (all Cargo builds use `nice -n 10`, `-j 4`, offline
+Cargo, the worktree's `target/`, and `/private/tmp/tru274-w6b` as TMPDIR):
+
+- Root and GPUI format checks: exit 0.
+- Root and GPUI `clippy --all-targets -- -D warnings`: exit 0. Root's
+  `--features excalidraw` variant also exits 0.
+- Root `cargo build`: exit 0.
+- Root `cargo test`: exit 0, including core `1186 passed; 0 failed; 4 ignored`
+  and root main `562 passed; 0 failed; 1 ignored`, plus all remaining targets
+  and doc-tests. The initial sandboxed attempt exited 101 because the
+  temporary process fixture's `ps -o pgid` returned no output; rerunning with
+  process-probe access passed, without source changes.
+- Root `cargo test --features excalidraw`: exit 0, including core `1198 passed;
+  0 failed; 4 ignored`, all other targets and doc-tests.
+- The whole GPUI shell lib suite was run once after the final code/Clippy
+  changes, using `nice -n 10 scripts/cargo.sh test -j 4 --manifest-path
+  gpui/Cargo.toml -p gitterm-gpui-shell --lib`: exit 0. Exact result:
+  `test result: ok. 1084 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 84.14s`.
+  All 1081 faed1ee tests and the three review regressions pass.

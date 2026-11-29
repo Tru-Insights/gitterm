@@ -1,6 +1,66 @@
 //! Synthetic fixtures only: no user directories, providers, or app launches.
 use super::*;
 use gpui::{TestAppContext, VisualTestContext};
+
+#[gpui::test]
+fn w6b_review_f1_malformed_settings_load_fresh_chat_defaults(cx: &mut TestAppContext) {
+    crate::work_background::tests::fixture_process(
+        "w6b_tests::w6b_review_f1_malformed_settings_load_fresh_chat_defaults",
+        |root| {
+            let _cleanup = crate::test_app::Cleanup::new(cx);
+            cx.background_executor.allow_parking();
+            cx.update(gpui_component::init);
+            let config = root.join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            let malformed = b"{malformed placeholder settings";
+            std::fs::write(config.join("settings.json"), malformed).unwrap();
+            let desktop = gitterm_core::desktop_store::DesktopStore::open(&config).unwrap();
+            let services = gitterm_core::preview::service::ServiceContext::production(
+                &config,
+                "placeholder-chat-defaults",
+            )
+            .unwrap();
+            cx.update(|cx| {
+                chat::policy::install_live(services, cx).unwrap();
+                cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+            });
+            let store = preview::tests::guarded_store(&root.join("preview"));
+            let preview = store.guard.as_ref().unwrap().preview().clone();
+            let (pane, cx) = cx.add_window_view(|window, cx| {
+                chat::ChatPane::new(
+                    chat::RuntimeShutdown::new(),
+                    preview,
+                    root.into(),
+                    window,
+                    cx,
+                )
+            });
+            let settings = pane.read_with(cx, |pane, cx| {
+                pane.test_view().read(cx).launch_settings_handle()
+            });
+            cx.run_until_parked();
+            assert_eq!(settings.borrow().model, "opus");
+            assert_eq!(settings.borrow().effort, None);
+            // Reach normal prompt validation without starting a provider process.
+            let receipt = pane.update(cx, |pane, cx| pane.submit_prompt(String::new(), cx));
+            assert_eq!(
+                receipt.state,
+                gitterm_gpui_chat::adapter::ReceiptState::Rejected("The prompt is empty".into())
+            );
+            assert!(
+                desktop
+                    .edit_settings(|s| s.theme = "light".into())
+                    .wait()
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(config.join("settings.json")).unwrap(),
+                malformed
+            );
+        },
+    );
+}
+
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));

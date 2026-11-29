@@ -1112,13 +1112,13 @@ impl IcedWorkData {
             data.publish_partial(previous, &mut publish);
             let result = git.0.block_on(gitterm_core::workspace_overview::refresh(
                 gitterm_core::work::state::RefreshPlan {
-                    mode: gitterm_core::work::state::RefreshMode::Full,
+                    // Ownership was just discovered and published above. Blank
+                    // stamps ensure every row is measured without rediscovery.
+                    mode: gitterm_core::work::state::RefreshMode::Gated,
                     candidates: data.summary.candidates.clone(),
                     issue_keys: data.summary.issue_keys.clone(),
                     key_repos: data.summary.key_repos.clone(),
-                    previous: previous
-                        .map(|data| data.branches.clone())
-                        .unwrap_or_default(),
+                    previous: data.branches.clone(),
                 },
             ));
             data.branches = result.branches;
@@ -1367,6 +1367,97 @@ mod work_index_tests {
         chats::ChatBackend,
         work::{state::State, summary::Focus},
     };
+
+    #[test]
+    fn w6b_review_f3_measured_load_lists_worktrees_once_like_iced() {
+        crate::work_background::tests::fixture_process(
+            "data::work_index_tests::w6b_review_f3_measured_load_lists_worktrees_once_like_iced",
+            |root| {
+                use gitterm_core::work::state::{RefreshMode, RefreshPlan};
+                let config = root.join("config");
+                let repo = root.join("repo");
+                std::fs::create_dir_all(&config).unwrap();
+                std::fs::create_dir_all(&repo).unwrap();
+                // Extend the existing recording git fixture for both porcelain formats.
+                std::fs::write(root.join("bin/git"), r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GITTERM_PARITY_FIXTURE/git-calls"
+case "$*" in
+  *'worktree list --porcelain -z') printf 'worktree %s/repo\000branch refs/heads/placeholder\000\000' "$GITTERM_PARITY_FIXTURE" ;;
+  *'worktree list --porcelain') printf 'worktree %s/repo\nbranch refs/heads/placeholder\n\n' "$GITTERM_PARITY_FIXTURE" ;;
+esac
+"#).unwrap();
+                let file = serde_json::json!({"active_workspace":0,"workspaces":[{
+                    "name":"Placeholder", "abbrev":"P", "color":"blue", "dir":repo,
+                    "repos":[repo], "chats":["placeholder-chat"], "tabs":[]
+                }]});
+                std::fs::write(config.join("workspaces.json"), file.to_string()).unwrap();
+                let facts = ChatFacts {
+                    checkouts: vec![chat_facts::CheckoutTouch {
+                        repo: repo.clone(),
+                        dir: repo.clone(),
+                        branch: Some("placeholder".into()),
+                        edits: 1,
+                        last: "2026-01-01T00:00:00Z".into(),
+                        extra: Default::default(),
+                    }],
+                    ..Default::default()
+                };
+                let facts_dir = chat_facts::facts_dir(&config);
+                std::fs::create_dir_all(&facts_dir).unwrap();
+                std::fs::write(
+                    chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "placeholder-chat")
+                        .unwrap(),
+                    serde_json::to_vec(&facts).unwrap(),
+                )
+                .unwrap();
+                let transcript = root.join(".claude/projects/placeholder/placeholder-chat.jsonl");
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                std::fs::write(&transcript, serde_json::json!({"type":"user", "cwd":repo,
+                    "timestamp":chrono::Utc::now().to_rfc3339(), "message":{"content":"Placeholder work"}}).to_string() + "\n").unwrap();
+                let catalog = crate::workspace_config::IcedCatalog::read(&config).unwrap();
+                let calls = root.join("git-calls");
+                let count = || {
+                    std::fs::read_to_string(&calls)
+                        .unwrap()
+                        .lines()
+                        .filter(|line| line.contains("worktree list"))
+                        .count()
+                };
+                let data = IcedWorkData::read_with_home(
+                    &config,
+                    Some(root),
+                    1,
+                    &catalog.workspaces[0],
+                    Focus::Latest,
+                )
+                .unwrap();
+                let gpui_count = count();
+                std::fs::write(&calls, "").unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let iced =
+                    runtime.block_on(gitterm_core::workspace_overview::refresh(RefreshPlan {
+                        mode: RefreshMode::Full,
+                        candidates: data.summary.candidates.clone(),
+                        issue_keys: data.summary.issue_keys.clone(),
+                        key_repos: data.summary.key_repos.clone(),
+                        previous: vec![],
+                    }));
+                let iced_count = count();
+                assert_eq!(iced_count, 1, "fixture must exercise Iced discovery");
+                assert_eq!(
+                    gpui_count, iced_count,
+                    "Work must reuse ownership discovery"
+                );
+                assert!(!iced.branches.is_empty());
+                assert_eq!(data.branches.len(), iced.branches.len());
+                assert_eq!(data.branches[0].owned, iced.branches[0].owned);
+                assert_eq!(data.branches[0].status, iced.branches[0].status);
+            },
+        );
+    }
 
     #[test]
     fn partial_publications_retain_four_repos_and_facts_until_the_full_read() {

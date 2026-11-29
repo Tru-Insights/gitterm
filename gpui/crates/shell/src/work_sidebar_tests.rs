@@ -4265,6 +4265,58 @@ fn w6b_bg119_hidden_overview_uses_gated_refresh_after_sixty_seconds(cx: &mut gpu
 }
 
 #[gpui::test]
+fn w6b_review_f2_visible_poll_retries_after_task_read_failure(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let iced = IcedFixture::new();
+    let catalog = crate::workspace_config::IcedCatalog::read(&iced.config).unwrap();
+    let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
+    let mut store = crate::workspace_config::WorkspaceStore::new(&iced.root.path().join("preview"));
+    store.iced = Some(catalog);
+    let _owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+    let sidebar = cx.new(|_| {
+        let mut view = fixture(true);
+        view.workspace.id = 1;
+        view.workspace.dir = iced.workspace.dir.clone().into();
+        view
+    });
+    sidebar.update(cx, |view, cx| view.load(true, cx));
+    cx.run_until_parked();
+    let tasks = iced.config.join("tasks.json");
+    let valid = std::fs::read(&tasks).unwrap();
+    std::fs::write(&tasks, b"{placeholder malformed tasks").unwrap();
+    let before = sidebar.read_with(cx, |view, _| {
+        view.state.borrow().pane(1).unwrap().last_refresh.unwrap()
+    });
+    sidebar.update(cx, |view, cx| {
+        view.poll(true, before + Duration::from_secs(31), cx)
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |view, _| {
+        assert!(!view.loading);
+        assert!(view.error.as_ref().unwrap().contains("task store"));
+        assert!(
+            !view.tasks.is_empty(),
+            "failed refresh must retain prior rows"
+        );
+    });
+    std::fs::write(tasks, valid).unwrap();
+    sidebar.update(cx, |view, cx| {
+        view.poll(true, before + Duration::from_secs(62), cx);
+        assert!(
+            view.loading,
+            "recovered file must be retried on the next visible poll"
+        );
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |view, _| {
+        assert!(!view.loading);
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert!(!view.tasks.is_empty());
+    });
+}
+
+#[gpui::test]
 fn w6b_ev292_open_pr_row_requests_debounced_immediate_refresh(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.update(gpui_component::init);

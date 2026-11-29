@@ -476,7 +476,9 @@ impl WorkSidebar {
             match effect {
                 // Visible rounds keep the summary/index current too. Hidden
                 // rounds run only Iced's gitdir-stat-gated branch refresh.
-                Effect::Refresh { .. } if visible => self.load(true, cx),
+                Effect::Refresh { stamp, plan } if visible => {
+                    self.load_refresh(true, Some((stamp, plan.mode)), cx)
+                }
                 Effect::Refresh { stamp, plan } => {
                     let read = cx.background_executor().spawn(async move {
                         tokio::runtime::Builder::new_current_thread()
@@ -524,6 +526,18 @@ impl WorkSidebar {
     }
 
     pub(crate) fn load(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.load_refresh(force, None, cx);
+    }
+
+    fn load_refresh(
+        &mut self,
+        force: bool,
+        refresh: Option<(
+            gitterm_core::work::state::Stamp,
+            gitterm_core::work::state::RefreshMode,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
         }
@@ -738,6 +752,28 @@ impl WorkSidebar {
                         Err(error) => {
                             let message = format!("Load Iced Work {}: {error:#}", config.display());
                             eprintln!("{message}");
+                            if let Some((stamp, mode)) = &refresh {
+                                use gitterm_core::work::state::{Intent, RefreshOutcome};
+                                let mut state = this.state.borrow_mut();
+                                let branches = state
+                                    .pane(id)
+                                    .map_or_else(Vec::new, |pane| pane.branches.clone());
+                                // A failed read still completes its poll, keeping rows and
+                                // releasing the reservation so the next interval can retry.
+                                state.reduce(Intent::RefreshFinished {
+                                    stamp: stamp.clone(),
+                                    result: RefreshOutcome {
+                                        mode: *mode,
+                                        branches,
+                                        errors: vec![message.clone()],
+                                        git_runs: 0,
+                                        skipped_unchanged: 0,
+                                        took: Default::default(),
+                                    },
+                                    now: std::time::Instant::now(),
+                                    visible: false,
+                                });
+                            }
                             this.error = Some(message);
                         }
                     }
