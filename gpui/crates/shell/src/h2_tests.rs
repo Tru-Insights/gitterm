@@ -236,6 +236,25 @@ fn strip_titles_resolve_inactive_facts_tabs_and_preserve_saved_titles(cx: &mut T
     let source = r#"{"children":[{"session_id":"missing-chat","kind":"worker","title":"Recorded child title"}]}"#;
     let facts_path = facts_dir.join("claude-saved-chat.json");
     std::fs::write(&facts_path, source).unwrap();
+    // Iced request_chat_index (src/main.rs:16225–16246) attaches these facts
+    // to transcript entries; resolve_tree does not create an entry for a child.
+    let home = root.path().join("home");
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("saved-chat.jsonl"),
+        r#"{"type":"user","cwd":"/fixture/work","message":{"content":"Synthetic parent title"}}"#,
+    )
+    .unwrap();
+    let mut index = gitterm_core::find::build_local_index(&home);
+    gitterm_core::chat_facts::attach_facts(&mut index, &facts_dir);
+    gitterm_core::chat_facts::resolve_tree(&mut index, &[]);
+    let parent = index.iter().find(|entry| entry.id == "saved-chat").unwrap();
+    assert_eq!(
+        parent.facts.as_ref().unwrap().children[0].title.as_deref(),
+        Some("Recorded child title")
+    );
+    assert!(!index.iter().any(|entry| entry.id == "missing-chat"));
     shell.update_in(cx, |shell, window, cx| {
         let state = &mut shell.workspaces[1];
         let session = &mut state.sessions[1];
@@ -252,7 +271,12 @@ fn strip_titles_resolve_inactive_facts_tabs_and_preserve_saved_titles(cx: &mut T
         assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(1)));
         let state = &shell.workspaces[1];
         assert_eq!(state.sessions[1].title, "Previously saved title");
-        assert_eq!(state.sessions[2].title, "Recorded child title");
+        // Iced chat_tab_title (src/main.rs:10474–10478) uses
+        // `self.find_chat_entry(...).map(|entry| entry.title.as_str())`.
+        // Without its own index entry, a child retains the tab's fallback.
+        // The recorded child title is displayed in Chats (43335–43364), not
+        // in the session strip (37970–37978).
+        assert_eq!(state.sessions[2].title, "missing-chat");
         assert!(
             state
                 .panes
