@@ -1872,6 +1872,7 @@ mod tests {
             let facts_dir = tempfile::tempdir().unwrap();
             let facts = crate::chat_facts::ChatFacts {
                 checkouts: vec![crate::chat_facts::CheckoutTouch {
+                    extra: Default::default(),
                     repo: repo.path().into(),
                     dir: dir.clone(),
                     branch: None,
@@ -2393,6 +2394,7 @@ mod tests {
         assert!(!removed_dir.exists());
         let facts_dir = tempfile::tempdir().unwrap();
         let touch = |dir: &Path| crate::chat_facts::CheckoutTouch {
+            extra: Default::default(),
             repo: dir.into(),
             dir: dir.into(),
             branch: None,

@@ -70,6 +70,9 @@ pub fn repo_name_byte(byte: u8) -> bool {
 /// A PR a chat created, as recorded in its facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrRef {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// `owner/name`.
     pub repo: String,
     pub number: u64,
@@ -148,6 +151,9 @@ pub fn is_markdown_path(path: &Path) -> bool {
 /// A repository (main checkout dir) the chat worked in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoTouch {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     pub dir: PathBuf,
     /// Edit / Write / MultiEdit / NotebookEdit calls inside the repo, any
     /// checkout. Zero when the chat only ran commands there.
@@ -158,6 +164,9 @@ pub struct RepoTouch {
 /// ownership source for step 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutTouch {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// The repository's main checkout.
     pub repo: PathBuf,
     pub dir: PathBuf,
@@ -172,6 +181,9 @@ pub struct CheckoutTouch {
 /// A session this chat started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatChild {
+    /// Extension metadata must survive migrations and ordinary saves.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// Harness conversation id of the child; for a Claude subagent, the
     /// Agent tool-use id that launched it (the transcript's `toolUseId`).
     pub session_id: String,
@@ -282,6 +294,7 @@ impl ChatFacts {
         {
             Some(repo) => repo.edits += edit,
             None => self.repos_touched.push(RepoTouch {
+                extra: Default::default(),
                 dir: resolved.repo.clone(),
                 edits: edit,
             }),
@@ -301,6 +314,7 @@ impl ChatFacts {
                 }
             }
             None => self.checkouts.push(CheckoutTouch {
+                extra: Default::default(),
                 repo: resolved.repo.clone(),
                 dir: resolved.checkout.clone(),
                 branch: resolved.branch.clone(),

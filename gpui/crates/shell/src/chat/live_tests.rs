@@ -737,3 +737,240 @@ sys.stdin.read()
         serde_json::from_slice(&std::fs::read(root.join("argv.json")).unwrap()).unwrap();
     assert_eq!(actual_args, iced_args);
 }
+
+fn facts_fixture_pane(
+    shutdown: Arc<RuntimeShutdown>,
+    root: &Path,
+    preview: &gitterm_core::preview::Preview,
+    window: &mut Window,
+    cx: &mut Context<ChatPane>,
+) -> ChatPane {
+    let id = "placeholder-facts";
+    let services = ServiceContext::production(&root.join("live"), "facts-fixture").unwrap();
+    let workspace = serde_json::from_value(serde_json::json!({
+        "name":"Fixture", "abbrev":"F", "color":"blue", "dir":root, "tabs":[]
+    }))
+    .unwrap();
+    let mut pane = ChatPane::history(
+        shutdown,
+        SavedChat {
+            uid: "placeholder-caller".into(),
+            cwd: root.into(),
+            provider: preview.provider(),
+            session_id: Some(id.into()),
+            records: vec![],
+        },
+        window,
+        cx,
+    );
+    pane.controller.live = true;
+    pane.facts_home = Some(root.into());
+    pane.live_tab = Some(resume::LiveTab::new(
+        services,
+        &workspace,
+        resume::tab(root, pane.saved.uid.clone(), Some(id.into())),
+    ));
+    pane
+}
+
+fn facts_tool(id: &str, name: &str, input: serde_json::Value) -> HarnessEvent {
+    HarnessEvent::ItemStarted {
+        id: id.into(),
+        kind: gitterm_core::chat::types::ItemKind::ToolCall {
+            name: name.into(),
+            input,
+        },
+    }
+}
+
+#[gpui::test]
+fn chat_facts_f5_resolution_context_matches_iced(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat_facts::{self, runtime as facts};
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (dir, preview) = tests::fixture();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "acme-12"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/placeholder.git",
+        ],
+    ] {
+        assert!(
+            gitterm_core::git_status::git_command()
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let owner = cx.new(|cx| crate::WorkspaceOwner::new(Default::default(), None, cx));
+    cx.update(|cx| {
+        cx.set_global(crate::work_sidebar::IcedWorkSource {
+            config: root.clone(),
+            workspaces: vec![],
+            repos: vec![serde_json::from_value(serde_json::json!({"dir":repo})).unwrap()],
+            owner: owner.downgrade(),
+        })
+    });
+    let shutdown = RuntimeShutdown::new();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        facts_fixture_pane(shutdown.clone(), &root, &preview, window, cx)
+    });
+    let events = [
+        facts_tool(
+            "edit",
+            "Write",
+            serde_json::json!({"file_path":"~/repo/notes.md"}),
+        ),
+        facts_tool(
+            "selector",
+            "Bash",
+            serde_json::json!({"command":"gh --repo acme/placeholder pr create --title fixture"}),
+        ),
+    ];
+    let mut iced = facts::LiveFacts::default();
+    for event in &events {
+        iced.observe_with_cwd(event, Some(&root), Some(&root));
+    }
+    let iced_dir = root.join("iced-facts");
+    facts::flush_live(
+        &iced_dir,
+        gitterm_core::chats::ChatBackend::Claude,
+        "placeholder-facts",
+        iced.take_due(std::time::Instant::now(), true).unwrap(),
+        vec![],
+        None,
+        facts::FactPaths {
+            home: Some(&root),
+            repos: std::slice::from_ref(&repo),
+        },
+    )
+    .unwrap();
+    // Both the initial catch-up slot and the next live slot use the same context.
+    for event in events {
+        pane.update(cx, |pane, cx| {
+            let source = pane.controller.source.clone();
+            pane.receive_runtime_event(&source, RuntimeEvent::Harness(event), cx);
+        });
+    }
+    pane.update(cx, |pane, cx| pane.quit_runtime(cx));
+    shutdown.drain().unwrap();
+    let load = |dir: &Path| {
+        chat_facts::load_facts(
+            &facts::facts_path(
+                dir,
+                gitterm_core::chats::ChatBackend::Claude,
+                "placeholder-facts",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let actual = load(&facts::facts_dir(&root.join("live")));
+    let expected = load(&iced_dir);
+    assert_eq!(actual.issue_keys, expected.issue_keys);
+    assert_eq!(actual.issue_keys, vec!["ACME-12"]);
+    assert_eq!(actual.documents, expected.documents);
+    assert_eq!(actual.documents, vec![repo.join("notes.md")]);
+    assert_eq!(actual.repo_work, expected.repo_work);
+    assert_eq!(actual.repo_work, vec![repo]);
+}
+
+#[gpui::test]
+fn chat_facts_f6_quit_drains_buffered_facts_behind_in_flight_write(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat_facts::{self, runtime as facts};
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (dir, preview) = tests::fixture();
+    let shutdown = RuntimeShutdown::new();
+    let (release, gate) = std::sync::mpsc::channel();
+    shutdown.sender.send(ShutdownCommand::Wait(gate)).unwrap();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        facts_fixture_pane(shutdown.clone(), dir.path(), &preview, window, cx)
+    });
+    pane.update(cx, |pane, cx| {
+        pane.controller.chat_facts.observe_user_text("ACME-12");
+        pane.flush_chat_facts(true, cx);
+        // Still in flight: quit must not depend on its UI completion callback.
+        pane.controller.chat_facts.observe_user_text("OPS-12");
+        assert!(
+            pane.controller
+                .chat_facts
+                .take_due(std::time::Instant::now(), true)
+                .is_none()
+        );
+        pane.quit_runtime(cx);
+    });
+    // Queuing the forced flush returned while the worker was blocked.
+    release.send(()).unwrap();
+    shutdown.drain().unwrap();
+    let path = facts::facts_path(
+        &facts::facts_dir(&dir.path().join("live")),
+        gitterm_core::chats::ChatBackend::Claude,
+        "placeholder-facts",
+    )
+    .unwrap();
+    assert_eq!(
+        chat_facts::load_facts(&path).unwrap().unwrap().issue_keys,
+        vec!["ACME-12", "OPS-12"]
+    );
+}
+
+#[gpui::test]
+fn chat_facts_f6_pane_release_flushes_within_debounce(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat_facts::{self, runtime as facts};
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (dir, preview) = tests::fixture();
+    let shutdown = RuntimeShutdown::new();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        facts_fixture_pane(shutdown.clone(), dir.path(), &preview, window, cx)
+    });
+    pane.update(cx, |pane, _| {
+        // Prime the collector's last flush, then add buffered observations.
+        pane.controller
+            .chat_facts
+            .take_catch_up(std::time::Instant::now())
+            .unwrap();
+        pane.controller.chat_facts.flush_done();
+        pane.controller.chat_facts.observe_user_text("ACME-12");
+        pane.controller.chat_facts.observe_with_cwd(
+            &facts_tool(
+                "write",
+                "Write",
+                serde_json::json!({"file_path":"~/notes.md"}),
+            ),
+            Some(dir.path()),
+            Some(dir.path()),
+        );
+        assert!(
+            pane.controller
+                .chat_facts
+                .take_due(std::time::Instant::now(), false)
+                .is_none()
+        );
+    });
+    let weak = pane.downgrade();
+    drop(pane);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none());
+    shutdown.drain().unwrap();
+    let path = facts::facts_path(
+        &facts::facts_dir(&dir.path().join("live")),
+        gitterm_core::chats::ChatBackend::Claude,
+        "placeholder-facts",
+    )
+    .unwrap();
+    let saved = chat_facts::load_facts(&path).unwrap().unwrap();
+    assert_eq!(saved.issue_keys, vec!["ACME-12"]);
+    assert_eq!(saved.documents, vec![dir.path().join("notes.md")]);
+}

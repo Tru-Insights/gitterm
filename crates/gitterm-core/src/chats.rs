@@ -495,10 +495,12 @@ mod tests {
         entry.facts = Some(ChatFacts {
             issue_keys: vec!["PRJ-101".into(), "PRJ-102".into()],
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: PathBuf::from("/Users/me/GitRepo/acme/infra"),
                 edits: 190,
             }],
             checkouts: vec![CheckoutTouch {
+                extra: Default::default(),
                 repo: PathBuf::from("/Users/me/GitRepo/acme/blobfs-gateway"),
                 dir: PathBuf::from("/Users/me/GitRepo/acme/.worktrees/blobfs-gateway-prj-102"),
                 branch: Some("prj-102-cloud-backend".into()),
@@ -506,6 +508,7 @@ mod tests {
                 last: String::new(),
             }],
             children: vec![ChatChild {
+                extra: Default::default(),
                 session_id: "toolu_1".into(),
                 kind: ChildKind::Subagent,
                 delegation_id: None,

@@ -2902,6 +2902,7 @@ mod tests {
             chat_facts::ChatFacts {
                 prs: vec![task_pr(4)],
                 children: vec![chat_facts::ChatChild {
+                    extra: Default::default(),
                     session_id: "saved-child".into(),
                     kind: chat_facts::ChildKind::Worker,
                     delegation_id: None,
@@ -2988,6 +2989,7 @@ mod tests {
     fn task_pr(number: u64) -> PrRef {
         let key = PrKey::new("acme/api", number);
         PrRef {
+            extra: Default::default(),
             repo: key.repo.clone(),
             number,
             url: key.url(),
@@ -3139,6 +3141,7 @@ mod tests {
     fn unindexed_roots_keep_saved_and_linked_descendants_with_cycles() {
         let dir = tempfile::tempdir().unwrap();
         let child = |id: &str| chat_facts::ChatChild {
+            extra: Default::default(),
             session_id: id.into(),
             kind: chat_facts::ChildKind::Worker,
             delegation_id: None,
@@ -3176,6 +3179,7 @@ mod tests {
     fn taken_over_workers_prs_belong_only_to_the_resolved_root() {
         let dir = tempfile::tempdir().unwrap();
         let child = |id: &str| chat_facts::ChatChild {
+            extra: Default::default(),
             session_id: id.into(),
             kind: chat_facts::ChildKind::Worker,
             delegation_id: None,
@@ -3412,6 +3416,7 @@ mod tests {
             dead_cwd: false,
             facts: Some(chat_facts::ChatFacts {
                 prs: vec![PrRef {
+                    extra: Default::default(),
                     repo: "Acme/API".into(),
                     ..task_pr(7)
                 }],

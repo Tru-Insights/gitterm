@@ -86,13 +86,35 @@ pub struct ChatDigest {
     pub waiting: Vec<WaitingAsk>,
 }
 
+/// Claude's generated user-message wrappers, matched as complete tag names.
+fn is_harness_wrapper(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let tag = rest
+        .split(['>', '/', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    matches!(
+        tag,
+        "task-notification"
+            | "system-reminder"
+            | "command-name"
+            | "command-message"
+            | "command-args"
+            | "local-command-stdout"
+            | "local-command-stderr"
+            | "local-command-caveat"
+    )
+}
+
 /// Whether a user message is the human's own request.
 pub fn is_human_request(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty()
         // CLI injections: <task-notification>, <system-reminder>, command
         // wrappers and caveats.
-        || text.starts_with('<')
+        || is_harness_wrapper(text)
         || text.starts_with("[Request interrupted")
         || text.starts_with("This session is being continued from a previous conversation")
     {

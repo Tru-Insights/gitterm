@@ -107,6 +107,7 @@ pub fn subagent_child(id: &str, name: &str, input: &Value) -> Option<ChatChild> 
         return None;
     }
     Some(ChatChild {
+        extra: Default::default(),
         session_id: id.to_string(),
         kind: ChildKind::Subagent,
         delegation_id: None,
@@ -145,7 +146,7 @@ pub enum PromptSource {
 /// Transcript-only fallback for origins the harness does not persist.
 fn injected_issue_prompt(text: &str) -> bool {
     let text = text.trim_start();
-    text.starts_with('<')
+    !crate::chat_summary::is_human_request(text)
         || crate::chat::history::is_delivery_message(text)
         || text.starts_with("Continue GitTerm task ")
         || text.starts_with("Code review request (from GitTerm's Review… button).")
@@ -540,8 +541,8 @@ fn write_facts_inner(path: &Path, facts: &ChatFacts) -> Result<(), String> {
         })
 }
 
-/// The completion file is written last: a partial copy can never authorize a
-/// migration. A config-wide lock serializes chats reaching their first refresh.
+/// Only a fully copied, synced and published directory authorizes migration.
+/// Staging directories (even with a marker) never count as completed backups.
 fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
     static BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _held = BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -555,29 +556,51 @@ fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
     let backup = || -> std::io::Result<()> {
         for entry in std::fs::read_dir(parent)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                if entry.file_type()?.is_dir()
-                    && std::fs::symlink_metadata(entry.path().join(COMPLETE))
-                        .is_ok_and(|meta| meta.is_file())
-                {
-                    return Ok(());
-                }
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            if !entry.file_type()?.is_dir() {
                 return Err(std::io::Error::other(format!(
-                    "incomplete or invalid backup {}",
+                    "invalid backup {}",
                     entry.path().display()
                 )));
             }
+            if std::fs::symlink_metadata(entry.path().join(COMPLETE))
+                .is_ok_and(|meta| meta.is_file())
+            {
+                return Ok(());
+            }
+            // Preserve pre-fix partial backups, but do not let them block recovery.
+            std::fs::rename(
+                entry.path(),
+                parent.join(format!(
+                    ".{name}.issue-keys-incomplete-{}",
+                    uuid::Uuid::new_v4().simple()
+                )),
+            )?;
         }
-        let destination = parent.join(format!("{prefix}{}", chrono::Utc::now().format("%Y-%m-%d")));
-        // create_dir, never create_dir_all: an existing backup is never overwritten.
-        std::fs::create_dir(&destination)?;
-        copy_facts_directory(dir, &destination)?;
+        let staging = parent.join(format!(".{name}.issue-keys-backup-tmp"));
+        match std::fs::symlink_metadata(&staging) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&staging)?,
+            Ok(_) => return Err(std::io::Error::other("invalid backup staging directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::create_dir(&staging)?;
+        copy_facts_directory(dir, &staging)?;
         let mut completion = std::fs::File::options()
             .write(true)
             .create_new(true)
-            .open(destination.join(COMPLETE))?;
+            .open(staging.join(COMPLETE))?;
         std::io::Write::write_all(&mut completion, b"issue_keys_version=1\n")?;
-        completion.sync_all()
+        completion.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(&staging)?.sync_all()?;
+        let destination = parent.join(format!("{prefix}{}", chrono::Utc::now().format("%Y-%m-%d")));
+        std::fs::rename(&staging, &destination)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     };
     backup().map_err(|error| {
         let message = format!(
@@ -589,27 +612,66 @@ fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
     })
 }
 
+/// Match only the atomic writer's .<filename>.<pid>.<uuid>.tmp files.
+fn facts_write_temporary(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name
+        .to_str()
+        .and_then(|s| s.strip_prefix('.'))
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = name.rsplitn(3, '.');
+    let (Some(id), Some(pid), Some(file)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !file.is_empty()
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
     for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if facts_write_temporary(&entry.file_name()) {
+            continue;
+        }
         if entry.file_name() == ".issue-keys-backup-complete" {
             return Err(std::io::Error::other(
                 "reserved backup completion file in facts directory",
             ));
         }
         let target = destination.join(entry.file_name());
-        let kind = entry.file_type()?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if kind.is_dir() {
             std::fs::create_dir(&target)?;
-            copy_facts_directory(&entry.path(), &target)?;
+            match copy_facts_directory(&entry.path(), &target) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::remove_dir_all(&target)?
+                }
+                result => result?,
+            }
         } else if kind.is_file() {
-            // No clobber even if a file appeared since create_dir.
+            let mut input = match std::fs::File::open(entry.path()) {
+                Ok(input) => input,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let mut output = std::fs::File::options()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            let mut input = std::fs::File::open(entry.path())?;
             output.set_permissions(input.metadata()?.permissions())?;
             std::io::copy(&mut input, &mut output)?;
             output.sync_all()?;
@@ -620,6 +682,8 @@ fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()
             )));
         }
     }
+    #[cfg(unix)]
+    std::fs::File::open(destination)?.sync_all()?;
     Ok(())
 }
 
@@ -1891,6 +1955,7 @@ fn subagent_from_meta(transcript: &Path) -> Option<ChatChild> {
             .map(str::to_string)
     };
     Some(ChatChild {
+        extra: Default::default(),
         session_id: field("toolUseId").unwrap_or_else(|| stem.to_string()),
         kind: ChildKind::Subagent,
         delegation_id: None,
@@ -2132,6 +2197,7 @@ pub fn store_links(
         let kind = delegation_child_kind(delegation.kind);
         let title = child_title(&delegation.brief);
         let child = |session_id: String, kind: ChildKind, task_id: Option<String>| ChatChild {
+            extra: Default::default(),
             session_id,
             kind,
             delegation_id: Some(delegation.delegation_id.clone()),
@@ -2190,6 +2256,7 @@ pub fn store_links(
             links.push(ChildLink {
                 parent: parent.clone(),
                 child: ChatChild {
+                    extra: Default::default(),
                     session_id: conversation.session_id.clone(),
                     kind: ChildKind::Worker,
                     delegation_id: None,
@@ -2261,22 +2328,133 @@ branch refs/heads/tracey/tru-12-thing
     }
 
     #[test]
+    fn f3_markup_prefixed_human_issue_keys_survive_harness_filter() {
+        let mut raw = RawFacts::default();
+        for text in [
+            "<issue>ACME-12</issue> please fix this",
+            "<system-reminder-note>OPS-12</system-reminder-note>",
+        ] {
+            observe_claude_line(
+                &mut raw,
+                &json!({"type":"user", "message":{"content":text}}).to_string(),
+                None,
+                true,
+            );
+        }
+        for tag in [
+            "system-reminder",
+            "task-notification",
+            "command-name",
+            "command-message",
+            "command-args",
+            "local-command-stdout",
+            "local-command-stderr",
+            "local-command-caveat",
+        ] {
+            for opening in [format!("<{tag}>"), format!("<{tag} source=\"harness\">")] {
+                observe_claude_line(&mut raw, &json!({"type":"user", "message":{"content":format!("  {opening}OPS-99</{tag}>")}}).to_string(), None, true);
+            }
+        }
+        assert_eq!(raw.issue_keys, vec!["ACME-12", "OPS-12"]);
+    }
+
+    #[test]
+    fn f4_plain_user_continuation_summary_contributes_no_issue_keys() {
+        let mut raw = RawFacts::default();
+        for content in [json!("  This session is being continued from a previous conversation that ran out of context. OPS-99"), json!([{"type":"text", "text":"This session is being continued from a previous conversation OPS-98"}]), json!("Please continue ACME-12")] {
+            observe_claude_line(&mut raw, &json!({"type":"user", "message":{"content":content}}).to_string(), None, true);
+        }
+        assert_eq!(raw.issue_keys, vec!["ACME-12"]);
+    }
+
+    #[test]
+    fn f2_backup_survives_concurrent_atomic_writes_and_abandoned_staging() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Barrier,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("chat-meta");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..32 {
+            write_facts(&dir.join(format!("chat-{i}.json")), &ChatFacts::default()).unwrap();
+        }
+        // A crashed staging copy is not a published backup, even with a marker.
+        let staging = tmp.path().join(".chat-meta.issue-keys-backup-tmp");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join(".issue-keys-backup-complete"), b"interrupted").unwrap();
+        std::fs::write(staging.join("incomplete.json"), b"partial").unwrap();
+        let legacy_partial = tmp.path().join("chat-meta.bak-issue-keys-2000-01-01");
+        std::fs::create_dir(&legacy_partial).unwrap();
+        std::fs::write(legacy_partial.join("partial.json"), b"preserve partial").unwrap();
+        let transient = dir.join(".fixture.json.123.0123456789abcdef0123456789abcdef.tmp");
+        std::fs::write(&transient, b"in progress").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Barrier::new(2));
+        let writer = {
+            let (dir, stop, ready) = (dir.clone(), stop.clone(), ready.clone());
+            std::thread::spawn(move || {
+                ready.wait();
+                let mut i = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    let mut facts = ChatFacts::default();
+                    facts.add_issue_key("ACME-12");
+                    write_facts(&dir.join(format!("chat-{}.json", i % 32)), &facts).unwrap();
+                    i += 1;
+                }
+                i
+            })
+        };
+        ready.wait();
+        let result = ensure_issue_keys_backup(&dir);
+        stop.store(true, Ordering::SeqCst);
+        assert!(writer.join().unwrap() > 0);
+        result.unwrap();
+        let backup = tmp.path().join(format!(
+            "chat-meta.bak-issue-keys-{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        assert!(backup.join(".issue-keys-backup-complete").is_file());
+        assert!(!backup.join(transient.file_name().unwrap()).exists());
+        assert!(!backup.join("incomplete.json").exists());
+        assert!(!staging.exists());
+        for i in 0..32 {
+            load_facts(&backup.join(format!("chat-{i}.json")))
+                .unwrap()
+                .unwrap();
+        }
+        let preserved = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".chat-meta.issue-keys-incomplete-")
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read(preserved.path().join("partial.json")).unwrap(),
+            b"preserve partial"
+        );
+    }
+
+    #[test]
     fn issue_keys_reject_generic_prefixes_and_uuid_hex_runs() {
         assert_eq!(issue_keys_in_text("PR-1 STAGE-0 STEP-1 GPT-6 UTF-8 ISO-9001 SHA-256 RFC-1 HTTP-2 TRU-5 OPS-12 FUL-3 01234567-bbfc-4607-abcd-0123456789ab 01234567-BFC3-4607-ABCD-0123456789AB BFC3-4607abcd"), vec!["TRU-5", "OPS-12", "FUL-3"]);
     }
 
     #[test]
-    fn legacy_issue_keys_recomputed_once_after_backup_preserving_other_facts() {
+    fn legacy_issue_keys_recomputed_once_after_backup_preserving_other_facts_f1_nested_unknowns() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("chat-meta");
         std::fs::create_dir(&dir).unwrap();
         let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
         let old = json!({
             "issue_keys":["OPS-99", "PR-1"], "documents":["/placeholder/keep.md"],
-            "repos_touched":[{"dir":"/placeholder/repo", "edits":7}],
-            "checkouts":[{"repo":"/placeholder/repo", "dir":"/placeholder/ops-12", "branch":"ops-12", "edits":3, "last":"2026-01-01T00:00:00Z"}],
-            "children":[{"session_id":"placeholder-child", "kind":"worker"}],
-            "prs":[{"repo":"acme/repo", "number":1, "url":"https://github.com/acme/repo/pull/1"}],
+            "repos_touched":[{"dir":"/placeholder/repo", "edits":7, "future":{"nested":[1,{"value":"repo"}]}}],
+            "checkouts":[{"repo":"/placeholder/repo", "dir":"/placeholder/ops-12", "branch":"ops-12", "edits":3, "last":"2026-01-01T00:00:00Z", "future":{"nested":[2,{"value":"checkout"}]}}],
+            "children":[{"session_id":"placeholder-child", "kind":"worker", "future":{"nested":[3,{"value":"child"}]}}],
+            "prs":[{"repo":"acme/repo", "number":1, "url":"https://github.com/acme/repo/pull/1", "future":{"nested":[4,{"value":"pr"}]}}],
             "backfilled":true, "documents_backfilled":true,
             "unknown_future_field":{"nested":[1,2,3]}
         });
@@ -2410,10 +2588,12 @@ branch refs/heads/tracey/tru-12-thing
         assert!(refresh().is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_file(link).unwrap();
-        assert!(refresh()
-            .unwrap_err()
-            .contains("incomplete or invalid backup"));
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // Retry replaces abandoned staging; only the new completed backup permits rewriting.
+        refresh().unwrap();
+        assert_eq!(
+            load_facts(&path).unwrap().unwrap().issue_keys,
+            vec!["ACME-12"]
+        );
     }
 
     #[test]
@@ -2494,10 +2674,12 @@ branch refs/heads/tracey/tru-12-thing
         let facts = ChatFacts {
             repos_touched: vec![
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/visited".into(),
                     edits: 0,
                 },
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/edited".into(),
                     edits: 2,
                 },
@@ -3032,6 +3214,7 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(
             facts.repos_touched,
             vec![RepoTouch {
+                extra: Default::default(),
                 dir: PathBuf::from("/repos/app"),
                 edits: 3
             }]
@@ -3064,6 +3247,7 @@ branch refs/heads/tracey/tru-12-thing
         }
         scan.add_issue_key("TRU-2");
         scan.add_child(ChatChild {
+            extra: Default::default(),
             session_id: "toolu_1".into(),
             kind: ChildKind::Subagent,
             delegation_id: None,
@@ -3580,6 +3764,7 @@ branch refs/heads/tracey/tru-12-thing
         let mut facts = ChatFacts::default();
         raw.resolve_into(&mut facts, &mut GitResolver::default());
         facts.add_pr(PrRef {
+            extra: Default::default(),
             repo: "ACME/api".into(),
             number: 13,
             url: "https://github.com/ACME/api/pull/13".into(),
@@ -3937,6 +4122,7 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(written, old);
         let mut with_pr = facts;
         with_pr.add_pr(PrRef {
+            extra: Default::default(),
             repo: "acme/api".into(),
             number: 12,
             url: "https://github.com/acme/api/pull/12".into(),
@@ -4558,6 +4744,7 @@ branch refs/heads/tracey/tru-12-thing
 
     fn child(id: &str, kind: ChildKind) -> ChatChild {
         ChatChild {
+            extra: Default::default(),
             session_id: id.into(),
             kind,
             delegation_id: None,
@@ -4761,6 +4948,7 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(
             facts.repos_touched,
             vec![RepoTouch {
+                extra: Default::default(),
                 dir: canonical_repo.clone(),
                 edits: 2
             }]

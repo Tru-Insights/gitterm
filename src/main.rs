@@ -49008,10 +49008,12 @@ mod tests {
                     facts: Some(chat_facts::ChatFacts {
                         issue_keys: vec!["TRU-268".into(), format!("TRU-{}", 300 + n)],
                         repos_touched: vec![chat_facts::RepoTouch {
+                            extra: Default::default(),
                             dir: repo.clone(),
                             edits: 8,
                         }],
                         checkouts: vec![chat_facts::CheckoutTouch {
+                            extra: Default::default(),
                             repo: repo.clone(),
                             dir: cwd.clone(),
                             branch: Some(task.branch.clone()),
@@ -49201,6 +49203,7 @@ mod tests {
             .unwrap()
             .repos_touched
             .push(chat_facts::RepoTouch {
+                extra: Default::default(),
                 dir: joined.clone(),
                 edits: 1,
             });
@@ -53857,6 +53860,7 @@ mod tests {
         }
         for (dir, edits) in [("/r/auth-service", 32), ("/r/infra", 135), ("/r/socket", 0)] {
             facts.repos_touched.push(chat_facts::RepoTouch {
+                extra: Default::default(),
                 dir: PathBuf::from(dir),
                 edits,
             });
@@ -53868,6 +53872,7 @@ mod tests {
             ("d", chat_facts::ChildKind::Review),
         ] {
             facts.add_child(chat_facts::ChatChild {
+                extra: Default::default(),
                 session_id: id.to_string(),
                 kind,
                 delegation_id: None,

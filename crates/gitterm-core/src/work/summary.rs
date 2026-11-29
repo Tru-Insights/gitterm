@@ -1315,6 +1315,7 @@ mod tests {
 
     fn touch(repo: &str, dir: &str, branch: &str, edits: u64, last: &str) -> CheckoutTouch {
         CheckoutTouch {
+            extra: Default::default(),
             repo: PathBuf::from(repo),
             dir: PathBuf::from(dir),
             branch: Some(branch.into()),
@@ -1349,10 +1350,12 @@ mod tests {
         a.facts = Some(ChatFacts {
             repos_touched: vec![
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/infra".into(),
                     edits: 5,
                 },
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/docs".into(),
                     edits: 0,
                 },
@@ -1363,10 +1366,12 @@ mod tests {
         b.facts = Some(ChatFacts {
             repos_touched: vec![
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/api".into(),
                     edits: 3,
                 },
                 RepoTouch {
+                    extra: Default::default(),
                     dir: "/w/infra".into(),
                     edits: 1,
                 },
@@ -1435,6 +1440,7 @@ mod tests {
         let ago = |hours: u64| now - Duration::from_secs(hours * 3600);
         let repo_facts = |dir: &str| ChatFacts {
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: dir.into(),
                 edits: 1,
             }],
@@ -1505,6 +1511,7 @@ mod tests {
                 ),
                 // Detached worktree only visited: not owned.
                 CheckoutTouch {
+                    extra: Default::default(),
                     branch: None,
                     ..touch(
                         "/r/infra",
@@ -1516,6 +1523,7 @@ mod tests {
                 },
                 // Detached worktree edited: owned.
                 CheckoutTouch {
+                    extra: Default::default(),
                     branch: None,
                     ..touch(
                         "/r/infra",
@@ -1527,6 +1535,7 @@ mod tests {
                 },
             ],
             children: vec![ChatChild {
+                extra: Default::default(),
                 session_id: "worker".into(),
                 kind: ChildKind::Worker,
                 delegation_id: None,
@@ -1686,6 +1695,7 @@ mod tests {
         let now = SystemTime::now();
         let edit = |dir: &str, edits: u64| ChatFacts {
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: dir.into(),
                 edits,
             }],
@@ -1732,6 +1742,7 @@ mod tests {
         let ago = |hours: u64| now - Duration::from_secs(hours * 3600);
         let edit = |dir: &str, edits: u64| ChatFacts {
             repos_touched: vec![RepoTouch {
+                extra: Default::default(),
                 dir: dir.into(),
                 edits,
             }],
