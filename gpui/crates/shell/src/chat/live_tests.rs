@@ -368,6 +368,53 @@ fn live_host_must_share_production_authority_and_namespace() {
 }
 
 #[test]
+fn chat_facts_live_prompt_uses_human_source_only() {
+    use gitterm_core::chat_facts::runtime::PromptSource;
+    let mut controller = Controller::new();
+    controller.live = true;
+    let (release, gate) = std::sync::mpsc::sync_channel(0);
+    let (runtime, _events) = Session::spawn_runtime(move |_| {
+        gate.recv().unwrap();
+        Err("fixture initialization stopped".into())
+    });
+    controller.runtime = Some(runtime.into());
+    for (text, source) in [
+        (
+            "GitTerm delivery (not typed by the user):\nOPS-12",
+            PromptSource::Application,
+        ),
+        ("look at ACME-12", PromptSource::Human),
+    ] {
+        let (receipt, _) = controller.dispatch_from(
+            ChatIntent::Send {
+                text: text.into(),
+                images: vec![],
+            },
+            source,
+        );
+        assert_eq!(
+            receipt.state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    }
+    assert_eq!(
+        controller
+            .chat_facts
+            .take_due(std::time::Instant::now(), true)
+            .unwrap()
+            .issue_keys,
+        vec!["ACME-12"]
+    );
+    release.send(()).unwrap();
+    let mut runtime = controller.runtime.take().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(runtime.completed())
+        .unwrap();
+}
+
+#[test]
 fn live_first_turn_is_admitted_while_initialization_is_pending() {
     let mut controller = Controller::new();
     controller.live = true;

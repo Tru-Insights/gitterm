@@ -74,6 +74,7 @@ struct Controller {
     live: bool,
     remote: bool,
     message: u64,
+    chat_facts: gitterm_core::chat_facts::runtime::LiveFacts,
     correlations: HashMap<CommandCorrelation, AttemptId>,
     config: gitterm_core::chat::types::AgentBackendConfig,
 }
@@ -100,6 +101,8 @@ impl Controller {
                 |_, _| {},
             );
         }
+        let mut chat_facts = gitterm_core::chat_facts::runtime::LiveFacts::default();
+        chat_facts.request_catch_up();
         Self {
             adapter,
             target,
@@ -109,6 +112,7 @@ impl Controller {
             live: false,
             remote: false,
             message: 0,
+            chat_facts,
             correlations: HashMap::new(),
             config: resume::default_config(),
         }
@@ -161,7 +165,22 @@ impl Controller {
             );
         }
     }
+    #[cfg(test)]
     fn dispatch(&mut self, intent: ChatIntent) -> (Receipt, Update) {
+        self.dispatch_from(
+            intent,
+            gitterm_core::chat_facts::runtime::PromptSource::Human,
+        )
+    }
+    fn dispatch_from(
+        &mut self,
+        intent: ChatIntent,
+        source: gitterm_core::chat_facts::runtime::PromptSource,
+    ) -> (Receipt, Update) {
+        let prompt = match &intent {
+            ChatIntent::Send { text, .. } => Some(text.clone()),
+            _ => None,
+        };
         let answer = match &intent {
             ChatIntent::Answer { answer, .. } => answer.as_ref(),
             intent => intent,
@@ -233,6 +252,11 @@ impl Controller {
             )
         {
             self.correlations.remove(&correlation);
+        }
+        if result.0.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+            && let Some(text) = prompt
+        {
+            self.chat_facts.observe_prompt(&text, source);
         }
         result
     }
@@ -718,6 +742,18 @@ impl ChatPane {
         })
     }
     fn dispatch(&mut self, intent: ChatIntent, cx: &mut Context<Self>) -> Receipt {
+        self.dispatch_from(
+            intent,
+            gitterm_core::chat_facts::runtime::PromptSource::Human,
+            cx,
+        )
+    }
+    fn dispatch_from(
+        &mut self,
+        intent: ChatIntent,
+        source: gitterm_core::chat_facts::runtime::PromptSource,
+        cx: &mut Context<Self>,
+    ) -> Receipt {
         if self.defaults_loading {
             return Receipt::rejected("Chat settings are still loading");
         }
@@ -770,13 +806,110 @@ impl ChatPane {
             }
         }
         let sending = matches!(&intent, ChatIntent::Send { .. });
-        let (receipt, update) = self.controller.dispatch(intent);
+        let (receipt, update) = self.controller.dispatch_from(intent, source);
         if sending && receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
             self.notification_attention.working();
         }
         self.pending.push(update);
         self.changed(cx);
+        self.flush_chat_facts(true, cx);
         receipt
+    }
+    fn flush_chat_facts(&mut self, force: bool, cx: &mut Context<Self>) {
+        use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
+        if !self.controller.live
+            || self.remote.is_some()
+            || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
+        {
+            return;
+        }
+        let Some(tab) = &self.live_tab else {
+            return;
+        };
+        let Some(id) = tab.tab.chat_session_id.clone() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let (pending, catch_up) = match self.controller.chat_facts.take_catch_up(now) {
+            Some(pending) => (pending, true),
+            None => match self.controller.chat_facts.take_due(now, force) {
+                Some(pending) => (pending, false),
+                None => return,
+            },
+        };
+        let dir = facts::facts_dir(tab.services.state_root());
+        let source = self.controller.source.clone();
+        let job = cx.background_executor().spawn(async move {
+            facts::facts_path(&dir, ChatBackend::Claude, &id)?;
+            #[cfg(not(test))]
+            let transcript = if catch_up {
+                let projects = provider::live_provider_root()
+                    .map_err(|error| error.to_string())?
+                    .join("projects");
+                let directories = match std::fs::read_dir(&projects) {
+                    Ok(directories) => Some(directories),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(format!(
+                            "Read Claude projects {}: {error}",
+                            projects.display()
+                        ));
+                    }
+                };
+                let mut found = None;
+                for directory in directories.into_iter().flatten() {
+                    let directory =
+                        directory.map_err(|error| format!("Read Claude project: {error}"))?;
+                    if directory
+                        .file_type()
+                        .map_err(|error| error.to_string())?
+                        .is_dir()
+                    {
+                        let path = directory.path().join(format!("{id}.jsonl"));
+                        if path.is_file() {
+                            found = Some(path);
+                            break;
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            // Fixture tests never discover a host provider directory.
+            #[cfg(test)]
+            let transcript = {
+                let _ = catch_up;
+                None::<PathBuf>
+            };
+            facts::flush_live(
+                &dir,
+                ChatBackend::Claude,
+                &id,
+                pending,
+                vec![],
+                transcript.as_deref(),
+                facts::FactPaths::default(),
+            )
+        });
+        cx.spawn(async move |pane, cx| {
+            let result = job.await;
+            _ = pane.update(cx, |pane, cx| {
+                if pane.controller.source != source {
+                    return;
+                }
+                pane.controller.chat_facts.flush_done();
+                if let Err(error) = result {
+                    eprintln!("[chat-facts] GPUI live flush: {error}");
+                    pane.view
+                        .update(cx, |view, cx| view.set_status_error(error, cx));
+                }
+                if pane.controller.chat_facts.has_pending() {
+                    pane.flush_chat_facts(true, cx);
+                }
+            });
+        })
+        .detach();
     }
     fn launch_live(&mut self, cx: &mut Context<Self>) -> Result<()> {
         if matches!(
@@ -856,11 +989,12 @@ impl ChatPane {
     /// `ChannelAccepted` means the runtime took the prompt, as Iced's
     /// `submit_prompt` Ok does; any other state means nothing was sent.
     pub(crate) fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Receipt {
-        self.dispatch(
+        self.dispatch_from(
             ChatIntent::Send {
                 text,
                 images: vec![],
             },
+            gitterm_core::chat_facts::runtime::PromptSource::Application,
             cx,
         )
     }
@@ -1240,6 +1374,14 @@ impl ChatPane {
         if self.controller.live
             && let RuntimeEvent::Harness(event) = &event
         {
+            if self.remote.is_none()
+                && self.controller.config.backend()
+                    == gitterm_core::chat::types::AgentBackend::Claude
+            {
+                self.controller
+                    .chat_facts
+                    .observe_with_cwd(event, None, Some(&self.saved.cwd));
+            }
             let prs = self.created_prs.observe(event);
             if !prs.is_empty()
                 && let Some(chat) = self
@@ -1304,6 +1446,7 @@ impl ChatPane {
         if history_gap {
             self.reload_remote_history(false, cx);
         }
+        self.flush_chat_facts(turn_ended || exited, cx);
         if turn_ended {
             self.refresh_checkout_head(cx);
             cx.emit(TurnEnded(rate_limit));

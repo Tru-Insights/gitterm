@@ -135,6 +135,23 @@ pub struct RawTouch {
     pub at: String,
 }
 
+/// Origin known by the host at submission, before it becomes transcript text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptSource {
+    Human,
+    Application,
+}
+
+/// Transcript-only fallback for origins the harness does not persist.
+fn injected_issue_prompt(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with('<')
+        || crate::chat::history::is_delivery_message(text)
+        || text.starts_with("Continue GitTerm task ")
+        || text.starts_with("Code review request (from GitTerm's Review… button).")
+        || text.starts_with("Consult request (from GitTerm's Consult… button).")
+}
+
 /// Facts as observed, before paths are resolved against git. Live tabs
 /// and transcript scans both produce these.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -215,6 +232,12 @@ impl RawFacts {
         }
         if let Some(child) = subagent_child(id, name, input) {
             self.add_child(child);
+        }
+    }
+
+    pub fn observe_prompt(&mut self, text: &str, source: PromptSource) {
+        if source == PromptSource::Human {
+            self.observe_user_text(text);
         }
     }
 
@@ -517,6 +540,126 @@ fn write_facts_inner(path: &Path, facts: &ChatFacts) -> Result<(), String> {
         })
 }
 
+/// The completion file is written last: a partial copy can never authorize a
+/// migration. A config-wide lock serializes chats reaching their first refresh.
+fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
+    static BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let parent = dir.parent().ok_or("facts directory has no parent")?;
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid facts directory")?;
+    let prefix = format!("{name}.bak-issue-keys-");
+    const COMPLETE: &str = ".issue-keys-backup-complete";
+    let backup = || -> std::io::Result<()> {
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                if entry.file_type()?.is_dir()
+                    && std::fs::symlink_metadata(entry.path().join(COMPLETE))
+                        .is_ok_and(|meta| meta.is_file())
+                {
+                    return Ok(());
+                }
+                return Err(std::io::Error::other(format!(
+                    "incomplete or invalid backup {}",
+                    entry.path().display()
+                )));
+            }
+        }
+        let destination = parent.join(format!("{prefix}{}", chrono::Utc::now().format("%Y-%m-%d")));
+        // create_dir, never create_dir_all: an existing backup is never overwritten.
+        std::fs::create_dir(&destination)?;
+        copy_facts_directory(dir, &destination)?;
+        let mut completion = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(destination.join(COMPLETE))?;
+        std::io::Write::write_all(&mut completion, b"issue_keys_version=1\n")?;
+        completion.sync_all()
+    };
+    backup().map_err(|error| {
+        let message = format!(
+            "cannot back up {} before issue-key recompute: {error}",
+            dir.display()
+        );
+        eprintln!("[chat-facts] {message}");
+        message
+    })
+}
+
+fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_name() == ".issue-keys-backup-complete" {
+            return Err(std::io::Error::other(
+                "reserved backup completion file in facts directory",
+            ));
+        }
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_facts_directory(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            // No clobber even if a file appeared since create_dir.
+            let mut output = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            let mut input = std::fs::File::open(entry.path())?;
+            output.set_permissions(input.metadata()?.permissions())?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        } else {
+            return Err(std::io::Error::other(format!(
+                "unsupported backup entry {}",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replaces only legacy issue keys. Saved checkout evidence still counts even
+/// when an old tool call has fallen out of the transcript. All other fields,
+/// including unknown JSON, stay in the loaded object.
+fn recompute_issue_keys(
+    facts: &mut ChatFacts,
+    path: &Path,
+    raw: &RawFacts,
+    resolver: &mut GitResolver,
+) -> Result<bool, String> {
+    if facts.issue_keys_version >= ISSUE_KEYS_VERSION || raw.scan_incomplete {
+        return Ok(false);
+    }
+    if path.exists() {
+        ensure_issue_keys_backup(path.parent().ok_or("facts file has no parent")?)?;
+    }
+    let mut fresh = ChatFacts::default();
+    raw.clone().resolve_into(&mut fresh, resolver);
+    for checkout in &facts.checkouts {
+        if checkout.edits == 0 && checkout.dir == checkout.repo {
+            continue;
+        }
+        for name in checkout
+            .branch
+            .iter()
+            .map(String::as_str)
+            .chain(checkout.dir.file_name().and_then(|name| name.to_str()))
+        {
+            for key in issue_keys_in_name(name) {
+                fresh.add_issue_key(&key);
+            }
+        }
+    }
+    facts.issue_keys = fresh.issue_keys;
+    facts.issue_keys_version = ISSUE_KEYS_VERSION;
+    Ok(true)
+}
+
 /// The lock every read-merge-write of the facts file at `path` holds, so
 /// the live writer, the PR catch-up and the backfill (each on its own
 /// blocking thread) never drop each other's additions. One per path for the
@@ -616,8 +759,12 @@ impl LiveFacts {
         }
     }
 
+    pub fn observe_prompt(&mut self, text: &str, source: PromptSource) {
+        self.pending.observe_prompt(text, source);
+    }
+
     pub fn observe_user_text(&mut self, text: &str) {
-        self.pending.observe_user_text(text);
+        self.observe_prompt(text, PromptSource::Human);
     }
 
     /// The observations to write now, if any are due and no write is in
@@ -704,10 +851,13 @@ pub fn flush_live(
     let mut resolver = GitResolver::with_repos(paths.repos);
     let (mut facts, caught_up) = match catch_up {
         Some(transcript) => {
-            catch_up_from_transcript(existing, &path, transcript, paths.home, &mut resolver)
+            catch_up_from_transcript(existing, &path, transcript, paths.home, &mut resolver)?
         }
         None => (existing.unwrap_or_default(), Vec::new()),
     };
+    if !path.exists() {
+        facts.issue_keys_version = ISSUE_KEYS_VERSION;
+    }
     pending.resolve_into(&mut facts, &mut resolver);
     for child in children {
         facts.add_child(child);
@@ -736,7 +886,7 @@ fn catch_up_from_transcript(
     transcript: &Path,
     home: Option<&Path>,
     resolver: &mut GitResolver,
-) -> (ChatFacts, Vec<PrRef>) {
+) -> Result<(ChatFacts, Vec<PrRef>), String> {
     let mtime = match std::fs::metadata(transcript).and_then(|meta| meta.modified()) {
         Ok(mtime) => mtime,
         Err(error) => {
@@ -744,7 +894,7 @@ fn catch_up_from_transcript(
                 "[chat-facts] catch-up cannot read {}: {error}",
                 transcript.display()
             );
-            return (existing.unwrap_or_default(), Vec::new());
+            return Ok((existing.unwrap_or_default(), Vec::new()));
         }
     };
     // Reconcile even a current facts file: repair positively identified false
@@ -759,14 +909,15 @@ fn catch_up_from_transcript(
                 "[chat-facts] catch-up cannot read {}: {error}",
                 transcript.display()
             );
-            return (existing.unwrap_or_default(), Vec::new());
+            return Ok((existing.unwrap_or_default(), Vec::new()));
         }
     };
     let mut facts = existing.unwrap_or_default();
+    recompute_issue_keys(&mut facts, path, &raw, resolver)?;
     let added = raw.reconcile_prs(&mut facts);
     if !stale || raw.scan_incomplete {
         if added.is_empty() {
-            return (facts, added);
+            return Ok((facts, added));
         }
         eprintln!(
             "[chat-facts] {} PRs caught up from {} ({} new PRs)",
@@ -774,7 +925,7 @@ fn catch_up_from_transcript(
             transcript.display(),
             added.len()
         );
-        return (facts, added);
+        return Ok((facts, added));
     }
     let mut scan = ChatFacts::default();
     raw.resolve_into(&mut scan, resolver);
@@ -788,7 +939,7 @@ fn catch_up_from_transcript(
         transcript.display(),
         added.len()
     );
-    (facts, added)
+    Ok((facts, added))
 }
 
 /// The newest modification time of a Claude transcript and its subagent
@@ -891,11 +1042,16 @@ pub fn catch_up_workspace_prs(
                 continue;
             }
         };
+        let recomputed =
+            match recompute_issue_keys(&mut facts, &path, &scan, &mut GitResolver::default()) {
+                Ok(changed) => changed,
+                Err(_) => continue,
+            };
         let previous = facts.prs.clone();
         let confirmed = facts.live_created_prs.len();
         let added = scan.reconcile_prs(&mut facts).len();
-        if facts.prs != previous || facts.live_created_prs.len() != confirmed {
-            // Only PRs were recorded, so the file must not look as current
+        if recomputed || facts.prs != previous || facts.live_created_prs.len() != confirmed {
+            // PRs and legacy issue keys were recorded, so the file must not look as current
             // as a full scan: keep its old time (a new file gets the epoch),
             // and a later catch-up or backfill still absorbs the rest.
             let written = std::fs::metadata(&path)
@@ -1626,7 +1782,7 @@ fn observe_claude_line_with(
     match kind {
         Some("user") if main => {
             let flag = |key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
-            if flag("isMeta") || flag("isSidechain") {
+            if flag("isMeta") || flag("isSidechain") || flag("isCompactSummary") {
                 return;
             }
             let text = match content {
@@ -1640,7 +1796,7 @@ fn observe_claude_line_with(
                 _ => return,
             };
             // Harness-injected wrappers (command caveats, reminders).
-            if !text.trim_start().starts_with('<') {
+            if !injected_issue_prompt(&text) {
                 raw.observe_user_text(&text);
             }
         }
@@ -1871,10 +2027,12 @@ pub fn backfill_claude(
         // after the facts file was written (a CLI session has no live
         // writer, so this is how it catches up).
         let stale = transcript_is_newer(&path, target.mtime);
-        if existing
-            .as_ref()
-            .is_some_and(|facts| facts.backfilled && facts.documents_backfilled && !stale)
-        {
+        if existing.as_ref().is_some_and(|facts| {
+            facts.backfilled
+                && facts.documents_backfilled
+                && facts.issue_keys_version >= ISSUE_KEYS_VERSION
+                && !stale
+        }) {
             report.already += 1;
             continue;
         }
@@ -1897,6 +2055,11 @@ pub fn backfill_claude(
             }
         };
         let mut facts = existing.unwrap_or_default();
+        if let Err(error) = recompute_issue_keys(&mut facts, &path, &raw, &mut resolver) {
+            eprintln!("[chat-facts] backfill {error}");
+            report.failed += 1;
+            continue;
+        }
         raw.reconcile_prs(&mut facts);
         let complete = !raw.scan_incomplete;
         if complete {
@@ -2067,6 +2230,224 @@ branch refs/heads/tracey/tru-12-thing
             checkout: PathBuf::from(checkout),
             branch: branch.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn transcript_issue_keys_ignore_summaries_deliveries_and_agent_handbacks() {
+        let mut raw = RawFacts::default();
+        for line in [
+            json!({"type":"user", "message":{"content":"look at ACME-12"}}),
+            json!({"type":"user", "isCompactSummary":true, "message":{"content":"This session is being continued OPS-1"}}),
+            json!({"type":"summary", "summary":"OPS-2"}),
+            json!({"type":"user", "isMeta":true, "message":{"content":"OPS-3"}}),
+            json!({"type":"user", "isSidechain":true, "message":{"content":"OPS-4"}}),
+            json!({"type":"user", "message":{"content":"GitTerm delivery (not typed by the user):\nOPS-5"}}),
+            json!({"type":"user", "message":{"content":"Worker finished OPS-6\nFull record: delegation_get placeholder"}}),
+            json!({"type":"user", "message":{"content":"<task-notification>OPS-7</task-notification>"}}),
+            json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"agent", "content":"[Subagent hand-back] OPS-8"}]}}),
+            json!({"type":"user", "message":{"content":"Continue GitTerm task placeholder: OPS-9"}}),
+            json!({"type":"user", "message":{"content":"Code review request (from GitTerm's Review… button).\nOPS-10"}}),
+            json!({"type":"user", "message":{"content":"Consult request (from GitTerm's Consult… button).\nOPS-11"}}),
+        ] {
+            observe_claude_line(&mut raw, &line.to_string(), None, true);
+        }
+        observe_claude_line(
+            &mut raw,
+            &json!({"type":"user", "message":{"content":"OPS-12"}}).to_string(),
+            None,
+            false,
+        );
+        assert_eq!(raw.issue_keys, vec!["ACME-12"]);
+    }
+
+    #[test]
+    fn issue_keys_reject_generic_prefixes_and_uuid_hex_runs() {
+        assert_eq!(issue_keys_in_text("PR-1 STAGE-0 STEP-1 GPT-6 UTF-8 ISO-9001 SHA-256 RFC-1 HTTP-2 TRU-5 OPS-12 FUL-3 01234567-bbfc-4607-abcd-0123456789ab 01234567-BFC3-4607-ABCD-0123456789AB BFC3-4607abcd"), vec!["TRU-5", "OPS-12", "FUL-3"]);
+    }
+
+    #[test]
+    fn legacy_issue_keys_recomputed_once_after_backup_preserving_other_facts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("chat-meta");
+        std::fs::create_dir(&dir).unwrap();
+        let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
+        let old = json!({
+            "issue_keys":["OPS-99", "PR-1"], "documents":["/placeholder/keep.md"],
+            "repos_touched":[{"dir":"/placeholder/repo", "edits":7}],
+            "checkouts":[{"repo":"/placeholder/repo", "dir":"/placeholder/ops-12", "branch":"ops-12", "edits":3, "last":"2026-01-01T00:00:00Z"}],
+            "children":[{"session_id":"placeholder-child", "kind":"worker"}],
+            "prs":[{"repo":"acme/repo", "number":1, "url":"https://github.com/acme/repo/pull/1"}],
+            "backfilled":true, "documents_backfilled":true,
+            "unknown_future_field":{"nested":[1,2,3]}
+        });
+        let original = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(dir.join("another.json"), b"placeholder backup contents").unwrap();
+        let transcript = tmp.path().join("placeholder.jsonl");
+        std::fs::write(&transcript, [
+            json!({"type":"user", "message":{"content":"look at ACME-12"}}).to_string(),
+            json!({"type":"user", "isCompactSummary":true, "message":{"content":"OPS-99"}}).to_string(),
+            json!({"type":"assistant", "message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"linear issue create --title placeholder"}}]}}).to_string(),
+            json!({"type":"user", "message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://linear.app/acme/issue/ACME-13/placeholder"}]}}).to_string(),
+        ].join("\n")).unwrap();
+        set_mtime(&transcript, SystemTime::UNIX_EPOCH);
+        flush_live(
+            &dir,
+            ChatBackend::Claude,
+            "placeholder",
+            RawFacts::default(),
+            vec![],
+            Some(&transcript),
+            FactPaths::default(),
+        )
+        .unwrap();
+        let facts = load_facts(&path).unwrap().unwrap();
+        assert_eq!(facts.issue_keys, vec!["ACME-12", "ACME-13", "OPS-12"]);
+        assert_eq!(facts.issue_keys_version, ISSUE_KEYS_VERSION);
+        let mut expected = old;
+        expected["issue_keys"] = json!(facts.issue_keys);
+        expected["issue_keys_version"] = json!(ISSUE_KEYS_VERSION);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+        let backups: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("chat-meta.bak-issue-keys-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(backups[0].path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(backups[0].path().join(path.file_name().unwrap()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::read(backups[0].path().join(path.file_name().unwrap())).unwrap(),
+            original
+        );
+        assert_eq!(
+            std::fs::read(backups[0].path().join("another.json")).unwrap(),
+            b"placeholder backup contents"
+        );
+        std::fs::write(
+            &transcript,
+            json!({"type":"user", "message":{"content":"OPS-50"}}).to_string(),
+        )
+        .unwrap();
+        set_mtime(&transcript, SystemTime::UNIX_EPOCH);
+        flush_live(
+            &dir,
+            ChatBackend::Claude,
+            "placeholder",
+            RawFacts::default(),
+            vec![],
+            Some(&transcript),
+            FactPaths::default(),
+        )
+        .unwrap();
+        assert_eq!(load_facts(&path).unwrap().unwrap(), facts);
+        assert_eq!(
+            std::fs::read(backups[0].path().join(path.file_name().unwrap())).unwrap(),
+            original
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_keys_partial_backup_never_authorizes_a_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("chat-meta");
+        std::fs::create_dir(&dir).unwrap();
+        let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
+        let original = b"{\"issue_keys\":[\"OPS-99\"]}";
+        std::fs::write(&path, original).unwrap();
+        // Refuse to follow links while copying the backup.
+        let link = dir.join("unsupported-link");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+        let transcript = tmp.path().join("placeholder.jsonl");
+        std::fs::write(
+            &transcript,
+            json!({"type":"user", "message":{"content":"ACME-12"}}).to_string(),
+        )
+        .unwrap();
+        let refresh = || {
+            flush_live(
+                &dir,
+                ChatBackend::Claude,
+                "placeholder",
+                RawFacts::default(),
+                vec![],
+                Some(&transcript),
+                FactPaths::default(),
+            )
+        };
+        assert!(refresh().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(link).unwrap();
+        assert!(refresh()
+            .unwrap_err()
+            .contains("incomplete or invalid backup"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn issue_keys_backup_failure_leaves_legacy_file_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("chat-meta");
+        std::fs::create_dir(&dir).unwrap();
+        let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
+        let original = b"{\"issue_keys\":[\"OPS-99\"],\"future\":true}";
+        std::fs::write(&path, original).unwrap();
+        let backup = tmp.path().join(format!(
+            "chat-meta.bak-issue-keys-{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        std::fs::write(&backup, b"do not overwrite").unwrap();
+        let transcript = tmp.path().join("placeholder.jsonl");
+        std::fs::write(
+            &transcript,
+            json!({"type":"user", "message":{"content":"ACME-12"}}).to_string(),
+        )
+        .unwrap();
+        let error = flush_live(
+            &dir,
+            ChatBackend::Claude,
+            "placeholder",
+            RawFacts::default(),
+            vec![],
+            Some(&transcript),
+            FactPaths::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("back up"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"do not overwrite");
     }
 
     #[test]
@@ -3665,7 +4046,8 @@ branch refs/heads/tracey/tru-12-thing
         let caught = read("owned");
         assert_eq!(caught.prs.len(), 2);
         assert_eq!(caught.prs[1].number, 81);
-        assert_eq!(caught.issue_keys, vec!["LIVE-1"]);
+        // Unversioned saved keys without transcript evidence are repaired once.
+        assert!(caught.issue_keys.is_empty());
         assert!(read("hosted").prs.is_empty());
         assert!(read("stranger").prs.is_empty());
         // The same transcript is not scanned again in this process.
@@ -4017,7 +4399,8 @@ branch refs/heads/tracey/tru-12-thing
         assert!(added.is_empty());
         let caught = load_facts(&path).unwrap().unwrap();
         assert!(caught.prs.is_empty());
-        assert_eq!(caught.issue_keys, known.issue_keys);
+        // PR reconciliation also repairs legacy issue provenance.
+        assert!(caught.issue_keys.is_empty());
     }
 
     #[test]
@@ -4047,7 +4430,8 @@ branch refs/heads/tracey/tru-12-thing
             &transcript,
             None,
             &mut GitResolver::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(caught, known);
         assert!(added.is_empty());
     }
@@ -4069,7 +4453,8 @@ branch refs/heads/tracey/tru-12-thing
             &transcript,
             None,
             &mut GitResolver::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(caught, known);
         assert!(added.is_empty());
     }
@@ -4097,7 +4482,8 @@ branch refs/heads/tracey/tru-12-thing
             &transcript,
             None,
             &mut GitResolver::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             caught.prs.iter().map(|pr| pr.number).collect::<Vec<_>>(),
             vec![42, 43]
@@ -4545,7 +4931,8 @@ branch refs/heads/tracey/tru-12-thing
             ))
         );
         let facts = load_facts(&path).unwrap().unwrap();
-        assert_eq!(facts.issue_keys, vec!["LIVE-1", "ACME-12", "LIVE-2"]);
+        // The old LIVE-1 has no transcript evidence; pending LIVE-2 still lands.
+        assert_eq!(facts.issue_keys, vec!["ACME-12", "LIVE-2"]);
         assert_eq!(
             ids(&facts.prs),
             vec!["fake/repo#42", "acme/launch#42", "acme/web#7"]
@@ -4571,14 +4958,10 @@ branch refs/heads/tracey/tru-12-thing
         assert!(added.is_empty());
         let after = load_facts(&path).unwrap().unwrap();
         assert_eq!(after.prs, facts.prs);
-        assert_eq!(
-            after.issue_keys,
-            vec!["LIVE-1", "ACME-12", "LIVE-2", "LIVE-3"]
-        );
+        assert_eq!(after.issue_keys, vec!["ACME-12", "LIVE-2", "LIVE-3"]);
 
-        // A fresh chat (facts written after its transcript) whose live
-        // watcher missed a `gh pr create` (TRU-238): the PR is added from
-        // the transcript; nothing else is absorbed.
+        // Legacy facts written after their transcript still repair issue keys;
+        // a missed PR is added, and the rest is not absorbed.
         let fresh = facts_dir.join("claude-s10.json");
         let mut live_only = ChatFacts::default();
         live_only.add_issue_key("LIVE-9");
@@ -4602,7 +4985,7 @@ branch refs/heads/tracey/tru-12-thing
             ))
         );
         let caught = load_facts(&fresh).unwrap().unwrap();
-        assert_eq!(caught.issue_keys, vec!["LIVE-9"]);
+        assert_eq!(caught.issue_keys, vec!["ACME-12"]);
         assert_eq!(ids(&caught.prs), vec!["fake/repo#42", "acme/launch#42"]);
         assert!(!caught.backfilled);
 

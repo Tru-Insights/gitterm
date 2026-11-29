@@ -518,6 +518,7 @@ mod tests {
             documents: Vec::new(),
             backfilled: false,
             documents_backfilled: false,
+            ..ChatFacts::default()
         });
         assert_eq!(
             entry.query_match("prj-102"),

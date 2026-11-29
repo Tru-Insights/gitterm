@@ -1478,7 +1478,11 @@ impl App {
                 "[pr-watch] told coordinator {root} by itself ({} item(s)): {prompt}",
                 lines.len()
             );
-            tasks.push(Task::done(Event::AgentSubmitPrompt(tab_id, prompt.into())));
+            tasks.push(Task::done(Event::AgentSubmitPrompt(
+                tab_id,
+                prompt.into(),
+                chat_facts::PromptSource::Application,
+            )));
         }
         if tasks.is_empty() {
             return Task::none();

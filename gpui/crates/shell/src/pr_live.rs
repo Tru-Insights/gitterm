@@ -146,6 +146,13 @@ impl LivePrs {
             .unwrap_or_default();
         #[cfg(test)]
         let mut index = Vec::new();
+        let owned = workspaces
+            .iter()
+            .flat_map(|workspace| workspace.chats.iter().cloned())
+            .collect();
+        let hosted = Default::default();
+        chat_facts::runtime::catch_up_workspace_prs(&index, &owned, &hosted, &facts, None);
+        chat_facts::attach_facts(&mut index, &facts);
         for entry in chat_facts::saved_facts_index(&facts, &links, |message| eprintln!("{message}"))
         {
             if !index

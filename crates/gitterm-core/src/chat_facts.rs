@@ -89,6 +89,12 @@ pub struct ChatFacts {
     /// create` Bash result containing a Linear issue URL.
     #[serde(default)]
     pub issue_keys: Vec<String>,
+    /// Version of the human-only issue provenance rule; absent means legacy.
+    #[serde(default, skip_serializing_if = "issue_keys_unversioned")]
+    pub issue_keys_version: u32,
+    /// Keep fields written by newer clients through read/merge/write cycles.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub repos_touched: Vec<RepoTouch>,
     #[serde(default)]
@@ -125,6 +131,12 @@ pub struct ChatFacts {
 
 /// Markdown paths kept per chat; older ones drop off first.
 pub const DOCUMENTS_CAP: usize = 200;
+
+fn issue_keys_unversioned(version: &u32) -> bool {
+    *version == 0
+}
+
+pub const ISSUE_KEYS_VERSION: u32 = 1;
 
 /// Whether `path` names a markdown file (`.md` / `.markdown`, any case).
 pub fn is_markdown_path(path: &Path) -> bool {
@@ -486,7 +498,9 @@ fn later(a: &str, b: &str) -> bool {
 
 /// Prefixes that match the key shape but name encodings, hashes and
 /// standards, never issues (`UTF-8`, `SHA-256`).
-const NON_ISSUE_PREFIXES: &[&str] = &["UTF", "ISO", "SHA", "RFC", "HTTP"];
+const NON_ISSUE_PREFIXES: &[&str] = &[
+    "UTF", "ISO", "SHA", "RFC", "HTTP", "PR", "STAGE", "STEP", "GPT",
+];
 
 fn is_non_issue_key(key: &str) -> bool {
     key.split_once('-')

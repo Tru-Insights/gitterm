@@ -46,6 +46,33 @@ fn apply(app: &mut App, event: Event) {
 }
 
 #[test]
+fn chat_facts_live_prompt_uses_human_source_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = fixture(root.path(), claude());
+    let mut rx = port(&mut app);
+    for (text, source) in [
+        (
+            "GitTerm delivery (not typed by the user):\nOPS-12",
+            chat_facts::PromptSource::Application,
+        ),
+        ("look at ACME-12", chat_facts::PromptSource::Human),
+    ] {
+        apply(&mut app, Event::AgentSubmitPrompt(10, text.into(), source));
+        assert!(
+            matches!(rx.try_recv().unwrap(), HarnessCommand::SendUserMessage(prompt) if prompt.text == text)
+        );
+    }
+    assert_eq!(
+        app.workspaces[0].tabs[0]
+            .chat_facts
+            .take_due(Instant::now(), true)
+            .unwrap()
+            .issue_keys,
+        vec!["ACME-12"]
+    );
+}
+
+#[test]
 fn c10_prestart_pickers_configure_the_next_launch_and_reject_invalid_values() {
     let root = tempfile::tempdir().unwrap();
     let mut app = fixture(root.path(), claude());
@@ -130,6 +157,7 @@ fn c10_busy_submit_keeps_ids_and_queue_echo_then_withdraws_by_id() {
                 images: vec![],
                 id: Some("queued-id".into()),
             },
+            crate::chat_facts::PromptSource::Human,
         ),
     );
     assert!(
@@ -199,6 +227,7 @@ fn queue_prompt(app: &mut App, id: &str) {
                 images: vec![],
                 id: Some(id.into()),
             },
+            crate::chat_facts::PromptSource::Human,
         ),
     );
 }
@@ -518,6 +547,7 @@ fn c10_queue_rejection_keeps_text_images_and_replayable_unsent_marker() {
                 }],
                 id: Some("rejected".into()),
             },
+            crate::chat_facts::PromptSource::Human,
         ),
     );
     assert!(rx.try_recv().is_err());
