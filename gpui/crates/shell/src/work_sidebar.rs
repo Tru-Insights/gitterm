@@ -11,6 +11,9 @@ use std::{
 };
 
 use crate::pr_confirm;
+#[cfg(test)]
+#[path = "task_host_index_fixture.rs"]
+pub(crate) mod task_host_index_fixture;
 use gitterm_core::work::pr_actions::{self, ActionKind, PrActionConfirm, RowGate};
 use gitterm_core::{
     chat_facts::ChildKind,
@@ -609,6 +612,7 @@ impl WorkSidebar {
                     this.loaded_at = Some(std::time::Instant::now());
                     match result {
                         Ok(data) => {
+                            crate::task_host::chat_index_loaded(&data.indexed_chats, cx);
                             this.previous_data = Some(data.clone());
                             this.pr_plans = plans;
                             this.pr_accounts = accounts;

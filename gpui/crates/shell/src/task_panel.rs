@@ -1463,9 +1463,11 @@ impl TaskPanel {
             return;
         }
         if let Write::Launch { task_id, preset } = &write {
+            self.notice = None;
             match owner.update(cx, |o, cx| o.launch_from_ui(task_id, *preset, cx)) {
                 Ok(_) => {
                     self.modal = None;
+                    self.notice = preset.map(|_| "Explicit user preset choice overrides plan limits; this may consume remaining allowance or credits.".into());
                     cx.emit(TaskPanelOutcome::Select(task_id.clone()));
                     cx.notify();
                 }
@@ -3156,7 +3158,34 @@ impl crate::Shell {
         }
     }
 
-    /// The task picker's choice is a launch: it stops at the preview notice.
+    /// Iced's context follows the focused session, then the host's Overview.
+    pub(crate) fn active_task_context(&self, cx: &App) -> Option<String> {
+        let id = self
+            .active_workspace(cx)
+            .and_then(|_| self.active(cx).active_session)?;
+        self.session_task(id, cx)
+            .or_else(|| self.selected_task.clone())
+    }
+
+    pub(crate) fn launch_task_child_preset(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if host(cx).is_none_or(|host| host.services().is_preview()) {
+            self.preview_unavailable("Launch task child preset", cx);
+            return;
+        }
+        if let Some(task) = self.active_task_context(cx) {
+            self.session_picker = None;
+            self.picker_subscription = None;
+            self.cover_sheet(false, window, cx);
+            self.launch_task_child(&task, Some(index), window, cx);
+        }
+    }
+
+    /// Both the picker and indexed shortcut use the same task child launch.
     pub(crate) fn launch_task_child(
         &mut self,
         task_id: &str,

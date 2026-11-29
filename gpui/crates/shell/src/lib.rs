@@ -452,6 +452,11 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            subscriptions.push(
+                cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
+                    shell.refresh_saved_facts(cx)
+                }),
+            );
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,
@@ -4454,8 +4459,8 @@ impl Shell {
             ))
             .on_action(Self::background(
                 cx,
-                |this, _: &TaskChildLaunchPreset, _, cx| {
-                    this.preview_unavailable("Launch task child preset", cx)
+                |this, action: &TaskChildLaunchPreset, window, cx| {
+                    this.launch_task_child_preset(action.index, window, cx)
                 },
             ))
             .on_action(Self::background(cx, |this, _: &ParkSubmit, _, cx| {

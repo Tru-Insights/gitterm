@@ -101,6 +101,12 @@ mod panel;
 pub(crate) use panel::StopTask;
 #[path = "task_host_runs.rs"]
 mod runs;
+#[path = "task_host_sessions.rs"]
+mod sessions;
+pub(crate) use sessions::chat_index_loaded;
+
+pub(crate) struct RunOutcomeRecorded;
+impl gpui::EventEmitter<RunOutcomeRecorded> for TaskHostOwner {}
 #[path = "task_host_watchdogs.rs"]
 mod watchdogs;
 pub(crate) use delivery::forward_turn_ends;
