@@ -1764,6 +1764,18 @@ impl TaskHostOwner {
     }
 
     fn persist_live_worker_identities(&mut self) {
+        if !self.launched.values().any(|launched| {
+            launched
+                .process
+                .as_ref()
+                .is_some_and(|process| process.persisted_identity.is_none())
+        }) {
+            return;
+        }
+        if let Err(error) = self.writable_store() {
+            eprintln!("[tasks] persist worker identities: {error}");
+            return;
+        }
         let Some(store) = self.host.store_mut().as_mut() else {
             return;
         };

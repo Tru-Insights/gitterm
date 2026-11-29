@@ -452,6 +452,7 @@ fn tru274_w2_row74_tick_acknowledges_only_task_in_view(cx: &mut TestAppContext) 
         });
         vcx.executor().advance_clock(Duration::from_millis(200));
         vcx.run_until_parked();
+        wait_until(vcx, |_| !TaskStore::load(fixture.source()).unwrap().get("front").unwrap().attention.unread);
         let saved = TaskStore::load(fixture.source()).unwrap();
         assert!(!saved.get("front").unwrap().attention.unread, "{reason}");
         assert!(saved.get("background").unwrap().attention.unread);
@@ -525,6 +526,7 @@ fn tru274_w2_row76_index_load_links_task_conversations(cx: &mut TestAppContext) 
     let sidebar = cx.new(|_| crate::work_sidebar::task_host_index_fixture::seed(data));
     sidebar.update(cx, |s, cx| s.load(true, cx));
     wait_until(cx, |cx| sidebar.read_with(cx, |s, _| s.has_loaded()));
+    wait_until(cx, |_| TaskStore::load(fixture.source()).unwrap().get("linked").unwrap().sessions.len() == 3);
     let linked = TaskStore::load(fixture.source())
         .unwrap()
         .get("linked")
@@ -645,4 +647,242 @@ fn tru274_w2_ev45_preset_action_launches_task_child_with_environment_and_notice(
         assert_eq!(s.task_panel.as_ref().unwrap().read(cx).notice.as_deref(), Some("Explicit user preset choice overrides plan limits; this may consume remaining allowance or credits."));
     });
     host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_f1_task_only_overview_acknowledges_and_launches_preset(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_f1_task_only_overview_acknowledges_and_launches_preset") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, true);
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let task_id = created["task_id"].as_str().unwrap();
+    edit_background_store(&host, cx, |doc| {
+        doc["tasks"][0]["attention"] = req(json!({"reason":"completed_unread", "unread":true}));
+    });
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([{"dir":created["worktree"]["path"],"session_uid":"placeholder-task-session", "task_id":task_id, "task_session_id":"placeholder-task-session"}]),
+        json!([]),
+    );
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    vcx.run_until_parked();
+    fake.prepare_recorder(&host, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.active_task_context(cx).as_deref(), Some(task_id));
+        s.selected_task = Some(task_id.into());
+        s.general_context(true, window, cx);
+        assert!(s.active(cx).active_session.is_none());
+        assert_eq!(s.active_task_context(cx).as_deref(), Some(task_id));
+        s.sync_notification_panes(cx);
+    });
+    let owner = shell.read_with(vcx, |s, _| s.owner.clone());
+    let _tick = owner.update(vcx, |_, cx| crate::notifications::start(cx));
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    wait_until(vcx, |_| {
+        !TaskStore::load(fixture.source())
+            .unwrap()
+            .get(task_id)
+            .unwrap()
+            .attention
+            .unread
+    });
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.dispatch_action(
+            Box::new(crate::app_menus::TaskChildLaunchPreset { index: 1 }),
+            cx,
+        );
+    });
+    wait_until(vcx, |_| fake.file("ready", 1).exists());
+    assert_eq!(
+        TaskStore::load(fixture.source())
+            .unwrap()
+            .get(task_id)
+            .unwrap()
+            .sessions
+            .len(),
+        1
+    );
+    host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_f2_ui_enqueues_ordered_task_writes_with_identical_bytes(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_f2_ui_enqueues_ordered_task_writes_with_identical_bytes") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
+    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
+    fixture.write_iced(vec![task], vec![]);
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
+    let before = std::fs::read(fixture.source()).unwrap();
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    host.update(cx, |h, cx| {
+        h.task_save_gate = Some(gate.clone());
+        h.acknowledge_task_attention("placeholder-task", cx);
+        assert_eq!(
+            std::fs::read(fixture.source()).unwrap(),
+            before,
+            "poll acknowledgement must only enqueue on the UI thread"
+        );
+    });
+    let entry = placeholder_task_history_entry(&git.worktree);
+    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
+    assert_eq!(
+        std::fs::read(fixture.source()).unwrap(),
+        before,
+        "index linking must only enqueue on the UI thread"
+    );
+    drop(held);
+    wait_until(cx, |cx| {
+        host.read_with(cx, |h, _| {
+            h.host()
+                .store()
+                .as_ref()
+                .unwrap()
+                .get("placeholder-task")
+                .unwrap()
+                .sessions
+                .len()
+                == 1
+        })
+    });
+    let saved = TaskStore::load(fixture.source()).unwrap();
+    let task = saved.get("placeholder-task").unwrap();
+    assert!(
+        !task.attention.unread,
+        "queued index write must retain the earlier acknowledgement"
+    );
+    let reference_path = fixture._dir.path().join("reference.json");
+    std::fs::write(&reference_path, &before).unwrap();
+    let mut reference = TaskStore::load(&reference_path).unwrap();
+    reference
+        .acknowledge_attention("placeholder-task", &task.updated_at)
+        .unwrap();
+    let mut expected = reference.get("placeholder-task").unwrap().clone();
+    expected.sessions.push(req(json!({
+        "task_session_id":"chat-codex-placeholder-chat", "label":"Placeholder title",
+        "harness":{"kind":{"kind":"terminal_preset","preset_name":"Codex"}},
+        "conversation":{"backend":"codex","session_id":"placeholder-chat"},
+        "objective_delivery":"unknown", "created_at":task.updated_at,"updated_at":task.updated_at
+    })));
+    expected.updated_at = task.updated_at.clone();
+    reference.replace_many(vec![expected]).unwrap();
+    assert_eq!(
+        std::fs::read(fixture.source()).unwrap(),
+        std::fs::read(&reference_path).unwrap()
+    );
+    let mut next_entry = entry.clone();
+    next_entry.id = "placeholder-next".into();
+    cx.update(|cx| crate::task_host::chat_index_loaded(&[next_entry], cx));
+    host.update(cx, |h, cx| {
+        let saved = h
+            .execute_panel_action(
+                gitterm_core::task_commands::TaskMutationAction::ArchiveTask {
+                    task_id: "placeholder-task".into(),
+                },
+                cx,
+            )
+            .unwrap();
+        drop(saved);
+        let saved = TaskStore::load(fixture.source()).unwrap();
+        let task = saved.get("placeholder-task").unwrap();
+        assert_eq!(task.lifecycle, TaskLifecycle::Archived);
+        assert_eq!(
+            task.sessions.len(),
+            2,
+            "synchronous completion must include prior queued saves"
+        );
+    });
+    settle(cx);
+    assert_eq!(
+        TaskStore::load(fixture.source())
+            .unwrap()
+            .get("placeholder-task")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Archived,
+        "late receipts must not undo a synchronous save"
+    );
+    host.update(cx, |h, cx| h.quit(cx));
+}
+
+fn placeholder_task_history_entry(cwd: &Path) -> gitterm_core::chats::ChatIndexEntry {
+    gitterm_core::chats::ChatIndexEntry {
+        id: "placeholder-chat".into(),
+        backend: gitterm_core::chats::ChatBackend::Codex,
+        path: cwd.join("placeholder.jsonl"),
+        cwd: cwd.to_path_buf(),
+        repo_root: None,
+        is_worktree: true,
+        branch: None,
+        title: "Placeholder title".into(),
+        latest: None,
+        mtime: SystemTime::UNIX_EPOCH,
+        size: 0,
+        dead_cwd: false,
+        root_id: None,
+        facts: None,
+    }
+}
+
+#[gpui::test]
+fn tru274_f2_background_save_failure_and_shutdown_keep_store_contract(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_f2_background_save_failure_and_shutdown_keep_store_contract") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
+    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
+    fixture.write_iced(vec![task], vec![]);
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
+    let before = std::fs::read(fixture.source()).unwrap();
+    live_set_mode(&fixture.iced, 0o500);
+    host.update(cx, |h, cx| {
+        h.acknowledge_task_attention("placeholder-task", cx)
+    });
+    // This legacy entry point collects the failed receipt without publishing
+    // a candidate that never reached disk.
+    let unread = host.update(cx, |h, _| {
+        h.host_mut()
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("placeholder-task")
+            .unwrap()
+            .attention
+            .unread
+    });
+    live_set_mode(&fixture.iced, 0o700);
+    assert!(unread);
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+    host.update(cx, |h, cx| {
+        h.acknowledge_task_attention("placeholder-task", cx)
+    });
+    cx.update(|cx| {
+        crate::task_host::chat_index_loaded(&[placeholder_task_history_entry(&git.worktree)], cx)
+    });
+    // No UI completion runs between enqueue and quit. The runtime drain must
+    // finish both writes before releasing the lease, without a GPUI callback.
+    host.update(cx, |h, cx| h.quit(cx));
+    let saved = TaskStore::load(fixture.source()).unwrap();
+    let task = saved.get("placeholder-task").unwrap();
+    assert!(!task.attention.unread);
+    assert_eq!(task.sessions.len(), 1);
 }

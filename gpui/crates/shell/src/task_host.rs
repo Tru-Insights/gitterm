@@ -279,6 +279,7 @@ struct Servers {
     browser: BrowserMcpConnection,
     log: gitterm_core::log_server::ServerState,
     jobs: Vec<tokio::task::JoinHandle<()>>,
+    /// Plan-limit jobs and task-store saves; joined before releasing the lease.
     limits_jobs: Vec<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Runtime,
 }
@@ -364,6 +365,11 @@ pub(crate) struct TaskHostOwner {
     /// Replaces writing a delivery into its chat pane.
     #[cfg(test)]
     pub(crate) submit_hook: Option<SubmitHook>,
+    #[cfg(test)]
+    pub(crate) task_save_gate: Option<Arc<std::sync::Mutex<()>>>,
+    /// A FIFO of background store mutations and their save acknowledgements.
+    task_save_tail: Option<tokio::sync::oneshot::Receiver<TaskStore>>,
+    task_saves: std::collections::VecDeque<sessions::PendingSave>,
     _pump: Task<()>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
@@ -735,6 +741,10 @@ impl TaskHostOwner {
                 terminal_spec_hook: None,
                 #[cfg(test)]
                 submit_hook: None,
+                #[cfg(test)]
+                task_save_gate: None,
+                task_save_tail: None,
+                task_saves: Default::default(),
                 _pump: pump,
                 _reseed: reseed,
                 _deliver: deliver,
@@ -857,6 +867,7 @@ impl TaskHostOwner {
         &self.panes
     }
     pub(crate) fn host_mut(&mut self) -> &mut TaskHost {
+        self.collect_task_saves(true);
         &mut self.host
     }
     pub(crate) fn log_state(&self) -> Option<&gitterm_core::log_server::ServerState> {
@@ -1058,6 +1069,9 @@ impl TaskHostOwner {
         if self.is_shut_down() {
             return Err(SHUT_DOWN.to_string());
         }
+        // Legacy writes reply synchronously. Collect earlier background saves
+        // before they read or replace a task, preserving save-before-reply order.
+        self.collect_task_saves(true);
         let preview = self.host.services().is_preview();
         let store = self.host.store_mut().as_mut().ok_or(STORE_UNAVAILABLE)?;
         if preview {
@@ -1675,6 +1689,7 @@ impl TaskHostOwner {
         mutation: TaskMutation,
         facts: &TaskMutationFacts,
     ) -> Result<TaskMutationAction, String> {
+        self.collect_task_saves(true);
         self.host
             .reduce_mutation(
                 TaskMutationCommand {

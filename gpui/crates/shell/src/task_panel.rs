@@ -3160,10 +3160,9 @@ impl crate::Shell {
 
     /// Iced's context follows the focused session, then the host's Overview.
     pub(crate) fn active_task_context(&self, cx: &App) -> Option<String> {
-        let id = self
-            .active_workspace(cx)
-            .and_then(|_| self.active(cx).active_session)?;
-        self.session_task(id, cx)
+        self.active_workspace(cx)
+            .and_then(|_| self.active(cx).active_session)
+            .and_then(|id| self.session_task(id, cx))
             .or_else(|| self.selected_task.clone())
     }
 

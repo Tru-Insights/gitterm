@@ -45,7 +45,7 @@ impl fmt::Display for TaskStoreError {
 
 impl std::error::Error for TaskStoreError {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TaskStore {
     path: PathBuf,
     document: TaskStoreDocument,
