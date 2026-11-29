@@ -8,7 +8,7 @@ for line in sys.stdin:
         request = message['request']
         response = {'subtype':'success','request_id':message['request_id'],'response':{}}
         if request.get('subtype') == 'initialize':
-            response['response'] = {'commands':[], 'models':[], 'permissionMode':'acceptEdits'}
+            response['response'] = {'commands':[], 'models':[], 'permissionMode':'acceptEdits', 'hooks_applied':True}
         print(json.dumps({'type':'control_response','response':response}), flush=True)
     elif message.get('type') == 'user':
         assert message['message']['content'] == [{'type':'text','text':'first turn'}]
