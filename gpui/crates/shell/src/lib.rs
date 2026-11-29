@@ -4169,16 +4169,19 @@ impl Shell {
         let Some(pane) = self.active_chat_pane(cx) else {
             return false;
         };
-        let view = match &pane.read(cx).content {
-            pane::PaneContent::Chat(view) => Some(view.clone()),
-            _ => None,
-        };
-        if let Some(view) = view {
-            view.update(cx, |view, cx| view.focus_composer(window, cx));
-            true
-        } else {
-            false
+        match &pane.read(cx).content {
+            pane::PaneContent::Chat(view) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.focus_composer(window, cx));
+            }
+            // Live and saved chats host their ChatView inside a ChatPane.
+            pane::PaneContent::PreviewChat(view) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.focus_composer(window, cx));
+            }
+            _ => return false,
         }
+        true
     }
     fn active_agent_tab(&self, cx: &App) -> bool {
         let strip = self.strip_input(cx);
