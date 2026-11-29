@@ -401,3 +401,453 @@ fn tru274_row68_held_runs_ignore_ticks_and_start_on_request_completion_dismissal
     wait_until(cx, |cx| d.record(&dismissed_trigger, cx).status.is_final());
     d.stop(cx);
 }
+
+#[gpui::test]
+fn tru274_w2_row72_run_results_light_background_parent(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w2_row72_run_results_light_background_parent") {
+        return;
+    }
+    let d = LiveDelivery::new(cx);
+    d.chats.owner.update(cx, |owner, _| {
+        owner.notifications = Some(crate::notifications::Notifications::new(Instant::now()));
+    });
+    d.owner
+        .read_with(cx, |owner, _| owner.claude_mcp_servers(&d.parent));
+    for failed in [false, true] {
+        if failed {
+            let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/codex");
+            std::fs::write(bin, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+        }
+        for review in [false, true] {
+            let op = if review {
+                TaskControlOperation::RequestReview(req(
+                    json!({"target":"uncommitted","checkout":d.git.repo,"model":"placeholder"}),
+                ))
+            } else {
+                TaskControlOperation::RequestConsult(req(
+                    json!({"brief":"Placeholder question","checkout":d.git.repo,"model":"placeholder"}),
+                ))
+            };
+            let result = dispatch_as(cx, &d.sender, op, Some(&d.parent)).unwrap();
+            let id = result["delegation_id"].as_str().unwrap();
+            wait_until(cx, |cx| d.record(id, cx).status.is_final());
+            settle(cx);
+            let kind = if review {
+                gitterm_core::tasks::DelegationKind::Review
+            } else {
+                gitterm_core::tasks::DelegationKind::Consult
+            };
+            let expected = if failed {
+                gitterm_core::attention::AttentionReason::DelegationFailed(kind)
+            } else {
+                gitterm_core::attention::AttentionReason::DelegationReady(kind)
+            };
+            assert_eq!(
+                d.pane(cx)
+                    .read_with(cx, |p, _| p.notification_attention.test_reason()),
+                Some(expected)
+            );
+            assert!(
+                TaskStore::load(d.fixture.source())
+                    .unwrap()
+                    .delegation(id)
+                    .unwrap()
+                    .status
+                    .is_final()
+            );
+            d.pane(cx)
+                .update(cx, |p, _| p.notification_attention.visit());
+        }
+    }
+    d.stop(cx);
+}
+
+#[gpui::test]
+fn tru274_w2_row74_tick_acknowledges_only_task_in_view(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w2_row74_tick_acknowledges_only_task_in_view") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    fixture.write_iced(
+        vec![
+            task_at("front", TaskLifecycle::Ready, &git.worktree),
+            task_at("background", TaskLifecycle::Ready, &git.repo),
+        ],
+        vec![],
+    );
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = caller_shell(&fixture, &host, cx);
+    let _chat = add_caller_chat(&shell, &host, &fixture, vcx);
+    shell.update(vcx, |s, _| {
+        let state = s.workspaces.first_mut().unwrap();
+        state.active_session = Some(state.sessions.last().unwrap().id);
+    });
+    let owner = shell.read_with(vcx, |s, _| s.owner.clone());
+    owner.update(vcx, |o, _| {
+        let mut state = crate::notifications::Notifications::new(Instant::now());
+        state.enabled = false;
+        o.notifications = Some(state);
+    });
+    let _tick = owner.update(vcx, |_, cx| crate::notifications::start(cx));
+    shell.update_in(vcx, |s, _, cx| {
+        s.selected_task = Some("front".into());
+        s.sync_notification_panes(cx);
+    });
+    vcx.run_until_parked();
+    for reason in [
+        "completed_unread",
+        "interrupted",
+        "requires_input",
+        "ready_for_review",
+    ] {
+        host.update(vcx, |h, _| {
+            let path = h.host().store().as_ref().unwrap().path().to_owned();
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for task in doc["tasks"].as_array_mut().unwrap() {
+                task["attention"] =
+                    json!({"reason":reason,"unread":true,"since":"2026-11-20T12:00:00Z"});
+            }
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            h.host_mut()
+                .replace_store(Some(TaskStore::load(path).unwrap()));
+        });
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        let saved = TaskStore::load(fixture.source()).unwrap();
+        assert!(!saved.get("front").unwrap().attention.unread, "{reason}");
+        assert!(saved.get("background").unwrap().attention.unread);
+        assert_eq!(
+            saved.get("front").unwrap().attention.reason.is_none(),
+            reason == "completed_unread"
+        );
+    }
+    host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_w2_row76_index_load_links_task_conversations(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w2_row76_index_load_links_task_conversations") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (chats, _) = open_live_caller(&fixture, &git, cx);
+    fixture.write_iced(
+        vec![task_at("linked", TaskLifecycle::Ready, &git.worktree)],
+        vec![],
+    );
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| {
+        cx.set_global(crate::task_host::GpuiTaskHost(host.clone()));
+        cx.global_mut::<crate::work_sidebar::IcedWorkSource>().workspaces[0].tabs = vec![req(json!({"dir":git.worktree,"chat_session_id":"placeholder-open","task_id":"linked","task_session_id":"open-task-session"}))];
+    });
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = home.join(".claude/projects/placeholder");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, cwd, title) in [
+        ("placeholder-open", &git.worktree, "Placeholder title"),
+        ("placeholder-closed", &git.worktree, ""),
+        ("placeholder-other", &git.repo, "Other"),
+    ] {
+        let lines = [json!({"type":"user","cwd":cwd,"timestamp":"2026-11-20T12:00:00Z","message":{"content":"Placeholder question"}}), json!({"type":"ai-title","aiTitle":title})].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join(format!("{id}.jsonl")), lines).unwrap();
+    }
+    let codex = home.join(".codex/sessions/2026/11/20/rollout-placeholder.jsonl");
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"placeholder-codex","cwd":git.worktree,"originator":"codex-tui"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Placeholder Codex question"}]}}),
+    ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    std::fs::write(codex, lines).unwrap();
+    let saved = cx.read(|cx| {
+        cx.global::<crate::work_sidebar::IcedWorkSource>()
+            .workspaces[0]
+            .clone()
+    });
+    std::fs::write(
+        fixture.iced.join("workspaces.json"),
+        serde_json::to_vec(&json!({"active_workspace":0,"workspaces":[saved]})).unwrap(),
+    )
+    .unwrap();
+    let source = cx.read(|cx| crate::data::TaskSource::resolve(&fixture.iced, cx));
+    let data = crate::data::IcedWorkData::read_with_progress(
+        &fixture.iced,
+        &source,
+        Some(&home),
+        1,
+        &saved,
+        gitterm_core::work::summary::Focus::Latest,
+        None,
+        true,
+        |_| {},
+    )
+    .unwrap();
+    let sidebar = cx.new(|_| crate::work_sidebar::task_host_index_fixture::seed(data));
+    sidebar.update(cx, |s, cx| s.load(true, cx));
+    wait_until(cx, |cx| sidebar.read_with(cx, |s, _| s.has_loaded()));
+    let linked = TaskStore::load(fixture.source())
+        .unwrap()
+        .get("linked")
+        .unwrap()
+        .clone();
+    assert_eq!(linked.sessions.len(), 3);
+    let codex = linked
+        .sessions
+        .iter()
+        .find(|s| s.conversation.as_ref().unwrap().session_id == "placeholder-codex")
+        .unwrap();
+    assert_eq!(codex.task_session_id, "chat-codex-placeholder-codex");
+    assert_eq!(
+        codex.conversation.as_ref().unwrap().backend,
+        gitterm_core::tasks::HarnessConversationBackend::Codex
+    );
+    let open = linked
+        .sessions
+        .iter()
+        .find(|s| s.conversation.as_ref().unwrap().session_id == "placeholder-open")
+        .unwrap();
+    assert_eq!(open.task_session_id, "open-task-session");
+    assert_eq!(open.label, "Placeholder title");
+    let closed = linked
+        .sessions
+        .iter()
+        .find(|s| s.conversation.as_ref().unwrap().session_id == "placeholder-closed")
+        .unwrap();
+    assert_eq!(closed.task_session_id, "chat-claude-placeholder-closed");
+    assert_eq!(
+        closed.objective_delivery,
+        gitterm_core::tasks::ObjectiveDeliveryState::Unknown
+    );
+    sidebar.update(cx, |s, cx| s.load(true, cx));
+    settle(cx);
+    assert_eq!(
+        TaskStore::load(fixture.source())
+            .unwrap()
+            .get("linked")
+            .unwrap()
+            .sessions,
+        linked.sessions
+    );
+    host.update(cx, |h, cx| h.quit(cx));
+    drop(chats);
+}
+
+#[gpui::test]
+fn tru274_w2_ev45_preset_action_launches_task_child_with_environment_and_notice(
+    cx: &mut TestAppContext,
+) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_w2_ev45_preset_action_launches_task_child_with_environment_and_notice") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, true);
+    let (host, sender) = start(&fixture, cx);
+    let created = dispatch(cx, &sender, TaskControlOperation::Create(req(json!({"title":"Placeholder task", "objective":"Placeholder objective", "repository_path":git.repo, "workspace_name":"Placeholder", "issue_key":"TRU-1"})))).unwrap();
+    let task = created["task_id"].as_str().unwrap();
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([{"dir":git.repo,"session_uid":"placeholder-host"}]),
+        json!([]),
+    );
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    vcx.run_until_parked();
+    fake.prepare_recorder(&host, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        s.selected_task = Some(task.into());
+        s.focus.focus(window, cx);
+    });
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.dispatch_action(
+            Box::new(crate::app_menus::TaskChildLaunchPreset { index: 1 }),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        TaskStore::load(fixture.source())
+            .unwrap()
+            .get(task)
+            .unwrap()
+            .sessions
+            .len(),
+        1,
+        "shortcut must launch in the task context"
+    );
+    wait_until(vcx, |_| fake.file("ready", 1).exists());
+    let saved = TaskStore::load(fixture.source())
+        .unwrap()
+        .get(task)
+        .unwrap()
+        .clone();
+    let session = &saved.sessions[0];
+    let spec = fake.spec.borrow().clone().unwrap();
+    assert_eq!(
+        spec.cwd.to_string_lossy(),
+        created["worktree"]["path"].as_str().unwrap()
+    );
+    assert!(fake.text("env", 1).contains(&format!(
+        "GITTERM_V6_CONFIG_DIR={}\n",
+        fixture.iced.display()
+    )));
+    assert_eq!(spec.env["PLACEHOLDER_ENV"], "workspace");
+    assert_eq!(spec.env["PLACEHOLDER_REPO"], "yes");
+    assert!(
+        spec.env["GITTERM_V6_TASK_MCP_URL"]
+            .ends_with(&format!("?caller={}", session.task_session_id))
+    );
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.task_panel.as_ref().unwrap().read(cx).notice.as_deref(), Some("Explicit user preset choice overrides plan limits; this may consume remaining allowance or credits."));
+    });
+    host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_f1_task_only_overview_acknowledges_and_launches_preset(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_f1_task_only_overview_acknowledges_and_launches_preset") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, true);
+    let (host, sender) = start(&fixture, cx);
+    let created = create(cx, &sender, &git.repo);
+    let task_id = created["task_id"].as_str().unwrap();
+    edit_background_store(&host, cx, |doc| {
+        doc["tasks"][0]["attention"] = req(json!({"reason":"completed_unread", "unread":true}));
+    });
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([{"dir":created["worktree"]["path"],"session_uid":"placeholder-task-session", "task_id":task_id, "task_session_id":"placeholder-task-session"}]),
+        json!([]),
+    );
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    vcx.run_until_parked();
+    fake.prepare_recorder(&host, vcx);
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.active_task_context(cx).as_deref(), Some(task_id));
+        s.selected_task = Some(task_id.into());
+        s.general_context(true, window, cx);
+        assert!(s.active(cx).active_session.is_none());
+        assert_eq!(s.active_task_context(cx).as_deref(), Some(task_id));
+        s.sync_notification_panes(cx);
+    });
+    let owner = shell.read_with(vcx, |s, _| s.owner.clone());
+    let _tick = owner.update(vcx, |_, cx| crate::notifications::start(cx));
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    wait_until(vcx, |_| {
+        !TaskStore::load(fixture.source())
+            .unwrap()
+            .get(task_id)
+            .unwrap()
+            .attention
+            .unread
+    });
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.dispatch_action(
+            Box::new(crate::app_menus::TaskChildLaunchPreset { index: 1 }),
+            cx,
+        );
+    });
+    wait_until(vcx, |_| fake.file("ready", 1).exists());
+    assert_eq!(
+        TaskStore::load(fixture.source())
+            .unwrap()
+            .get(task_id)
+            .unwrap()
+            .sessions
+            .len(),
+        1
+    );
+    host.update(vcx, |h, cx| h.quit(cx));
+}
+
+#[gpui::test]
+fn tru274_sync_index_and_poll_writes_match_core_bytes_and_reload(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("tru274_sync_index_and_poll_writes_match_core_bytes_and_reload") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut task = task_at("placeholder-task", TaskLifecycle::Ready, &git.worktree);
+    task.attention = req(json!({"reason":"completed_unread", "unread":true}));
+    fixture.write_iced(vec![task], vec![]);
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(host.clone())));
+    let before = std::fs::read(fixture.source()).unwrap();
+    let reference_path = fixture._dir.path().join("reference.json");
+    std::fs::write(&reference_path, &before).unwrap();
+    let mut reference = TaskStore::load(&reference_path).unwrap();
+    let entry = gitterm_core::chats::ChatIndexEntry {
+        id: "placeholder-chat".into(),
+        backend: gitterm_core::chats::ChatBackend::Codex,
+        path: git.worktree.join("placeholder.jsonl"),
+        cwd: git.worktree.clone(),
+        repo_root: None,
+        is_worktree: true,
+        branch: None,
+        title: "Placeholder title".into(),
+        latest: None,
+        mtime: SystemTime::UNIX_EPOCH,
+        size: 0,
+        dead_cwd: false,
+        root_id: None,
+        facts: None,
+    };
+
+    live_set_mode(&fixture.iced, 0o500);
+    host.update(cx, |h, cx| h.acknowledge_task_attention("placeholder-task", cx));
+    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
+    live_set_mode(&fixture.iced, 0o700);
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+    host.read_with(cx, |h, _| {
+        assert_eq!(h.host().store().as_ref().unwrap().tasks(), reference.tasks());
+        assert!(h.notice.as_ref().unwrap().contains("atomically write"));
+    });
+
+    // The poll's acknowledgement entry point must save before returning.
+    host.update(cx, |h, cx| h.acknowledge_task_attention("placeholder-task", cx));
+    let acknowledged = TaskStore::load(fixture.source()).unwrap();
+    let task = acknowledged.get("placeholder-task").unwrap();
+    assert!(!task.attention.unread);
+    assert!(task.attention.reason.is_none());
+    reference.acknowledge_attention("placeholder-task", &task.updated_at).unwrap();
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), std::fs::read(&reference_path).unwrap());
+
+    cx.update(|cx| crate::task_host::chat_index_loaded(std::slice::from_ref(&entry), cx));
+    let linked = TaskStore::load(fixture.source()).unwrap();
+    let task = linked.get("placeholder-task").unwrap();
+    assert!(!task.attention.unread);
+    assert_eq!(task.sessions.len(), 1);
+    let mut expected = reference.get("placeholder-task").unwrap().clone();
+    expected.sessions.push(req(json!({
+        "task_session_id":"chat-codex-placeholder-chat", "label":"Placeholder title",
+        "harness":{"kind":{"kind":"terminal_preset","preset_name":"Codex"}},
+        "conversation":{"backend":"codex","session_id":"placeholder-chat"},
+        "objective_delivery":"unknown", "created_at":task.updated_at,"updated_at":task.updated_at
+    })));
+    expected.updated_at = task.updated_at.clone();
+    reference.replace_many(vec![expected]).unwrap();
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), std::fs::read(&reference_path).unwrap());
+    host.read_with(cx, |h, _| {
+        assert_eq!(h.host().store().as_ref().unwrap().tasks(), linked.tasks());
+    });
+    host.update(cx, |h, cx| h.quit(cx));
+    assert_eq!(TaskStore::load(fixture.source()).unwrap().tasks(), reference.tasks());
+}

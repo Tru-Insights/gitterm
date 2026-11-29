@@ -510,8 +510,7 @@ impl TaskHostOwner {
         }
     }
 
-    /// Iced's `record_delegation_outcome`, store part only: attention, the
-    /// parent's card and PR lookups are UI or delivery (B11).
+    /// Iced's `record_delegation_outcome`, including the background parent.
     fn record_outcome(&mut self, id: &str, outcome: Outcome, cx: &mut Context<Self>) {
         if !self.own_delegations.contains_key(id) {
             // An imported record stays as Iced wrote it.
@@ -519,6 +518,8 @@ impl TaskHostOwner {
             return;
         }
         let now = chrono::Utc::now().to_rfc3339();
+        let mut finished = None;
+        let mut completed = false;
         let saved = self.writable_store().and_then(|store| {
             let delegation = store
                 .delegation(id)
@@ -531,6 +532,9 @@ impl TaskHostOwner {
                 return Ok(());
             }
             let minutes = delegation.options.time_limit_minutes.unwrap_or_default();
+            let kind = delegation.kind;
+            let parent = delegation.parent.session_uid.clone();
+            finished = Some((parent, kind));
             let checkout = delegation.run_checkout().to_path_buf();
             let failed = |store: &mut TaskStore, message: String| {
                 eprintln!("[delegation] {id} failed: {message}");
@@ -540,7 +544,10 @@ impl TaskHostOwner {
             };
             match outcome {
                 Ok(outcome) => match store.complete_delegation(id, outcome.result, &now) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        completed = true;
+                        Ok(())
+                    }
                     Err(error) => {
                         failed(store, format!("could not store the Codex result: {error}"))
                     }
@@ -560,6 +567,11 @@ impl TaskHostOwner {
         });
         if let Err(error) = saved {
             eprintln!("[delegation] {id}: {error}");
+        }
+        if let Some((parent, kind)) = finished {
+            self.request_finished_task_prs(id, cx);
+            cx.emit(super::RunOutcomeRecorded);
+            cx.defer(move |cx| crate::notifications::run_finished(&parent, kind, completed, cx));
         }
         cx.notify();
         self.start_queued_runs(cx);
