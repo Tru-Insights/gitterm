@@ -739,12 +739,38 @@ fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut Test
     let (host, _) = golive19_start(&fixture, cx);
     let _specs = golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    // Both duplicates have live panes before publication; preserve the first one's entities.
+    shell.update_in(cx, |s, window, cx| {
+        s.select_workspace_id(crate::WorkspaceId(1), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId(1), window, cx);
+        s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId(2), window, cx);
+    });
+    let first_live = shell.read_with(cx, |s, cx| {
+        let state = s.workspace(crate::WorkspaceId(1));
+        assert!(!state.panes.is_empty());
+        (state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(),
+         state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(),
+         state.active_session)
+    });
     shell.update_in(cx, |s, window, cx| s.use_local_folder(crate::workspace_sheet::FolderPickerPurpose::OpenFolder, folder.clone(), window, cx));
     tru274_wait(&shell, cx);
     let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
     assert_eq!(saved.workspaces[0].tabs.len(), 2, "the first duplicate must remain untouched");
     assert_eq!(saved.workspaces[1].tabs.len(), 3);
     assert_eq!(saved.active_workspace, 1);
+    shell.read_with(cx, |s, cx| {
+        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId(2)));
+        let state = s.workspace(crate::WorkspaceId(1));
+        assert_eq!(state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(), first_live.0);
+        assert_eq!(state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(), first_live.1);
+        assert_eq!(state.active_session, first_live.2);
+        let catalog = s.owner.read(cx).iced_catalog().unwrap();
+        assert_eq!(catalog.active, saved.active_workspace);
+        assert_eq!(serde_json::to_value(&catalog.workspaces).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
+        assert_eq!(serde_json::to_value(&catalog.closed).unwrap(), serde_json::json!([]));
+        assert_eq!(serde_json::to_value(&catalog.repos).unwrap(), serde_json::to_value(&saved.repos).unwrap());
+    });
     expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
     expected.workspaces[1].active_tab = Some(2);
     tru274_assert_iced_bytes(&fixture, &expected);

@@ -180,9 +180,11 @@ fn save_remote_tabs(
         .transact_workspaces(move |file| {
             let index = remote_workspace_index(file, &save.key, &save.location)?;
             let workspace = &mut file.workspaces[index];
+            let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
             workspace.tabs = save.tabs;
             workspace.active_tab = save.active_tab;
             Ok(crate::workspace_config::LiveWorkspaceSaved {
+                publication,
                 workspace: workspace.clone(),
                 repos: file.repos.clone(),
                 closed: file
@@ -507,10 +509,12 @@ impl Shell {
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
         let receipt = store.transact_workspaces(move |file| {
+            let previous = file.workspaces.clone();
             // Iced stores the configured definitions with every workspace save.
             file.remote_agents = remotes;
             let active = active
-                .and_then(|target| target.index(file).ok())
+                .map(|target| target.index(file))
+                .transpose()?
                 .unwrap_or(usize::MAX);
             let workspace = file.open_remote_folder(
                 &remote.id,
@@ -521,6 +525,9 @@ impl Shell {
                 &running,
             )?;
             Ok(crate::workspace_config::LiveWorkspaceSaved {
+                publication: crate::workspace_config::WorkspacePublication::before(
+                    &previous, &workspace,
+                )?,
                 workspace,
                 repos: file.repos.clone(),
                 closed: file
@@ -2519,12 +2526,15 @@ mod parity_live_controls_tests {
                         .iter_mut()
                         .find(|w| w.name == "project")
                         .unwrap();
+                    let publication =
+                        crate::workspace_config::WorkspacePublication::existing(workspace);
                     workspace.active = false;
                     workspace.parked = Some(gitterm_core::workspace_config::ParkedInfo {
                         note: "placeholder".into(),
                         parked_at: "2026-01-01T00:00:00Z".into(),
                     });
                     Ok(crate::workspace_config::LiveWorkspaceSaved {
+                        publication,
                         workspace: workspace.clone(),
                         repos: file.repos.clone(),
                         closed: file

@@ -959,7 +959,82 @@ pub(crate) enum LiveWorkspaceAction {
     },
 }
 
+/// The identity before the save, independent of any tabs or ownership changed by it.
+pub(crate) enum WorkspacePublication {
+    New,
+    Existing {
+        target: gitterm_core::workspace_config::WorkspaceTarget,
+        session_uid: Option<String>,
+        was_open: bool,
+    },
+}
+impl WorkspacePublication {
+    pub(crate) fn existing(workspace: &gitterm_core::workspace_config::WorkspaceConfig) -> Self {
+        Self::Existing {
+            target: gitterm_core::workspace_config::WorkspaceTarget::of(workspace),
+            session_uid: workspace
+                .tabs
+                .iter()
+                .find_map(|tab| tab.session_uid.clone()),
+            was_open: workspace.active,
+        }
+    }
+
+    pub(crate) fn before(
+        previous: &[gitterm_core::workspace_config::WorkspaceConfig],
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig,
+    ) -> Result<Self, String> {
+        let mut matches = previous.iter().filter(|w| {
+            w.name == workspace.name
+                && w.dir == workspace.dir
+                && w.location == workspace.location
+                && w.remote_session.as_ref().map(|s| &s.session_name)
+                    == workspace.remote_session.as_ref().map(|s| &s.session_name)
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("Workspace publication identity is ambiguous".into());
+        }
+        Ok(first.map_or(Self::New, Self::existing))
+    }
+
+    pub(crate) fn index(
+        &self,
+        workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+    ) -> Result<usize, String> {
+        let Self::Existing {
+            target,
+            session_uid,
+            was_open,
+        } = self
+        else {
+            return Ok(workspaces.len());
+        };
+        let mut matches = workspaces.iter().enumerate().filter(|(_, w)| {
+            target.matches(w)
+                && session_uid.as_ref().is_none_or(|uid| {
+                    w.tabs
+                        .iter()
+                        .any(|tab| tab.session_uid.as_ref() == Some(uid))
+                })
+        });
+        let first = matches.next().map(|(i, _)| i);
+        if matches.next().is_some() {
+            return Err("Workspace publication identity is ambiguous".into());
+        }
+        match first {
+            Some(index) => Ok(index),
+            // A saved park may be opening in this shell for the first time.
+            None if !was_open && !workspaces.iter().any(|w| target.matches(w)) => {
+                Ok(workspaces.len())
+            }
+            None => Err("Workspace publication identity is missing".into()),
+        }
+    }
+}
+
 pub(crate) struct LiveWorkspaceSaved {
+    pub publication: WorkspacePublication,
     pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
     pub workspace: gitterm_core::workspace_config::WorkspaceConfig,
     pub closed: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
@@ -1006,7 +1081,14 @@ pub(crate) fn save_live_workspace(
     };
     let result = store
         .transact_workspaces(move |file| {
-            let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
+            let previous = file.workspaces.clone();
+            let mut publication = None;
+            let previous_active = if let Some(key) = &active {
+                let mut matches = file.workspaces.iter().filter(|w| w.active).enumerate().filter(|(_, w)| key.matches(w));
+                let index = matches.next().map(|(i, _)| i).ok_or("Selected workspace is no longer open")?;
+                if matches.next().is_some() { return Err("Selected workspace identity is ambiguous".into()); }
+                index
+            } else { file.active_workspace };
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
             let target = match &action {
                 LiveWorkspaceAction::LocalFolder { .. } | LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
@@ -1017,7 +1099,9 @@ pub(crate) fn save_live_workspace(
             }
             let mut workspace = match action {
                 LiveWorkspaceAction::LocalFolder { dir, new_workspace, active, session_uid } => {
-                    open_local_folder(file, &dir, new_workspace, active.as_ref(), session_uid)?
+                    let (workspace, identity) = open_local_folder(file, &dir, new_workspace, active.as_ref(), session_uid)?;
+                    publication = Some(identity);
+                    workspace
                 }
                 LiveWorkspaceAction::RemoteChatFolder { remote_id, cwd, repo_root, running } => {
                     file.open_remote_chat_workspace(&remote_id, &cwd, repo_root.as_deref(), &running)?
@@ -1172,6 +1256,10 @@ pub(crate) fn save_live_workspace(
                         .clone()
                 }
             };
+            let publication = match publication {
+                Some(identity) => identity,
+                None => WorkspacePublication::before(&previous, &workspace)?,
+            };
             // Mirror Iced's open-then-closed full-document order. Running parks are
             // saved closed too; their runtime ownership stays exclusively in Shell.
             let identity = gitterm_core::workspace_config::WorkspaceTarget::of(&workspace);
@@ -1220,6 +1308,7 @@ pub(crate) fn save_live_workspace(
                 workspace = saved.clone();
             }
             Ok(LiveWorkspaceSaved {
+                publication,
                 workspace,
                 repos: file.repos.clone(),
                 closed: file
@@ -1253,7 +1342,13 @@ fn open_local_folder(
         Option<String>,
     )>,
     session_uid: String,
-) -> Result<gitterm_core::workspace_config::WorkspaceConfig, String> {
+) -> Result<
+    (
+        gitterm_core::workspace_config::WorkspaceConfig,
+        WorkspacePublication,
+    ),
+    String,
+> {
     use gitterm_core::{settings::WorkspaceColor as C, workspace_config::WorkspaceTabConfig};
     // Iced normalizes legacy repo settings before registering open workspaces.
     file.normalize_repos();
@@ -1269,13 +1364,16 @@ fn open_local_folder(
             .position(|w| !w.active && w.chats.is_empty() && Path::new(&w.dir) == dir)
     } else {
         active
-            .filter(|(target, _)| {
-                file.workspaces
+            .map(|(target, uid)| {
+                let local_target = file
+                    .workspaces
                     .iter()
-                    .any(|w| w.active && local(w) && target.matches(w))
+                    .any(|w| w.active && local(w) && target.matches(w));
+                // A remote pane's runtime UID need not belong to its saved local tab inventory.
+                target.index_for_session(file, if local_target { uid.as_deref() } else { None })
             })
-            .map(|(target, uid)| target.index_for_session(file, uid.as_deref()))
             .transpose()?
+            .filter(|&index| local(&file.workspaces[index]))
             .or_else(|| {
                 file.workspaces
                     .iter()
@@ -1297,6 +1395,20 @@ fn open_local_folder(
                     .map(|(i, _)| i)
             })
     };
+    let publication = selected
+        .filter(|_| !new_workspace)
+        .map(|index| {
+            let workspace = &file.workspaces[index];
+            let mut publication = WorkspacePublication::existing(workspace);
+            if let WorkspacePublication::Existing { session_uid, .. } = &mut publication
+                && let Some((target, Some(uid))) = active
+                && target.matches(workspace)
+            {
+                *session_uid = Some(uid.clone());
+            }
+            publication
+        })
+        .unwrap_or(WorkspacePublication::New);
     let open_at = selected.filter(|&index| file.workspaces[index].active && !new_workspace);
     let mut workspace = if let Some(index) = selected {
         let mut saved = file.workspaces.remove(index);
@@ -1433,7 +1545,7 @@ fn open_local_folder(
     // Existing open workspaces keep their bar position; newly opened ones append.
     let at = open_at.unwrap_or_else(|| file.workspaces.iter().filter(|w| w.active).count());
     file.workspaces.insert(at, workspace.clone());
-    Ok(workspace)
+    Ok((workspace, publication))
 }
 
 use gitterm_core::workspace_config::new_work_config;
@@ -2080,6 +2192,67 @@ mod folder_parity_tests {
     };
 
     #[test]
+    fn tru274_rereview_publication_carries_identity_before_tabs_change() {
+        let root = tempfile::tempdir().unwrap();
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":1,"workspaces":[
+            {"name":"Duplicate","abbrev":"D","dir":root.path(),"color":"blue","active_tab":1,"tabs":[{"dir":root.path(),"session_uid":"shared-first"},{"dir":root.path(),"session_uid":"first-active"}]},
+            {"name":"Duplicate","abbrev":"D","dir":root.path(),"color":"blue","active_tab":1,"tabs":[{"dir":root.path(),"session_uid":"shared-first"},{"dir":root.path(),"session_uid":"second-active"}]}
+        ]})).unwrap();
+        let previous = file.workspaces.clone();
+        let active = (
+            WorkspaceTarget::of(&previous[1]),
+            Some("second-active".into()),
+        );
+        let (mut saved, publication) = open_local_folder(
+            &mut file,
+            root.path(),
+            false,
+            Some(&active),
+            "new-uid".into(),
+        )
+        .unwrap();
+        let before_missing = serde_json::to_value(&file).unwrap();
+        let mut missing = previous[1].clone();
+        missing.name = "Missing".into();
+        let active_missing = (WorkspaceTarget::of(&missing), Some("second-active".into()));
+        assert!(
+            open_local_folder(
+                &mut file,
+                root.path(),
+                false,
+                Some(&active_missing),
+                "must-not-open".into()
+            )
+            .is_err()
+        );
+        assert_eq!(serde_json::to_value(&file).unwrap(), before_missing);
+        saved.tabs.clear();
+        assert_eq!(
+            publication.index(&previous).unwrap(),
+            1,
+            "the resolved UID survives changes to the saved tabs"
+        );
+        assert!(
+            WorkspacePublication::before(&previous, &saved).is_err(),
+            "generic callers must reject ambiguous keys"
+        );
+        assert_eq!(WorkspacePublication::New.index(&previous).unwrap(), 2);
+        let mut closed = previous[1].clone();
+        closed.active = false;
+        closed.tabs[1].session_uid = Some("closed-uid".into());
+        assert!(
+            WorkspacePublication::existing(&closed)
+                .index(&previous)
+                .is_err()
+        );
+        assert_eq!(
+            WorkspacePublication::existing(&closed).index(&[]).unwrap(),
+            0,
+            "a saved park may have no runtime record yet"
+        );
+    }
+
+    #[test]
     fn tru274_review_f4_new_workspace_does_not_attach_closed_only_repo_settings() {
         let root = tempfile::tempdir().unwrap();
         git2::Repository::init(root.path()).unwrap();
@@ -2100,7 +2273,7 @@ mod folder_parity_tests {
             ..Default::default()
         };
         file.normalize_repos();
-        let opened =
+        let (opened, _) =
             open_local_folder(&mut file, root.path(), true, None, "new-tab".into()).unwrap();
         assert!(opened.env.is_empty());
         assert_eq!(
@@ -2134,7 +2307,7 @@ mod folder_parity_tests {
             LiveWorkspaceAction::LocalFolder {
                 dir: child.clone(),
                 new_workspace: false,
-                active: Some((active, None)),
+                active: Some((active, Some("mounted-remote-pane".into()))),
                 session_uid: "new-folder-tab".into(),
             },
             None,

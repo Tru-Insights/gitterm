@@ -3369,6 +3369,19 @@ impl crate::Shell {
                     let id = shell.owner.update(cx, |owner, cx| {
                         owner.publish_workspace(
                             crate::workspace_config::LiveWorkspaceSaved {
+                                publication:
+                                    match crate::workspace_config::WorkspacePublication::before(
+                                        &owner.iced_catalog().expect("Live catalog").workspaces,
+                                        workspace,
+                                    ) {
+                                        Ok(identity) => identity,
+                                        Err(error) => {
+                                            owner.error =
+                                                Some(format!("Publish workspace: {error}"));
+                                            cx.notify();
+                                            return None;
+                                        }
+                                    },
                                 workspace: workspace.clone(),
                                 repos: file.repos.clone(),
                                 closed: file
@@ -3382,6 +3395,9 @@ impl crate::Shell {
                             cx,
                         )
                     });
+                    if shell.owner.read(cx).error.is_some() {
+                        return;
+                    }
                     if selected {
                         destination = id;
                     }

@@ -1682,12 +1682,16 @@ impl crate::Shell {
                 let save = cx.background_executor().spawn(async move {
                     store
                         .transact_workspaces(move |file| {
+                            let previous = file.workspaces.clone();
                             let workspace = file.open_remote_workspace(&session_name, &home)?;
                             // Catalog reads normalize legacy repo records in memory.
                             // Keep that projection without rewriting unrelated entries.
                             let mut projected = file.clone();
                             projected.normalize_repos();
                             Ok(crate::workspace_config::LiveWorkspaceSaved {
+                                publication: crate::workspace_config::WorkspacePublication::before(
+                                    &previous, &workspace,
+                                )?,
                                 workspace,
                                 repos: projected.repos,
                                 closed: file
