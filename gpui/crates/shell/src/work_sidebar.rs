@@ -3338,71 +3338,15 @@ impl crate::Shell {
                 }
             }
         }
-        let catalog = self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .expect("Live catalog")
-            .workspaces
-            .clone();
         self.owner
             .update(cx, |o, _| o.workspace_save_pending = true);
         let save = cx.background_executor().spawn(async move {
             store
                 .0
                 .transact_workspaces(move |file| {
-                    use gitterm_core::workspace_config::ChatWorkspaceEdit;
-                    let (root, shown, destination) = match &edit {
-                        ChatWorkspaceEdit::Add { root, chat, target } =>
-                            (root.as_str(), chat.as_str(), Some(target.index(file)?)),
-                        ChatWorkspaceEdit::Make { entry, .. } =>
-                            (entry.id.as_str(), entry.id.as_str(), file.workspaces.iter().position(|w| w.chats.contains(&entry.id))),
-                    };
-                    let move_tabs = match &edit {
-                        ChatWorkspaceEdit::Make { .. } => destination.is_none(),
-                        ChatWorkspaceEdit::Add { .. } => file.workspaces.iter().enumerate().any(|(i, w)|
-                            w.chats.iter().any(|id| id == root) != (Some(i) == destination)),
-                    };
-                    let sources: Vec<_> = [root, shown].into_iter().filter_map(|id| {
-                        move_tabs.then(|| file.workspaces.iter().enumerate().find(|(i, w)|
-                            Some(*i) != destination && w.active && w.remote_session.is_none()
-                                && w.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))
-                                && w.tabs.iter().any(|t| t.chat_session_id.as_deref() == Some(id))
-                        ).map(|(i, _)| i)).flatten()
-                    }).collect();
-                    // Resolve only records this move can change, before Make can
-                    // create a folder or the transaction can commit ownership.
-                    let mut publications = Vec::new();
-                    for (index, workspace) in file.workspaces.iter().enumerate().filter(|(_, w)| w.active) {
-                        if Some(index) == destination || (move_tabs && workspace.chats.iter().any(|id| id == root)) || sources.contains(&index) {
-                            let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
-                            publication.index(&catalog)?;
-                            publications.push((index, publication));
-                        }
-                    }
-                    let previous_len = file.workspaces.len();
                     let target = file.chat_workspace(edit)?;
-                    let selected = target.index(file)?;
-                    let added = file.workspaces.len() > previous_len;
-                    let mut saved = Vec::new();
-                    for (index, publication) in publications {
-                        let index = index + usize::from(added && selected <= index);
-                        saved.push((index == selected, crate::workspace_config::LiveWorkspaceSaved {
-                            publication,
-                            workspace: file.workspaces[index].clone(),
-                            repos: file.repos.clone(),
-                            closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
-                        }));
-                    }
-                    if added {
-                        saved.push((true, crate::workspace_config::LiveWorkspaceSaved {
-                            publication: crate::workspace_config::WorkspacePublication::New,
-                            workspace: file.workspaces[selected].clone(),
-                            repos: file.repos.clone(),
-                            closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
-                        }));
-                    }
-                    Ok((saved, file.workspaces[selected].clone()))
+                    let index = target.index(file)?;
+                    Ok((file.clone(), file.workspaces[index].clone()))
                 })
                 .wait()
         });
@@ -3412,7 +3356,7 @@ impl crate::Shell {
                 shell
                     .owner
                     .update(cx, |o, _| o.workspace_save_pending = false);
-                let (saved, target) = match result {
+                let (file, target) = match result {
                     Ok(saved) => saved,
                     Err(error) => {
                         shell.repo_error(error, cx);
@@ -3420,13 +3364,24 @@ impl crate::Shell {
                     }
                 };
                 let mut destination = None;
-                for (selected, saved) in saved {
+                for workspace in file.workspaces.iter().filter(|w| w.active) {
+                    let selected = workspace.dir == target.dir && workspace.name == target.name;
                     let id = shell.owner.update(cx, |owner, cx| {
-                        owner.publish_workspace(saved, made && selected, cx)
+                        owner.publish_workspace(
+                            crate::workspace_config::LiveWorkspaceSaved {
+                                workspace: workspace.clone(),
+                                repos: file.repos.clone(),
+                                closed: file
+                                    .workspaces
+                                    .iter()
+                                    .filter(|w| !w.active)
+                                    .cloned()
+                                    .collect(),
+                            },
+                            made && selected,
+                            cx,
+                        )
                     });
-                    if shell.owner.read(cx).error.is_some() {
-                        return;
-                    }
                     if selected {
                         destination = id;
                     }

@@ -202,36 +202,59 @@ fn owner_tru274_ordinary_single_workspace_publication_flows(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn owner_tru274_f1_missing_confirmation_refuses_before_first_write(cx: &mut TestAppContext) {
+fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let repo = tempfile::tempdir().unwrap();
     let (root, shell, pane, cx) = fixture(cx, repo.path());
-    let desktop = cx.read(|cx| cx.global::<LiveWorkspaces>().0.clone());
-    let file = desktop
-        .try_edit_workspaces(|file| {
-            file.workspaces[0].name = "Replacement".into();
-            Ok(())
-        })
-        .wait()
-        .unwrap();
+    pane.update(cx, |pane, cx| {
+        pane.confirm_provider_id("confirmed-chat", cx).unwrap()
+    });
+    settle(&shell, cx);
+    // Keep the close receipt unpublished while the chat setting queues its save.
+    let close = shell.read_with(cx, |s, cx| {
+        let target = gitterm_core::session::Target {
+            session_uid: "terminal".into(),
+            ..crate::sessions::fresh_target()
+        };
+        s.owner
+            .read(cx)
+            .close_live_tab(
+                crate::WorkspaceId(1),
+                s.workspaces[0].sessions[0].id,
+                &target,
+                None,
+                cx,
+            )
+            .unwrap()
+            .unwrap()
+    });
+    pane.update(cx, |pane, cx| {
+        let AgentBackendConfig::Claude { model, .. } = &mut pane.controller.config else {
+            panic!("fixture uses Claude config")
+        };
+        *model = "placeholder-model".into();
+        pane.persist_live_tab(cx).unwrap();
+    });
+    let saved = close.wait().unwrap();
     shell.update(cx, |s, cx| {
         s.owner.update(cx, |owner, cx| {
-            owner.apply_desktop_document(&root.path().join("iced"), file, cx)
-        })
+            owner.publish_workspace(saved, false, cx);
+        });
     });
-    let path = root.path().join("iced/workspaces.json");
-    let before = std::fs::read(&path).unwrap();
-    pane.update(cx, |pane, cx| {
-        pane.live_tab.as_mut().unwrap().workspace_name = "Ordinary".into();
-        assert!(
-            pane.confirm_provider_id("refused-chat", cx)
-                .unwrap_err()
-                .to_string()
-                .contains("Live chat workspace no longer exists")
-        );
-        assert!(pane.persisted_id.is_none());
-    });
-    desktop.drain().wait().unwrap();
-    cx.run_until_parked();
-    assert_eq!(std::fs::read(path).unwrap(), before);
+    settle(&shell, cx);
+    let file = document(root.path());
+    assert_eq!(file.workspaces[0].tabs.len(), 1);
+    assert_eq!(
+        file.workspaces[0].tabs[0].session_uid.as_deref(),
+        Some("draft")
+    );
+    assert_eq!(
+        file.workspaces[0].tabs[0]
+            .agent_config
+            .as_ref()
+            .unwrap()
+            .chat_model(),
+        Some("placeholder-model")
+    );
+    assert_catalog(&shell, &file, cx);
 }

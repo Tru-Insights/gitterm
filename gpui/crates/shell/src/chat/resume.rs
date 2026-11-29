@@ -8,8 +8,6 @@ use gitterm_core::{
 use std::path::Path;
 
 #[cfg(test)]
-mod publication_tests;
-#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod store_tests;
@@ -233,33 +231,18 @@ impl ChatPane {
             .context("Live workspace persistence owner is unavailable")?
             .0
             .clone();
-        // Capture from the read catalog before submit can append chat ownership.
-        let publication = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .and_then(|source| source.owner.upgrade())
-            .map(|owner| {
-                owner
-                    .read(cx)
-                    .live_tab_publication(&tab.workspace_name, &tab.workspace_dir)
-                    .map(|publication| (owner, publication))
-            })
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
         self.persisted_id = tab.tab.chat_session_id.clone();
         let (reply, saved) = tokio::sync::oneshot::channel();
         self.shutdown
             .sender
             .send(ShutdownCommand::Persist(tab.submit(&store), reply))
             .map_err(|_| anyhow::anyhow!("Live chat persistence queue stopped"))?;
-        if let Some((owner, publication)) = publication {
+        if let Some(owner) = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .and_then(|source| source.owner.upgrade())
+        {
             owner.update(cx, |owner, cx| {
-                owner.confirm_live_tab_with_publication(
-                    &tab.workspace_name,
-                    &tab.workspace_dir,
-                    tab.tab.clone(),
-                    publication,
-                    cx,
-                )
+                owner.confirm_live_tab(&tab.workspace_name, &tab.workspace_dir, tab.tab.clone(), cx)
             });
         }
         cx.spawn(async move |pane, cx| {
@@ -1026,3 +1009,6 @@ mod tests {
         cx.run_until_parked();
     }
 }
+
+#[cfg(test)]
+mod publication_tests;

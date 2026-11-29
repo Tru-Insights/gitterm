@@ -384,16 +384,12 @@ impl WorkspaceOwner {
                 .clone();
             let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
             return Ok(Some(desktop.transact_workspaces(move |file| {
-                let publication = crate::workspace_config::WorkspacePublication::existing(
-                    &file.workspaces[target.index(file)?],
-                );
                 file.edit_desktop_sessions(
                     &target,
                     gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(index),
                 )?;
                 let index = target.index(file)?;
                 Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    publication,
                     workspace: file.workspaces[index].clone(),
                     repos: file.repos.clone(),
                     closed: file
@@ -433,7 +429,6 @@ impl WorkspaceOwner {
             if matches.next().is_some() {
                 return Err("Several saved workspaces have the same name and folder; terminal was kept open".into());
             }
-            let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
             let index = if let Some(uid) = &uid {
                 workspace.tabs.iter().position(|tab| tab.session_uid.as_ref() == Some(uid))
             } else {
@@ -445,7 +440,6 @@ impl WorkspaceOwner {
                 (!workspace.tabs.is_empty()).then(|| if active > index { active - 1 } else { active.min(workspace.tabs.len() - 1) })
             });
             Ok(crate::workspace_config::LiveWorkspaceSaved {
-                publication,
                 workspace: workspace.clone(), repos: file.repos.clone(),
                 closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
             })
@@ -472,54 +466,11 @@ impl WorkspaceOwner {
             })
             .unwrap_or_default()
     }
-    pub(crate) fn live_tab_publication(
-        &self,
-        name: &str,
-        dir: &str,
-    ) -> Result<crate::workspace_config::WorkspacePublication, String> {
-        let catalog = self
-            .iced_catalog()
-            .ok_or("Live chat catalog is unavailable")?;
-        let mut matches = catalog
-            .workspaces
-            .iter()
-            .filter(|w| w.name == name && w.dir == dir);
-        let workspace = matches
-            .next()
-            .ok_or("Live chat workspace no longer exists")?;
-        if matches.next().is_some() {
-            return Err("Several saved workspaces have the same name and folder; this workspace cannot be changed in Live.".into());
-        }
-        let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
-        publication.index(&catalog.workspaces)?;
-        Ok(publication)
-    }
-
-    #[cfg(test)]
     pub(crate) fn confirm_live_tab(
         &mut self,
         name: &str,
         dir: &str,
         tab: gitterm_core::workspace_config::WorkspaceTabConfig,
-        cx: &mut Context<Self>,
-    ) {
-        match self.live_tab_publication(name, dir) {
-            Ok(publication) => {
-                self.confirm_live_tab_with_publication(name, dir, tab, publication, cx)
-            }
-            Err(error) => {
-                self.error = Some(format!("Save confirmed workspace chat: {error}"));
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn confirm_live_tab_with_publication(
-        &mut self,
-        name: &str,
-        dir: &str,
-        tab: gitterm_core::workspace_config::WorkspaceTabConfig,
-        publication: crate::workspace_config::WorkspacePublication,
         cx: &mut Context<Self>,
     ) {
         if let Some(desktop) = cx
@@ -574,7 +525,6 @@ impl WorkspaceOwner {
                 }
                 let workspace = workspace.clone();
                 Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    publication,
                     workspace,
                     repos: file.repos.clone(),
                     closed: file
@@ -1250,12 +1200,61 @@ impl WorkspaceOwner {
         claims_new_chats: bool,
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
-        self.publish_workspace_inner(saved, claims_new_chats, cx)
+        self.publish_workspace_inner(saved, claims_new_chats, false, None, cx)
+    }
+    pub(crate) fn publish_folder_workspace(
+        &mut self,
+        saved: crate::workspace_config::LiveWorkspaceSaved,
+        new_workspace: bool,
+        session_uid: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::WorkspaceId> {
+        let mut index = None;
+        if !new_workspace {
+            let catalog = self.iced_catalog().expect("Live catalog");
+            let workspace = &saved.workspace;
+            let matches = catalog
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    w.name == workspace.name
+                        && w.dir == workspace.dir
+                        && w.location == workspace.location
+                        && w.remote_session.as_ref().map(|s| &s.session_name)
+                            == workspace.remote_session.as_ref().map(|s| &s.session_name)
+                })
+                .collect::<Vec<_>>();
+            if matches.len() > 1 {
+                // Use the same mounted tab that disambiguated the Open Folder file edit.
+                let identified = matches
+                    .into_iter()
+                    .filter(|(_, w)| {
+                        session_uid.is_some_and(|uid| {
+                            w.tabs
+                                .iter()
+                                .any(|tab| tab.session_uid.as_deref() == Some(uid))
+                        })
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if identified.len() != 1 {
+                    self.error =
+                        Some("Publish Open Folder: workspace identity is ambiguous".into());
+                    cx.notify();
+                    return None;
+                }
+                index = Some(identified[0]);
+            }
+        }
+        self.publish_workspace_inner(saved, false, new_workspace, index, cx)
     }
     fn publish_workspace_inner(
         &mut self,
         saved: crate::workspace_config::LiveWorkspaceSaved,
         claims_new_chats: bool,
+        append: bool,
+        index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
         let catalog = self
@@ -1263,16 +1262,20 @@ impl WorkspaceOwner {
             .as_mut()
             .and_then(|s| s.iced.as_mut())
             .expect("Live catalog");
-        let index = match saved.publication.index(&catalog.workspaces) {
-            Ok(index) => index,
-            Err(error) => {
-                self.error = Some(format!("Publish workspace: {error}"));
-                cx.notify();
-                return None;
-            }
-        };
         catalog.order = catalog.ordered_indices();
         let workspace = saved.workspace;
+        let index = index
+            .or_else(|| {
+                catalog.workspaces.iter().position(|w| {
+                    !append
+                        && w.name == workspace.name
+                        && w.dir == workspace.dir
+                        && w.location == workspace.location
+                        && w.remote_session.as_ref().map(|s| &s.session_name)
+                            == workspace.remote_session.as_ref().map(|s| &s.session_name)
+                })
+            })
+            .unwrap_or(catalog.workspaces.len());
         let id = crate::WorkspaceId(index as u64 + 1);
         if claims_new_chats {
             catalog.claims.insert(index);
@@ -1385,53 +1388,6 @@ mod parity_tests {
     use super::*;
     use ::core::prelude::v1::test;
     use gitterm_core::worktree_follow::{ActiveWorktree, FollowDecision};
-
-    #[gpui::test]
-    fn tru274_rereview_publication_rejects_missing_and_ambiguous_identity(cx: &mut TestAppContext) {
-        use crate::workspace_config::{
-            IcedCatalog, LiveWorkspaceSaved, WorkspacePublication, WorkspaceStore,
-        };
-        let root = tempfile::tempdir().unwrap();
-        let file: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_value(serde_json::json!({
-            "active_workspace": 1, "workspaces": [
-                {"name":"Duplicate","abbrev":"D","dir":root.path(),"color":"blue","tabs":[{"dir":root.path(),"session_uid":"same-uid"}]},
-                {"name":"Duplicate","abbrev":"D","dir":root.path(),"color":"blue","tabs":[{"dir":root.path(),"session_uid":"same-uid"}]}
-            ]
-        })).unwrap();
-        for missing in [false, true] {
-            let catalog = IcedCatalog::from_document(root.path(), file.clone());
-            let before = serde_json::to_value(&catalog.workspaces).unwrap();
-            let mut original = catalog.workspaces[1].clone();
-            if missing {
-                original.tabs[0].session_uid = Some("missing-uid".into());
-            }
-            let mut candidate = original.clone();
-            candidate.tabs.clear();
-            let saved = LiveWorkspaceSaved {
-                publication: WorkspacePublication::existing(&original),
-                workspace: candidate,
-                repos: vec![],
-                closed: vec![],
-            };
-            let model = WorkspaceStatus::from_iced(&catalog);
-            let mut store = WorkspaceStore::new(root.path());
-            store.iced = Some(catalog);
-            let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-            owner.update(cx, |owner, cx| {
-                assert!(owner.publish_workspace(saved, true, cx).is_none());
-                assert!(owner.error.as_ref().unwrap().contains(if missing {
-                    "missing"
-                } else {
-                    "ambiguous"
-                }));
-                let catalog = owner.iced_catalog().unwrap();
-                assert_eq!(serde_json::to_value(&catalog.workspaces).unwrap(), before);
-                assert!(catalog.claims.is_empty());
-                assert_eq!(catalog.active, 1);
-                assert_eq!(owner.model.workspaces.len(), 2);
-            });
-        }
-    }
 
     #[test]
     fn tru274_review_f1_pending_same_root_tab_restore_restarts_collection() {

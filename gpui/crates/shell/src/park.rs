@@ -1190,9 +1190,6 @@ mod live_tests {
         let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
         let mut store = crate::workspace_config::WorkspaceStore::new(root.path());
         let saved = crate::workspace_config::LiveWorkspaceSaved {
-            publication: crate::workspace_config::WorkspacePublication::existing(
-                &catalog.closed[0],
-            ),
             workspace: catalog.closed[0].clone(),
             closed: catalog.closed.clone(),
             repos: catalog.repos.clone(),

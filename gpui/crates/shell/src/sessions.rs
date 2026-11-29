@@ -184,11 +184,8 @@ impl crate::Shell {
                             match result {
                                 Ok(saved) => {
                                     shell.owner.update(cx, |owner, cx| {
-                                        owner.publish_workspace(saved, false, cx)
+                                        owner.publish_workspace(saved, false, cx);
                                     });
-                                    if shell.owner.read(cx).error.is_some() {
-                                        return;
-                                    }
                                     shell.close_target_saved(&requested, true, true, window, cx);
                                 }
                                 Err(error) => {
@@ -1751,7 +1748,7 @@ pub(crate) struct IndexedResume {
 }
 
 pub(crate) enum WorkspaceCompletion {
-    LocalFolder,
+    LocalFolder { new_workspace: bool },
     ResumeChat(Box<IndexedResume>),
     Park(gitterm_core::park::Effect),
     Open { created: bool },
@@ -1801,7 +1798,9 @@ impl crate::Shell {
                 active,
                 session_uid: fresh_target().session_uid,
             },
-            WorkspaceCompletion::LocalFolder,
+            WorkspaceCompletion::LocalFolder {
+                new_workspace: purpose == crate::workspace_sheet::FolderPickerPurpose::NewWorkspace,
+            },
             window,
             cx,
         );
@@ -1825,9 +1824,17 @@ impl crate::Shell {
         }
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
+        let folder_session = match &action {
+            crate::workspace_config::LiveWorkspaceAction::LocalFolder {
+                new_workspace: false,
+                active: Some((_, uid)),
+                ..
+            } => uid.clone(),
+            _ => None,
+        };
         let selected = match &completion {
             WorkspaceCompletion::Open { .. }
-            | WorkspaceCompletion::LocalFolder
+            | WorkspaceCompletion::LocalFolder { .. }
             | WorkspaceCompletion::ResumeChat(_)
             | WorkspaceCompletion::Park(gitterm_core::park::Effect::Return {
                 activate: true,
@@ -1870,11 +1877,18 @@ impl crate::Shell {
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {
-                            owner.publish_workspace(saved, claims_new_chats, cx)
+                            if let WorkspaceCompletion::LocalFolder { new_workspace } = &completion
+                            {
+                                owner.publish_folder_workspace(
+                                    saved,
+                                    *new_workspace,
+                                    folder_session.as_deref(),
+                                    cx,
+                                )
+                            } else {
+                                owner.publish_workspace(saved, claims_new_chats, cx)
+                            }
                         });
-                        if shell.owner.read(cx).error.is_some() {
-                            return;
-                        }
                         match completion {
                             WorkspaceCompletion::Park(effect) => {
                                 let close_sheet = matches!(
@@ -1892,14 +1906,14 @@ impl crate::Shell {
                                 }
                             }
                             completion @ (WorkspaceCompletion::Open { .. }
-                            | WorkspaceCompletion::LocalFolder
+                            | WorkspaceCompletion::LocalFolder { .. }
                             | WorkspaceCompletion::ResumeChat(_)) => {
                                 let created = matches!(
                                     completion,
                                     WorkspaceCompletion::Open { created: true }
                                 );
                                 let local_folder =
-                                    matches!(completion, WorkspaceCompletion::LocalFolder);
+                                    matches!(completion, WorkspaceCompletion::LocalFolder { .. });
                                 let resume = match completion {
                                     WorkspaceCompletion::ResumeChat(request) => Some(request),
                                     _ => None,
