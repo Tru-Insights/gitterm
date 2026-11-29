@@ -86,6 +86,7 @@ pub mod tasks;
 mod terminal_setup;
 mod theme;
 pub mod usage;
+mod work_background;
 pub mod work_sidebar;
 pub mod workspace_bar;
 pub mod workspace_config;
@@ -208,6 +209,7 @@ pub struct Shell {
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
     chat_backfill_running: bool,
+    overview_reads: find_sidebar::OverviewReads,
     work_state: Rc<RefCell<gitterm_core::work::state::State>>,
     saved_facts: workspace_bar::SavedFactsCache,
     saved_facts_error: Option<workspace_bar::News>,
@@ -447,6 +449,13 @@ impl Shell {
                 shell.usage_intent(intent.clone(), cx);
             },
         ));
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active()
+                && let Some(prs) = cx.try_global::<pr_live::LivePrs>()
+            {
+                prs.window_focused(Instant::now());
+            }
+        }));
         // A fixture task launch's terminal becomes a pane here (H5b B10b).
         if let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
@@ -459,6 +468,11 @@ impl Shell {
                     shell.adopt_task_terminal(host, launched, window, cx);
                 },
             ));
+            subscriptions.push(cx.observe(&host, |_, _, cx| {
+                if let Some(prs) = cx.try_global::<pr_live::LivePrs>() {
+                    prs.request_worker_scan(cx);
+                }
+            }));
             subscriptions.push(cx.subscribe(
                 &host,
                 |shell, _, exited: &task_host::TerminalExited, cx| {
@@ -551,6 +565,7 @@ impl Shell {
             #[cfg(test)]
             find_home: None,
             chat_backfill_running: false,
+            overview_reads: Default::default(),
             work_state: Default::default(),
             saved_facts: workspace_bar::SavedFactsCache::default(),
             saved_facts_error: None,
@@ -568,6 +583,24 @@ impl Shell {
             #[cfg(test)]
             dock_fixture: false,
         };
+        cx.spawn_in(window, async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                if shell
+                    .update_in(cx, |shell, window, cx| {
+                        shell.poll_chats_overview(window, cx);
+                        shell.auto_tell_pr_news(cx);
+                        shell.poll_shown_issue_titles(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         shell.start_browser_poll(cx);
         shell.reload_remotes(cx);
         shell.selected_task = shell
@@ -5701,7 +5734,8 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
             // namespace included), so keep a copy of the one the host gets.
             let chat_services = live_services.as_deref().cloned();
             let started = if let Some(services) = live_services {
-                pr_live::LivePrs::install(services.clone(), cx);
+                pr_live::LivePrs::install(services.clone(), settings.pr_watch.auto_tell, cx);
+                work_background::LiveWork::install(services.state_root(), &settings, cx);
                 task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
             } else {
                 task_host::TaskHostOwner::start_locked(config, host_lock, cx)

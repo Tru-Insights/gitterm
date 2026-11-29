@@ -284,6 +284,7 @@ pub struct WorkSidebar {
     loaded_at: Option<std::time::Instant>,
     catalog_generation: u64,
     focus: Focus,
+    focus_loaded: bool,
     error: Option<String>,
     /// The checkout whose review is shown, as Iced's `open_review_checkout`.
     review_checkout: Option<PathBuf>,
@@ -394,6 +395,7 @@ impl WorkSidebar {
             loaded_at: None,
             catalog_generation: 0,
             focus: Default::default(),
+            focus_loaded: false,
             error: None,
             review_checkout: None,
             agent_line: None,
@@ -475,6 +477,15 @@ impl WorkSidebar {
             }
             return;
         };
+        if !self.focus_loaded {
+            if saved.chats.is_empty() {
+                self.focus = crate::work_background::load_focus(
+                    &source.config,
+                    std::path::Path::new(&saved.dir),
+                );
+            }
+            self.focus_loaded = true;
+        }
         if self.loading
             || (!force
                 && self
@@ -736,6 +747,24 @@ impl WorkSidebar {
             WorkSidebarOutcome::Focus { focus, .. } => {
                 self.open.remove(&Fold::Focus);
                 self.focus = focus.clone();
+                if self.workspace.owned_chats.is_empty()
+                    && self.source.is_some()
+                    && let Some(work) = cx.try_global::<crate::work_background::LiveWork>().cloned()
+                {
+                    work.queue_focus(self.workspace.dir.clone(), focus.clone());
+                    cx.spawn(async move |view, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { work.flush_focus() })
+                            .await;
+                        if let Err(error) = result {
+                            _ = view.update(cx, |view, cx| {
+                                view.notice(format!("Save overview focus: {error}"), cx)
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 // The shell's focus outcome also invalidates its reducer.
                 // Complete a new read after that notification has returned.
                 self.loaded_at = None;

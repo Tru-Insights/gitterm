@@ -10,7 +10,14 @@
 //! workspace changes update Filter.machine/workspace_root; refresh both entities
 //! after reductions or host-fact changes. Closing returns to the host's overview.
 
-use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gitterm_core::{
     chats::{self, ChatBackend, ChatIndexEntry, ChatRef, ChatScope},
@@ -3001,6 +3008,11 @@ impl crate::Shell {
                         )
                     }
                     _ => {
+                        let transcript = indexed
+                            .as_ref()
+                            .filter(|_| id.remote_id.is_none())
+                            .and_then(|e| self.overview_reads.transcripts.get(&e.path))
+                            .and_then(|s| s.loaded.as_ref());
                         let needs_you = title.starts_with('✳');
                         let running = title.trim_start().chars().next().is_some_and(|ch| {
                             matches!(ch, '◐' | '◑' | '◒' | '◓' | '✢' | '✶' | '✻' | '✽' | '·')
@@ -3023,12 +3035,16 @@ impl crate::Shell {
                                         Some(&title),
                                     ),
                                     needs_you: needs_you.then_some("Input or approval needed"),
-                                    pending_ask: None,
+                                    pending_ask: transcript
+                                        .and_then(|t| t.pending.as_ref())
+                                        .map(|ask| digest::ask_line(ask, Some(&cwd))),
                                     running,
                                 }),
                                 delegations: child_delegations,
-                                gist: None,
-                                last_activity: indexed.as_ref().map(|e| e.mtime),
+                                gist: transcript.map(|t| t.gist.clone()),
+                                last_activity: transcript
+                                    .map(|t| t.mtime)
+                                    .or(indexed.as_ref().map(|e| e.mtime)),
                             },
                             now,
                         )
@@ -3089,6 +3105,11 @@ impl crate::Shell {
                 snapshot.detached.push(detached);
             }
         }
+        let running_remote = self.overview_reads.append_remotes(
+            self.configured_remotes(),
+            &self.find_state.borrow(),
+            &mut snapshot,
+        );
         // Stable sort preserves workspace/tab order among equal attention classes.
         sessions.sort_by_key(|(class, _)| *class);
         FindFacts {
@@ -3118,7 +3139,7 @@ impl crate::Shell {
             }))
             .collect(),
             open_sessions: sessions.into_iter().map(|(_, session)| session).collect(),
-            running_remote: vec![],
+            running_remote,
             workspaces: self.owner.read(cx).iced_catalog().map(|catalog| catalog.workspaces.iter().chain(&catalog.closed).enumerate().filter(|(_, w)| w.remote_session.is_none() && w.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|(index,w)| WorkspaceFacts { id: index as u64 + 1, name: w.name.clone(), chats: w.chats.clone(), open: w.active }).collect()).unwrap_or_else(|| self.workspaces.iter().map(|w| WorkspaceFacts { id: w.workspace.id.0, name: w.workspace.name.clone(), chats: vec![], open: true }).collect()),
             relevance_available: ranking_key().is_some(),
             relevance_down: false,
@@ -3293,6 +3314,7 @@ impl crate::Shell {
                     let tasks = source
                         .as_ref()
                         .map(|source| crate::data::TaskSource::resolve(&source.config, cx));
+                    let live = cx.try_global::<crate::pr_live::LivePrs>().is_some();
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = cx
                             .background_executor()
@@ -3302,6 +3324,23 @@ impl crate::Shell {
                                 })?;
                                 let mut entries = gitterm_core::find::build_local_index(&home);
                                 if let Some(source) = source {
+                                    if live {
+                                        let catalog = crate::workspace_config::IcedCatalog::read(
+                                            &source.config,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        let all: Vec<_> = catalog
+                                            .workspaces
+                                            .into_iter()
+                                            .chain(catalog.closed)
+                                            .collect();
+                                        crate::data::catch_up_workspace_index(
+                                            &source.config,
+                                            &all,
+                                            &home,
+                                            &mut entries,
+                                        );
+                                    }
                                     gitterm_core::chat_facts::attach_facts(
                                         &mut entries,
                                         &gitterm_core::chat_facts::facts_dir(&source.config),
@@ -3602,5 +3641,414 @@ impl crate::Shell {
                 .child(views.preview.clone());
         }
         self.file_viewer_content(state, cx)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptGist {
+    mtime: std::time::SystemTime,
+    size: u64,
+    offset: u64,
+    tracker: Option<digest::TranscriptTracker>,
+    gist: overview::ChatGist,
+    pending: Option<digest::WaitingAsk>,
+}
+
+/// One transcript the visible Chats overview follows: when it was last
+/// checked, whether a check is out, and what the last read found.
+#[derive(Debug, Default)]
+struct OverviewTranscript {
+    checked_at: Option<Instant>,
+    in_flight: bool,
+    loaded: Option<TranscriptGist>,
+}
+
+/// Bytes read at a time from a transcript; a long session's runs to a
+/// hundred MB and more.
+const TRANSCRIPT_READ_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Hand `on_lines` the whole lines of `path` from byte `offset` on, a
+/// bounded chunk at a time, and return the offset after the last whole
+/// line. A line still being written is left for the next read.
+fn read_whole_lines_from(
+    path: &Path,
+    offset: u64,
+    mut on_lines: impl FnMut(&str),
+) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut consumed = offset;
+    let mut partial: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; TRANSCRIPT_READ_CHUNK];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            return Ok(consumed);
+        }
+        partial.extend_from_slice(&buf[..read]);
+        if let Some(end) = partial.iter().rposition(|byte| *byte == b'\n') {
+            let whole: Vec<u8> = partial.drain(..=end).collect();
+            consumed += whole.len() as u64;
+            on_lines(&String::from_utf8_lossy(&whole));
+        }
+    }
+}
+
+/// Check a CLI chat's transcript for the Chats overview against what the
+/// last check found (`last`): `Ok(None)` while its mtime and size have not
+/// moved. A Claude transcript's new whole lines are read and fed to the
+/// last check's tracker (all of it again only when the file shrank); Codex
+/// and Pi have only the preview tail, so their gist is the ask and the
+/// reply, read from the tail again. Blocking; run off the UI thread.
+fn load_transcript_gist(
+    path: &Path,
+    backend: chats::ChatBackend,
+    last: Option<TranscriptGist>,
+) -> Result<Option<TranscriptGist>, String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("cannot stat: {err}"))?;
+    let mtime = meta
+        .modified()
+        .map_err(|err| format!("no modification time: {err}"))?;
+    let size = meta.len();
+    if last
+        .as_ref()
+        .is_some_and(|last| last.mtime == mtime && last.size == size)
+    {
+        return Ok(None);
+    }
+    match backend {
+        chats::ChatBackend::Claude => {
+            let (mut tracker, offset) = match last {
+                Some(TranscriptGist {
+                    tracker: Some(tracker),
+                    offset,
+                    ..
+                }) if offset <= size => (tracker, offset),
+                _ => (digest::TranscriptTracker::default(), 0),
+            };
+            let offset = read_whole_lines_from(path, offset, |lines| {
+                let events: Vec<gitterm_core::chat::state::AgentEvent> =
+                    gitterm_core::chat::history::parse_claude_transcript(lines)
+                        .into_iter()
+                        .map(gitterm_core::chat::state::AgentEvent::from)
+                        .collect();
+                tracker.feed(&events);
+            })
+            .map_err(|err| format!("cannot read: {err}"))?;
+            Ok(Some(TranscriptGist {
+                mtime,
+                size,
+                offset,
+                gist: tracker.gist(),
+                pending: tracker.pending(),
+                tracker: Some(tracker),
+            }))
+        }
+        chats::ChatBackend::Codex | chats::ChatBackend::Pi => {
+            let preview = gitterm_core::find::load_preview(path, backend);
+            Ok(Some(TranscriptGist {
+                mtime,
+                size,
+                offset: 0,
+                tracker: None,
+                gist: digest::gist(&digest::digest_messages(&preview.messages)),
+                pending: None,
+            }))
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OverviewReads {
+    remote: HashMap<String, Vec<gitterm_core::remote::client::RunningClaudeChat>>,
+    remote_polled: HashMap<String, (Instant, bool)>,
+    transcripts: HashMap<PathBuf, OverviewTranscript>,
+}
+fn remote_due(last: Option<&(Instant, bool)>, now: Instant) -> bool {
+    last.is_none_or(|(at, running)| {
+        now.saturating_duration_since(*at) >= Duration::from_secs(if *running { 60 } else { 10 })
+    })
+}
+fn transcript_due(state: &OverviewTranscript, now: Instant) -> bool {
+    !state.in_flight
+        && state
+            .checked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(4500))
+}
+impl crate::Shell {
+    pub(crate) fn poll_chats_overview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.active_workspace(cx).is_none() || self.usage_open {
+            return;
+        }
+        let regions = &self.active(cx).store.regions;
+        if regions.sidebar_mode != crate::SidebarMode::Find
+            || regions.sidebar_collapsed
+            || self
+                .find_state
+                .borrow()
+                .selected(&self.find_owner(cx))
+                .is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let remotes: Vec<_> = self.configured_remotes().iter().filter(|r| matches!(self.remote.connections.get(&r.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|c| c == gitterm_core::harness::remote_chat::CLAUDE_CHAT_PERSISTENT_CAPABILITY)) && remote_due(self.overview_reads.remote_polled.get(&r.id), now)).cloned().collect();
+        for remote in remotes {
+            self.overview_reads
+                .remote_polled
+                .insert(remote.id.clone(), (now, true));
+            let client = self.remote.client.clone();
+            cx.spawn_in(window, async move |shell, cx| {
+                let id = remote.id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { client.overview_running_chats(&remote) })
+                    .await;
+                _ = shell.update_in(cx, |shell, window, cx| {
+                    if let Some((_, running)) = shell.overview_reads.remote_polled.get_mut(&id) {
+                        *running = false;
+                    }
+                    match result {
+                        Ok(chats) => {
+                            if shell.overview_reads.remote.get(&id) != Some(&chats) {
+                                eprintln!("[remote-chat] {id} is running {} Claude chat(s)", chats.len());
+                            }
+                            if let Err(error) = shell.remote.running_chats.observe(&id, chats.iter().map(|c| (c.claude_session_id.clone(), c.chat_id.clone())).collect()) { eprintln!("[remote-chat] {error}"); }
+                            shell.overview_reads.remote.insert(id, chats);
+                        }
+                        Err(error) => eprintln!("[remote-chat] could not list the running chats on {id} (keeping the last list): {error}"),
+                    }
+                    shell.refresh_find(window, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let mut wanted = HashMap::new();
+        for workspace in &self.workspaces {
+            for session in &workspace.sessions {
+                let Some(id) = self
+                    .find_conversation(workspace, session, cx)
+                    .filter(|id| id.remote_id.is_none())
+                else {
+                    continue;
+                };
+                let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id)) else {
+                    continue;
+                };
+                if matches!(
+                    pane.read(cx).content,
+                    crate::pane::PaneContent::PreviewChat(_)
+                ) {
+                    continue;
+                }
+                if let Some(entry) = entry(&self.find_state.borrow(), &id) {
+                    wanted.insert(entry.path.clone(), entry.backend);
+                }
+            }
+        }
+        self.overview_reads
+            .transcripts
+            .retain(|p, _| wanted.contains_key(p));
+        for (path, backend) in wanted {
+            let state = self
+                .overview_reads
+                .transcripts
+                .entry(path.clone())
+                .or_default();
+            if !transcript_due(state, now) {
+                continue;
+            }
+            state.in_flight = true;
+            state.checked_at = Some(now);
+            let last = state.loaded.clone();
+            cx.spawn_in(window, async move |shell, cx| {
+                let read = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { load_transcript_gist(&read, backend, last) })
+                    .await;
+                _ = shell.update_in(cx, |shell, window, cx| {
+                    if let Some(state) = shell.overview_reads.transcripts.get_mut(&path) {
+                        state.in_flight = false;
+                        match result {
+                            Ok(Some(loaded)) => state.loaded = Some(loaded),
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("[chats] overview: cannot read the transcript {} (keeping the last read): {error}", path.display())
+                            }
+                        }
+                    }
+                    shell.refresh_find(window, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+impl OverviewReads {
+    fn append_remotes(
+        &self,
+        remotes: &[gitterm_core::remote::config::RemoteAgentConfig],
+        state: &State,
+        snapshot: &mut overview::OverviewSnapshot,
+    ) -> Vec<ChatRef> {
+        let mut running_remote = Vec::new();
+        for remote in remotes {
+            for chat in self.remote.get(&remote.id).into_iter().flatten() {
+                let id = (!chat.claude_session_id.is_empty())
+                    .then(|| ChatRef::new(Some(&remote.id), &chat.claude_session_id));
+                if let Some(id) = &id {
+                    running_remote.push(id.clone());
+                    if snapshot.chats.iter().any(|c| c.chat.as_ref() == Some(id)) {
+                        continue;
+                    }
+                }
+                let indexed = id.as_ref().and_then(|id| entry(state, id));
+                snapshot.chats.push(overview::remote_chat_snapshot(
+                    id,
+                    indexed.map(|e| e.title.as_str()),
+                    &chat.cwd,
+                    &remote.name,
+                    indexed.and_then(|e| e.branch.as_deref()),
+                    match chat.state {
+                        gitterm_core::remote::client::RunningClaudeChatState::Idle => {
+                            overview::RemoteChatState::Idle
+                        }
+                        gitterm_core::remote::client::RunningClaudeChatState::TurnRunning => {
+                            overview::RemoteChatState::TurnRunning
+                        }
+                        gitterm_core::remote::client::RunningClaudeChatState::AwaitingInput => {
+                            overview::RemoteChatState::AwaitingInput
+                        }
+                    },
+                ));
+            }
+        }
+        running_remote
+    }
+}
+
+#[cfg(test)]
+mod background_parity_tests {
+    use super::*;
+    #[test]
+    fn row34_running_remote_chats_are_projected_without_local_tabs() {
+        let remote: gitterm_core::remote::config::RemoteAgentConfig = serde_json::from_value(serde_json::json!({"id":"example-remote","name":"Example machine","endpoint":"http://127.0.0.1:1","auth":{"type":"token","token_ref":"fixture"}})).unwrap();
+        let mut reads = OverviewReads::default();
+        reads.remote.insert(
+            remote.id.clone(),
+            vec![gitterm_core::remote::client::RunningClaudeChat {
+                chat_id: "example-agent-chat".into(),
+                claude_session_id: "example-chat".into(),
+                cwd: "/fixture/repo".into(),
+                state: gitterm_core::remote::client::RunningClaudeChatState::AwaitingInput,
+                created_unix_secs: 0,
+                last_activity_unix_secs: 0,
+                attached_clients: 0,
+            }],
+        );
+        let observed = crate::remote_client::RunningChats::default();
+        observed
+            .observe(
+                &remote.id,
+                vec![("example-chat".into(), "example-agent-chat".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            observed
+                .lookup(&crate::remote_client::Offline, &remote, "example-chat")
+                .unwrap()
+                .as_deref(),
+            Some("example-agent-chat")
+        );
+        let mut overview = overview::OverviewSnapshot::default();
+        let id = ChatRef::new(Some("example-remote"), "example-chat");
+        assert_eq!(
+            reads.append_remotes(
+                std::slice::from_ref(&remote),
+                &State::default(),
+                &mut overview
+            ),
+            std::slice::from_ref(&id)
+        );
+        assert_eq!(overview.chats.len(), 1);
+        assert_eq!(overview.chats[0].chat, Some(id));
+        assert_eq!(overview.chats[0].machine, "Example machine");
+        assert!(matches!(
+            overview.chats[0].state,
+            overview::ChatState::NeedsYou { .. }
+        ));
+        reads.append_remotes(&[remote], &State::default(), &mut overview);
+        assert_eq!(overview.chats.len(), 1);
+        let now = Instant::now();
+        assert!(remote_due(None, now));
+        assert!(!remote_due(
+            Some(&(now, false)),
+            now + Duration::from_secs(9)
+        ));
+        assert!(remote_due(
+            Some(&(now, false)),
+            now + Duration::from_secs(10)
+        ));
+        assert!(!remote_due(
+            Some(&(now, true)),
+            now + Duration::from_secs(59)
+        ));
+        assert!(remote_due(
+            Some(&(now, true)),
+            now + Duration::from_secs(60)
+        ));
+    }
+    #[test]
+    fn row35_cli_transcript_incrementally_loads_gist_and_pending_question() {
+        let now = Instant::now();
+        let mut state = OverviewTranscript {
+            checked_at: Some(now),
+            ..Default::default()
+        };
+        assert!(!transcript_due(&state, now + Duration::from_millis(4499)));
+        assert!(transcript_due(&state, now + Duration::from_millis(4500)));
+        state.in_flight = true;
+        assert!(!transcript_due(&state, now + Duration::from_secs(30)));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("example-chat.jsonl");
+        let user =
+            serde_json::json!({"type":"user","message":{"role":"user","content":"Example request"}})
+                .to_string() + "\n";
+        let call = serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Which example?"}]}}]}}).to_string() + "\n";
+        std::fs::write(&path, format!("{user}{}", &call[..20])).unwrap();
+        let first = load_transcript_gist(&path, ChatBackend::Claude, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.gist.asked.as_deref(), Some("Example request"));
+        assert!(first.pending.is_none());
+        assert_eq!(first.offset, user.len() as u64);
+        assert!(
+            load_transcript_gist(&path, ChatBackend::Claude, Some(first.clone()))
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(&path, format!("{user}{call}")).unwrap();
+        let next = load_transcript_gist(&path, ChatBackend::Claude, Some(first))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.pending.as_ref().map(|p| digest::ask_line(p, None)),
+            Some("Which example?".into())
+        );
+        std::fs::write(&path, &user).unwrap();
+        let shrank = load_transcript_gist(&path, ChatBackend::Claude, Some(next))
+            .unwrap()
+            .unwrap();
+        assert!(shrank.pending.is_none());
+        assert_eq!(shrank.gist.asked.as_deref(), Some("Example request"));
     }
 }

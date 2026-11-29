@@ -91,6 +91,13 @@ pub trait RemoteClient: Send + Sync {
     fn running_chats(&self, _remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         Err("Remote running chats unavailable".into())
     }
+    /// Full observations for the Chats overview (the same read-only RPC).
+    fn overview_running_chats(
+        &self,
+        _remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
+        Err("Remote running chats unavailable".into())
+    }
     /// Iced's picker source: the remote's whole filesystem (root "/").
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing;
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String>;
@@ -121,6 +128,13 @@ pub(crate) struct RunningChats(
 );
 
 impl RunningChats {
+    pub(crate) fn observe(&self, remote: &str, chats: RunningChatList) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|error| format!("Running chat observations: {error}"))?
+            .insert(remote.into(), chats);
+        Ok(())
+    }
     pub(crate) fn lookup(
         &self,
         client: &dyn RemoteClient,
@@ -286,6 +300,13 @@ impl RemoteClient for AgentClient {
                 }
             })
             .collect())
+    }
+    fn overview_running_chats(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async { backend.list_claude_chats().await.map_err(|e| e.to_string()) })?
     }
     fn running_chats(&self, remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());

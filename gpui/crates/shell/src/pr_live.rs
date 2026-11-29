@@ -7,13 +7,13 @@ use gitterm_core::{
 };
 use gpui::{App, Global};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Default)]
@@ -28,6 +28,7 @@ pub(crate) struct Snapshot {
     pub links: Vec<chat_facts::ChildLink>,
     pub error: Option<String>,
     watch_dirty: bool,
+    open_prs: HashSet<String>,
     // Iced's task-branch lookup state: scoped to this admitted root, forgotten
     // outside the 14-day attribution window; refreshed on completion or Refresh.
     branch_reads:
@@ -58,6 +59,10 @@ pub(crate) struct LivePrs {
     client: ClientFactory,
     wake: Arc<tokio::sync::Notify>,
     refresh_requested: Arc<AtomicBool>,
+    focused: Arc<Mutex<FocusRefreshes>>,
+    worker_scans: Arc<Mutex<gitterm_core::worker_prs::Scans>>,
+    pub auto_tell: bool,
+    pending_told: Arc<Mutex<HashSet<(String, String)>>>,
 }
 pub(crate) type ClientFactory =
     Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
@@ -71,7 +76,11 @@ fn default_client() -> ClientFactory {
 }
 impl Global for LivePrs {}
 impl LivePrs {
-    pub fn install(services: Arc<gitterm_core::preview::service::ServiceContext>, cx: &mut App) {
+    pub fn install(
+        services: Arc<gitterm_core::preview::service::ServiceContext>,
+        auto_tell: bool,
+        cx: &mut App,
+    ) {
         assert!(!services.is_preview());
         let this = Self {
             root: services.state_root().into(),
@@ -82,6 +91,10 @@ impl LivePrs {
             client: default_client(),
             wake: Default::default(),
             refresh_requested: Default::default(),
+            focused: Default::default(),
+            worker_scans: Default::default(),
+            auto_tell,
+            pending_told: Default::default(),
         };
         let drain = this.clone();
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
@@ -91,10 +104,43 @@ impl LivePrs {
                     .serial
                     .lock()
                     .map_err(|_| anyhow::anyhow!("PR watch lock poisoned"))?;
+                let _scans = drain
+                    .worker_scans
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("worker PR scans lock poisoned"))?;
+                let mut snapshot = drain.snapshot.lock().unwrap();
+                let pending = drain.pending_told.lock().unwrap();
+                if !pending.is_empty() {
+                    snapshot
+                        .reload_watch(&prs::WatchFile::path_in(&drain.root))
+                        .map_err(anyhow::Error::msg)?;
+                    apply_told(&mut snapshot.watch, &pending);
+                    snapshot
+                        .save_watch(&prs::WatchFile::path_in(&drain.root))
+                        .map_err(anyhow::Error::msg)?;
+                }
                 Ok(())
             });
         }
         cx.set_global(this.clone());
+        let workers = this.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                let worker = workers.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { worker.poll_worker_jobs() })
+                    .await;
+                if let Err(error) = result {
+                    eprintln!("[worker-prs] {error}");
+                }
+                if workers.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             loop {
                 if this.stopped.load(Ordering::SeqCst) {
@@ -109,8 +155,9 @@ impl LivePrs {
                     this.snapshot.lock().unwrap().error = Some(error);
                 }
                 cx.update(|cx| cx.refresh_windows());
+                let delay = this.focused.lock().unwrap().delay(Instant::now());
                 tokio::select! {
-                    _ = cx.background_executor().timer(Duration::from_secs(30)) => {},
+                    _ = cx.background_executor().timer(delay) => {},
                     _ = this.wake.notified() => {},
                 }
             }
@@ -121,7 +168,10 @@ impl LivePrs {
         read(&self.snapshot.lock().unwrap())
     }
     pub fn snapshot(&self) -> Snapshot {
-        self.read(Clone::clone)
+        let saved = self.snapshot.lock().unwrap();
+        let mut snapshot = saved.clone();
+        apply_told(&mut snapshot.watch, &self.pending_told.lock().unwrap());
+        snapshot
     }
     fn refresh(&self) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
@@ -139,10 +189,14 @@ impl LivePrs {
             .cloned()
             .collect();
         let links = crate::data::iced_chat_links(&workspaces, &store);
+        #[cfg(not(test))]
+        if let Some(home) = dirs::home_dir() {
+            self.scan_workers(&store, &workspaces, &home, chrono::Utc::now());
+        }
         let facts = chat_facts::facts_dir(&self.root);
         #[cfg(not(test))]
         let mut index = dirs::home_dir()
-            .map(|home| crate::workspace_config::read_iced_chat_index(&self.root, &home))
+            .map(|home| crate::data::read_live_chat_index(&self.root, &workspaces, &home))
             .unwrap_or_default();
         #[cfg(test)]
         let mut index = Vec::new();
@@ -170,6 +224,12 @@ impl LivePrs {
         }
         snapshot.links = links;
         snapshot.index = index;
+        for id in self.focused.lock().unwrap().take_due(Instant::now()) {
+            if let Some(pr) = snapshot.watch.prs.get_mut(&id) {
+                pr.checked_at = None;
+            }
+        }
+        snapshot.open_prs.clear();
         snapshot.groups.clear();
         snapshot.found.clear();
         let uid_to_chat = workspaces
@@ -337,6 +397,9 @@ impl LivePrs {
                     }
                 }
                 snapshot.found.insert(root.clone(), found);
+                if workspace.active {
+                    snapshot.open_prs.extend(keys.iter().map(|k| k.id()));
+                }
                 wanted.extend(keys.iter().cloned().map(|key| (key, interval)));
                 let prs = keys
                     .into_iter()
@@ -386,7 +449,17 @@ impl LivePrs {
         {
             self.wake.notify_one();
         }
-        *self.snapshot.lock().unwrap() = snapshot;
+        let mut published = self.snapshot.lock().unwrap();
+        *published = snapshot;
+        if result.is_ok() {
+            self.pending_told.lock().unwrap().retain(|(pr, key)| {
+                !published
+                    .watch
+                    .prs
+                    .get(pr)
+                    .is_some_and(|pr| pr.news.iter().any(|n| n.key == *key && n.told))
+            });
+        }
         result.map(|_| ())
     }
     pub fn confirm(
@@ -460,6 +533,102 @@ impl LivePrs {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+    pub fn window_focused(&self, now: Instant) {
+        self.focused
+            .lock()
+            .unwrap()
+            .request(self.read(|s| s.open_prs.clone()), now);
+        self.wake();
+    }
+    pub fn request_worker_scan(&self, cx: &App) {
+        let worker = self.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = worker.poll_worker_jobs() {
+                    eprintln!("[worker-prs] {error}");
+                }
+            })
+            .detach();
+    }
+    fn poll_worker_jobs(&self) -> Result<(), String> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let catalog =
+            crate::workspace_config::IcedCatalog::read(&self.root).map_err(|e| e.to_string())?;
+        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+            .map_err(|e| e.to_string())?;
+        let all: Vec<_> = catalog
+            .workspaces
+            .into_iter()
+            .chain(catalog.closed)
+            .collect();
+        #[cfg(not(test))]
+        if let Some(home) = dirs::home_dir()
+            && self.scan_workers(&store, &all, &home, chrono::Utc::now())
+        {
+            self.wake();
+        }
+        #[cfg(test)]
+        let _ = (store, all);
+        Ok(())
+    }
+    fn scan_workers(
+        &self,
+        store: &gitterm_core::tasks::TaskStore,
+        workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+        home: &std::path::Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let mut uid_to_chat: HashMap<_, _> = workspaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
+            .collect();
+        for d in store.delegations() {
+            if let Some(chat) = &d.parent.chat_session_id {
+                uid_to_chat
+                    .entry(d.parent.session_uid.clone())
+                    .or_insert_with(|| chat.clone());
+            }
+        }
+        let mut scans = self.worker_scans.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        let due = scans.take_due(store.delegations(), store.tasks(), &uid_to_chat, now);
+        let recorded = gitterm_core::worker_prs::run(due, &self.root, home);
+        scans.running = false;
+        // The next index/facts read incorporates newly recorded parent PRs.
+        !recorded.is_empty()
+    }
+    fn mark_told(&self, items: &[(String, String)]) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        for (pr, news) in items {
+            if let Some(item) = snapshot
+                .watch
+                .prs
+                .get_mut(pr)
+                .and_then(|pr| pr.news.iter_mut().find(|n| n.key == *news))
+            {
+                item.told = true;
+            }
+        }
+        snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        let mut pending = self.pending_told.lock().unwrap();
+        for item in items {
+            pending.remove(item);
         }
         Ok(())
     }
@@ -544,6 +713,10 @@ impl LivePrs {
             client,
             wake: Default::default(),
             refresh_requested: Default::default(),
+            focused: Default::default(),
+            worker_scans: Default::default(),
+            auto_tell: true,
+            pending_told: Default::default(),
         }
     }
     pub fn merge_plan(
@@ -585,6 +758,196 @@ fn read_accounts(root: &std::path::Path) -> Result<BTreeMap<String, String>, Str
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(format!("Read {}: {e}", path.display())),
+    }
+}
+
+#[derive(Default)]
+struct FocusRefreshes {
+    last: HashMap<String, Instant>,
+    deferred: HashMap<String, Instant>,
+    due: HashSet<String>,
+}
+impl FocusRefreshes {
+    fn delay(&self, now: Instant) -> Duration {
+        self.deferred
+            .values()
+            .map(|at| at.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_secs(30))
+            .min(Duration::from_secs(30))
+    }
+    fn request(&mut self, ids: HashSet<String>, now: Instant) {
+        for id in ids {
+            if let Some(at) = self.last.get(&id).copied()
+                && now < at + Duration::from_secs(10)
+            {
+                self.deferred
+                    .entry(id)
+                    .or_insert(at + Duration::from_secs(10));
+                continue;
+            }
+            self.last.insert(id.clone(), now);
+            self.due.insert(id);
+        }
+    }
+    fn take_due(&mut self, now: Instant) -> HashSet<String> {
+        let due: Vec<_> = self
+            .deferred
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.deferred.remove(&id);
+            self.last.insert(id.clone(), now);
+            self.due.insert(id);
+        }
+        std::mem::take(&mut self.due)
+    }
+}
+
+fn apply_told(watch: &mut prs::WatchFile, items: &HashSet<(String, String)>) {
+    for (pr, key) in items {
+        if let Some(item) = watch
+            .prs
+            .get_mut(pr)
+            .and_then(|pr| pr.news.iter_mut().find(|n| n.key == *key))
+        {
+            item.told = true;
+        }
+    }
+}
+struct Tell {
+    root: String,
+    prompt: String,
+    items: Vec<(String, String)>,
+}
+fn auto_tells(
+    snapshot: &Snapshot,
+    eligible: &HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Tell> {
+    let mut seen = HashSet::new();
+    let mut due: HashMap<String, Vec<(String, String, String, String)>> = HashMap::new();
+    for group in snapshot.groups.values().flatten() {
+        for watched in &group.prs {
+            let Some(watched) = snapshot.watch.prs.get(&watched.key.id()) else {
+                continue;
+            };
+            for item in &watched.news {
+                if !prs::auto_tell_due(watched, item, now)
+                    || !seen.insert((watched.key.id(), item.key.clone()))
+                {
+                    continue;
+                }
+                let (title, url) = watched
+                    .snapshot
+                    .core
+                    .as_ref()
+                    .map(|c| (c.title.as_str(), c.url.as_str()))
+                    .unwrap_or_default();
+                let title = if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" \"{}\"", gitterm_core::work::summary::shorten(title, 80))
+                };
+                let url = if url.is_empty() {
+                    watched.key.url()
+                } else {
+                    url.to_string()
+                };
+                due.entry(group.root.clone()).or_default().push((
+                    item.at.clone(),
+                    watched.key.id(),
+                    item.key.clone(),
+                    format!(
+                        "GitTerm PR watch: {}{title}: {}. {url}",
+                        watched.key.label(),
+                        item.text
+                    ),
+                ));
+            }
+        }
+    }
+    due.into_iter()
+        .filter(|(root, _)| eligible.contains(root))
+        .map(|(root, mut items)| {
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            Tell {
+                root,
+                prompt: gitterm_core::delegations::from_gitterm(
+                    &items
+                        .iter()
+                        .map(|i| i.3.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                items: items.into_iter().map(|(_, pr, key, _)| (pr, key)).collect(),
+            }
+        })
+        .collect()
+}
+impl crate::Shell {
+    pub(crate) fn auto_tell_pr_news(&self, cx: &mut gpui::Context<Self>) {
+        let Some(live) = cx.try_global::<LivePrs>().cloned().filter(|l| l.auto_tell) else {
+            return;
+        };
+        let mut chats = HashMap::new();
+        for workspace in &self.workspaces {
+            if self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace.workspace.id)
+                .is_some_and(|w| !crate::work_background::local(w))
+            {
+                continue;
+            }
+            for pane in workspace.panes.values() {
+                if let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content {
+                    if chat.read(cx).is_working() {
+                        continue;
+                    }
+                    for root in live.read(|s| {
+                        s.groups
+                            .values()
+                            .flatten()
+                            .map(|g| g.root.clone())
+                            .collect::<HashSet<_>>()
+                    }) {
+                        if chat.read(cx).matches_chat(&root) {
+                            chats.entry(root).or_insert_with(|| chat.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let eligible = chats.keys().cloned().collect();
+        for tell in auto_tells(&live.snapshot(), &eligible, chrono::Utc::now()) {
+            let Some(chat) = chats.get(&tell.root) else {
+                continue;
+            };
+            eprintln!(
+                "[pr-watch] told coordinator {} by itself ({} item(s)): {}",
+                tell.root,
+                tell.items.len(),
+                tell.prompt
+            );
+            let receipt = chat.update(cx, |chat, cx| chat.submit_prompt(tell.prompt, cx));
+            if receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
+                live.pending_told
+                    .lock()
+                    .unwrap()
+                    .extend(tell.items.iter().cloned());
+                let live = live.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(error) = live.mark_told(&tell.items) {
+                            eprintln!("[pr-watch] save told news: {error}");
+                        }
+                    })
+                    .detach();
+            }
+        }
     }
 }
 
@@ -974,5 +1337,177 @@ pub(crate) mod tests {
         let facts = chat_facts::load_facts(&path).unwrap().unwrap();
         assert_eq!(facts.prs, vec![pr]);
         assert_eq!(facts.live_created_prs, vec!["owner/repo#54"]);
+    }
+
+    #[test]
+    fn row81_window_focus_refreshes_only_open_prs_and_debounces() {
+        let (_dir, live, _) = fixture();
+        live.snapshot
+            .lock()
+            .unwrap()
+            .open_prs
+            .insert("owner/repo#53".into());
+        let now = Instant::now();
+        live.window_focused(now);
+        assert_eq!(
+            live.focused.lock().unwrap().take_due(now),
+            HashSet::from(["owner/repo#53".into()])
+        );
+        live.window_focused(now + Duration::from_secs(1));
+        assert!(
+            live.focused
+                .lock()
+                .unwrap()
+                .take_due(now + Duration::from_secs(9))
+                .is_empty()
+        );
+        assert_eq!(
+            live.focused
+                .lock()
+                .unwrap()
+                .take_due(now + Duration::from_secs(10)),
+            HashSet::from(["owner/repo#53".into()])
+        );
+        live.snapshot.lock().unwrap().open_prs.clear();
+        live.window_focused(now + Duration::from_secs(20));
+        assert!(
+            live.focused
+                .lock()
+                .unwrap()
+                .take_due(now + Duration::from_secs(20))
+                .is_empty()
+        );
+    }
+    #[test]
+    fn row82_auto_tell_waits_for_idle_coordinator_and_marks_news_once() {
+        let (dir, live, _) = fixture();
+        let now: chrono::DateTime<chrono::Utc> = "2026-11-29T10:00:00Z".parse().unwrap();
+        let mut snapshot = live.snapshot();
+        let pr = snapshot.watch.prs.get_mut("owner/repo#53").unwrap();
+        pr.snapshot.core.as_mut().unwrap().mergeable = Some(false);
+        pr.snapshot.core.as_mut().unwrap().mergeable_state = "dirty".into();
+        pr.news.push(prs::NewsItem {
+            key: "conflicting:head-one".into(),
+            kind: prs::NewsKind::Conflicting,
+            text: "conflicts".into(),
+            at: now.to_rfc3339(),
+            dismissed: false,
+            told: false,
+            approvals_only: false,
+        });
+        snapshot.groups.insert(
+            "example".into(),
+            vec![crate::work_sidebar::PullRequestGroup {
+                root: "root".into(),
+                title: "Example".into(),
+                prs: vec![pr.clone()],
+            }],
+        );
+        assert!(auto_tells(&snapshot, &HashSet::new(), now).is_empty());
+        let eligible = HashSet::from(["root".into()]);
+        let tells = auto_tells(&snapshot, &eligible, now);
+        assert_eq!(tells.len(), 1);
+        assert_eq!(
+            tells[0].prompt,
+            gitterm_core::delegations::from_gitterm(
+                "GitTerm PR watch: owner/repo#53 \"Example\": conflicts. https://github.com/owner/repo/pull/53"
+            )
+        );
+        snapshot
+            .watch
+            .save(&prs::WatchFile::path_in(dir.path()))
+            .unwrap();
+        *live.snapshot.lock().unwrap() = snapshot;
+        live.pending_told
+            .lock()
+            .unwrap()
+            .extend(tells[0].items.iter().cloned());
+        assert!(auto_tells(&live.snapshot(), &eligible, now).is_empty());
+        live.mark_told(&tells[0].items).unwrap();
+        assert!(live.pending_told.lock().unwrap().is_empty());
+        assert!(auto_tells(&live.snapshot(), &eligible, now).is_empty());
+        assert!(
+            prs::WatchFile::load(&prs::WatchFile::path_in(dir.path())).prs["owner/repo#53"].news[0]
+                .told
+        );
+        assert!(live.auto_tell);
+    }
+    #[test]
+    fn row84_ev275_worker_transcript_pr_attaches_to_parent_once() {
+        use gitterm_core::tasks::*;
+        let (dir, live, _) = fixture();
+        let home = dir.path().join("home");
+        let transcript = home.join(".claude/projects/example/worker-chat.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, concat!(
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"create\",\"input\":{\"command\":\"gh pr create\"}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"create\",\"content\":\"https://github.com/example/docs/pull/20\"}]}}\n"
+        )).unwrap();
+        let facts = chat_facts::facts_path(
+            &chat_facts::facts_dir(dir.path()),
+            gitterm_core::chats::ChatBackend::Claude,
+            "parent-chat",
+        )
+        .unwrap();
+        chat_facts::write_facts(&facts, &chat_facts::ChatFacts::default()).unwrap();
+        let at = "2026-11-29T10:00:00Z";
+        let mut worker = Delegation::new_requested(
+            NewDelegation {
+                kind: DelegationKind::Implement,
+                parent: DelegationParent {
+                    session_uid: "example-tab".into(),
+                    chat_session_id: Some("parent-chat".into()),
+                    workspace: "Example".into(),
+                    cwd: dir.path().into(),
+                },
+                child: DelegationChild::TaskSession {
+                    task_id: "example-task".into(),
+                    task_session_id: None,
+                    conversation: Some(HarnessConversationRef {
+                        backend: HarnessConversationBackend::Claude,
+                        session_id: "worker-chat".into(),
+                    }),
+                    preset_name: None,
+                    model: None,
+                    role: None,
+                },
+                brief: "Example worker".into(),
+                target: None,
+                previous: None,
+                options: Default::default(),
+            },
+            at,
+        );
+        worker.status = DelegationStatus::Completed;
+        worker.result = Some(DelegationResult {
+            handoff: Some(TaskHandoff {
+                summary: "Example result".into(),
+                decisions: vec![],
+                next_steps: vec![],
+                blockers: vec![],
+                updated_by_session_id: None,
+                updated_at: at.into(),
+            }),
+            ..Default::default()
+        });
+        let document = TaskStoreDocument {
+            delegations: vec![worker.clone()],
+            ..Default::default()
+        };
+        let tasks = dir.path().join("tasks.json");
+        std::fs::write(&tasks, serde_json::to_vec(&document).unwrap()).unwrap();
+        let store = TaskStore::load(tasks).unwrap();
+        live.scan_workers(&store, &[], &home, at.parse().unwrap());
+        let recorded = chat_facts::load_facts(&facts).unwrap().unwrap();
+        assert_eq!(recorded.prs[0].key().id(), "example/docs#20");
+        assert!(
+            dir.path()
+                .join("worker-pr-scans")
+                .join(&worker.delegation_id)
+                .is_file()
+        );
+        std::fs::write(transcript, b"invalid transcript").unwrap();
+        live.scan_workers(&store, &[], &home, at.parse().unwrap());
+        assert_eq!(chat_facts::load_facts(&facts).unwrap().unwrap(), recorded);
     }
 }
