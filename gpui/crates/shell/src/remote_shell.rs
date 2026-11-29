@@ -1153,9 +1153,7 @@ impl Shell {
                 .find(|r| r.id == id)
                 .cloned()
         });
-        if let Some(remote) = &remote {
-            self.ensure_remote_connection(&remote.id, false, cx);
-        }
+        let remote_id = remote.as_ref().map(|remote| remote.id.clone());
         let client = self.remote.client.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
@@ -1168,6 +1166,11 @@ impl Shell {
                 })
                 .await;
             _ = shell.update_in(cx, |shell, window, cx| {
+                if result.is_ok()
+                    && let Some(remote_id) = remote_id
+                {
+                    shell.ensure_remote_connection(&remote_id, false, cx);
+                }
                 shell.reduce_find(
                     gitterm_core::find::state::Intent::IndexFinished {
                         stamp,
@@ -2720,6 +2723,7 @@ mod parity_tests {
     #[derive(Default)]
     struct Flaky {
         fail: AtomicBool,
+        fail_index: AtomicBool,
         attempts: AtomicUsize,
         reads: FakeRemote,
     }
@@ -2736,7 +2740,11 @@ mod parity_tests {
             self.reads.list_dir(r, d)
         }
         fn list_chats(&self, r: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-            self.reads.list_chats(r)
+            if self.fail_index.load(Ordering::SeqCst) {
+                Err("fixture index unavailable".into())
+            } else {
+                self.reads.list_chats(r)
+            }
         }
         fn list_sessions(&self, h: &RemoteHostConfig) -> RemoteSessionsSnapshot {
             self.reads.list_sessions(h)
@@ -2776,6 +2784,15 @@ mod parity_tests {
     fn tru274_row94_workspace_select_retries_offline_mac_and_suppresses_connected(
         cx: &mut TestAppContext,
     ) {
+        workspace_selection_retry(false, cx);
+    }
+
+    #[gpui::test]
+    fn tru274_review_f6_same_remote_workspace_selection_does_not_retry(cx: &mut TestAppContext) {
+        workspace_selection_retry(true, cx);
+    }
+
+    fn workspace_selection_retry(reselect: bool, cx: &mut TestAppContext) {
         let _app = crate::test_app::Cleanup::new(cx);
         let (f, cx) = fixture(cx);
         let fake = Arc::new(Flaky::default());
@@ -2809,6 +2826,12 @@ mod parity_tests {
             s.select_workspace_id(crate::WorkspaceId(2), window, cx)
         });
         settle(&f, 2, &fake, cx);
+        if reselect {
+            f.shell.update_in(cx, |s, window, cx| {
+                s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+            });
+            settle(&f, 2, &fake, cx);
+        }
         fake.fail.store(false, Ordering::SeqCst);
         f.shell.update_in(cx, |s, window, cx| {
             s.select_workspace_id(crate::WorkspaceId(1), window, cx);
@@ -2826,6 +2849,53 @@ mod parity_tests {
             Some(Connection::Connected { .. })
         )));
     }
+    #[gpui::test]
+    fn tru274_review_f5_failed_index_does_not_start_handshake(cx: &mut TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let fake = Arc::new(Flaky::default());
+        fake.fail.store(true, Ordering::SeqCst);
+        fake.fail_index.store(true, Ordering::SeqCst);
+        f.shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote
+                .connections
+                .insert("mini".into(), Connection::Unreachable);
+            s.reduce_find(
+                gitterm_core::find::state::Intent::LoadIndex {
+                    machine: Some("mini".into()),
+                    now: std::time::Instant::now(),
+                    force: true,
+                },
+                window,
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            draw(cx);
+            if f.shell.read_with(cx, |s, _| {
+                s.find_state
+                    .borrow()
+                    .index(&Some("mini".into()))
+                    .is_some_and(|i| i.error.is_some())
+                    && !matches!(
+                        s.remote.connections.get("mini"),
+                        Some(Connection::Connecting)
+                    )
+            }) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "index did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fake.attempts.load(Ordering::SeqCst),
+            0,
+            "failed index reads must not retry the handshake"
+        );
+    }
+
     #[gpui::test]
     fn tru274_ev359_picker_machine_and_index_load_retry_without_timed_backoff(
         cx: &mut TestAppContext,

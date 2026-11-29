@@ -917,7 +917,10 @@ pub(crate) enum LiveWorkspaceAction {
     LocalFolder {
         dir: PathBuf,
         new_workspace: bool,
-        active: Option<gitterm_core::workspace_config::WorkspaceTarget>,
+        active: Option<(
+            gitterm_core::workspace_config::WorkspaceTarget,
+            Option<String>,
+        )>,
         session_uid: String,
     },
     RemoteChatFolder {
@@ -1245,10 +1248,15 @@ fn open_local_folder(
     file: &mut gitterm_core::workspace_config::WorkspacesFile,
     dir: &Path,
     new_workspace: bool,
-    active: Option<&gitterm_core::workspace_config::WorkspaceTarget>,
+    active: Option<&(
+        gitterm_core::workspace_config::WorkspaceTarget,
+        Option<String>,
+    )>,
     session_uid: String,
 ) -> Result<gitterm_core::workspace_config::WorkspaceConfig, String> {
     use gitterm_core::{settings::WorkspaceColor as C, workspace_config::WorkspaceTabConfig};
+    // Iced normalizes legacy repo settings before registering open workspaces.
+    file.normalize_repos();
     let local = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
         matches!(
             w.location,
@@ -1261,11 +1269,13 @@ fn open_local_folder(
             .position(|w| !w.active && w.chats.is_empty() && Path::new(&w.dir) == dir)
     } else {
         active
-            .and_then(|target| {
+            .filter(|(target, _)| {
                 file.workspaces
                     .iter()
-                    .position(|w| w.active && local(w) && target.matches(w))
+                    .any(|w| w.active && local(w) && target.matches(w))
             })
+            .map(|(target, uid)| target.index_for_session(file, uid.as_deref()))
+            .transpose()?
             .or_else(|| {
                 file.workspaces
                     .iter()
@@ -1387,6 +1397,23 @@ fn open_local_folder(
             });
         let mut workspace = new_work_config(&name, dir, color, Default::default());
         workspace.run_command = gitterm_core::workspace_config::detect_run_command(dir);
+        if let Some(repo) = workspace
+            .repo_key(workspace.home_dir())
+            .filter(|key| {
+                file.workspaces.iter().any(|w| {
+                    w.active
+                        && w.repos
+                            .iter()
+                            .any(|dir| w.repo_key(dir).as_ref() == Some(key))
+                })
+            })
+            .and_then(|key| file.repo(&key))
+        {
+            // Iced's RepoRegistry::attach retains the existing shared settings.
+            workspace.run_command = repo.run_command.clone();
+            workspace.env =
+                gitterm_core::workspace_config::layered_env(&repo.env, &workspace.env_overrides);
+        }
         workspace
     };
     workspace.tabs.push(WorkspaceTabConfig::from_terminal(
@@ -2053,6 +2080,36 @@ mod folder_parity_tests {
     };
 
     #[test]
+    fn tru274_review_f4_new_workspace_does_not_attach_closed_only_repo_settings() {
+        let root = tempfile::tempdir().unwrap();
+        git2::Repository::init(root.path()).unwrap();
+        let mut closed = new_work_config(
+            "Closed",
+            root.path(),
+            gitterm_core::settings::WorkspaceColor::Blue,
+            Default::default(),
+        );
+        closed.active = false;
+        closed.chats.push("placeholder-chat".into());
+        closed
+            .env
+            .insert("PLACEHOLDER".into(), "closed-only".into());
+        closed.run_command = Some("fixture-closed-run".into());
+        let mut file = WorkspacesFile {
+            workspaces: vec![closed],
+            ..Default::default()
+        };
+        file.normalize_repos();
+        let opened =
+            open_local_folder(&mut file, root.path(), true, None, "new-tab".into()).unwrap();
+        assert!(opened.env.is_empty());
+        assert_eq!(
+            opened.run_command,
+            gitterm_core::workspace_config::detect_run_command(root.path())
+        );
+    }
+
+    #[test]
     fn tru274_folder_from_remote_restores_filters_tabs_and_normalizes_machine_order() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("chosen");
@@ -2077,7 +2134,7 @@ mod folder_parity_tests {
             LiveWorkspaceAction::LocalFolder {
                 dir: child.clone(),
                 new_workspace: false,
-                active: Some(active),
+                active: Some((active, None)),
                 session_uid: "new-folder-tab".into(),
             },
             None,

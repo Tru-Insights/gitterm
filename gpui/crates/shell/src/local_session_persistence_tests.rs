@@ -722,3 +722,75 @@ fn tru274_ev5_worker_change_title_records_progress_line(cx: &mut TestAppContext)
     assert_eq!(after, line, "a shell cwd is not worker progress");
     host.update(cx, |h, _| h.shutdown());
 }
+
+#[gpui::test]
+fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut TestAppContext) {
+    if child("tru274_review_f3_open_folder_targets_second_identical_workspace") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    expected.workspaces.retain(|w| w.active);
+    expected.workspaces[1].name = expected.workspaces[0].name.clone();
+    expected.active_workspace = 1;
+    std::fs::write(fixture.iced.join("workspaces.json"), serde_json::to_vec_pretty(&expected).unwrap()).unwrap();
+    let folder = git.repo.join("chosen");
+    std::fs::create_dir(&folder).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    shell.update_in(cx, |s, window, cx| s.use_local_folder(crate::workspace_sheet::FolderPickerPurpose::OpenFolder, folder.clone(), window, cx));
+    tru274_wait(&shell, cx);
+    let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+    assert_eq!(saved.workspaces[0].tabs.len(), 2, "the first duplicate must remain untouched");
+    assert_eq!(saved.workspaces[1].tabs.len(), 3);
+    assert_eq!(saved.active_workspace, 1);
+    expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
+    expected.workspaces[1].active_tab = Some(2);
+    tru274_assert_iced_bytes(&fixture, &expected);
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}
+
+#[gpui::test]
+fn tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes(cx: &mut TestAppContext) {
+    if child("tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes") { return; }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let mut expected = tru274_document(&fixture, &git.repo);
+    expected.workspaces.retain(|w| w.active);
+    let env = std::collections::HashMap::from([("PLACEHOLDER".to_string(), "fixture".to_string())]);
+    for workspace in &mut expected.workspaces {
+        workspace.env = env.clone();
+        workspace.run_command = Some("fixture-run --custom".into());
+    }
+    expected.repos[0].env = env.clone();
+    expected.repos[0].run_command = Some("fixture-run --custom".into());
+    // Exercise the legacy input too: Iced normalizes it before opening repos.
+    let mut input = expected.clone();
+    input.repos.clear();
+    for workspace in &mut input.workspaces {
+        workspace.repos.clear();
+        workspace.home = None;
+    }
+    std::fs::write(fixture.iced.join("workspaces.json"), serde_json::to_vec_pretty(&input).unwrap()).unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let _specs = golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    shell.update_in(cx, |s, window, cx| s.use_local_folder(crate::workspace_sheet::FolderPickerPurpose::NewWorkspace, git.repo.clone(), window, cx));
+    tru274_wait(&shell, cx);
+    let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap()).unwrap();
+    // WorkspaceCreated -> RepoRegistry::attach keeps the existing home repo;
+    // workspace_config writes the effective env and shared run command.
+    let mut created = gitterm_core::workspace_config::new_work_config(git.repo.file_name().unwrap().to_str().unwrap(), &git.repo, gitterm_core::settings::WorkspaceColor::Lavender, Default::default());
+    created.env = env;
+    created.run_command = Some("fixture-run --custom".into());
+    created.tabs = saved.workspaces[2].tabs.clone();
+    expected.workspaces.push(created);
+    expected.active_workspace = 2;
+    expected.normalize_repos();
+    tru274_assert_iced_bytes(&fixture, &expected);
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, _| host.shutdown());
+}

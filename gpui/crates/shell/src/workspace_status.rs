@@ -279,6 +279,14 @@ impl WorkspaceStatus {
                     if let Some((status, checked)) = self.session_status.get(&session) {
                         local.status = status.clone();
                         local.checked = *checked;
+                        // Leaving the tab invalidated its in-flight generation.
+                        // Replace that request when restoring its cached status.
+                        if local.status.git_status_loading {
+                            local
+                                .status
+                                .reduce(StatusEvent::DiscardCompletion { clear_hash: true }, now);
+                            first = true;
+                        }
                     } else {
                         local.status = GitStatusState::new(local.name.clone(), false, now);
                         local.checked = false;

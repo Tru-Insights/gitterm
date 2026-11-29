@@ -758,6 +758,12 @@ impl WorkspaceOwner {
                     {
                         local.root = root;
                         local.checked = false;
+                        local.status.reduce(
+                            gitterm_core::status::StatusEvent::DiscardCompletion {
+                                clear_hash: true,
+                            },
+                            Instant::now(),
+                        );
                         local
                             .status
                             .reduce(gitterm_core::status::StatusEvent::Reset, Instant::now());
@@ -1343,8 +1349,46 @@ mod parity_tests {
     use ::core::prelude::v1::test;
     use gitterm_core::worktree_follow::{ActiveWorktree, FollowDecision};
 
+    #[test]
+    fn tru274_review_f1_pending_same_root_tab_restore_restarts_collection() {
+        let temp = tempfile::tempdir().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let now = Instant::now();
+        let mut model = WorkspaceStatus::default();
+        let workspace = model.add(temp.path().into(), now);
+        for session in [41, 42] {
+            model.dispatch(
+                Intent::SelectSession {
+                    workspace,
+                    session: crate::SessionId(session),
+                    root: temp.path().into(),
+                },
+                now,
+            );
+            assert!(model.workspaces[0].status.git_status_loading);
+        }
+        let commands = model.dispatch(
+            Intent::SelectSession {
+                workspace,
+                session: crate::SessionId(41),
+                root: temp.path().into(),
+            },
+            now,
+        );
+        assert!(commands.iter().any(|command| matches!(command, Command::Status { command: gitterm_core::status::StatusCommand::CollectStatus { root }, .. } if root == temp.path())), "restoring a pending tab must replace its invalidated request");
+    }
+
     #[gpui::test]
     fn tru274_row93_removed_follow_discards_status_and_returns_to_root(cx: &mut TestAppContext) {
+        removed_follow_completion(false, cx);
+    }
+
+    #[gpui::test]
+    fn tru274_review_f2_inactive_removed_follow_clears_abandoned_loading(cx: &mut TestAppContext) {
+        removed_follow_completion(true, cx);
+    }
+
+    fn removed_follow_completion(inactive: bool, cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let linked = temp.path().join("worker");
@@ -1406,6 +1450,13 @@ mod parity_tests {
                 cx,
             )
         });
+        if inactive {
+            owner.update(cx, |o, cx| {
+                let other = o.model.add(temp.path().join("other"), Instant::now());
+                o.dispatch(Intent::Activate(other), Instant::now(), cx);
+                assert!(o.model.workspaces[0].status.git_status_loading);
+            });
+        }
         std::fs::remove_dir_all(&linked).unwrap();
         let stale = gitterm_core::status::GitStatusSnapshot {
             tab_id: workspace.0 as usize,
@@ -1422,6 +1473,13 @@ mod parity_tests {
             o.complete_context_status(workspace, 1, stale, cx);
             assert_eq!(o.model.workspaces[0].root, root);
             assert!(!o.model.workspaces[0].checked);
+            if inactive {
+                assert!(
+                    !o.model.workspaces[0].status.git_status_loading,
+                    "discarding an inactive completion must permit polling again"
+                );
+                assert!(o.model.workspaces[0].status.last_git_status_hash.is_none());
+            }
             assert_eq!(
                 o.model.session_contexts[&session].follow.note.as_deref(),
                 Some("worktree worker is gone; back to the workspace root")

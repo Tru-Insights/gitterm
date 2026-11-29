@@ -1773,10 +1773,23 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) {
         let active = self.active_workspace(cx).and_then(|id| {
-            self.owner
-                .read(cx)
-                .iced_workspace(id)
-                .map(gitterm_core::workspace_config::WorkspaceTarget::of)
+            self.owner.read(cx).iced_workspace(id).map(|saved| {
+                let uid = self.workspace(id).active_session.and_then(|session| {
+                    self.workspace(id)
+                        .panes
+                        .get(&crate::session_pane_id(session))
+                        .and_then(|pane| {
+                            pane.read(cx)
+                                .session
+                                .as_ref()
+                                .map(|target| target.session_uid.clone())
+                        })
+                });
+                (
+                    gitterm_core::workspace_config::WorkspaceTarget::of(saved),
+                    uid,
+                )
+            })
         });
         self.change_live_workspace(
             crate::workspace_config::LiveWorkspaceAction::LocalFolder {

@@ -1075,10 +1075,8 @@ impl Shell {
         {
             return;
         }
-        if Some(id) != self.active_workspace(cx)
-            || self.new_work_sheet.is_some()
-            || self.settings_sheet.is_some()
-        {
+        let changed = Some(id) != self.active_workspace(cx);
+        if changed || self.new_work_sheet.is_some() || self.settings_sheet.is_some() {
             self.session_picker = None;
             self.picker_subscription = None;
             self.park_sheet = None;
@@ -1092,7 +1090,9 @@ impl Shell {
         self.owner.update(cx, |owner, cx| {
             owner.dispatch(Intent::Activate(id), Instant::now(), cx)
         });
-        self.ensure_active_remote_connection(cx);
+        if changed {
+            self.ensure_active_remote_connection(cx);
+        }
         self.refresh_saved_facts(cx);
         self.selected_task = self
             .active(cx)
