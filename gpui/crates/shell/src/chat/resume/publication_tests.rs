@@ -202,6 +202,92 @@ fn owner_tru274_ordinary_single_workspace_publication_flows(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn owner_tru274_remote_open_folder_duplicate_lookup_falls_back_to_first_match(
+    cx: &mut TestAppContext,
+) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let repo = tempfile::tempdir().unwrap();
+    let (root, shell, _, cx) = fixture(cx, repo.path());
+    shell.update_in(cx, |s, window, cx| {
+        s.set_remote_client(Arc::new(crate::remote_shell_tests::FakeRemote::default()));
+        let (remote, first, second) = s
+            .owner
+            .read(cx)
+            .iced_catalog()
+            .map(|catalog| {
+                let mut first = catalog.workspaces[0].clone();
+                first.chats.clear();
+                for (index, tab) in first.tabs.iter_mut().enumerate() {
+                    tab.session_uid = Some(format!("placeholder-local-first-{index}"));
+                }
+                let mut second = first.clone();
+                second.chats.push("placeholder-existing-chat".into());
+                for (index, tab) in second.tabs.iter_mut().enumerate() {
+                    tab.session_uid = Some(format!("placeholder-local-second-{index}"));
+                }
+                let mut remote = first.clone();
+                remote.name = "Remote:Placeholder".into();
+                remote.dir = "/srv/placeholder".into();
+                remote.tabs.clear();
+                remote.active_tab = None;
+                remote.remote_session = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "label":"Placeholder", "host_name":"placeholder", "ssh_target":"user@remote.example",
+                        "identity_file":"/tmp/placeholder-key", "session_name":"placeholder-session",
+                        "remote_dir":"/srv/placeholder", "shell_command":"/bin/sh"
+                    }))
+                    .unwrap(),
+                );
+                (remote, first, second)
+            })
+            .unwrap();
+        let desktop = cx.try_global::<LiveWorkspaces>().unwrap().0.clone();
+        let (file_remote, file_first, file_second) =
+            (remote.clone(), first.clone(), second.clone());
+        desktop
+            .transact_workspaces(move |file| {
+                file.workspaces = vec![file_first, file_second, file_remote];
+                file.active_workspace = 2;
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        s.owner.update(cx, |owner, _cx| {
+            owner.set_iced_workspaces_for_test(vec![first, second, remote], 2);
+        });
+        let session = s.workspace(crate::WorkspaceId(1)).sessions[1].id;
+        // Keep this mounted pane as the remote active workspace in the synthetic catalog.
+        s.workspaces[0].workspace.id = crate::WorkspaceId(3);
+        s.workspaces[0].active_session = Some(session);
+        let pane_id = crate::session_pane_id(session);
+        s.workspaces[0].panes[&pane_id].update(cx, |pane, _| {
+            pane.session = Some(gitterm_core::session::Target {
+                session_uid: "placeholder-remote-session".into(),
+                ..crate::sessions::fresh_target()
+            });
+        });
+        s.use_local_folder(
+            crate::workspace_sheet::FolderPickerPurpose::OpenFolder,
+            repo.path().to_owned(),
+            window,
+            cx,
+        );
+    });
+    settle(&shell, cx);
+    let file = document(root.path());
+    assert!(file.workspaces[0].chats.is_empty());
+    assert_eq!(file.workspaces[0].tabs.len(), 3);
+    assert_eq!(file.workspaces[1].chats, ["placeholder-existing-chat"]);
+    shell.read_with(cx, |s, cx| {
+        let catalog = s.owner.read(cx).iced_catalog().unwrap();
+        assert_eq!(
+            serde_json::to_value(&catalog.workspaces).unwrap(),
+            serde_json::to_value(&file.workspaces).unwrap()
+        );
+    });
+}
+
+#[gpui::test]
 fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let repo = tempfile::tempdir().unwrap();

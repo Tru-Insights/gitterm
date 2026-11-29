@@ -357,6 +357,17 @@ impl WorkspaceOwner {
     pub(crate) fn iced_catalog(&self) -> Option<&crate::workspace_config::IcedCatalog> {
         self.store.as_ref()?.iced.as_ref()
     }
+    #[cfg(test)]
+    pub(crate) fn set_iced_workspaces_for_test(
+        &mut self,
+        workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
+        active: usize,
+    ) {
+        let catalog = self.store.as_mut().unwrap().iced.as_mut().unwrap();
+        catalog.workspaces = workspaces;
+        catalog.active = active;
+        self.model = WorkspaceStatus::from_iced(catalog);
+    }
     /// Iced removes a closed tab from its saved workspace. Commit that
     /// removal before the shell discards its runtime pane.
     pub(crate) fn close_live_tab(
@@ -1238,13 +1249,9 @@ impl WorkspaceOwner {
                     })
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>();
-                if identified.len() != 1 {
-                    self.error =
-                        Some("Publish Open Folder: workspace identity is ambiguous".into());
-                    cx.notify();
-                    return None;
+                if identified.len() == 1 {
+                    index = Some(identified[0]);
                 }
-                index = Some(identified[0]);
             }
         }
         self.publish_workspace_inner(saved, false, new_workspace, index, cx)
