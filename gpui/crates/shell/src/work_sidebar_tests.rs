@@ -4126,3 +4126,130 @@ fn remaining_work_make_workspace_moves_retained_chat_and_saves_iced_contract(
         assert!(shell.workspaces[0].panes.values().all(|p| p != &original));
     });
 }
+
+#[gpui::test]
+fn tru274_f2_move_chat_ignores_unrelated_duplicates_and_keeps_disk_runtime_in_sync(
+    cx: &mut gpui::TestAppContext,
+) {
+    tru274_move_chat_publication(false, cx);
+}
+
+#[gpui::test]
+fn tru274_f2_missing_move_identity_refuses_before_disk_write(cx: &mut gpui::TestAppContext) {
+    tru274_move_chat_publication(true, cx);
+}
+
+fn tru274_move_chat_publication(stale_identity: bool, cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let repos = tempfile::tempdir().unwrap();
+    let source = repos.path().join("source");
+    let target = repos.path().join("target");
+    let duplicate = repos.path().join("duplicate");
+    for dir in [&source, &target, &duplicate] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"] = serde_json::json!([
+            {"name":"Source","abbrev":"S","color":"blue","dir":source,"tabs":[{"dir":source,"session_uid":"moving","tab_kind":"agent","agent_config":{"backend":"claude","model":"default"},"chat_session_id":"moving-chat"}]},
+            {"name":"Target","abbrev":"T","color":"blue","dir":target,"tabs":[{"dir":target,"session_uid":"target"}]},
+            {"name":"Duplicate","abbrev":"D","color":"blue","dir":duplicate,"tabs":[{"dir":duplicate,"session_uid":"unrelated-one"}]},
+            {"name":"Duplicate","abbrev":"D","color":"blue","dir":duplicate,"tabs":[{"dir":duplicate,"session_uid":"unrelated-two"}]}
+        ]);
+        for workspace in file["workspaces"].as_array_mut().unwrap() {
+            workspace["repos"] = serde_json::json!([workspace["dir"]]);
+            workspace["home"] = workspace["dir"].clone();
+        }
+    });
+    let state = root.path().join("iced");
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone()));
+        crate::chat::policy::install_live(
+            gitterm_core::preview::service::ServiceContext::production(&state, "move-publication")
+                .unwrap()
+                .for_gpui_live(),
+            cx,
+        )
+        .unwrap();
+    });
+    let original = shell.read_with(cx, |s, _| {
+        s.workspaces[0].panes[&crate::session_pane_id(s.workspaces[0].sessions[0].id)].clone()
+    });
+    let path = state.join("workspaces.json");
+    let before = std::fs::read(&path).unwrap();
+    if stale_identity {
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&before).unwrap();
+        file.workspaces[0].tabs[0].session_uid = Some("unrelated-runtime".into());
+        shell.update(cx, |s, cx| {
+            s.owner.update(cx, |owner, cx| {
+                owner.apply_desktop_document(&state, file, cx)
+            })
+        });
+    }
+    shell.update_in(cx, |s, window, cx| {
+        let target = gitterm_core::workspace_config::WorkspaceTarget::of(
+            s.owner
+                .read(cx)
+                .iced_workspace(crate::WorkspaceId(2))
+                .unwrap(),
+        );
+        s.save_chat_workspace(
+            gitterm_core::workspace_config::ChatWorkspaceEdit::Add {
+                root: "moving-chat".into(),
+                chat: "moving-chat".into(),
+                target,
+            },
+            "moving-chat".into(),
+            false,
+            window,
+            cx,
+        );
+    });
+    desktop.drain().wait().unwrap();
+    cx.run_until_parked();
+    if stale_identity {
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        shell.read_with(cx, |s, cx| {
+            assert!(
+                s.owner
+                    .read(cx)
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .contains("identity is missing")
+            );
+            assert!(s.workspaces[0].panes.values().any(|p| p == &original));
+        });
+        return;
+    }
+    let disk: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
+    assert_eq!(disk.workspaces[1].chats, ["moving-chat"]);
+    assert!(
+        disk.workspaces[1]
+            .tabs
+            .iter()
+            .any(|t| t.session_uid.as_deref() == Some("moving"))
+    );
+    shell.read_with(cx, |s, cx| {
+        assert!(
+            s.owner.read(cx).error.is_none(),
+            "{:?}",
+            s.owner.read(cx).error
+        );
+        let catalog = s.owner.read(cx).iced_catalog().unwrap();
+        assert_eq!(
+            serde_json::to_value(&catalog.workspaces).unwrap(),
+            serde_json::to_value(&disk.workspaces).unwrap()
+        );
+        assert!(s.workspaces[0].panes.values().all(|p| p != &original));
+        let target = s
+            .workspaces
+            .iter()
+            .find(|w| w.workspace.id == crate::WorkspaceId(2))
+            .unwrap();
+        assert!(target.panes.values().any(|p| p == &original));
+        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId(2)));
+    });
+}

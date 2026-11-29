@@ -472,11 +472,54 @@ impl WorkspaceOwner {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn live_tab_publication(
+        &self,
+        name: &str,
+        dir: &str,
+    ) -> Result<crate::workspace_config::WorkspacePublication, String> {
+        let catalog = self
+            .iced_catalog()
+            .ok_or("Live chat catalog is unavailable")?;
+        let mut matches = catalog
+            .workspaces
+            .iter()
+            .filter(|w| w.name == name && w.dir == dir);
+        let workspace = matches
+            .next()
+            .ok_or("Live chat workspace no longer exists")?;
+        if matches.next().is_some() {
+            return Err("Several saved workspaces have the same name and folder; this workspace cannot be changed in Live.".into());
+        }
+        let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
+        publication.index(&catalog.workspaces)?;
+        Ok(publication)
+    }
+
+    #[cfg(test)]
     pub(crate) fn confirm_live_tab(
         &mut self,
         name: &str,
         dir: &str,
         tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        cx: &mut Context<Self>,
+    ) {
+        match self.live_tab_publication(name, dir) {
+            Ok(publication) => {
+                self.confirm_live_tab_with_publication(name, dir, tab, publication, cx)
+            }
+            Err(error) => {
+                self.error = Some(format!("Save confirmed workspace chat: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn confirm_live_tab_with_publication(
+        &mut self,
+        name: &str,
+        dir: &str,
+        tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        publication: crate::workspace_config::WorkspacePublication,
         cx: &mut Context<Self>,
     ) {
         if let Some(desktop) = cx
@@ -501,7 +544,6 @@ impl WorkspaceOwner {
                 if matches.next().is_some() {
                     return Err("Several saved workspaces have the same name and folder; this workspace cannot be changed in Live.".into());
                 }
-                let publication = crate::workspace_config::WorkspacePublication::existing(workspace);
                 let uid = tab
                     .session_uid
                     .as_deref()
