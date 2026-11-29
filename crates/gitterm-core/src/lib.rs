@@ -61,6 +61,10 @@ pub mod folder_picker;
 
 pub mod work;
 pub mod work_notes;
+// The Iced scanner is frontend-independent; both hosts run the same code.
+#[cfg(feature = "runtime")]
+#[path = "../../../src/worker_prs.rs"]
+pub mod worker_prs;
 
 // Delegation services and runtime lifecycle authority; hosts execute effects.
 #[cfg(feature = "runtime")]

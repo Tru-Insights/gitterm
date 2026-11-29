@@ -4115,3 +4115,101 @@ fn remaining_work_make_workspace_moves_retained_chat_and_saves_iced_contract(
         assert!(shell.workspaces[0].panes.values().all(|p| p != &original));
     });
 }
+
+#[gpui::test]
+fn tru274_review_f3_notes_failures_show_above_prs_only_in_covered_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gitterm_core::work_notes::{JobResult, WorkNotes};
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Work");
+    let sidebar = cx.new(|_| {
+        let mut sidebar = fixture(true);
+        sidebar.workspace.dir = root.join("example");
+        sidebar.pull_requests = vec![PullRequestGroup {
+            root: "recent".into(),
+            title: "Example".into(),
+            prs: vec![crate::pr_live::tests::fixture().2.watched],
+        }];
+        sidebar
+    });
+    for (result, expected) in [
+        (
+            JobResult::Commit(Err("fixture commit failure".into())),
+            "notes not committed: fixture commit failure",
+        ),
+        (
+            JobResult::Push(Err("fixture offline".into())),
+            "notes not pushed: fixture offline",
+        ),
+    ] {
+        let mut notes = WorkNotes::new(root.clone(), true);
+        notes.finish(result, Instant::now());
+        let work = crate::work_background::tests::with_notes(notes);
+        cx.update(|cx| cx.set_global(work.clone()));
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.load(false, cx);
+            let rows = sidebar.rows();
+            assert_eq!(rows[1].label, expected);
+            assert!(rows[1].small && rows[1].quiet);
+            assert_eq!(rows[2].label, "Pull requests");
+            sidebar.workspace.local = false;
+            sidebar.load(false, cx);
+            assert!(!sidebar.rows().iter().any(|row| row.label == expected));
+            sidebar.workspace.local = true;
+            let owned = std::mem::take(&mut sidebar.workspace.owned_chats);
+            sidebar.load(false, cx);
+            assert!(!sidebar.rows().iter().any(|row| row.label == expected));
+            sidebar.workspace.owned_chats = owned;
+            sidebar.workspace.dir = temp.path().join("outside");
+            sidebar.load(false, cx);
+            assert!(!sidebar.rows().iter().any(|row| row.label == expected));
+            sidebar.workspace.dir = root.join("example");
+        });
+        // Successful retry clears the same published line.
+        let mut clean = WorkNotes::new(root.clone(), true);
+        clean.finish(JobResult::Push(Ok(())), Instant::now());
+        cx.update(|cx| cx.set_global(crate::work_background::tests::with_notes(clean)));
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.load(false, cx);
+            assert!(!sidebar.rows().iter().any(|row| row.label == expected));
+        });
+    }
+}
+
+#[gpui::test]
+fn tru274_review_f4_persisted_focus_is_loaded_only_by_background_job(
+    cx: &mut gpui::TestAppContext,
+) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let iced = IcedFixture::new();
+    let mut catalog = crate::workspace_config::IcedCatalog::read(&iced.config).unwrap();
+    catalog.workspaces[0].chats.clear();
+    let folder = PathBuf::from(&catalog.workspaces[0].dir);
+    crate::work_background::save_focus(&iced.config, &folder, &Focus::AllRecent).unwrap();
+    let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
+    let mut store = crate::workspace_config::WorkspaceStore::new(&iced.root.path().join("preview"));
+    store.iced = Some(catalog);
+    let _owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+    let sidebar = cx.new(|_| {
+        let mut view = fixture(false);
+        view.workspace.id = 1;
+        view.workspace.dir = folder;
+        view
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.load(false, cx);
+        assert!(sidebar.loading);
+        assert!(!sidebar.focus_loaded, "load read focus on the UI thread");
+        assert_eq!(sidebar.focus, Focus::Latest);
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.focus_loaded);
+        assert_eq!(sidebar.focus, Focus::AllRecent);
+        assert!(!sidebar.loading);
+        assert!(sidebar.error.is_none(), "{:?}", sidebar.error);
+    });
+}
