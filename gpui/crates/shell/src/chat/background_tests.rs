@@ -178,12 +178,32 @@ fn shell(
     Entity<crate::task_host::TaskHostOwner>,
     &mut gpui::VisualTestContext,
 ) {
+    shell_with_peer(cx, false)
+}
+fn shell_with_peer(
+    cx: &mut gpui::TestAppContext,
+    peer: bool,
+) -> (
+    Entity<crate::Shell>,
+    Entity<crate::task_host::TaskHostOwner>,
+    &mut gpui::VisualTestContext,
+) {
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let base = root();
     let config = base.join("config");
     let repo = base.join("repo");
     std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"placeholder-caller","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
+    if peer {
+        let path = config.join("workspaces.json");
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut peer = file.workspaces[0].clone();
+        peer.name = "Peer".into();
+        peer.tabs[0].session_uid = Some("placeholder-peer".into());
+        file.workspaces.push(peer);
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
     let preview = Arc::new(
         gitterm_core::preview::Preview::validate(
             &base.join("preview"),
@@ -830,4 +850,115 @@ fn f1_running_park_done_removes_only_its_chat(cx: &mut gpui::TestAppContext) {
     shutdown.drain().unwrap();
     assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 0);
     assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+}
+
+fn early_done(cx: &mut gpui::TestAppContext, close: bool) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let repo = repo();
+    let (shell, _host, cx) = shell_with_peer(cx, true);
+    let chat = active(&shell, cx);
+    chat.update(cx, |chat, cx| {
+        assert_eq!(
+            chat.submit_prompt("hold before acknowledgement".into(), cx)
+                .state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    });
+    wait(cx, |_| repo.join("before-ack").exists());
+    assert!(chat.read_with(cx, |chat, _| chat.chat_session_id().is_none()));
+    assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 1);
+    seed_snapshot(&repo, "placeholder-other");
+    let shutdown = chat.read_with(cx, |chat, _| chat.shutdown.clone());
+    shell.update_in(cx, |shell, window, cx| {
+        let target = shell.active(cx).park_target(cx);
+        if close {
+            shell.park_intent(
+                None,
+                gitterm_core::park::Intent::Close(target.uid),
+                window,
+                cx,
+            );
+        } else {
+            let key = shell.active(cx).park_key(cx);
+            shell.apply_park(
+                gitterm_core::park::Effect::Park {
+                    target,
+                    mode: gitterm_core::park::Mode::KeepRunning,
+                    info: gitterm_core::park::Info::new("", "2026-11-29T00:00:00Z".into()),
+                },
+                window,
+                cx,
+            );
+            shell.park_intent(None, gitterm_core::park::Intent::Done(key), window, cx);
+        }
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending)
+    });
+    shell.read_with(cx, |shell, cx| {
+        assert!(shell.owner.read(cx).error.is_none())
+    });
+    shutdown.drain().unwrap();
+    assert_eq!(
+        snapshot_count(&repo, "placeholder-turn-chat"),
+        0,
+        "Close/Done must cancel the owned recorder without a provider ID"
+    );
+    assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+}
+#[gpui::test]
+fn rereview_f2_close_before_ack_cancels_snapshots(cx: &mut gpui::TestAppContext) {
+    if !isolated("rereview_f2_close_before_ack_cancels_snapshots") {
+        early_done(cx, true);
+    }
+}
+#[gpui::test]
+fn rereview_f2_running_done_before_ack_cancels_snapshots(cx: &mut gpui::TestAppContext) {
+    if !isolated("rereview_f2_running_done_before_ack_cancels_snapshots") {
+        early_done(cx, false);
+    }
+}
+#[gpui::test]
+fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppContext) {
+    if isolated("rereview_f3_fresh_conversation_resets_strip_to_folder") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let chat = active(&shell, cx);
+    chat.update(cx, |chat, cx| {
+        chat.saved.session_id = Some("placeholder-missing".into());
+        chat.live_tab.as_mut().unwrap().tab.chat_session_id = chat.saved.session_id.clone();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    shell.update(cx, |shell, cx| {
+        shell.find_home = None; // No new index title can mask the folder fallback.
+        let pane = shell.active_chat_pane(cx).unwrap();
+        pane.update(cx, |pane, _| {
+            pane.title = "Previous title".into();
+            pane.notification_chat_title = Some("Previous title".into());
+        });
+        for session in shell.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+            if session.kind == crate::data::SessionKind::Chat {
+                session.title = "Previous title".into();
+            }
+        }
+    });
+    send_turn(&chat, cx);
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap().read(cx);
+        assert!(pane.notification_chat_title.is_none());
+        assert_eq!(pane.title, "nested");
+        let session = shell
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.kind == crate::data::SessionKind::Chat)
+            .unwrap();
+        assert_eq!(session.title, "nested");
+    });
+    chat.update(cx, |chat, cx| chat.close(cx));
 }

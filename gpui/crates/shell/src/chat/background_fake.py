@@ -30,6 +30,12 @@ for line in sys.stdin:
         with (projects / (session + '.jsonl')).open('a') as transcript:
             transcript.write(json.dumps({'type': 'user', 'sessionId': session, 'cwd': str(Path.cwd()), 'message': {'role': 'user', 'content': content}}) + '\n')
             transcript.write(json.dumps({'type': 'ai-title', 'aiTitle': 'Placeholder first-turn title'}) + '\n')
+        if any(block.get('text') == 'hold before acknowledgement' for block in content):
+            boundary('gitterm_turn_stop', 'Stop')
+            Path('before-ack').touch()
+            for _ in sys.stdin:
+                pass
+            sys.exit(0)
         print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': session, 'model': 'sonnet'}), flush=True)
         boundary('gitterm_turn_stop', 'Stop')
         print(json.dumps({'type': 'result', 'subtype': 'success', 'session_id': session, 'is_error': False, 'result': 'Placeholder reply', 'usage': {}, 'total_cost_usd': 0}), flush=True)

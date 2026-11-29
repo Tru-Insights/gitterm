@@ -1229,10 +1229,25 @@ impl ChatPane {
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = &self.controller.runtime {
+            runtime.close_turn_snapshots();
+        }
+        if !self.stop_runtime(cx) {
+            return;
+        }
+        self.cleanup_turn_snapshots(cx);
+        self.view.update(cx, |view, cx| {
+            view.set_read_only(Some("Chat closed".into()), cx)
+        });
+        cx.notify();
+    }
+    /// Explicit Stop also stops remote chats; app quit only detaches them.
+    /// Snapshot deletion belongs to Close/Done, not process teardown.
+    pub(crate) fn stop_runtime(&mut self, cx: &mut Context<Self>) -> bool {
         if let Err(error) = self.stop_restoring_remote() {
             eprintln!("Stop restoring remote chat: {error:#}");
             self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
-            return;
+            return false;
         }
         self.deferred_live = None;
         self._history_load = None;
@@ -1240,15 +1255,8 @@ impl ChatPane {
         self.live_claim = None;
         self.controller.ready = false;
         self.finish_chat_facts(cx);
-        if let Some(runtime) = &self.controller.runtime {
-            runtime.close_turn_snapshots();
-        }
         self.shutdown_runtime(cx);
-        self.cleanup_turn_snapshots(cx);
-        self.view.update(cx, |view, cx| {
-            view.set_read_only(Some("Chat closed".into()), cx)
-        });
-        cx.notify();
+        true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
         self.finish_chat_facts(cx);

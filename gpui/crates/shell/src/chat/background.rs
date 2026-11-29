@@ -3,6 +3,7 @@ use super::*;
 use std::{
     cell::RefCell,
     collections::HashSet,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -161,7 +162,11 @@ impl crate::Shell {
             .collect();
         for chat in self.owner.read(cx).chats.values() {
             let chat = chat.read(cx);
-            if chat.chat_session_id().is_some_and(|id| chats.contains(&id))
+            let owns_tab = workspace
+                .tabs
+                .iter()
+                .any(|tab| tab.session_uid.as_deref() == Some(&chat.controller.target.session_uid));
+            if (owns_tab || chat.chat_session_id().is_some_and(|id| chats.contains(&id)))
                 && let Some(runtime) = &chat.controller.runtime
             {
                 runtime.close_turn_snapshots();
@@ -262,18 +267,37 @@ impl crate::Shell {
         }
     }
 
-    fn sync_chat_title_identity(&self, uid: &str, current: Option<String>, cx: &mut gpui::App) {
-        for pane in self.workspaces.iter().flat_map(|w| w.panes.values()) {
-            if pane
-                .read(cx)
-                .session
-                .as_ref()
-                .is_some_and(|t| t.session_uid == uid)
-                && pane.read(cx).chat_session_id != current
-            {
+    fn sync_chat_title_identity(&mut self, uid: &str, current: Option<String>, cx: &mut gpui::App) {
+        for workspace in &mut self.workspaces {
+            for session in &mut workspace.sessions {
+                let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id)) else {
+                    continue;
+                };
+                if !pane
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .is_some_and(|t| t.session_uid == uid)
+                    || pane.read(cx).chat_session_id == current
+                {
+                    continue;
+                }
+                let fallback = match &pane.read(cx).content {
+                    crate::pane::PaneContent::PreviewChat(chat) => {
+                        let chat = chat.read(cx);
+                        let dir = chat
+                            .live_tab
+                            .as_ref()
+                            .map_or(chat.cwd(), |tab| Path::new(&tab.tab.dir));
+                        gitterm_core::checkout_name::repo_name(dir)
+                    }
+                    _ => continue,
+                };
+                session.title = fallback.clone();
                 pane.update(cx, |pane, cx| {
                     pane.chat_session_id = current.clone();
                     pane.notification_chat_title = None;
+                    pane.title = fallback;
                     cx.notify();
                 });
             }

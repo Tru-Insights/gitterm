@@ -790,3 +790,164 @@ fn golive20b_review_f3_park_preserves_unloaded_remote_bottom_terminals(
     assert!(saved.workspaces[0].is_parked());
     assert_eq!(saved.workspaces[0].bottom_terminals, expected);
 }
+
+fn park_remote_stop(cx: &mut gpui::TestAppContext, action: &str, restoring: bool, durable: bool) {
+    let f = Fixture::new(cx, true);
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    f.store
+        .transact_workspaces(|file| {
+            let mut peer = file.workspaces[0].clone();
+            peer.name = "Peer".into();
+            peer.dir = "/remote/peer".into();
+            file.workspaces.push(peer);
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let mut store = crate::preview::tests::guarded_store(f.preview.root());
+    let model = crate::workspace_config::load_iced_workspaces_from(&mut store, f.store.root());
+    let layout = store.guard.as_ref().unwrap().preview().layout();
+    let settings = crate::workspace_config::load_iced_settings_from(f.store.root());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+        let mut shell = crate::Shell::with_owner_settings(
+            Rc::new(crate::data::LocalData(owner.clone())),
+            owner,
+            &layout,
+            true,
+            &settings,
+            window,
+            cx,
+        )
+        .unwrap();
+        shell.set_remote_client(Arc::new(Client(f.fake.clone())));
+        shell
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.new_claude_chat(None, window, cx)
+    });
+    let pane = shell.read_with(cx, |shell, cx| {
+        shell.owner.read(cx).chats.values().next().unwrap().clone()
+    });
+    let mut stream = if restoring {
+        *f.fake.running.lock().unwrap() = Some("placeholder-chat".into());
+        pane.update_in(cx, |pane, window, cx| {
+            let mut tab = pane.live_tab.as_ref().unwrap().tab.clone();
+            tab.chat_session_id = Some("placeholder-session".into());
+            *pane = f.saved_pane(tab, window, cx);
+            pane._history_load = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+            assert!(pane.history_loading);
+            assert!(pane.controller.runtime.is_none());
+        });
+        None
+    } else {
+        send(&pane, cx);
+        let mut stream = call(&f, cx);
+        opened(&stream, 0, false);
+        receive_command(&mut stream, cx);
+        Some(stream)
+    };
+    let shutdown = pane.read_with(cx, |pane, _| pane.shutdown.clone());
+    shell.update_in(cx, |shell, window, cx| {
+        let target = shell.active(cx).park_target(cx);
+        let key = shell.active(cx).park_key(cx);
+        let intent = match action {
+            "close" => gitterm_core::park::Intent::Close(target.uid),
+            "done" => {
+                shell.apply_park(
+                    gitterm_core::park::Effect::Park {
+                        target,
+                        mode: gitterm_core::park::Mode::KeepRunning,
+                        info: gitterm_core::park::Info::new("", "2026-11-29T00:00:00Z".into()),
+                    },
+                    window,
+                    cx,
+                );
+                gitterm_core::park::Intent::Done(key)
+            }
+            _ => gitterm_core::park::Intent::Park {
+                uid: target.uid,
+                mode: gitterm_core::park::Mode::Stop,
+                info: gitterm_core::park::Info::new("", "2026-11-29T00:00:00Z".into()),
+            },
+        };
+        if durable {
+            shell.park_intent(None, intent, window, cx);
+        } else {
+            let effect = shell.park_projection(cx).reduce(intent);
+            assert_ne!(effect, gitterm_core::park::Effect::None);
+            shell.apply_park(effect, window, cx);
+        }
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending)
+    });
+    shell.read_with(cx, |shell, cx| {
+        assert!(
+            shell.owner.read(cx).error.is_none(),
+            "{:?}",
+            shell.owner.read(cx).error
+        )
+    });
+    if restoring {
+        let attached = call(&f, cx);
+        assert!(matches!(attached.open, ClaudeChatOpen::Chat { .. }));
+        opened(&attached, 0, false);
+        stream = Some(attached);
+    }
+    assert_eq!(
+        receive_command(stream.as_mut().unwrap(), cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap(),
+        "{action} must stop remote chat"
+    );
+    drop(stream);
+    shutdown.drain().unwrap();
+    shell.read_with(cx, |shell, cx| {
+        shell.owner.read(cx).writer().unwrap().drain().unwrap()
+    });
+}
+
+#[gpui::test]
+fn rereview_f1_remote_park_stop_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "park_stop", false, false);
+}
+
+#[gpui::test]
+fn rereview_f1_remote_park_stop_during_restore_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "park_stop", true, false);
+}
+
+#[gpui::test]
+fn rereview_f1_remote_close_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "close", false, false);
+}
+
+#[gpui::test]
+fn rereview_f1_remote_close_during_restore_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "close", true, false);
+}
+
+#[gpui::test]
+fn rereview_f1_remote_done_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "done", false, false);
+}
+
+#[gpui::test]
+fn rereview_f1_remote_done_during_restore_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "done", true, false);
+}
+
+#[gpui::test]
+fn rereview_f1_live_remote_park_stop_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "park_stop", false, true);
+}
+
+#[gpui::test]
+fn rereview_f1_live_remote_close_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "close", false, true);
+}
+
+#[gpui::test]
+fn rereview_f1_live_remote_done_sends_shutdown(cx: &mut gpui::TestAppContext) {
+    park_remote_stop(cx, "done", false, true);
+}
