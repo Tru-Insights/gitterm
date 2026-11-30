@@ -290,6 +290,10 @@ impl ChatView {
                 fixture_composer.reduce(gitterm_core::chat::state::Intent::Event(
                     gitterm_core::chat::state::AgentEvent::Harness(event.clone()),
                 ));
+                fixture_composer.reduce(gitterm_core::chat::state::Intent::Record {
+                    event: gitterm_core::chat::state::AgentEvent::Harness(event.clone()),
+                    now_ms: None,
+                });
                 if matches!(event, HarnessEvent::Ready { .. }) {
                     if let HarnessEvent::Ready {
                         permission_mode: Some(mode),
@@ -307,6 +311,7 @@ impl ChatView {
         }
         let mut composer_state = crate::composer::ComposerState::default();
         composer_state.project(&fixture_composer, None);
+        composer_state.activity_replayed = true;
         let mut this = Self {
             appearance: ChatAppearance::default(),
             width: Default::default(),
@@ -1164,6 +1169,22 @@ impl ChatView {
         }
         self.projection_runtime = Some(source.clone());
         self.composer_state.project(state, update.event.as_ref());
+        match &update.presentation {
+            Some(Presentation::Replay) => self.composer_state.activity_replayed = true,
+            Some(Presentation::Append(events))
+                if events.iter().any(|event| {
+                    matches!(
+                        event,
+                        gitterm_core::chat::state::AgentEvent::Harness(
+                            HarnessEvent::TurnStarted { .. }
+                        )
+                    )
+                }) =>
+            {
+                self.composer_state.activity_replayed = false
+            }
+            _ => {}
+        }
         self.project_remote_checkout();
         self.shadow = (!self.composer_state.commands_ready).then(|| {
             let mut shadow = gitterm_core::chat::state::State::default();
@@ -1676,10 +1697,18 @@ impl ChatView {
         }
         self.turn_running = running_after(&record.entry, self.turn_running);
         if let Entry::Harness(event) = &record.entry {
+            if matches!(event, HarnessEvent::TurnStarted { .. }) {
+                self.composer_state.activity_replayed = false;
+            }
             let event = gitterm_core::chat::state::AgentEvent::Harness(event.clone());
             let effects = self
                 .fixture_composer
                 .reduce(gitterm_core::chat::state::Intent::Event(event.clone()));
+            self.fixture_composer
+                .reduce(gitterm_core::chat::state::Intent::Record {
+                    event: event.clone(),
+                    now_ms: None,
+                });
             if matches!(
                 event,
                 gitterm_core::chat::state::AgentEvent::Harness(HarnessEvent::Ready { .. })

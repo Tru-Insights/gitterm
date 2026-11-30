@@ -385,7 +385,10 @@ impl RowView {
     ) -> gpui::AnyElement {
         let palette = self.appearance.palette();
         let pre = div()
+            .id(gpui::SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
+            .max_h(px(320.))
+            .overflow_y_scroll()
             .px(px(8.))
             .py(px(6.))
             .rounded(px(4.))
@@ -405,8 +408,9 @@ impl RowView {
                 .text_size(px(self.appearance.size(12.)))
                 .text_color(rgb(if error { palette.err } else { palette.fg }))
                 .selectable(true)
-                .scrollable(true)
-                .max_h(px(320.))
+                // The virtualized mode fills a fixed viewport; this pre needs
+                // intrinsic text height before its outer 320px scroll cap.
+                .scrollable(false)
                 .style(gpui_component::text::TextViewStyle::default().code_block(blank)),
         )
         .into_any_element()
