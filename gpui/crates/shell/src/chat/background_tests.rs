@@ -544,8 +544,17 @@ fn row16_live_facts_persist_core_store_child_links(cx: &mut gpui::TestAppContext
         host.host_mut().store_mut().as_mut().unwrap().insert_delegation(delegation).unwrap();
     });
     pane.update(cx, |pane, cx| {
+        // Admit a live-facts save in Iced too; a fresh conversation has no
+        // history catch-up to trigger an otherwise empty write.
         assert_eq!(
-            pane.submit_prompt("first turn".into(), cx).state,
+            pane.dispatch(
+                ChatIntent::Send {
+                    text: "first turn ACME-12".into(),
+                    images: vec![]
+                },
+                cx
+            )
+            .state,
             gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
         )
     });

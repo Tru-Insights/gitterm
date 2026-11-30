@@ -308,6 +308,7 @@ impl ChatView {
         self.folded.insert(row_id, true);
         row.update(cx, |row, cx| {
             row.open = true;
+            row.retain_worker_open();
             // Iced also opens a subagent row's own activity block.
             row.sub_open |= row.row.tool.as_ref().is_some_and(|tool| tool.sub.is_some());
             row.flashed = true;

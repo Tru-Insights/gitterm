@@ -20,8 +20,8 @@ saved sessions and no remote connections.
 GPUI uses only `GITTERM_GPUI_CONFIG_DIR` (absolute; default
 `~/.config/gitterm-gpui`). It never imports or writes V6 workspaces/settings.
 The shell acquires the preview root's lifetime lock before opening its writer,
-seeding tasks, binding servers or starting children. App-initiated Quit (including
-⌘Q and the last window closing) runs GPUI's main-thread entity shutdown first,
+seeding tasks, binding servers or starting children. Quit (including ⌘Q, menu
+Quit, Dock Quit, logout and the last window closing) runs GPUI's main-thread entity shutdown first,
 then the named writer, chat, host/reaper, status/review and terminal completion
 barrier, releases the marker and lock, and finally requests platform termination.
 Startup errors also drain and release ownership, show a native GPUI error prompt
@@ -41,10 +41,13 @@ whose executable is Chrome. Stale or broken singleton artifacts are left intact
 for Chrome to handle; GitTerm never deletes them or kills their named processes.
 The V6 state root is never locked or recovered by this shell.
 
-Known gap: macOS Dock Quit/logout can bypass the shell's quit route. GPUI's
-`on_app_quit` futures get only 200 ms, insufficient for the bounded completion
-barrier. Entity shutdown still runs, but the process may exit with its marker
-present; the next launch uses the identity/profile recovery policy above.
+The native platform quit callback runs the same synchronous shell barrier as
+menu Quit, before AppKit exits the process. GPUI's 200 ms timeout on
+`on_app_quit` futures does not limit that barrier. Periodic Work-notes probes
+and pushes do not gate desktop quit; focus and dirty issue-title saves still
+drain. Named phase durations are logged as `[gpui-shutdown]`. See
+[STARTUP_SHUTDOWN_PERFORMANCE.md](STARTUP_SHUTDOWN_PERFORMANCE.md) for the
+TRU-274 diagnosis and synthetic measurements.
 
 Explicit folders are canonicalized, deduplicated and saved by atomic tempfile
 rename to **`local-workspaces.json`**:

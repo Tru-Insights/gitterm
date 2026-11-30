@@ -29,7 +29,11 @@ impl ChatPane {
             RuntimeEvent::Harness(HarnessEvent::Ready { session_id, .. }) => {
                 if self.history_loading {
                     let source = self.controller.source.clone();
-                    if let Some(update) = self.controller.apply_acp_history(&source, vec![]) {
+                    if let Some(update) = self.controller.apply_acp_history(
+                        &source,
+                        vec![],
+                        &self.history_delegations(cx),
+                    ) {
                         self.pending.push(update);
                     }
                     self.history_loading = false;
@@ -276,6 +280,7 @@ impl Controller {
         &mut self,
         source: &RuntimeStamp,
         entries: Vec<gitterm_core::harness::transcript::TranscriptEntry>,
+        delegations: &[(String, String)],
     ) -> Option<Update> {
         let ticket = self
             .adapter
@@ -285,7 +290,7 @@ impl Controller {
             .into_iter()
             .map(|entry| gitterm_core::harness::transcript::TimedEntry { at: None, entry })
             .collect();
-        let history = gitterm_core::chat::history::history_timeline(entries, &[])
+        let history = gitterm_core::chat::history::history_timeline(entries, delegations)
             .into_iter()
             .map(|event| match event {
                 gitterm_core::chat::history::HistoryEvent::Harness(event) => {

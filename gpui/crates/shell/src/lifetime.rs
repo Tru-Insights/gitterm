@@ -26,6 +26,7 @@ impl Barrier {
         let mut errors = Vec::new();
         let drains = std::mem::take(&mut *self.0.lock().unwrap());
         for (label, drain) in drains {
+            let started = std::time::Instant::now();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             let spawned = std::thread::Builder::new()
                 .name(format!("gpui-{label}"))
@@ -47,6 +48,7 @@ impl Barrier {
                 eprintln!("{error:#}");
                 errors.push(format!("{error:#}"));
             }
+            eprintln!("[gpui-shutdown] {label}: {:?}", started.elapsed());
         }
         ensure!(errors.is_empty(), "{}", errors.join("; "));
         Ok(())
@@ -199,8 +201,10 @@ impl CheckedLifetime {
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        // Covers every early return during startup, before GPUI owns the guard.
+        // Covers early startup errors, but a panic must retain crash evidence
+        // and must not attempt drains while owners may be unwinding/poisoned.
         if self.active
+            && !std::thread::panicking()
             && let Err(error) = self.finish_inner(DRAIN_TIMEOUT)
         {
             eprintln!(
@@ -251,6 +255,17 @@ pub(crate) fn shutdown(cx: &mut gpui::App) -> bool {
     true
 }
 
+/// AppKit's will_terminate invokes this synchronously, before exiting the
+/// process. It needs the same entity preparation and drains as menu/last-window
+/// Quit, without requesting platform termination a second time.
+pub(crate) fn native_quit_callback(cx: &gpui::App) -> Box<dyn FnMut() -> bool> {
+    let app = cx.to_async();
+    Box::new(move || {
+        app.update(shutdown);
+        true
+    })
+}
+
 pub(crate) fn watch_signals(cx: &mut gpui::App) {
     gitterm_core::shutdown::activate_desktop();
     cx.spawn(async move |cx| {
@@ -284,6 +299,91 @@ pub(crate) fn quit(cx: &mut gpui::App) {
 mod tests {
     use super::*;
     use gitterm_core::preview::ProtectedRoots;
+    #[gpui::test]
+    fn native_quit_prepares_entities_saves_and_clears_marker(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.background_executor.allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let lifetime = Lifetime::acquire(&roots).unwrap();
+        let barrier = lifetime.barrier.clone();
+        let prepared = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = prepared.clone();
+        let save = roots.root().join("saved");
+        let expected_save = save.clone();
+        let app = cx.new_app();
+        let mut native_quit = app.update(|cx| {
+            cx.set_global(barrier.clone());
+            cx.set_global(Shutdown::new(lifetime));
+            cx.on_app_quit(move |_| {
+                observed.set(observed.get() + 1);
+                let save = save.clone();
+                barrier.register("native-save", move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    std::fs::write(save, b"placeholder saved state")?;
+                    Ok(())
+                });
+                std::future::ready(())
+            })
+            .detach();
+            native_quit_callback(cx)
+        });
+        assert!(roots.root().join(RECOVERY).exists());
+        assert!(native_quit());
+        assert_eq!(
+            std::fs::read(expected_save).unwrap(),
+            b"placeholder saved state"
+        );
+        assert!(!roots.root().join(RECOVERY).exists());
+        assert!(native_quit());
+        assert_eq!(prepared.get(), 1, "native termination must be idempotent");
+        StateLock::acquire(roots.root()).unwrap();
+    }
+
+    #[test]
+    fn process_exit_without_orderly_shutdown_keeps_marker() {
+        const ENV: &str = "GITTERM_TRU274_CRASH_FIXTURE";
+        if let Some(dir) = std::env::var_os(ENV) {
+            let roots = roots(std::path::Path::new(&dir));
+            let _lifetime = Lifetime::acquire(&roots).unwrap();
+            // Model abrupt process death: no Rust destructors or AppKit callbacks.
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifetime::tests::process_exit_without_orderly_shutdown_keeps_marker",
+            ])
+            .env(ENV, dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let roots = roots(dir.path());
+        assert!(roots.root().join(RECOVERY).exists());
+        Lifetime::acquire(&roots).unwrap().finish().unwrap();
+    }
+    #[test]
+    fn panic_keeps_marker_and_does_not_run_orderly_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = drained.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lifetime = Lifetime::acquire(&roots).unwrap();
+            lifetime
+                .barrier
+                .register("must-not-drain-on-crash", move || {
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                });
+            panic!("placeholder crash");
+        }));
+        assert!(result.is_err());
+        assert!(!drained.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(roots.root().join(RECOVERY).exists());
+        Lifetime::acquire(&roots).unwrap().finish().unwrap();
+    }
     fn roots(dir: &std::path::Path) -> Arc<Preview> {
         Arc::new(
             Preview::validate(

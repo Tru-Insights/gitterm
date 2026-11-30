@@ -1,5 +1,6 @@
 //! Local Claude resume metadata and confirmed identity writes.
 use super::*;
+use gitterm_core::chat::history::load_claude_session_with_delegations;
 use gitterm_core::{
     chat::types::{AgentBackend, AgentBackendConfig},
     preview::service::ServiceContext,
@@ -439,6 +440,50 @@ impl ChatPane {
         }
         Ok(pane)
     }
+    pub(super) fn history_delegations(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        // History can finish before the async roster read. Iced uses its task
+        // store here too, with original-tab preference over a resumed copy.
+        let source = cx.try_global::<crate::work_sidebar::IcedWorkSource>();
+        let mut tabs: Vec<_> = source.into_iter().flat_map(|source| &source.workspaces)
+            .flat_map(|workspace| workspace.tabs.iter().filter_map(move |tab| {
+                (tab.tab_kind.as_deref() == Some("agent")).then_some((
+                    tab.session_uid.as_deref()?, tab.chat_session_id.as_deref(),
+                    workspace.is_legacy_remote() || matches!(workspace.location,
+                        Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })),
+                ))
+            })).collect();
+        let this = tabs
+            .iter()
+            .position(|(uid, _, _)| *uid == self.controller.target.session_uid)
+            .unwrap_or_else(|| {
+                tabs.push((
+                    &self.controller.target.session_uid,
+                    self.saved.session_id.as_deref(),
+                    self.remote.is_some(),
+                ));
+                tabs.len() - 1
+            });
+        let workers: Vec<_> =
+            match crate::task_panel::host(cx).and_then(|host| host.store().as_ref()) {
+                Some(store) => store.delegations().iter().collect(),
+                None => self.cards.iter().map(|card| &card.delegation).collect(),
+            };
+        let mut times: Vec<_> = workers
+            .into_iter()
+            .filter(|worker| {
+                gitterm_core::delegations::parent_tab_id(
+                    &worker.parent,
+                    tabs.iter()
+                        .enumerate()
+                        .map(|(index, (uid, chat, remote))| (index, *uid, *chat, *remote)),
+                ) == Some(this)
+            })
+            .map(|worker| (worker.delegation_id.clone(), worker.created_at.clone()))
+            .collect();
+        times.sort_by_key(|(_, created)| gitterm_core::work::summary::parse_stamp(created));
+        times
+    }
+
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         let Some((projects, config)) = self.deferred_history.take() else {
             return;
@@ -452,6 +497,12 @@ impl ChatPane {
         else {
             return;
         };
+        // Like Iced's start_agent_history_load: catch up when this local chat
+        // is selected, rather than scanning every restored pane on quit.
+        if self.remote.is_none() {
+            self.controller.chat_facts.request_catch_up();
+            self.flush_chat_facts(true, cx);
+        }
         // Launch-setting events belong after admission; they are not live output.
         if let Some(launch) = &self.deferred_live {
             self.controller.seed_launch(&launch.settings.borrow());
@@ -462,13 +513,14 @@ impl ChatPane {
         self.history_loading = true;
         let cwd = self.saved.cwd.clone();
         let remote = self.remote.clone();
+        let delegations = self.history_delegations(cx);
         let load = cx.background_executor().spawn(async move {
             if let Some(remote) = remote {
                 return remote.client.chat_history(&remote.agent, &id);
             }
             let projects =
                 projects.ok_or_else(|| "Claude transcript source unavailable".to_string())?;
-            gitterm_core::chat::history::load_claude_session(&projects, &id, &cwd).map(|events| {
+            load_claude_session_with_delegations(&projects, &id, &cwd, &delegations).map(|events| {
                 events
                     .into_iter()
                     .map(|event| match event {
@@ -701,12 +753,32 @@ mod tests {
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert!(!pane.history_loading);
+            assert!(!pane.controller.chat_facts.has_pending());
             assert!(
                 !format!("{:?}", pane.controller.adapter.state().conversation)
                     .contains("placeholder history")
             );
             assert!(pane.controller.runtime.is_none());
         });
+        let facts = gitterm_core::chat_facts::runtime::facts_path(
+            &gitterm_core::chat_facts::runtime::facts_dir(&dir.path().join("live")),
+            gitterm_core::chats::ChatBackend::Claude,
+            "placeholder-history-bg33",
+        )
+        .unwrap();
+        assert!(!facts.exists(), "hidden history must not schedule catch-up");
+        pane.update(cx, |pane, cx| pane.load_saved_history(cx));
+        let shutdown = pane.read_with(cx, |pane, _| pane.shutdown.clone());
+        shutdown.drain().unwrap();
+        let before = std::fs::read(&facts).unwrap();
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            assert!(!pane.controller.chat_facts.has_pending());
+            assert!(pane.chat_facts_job(true, cx).is_none());
+            pane.quit_runtime(cx);
+        });
+        shutdown.drain().unwrap();
+        assert_eq!(std::fs::read(facts).unwrap(), before);
     }
 
     #[gpui::test]
@@ -1140,3 +1212,151 @@ mod tests {
 
 #[cfg(test)]
 mod publication_tests;
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use gitterm_core::chat::{history::HistoryEvent, state::AgentEvent};
+    use gitterm_gpui_chat::model::ChatModel;
+
+    #[gpui::test]
+    fn live_history_decorates_anchors_when_cards_arrive_before_replay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        let services = ServiceContext::production(&dir.path().join("live"), "placeholder").unwrap();
+        cx.update(|cx| policy::install_live(services, cx).unwrap());
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("placeholder")).unwrap();
+        std::fs::write(projects.join("placeholder/saved.jsonl"), concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-01-01T10:00:00Z\",\"message\":{\"content\":\"prompt\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T10:00:02Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"reply\"}]}}\n"
+        )).unwrap();
+        let workspace = serde_json::from_value(serde_json::json!({
+            "name":"Placeholder", "dir":dir.path(), "abbrev":"P", "color":"blue", "tabs":[]
+        }))
+        .unwrap();
+        let tab = serde_json::from_value(serde_json::json!({
+            "dir":dir.path(), "tab_kind":"agent", "session_uid":"placeholder-parent", "chat_session_id":"saved",
+            "agent_config":{"backend":"claude", "model":"placeholder"}
+        })).unwrap();
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            let mut pane = ChatPane::resume_configured(RuntimeShutdown::new(), preview, workspace, tab, Some(projects), None, window, cx).unwrap();
+            pane.cards = vec![serde_json::from_value(serde_json::json!({
+                "delegation":{"delegation_id":"placeholder-worker", "kind":"implement", "parent":{"session_uid":"placeholder-parent", "workspace":"Placeholder", "cwd":dir.path()}, "child":{"runner":"task_session", "task_id":"placeholder-task", "preset_name":"Codex"}, "brief":"Placeholder", "status":{"state":"running"}, "created_at":"2026-01-01T10:00:01Z", "updated_at":"2026-01-01T10:00:01Z"}
+            })).unwrap()];
+            pane.show_cards(cx);
+            pane.load_saved_history(cx);
+            pane
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
+            let model = ChatModel::from_conversation(pane.conversation_events());
+            assert_eq!(model.rows[0].body, "prompt");
+            assert_eq!(
+                model.rows[1].roster_id.as_deref(),
+                Some("dlg:placeholder-worker")
+            );
+            assert_eq!(model.rows[2].body, "reply");
+        });
+        crate::workspace_bar::tests::draw(cx);
+        assert!(
+            cx.debug_bounds("delegation-fold-1").is_some(),
+            "the early card must populate its restored anchor"
+        );
+    }
+
+    #[test]
+    fn live_saved_history_restores_worker_cards_at_each_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("placeholder")).unwrap();
+        let mut lines = Vec::new();
+        for (n, id) in [(1, "worker-one"), (2, "worker-two")] {
+            lines.push(
+                serde_json::json!({"type":"user", "message":{"content":format!("prompt {n}")}}),
+            );
+            lines.push(serde_json::json!({"type":"assistant", "message":{"content":[{"type":"tool_use", "id":format!("call-{n}"), "name":"mcp__gitterm_tasks__delegate_task", "input":{}}]}}));
+            lines.push(serde_json::json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":format!("call-{n}"), "content":format!("{{\"delegation_id\":\"{id}\"}}"), "is_error":false}]}}));
+            lines.push(serde_json::json!({"type":"assistant", "message":{"content":[{"type":"text", "text":format!("reply {n}")}]}}));
+        }
+        lines.insert(4, serde_json::json!({"type":"assistant", "message":{"content":[{"type":"text", "text":"continued 1"}]}}));
+        lines.push(serde_json::json!({"type":"user", "message":{"content":"last prompt"}}));
+        for (index, line) in lines.iter_mut().enumerate() {
+            line["timestamp"] = serde_json::json!(format!("2026-01-01T10:00:{:02}Z", index + 1));
+        }
+        std::fs::write(
+            projects.join("placeholder/saved.jsonl"),
+            lines
+                .into_iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let delegations = [
+            ("worker-one".into(), "unknown".into()),
+            ("worker-page".into(), "2026-01-01T10:00:04Z".into()),
+            ("worker-two".into(), "unknown".into()),
+            ("no-anchor".into(), "unknown".into()),
+        ];
+        let events =
+            load_claude_session_with_delegations(&projects, "saved", dir.path(), &delegations)
+                .unwrap();
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|event| match event {
+                HistoryEvent::Harness(event) => AgentEvent::Harness(event),
+                HistoryEvent::Other(value) => AgentEvent::Other(value),
+            })
+            .collect();
+        let mut model = ChatModel::from_conversation(&events);
+        // The registry sends cards after replay, newest first, as in Live.
+        for id in ["no-anchor", "worker-two", "worker-page", "worker-one"] {
+            let card = serde_json::from_value(serde_json::json!({
+                "delegation":{"delegation_id":id, "kind":"implement", "parent":{"session_uid":"placeholder", "workspace":"Placeholder", "cwd":"/placeholder"}, "child":{"runner":"task_session", "task_id":id, "preset_name":"Codex", "model":"gpt-6.1-sol"}, "brief":"Placeholder", "status":{"state":"running"}, "created_at":"unknown", "updated_at":"unknown"}
+            })).unwrap();
+            model.upsert_delegation(card);
+        }
+        let order: Vec<_> = model
+            .rows
+            .iter()
+            .filter_map(|row| {
+                if row.tool.is_some() {
+                    return None;
+                }
+                row.roster_id
+                    .clone()
+                    .or_else(|| (!row.body.is_empty()).then(|| row.body.clone()))
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "prompt 1",
+                "dlg:worker-one",
+                "reply 1",
+                "dlg:worker-page",
+                "continued 1",
+                "prompt 2",
+                "dlg:worker-two",
+                "reply 2",
+                "last prompt",
+                "dlg:no-anchor"
+            ]
+        );
+        assert!(
+            model
+                .rows
+                .iter()
+                .filter(|row| row
+                    .roster_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("dlg:")))
+                .all(|row| row.delegation.is_some())
+        );
+    }
+}

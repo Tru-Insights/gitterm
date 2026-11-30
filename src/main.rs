@@ -257,6 +257,12 @@ pub enum AgentIpcMessage {
         tab_id: usize,
         delegation_id: String,
     },
+    /// Retain a worker card's disclosure through page rebuilds (TRU-274).
+    WorkerCardOpen {
+        tab_id: usize,
+        delegation_id: String,
+        open: bool,
+    },
     /// A worker card's Open worker tab (TRU-142 S6).
     DelegationOpenWorker {
         tab_id: usize,
@@ -1189,7 +1195,8 @@ fn agent_ipc_handler() -> webview::IpcHandler {
             "delegation_send"
             | "delegation_rerun"
             | "delegation_dismiss"
-            | "delegation_open_worker" => {
+            | "delegation_open_worker"
+            | "worker_card_open" => {
                 let Some(delegation_id) = value
                     .get("delegationId")
                     .and_then(|v| v.as_str())
@@ -1220,6 +1227,17 @@ fn agent_ipc_handler() -> webview::IpcHandler {
                         tab_id,
                         delegation_id,
                     },
+                    "worker_card_open" => {
+                        let Some(open) = value.get("open").and_then(|value| value.as_bool()) else {
+                            eprintln!("[agent-ipc] worker_card_open without boolean open");
+                            return;
+                        };
+                        AgentIpcMessage::WorkerCardOpen {
+                            tab_id,
+                            delegation_id,
+                            open,
+                        }
+                    }
                     "delegation_open_worker" => AgentIpcMessage::DelegationOpenWorker {
                         tab_id,
                         delegation_id,
@@ -7067,6 +7085,8 @@ struct App {
     /// drops the run, which kills its Codex process (TRU-142).
     /// The lifecycle state of these runs lives in the task host.
     delegation_runs: HashMap<String, DelegationRun>,
+    /// Transient worker disclosure choices survive agent-page eviction and replay.
+    worker_card_open: HashMap<String, bool>,
     worker_pr_scans: gitterm::worker_prs::Scans,
     delegation_waiting_counts: HashMap<String, usize>,
     /// New-chat model/effort defaults and the last selection (config
@@ -19916,13 +19936,19 @@ impl App {
     ) -> Result<serde_json::Value, String> {
         let id = delegation.delegation_id.as_str();
         let held = self.task_host.delivery_held(tab_id, id);
-        gitterm::delegations::card_payload(
+        let mut payload = gitterm::delegations::card_payload(
             delegation,
             self.task_host.delegations().activity(id),
             held,
             self.worker_info(delegation),
             &config::global_config_dir(),
-        )
+        )?;
+        if delegation.kind == gitterm::tasks::DelegationKind::Implement {
+            if let Some(open) = self.worker_card_open.get(id) {
+                payload["worker_open"] = (*open).into();
+            }
+        }
+        Ok(payload)
     }
 
     /// Every delegation card of a chat tab, oldest first, for a replay.
@@ -20910,6 +20936,7 @@ impl App {
             review_config: config.review.clone(),
             model_policy: config.policy.clone(),
             delegation_runs: HashMap::new(),
+            worker_card_open: HashMap::new(),
             worker_pr_scans: gitterm::worker_prs::Scans::default(),
             delegation_waiting_counts: HashMap::new(),
             chat_config: config.chat.clone(),
@@ -25018,6 +25045,19 @@ impl App {
                         tab_id,
                         delegation_id,
                     } => Task::done(Event::DelegationDismissRequested(tab_id, delegation_id)),
+                    AgentIpcMessage::WorkerCardOpen {
+                        tab_id,
+                        delegation_id,
+                        open,
+                    } => {
+                        if self.delegations_for_tab(tab_id).iter().any(|delegation| {
+                            delegation.delegation_id == delegation_id
+                                && delegation.kind == gitterm::tasks::DelegationKind::Implement
+                        }) {
+                            self.worker_card_open.insert(delegation_id, open);
+                        }
+                        Task::none()
+                    }
                     AgentIpcMessage::DelegationOpenWorker {
                         tab_id,
                         delegation_id,
@@ -51886,6 +51926,42 @@ mod tests {
         // Well formed but not a forwarded chord: the dispatcher drops it.
         let (key, modifiers) = hostkey_chord(&hostkey("k", true, false, false, false)).unwrap();
         assert_eq!(forwarded_key(&key, modifiers), None);
+    }
+
+    #[test]
+    fn agent_chat_worker_disclosure_ipc_preserves_choice_and_rejects_invalid_values() {
+        init_agent_ipc_channel();
+        let mut receiver = AGENT_IPC_RX.get().unwrap().lock().unwrap();
+        let receiver = receiver.as_mut().unwrap();
+        let handler = agent_ipc_handler();
+        for open in [true, false] {
+            handler(
+                serde_json::json!({
+                    "type": "worker_card_open", "tabId": 7,
+                    "delegationId": "placeholder-worker", "open": open,
+                })
+                .to_string(),
+            );
+            assert!(
+                matches!(receiver.try_recv().unwrap(), AgentIpcMessage::WorkerCardOpen {
+                tab_id: 7, delegation_id, open: actual,
+            } if delegation_id == "placeholder-worker" && actual == open)
+            );
+        }
+        for open in [
+            serde_json::Value::Null,
+            serde_json::json!("false"),
+            serde_json::json!(0),
+        ] {
+            handler(
+                serde_json::json!({
+                    "type": "worker_card_open", "tabId": 7,
+                    "delegationId": "placeholder-worker", "open": open,
+                })
+                .to_string(),
+            );
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[test]

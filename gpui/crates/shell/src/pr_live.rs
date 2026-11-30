@@ -70,6 +70,9 @@ pub(crate) struct LivePrs {
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     serial: Arc<Mutex<()>>,
+    /// Held by user-started PR writes (actions, told, reviews). Quit waits
+    /// for these, never for the periodic polls, as Iced's periodic_task.
+    user_ops: Arc<Mutex<()>>,
     stopped: Arc<AtomicBool>,
     client: ClientFactory,
     wake: Arc<tokio::sync::Notify>,
@@ -83,6 +86,29 @@ pub(crate) struct LivePrs {
 }
 pub(crate) type ClientFactory =
     Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
+
+fn read_pr_index(
+    config: &std::path::Path,
+    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+    links: &[chat_facts::ChildLink],
+    home: Option<&std::path::Path>,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    // The Live reader already catches up unhosted chats and attaches facts.
+    // A second catch-up with an empty hosted set rescans active conversations
+    // that Iced leaves to their live writers.
+    let mut index = home
+        .map(|home| crate::data::read_live_chat_index(config, workspaces, home))
+        .unwrap_or_default();
+    for entry in chat_facts::saved_facts_index(&chat_facts::facts_dir(config), links, |message| {
+        eprintln!("{message}")
+    }) {
+        if !index.iter().any(|existing| existing.id == entry.id) {
+            index.push(entry);
+        }
+    }
+    chat_facts::resolve_tree(&mut index, links);
+    index
+}
 #[cfg(not(test))]
 fn default_client() -> ClientFactory {
     Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?)))
@@ -104,6 +130,7 @@ impl LivePrs {
             services,
             snapshot: Default::default(),
             serial: Default::default(),
+            user_ops: Default::default(),
             stopped: Default::default(),
             client: default_client(),
             wake: Default::default(),
@@ -117,29 +144,7 @@ impl LivePrs {
         };
         let drain = this.clone();
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
-            barrier.register("pr-watch", move || {
-                drain.stopped.store(true, Ordering::SeqCst);
-                let _serial = drain
-                    .serial
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("PR watch lock poisoned"))?;
-                let _scans = drain
-                    .worker_scans
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("worker PR scans lock poisoned"))?;
-                let mut snapshot = drain.snapshot.lock().unwrap();
-                let pending = drain.pending_told.lock().unwrap();
-                if !pending.is_empty() {
-                    snapshot
-                        .reload_watch(&prs::WatchFile::path_in(&drain.root))
-                        .map_err(anyhow::Error::msg)?;
-                    apply_told(&mut snapshot.watch, &pending);
-                    snapshot
-                        .save_watch(&prs::WatchFile::path_in(&drain.root))
-                        .map_err(anyhow::Error::msg)?;
-                }
-                Ok(())
-            });
+            barrier.register("pr-watch", move || drain.finish());
         }
         cx.set_global(this.clone());
         let workers = this.clone();
@@ -223,28 +228,10 @@ impl LivePrs {
         }
         let facts = chat_facts::facts_dir(&self.root);
         #[cfg(not(test))]
-        let mut index = dirs::home_dir()
-            .map(|home| crate::data::read_live_chat_index(&self.root, &workspaces, &home))
-            .unwrap_or_default();
+        let home = dirs::home_dir();
         #[cfg(test)]
-        let mut index = Vec::new();
-        let owned = workspaces
-            .iter()
-            .flat_map(|workspace| workspace.chats.iter().cloned())
-            .collect();
-        let hosted = Default::default();
-        chat_facts::runtime::catch_up_workspace_prs(&index, &owned, &hosted, &facts, None);
-        chat_facts::attach_facts(&mut index, &facts);
-        for entry in chat_facts::saved_facts_index(&facts, &links, |message| eprintln!("{message}"))
-        {
-            if !index
-                .iter()
-                .any(|e: &gitterm_core::chats::ChatIndexEntry| e.id == entry.id)
-            {
-                index.push(entry);
-            }
-        }
-        chat_facts::resolve_tree(&mut index, &links);
+        let home: Option<PathBuf> = None;
+        let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
         let mut snapshot = self.snapshot();
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
@@ -500,6 +487,7 @@ impl LivePrs {
         github: &mut (impl Github + ?Sized),
     ) -> Result<String, String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -532,6 +520,7 @@ impl LivePrs {
         control: gitterm_core::work::pr_actions::LocalControl,
     ) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -697,6 +686,7 @@ impl LivePrs {
     }
     fn mark_told(&self, items: &[(String, String)]) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -725,6 +715,7 @@ impl LivePrs {
     }
     pub fn note_live_prs(&self, chat: &str, prs: &[PrRef]) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -757,6 +748,7 @@ impl LivePrs {
     }
     pub fn review(&self, key: &merge_plan::PrKey) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -781,6 +773,28 @@ impl LivePrs {
     pub fn root_chat(&self, conversation: &str, links: &[chat_facts::ChildLink]) -> String {
         chat_facts::root_chat_of(&self.current_tree(links), conversation, || links.to_vec())
     }
+    /// Quit: stop new rounds and save told notifications. Like Iced's
+    /// periodic_task, the PR and worker-PR polls are not waited for; only
+    /// user-started writes are.
+    fn finish(&self) -> anyhow::Result<()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _user = self
+            .user_ops
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PR watch lock poisoned"))?;
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let pending = self.pending_told.lock().unwrap();
+        if !pending.is_empty() {
+            snapshot
+                .reload_watch(&prs::WatchFile::path_in(&self.root))
+                .map_err(anyhow::Error::msg)?;
+            apply_told(&mut snapshot.watch, &pending);
+            snapshot
+                .save_watch(&prs::WatchFile::path_in(&self.root))
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn with_client(
         root: &std::path::Path,
@@ -796,6 +810,7 @@ impl LivePrs {
             ),
             snapshot: Arc::new(Mutex::new(snapshot)),
             serial: Default::default(),
+            user_ops: Default::default(),
             stopped: Default::default(),
             client,
             wake: Default::default(),
@@ -1043,6 +1058,50 @@ impl crate::Shell {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn pr_index_catches_up_once_and_leaves_hosted_chats_to_live_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let transcript = home.join(".claude/projects/placeholder/placeholder-chat.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let lines = [
+            serde_json::json!({"type":"user","cwd":root.path(),"timestamp":"2026-11-29T10:00:00Z","message":{"content":"Placeholder request"}}),
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"create","input":{"command":"gh pr create"}}]}}),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/example/placeholder/pull/1"}]}}),
+        ];
+        std::fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let mut workspace: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(serde_json::json!({
+            "name":"Placeholder", "dir":root.path(), "abbrev":"P", "color":"blue", "chats":["placeholder-chat"],
+            "tabs":[{"dir":root.path(), "tab_kind":"agent", "chat_session_id":"placeholder-chat", "agent_config":{"backend":"claude", "model":"default"}}]
+        })).unwrap();
+        let facts = chat_facts::facts_path(
+            &chat_facts::facts_dir(root.path()),
+            gitterm_core::chats::ChatBackend::Claude,
+            "placeholder-chat",
+        )
+        .unwrap();
+        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home));
+        assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
+        assert!(
+            !facts.exists(),
+            "hosted chat must not be caught up a second time"
+        );
+        workspace.tabs.clear();
+        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home));
+        assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
+        let saved = chat_facts::load_facts(&facts).unwrap().unwrap();
+        assert_eq!(saved.prs.len(), 1);
+        assert_eq!(saved.prs[0].key().id(), "example/placeholder#1");
+    }
+
     use gitterm_core::{
         merge_plan::{PrKey, PrState},
         prs::{Fetched, PrSnapshot, PullCore, WatchedPr},
@@ -1125,6 +1184,46 @@ pub(crate) mod tests {
             Arc::new(move || Ok(Box::new(clone.clone()))),
         );
         (dir, live, fake)
+    }
+    #[test]
+    fn quit_skips_in_flight_polls_but_waits_for_user_writes_like_iced() {
+        use std::time::{Duration, Instant};
+        let (_dir, live, _fake) = fixture();
+        // A periodic refresh or worker-PR scan in flight (e.g. a slow gh call).
+        let serial = live.serial.clone();
+        let scans = live.worker_scans.clone();
+        let (ready, polling) = std::sync::mpsc::channel();
+        let poll = std::thread::spawn(move || {
+            let _serial = serial.lock().unwrap();
+            let _scans = scans.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        polling.recv().unwrap();
+        let started = Instant::now();
+        live.finish().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "quit waited for a periodic PR poll"
+        );
+        assert!(live.stopped.load(Ordering::SeqCst));
+        poll.join().unwrap();
+        // A user-started write in flight is waited for.
+        let user = live.user_ops.clone();
+        let (ready, writing) = std::sync::mpsc::channel();
+        let write = std::thread::spawn(move || {
+            let _user = user.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        writing.recv().unwrap();
+        let started = Instant::now();
+        live.finish().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "quit must wait for a user PR write in flight"
+        );
+        write.join().unwrap();
     }
     #[test]
     fn work_sidebar_review_f1_backfill_and_live_prs_share_merge_lock() {

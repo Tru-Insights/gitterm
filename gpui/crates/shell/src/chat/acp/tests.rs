@@ -647,3 +647,75 @@ fn case_f5_send_after_exit_resets_runtime_lifecycle(cx: &mut gpui::TestAppContex
     );
     shutdown.drain().unwrap();
 }
+
+#[test]
+fn acp_replay_restores_requested_worker_anchor() {
+    use gitterm_core::chat::types::{ItemKind, TurnStatus};
+    use gitterm_core::harness::transcript::TranscriptEntry;
+    let mut controller = Controller::new();
+    controller.config = AgentBackendConfig::Acp {
+        agent: AcpAgent::OpenCode,
+        model: "placeholder-model".into(),
+        mode: None,
+        effort: None,
+    };
+    controller.adapter = ChatAdapter::default();
+    controller.source = controller.adapter.begin_runtime(controller.target.clone());
+    controller
+        .adapter
+        .bind_session(Some("placeholder-chat".into()));
+    controller
+        .adapter
+        .begin_history(controller.target.clone(), controller.config.clone())
+        .unwrap();
+    let source = controller.source.clone();
+    let entries = vec![
+        TranscriptEntry::UserPrompt("start worker".into()),
+        TranscriptEntry::Harness(HarnessEvent::ItemStarted {
+            id: "placeholder-call".into(),
+            kind: ItemKind::ToolCall {
+                name: "mcp__gitterm_tasks__delegate_task".into(),
+                input: serde_json::json!({}),
+            },
+        }),
+        TranscriptEntry::Harness(HarnessEvent::ItemCompleted {
+            id: "placeholder-call".into(),
+            output: "placeholder-worker".into(),
+            is_error: false,
+        }),
+        TranscriptEntry::Harness(HarnessEvent::TextDelta("after worker".into())),
+        TranscriptEntry::Harness(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: serde_json::Value::Null,
+            cost_usd: None,
+            rate_limit: None,
+        }),
+    ];
+    assert!(
+        controller
+            .apply_acp_history(
+                &source,
+                entries,
+                &[("placeholder-worker".into(), "unknown".into())]
+            )
+            .is_some()
+    );
+    let model = gitterm_gpui_chat::model::ChatModel::from_conversation(
+        &controller.adapter.state().conversation,
+    );
+    let anchor = model
+        .rows
+        .iter()
+        .position(|row| row.roster_id.as_deref() == Some("dlg:placeholder-worker"))
+        .unwrap();
+    assert_eq!(
+        model.rows[anchor - 1]
+            .tool
+            .as_ref()
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("placeholder-worker")
+    );
+    assert_eq!(model.rows[anchor + 1].body, "after worker");
+}

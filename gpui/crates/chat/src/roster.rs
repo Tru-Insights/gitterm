@@ -66,7 +66,12 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
             } else if row.checkout.is_empty() {
                 String::new()
             } else {
-                format!("· in {}", row.checkout)
+                let folder = row
+                    .checkout
+                    .rsplit(['/', '\\'])
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(&row.checkout);
+                format!("· in {folder}")
             };
             let duration = match (row.state.is_live(), row.started_at_ms) {
                 (true, Some(started_at_ms)) => Some(now_ms.saturating_sub(started_at_ms)),
@@ -275,6 +280,34 @@ mod tests {
         }
     }
     #[test]
+    fn worker_roster_shows_worktree_folder_name() {
+        for path in [
+            "/Users/placeholder/.config/placeholder/worktrees/repo/TRU-274-placeholder-worker",
+            "/placeholder/worktrees/TRU-274-placeholder-worker/",
+            r"C:\placeholder\worktrees\TRU-274-placeholder-worker",
+        ] {
+            let row = rows(
+                &[RosterEntry {
+                    id: "dlg:placeholder-worker".into(),
+                    name: "Worker · Codex".into(),
+                    model: "gpt-6.1-sol".into(),
+                    checkout: path.into(),
+                    activity: String::new(),
+                    state: WorkerState::Running,
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                }],
+                0,
+            )
+            .remove(0);
+            assert_eq!(
+                format!("{} {}", row.name, row.what),
+                "Worker · Codex · gpt-6.1-sol · in TRU-274-placeholder-worker"
+            );
+        }
+    }
+
+    #[test]
     fn roster_matches_iced_role_backend_model_checkout_and_elapsed() {
         let worker = |id: &str, state, started_at_ms: Option<u64>, ended_at_ms| RosterEntry {
             id: id.into(),
@@ -297,8 +330,8 @@ mod tests {
             ["new", "old", "done"]
         );
         assert_eq!(rows[0].name, "Worker · Codex · gpt-6.1-sol");
-        assert_eq!(rows[0].what, "· in /tmp/TRU-274");
-        assert!(rows.iter().all(|row| row.what == "· in /tmp/TRU-274"));
+        assert_eq!(rows[0].what, "· in TRU-274");
+        assert!(rows.iter().all(|row| row.what == "· in TRU-274"));
         assert_eq!(rows[1].elapsed, "3m 6s");
         assert_eq!(rows[2].elapsed, "2.0s");
         assert!(super::rows(&[], 0).is_empty());
@@ -315,7 +348,7 @@ mod tests {
         .remove(0);
         assert_eq!(
             format!("{} {} {} ×", row.name, row.what, row.elapsed),
-            "Worker · Codex · gpt-6.1-sol · in /tmp/TRU-274 16m 54s ×"
+            "Worker · Codex · gpt-6.1-sol · in TRU-274 16m 54s ×"
         );
     }
 
@@ -346,7 +379,7 @@ mod tests {
         assert_eq!(rows[2].name, "Codex review · gpt-6.1-sol");
         assert!(
             rows.iter()
-                .all(|row| row.what == "· in /work/TRU-274-long-checkout")
+                .all(|row| row.what == "· in TRU-274-long-checkout")
         );
         assert!(rows.iter().all(|row| row.elapsed == "1.0s"));
 
