@@ -975,18 +975,11 @@ impl ChatView {
             self.choose_setting(change, window, cx);
         }
     }
-    fn submission_blocked(&self) -> bool {
-        self.submission.as_ref().is_some_and(|receipt| {
-            !matches!(
-                receipt.state,
-                ReceiptState::Rejected(_) | ReceiptState::Written | ReceiptState::Resolved
-            )
-        })
-    }
     fn send_blocked(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.read_only_reason.is_some()
             || self.callback.is_none()
-            || self.submission_blocked()
+            // Iced's sendAllowed gates on requests, never the previous prompt's
+            // transport receipt. Each Send is a new message; core owns queueing.
             || self.composer_state.pending_request
             || self.preparing_image.is_some()
             || self.composer.update(cx, |input, cx| {

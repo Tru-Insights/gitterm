@@ -632,7 +632,10 @@ fn rejected_send_retains_images_and_draft_and_receipts_preserve_new_edits(cx: &m
         view.send(window, cx);
         assert_eq!(view.composer.read(cx).value().as_str(), "original draft");
         assert_eq!(view.images, images);
-        assert!(!view.submission_blocked());
+        assert_eq!(
+            view.submission.as_ref().unwrap().state,
+            ReceiptState::Rejected("closed channel".into())
+        );
         view.set_intent_callback(
             Rc::new(|_, _| {
                 let mut r = Receipt::rejected("synthetic");
@@ -643,7 +646,10 @@ fn rejected_send_retains_images_and_draft_and_receipts_preserve_new_edits(cx: &m
         );
         view.send(window, cx);
         let mut receipt = view.submission.clone().unwrap();
-        assert!(view.submission_blocked());
+        assert_eq!(
+            view.submission.as_ref().unwrap().state,
+            ReceiptState::ChannelAccepted
+        );
         view.composer
             .update(cx, |input, cx| input.set_value("newer draft", window, cx));
         receipt.state = ReceiptState::Rejected("zero bytes written".into());
@@ -654,7 +660,11 @@ fn rejected_send_retains_images_and_draft_and_receipts_preserve_new_edits(cx: &m
         let mut receipt = view.submission.clone().unwrap();
         receipt.state = ReceiptState::Uncertain("partial write".into());
         view.update_receipt(receipt, window, cx);
-        assert!(view.submission_blocked());
+        assert_eq!(
+            view.submission.as_ref().unwrap().state,
+            ReceiptState::Uncertain("partial write".into())
+        );
+        assert!(!view.send_blocked(window, cx));
         assert_eq!(view.composer.read(cx).value().as_str(), "newer draft");
         assert_eq!(view.images, images);
     });
@@ -747,7 +757,6 @@ fn completed_before_written_reconciles_submitted_draft_and_preserves_new_edits(
                 view.submission.as_ref().unwrap().state,
                 ReceiptState::Resolved
             );
-            assert!(!view.submission_blocked());
             assert_eq!(
                 view.composer.read(cx).value().as_str(),
                 // Send already emptied the box (Iced); only a newer edit remains.
@@ -3301,6 +3310,227 @@ fn h11_delegation_fold_shows_kind_model_target_state_marker_and_toggles(cx: &mut
     assert!(!open(&chat, cx));
     click_selector("delegation-fold-0".into(), cx);
     assert!(open(&chat, cx));
+}
+
+#[gpui::test]
+fn worker_disclosures_survive_composer_typing(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(finished_turns(3_000), cx);
+    let first = chat.read_with(cx, |view, _| view.model.rows.len());
+    let mut cards: Vec<_> = (0..3)
+        .map(|index| {
+            let mut card = crate::delegation::tests::card("implement", "running");
+            card.delegation.delegation_id = format!("placeholder-worker-{index}");
+            card
+        })
+        .collect();
+    chat.update(cx, |view, cx| {
+        view.set_delegations(cards.clone(), cx);
+        view.set_read_only(None, cx);
+    });
+    cx.simulate_resize(size(px(1200.), px(1600.)));
+    draw(cx);
+    // Iced's newCard starts open. The human closes all, then opens one.
+    for index in 0..3 {
+        click_selector(format!("delegation-fold-{}", first + index), cx);
+    }
+    click_selector(format!("delegation-fold-{}", first + 1), cx);
+    chat.update_in(cx, |view, window, cx| {
+        view.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+    });
+    for ch in "draft".chars() {
+        cx.simulate_input(&ch.to_string());
+        // Exercise changed roster publications too, rather than only the
+        // equality fast path in upsert_delegation.
+        for card in &mut cards {
+            card.worker.as_mut().unwrap()["progress"] = serde_json::json!(format!("Checking {ch}"));
+        }
+        chat.update(cx, |view, cx| view.set_delegations(cards.clone(), cx));
+        draw(cx);
+        chat.read_with(cx, |view, cx| {
+            for index in 0..3 {
+                assert_eq!(
+                    view.row_views[first + index]
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .open,
+                    index == 1,
+                    "worker {index} changed after typing {ch}"
+                );
+            }
+        });
+        for index in 0..3 {
+            let selector = Box::leak(format!("delegation-body-{}", first + index).into_boxed_str());
+            assert_eq!(cx.debug_bounds(selector).is_some(), index == 1);
+        }
+    }
+}
+
+#[gpui::test]
+fn claude_channel_handoff_does_not_block_a_second_send(cx: &mut TestAppContext) {
+    use crate::adapter::{Admission, ChatAdapter, DeliveryOutcome};
+    use gitterm_core::{
+        chat::{state::AgentEvent, types::*},
+        session,
+    };
+    let (chat, cx) = setup(vec![], cx);
+    let adapter = Rc::new(std::cell::RefCell::new(ChatAdapter::default()));
+    let target = session::Target {
+        tab_id: 1,
+        session_uid: "placeholder-chat".into(),
+        task_id: None,
+        task_session_id: None,
+    };
+    let stamp = adapter.borrow_mut().begin_runtime(target.clone());
+    let updates = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let commands = Rc::new(std::cell::RefCell::new(Vec::new()));
+    chat.update_in(cx, |view, window, cx| {
+        view.set_intent_callback(
+            {
+                let (adapter, target, updates, commands) = (
+                    adapter.clone(),
+                    target.clone(),
+                    updates.clone(),
+                    commands.clone(),
+                );
+                Rc::new(move |intent, _| {
+                    let mut adapter = adapter.borrow_mut();
+                    let prepared = adapter
+                        .admit(
+                            intent,
+                            Admission {
+                                authority: session::State {
+                                    target: target.clone(),
+                                    control: session::TurnControl::Harness,
+                                    task_live: false,
+                                    last_tab: false,
+                                },
+                                config: AgentBackendConfig::Claude {
+                                    model: String::new(),
+                                    permission_mode: None,
+                                    effort: None,
+                                },
+                                process_running: true,
+                                just_spawned: false,
+                                message_id: format!(
+                                    "placeholder-message-{}",
+                                    commands.borrow().len()
+                                ),
+                            },
+                        )
+                        .unwrap();
+                    // Live returns after the channel handoff; the stdin Written outcome
+                    // arrives independently, never synchronously inside the callback.
+                    let (receipt, update) = adapter.execute(prepared, &target, 1000, |command| {
+                        commands.borrow_mut().push(command);
+                        Ok(())
+                    });
+                    assert_eq!(receipt.state, ReceiptState::ChannelAccepted);
+                    updates.borrow_mut().push(update);
+                    receipt
+                })
+            },
+            cx,
+        );
+        view.set_read_only(None, cx);
+        view.composer
+            .update(cx, |input, cx| input.set_value("first turn", window, cx));
+        view.send(window, cx);
+        let first_receipt = view.submission.clone().unwrap();
+        for update in updates.borrow_mut().drain(..) {
+            view.present(&stamp, adapter.borrow().state(), update, window, cx);
+        }
+        let update = adapter
+            .borrow_mut()
+            .receive(
+                &stamp,
+                &target,
+                AgentEvent::Harness(HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                }),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        view.present(&stamp, adapter.borrow().state(), update, window, cx);
+        let update = adapter
+            .borrow_mut()
+            .receive(
+                &stamp,
+                &target,
+                AgentEvent::Harness(HarnessEvent::ThinkingDelta("Checking the change".into())),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        view.present(&stamp, adapter.borrow().state(), update, window, cx);
+        view.composer
+            .update(cx, |input, cx| input.set_value("next step", window, cx));
+        assert!(!view.composer_state.pending_request);
+        assert!(view.callback.is_some());
+        assert!(
+            !view.send_blocked(window, cx),
+            "channel acceptance must allow queueing, as Iced does"
+        );
+        view.send(window, cx);
+        for update in updates.borrow_mut().drain(..) {
+            view.present(&stamp, adapter.borrow().state(), update, window, cx);
+        }
+        assert!(view.composer.read(cx).value().is_empty());
+        assert_eq!(commands.borrow().len(), 2);
+        assert!(
+            matches!(commands.borrow().last(), Some(HarnessCommand::SendUserMessage(prompt))
+            if prompt.text == "next step" && prompt.id.is_some())
+        );
+        assert!(view.model.rows.iter().any(|row| {
+            row.prompt_id
+                .as_deref()
+                .and_then(|id| view.composer_state.queued_tag(id, false))
+                .is_some()
+        }));
+        // Complete the same asynchronous transport/lifecycle sequence as Live.
+        // Late delivery of the first message must not replace the second receipt.
+        let second_receipt = view.submission.clone().unwrap();
+        for id in [first_receipt.id, second_receipt.id] {
+            let receipt = adapter
+                .borrow_mut()
+                .delivery(id, &target, DeliveryOutcome::Written)
+                .unwrap();
+            view.update_receipt(receipt, window, cx);
+        }
+        assert_eq!(view.submission.as_ref().unwrap().id, second_receipt.id);
+        assert_eq!(
+            view.submission.as_ref().unwrap().state,
+            ReceiptState::Written
+        );
+        for state in [MessageState::Started, MessageState::Completed] {
+            let update = adapter
+                .borrow_mut()
+                .receive(
+                    &stamp,
+                    &target,
+                    AgentEvent::Harness(HarnessEvent::MessageLifecycle {
+                        id: "placeholder-message-1".into(),
+                        state,
+                    }),
+                    None,
+                    |_, _| {},
+                )
+                .unwrap();
+            view.present(&stamp, adapter.borrow().state(), update, window, cx);
+            assert!(
+                view.composer_state
+                    .queued_tag("placeholder-message-1", false)
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            view.submission.as_ref().unwrap().state,
+            ReceiptState::Resolved
+        );
+    });
 }
 
 use gitterm_core::chat::types::MessageState;
