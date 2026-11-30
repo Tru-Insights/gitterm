@@ -677,7 +677,7 @@ mod tests {
         let projects = dir.path().join("placeholder-projects");
         std::fs::create_dir_all(projects.join("slug")).unwrap();
         std::fs::write(
-            projects.join("slug/placeholder-history.jsonl"),
+            projects.join("slug/placeholder-history-bg33.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"placeholder history\"}}\n",
         )
         .unwrap();
@@ -689,7 +689,7 @@ mod tests {
                 tab(
                     dir.path(),
                     "placeholder-caller".into(),
-                    Some("placeholder-history".into()),
+                    Some("placeholder-history-bg33".into()),
                 ),
                 Some(projects),
                 None,
@@ -721,7 +721,7 @@ mod tests {
         let projects = dir.path().join("placeholder-projects");
         std::fs::create_dir_all(projects.join("slug")).unwrap();
         std::fs::write(
-            projects.join("slug/placeholder-history.jsonl"),
+            projects.join("slug/placeholder-history-f3.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"placeholder delivery\"}}\n",
         )
         .unwrap();
@@ -733,7 +733,7 @@ mod tests {
                 tab(
                     dir.path(),
                     "placeholder-caller".into(),
-                    Some("placeholder-history".into()),
+                    Some("placeholder-history-f3".into()),
                 ),
                 Some(projects),
                 None,

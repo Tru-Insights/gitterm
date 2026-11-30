@@ -218,6 +218,15 @@ pub use gitterm_core::work::state::{RefreshMode, RefreshOutcome, RefreshPlan};
 /// new call after [`REFRESH_DEADLINE`]. A checkout whose folder is gone
 /// gets no git call at all. Never call on the UI thread.
 pub async fn refresh(plan: RefreshPlan) -> RefreshOutcome {
+    refresh_with_discovery(plan, |_| {}).await
+}
+
+/// Publishes ownership before measuring it, using the same discovery as the
+/// final rows. Hosts need not list every repo's worktrees twice for progress.
+pub async fn refresh_with_discovery(
+    plan: RefreshPlan,
+    mut discovered: impl FnMut(&[OwnedBranch]),
+) -> RefreshOutcome {
     let started = Instant::now();
     let mut outcome = RefreshOutcome {
         mode: plan.mode,
@@ -231,6 +240,7 @@ pub async fn refresh(plan: RefreshPlan) -> RefreshOutcome {
         RefreshMode::Gated => plan.previous.iter().map(|row| row.owned.clone()).collect(),
         RefreshMode::Full => discover(&plan, &mut outcome, started).await,
     };
+    discovered(&owned);
     for mut owned in owned {
         owned.gone = !owned.checkout.is_dir();
         if owned.gone {
