@@ -724,6 +724,8 @@ impl ChatModel {
                 {
                     return vec![];
                 }
+                // Iced's newCard ends the current text/thinking segment.
+                self.streams.remove("");
                 let index = self.push(
                     RowKind::Delegation,
                     "",
@@ -804,7 +806,10 @@ impl ChatModel {
             .rows
             .iter()
             .position(|row| row.roster_id.as_deref() == Some(&key))
-            .unwrap_or_else(|| self.push(RowKind::Delegation, "", String::new(), String::new()));
+            .unwrap_or_else(|| {
+                self.streams.remove("");
+                self.push(RowKind::Delegation, "", String::new(), String::new())
+            });
         let row = &mut self.rows[index];
         if row.delegation.as_ref() == Some(&card) {
             return vec![];

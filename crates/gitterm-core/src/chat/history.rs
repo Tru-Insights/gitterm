@@ -45,6 +45,17 @@ pub fn load_claude_session(
     session_id: &str,
     cwd: &Path,
 ) -> Result<Vec<HistoryEvent>, String> {
+    load_claude_session_with_delegations(projects, session_id, cwd, &[])
+}
+
+/// Read a saved session with Iced's delegation anchors restored before replay.
+/// The original loader keeps its anchor-free output for existing callers.
+pub fn load_claude_session_with_delegations(
+    projects: &Path,
+    session_id: &str,
+    cwd: &Path,
+    delegations: &[(String, String)],
+) -> Result<Vec<HistoryEvent>, String> {
     if session_id.is_empty()
         || !session_id
             .chars()
@@ -67,7 +78,7 @@ pub fn load_claude_session(
         }
         let path = directory.path().join(format!("{session_id}.jsonl"));
         match load_claude_history(&path) {
-            Ok(entries) => return Ok(history_timeline(entries, &[])),
+            Ok(entries) => return Ok(history_timeline(entries, delegations)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Read saved Claude session {}: {e}", path.display())),
         }

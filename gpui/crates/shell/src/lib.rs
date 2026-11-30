@@ -7110,7 +7110,7 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .all(|row| row.what == "· in /other-repo/worktrees/real-worker-tree")
+                .all(|row| row.what == "· in real-worker-tree")
         );
         assert_eq!(
             std::fs::read(source.path().join("tasks.json")).unwrap(),

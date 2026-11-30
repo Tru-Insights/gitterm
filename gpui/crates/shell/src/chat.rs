@@ -302,7 +302,7 @@ impl Controller {
             }
         };
         if let HarnessEvent::HistoryReplayed { entries } = event {
-            return self.apply_acp_history(source, entries);
+            return self.apply_acp_history(source, entries, &[]);
         }
         let config = &mut self.config;
         let mut observe = |_: &AgentEvent, effects: &gitterm_core::chat::state::EventEffects| {
@@ -1480,7 +1480,15 @@ impl ChatPane {
             _ => None,
         };
         let previous_settings = self.controller.adapter.state().acknowledged.clone();
-        if let Some(update) = self.controller.apply_runtime_outcome(source, event) {
+        let update = match event {
+            RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries }) => {
+                let delegations = self.history_delegations(cx);
+                self.controller
+                    .apply_acp_history(source, entries, &delegations)
+            }
+            event => self.controller.apply_runtime_outcome(source, event),
+        };
+        if let Some(update) = update {
             if let Some(change) = update
                 .event
                 .as_ref()
@@ -1867,7 +1875,12 @@ impl Render for ChatPane {
                 )
             });
         }
+        let mut replayed = false;
         for update in std::mem::take(&mut self.pending) {
+            replayed |= matches!(
+                update.presentation,
+                Some(gitterm_gpui_chat::adapter::Presentation::Replay)
+            );
             self.view.update(cx, |view, cx| {
                 view.present(
                     &self.controller.source,
@@ -1877,6 +1890,11 @@ impl Render for ChatPane {
                     cx,
                 )
             });
+        }
+        if replayed {
+            // Iced sends card records after replay; populate the restored anchors
+            // even when the registry projection arrived before the history read.
+            self.show_cards(cx);
         }
         div()
             .on_action(
