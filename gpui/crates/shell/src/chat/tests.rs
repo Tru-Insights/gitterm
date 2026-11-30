@@ -55,6 +55,156 @@ pub(super) fn independent_clone(cwd: &Path) {
 }
 
 #[test]
+fn restored_launch_settings_update_chips_without_notes_but_user_changes_are_recorded() {
+    use gitterm_core::chat::types::{AgentBackend, SettingChange};
+    use gitterm_gpui_chat::{
+        composer::{ComposerState, LaunchSettings},
+        model::ChatModel,
+    };
+
+    let mut controller = Controller::new();
+    // resume_configured replaces the preview adapter before loading saved history.
+    controller.adapter = ChatAdapter::default();
+    controller.source = controller.adapter.begin_runtime(controller.target.clone());
+    controller
+        .adapter
+        .bind_session(Some("synthetic-session".into()));
+    let (ticket, _) = controller
+        .adapter
+        .begin_history(controller.target.clone(), controller.config.clone())
+        .unwrap();
+    let settings = LaunchSettings {
+        model: "opus".into(),
+        permission_mode: "auto".into(),
+        effort: None,
+    };
+    controller.seed_launch(&settings);
+    controller
+        .adapter
+        .complete_history(
+            &ticket,
+            &controller.target,
+            AgentBackend::Claude,
+            Ok(vec![AgentEvent::user_prompt("synthetic saved prompt")]),
+        )
+        .unwrap();
+    let mut composer = ComposerState::default();
+    composer.project(controller.adapter.state(), None);
+    assert_eq!(composer.model, "opus");
+    assert_eq!(composer.mode, "Auto mode");
+    let confirmed = &controller.adapter.state().acknowledged;
+    assert_eq!(confirmed.effort.as_ref().unwrap().effort, None);
+    assert_eq!(
+        ChatModel::from_conversation(&controller.adapter.state().conversation)
+            .rows
+            .len(),
+        1,
+        "Restoring launch settings must not add transcript notes"
+    );
+
+    controller
+        .adapter
+        .receive(
+            &controller.source,
+            &controller.target,
+            AgentEvent::Harness(HarnessEvent::Ready {
+                session_id: Some("synthetic-session".into()),
+                permission_mode: Some("auto".into()),
+                models: vec![
+                    serde_json::json!({"value": "opus", "displayName": "Opus", "supportsEffort": true}),
+                    serde_json::json!({"value": "sonnet", "displayName": "Sonnet", "supportsEffort": true}),
+                ],
+                modes: vec![],
+                commands: vec![],
+            }),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+    composer.project(controller.adapter.state(), None);
+    assert_eq!(composer.model, "Opus");
+    assert_eq!(composer.mode, "Auto mode");
+    assert_eq!(composer.effort, "Auto · 200k");
+    for (change, ack, note) in [
+        (
+            SettingChange::Model("sonnet".into()),
+            HarnessEvent::ModelChanged("sonnet".into()),
+            "Model · Sonnet",
+        ),
+        (
+            SettingChange::Mode("plan".into()),
+            HarnessEvent::PermissionModeChanged("plan".into()),
+            "Permission mode · Plan mode",
+        ),
+        (
+            SettingChange::Effort(Some("high".into())),
+            HarnessEvent::EffortChanged {
+                effort: Some("high".into()),
+                applied: None,
+            },
+            "Effort · high",
+        ),
+    ] {
+        let prepared = controller
+            .adapter
+            .admit(
+                ChatIntent::ChangeSetting { change },
+                Admission {
+                    authority: session::State {
+                        target: controller.target.clone(),
+                        control: session::TurnControl::Harness,
+                        task_live: false,
+                        last_tab: false,
+                    },
+                    config: controller.config.clone(),
+                    process_running: true,
+                    just_spawned: false,
+                    message_id: "synthetic-message".into(),
+                },
+            )
+            .unwrap();
+        let (receipt, _) = controller
+            .adapter
+            .execute(prepared, &controller.target, 1, |_| Ok(()));
+        assert_eq!(receipt.state, ReceiptState::ChannelAccepted);
+        let update = controller
+            .adapter
+            .receive(
+                &controller.source,
+                &controller.target,
+                AgentEvent::Harness(ack.clone()),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        composer.project(controller.adapter.state(), update.event.as_ref());
+        let model = ChatModel::from_conversation(&controller.adapter.state().conversation);
+        assert_eq!(model.rows.last().unwrap().body, note);
+        let count = model.rows.len();
+        controller
+            .adapter
+            .receive(
+                &controller.source,
+                &controller.target,
+                AgentEvent::Harness(ack),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(
+            ChatModel::from_conversation(&controller.adapter.state().conversation)
+                .rows
+                .len(),
+            count,
+            "Repeated acknowledgements must not duplicate notes, as in Iced"
+        );
+    }
+    assert_eq!(composer.model, "Sonnet");
+    assert_eq!(composer.mode, "Plan mode");
+    assert!(composer.effort.starts_with("High"));
+}
+
+#[test]
 fn fake_help_missing_restricted_refuses_and_success_does_not_grant_authority() {
     let (dir, preview) = fixture();
     let help = "  --restricted  restricted\n  --strict-mcp-config  strict\n  --safe-mode  safe\n  --permission-mode <mode> (choices: \"default\", \"acceptEdits\")\n";
