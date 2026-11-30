@@ -161,7 +161,13 @@ pub struct TerminalView {
 }
 
 fn should_defer_text_input_to_ime(event: &KeyDownEvent) -> bool {
-    event.keystroke.key_char.is_some()
+    // macOS also supplies key_char for Return ("\n") and Tab. Those are
+    // terminal keys, not IME text: Return must use Iced's CR encoding.
+    event
+        .keystroke
+        .key_char
+        .as_ref()
+        .is_some_and(|text| text.chars().all(|ch| !ch.is_control()))
         && !event.keystroke.modifiers.control
         && !event.keystroke.modifiers.alt
         && !event.keystroke.modifiers.platform
@@ -765,6 +771,8 @@ impl TerminalView {
         if let Some(bytes) = keystroke_to_bytes(&event.keystroke, self.backend.mode())
             && self.write_input_bytes(&bytes)
         {
+            // Do not let the platform also insert key_char after handling it.
+            _cx.stop_propagation();
             _cx.notify();
         }
     }
