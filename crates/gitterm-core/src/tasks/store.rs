@@ -72,26 +72,20 @@ impl TaskStore {
 
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, TaskStoreError> {
         let path = path.into();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    path,
-                    document: TaskStoreDocument::default(),
-                    delivery_ack_pending: false,
-                    revision: next_revision(),
-                    #[cfg(test)]
-                    write_count: std::cell::Cell::new(0),
-                });
-            }
-            Err(error) => {
-                return Err(TaskStoreError::new("read", &path, error.to_string()));
-            }
-        };
-        let document: TaskStoreDocument = serde_json::from_slice(&bytes)
-            .map_err(|error| TaskStoreError::new("decode", &path, error.to_string()))?;
-        validate_document(&document)
-            .map_err(|detail| TaskStoreError::new("validate", &path, detail))?;
+        let document = crate::file_read_cache::read(&path, || {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(TaskStoreDocument::default())
+                }
+                Err(error) => return Err(TaskStoreError::new("read", &path, error.to_string())),
+            };
+            let document: TaskStoreDocument = serde_json::from_slice(&bytes)
+                .map_err(|error| TaskStoreError::new("decode", &path, error.to_string()))?;
+            validate_document(&document)
+                .map_err(|detail| TaskStoreError::new("validate", &path, detail))?;
+            Ok(document)
+        })?;
         Ok(Self {
             path,
             document,

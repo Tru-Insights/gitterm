@@ -66,6 +66,7 @@ impl Snapshot {
 }
 #[derive(Clone)]
 pub(crate) struct LivePrs {
+    read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
     pub root: PathBuf,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -126,6 +127,7 @@ impl LivePrs {
     ) {
         assert!(!services.is_preview());
         let this = Self {
+            read_cache: Default::default(),
             root: services.state_root().into(),
             services,
             snapshot: Default::default(),
@@ -207,6 +209,9 @@ impl LivePrs {
         snapshot
     }
     pub(crate) fn refresh(&self) -> Result<(), String> {
+        self.read_cache.scope(|| self.refresh_cached())
+    }
+    fn refresh_cached(&self) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
@@ -588,7 +593,10 @@ impl LivePrs {
             })
             .detach();
     }
-    fn poll_worker_jobs(&self) -> Result<(), String> {
+    pub(crate) fn poll_worker_jobs(&self) -> Result<(), String> {
+        self.read_cache.scope(|| self.poll_worker_jobs_cached())
+    }
+    fn poll_worker_jobs_cached(&self) -> Result<(), String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -802,6 +810,7 @@ impl LivePrs {
         client: ClientFactory,
     ) -> Self {
         Self {
+            read_cache: Default::default(),
             root: root.into(),
             services: Arc::new(
                 gitterm_core::preview::service::ServiceContext::production(root, "example-pr-test")
@@ -854,15 +863,15 @@ impl LivePrs {
         prs::merge_plan_value(&root, plans.get(&root), &snapshot.watch, found)
     }
 }
-fn read_accounts(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn read_accounts(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
     let path = root.join("github-accounts.json");
-    match std::fs::read(&path) {
+    gitterm_core::file_read_cache::read(&path, || match std::fs::read(&path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).map_err(|e| format!("Read {}: {e}", path.display()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(format!("Read {}: {e}", path.display())),
-    }
+    })
 }
 
 #[derive(Default)]
@@ -1916,6 +1925,22 @@ mod w6b_tests {
 }
 #[cfg(test)]
 impl LivePrs {
+    pub(crate) fn idle_read_fixture(
+        root: &std::path::Path,
+        cache: Arc<gitterm_core::file_read_cache::ReadCache>,
+    ) -> Self {
+        let fake = tests::Fake {
+            watched: prs::WatchedPr::new(merge_plan::PrKey::new("placeholder/repo", 1)),
+            writes: Default::default(),
+        };
+        let mut live = Self::with_client(
+            root,
+            Snapshot::default(),
+            Arc::new(move || Ok(Box::new(fake.clone()))),
+        );
+        live.read_cache = cache;
+        live
+    }
     pub(crate) fn test_due_pr(&self, id: &str) -> bool {
         self.focused.lock().unwrap().due.contains(id)
     }

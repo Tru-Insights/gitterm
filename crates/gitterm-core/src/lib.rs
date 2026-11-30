@@ -39,6 +39,7 @@ pub mod file_page;
 pub mod plans;
 
 pub mod atomic_file;
+pub mod file_read_cache;
 pub mod limits;
 pub mod plan_limits;
 pub mod workers;

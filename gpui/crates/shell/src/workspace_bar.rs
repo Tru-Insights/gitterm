@@ -55,14 +55,10 @@ impl SavedFacts {
         colors: Colors,
         tasks: &crate::data::TaskSource,
     ) -> anyhow::Result<Self> {
-        use anyhow::Context as _;
         use gitterm_core::{chat_facts, chats::ChatBackend, merge_plan, prs};
         use std::collections::{HashMap, HashSet};
         let path = source.join("workspaces.json");
-        let file: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
-            &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-        )
-        .with_context(|| format!("parse {}", path.display()))?;
+        let file = crate::data::read_workspaces(&path)?;
         let watch_path = prs::WatchFile::path_in(source);
         let watch = prs::WatchFile::load(&watch_path);
         let plans_dir = merge_plan::plans_dir(source);

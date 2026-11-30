@@ -89,24 +89,7 @@ impl Controller {
         let mut adapter = ChatAdapter::default();
         let target = crate::sessions::fresh_target();
         let source = adapter.begin_runtime(target.clone());
-        // Rust confirms the launch configuration before the first provider
-        // acknowledgement; Live replaces these defaults on first submission.
-        for event in [
-            HarnessEvent::ModelChanged("default".into()),
-            HarnessEvent::PermissionModeChanged("default".into()),
-            HarnessEvent::EffortChanged {
-                effort: None,
-                applied: None,
-            },
-        ] {
-            adapter.receive(
-                &source,
-                &target,
-                AgentEvent::Harness(event),
-                None,
-                |_, _| {},
-            );
-        }
+        adapter.seed_launch_settings(&gitterm_gpui_chat::composer::LaunchSettings::default());
         Self {
             adapter,
             target,
@@ -153,22 +136,7 @@ impl Controller {
                     effort: settings.effort.clone(),
                 }
             };
-        for event in [
-            HarnessEvent::ModelChanged(settings.model.clone()),
-            HarnessEvent::PermissionModeChanged(settings.permission_mode.clone()),
-            HarnessEvent::EffortChanged {
-                effort: settings.effort.clone(),
-                applied: None,
-            },
-        ] {
-            self.adapter.receive(
-                &self.source,
-                &self.target,
-                AgentEvent::Harness(event),
-                None,
-                |_, _| {},
-            );
-        }
+        self.adapter.seed_launch_settings(settings);
     }
     #[cfg(test)]
     fn dispatch(&mut self, intent: ChatIntent) -> (Receipt, Update) {

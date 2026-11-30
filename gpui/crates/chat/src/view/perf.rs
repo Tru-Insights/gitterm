@@ -3,6 +3,7 @@ use super::*;
 use gpui::TestAppContext;
 
 thread_local! {
+    pub(crate) static TRANSCRIPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static MARKDOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -97,4 +98,77 @@ fn composer_typing_reuses_long_transcript_derivations(cx: &mut TestAppContext) {
         );
         assert_eq!(view.scroller.read(cx).logical_scroll_top(), anchor);
     });
+}
+
+#[gpui::test]
+fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mut TestAppContext) {
+    let (chat, cx) = tests::setup(transcript(50), cx);
+    let now = crate::composer::now_ms();
+    chat.update(cx, |view, cx| {
+        view.set_roster(
+            (0..3)
+                .map(|index| roster::RosterEntry {
+                    id: format!("placeholder-{index}"),
+                    name: "Worker".into(),
+                    model: "placeholder".into(),
+                    checkout: "/placeholder/worktree".into(),
+                    activity: String::new(),
+                    state: roster::WorkerState::Running,
+                    started_at_ms: Some(now - 120_000),
+                    ended_at_ms: None,
+                })
+                .collect(),
+            cx,
+        )
+    });
+    tests::draw(cx);
+    let before = TRANSCRIPTS.get();
+    let clocks = chat.read_with(cx, |view, _| {
+        view.roster_clocks.values().cloned().collect::<Vec<_>>()
+    });
+    let notifies = Rc::new(std::cell::Cell::new(0));
+    let count = notifies.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&chat, move |_, _| count.set(count.get() + 1)));
+    for second in 1..=6 {
+        for clock in &clocks {
+            clock.update(cx, |clock, cx| clock.tick(now + second * 1000, cx));
+        }
+        tests::draw(cx);
+    }
+    assert_eq!(notifies.get(), 0, "row ticks never notify the chat's host");
+    assert_eq!(
+        TRANSCRIPTS.get(),
+        before,
+        "unchanged transcript reuses layout and paint"
+    );
+    chat.update(cx, |view, cx| {
+        view.append_event(HarnessEvent::TextDelta("Changed **source**.".into()), cx)
+    });
+    tests::draw(cx);
+    assert!(
+        TRANSCRIPTS.get() > before,
+        "real content still invalidates the cached view"
+    );
+}
+
+#[gpui::test]
+fn running_delegation_card_duration_is_never_frozen_by_transcript_cache(cx: &mut TestAppContext) {
+    let (chat, cx) = tests::setup(vec![], cx);
+    chat.update(cx, |view, cx| {
+        view.set_delegations(
+            vec![crate::delegation::tests::card("implement", "running")],
+            cx,
+        )
+    });
+    tests::draw(cx);
+    chat.read_with(cx, |view, _| assert!(!view.timed_cards.is_empty()));
+    let before = TRANSCRIPTS.get();
+    chat.update(cx, |view, cx| {
+        view.tick_activity(crate::composer::now_ms() + 2_000, cx)
+    });
+    tests::draw(cx);
+    assert!(
+        TRANSCRIPTS.get() > before,
+        "the running duration still paints at its original sampling cadence"
+    );
 }

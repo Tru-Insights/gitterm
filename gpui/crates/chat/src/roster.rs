@@ -73,13 +73,6 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
                     .unwrap_or(&row.checkout);
                 format!("· in {folder}")
             };
-            let duration = match (row.state.is_live(), row.started_at_ms) {
-                (true, Some(started_at_ms)) => Some(now_ms.saturating_sub(started_at_ms)),
-                (false, Some(started_at_ms)) => row
-                    .ended_at_ms
-                    .map(|ended_at_ms| ended_at_ms.saturating_sub(started_at_ms)),
-                (_, None) => None,
-            };
             RosterRow {
                 id: row.id.clone(),
                 name: if row.model.is_empty() || row.name.ends_with(&format!(" · {}", row.model)) {
@@ -88,11 +81,22 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
                     format!("{} · {}", row.name, row.model)
                 },
                 what,
-                elapsed: duration.map_or_else(String::new, elapsed),
+                elapsed: elapsed_text(row, now_ms),
                 state: row.state,
             }
         })
         .collect()
+}
+
+fn elapsed_text(row: &RosterEntry, now_ms: u64) -> String {
+    let duration = match (row.state.is_live(), row.started_at_ms) {
+        (true, Some(started_at_ms)) => Some(now_ms.saturating_sub(started_at_ms)),
+        (false, Some(started_at_ms)) => row
+            .ended_at_ms
+            .map(|ended_at_ms| ended_at_ms.saturating_sub(started_at_ms)),
+        (_, None) => None,
+    };
+    duration.map_or_else(String::new, elapsed)
 }
 
 fn exec_parent(id: &str) -> Option<&str> {
@@ -126,10 +130,12 @@ pub(crate) fn render(
     hidden: &std::collections::HashSet<String>,
     now_ms: u64,
     appearance: crate::ChatAppearance,
+    clocks: &mut std::collections::HashMap<String, gpui::Entity<Clock>>,
     cx: &mut gpui::Context<crate::ChatView>,
 ) -> impl gpui::IntoElement {
     use gpui::{
-        InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
+        AppContext, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+        rgb,
     };
     use gpui_component::button::Button;
     let palette = appearance.palette();
@@ -140,6 +146,17 @@ pub(crate) fn render(
                 && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
         })
         .collect();
+    clocks.retain(|id, _| rows.iter().any(|row| &row.id == id));
+    for row in input
+        .iter()
+        .filter(|entry| rows.iter().any(|row| row.id == entry.id))
+    {
+        if let Some(clock) = clocks.get(&row.id) {
+            clock.update(cx, |clock, cx| clock.set(row.clone(), cx));
+        } else {
+            clocks.insert(row.id.clone(), cx.new(|cx| Clock::new(row.clone(), cx)));
+        }
+    }
     div()
         .id("chat-roster")
         .max_h(px(98.))
@@ -225,7 +242,7 @@ pub(crate) fn render(
                                     move || format!("roster-meta-{id}")
                                 })
                                 .whitespace_nowrap()
-                                .child(row.elapsed),
+                                .child(clocks[&row.id].clone()),
                         )
                         .children(show_dismiss.then(|| {
                             Button::new(gpui::SharedString::from(format!(
@@ -456,5 +473,88 @@ mod external_tests {
         );
         assert_eq!(actual[0].what, "running · in checkout — inspecting");
         assert_eq!(exec_parent("cx:1-1:child"), Some("cx:1-1"));
+    }
+}
+
+/// A clock owns its invalidation. In particular, ticking it must not notify
+/// ChatView and invalidate the retained transcript or the host's observers.
+#[cfg(target_os = "macos")]
+pub(crate) struct Clock {
+    entry: RosterEntry,
+    text: String,
+}
+#[cfg(target_os = "macos")]
+impl Clock {
+    fn new(entry: RosterEntry, _: &mut gpui::Context<Self>) -> Self {
+        let mut clock = Self {
+            entry,
+            text: String::new(),
+        };
+        clock.text = elapsed_text(&clock.entry, crate::composer::now_ms());
+        clock
+    }
+    fn set(&mut self, entry: RosterEntry, cx: &mut gpui::Context<Self>) {
+        self.entry = entry;
+        // Other paints (typing/hover) sampled the clock too before extraction.
+        self.tick(crate::composer::now_ms(), cx);
+    }
+    pub(crate) fn tick(&mut self, now: u64, cx: &mut gpui::Context<Self>) {
+        let text = elapsed_text(&self.entry, now);
+        if text != self.text {
+            self.text = text;
+            cx.notify();
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+impl gpui::Render for Clock {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        self.text.clone()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod clock_tests {
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+    #[gpui::test]
+    fn child_clock_publishes_only_changed_text_and_freezes_on_completion(cx: &mut TestAppContext) {
+        let row = RosterEntry {
+            id: "cx:placeholder:child".into(),
+            name: "Worker".into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state: WorkerState::Running,
+            started_at_ms: Some(0),
+            ended_at_ms: None,
+        };
+        let clock = cx.new(|cx| Clock::new(row.clone(), cx));
+        clock.update(cx, |clock, cx| clock.tick(120_000, cx));
+        let notifies = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = notifies.clone();
+        let _observer = cx.update(|cx| cx.observe(&clock, move |_, _| count.set(count.get() + 1)));
+        clock.update(cx, |clock, cx| clock.tick(120_500, cx));
+        assert_eq!(notifies.get(), 0);
+        clock.update(cx, |clock, cx| clock.tick(121_000, cx));
+        assert_eq!(notifies.get(), 1);
+        clock.update(cx, |clock, cx| {
+            clock.set(
+                RosterEntry {
+                    state: WorkerState::Done,
+                    ended_at_ms: Some(122_000),
+                    ..row
+                },
+                cx,
+            )
+        });
+        assert_eq!(notifies.get(), 2);
+        clock.update(cx, |clock, cx| clock.tick(200_000, cx));
+        assert_eq!(notifies.get(), 2);
+        assert_eq!(clock.read_with(cx, |clock, _| clock.text.clone()), "2m 2s");
     }
 }

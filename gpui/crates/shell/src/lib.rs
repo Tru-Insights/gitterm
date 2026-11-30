@@ -203,7 +203,10 @@ pub struct Shell {
     context_mru: Vec<Option<String>>,
     roster_subscriptions: HashMap<gpui::EntityId, (Subscription, Subscription)>,
     roster_observers: HashMap<WorkspaceId, Subscription>,
+    /// Running chats the cached Work sidebars last showed (their "N running").
+    work_running_seen: Vec<(std::path::PathBuf, Option<String>)>,
     roster_facts: Option<data::RosterFacts>,
+    read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     session_picker: Option<Entity<session_picker::SessionPicker>>,
     picker_subscription: Option<Subscription>,
     park_sheet: Option<Entity<park_sheet::ParkSheet>>,
@@ -463,6 +466,7 @@ impl Shell {
                 }
             }
             this.refresh_saved_facts_if_catalog_changed(cx);
+            this.sync_work_running(cx);
             cx.notify();
         }));
         subscriptions.push(cx.subscribe_in(
@@ -654,7 +658,9 @@ impl Shell {
             context_mru: vec![None],
             roster_subscriptions: HashMap::new(),
             roster_observers: HashMap::new(),
+            work_running_seen: Vec::new(),
             roster_facts: None,
+            read_cache: Default::default(),
             session_picker: None,
             picker_subscription: None,
             park_sheet: None,
@@ -2944,20 +2950,23 @@ impl Shell {
         };
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let tasks = data::TaskSource::resolve(&source, cx);
+        let cache = self.read_cache.clone();
         cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    (
-                        workspace_bar::SavedFacts::read_from(
-                            &source,
-                            &workspaces,
-                            &roots,
-                            colors,
-                            &tasks,
-                        ),
-                        data::RosterFacts::read(&source, &tasks),
-                    )
+                    cache.scope(|| {
+                        (
+                            workspace_bar::SavedFacts::read_from(
+                                &source,
+                                &workspaces,
+                                &roots,
+                                colors,
+                                &tasks,
+                            ),
+                            data::RosterFacts::read(&source, &tasks),
+                        )
+                    })
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
@@ -3433,12 +3442,13 @@ impl Shell {
             sidebar = sidebar.children(self.agent_sidebars.get(&state.workspace.id).cloned());
         }
         if !regions.sidebar_collapsed && regions.sidebar_mode == SidebarMode::Work {
-            sidebar = sidebar.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .children(self.work_sidebars.get(&state.workspace.id).cloned()),
-            );
+            sidebar = sidebar.child(div().flex_1().min_h_0().children(
+                self.work_sidebars.get(&state.workspace.id).map(|sidebar| {
+                    sidebar
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full())
+                }),
+            ));
         }
         if !regions.sidebar_collapsed && regions.sidebar_mode == SidebarMode::Find {
             sidebar = sidebar.child(
@@ -5477,6 +5487,8 @@ impl Focusable for Shell {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        idle_redraw_tests::SHELL_RENDERS.set(idle_redraw_tests::SHELL_RENDERS.get() + 1);
         self.ensure_task_panel(window, cx);
         // Plans replaces the dock in the rendered tree. A retained terminal
         // cannot keep keyboard focus there: its detached path misses Escape.
@@ -6624,6 +6636,19 @@ impl Shell {
         }
     }
 
+    /// The Work sidebar is a cached view: a chat starting or finishing a turn
+    /// changes its "N running" line without notifying it, so tell it here.
+    fn sync_work_running(&mut self, cx: &mut Context<Self>) {
+        let running = self.owner.read(cx).running_work_chats(cx);
+        if running == self.work_running_seen {
+            return;
+        }
+        self.work_running_seen = running;
+        for sidebar in self.work_sidebars.values() {
+            sidebar.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     fn ensure_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
@@ -6668,7 +6693,10 @@ impl Shell {
                         }
                     },
                 );
-                let activity = cx.observe(&view, |shell, _, cx| shell.sync_rosters(cx));
+                let activity = cx.observe(&view, |shell, _, cx| {
+                    shell.sync_rosters(cx);
+                    shell.sync_work_running(cx);
+                });
                 self.roster_subscriptions
                     .insert(view.entity_id(), (subscription, activity));
                 let rows = self.roster_for_view(w.workspace.id, &view, cx);

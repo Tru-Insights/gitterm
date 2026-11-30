@@ -3351,9 +3351,10 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     }
     // Row-view eviction must not substitute the default for the user's choice.
     click_selector("delegation-fold-0".into(), cx);
-    chat.update(cx, |view, _| {
+    chat.update(cx, |view, cx| {
         view.row_views.fill(None);
         view.recent_rows.clear();
+        cx.notify();
     });
     draw(cx);
     check(true, &chat, cx);
@@ -3383,7 +3384,10 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     dismissed.delegation.dismissed_at = Some("now".into());
     install_card(dismissed.clone(), &chat, cx);
     check(false, &chat, cx);
-    chat.update(cx, |view, _| view.row_views.fill(None));
+    chat.update(cx, |view, cx| {
+        view.row_views.fill(None);
+        cx.notify();
+    });
     draw(cx);
     check(false, &chat, cx);
 }

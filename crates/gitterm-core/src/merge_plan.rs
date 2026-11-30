@@ -527,12 +527,14 @@ pub fn load_plans(dir: &Path) -> HashMap<String, MergePlan> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let parsed = std::fs::read(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))
-            .and_then(|bytes| {
-                serde_json::from_slice::<MergePlan>(&bytes)
-                    .map_err(|error| format!("{} is not a merge plan: {error}", path.display()))
-            });
+        let parsed = crate::file_read_cache::read(&path, || {
+            std::fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<MergePlan>(&bytes)
+                        .map_err(|error| format!("{} is not a merge plan: {error}", path.display()))
+                })
+        });
         match parsed {
             Ok(plan) if !plan.root_chat_id.is_empty() => {
                 plans.insert(plan.root_chat_id.clone(), plan);

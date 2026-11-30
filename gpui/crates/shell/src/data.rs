@@ -1963,3 +1963,15 @@ pub(crate) fn scan_work_documents(
 #[cfg(test)]
 #[path = "refresh_churn_tests.rs"]
 mod refresh_churn_tests;
+
+/// Shared parsed document for GPUI's read-only projections; no scope means a
+/// normal read, so existing import/admission behavior is unchanged.
+pub(crate) fn read_workspaces(
+    path: &std::path::Path,
+) -> anyhow::Result<gitterm_core::workspace_config::WorkspacesFile> {
+    use anyhow::Context as _;
+    gitterm_core::file_read_cache::read(path, || {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    })
+}

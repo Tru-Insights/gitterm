@@ -182,9 +182,12 @@ pub struct ChatView {
     pub(crate) review: review_ui::ReviewComposer,
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
+    roster_clocks: HashMap<String, Entity<roster::Clock>>,
+    transcript_surface: Entity<TranscriptSurface>,
     external_runs: std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
     roster_hidden: HashSet<String>,
     activity_tick: Option<Task<()>>,
+    timed_cards: Vec<(usize, String)>,
     /// Raw fixture ingress only; live projection is always supplied by the owner.
     fixture_composer: gitterm_core::chat::state::State,
     /// The live state seen before the session was ready, so a pre-start pick can
@@ -248,6 +251,8 @@ impl gpui::EventEmitter<crate::interactions::TranscriptAction> for ChatView {}
 
 impl ChatView {
     pub fn new(records: Vec<Record>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let owner = cx.weak_entity();
+        let transcript_surface = cx.new(|_| TranscriptSurface(owner));
         let model = ChatModel::from_records(&records);
         let scroller = cx.new(|cx| MessageScrollerState::new(model.rows.len(), cx));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat"));
@@ -288,6 +293,9 @@ impl ChatView {
                 this.new_messages = false;
             }
             cx.notify();
+        }));
+        subscriptions.push(cx.observe_self(|view, cx| {
+            view.transcript_surface.update(cx, |_, cx| cx.notify());
         }));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -346,9 +354,12 @@ impl ChatView {
             review: review_ui::ReviewComposer::new(window, cx),
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
+            roster_clocks: HashMap::new(),
+            transcript_surface,
             external_runs: Default::default(),
             roster_hidden: HashSet::new(),
             activity_tick: None,
+            timed_cards: Vec::new(),
             fixture_composer,
             shadow: None,
             checkout_source: None,
@@ -566,7 +577,23 @@ impl ChatView {
         cx.notify();
     }
 
+    fn sync_card_clocks(&mut self) {
+        let now = crate::composer::now_ms();
+        self.timed_cards = self
+            .model
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let card = row.delegation.as_ref()?;
+                let text = card.state_text(now);
+                (card.state_class() == "running").then_some((index, text))
+            })
+            .collect();
+    }
+
     fn sync_activity_tick(&mut self, cx: &mut Context<Self>) {
+        self.sync_card_clocks();
         let live = self.composer_state.streaming
             || self
                 .roster
@@ -580,11 +607,41 @@ impl ChatView {
                     cx.background_executor()
                         .timer(Duration::from_millis(500))
                         .await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    if this
+                        .update(cx, |view, cx| {
+                            view.tick_activity(crate::composer::now_ms(), cx);
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             }));
+        }
+    }
+
+    fn tick_activity(&mut self, now: u64, cx: &mut Context<Self>) {
+        // One batch coalesces rows into one window frame on the existing phase.
+        for clock in self.roster_clocks.values() {
+            clock.update(cx, |clock, cx| clock.tick(now, cx));
+        }
+        let mut card_changed = false;
+        for (index, previous) in &mut self.timed_cards {
+            if let Some(card) = self
+                .model
+                .rows
+                .get(*index)
+                .and_then(|row| row.delegation.as_ref())
+            {
+                let text = card.state_text(now);
+                if text != *previous {
+                    *previous = text;
+                    card_changed = true;
+                }
+            }
+        }
+        if self.composer_state.streaming || card_changed {
+            cx.notify();
         }
     }
 
@@ -1265,6 +1322,7 @@ impl ChatView {
             }
             None => {}
         }
+        self.sync_card_clocks();
         let mut requests_changed = false;
         for row in &mut self.model.rows {
             if let Some(request) = &mut row.request
@@ -1792,6 +1850,7 @@ impl ChatView {
         changed: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.sync_card_clocks();
         self.derived.invalidate();
         self.row_views.resize(self.model.rows.len(), None);
         // Iced opens a live thinking block (a replayed one starts closed)...
@@ -1896,7 +1955,6 @@ impl Render for ChatView {
             });
         }
         let send_blocked = self.send_blocked(window, cx);
-        let copy_owner = cx.entity().downgrade();
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let mut context = String::from("NativeChat");
         if self.review.open {
@@ -2083,39 +2141,18 @@ impl Render for ChatView {
             .when(self.find_open, |view| view.child(self.find_bar(cx)))
             .child(
                 div()
-                    .debug_selector(|| "chat-transcript".into())
-                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .bg(rgb(palette.alt))
-                    .rounded(px(8.))
-                    .child(self.messages(cx))
-                    .context_menu(move |menu, window, cx| {
-                        Self::selection_menu(copy_owner.clone(), menu, window, cx)
-                    })
-                    // Iced's `#jump`: a small button over the transcript's
-                    // bottom-right corner; the transcript keeps its height.
-                    .when(!self.scroller.read(cx).is_following_tail(), |view| {
-                        view.child(
-                            Button::new("new-messages")
-                                .absolute()
-                                .right(px(18.))
-                                .bottom(px(12.))
-                                .h_auto()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(12.))
-                                .line_height(gpui::relative(1.2))
-                                // Button's own label is a fixed `text_sm`; Iced's is 12/14.
-                                .accessibility_label("↓ Latest")
-                                .child(
-                                    div()
-                                        .text_size(px(self.appearance.size(12.)))
-                                        .child("↓ Latest"),
-                                )
-                                .debug_selector(|| "chat-latest".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.jump(cx))),
-                        )
+                    .w_full()
+                    .child(if self.timed_cards.is_empty() {
+                        self.transcript_surface
+                            .clone()
+                            .cached(StyleRefinement::default().size_full())
+                            .into_any_element()
+                    } else {
+                        // Running card headers contain a second elapsed display.
+                        // Preserve its paints until it has its own row boundary.
+                        self.transcript_surface.clone().into_any_element()
                     }),
             )
             .child(
@@ -2197,6 +2234,7 @@ impl Render for ChatView {
                         &self.roster_hidden,
                         crate::composer::now_ms(),
                         self.appearance,
+                        &mut self.roster_clocks,
                         cx,
                     )),
             );
@@ -3158,3 +3196,57 @@ mod polish_tests;
 mod row_tests;
 #[cfg(test)]
 mod tests;
+
+/// A stable layout boundary for the expensive transcript. Real ChatView
+/// changes invalidate it via observe_self; roster clock ticks do not.
+struct TranscriptSurface(gpui::WeakEntity<ChatView>);
+impl Render for TranscriptSurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |view, cx| view.render_transcript(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+impl ChatView {
+    fn render_transcript(&mut self, _: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        #[cfg(test)]
+        perf::TRANSCRIPTS.set(perf::TRANSCRIPTS.get() + 1);
+        let palette = self.appearance.palette();
+        let copy_owner = cx.entity().downgrade();
+        div()
+            .debug_selector(|| "chat-transcript".into())
+            .relative()
+            .size_full()
+            .bg(rgb(palette.alt))
+            .rounded(px(8.))
+            .child(self.messages(cx))
+            .context_menu(move |menu, window, cx| {
+                Self::selection_menu(copy_owner.clone(), menu, window, cx)
+            })
+            // Iced's `#jump`: a small button over the transcript's
+            // bottom-right corner; the transcript keeps its height.
+            .when(!self.scroller.read(cx).is_following_tail(), |view| {
+                view.child(
+                    Button::new("new-messages")
+                        .absolute()
+                        .right(px(18.))
+                        .bottom(px(12.))
+                        .h_auto()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(12.))
+                        .line_height(gpui::relative(1.2))
+                        // Button's own label is a fixed `text_sm`; Iced's is 12/14.
+                        .accessibility_label("↓ Latest")
+                        .child(
+                            div()
+                                .text_size(px(self.appearance.size(12.)))
+                                .child("↓ Latest"),
+                        )
+                        .debug_selector(|| "chat-latest".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.jump(cx))),
+                )
+            })
+            .into_any_element()
+    }
+}

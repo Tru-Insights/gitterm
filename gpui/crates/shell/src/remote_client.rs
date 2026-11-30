@@ -378,19 +378,16 @@ impl RemoteClient for AgentClient {
 /// saved in workspaces.json. A missing remote-agents.json is no remotes.
 pub fn read_remotes(config: &Path) -> Result<Vec<RemoteAgentConfig>> {
     let path = config.join(REMOTE_AGENTS_FILE);
-    let file = match std::fs::read(&path) {
-        Ok(bytes) => Some(
+    let file = gitterm_core::file_read_cache::read(&path, || match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(
             serde_json::from_slice::<RemoteAgentsFile>(&bytes)
                 .with_context(|| format!("parse {}", path.display()))?,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    })?;
     let workspaces = config.join("workspaces.json");
-    let saved: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
-        &std::fs::read(&workspaces).with_context(|| format!("read {}", workspaces.display()))?,
-    )
-    .with_context(|| format!("parse {}", workspaces.display()))?;
+    let saved = crate::data::read_workspaces(&workspaces)?;
     Ok(configured_remote_agents(file, &saved.remote_agents))
 }
 
