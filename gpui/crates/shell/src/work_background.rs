@@ -16,6 +16,9 @@ pub(crate) struct LiveWork {
     root: PathBuf,
     notes: Arc<Mutex<work_notes::WorkNotes>>,
     notes_serial: Arc<Mutex<()>>,
+    /// Held only while a notes commit or push runs: Iced's quit waits for
+    /// those, and skips only the periodic probe/status.
+    notes_writing: Arc<Mutex<()>>,
     writer: Option<Arc<work_notes::NotesWriter>>,
     issues: Arc<Mutex<Issues>>,
     focus_serial: Arc<Mutex<()>>,
@@ -62,6 +65,7 @@ impl LiveWork {
             notes: Arc::new(Mutex::new(notes)),
             writer,
             notes_serial: Default::default(),
+            notes_writing: Default::default(),
             issues: Arc::new(Mutex::new(Issues::load(root, chrono::Utc::now()))),
             focus_serial: Default::default(),
             focus_pending: Default::default(),
@@ -97,9 +101,12 @@ impl LiveWork {
     }
     fn finish(&self) -> anyhow::Result<()> {
         self.stopped.store(true, Ordering::SeqCst);
-        // Like Iced's periodic notes job, a probe/status/commit/push is not a
-        // desktop save. Notes are already on disk; don't wait for its network
-        // push before saving focus and the issue-title cache.
+        // Like Iced's quit: a periodic probe/status is not waited for, but a
+        // commit or push in flight is (stopping it midway can leave git locks).
+        let _writing = self
+            .notes_writing
+            .lock()
+            .map_err(|_| anyhow::anyhow!("work notes lock poisoned"))?;
         self.flush_focus().map_err(anyhow::Error::msg)?;
         self.issues
             .lock()
@@ -122,6 +129,8 @@ impl LiveWork {
             let Some((root, job)) = next else {
                 break;
             };
+            let periodic = matches!(job, work_notes::Job::Probe | work_notes::Job::Status);
+            let _writing = (!periodic).then(|| self.notes_writing.lock().unwrap());
             let result = work_notes::run(&root, job, self.writer.as_deref());
             self.notes.lock().unwrap().finish(result, clock());
         }
@@ -403,6 +412,28 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     #[test]
+    fn shutdown_waits_for_an_in_flight_notes_commit_like_iced() {
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("Work");
+        std::fs::create_dir(&notes).unwrap();
+        let work = with_notes(work_notes::WorkNotes::new(notes, false));
+        let writing = work.notes_writing.clone();
+        let (ready, running) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let _commit = writing.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        running.recv().unwrap();
+        let started = Instant::now();
+        work.finish().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "quit must wait for a commit/push in flight"
+        );
+        job.join().unwrap();
+    }
+    #[test]
     fn shutdown_saves_focus_and_dirty_titles_without_waiting_for_periodic_notes() {
         let root = tempfile::tempdir().unwrap();
         let notes = root.path().join("Work");
@@ -415,6 +446,7 @@ pub(crate) mod tests {
             root: root.path().into(),
             notes: Arc::new(Mutex::new(work_notes::WorkNotes::new(notes, false))),
             notes_serial: Default::default(),
+            notes_writing: Default::default(),
             writer: None,
             issues: Arc::new(Mutex::new(Issues {
                 cache: Some(cache.clone()),
@@ -525,6 +557,7 @@ esac
             notes: Arc::new(Mutex::new(notes)),
             writer: None,
             notes_serial: Default::default(),
+            notes_writing: Default::default(),
             issues: Default::default(),
             focus_serial: Default::default(),
             focus_pending: Default::default(),
@@ -586,6 +619,7 @@ esac
                         work_notes::NotesWriter::authorize(root.clone(), true).unwrap(),
                     )),
                     notes_serial: Default::default(),
+                    notes_writing: Default::default(),
                     issues: Default::default(),
                     focus_serial: Default::default(),
                     focus_pending: Default::default(),

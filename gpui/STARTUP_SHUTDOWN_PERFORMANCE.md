@@ -53,8 +53,9 @@ startup errors still release ownership. Timeout/error paths retain the marker.
 The Work-maintenance drain waited for `notes_serial`, held across periodic
 probe/status/commit/push work. A notes push can take 120 seconds; the old barrier
 could therefore spend its 15-second timeout on a periodic job Iced excludes
-from quit completion. Quit now stops new notes work without waiting for that
-job. Notes are already saved files. Focus writes and dirty issue-title saves
+from quit completion. Quit now stops new notes work without waiting for a
+periodic probe/status job, but still waits for a commit or push in flight, as
+Iced does (Iced marks only Probe/Status as periodic). Notes are already saved files. Focus writes and dirty issue-title saves
 still drain; a regression holds the notes mutex while verifying both saves and
 unchanged note bytes. Terminal I/O joins/child reaping, task-host writes and
 reapers, browser release, chat drains and desktop-store saves are retained.
