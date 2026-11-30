@@ -738,7 +738,7 @@ sys.stdin.read()
     assert_eq!(actual_args, iced_args);
 }
 
-fn facts_fixture_pane(
+pub(super) fn facts_fixture_pane(
     shutdown: Arc<RuntimeShutdown>,
     root: &Path,
     preview: &gitterm_core::preview::Preview,
@@ -854,6 +854,7 @@ fn chat_facts_f5_resolution_context_matches_iced(cx: &mut gpui::TestAppContext) 
     )
     .unwrap();
     // Both the initial catch-up slot and the next live slot use the same context.
+    pane.update(cx, |pane, _| pane.controller.chat_facts.request_catch_up());
     for event in events {
         pane.update(cx, |pane, cx| {
             let source = pane.controller.source.clone();
@@ -936,6 +937,7 @@ fn chat_facts_f6_pane_release_flushes_within_debounce(cx: &mut gpui::TestAppCont
     });
     pane.update(cx, |pane, _| {
         // Prime the collector's last flush, then add buffered observations.
+        pane.controller.chat_facts.request_catch_up();
         pane.controller
             .chat_facts
             .take_catch_up(std::time::Instant::now())
