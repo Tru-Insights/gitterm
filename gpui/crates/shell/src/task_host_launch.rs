@@ -70,6 +70,7 @@ const LAUNCHER_SET: [&str; 7] = [
 /// its terminal with [`TaskHostOwner::take_terminal`].
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalLaunched {
+    pub focus: bool,
     pub session_id: String,
     pub title: String,
     pub cwd: PathBuf,
@@ -82,6 +83,12 @@ pub(crate) struct TerminalLaunched {
     pub target: session::Target,
 }
 impl gpui::EventEmitter<TerminalLaunched> for TaskHostOwner {}
+
+/// Immediate UI launches select their tab; MCP and queue promotions stay behind it.
+pub(super) struct LaunchPresentation {
+    pub label: &'static str,
+    pub focus: bool,
+}
 
 /// A launched terminal's child exited; the shell marks its pane exited.
 #[derive(Clone, Debug)]
@@ -232,7 +239,14 @@ impl TaskHostOwner {
         let facts = self.launch_facts(&settings, cx);
         // Like Iced's try_launch_task_child, retain the UI's index through
         // command construction and queue admission. Names are MCP selectors.
-        match self.try_launch(&launch, preset_index, &settings, facts, label, cx)? {
+        match self.try_launch(
+            &launch,
+            preset_index,
+            &settings,
+            facts,
+            LaunchPresentation { label, focus: true },
+            cx,
+        )? {
             Started::Session(session) => Ok(session),
             Started::Queued(position) => Ok(serde_json::json!({
                 "task_id": task_id,
@@ -464,6 +478,7 @@ impl TaskHostOwner {
             .find(|session| session.task_session_id == session_id)
             .map_or("Terminal", |session| session.label.as_str());
         Ok(TerminalLaunched {
+            focus: true,
             title: format!("{label} · {}", task.title),
             session_id,
             cwd: folder,
@@ -494,7 +509,17 @@ impl TaskHostOwner {
             _ => unreachable!("launch effect"),
         };
         let cost_note = launch.user_model_choice.then_some(runs::COST_NOTE);
-        match self.try_launch(&launch, preset_idx, &settings, facts, label, cx)? {
+        match self.try_launch(
+            &launch,
+            preset_idx,
+            &settings,
+            facts,
+            LaunchPresentation {
+                label,
+                focus: false,
+            },
+            cx,
+        )? {
             Started::Session(mut session) => {
                 if let Some(note) = cost_note {
                     session["cost_note"] = serde_json::json!(note);
@@ -518,9 +543,10 @@ impl TaskHostOwner {
         preset_idx: Option<usize>,
         settings: &crate::workspace_config::IcedSettings,
         mut facts: TaskMutationFacts,
-        label: &'static str,
+        presentation: LaunchPresentation,
         cx: &mut Context<Self>,
     ) -> Result<Started, String> {
+        let LaunchPresentation { label, focus } = presentation;
         let task_id = launch.task_id.as_str();
         let task = self
             .host
@@ -872,6 +898,7 @@ impl TaskHostOwner {
             .and_then(|item| item.conversation.as_ref())
             .map(|conversation| conversation.session_id.clone());
         cx.emit(TerminalLaunched {
+            focus,
             session_id: session_id.clone(),
             title: format!("{child_label} · {}", task.title),
             cwd: worktree.clone(),
@@ -925,7 +952,17 @@ impl TaskHostOwner {
                 user_model_choice: entry.user_model_choice,
             };
             let facts = self.launch_facts(&settings, cx);
-            match self.try_launch(&launch, entry.preset_idx, &settings, facts, LABEL, cx) {
+            match self.try_launch(
+                &launch,
+                entry.preset_idx,
+                &settings,
+                facts,
+                LaunchPresentation {
+                    label: LABEL,
+                    focus: false,
+                },
+                cx,
+            ) {
                 Ok(_) => {}
                 Err(error) => {
                     eprintln!("[tasks] {}: queued launch failed: {error}", entry.task_id);
@@ -1362,6 +1399,7 @@ impl TaskHostOwner {
         self.host.issue_caller(&session_id);
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            focus: true,
             session_id,
             title: "Remote".into(),
             cwd,
@@ -1564,6 +1602,7 @@ impl TaskHostOwner {
         }
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            focus: true,
             session_id,
             title: task
                 .as_ref()

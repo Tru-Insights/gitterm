@@ -1005,7 +1005,7 @@ fn open_sessions_lists_panes_holding_the_task(cx: &mut TestAppContext) {
         "session_id": session,
         "label": label,
         "workspace": workspace,
-        "is_active": true,
+        "is_active": false,
     }]);
     wait_until(vcx, |cx| open_sessions_of(&launches, &task, cx) == expected);
     // The whole reply is core's task_control_value over that one session.
@@ -1020,7 +1020,7 @@ fn open_sessions_lists_panes_holding_the_task(cx: &mut TestAppContext) {
             session_id: Some(session.clone()),
             label,
             workspace,
-            is_active: true,
+            is_active: false,
         }];
     assert_eq!(
         got,
@@ -1075,6 +1075,11 @@ fn is_active_follows_the_active_pane(cx: &mut TestAppContext) {
             .as_array()
             .and_then(|sessions| sessions.first().map(|s| s["is_active"].clone()))
     };
+    wait_until(vcx, |cx| active(cx) == Some(serde_json::json!(false)));
+    let id = session_holding(&shell, &session, vcx).unwrap();
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.select_session_id(id, window, cx)
+    });
     wait_until(vcx, |cx| active(cx) == Some(serde_json::json!(true)));
     shell.update_in(vcx, |shell, window, cx| shell.new_terminal(window, cx));
     wait_until(vcx, |cx| active(cx) == Some(serde_json::json!(false)));
