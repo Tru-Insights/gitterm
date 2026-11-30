@@ -143,6 +143,20 @@ impl ChatAdapter {
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// Like Iced's configured composer chips, launch values update state only.
+    /// Applying saved settings at startup is not a user change in the transcript.
+    pub fn seed_launch_settings(&mut self, settings: &crate::composer::LaunchSettings) {
+        for event in [
+            HarnessEvent::ModelChanged(settings.model.clone()),
+            HarnessEvent::PermissionModeChanged(settings.permission_mode.clone()),
+            HarnessEvent::EffortChanged {
+                effort: settings.effort.clone(),
+                applied: None,
+            },
+        ] {
+            self.state.reduce(Intent::Event(AgentEvent::Harness(event)));
+        }
+    }
     pub fn configure_setting(
         &mut self,
         config: AgentBackendConfig,
@@ -691,7 +705,21 @@ impl ChatAdapter {
             }
             _ => {}
         }
-        let mut update = self.record(event, now_ms);
+        // Iced's AgentEvent handler records picker events only when the reducer
+        // reports settings_changed. Duplicate startup acknowledgements stay silent.
+        let picker_event = matches!(
+            &event,
+            AgentEvent::Harness(
+                HarnessEvent::ModelChanged(_)
+                    | HarnessEvent::PermissionModeChanged(_)
+                    | HarnessEvent::EffortChanged { .. }
+            )
+        );
+        let mut update = if !picker_event || effects.settings_changed.is_some() {
+            self.record(event, now_ms)
+        } else {
+            Update::default()
+        };
         update.event = Some(effects);
         update.receipts = receipts;
         Some(update)
