@@ -66,6 +66,71 @@ fn open_run(chat: &Entity<ChatView>, index: usize, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
+/// Iced's itemStarted/showInput (1937–1946) and itemInputDelta (2129–2135).
+#[gpui::test]
+fn iced_tool_input_is_visible_from_started_and_streamed_json(cx: &mut TestAppContext) {
+    let inputs = [
+        (
+            "AskUserQuestion",
+            serde_json::json!({"questions": [{"question": "Which check?", "options": [{"label": "Unit"}]}]}),
+        ),
+        ("Read", serde_json::json!({"file_path": "synthetic.rs"})),
+    ];
+    let (chat, cx) = setup(vec![], cx);
+    for (index, (name, input)) in inputs.into_iter().enumerate() {
+        let id = format!("synthetic-{index}");
+        chat.update(cx, |view, cx| {
+            view.append_event(
+                HarnessEvent::ItemStarted {
+                    id: id.clone(),
+                    kind: ItemKind::ToolCall {
+                        name: name.into(),
+                        input: input.clone(),
+                    },
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        let row = row_view(&chat, index, cx);
+        let check = |cx: &mut VisualTestContext, expected: &serde_json::Value| {
+            draw(cx);
+            let text = row.read_with(cx, |row, cx| {
+                row.text.read(cx).rendered_text().as_str().to_string()
+            });
+            assert_eq!(text.trim(), serde_json::to_string_pretty(expected).unwrap());
+            let pre = bounds(format!("tool-input-{index}"), cx).unwrap();
+            assert!(
+                pre.size.height > px(40.),
+                "{name} INPUT has no visible text: {pre:?}"
+            );
+            assert!(pre.size.height <= px(320.));
+        };
+        check(cx, &input);
+        let streamed = serde_json::json!({"synthetic": "streamed input"});
+        let raw = streamed.to_string();
+        for partial in [&raw[..5], &raw[5..]] {
+            chat.update(cx, |view, cx| {
+                view.append_event(
+                    HarnessEvent::ItemInputDelta {
+                        id: id.clone(),
+                        partial_json: partial.into(),
+                    },
+                    cx,
+                )
+            });
+            check(
+                cx,
+                if partial == &raw[..5] {
+                    &input
+                } else {
+                    &streamed
+                },
+            );
+        }
+    }
+}
+
 /// R01–R03, T03 badge: Iced shows a pending request only in the footer
 /// panel; the transcript keeps no request row, and the tool card says it waits.
 #[gpui::test]

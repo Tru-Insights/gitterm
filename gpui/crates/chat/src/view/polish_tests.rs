@@ -49,6 +49,132 @@ fn pixels(value: impl Into<f32>) -> f32 {
     value.into()
 }
 
+#[gpui::test]
+fn iced_replayed_pending_activity_omits_elapsed_until_a_live_turn(cx: &mut TestAppContext) {
+    let request = HarnessEvent::RuntimeRequest {
+        request_id: "synthetic-request".into(),
+        tool_use_id: "synthetic-tool".into(),
+        kind: RuntimeRequestKind::Permission {
+            tool_name: "Read".into(),
+            input: serde_json::json!({}),
+            suggestions: vec![],
+            decision_reason: None,
+        },
+    };
+    let turn = HarnessEvent::TurnStarted {
+        session_id: None,
+        model: None,
+    };
+    let (chat, cx) = setup(vec![harness(turn.clone()), harness(request.clone())], cx);
+    draw(cx);
+    chat.read_with(cx, |view, _| {
+        assert_eq!(
+            view.composer_state.status_at(u64::MAX),
+            "Waiting for approval: Read"
+        )
+    });
+    chat.update(cx, |view, cx| {
+        view.append_event(
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: serde_json::Value::Null,
+                cost_usd: None,
+                rate_limit: None,
+            },
+            cx,
+        );
+        view.append_event(turn, cx);
+        view.append_event(request, cx);
+    });
+    draw(cx);
+    chat.read_with(cx, |view, _| {
+        assert_eq!(
+            view.composer_state.status_at(0),
+            "Waiting for approval: Read 0.0s"
+        )
+    });
+}
+
+#[gpui::test]
+fn iced_send_dims_for_pending_requests_and_queues_mid_turn(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(
+        vec![harness(HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        })],
+        cx,
+    );
+    let sends = Rc::new(Cell::new(0));
+    let received = sends.clone();
+    chat.update_in(cx, |view, window, cx| {
+        view.set_intent_callback(
+            Rc::new(move |intent, _| {
+                if matches!(intent, ChatIntent::Send { .. }) {
+                    received.set(received.get() + 1);
+                }
+                Receipt::rejected("Synthetic receipt")
+            }),
+            cx,
+        );
+        view.set_read_only(None, cx);
+        view.composer.update(cx, |input, cx| {
+            input.set_value("synthetic draft", window, cx)
+        });
+    });
+    for (pending, opacity, expected) in [(true, 0.4, 0), (false, 1., 1)] {
+        chat.update(cx, |view, cx| {
+            view.append_event(
+                if pending {
+                    HarnessEvent::RuntimeRequest {
+                        request_id: "synthetic-request".into(),
+                        tool_use_id: "synthetic-tool".into(),
+                        kind: RuntimeRequestKind::Question {
+                            questions: serde_json::json!([]),
+                        },
+                    }
+                } else {
+                    HarnessEvent::RuntimeRequestResolved {
+                        request_id: "synthetic-request".into(),
+                    }
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        let bounds = cx.debug_bounds("composer-send").unwrap();
+        let color: gpui::Background = rgb(ChatAppearance::default().palette().accent)
+            .opacity(opacity)
+            .into();
+        assert!(
+            cx.update(
+                |window, _| window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == color
+                        && (quad.bounds.size.width.0 / window.scale_factor()
+                            - f32::from(bounds.size.width))
+                        .abs()
+                            < 1.)
+            ),
+            "Send fill must use opacity {opacity}"
+        );
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert_eq!(sends.get(), expected);
+        if pending {
+            chat.update_in(cx, |view, window, cx| {
+                view.composer
+                    .update(cx, |input, cx| input.focus(window, cx))
+            });
+            cx.simulate_input(" still editable");
+            draw(cx);
+            chat.read_with(cx, |view, cx| {
+                assert!(view.composer.read(cx).value().contains("still editable"))
+            });
+        }
+    }
+}
+
 /// X05: Iced's Cmd+C is the browser's own selection text, never trimmed.
 #[gpui::test]
 fn x05_plain_selection_keeps_surrounding_whitespace(cx: &mut TestAppContext) {

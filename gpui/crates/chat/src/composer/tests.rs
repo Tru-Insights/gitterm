@@ -3,6 +3,52 @@ use gitterm_core::chat::state::ConfirmedEffort;
 use serde_json::json;
 
 #[test]
+fn iced_pending_activity_uses_request_text_and_keeps_turn_elapsed() {
+    use gitterm_core::chat::{state::Intent, types::RuntimeRequestKind};
+    for (kind, label) in [
+        (
+            RuntimeRequestKind::Question {
+                questions: json!([]),
+            },
+            "Waiting for your answer",
+        ),
+        (
+            RuntimeRequestKind::Permission {
+                tool_name: "Read".into(),
+                input: json!({}),
+                suggestions: vec![],
+                decision_reason: None,
+            },
+            "Waiting for approval: Read",
+        ),
+    ] {
+        let mut state = State::default();
+        for event in [
+            AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }),
+            AgentEvent::Other(json!({"kind":"turn_timing", "start_ms":1000})),
+            AgentEvent::Harness(HarnessEvent::RuntimeRequest {
+                request_id: "synthetic-request".into(),
+                tool_use_id: "synthetic-tool".into(),
+                kind,
+            }),
+        ] {
+            state.reduce(Intent::Event(event.clone()));
+            state.reduce(Intent::Record {
+                event,
+                now_ms: None,
+            });
+        }
+        let mut view = ComposerState::default();
+        view.project(&state, None);
+        assert_eq!(view.status_at(7800), format!("{label} 6.8s"));
+        assert_eq!(view.status_at(62000), format!("{label} 1m 1s"));
+    }
+}
+
+#[test]
 fn acknowledged_auto_and_applied_effort_and_slash_catalog_are_projected() {
     let mut state = State::default();
     state.acknowledged.model = Some("confirmed-model".into());
