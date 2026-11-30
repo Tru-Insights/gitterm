@@ -225,7 +225,7 @@ impl TerminalView {
                 if this
                     .update(cx, |view: &mut Self, cx| {
                         view.poll_services(cx);
-                        if view.backend.needs_sync() {
+                        if view.backend.take_notification() {
                             cx.notify();
                         }
                     })

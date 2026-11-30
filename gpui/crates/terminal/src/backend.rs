@@ -514,6 +514,9 @@ impl Backend {
     pub fn needs_sync(&self) -> bool {
         self.events.is_dirty()
     }
+    pub(crate) fn take_notification(&self) -> bool {
+        self.events.take_notification()
+    }
     pub fn take_events(&self) -> crate::events::PendingEvents {
         self.events.take()
     }

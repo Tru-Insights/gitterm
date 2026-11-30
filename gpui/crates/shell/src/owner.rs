@@ -803,6 +803,7 @@ impl WorkspaceOwner {
     }
 
     pub fn dispatch(&mut self, intent: Intent, now: Instant, cx: &mut Context<Self>) {
+        let maintenance = matches!(&intent, Intent::Maintenance { .. });
         let changed_context = match &intent {
             Intent::ContextChanged { workspace, root } => self
                 .model
@@ -838,7 +839,23 @@ impl WorkspaceOwner {
                 | Intent::ContextChanged { .. }
                 | Intent::SelectSession { .. }
         );
-        for command in self.model.dispatch(intent, now) {
+        let commands = self.model.dispatch(intent, now);
+        // A maintenance tick that only schedules the next poll changes no
+        // visible state. Actual collections still publish their loading edge.
+        if maintenance
+            && commands.iter().all(|command| {
+                matches!(
+                    command,
+                    Command::Status {
+                        command: gitterm_core::status::StatusCommand::SchedulePoll { .. },
+                        ..
+                    }
+                )
+            })
+        {
+            return;
+        }
+        for command in commands {
             if let Command::Status { owner, command } = command
                 && let Some(executor) = &self.executor
             {

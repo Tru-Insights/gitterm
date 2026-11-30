@@ -3,6 +3,27 @@ use crate::test_support::{python, query_script, wait};
 use alacritty_terminal::vte::ansi::Processor;
 
 #[test]
+fn hidden_output_publication_preserves_snapshot_and_retries_contended_sync() {
+    let mut backend = Backend::new_deferred(BackendSettings::default());
+    let term = backend.term.clone();
+    let mut guard = term.lock_unfair();
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut *guard, b"Placeholder output");
+    backend.events.mark_dirty();
+    assert!(backend.take_notification());
+    assert!(!backend.take_notification());
+    assert_eq!(backend.renderable_content().cells[0].cell.c, ' ');
+    assert!(backend.needs_sync());
+    assert!(!backend.sync());
+    assert!(backend.take_notification(), "a contended paint must retry");
+    drop(guard);
+    assert!(backend.sync());
+    assert_eq!(backend.renderable_content().cells[0].cell.c, 'P');
+    assert!(!backend.needs_sync());
+    assert!(!backend.take_notification());
+}
+
+#[test]
 fn cpr_and_da_reach_waiting_child_without_foreground_pumping() {
     for (query, expected) in [
         (b"\x1b[3;5H\x1b[6n".as_slice(), b"\x1b[3;5R".as_slice()),
