@@ -332,3 +332,39 @@ fn measure_fixture_files(source: &std::path::Path) {
         );
     }
 }
+
+/// Review F1: the cached Work sidebar shows each repo's "N running". A chat
+/// starting or finishing a turn changes that without notifying the sidebar,
+/// so the Shell tells it, once per real change.
+#[gpui::test]
+fn cached_work_sidebar_is_told_when_running_chats_change(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h5_tests::fixture(cx);
+    for _ in 0..3 {
+        h2_tests::draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(20));
+    }
+    let sidebar = shell.read_with(cx, |shell, _| {
+        shell
+            .work_sidebars
+            .values()
+            .next()
+            .cloned()
+            .expect("a Work sidebar")
+    });
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&sidebar, move |_, _| count.set(count.get() + 1)));
+    // What the sidebar last showed differs from the owner's running chats.
+    shell.update(cx, |shell, cx| {
+        shell.work_running_seen = vec![(std::path::PathBuf::from("/placeholder/repo"), None)];
+        shell.sync_work_running(cx);
+    });
+    assert_eq!(
+        notifies.get(),
+        1,
+        "a running change reaches the cached sidebar"
+    );
+    shell.update(cx, |shell, cx| shell.sync_work_running(cx));
+    assert_eq!(notifies.get(), 1, "no change, no sidebar redraw");
+}

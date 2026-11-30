@@ -203,6 +203,8 @@ pub struct Shell {
     context_mru: Vec<Option<String>>,
     roster_subscriptions: HashMap<gpui::EntityId, (Subscription, Subscription)>,
     roster_observers: HashMap<WorkspaceId, Subscription>,
+    /// Running chats the cached Work sidebars last showed (their "N running").
+    work_running_seen: Vec<(std::path::PathBuf, Option<String>)>,
     roster_facts: Option<data::RosterFacts>,
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     session_picker: Option<Entity<session_picker::SessionPicker>>,
@@ -464,6 +466,7 @@ impl Shell {
                 }
             }
             this.refresh_saved_facts_if_catalog_changed(cx);
+            this.sync_work_running(cx);
             cx.notify();
         }));
         subscriptions.push(cx.subscribe_in(
@@ -655,6 +658,7 @@ impl Shell {
             context_mru: vec![None],
             roster_subscriptions: HashMap::new(),
             roster_observers: HashMap::new(),
+            work_running_seen: Vec::new(),
             roster_facts: None,
             read_cache: Default::default(),
             session_picker: None,
@@ -6632,6 +6636,19 @@ impl Shell {
         }
     }
 
+    /// The Work sidebar is a cached view: a chat starting or finishing a turn
+    /// changes its "N running" line without notifying it, so tell it here.
+    fn sync_work_running(&mut self, cx: &mut Context<Self>) {
+        let running = self.owner.read(cx).running_work_chats(cx);
+        if running == self.work_running_seen {
+            return;
+        }
+        self.work_running_seen = running;
+        for sidebar in self.work_sidebars.values() {
+            sidebar.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     fn ensure_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
@@ -6676,7 +6693,10 @@ impl Shell {
                         }
                     },
                 );
-                let activity = cx.observe(&view, |shell, _, cx| shell.sync_rosters(cx));
+                let activity = cx.observe(&view, |shell, _, cx| {
+                    shell.sync_rosters(cx);
+                    shell.sync_work_running(cx);
+                });
                 self.roster_subscriptions
                     .insert(view.entity_id(), (subscription, activity));
                 let rows = self.roster_for_view(w.workspace.id, &view, cx);
