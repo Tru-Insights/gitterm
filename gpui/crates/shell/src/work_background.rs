@@ -16,6 +16,9 @@ pub(crate) struct LiveWork {
     root: PathBuf,
     notes: Arc<Mutex<work_notes::WorkNotes>>,
     notes_serial: Arc<Mutex<()>>,
+    /// Held only while a notes commit or push runs: Iced's quit waits for
+    /// those, and skips only the periodic probe/status.
+    notes_writing: Arc<Mutex<()>>,
     writer: Option<Arc<work_notes::NotesWriter>>,
     issues: Arc<Mutex<Issues>>,
     focus_serial: Arc<Mutex<()>>,
@@ -62,6 +65,7 @@ impl LiveWork {
             notes: Arc::new(Mutex::new(notes)),
             writer,
             notes_serial: Default::default(),
+            notes_writing: Default::default(),
             issues: Arc::new(Mutex::new(Issues::load(root, chrono::Utc::now()))),
             focus_serial: Default::default(),
             focus_pending: Default::default(),
@@ -70,19 +74,7 @@ impl LiveWork {
         };
         let drain = this.clone();
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
-            barrier.register("work-maintenance", move || {
-                drain.stopped.store(true, Ordering::SeqCst);
-                let _notes = drain
-                    .notes_serial
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("work notes lock poisoned"))?;
-                drain.flush_focus().map_err(anyhow::Error::msg)?;
-                let _issues = drain
-                    .issues
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("issue titles lock poisoned"))?;
-                Ok(())
-            });
+            barrier.register("work-maintenance", move || drain.finish());
         }
         cx.set_global(this.clone());
         cx.spawn(async move |cx| {
@@ -107,6 +99,21 @@ impl LiveWork {
         })
         .detach();
     }
+    fn finish(&self) -> anyhow::Result<()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Like Iced's quit: a periodic probe/status is not waited for, but a
+        // commit or push in flight is (stopping it midway can leave git locks).
+        let _writing = self
+            .notes_writing
+            .lock()
+            .map_err(|_| anyhow::anyhow!("work notes lock poisoned"))?;
+        self.flush_focus().map_err(anyhow::Error::msg)?;
+        self.issues
+            .lock()
+            .map_err(|_| anyhow::anyhow!("issue titles lock poisoned"))?
+            .save_dirty(&self.root)
+            .map_err(anyhow::Error::msg)
+    }
     fn poll_notes(&self) {
         self.poll_notes_with_clock(Instant::now);
     }
@@ -122,6 +129,8 @@ impl LiveWork {
             let Some((root, job)) = next else {
                 break;
             };
+            let periodic = matches!(job, work_notes::Job::Probe | work_notes::Job::Status);
+            let _writing = (!periodic).then(|| self.notes_writing.lock().unwrap());
             let result = work_notes::run(&root, job, self.writer.as_deref());
             self.notes.lock().unwrap().finish(result, clock());
         }
@@ -195,6 +204,16 @@ struct Issues {
     dirty: bool,
 }
 impl Issues {
+    fn save_dirty(&mut self, root: &Path) -> Result<(), String> {
+        if self.dirty {
+            self.cache
+                .as_ref()
+                .ok_or("dirty issue titles have no cache")?
+                .save(&issues::IssueTitlesFile::path_in(root))?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
     fn load(root: &Path, now: chrono::DateTime<chrono::Utc>) -> Self {
         let mut cache = issues::IssueTitlesFile::load(&issues::IssueTitlesFile::path_in(root));
         let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -392,6 +411,90 @@ impl crate::Shell {
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn shutdown_waits_for_an_in_flight_notes_commit_like_iced() {
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("Work");
+        std::fs::create_dir(&notes).unwrap();
+        let work = with_notes(work_notes::WorkNotes::new(notes, false));
+        let writing = work.notes_writing.clone();
+        let (ready, running) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let _commit = writing.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        running.recv().unwrap();
+        let started = Instant::now();
+        work.finish().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "quit must wait for a commit/push in flight"
+        );
+        job.join().unwrap();
+    }
+    #[test]
+    fn shutdown_saves_focus_and_dirty_titles_without_waiting_for_periodic_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("Work");
+        std::fs::create_dir(&notes).unwrap();
+        let note = notes.join("placeholder.md");
+        std::fs::write(&note, b"already saved note").unwrap();
+        let mut cache = issues::IssueTitlesFile::default();
+        cache.prefixes.insert("TEST".into(), "placeholder".into());
+        let work = LiveWork {
+            root: root.path().into(),
+            notes: Arc::new(Mutex::new(work_notes::WorkNotes::new(notes, false))),
+            notes_serial: Default::default(),
+            notes_writing: Default::default(),
+            writer: None,
+            issues: Arc::new(Mutex::new(Issues {
+                cache: Some(cache.clone()),
+                dirty: true,
+                ..Default::default()
+            })),
+            focus_serial: Default::default(),
+            focus_pending: Default::default(),
+            stopped: Default::default(),
+            wake: Default::default(),
+        };
+        let serial = work.notes_serial.clone();
+        let (ready, running) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let _in_flight = serial.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        running.recv().unwrap();
+        let started = Instant::now();
+        // The previous work-maintenance drain acquired this lock before saves.
+        drop(work.notes_serial.lock().unwrap());
+        eprintln!(
+            "previous periodic notes shutdown wait: {:?}",
+            started.elapsed()
+        );
+        job.join().unwrap();
+        // A periodic push can hold this mutex for its whole network timeout.
+        let in_flight = work.notes_serial.lock().unwrap();
+        let folder = PathBuf::from("/placeholder/work");
+        work.queue_focus(folder.clone(), Focus::AllRecent);
+        let started = Instant::now();
+        work.finish().unwrap();
+        eprintln!(
+            "shutdown without periodic notes wait: {:?}",
+            started.elapsed()
+        );
+        assert!(work.stopped.load(Ordering::SeqCst));
+        assert_eq!(load_focus(root.path(), &folder), Focus::AllRecent);
+        assert_eq!(
+            issues::IssueTitlesFile::load(&issues::IssueTitlesFile::path_in(root.path())),
+            cache
+        );
+        assert!(!work.issues.lock().unwrap().dirty);
+        assert_eq!(std::fs::read(note).unwrap(), b"already saved note");
+        drop(in_flight);
+    }
+
     fn script(path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -454,6 +557,7 @@ esac
             notes: Arc::new(Mutex::new(notes)),
             writer: None,
             notes_serial: Default::default(),
+            notes_writing: Default::default(),
             issues: Default::default(),
             focus_serial: Default::default(),
             focus_pending: Default::default(),
@@ -515,6 +619,7 @@ esac
                         work_notes::NotesWriter::authorize(root.clone(), true).unwrap(),
                     )),
                     notes_serial: Default::default(),
+                    notes_writing: Default::default(),
                     issues: Default::default(),
                     focus_serial: Default::default(),
                     focus_pending: Default::default(),

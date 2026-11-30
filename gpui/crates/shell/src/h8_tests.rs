@@ -486,7 +486,9 @@ fn attention_without_session_attention_cycles_tasks_in_store_order(cx: &mut Test
 }
 
 #[gpui::test]
-fn collapsed_work_sidebar_still_loads_switcher_and_roster_facts(cx: &mut TestAppContext) {
+fn collapsed_work_sidebar_defers_scans_but_keeps_switcher_and_roster_facts(
+    cx: &mut TestAppContext,
+) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, true);
     cx.update(|_, cx| {
@@ -504,12 +506,31 @@ fn collapsed_work_sidebar_still_loads_switcher_and_roster_facts(cx: &mut TestApp
     draw(cx);
     cx.read(|cx| {
         let s = shell.read(cx);
-        assert!(s.work_sidebars.values().all(|v| v.read(cx).has_loaded()));
+        assert!(s.work_sidebars.values().all(|v| !v.read(cx).has_loaded()));
         assert_eq!(s.switcher_inputs(cx).tasks.len(), 3);
+        assert!(s.roster_facts.is_some());
     });
     key(cx, "cmd-t");
     assert!(cx.debug_bounds("task-switcher").is_some());
     key(cx, "escape");
+    shell.update(cx, |shell, cx| {
+        let active = shell.active_workspace(cx).unwrap();
+        let state = shell
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == active)
+            .unwrap();
+        state.store.regions.sidebar_collapsed = false;
+        state.store.regions.sidebar_mode = SidebarMode::Work;
+        cx.notify();
+    });
+    draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        let active = shell.active_workspace(cx).unwrap();
+        for (id, sidebar) in &shell.work_sidebars {
+            assert_eq!(sidebar.read(cx).has_loaded(), *id == active);
+        }
+    });
     assert_eq!(snapshot(&fixture.source), fixture.before);
 }
 

@@ -3071,35 +3071,32 @@ impl Shell {
                 .into_iter()
                 .chain(self.workspaces.iter().flat_map(|state| {
                     let root = self.data.terminal_cwd(state.workspace.id, cx);
-                    self.work_sidebars
-                        .get(&state.workspace.id)
-                        .map(|sidebar| {
-                            spine::task_rows(
-                                state.workspace.id,
-                                sidebar.read(cx).tasks().iter().filter(|task| {
-                                    if self.workspaces.iter().any(|state| {
-                                        state.sessions.iter().any(|session| {
-                                            self.session_task(session.id, cx).as_deref()
-                                                == Some(&task.task_id)
-                                                && self
-                                                    .session_attention(state, session.id, cx)
-                                                    .kind
-                                                    .is_some()
-                                        })
-                                    }) {
-                                        return false;
-                                    }
-                                    match &task.workspace.location {
-                                        gitterm_core::tasks::WorkspaceLocationIdentity::Local {
-                                            directory,
-                                        } => root.as_ref() == Some(directory),
-                                        _ => false,
-                                    }
-                                }),
-                                std::time::SystemTime::now(),
-                            )
-                        })
-                        .unwrap_or_default()
+                    spine::task_rows(
+                        state.workspace.id,
+                        self.workspace_tasks(state.workspace.id, cx)
+                            .into_iter()
+                            .filter(|task| {
+                                if self.workspaces.iter().any(|state| {
+                                    state.sessions.iter().any(|session| {
+                                        self.session_task(session.id, cx).as_deref()
+                                            == Some(&task.task_id)
+                                            && self
+                                                .session_attention(state, session.id, cx)
+                                                .kind
+                                                .is_some()
+                                    })
+                                }) {
+                                    return false;
+                                }
+                                match &task.workspace.location {
+                                    gitterm_core::tasks::WorkspaceLocationIdentity::Local {
+                                        directory,
+                                    } => root.as_ref() == Some(directory),
+                                    _ => false,
+                                }
+                            }),
+                        std::time::SystemTime::now(),
+                    )
                 }))
                 .collect(),
             frontmost: self
@@ -3162,17 +3159,7 @@ impl Shell {
                                 && s.title == gitterm_core::checkout_name::repo_name(Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir)))
                                 && state.and_then(|state| state.panes.get(&session_pane_id(s.id))).is_none_or(|pane| pane.read(cx).notification_chat_title.is_none()))
                     });
-                    let sidebar = state
-                        .and_then(|state| self.work_sidebars.get(&state.workspace.id))
-                        .map(|sidebar| sidebar.read(cx));
-                    let tasks = sidebar
-                        .map(|sidebar| sidebar.tasks())
-                        .or_else(|| {
-                            self.roster_facts
-                                .as_ref()
-                                .map(|facts| facts.tasks.as_slice())
-                        })
-                        .unwrap_or_default();
+                    let tasks = state.map(|state| self.workspace_tasks(state.workspace.id, cx)).unwrap_or_default();
                     let task = tab
                         .and_then(|tab| tab.task_id.as_ref())
                         .and_then(|id| tasks.iter().find(|task| &task.task_id == id));
@@ -3535,11 +3522,7 @@ impl Shell {
                 }),
             )
     }
-    fn workspace_slide(
-        &self,
-        background_work: Vec<(WorkspaceId, Entity<work_sidebar::WorkSidebar>)>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn workspace_slide(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("workspace-slide-host")
             .debug_selector(|| "workspace-slide-host".into())
@@ -3548,7 +3531,6 @@ impl Shell {
             .min_h_0()
             .child(workspace_navigation::WorkspaceSlide {
                 shell: cx.weak_entity(),
-                background_work,
                 panels: self
                     .workspaces
                     .iter()
@@ -5655,20 +5637,6 @@ impl Render for Shell {
                 .into_any_element();
         }
         let state = self.active(cx);
-        // Work loads on render. Bootstrap its read-only facts even when a
-        // restored workspace has Files/Git selected or its sidebar collapsed.
-        let background_work: Vec<_> = self
-            .work_sidebars
-            .iter()
-            .filter(|(id, sidebar)| {
-                self.owner.read(cx).iced_catalog().is_some()
-                    && !sidebar.read(cx).has_loaded()
-                    && (**id != state.workspace.id
-                        || state.store.regions.sidebar_collapsed
-                        || state.store.regions.sidebar_mode != SidebarMode::Work)
-            })
-            .map(|(id, sidebar)| (*id, sidebar.clone()))
-            .collect();
         let mut content = div()
             .flex_1()
             .min_w_0()
@@ -5726,7 +5694,7 @@ impl Render for Shell {
             .child(self.spine(cx))
             .child(
                 content
-                    .child(self.workspace_slide(background_work, cx))
+                    .child(self.workspace_slide(cx))
                     .child(self.bottom.clone())
                     .children(self.owner.read(cx).error.clone().map(|error| {
                         div()
@@ -5950,7 +5918,11 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
         title_tab.as_deref(),
     );
     let task_host = (!sample).then(|| task_host::HostConfig::production(preview.roots.clone()));
-    gpui_kit::application().run(move |cx| {
+    let platform = gpui_kit::platform::current_platform(false);
+    gpui::Application::with_platform(platform.clone()).run(move |cx| {
+        // Replace GPUI's native App::shutdown-only callback: AppKit termination
+        // does not return from run(), so cleanup after run() cannot own drains.
+        platform.on_quit(lifetime::native_quit_callback(cx));
         if let Some(desktop) = live_desktop {
             cx.set_global(workspace_config::LiveWorkspaces(desktop));
         }
@@ -6114,18 +6086,38 @@ impl Shell {
     fn task_records(&self, cx: &App) -> Vec<gitterm_core::tasks::TaskRecord> {
         let mut records = vec![];
         for w in &self.workspaces {
-            if let Some(sidebar) = self.work_sidebars.get(&w.workspace.id) {
-                for task in sidebar.read(cx).tasks() {
-                    if !records
-                        .iter()
-                        .any(|t: &gitterm_core::tasks::TaskRecord| t.task_id == task.task_id)
-                    {
-                        records.push(task.clone());
-                    }
+            for task in self.workspace_tasks(w.workspace.id, cx) {
+                if !records
+                    .iter()
+                    .any(|t: &gitterm_core::tasks::TaskRecord| t.task_id == task.task_id)
+                {
+                    records.push(task.clone());
                 }
             }
         }
         records
+    }
+
+    fn workspace_tasks<'a>(
+        &'a self,
+        workspace: WorkspaceId,
+        cx: &'a App,
+    ) -> Vec<&'a gitterm_core::tasks::TaskRecord> {
+        // Navigation and attention use the existing host/roster snapshot; a
+        // collapsed Work pane must not scan transcripts just to list tasks.
+        if let Some(facts) = &self.roster_facts
+            && let Some(members) = facts.workspace_tasks.get(&workspace.0)
+        {
+            return self
+                .roster_tasks(facts, cx)
+                .iter()
+                .filter(|task| members.contains(&task.task_id))
+                .collect();
+        }
+        self.work_sidebars
+            .get(&workspace)
+            .map(|sidebar| sidebar.read(cx).tasks().iter().collect())
+            .unwrap_or_default()
     }
 
     fn remember_context(&mut self, task: Option<String>) {
@@ -6136,8 +6128,7 @@ impl Shell {
     fn switcher_inputs(&self, cx: &App) -> task_switcher::Inputs {
         let active = self.active_workspace(cx);
         let tasks = active
-            .and_then(|id| self.work_sidebars.get(&id))
-            .map(|s| s.read(cx).tasks())
+            .map(|id| self.workspace_tasks(id, cx))
             .unwrap_or_default();
         task_switcher::Inputs {
             tasks: tasks.iter().filter_map(|task| {
@@ -6235,9 +6226,9 @@ impl Shell {
             .find(|w| {
                 w.on_bar()
                     && self
-                        .work_sidebars
-                        .get(&w.workspace.id)
-                        .is_some_and(|s| s.read(cx).tasks().iter().any(|t| t.task_id == task))
+                        .workspace_tasks(w.workspace.id, cx)
+                        .iter()
+                        .any(|t| t.task_id == task)
             })
             .map(|w| w.workspace.id);
         if let Some(workspace) = workspace {

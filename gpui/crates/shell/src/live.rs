@@ -147,6 +147,7 @@ fn admit_with_progress(
     backup_parent: &Path,
     progress: Option<&Arc<ActivationProgress>>,
 ) -> Result<Admission> {
+    let started = std::time::Instant::now();
     let checked = crate::lifetime::Lifetime::check_live(root)?;
     let root = checked.lock.root();
     let prefs = gitterm_core::state_lock::resolve_root(prefs)?;
@@ -160,8 +161,24 @@ fn admit_with_progress(
     gitterm_core::tasks::TaskStore::load(root.join("tasks.json"))?;
     let old = read_activation(&prefs)?;
     let old = old.filter(|a| a.root == root);
+    eprintln!("[live-startup] validate state: {:?}", started.elapsed());
+    let backup_started = std::time::Instant::now();
     let (backup, created) = if let Some(recorded) = old {
-        backup::verify(&recorded.backup, root).context("verify recorded Live backup")?;
+        let manifest =
+            backup::verify(&recorded.backup, root).context("verify recorded Live backup")?;
+        let bytes: u64 = manifest
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                backup::Kind::File { size, .. } => Some(size),
+                _ => None,
+            })
+            .sum();
+        eprintln!(
+            "[live-startup] verified backup: {} entries, {bytes} file bytes in {:?}",
+            manifest.entries.len(),
+            backup_started.elapsed()
+        );
         (recorded.backup, None)
     } else {
         if !backup_parent.exists() {
@@ -185,6 +202,10 @@ fn admit_with_progress(
             ControlFlow::Continue(())
         })
         .context("create verified Live backup")?;
+        eprintln!(
+            "[live-startup] create verified backup: {:?}",
+            backup_started.elapsed()
+        );
         (created.path().to_owned(), Some(created))
     };
     let activation = Activation {
@@ -195,6 +216,7 @@ fn admit_with_progress(
     finish_activation(progress, created, || {
         record(&prefs, &activation).context("record GPUI activation after verified backup")
     })?;
+    eprintln!("[live-startup] prepare: {:?}", started.elapsed());
     Ok(Admission {
         checked,
         store,
@@ -492,6 +514,76 @@ impl gpui::Render for ActivationMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "synthetic large-config timing; run explicitly with --ignored --nocapture"]
+    fn synthetic_large_config_prepare_and_shutdown_timing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("desktop");
+        let prefs = temp.path().join("gpui/live-activation.json");
+        let backups = temp.path().join("backups");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("workspaces.json"),
+            b"{\"active_workspace\":0,\"workspaces\":[]}",
+        )
+        .unwrap();
+        std::fs::write(root.join("settings.json"), b"{}").unwrap();
+        let mut tasks =
+            serde_json::to_value(gitterm_core::tasks::TaskStoreDocument::default()).unwrap();
+        tasks["placeholder"] = serde_json::Value::String("x".repeat(8 * 1024 * 1024));
+        std::fs::write(root.join("tasks.json"), serde_json::to_vec(&tasks).unwrap()).unwrap();
+        for directory in ["chat-meta", "delegations"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+            for id in 0..2048 {
+                std::fs::write(
+                    root.join(directory)
+                        .join(format!("placeholder-{id:04}.json")),
+                    "x".repeat(4096),
+                )
+                .unwrap();
+            }
+        }
+        let started = std::time::Instant::now();
+        let admission = admit(&root, &prefs, &backups).unwrap();
+        let first = started.elapsed();
+        let backup = admission.activation.backup.clone();
+        drop(admission);
+        let started = std::time::Instant::now();
+        let admission = admit(&root, &prefs, &backups).unwrap();
+        let repeated = started.elapsed();
+        let (lifetime, store, _, _) = admission.publish().unwrap();
+        let manifest = backup::verify(&backup, &root).unwrap();
+        let bytes: u64 = manifest
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                backup::Kind::File { size, .. } => Some(size),
+                _ => None,
+            })
+            .sum();
+        store
+            .edit_workspaces(|file| file.active_workspace = 7)
+            .wait()
+            .unwrap();
+        lifetime.barrier.register("desktop-store", move || {
+            store.drain().wait().map_err(anyhow::Error::msg)
+        });
+        let started = std::time::Instant::now();
+        lifetime.finish().unwrap();
+        let shutdown = started.elapsed();
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("workspaces.json")).unwrap()).unwrap();
+        assert_eq!(file["active_workspace"], 7);
+        assert!(!root.join(".gpui-shutdown-pending").exists());
+        eprintln!(
+            "TRU274 synthetic: {bytes} copied bytes, {} entries, {} manifest bytes; first prepare {first:?}, repeat prepare {repeated:?}, saved-state shutdown {shutdown:?}",
+            manifest.entries.len(),
+            std::fs::metadata(backup.join(backup::MANIFEST))
+                .unwrap()
+                .len()
+        );
+    }
+
     #[gpui::test]
     fn quit_during_backup_prompts_and_cancel_keeps_running(cx: &mut gpui::TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
