@@ -450,11 +450,11 @@ fn preview_remember_stays_disabled_at_card_boundary(cx: &mut TestAppContext) {
 }
 
 // Headless renderer: no app process, real configuration or runtime is opened.
-fn question_fixture<'a>(
+fn question_fixture(
     questions: serde_json::Value,
     intents: Rc<RefCell<Vec<ChatIntent>>>,
-    cx: &'a mut TestAppContext,
-) -> (Entity<CardView>, &'a mut gpui::VisualTestContext) {
+    cx: &mut TestAppContext,
+) -> (Entity<CardView>, &mut gpui::VisualTestContext) {
     cx.update(gpui_component::init);
     let (root, cx) = cx.add_window_view(move |window, cx| {
         let callback: IntentCallback = Rc::new(move |intent, _| {
