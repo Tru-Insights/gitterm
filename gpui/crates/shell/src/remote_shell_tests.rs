@@ -110,6 +110,21 @@ impl RemoteClient for FakeRemote {
             root_id: None,
         }])
     }
+    fn chat_preview(
+        &self,
+        remote: &RemoteAgentConfig,
+        path: &Path,
+        _: ChatBackend,
+    ) -> Result<gitterm_core::chats::ChatPreview, String> {
+        self.record(format!("chat_preview {} {}", remote.id, path.display()));
+        Ok(gitterm_core::chats::ChatPreview {
+            messages: vec![gitterm_core::chats::ChatPreviewMessage {
+                is_user: true,
+                text: "Remote fixture prompt".into(),
+            }],
+            ..Default::default()
+        })
+    }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         self.record(format!("list_sessions {} {}", host.name, host.ssh_target));
         RemoteSessionsSnapshot {

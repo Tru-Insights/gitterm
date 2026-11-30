@@ -222,6 +222,7 @@ pub struct Shell {
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
     chat_backfill_running: bool,
+    chat_backfill_note: Option<String>,
     overview_reads: find_sidebar::OverviewReads,
     work_state: Rc<RefCell<gitterm_core::work::state::State>>,
     saved_facts: workspace_bar::SavedFactsCache,
@@ -676,6 +677,7 @@ impl Shell {
             #[cfg(test)]
             find_home: None,
             chat_backfill_running: false,
+            chat_backfill_note: None,
             overview_reads: Default::default(),
             work_state: Default::default(),
             saved_facts: workspace_bar::SavedFactsCache::default(),
