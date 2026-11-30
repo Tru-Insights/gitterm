@@ -448,3 +448,197 @@ fn preview_remember_stays_disabled_at_card_boundary(cx: &mut TestAppContext) {
         });
     });
 }
+
+// Headless renderer: no app process, real configuration or runtime is opened.
+fn question_fixture(
+    questions: serde_json::Value,
+    intents: Rc<RefCell<Vec<ChatIntent>>>,
+    cx: &mut TestAppContext,
+) -> (Entity<CardView>, &mut gpui::VisualTestContext) {
+    cx.update(gpui_component::init);
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let callback: IntentCallback = Rc::new(move |intent, _| {
+            intents.borrow_mut().push(intent);
+            let mut receipt = Receipt::rejected("synthetic");
+            receipt.state = crate::adapter::ReceiptState::ChannelAccepted;
+            receipt
+        });
+        let card = cx.new(|cx| {
+            CardView::new(
+                row(RuntimeRequestKind::Question { questions }),
+                Some(callback),
+                false,
+                window,
+                cx,
+            )
+        });
+        gpui_component::Root::new(card, window, cx)
+    });
+    let card = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<CardView>().unwrap()
+    });
+    cx.simulate_resize(gpui::size(px(620.), px(600.)));
+    question_draw(cx);
+    (card, cx)
+}
+fn question_draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+}
+fn question_click(selector: &'static str, cx: &mut gpui::VisualTestContext) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    question_draw(cx);
+}
+fn question_actions_are_inline(cx: &mut gpui::VisualTestContext) {
+    let submit = cx.debug_bounds("question-submit").unwrap();
+    let dismiss = cx.debug_bounds("question-dismiss").unwrap();
+    assert_eq!(submit.top(), dismiss.top());
+    assert_eq!(dismiss.left() - submit.right(), px(6.));
+    assert!(submit.size.width < px(150.));
+}
+fn question_is_sending(cx: &mut gpui::VisualTestContext) {
+    assert!(cx.debug_bounds("question-head").is_some());
+    assert!(cx.debug_bounds("question-sending").is_some());
+    assert!(cx.debug_bounds("question-actions").is_none());
+    assert!(cx.debug_bounds("question-options-0").is_none());
+}
+
+#[gpui::test]
+fn single_question_has_inline_chip_options_actions_and_sending_state(cx: &mut TestAppContext) {
+    let intents = Rc::new(RefCell::new(vec![]));
+    let (_, cx) = question_fixture(
+        json!([{"header":"Policy", "question":"Which policy?", "options":[{"label":"Fixed"}, {"label":"Backoff"}]}]),
+        intents.clone(),
+        cx,
+    );
+    question_actions_are_inline(cx);
+    let first = cx.debug_bounds("question-option-0-0").unwrap();
+    let second = cx.debug_bounds("question-option-0-1").unwrap();
+    let other = cx.debug_bounds("question-other-0").unwrap();
+    assert_eq!(first.top(), second.top());
+    assert_eq!(first.top(), other.top());
+    assert_eq!(second.left() - first.right(), px(6.));
+    let chip = cx.debug_bounds("question-chip-0").unwrap();
+    assert!(chip.size.height < first.size.height);
+    assert!(chip.bottom() <= first.top() - px(5.));
+    question_click("question-submit", cx); // disabled until one answer per question
+    assert!(intents.borrow().is_empty());
+    question_click("question-option-0-0", cx);
+    question_click("question-option-0-1", cx);
+    question_click("question-submit", cx);
+    assert_eq!(
+        *intents.borrow(),
+        vec![ChatIntent::AnswerQuestion {
+            request_id: "synthetic-request".into(),
+            answers: vec![QuestionAnswer {
+                question: "Which policy?".into(),
+                selected: vec!["Backoff".into()],
+                free_text: None
+            }]
+        }]
+    );
+    question_is_sending(cx);
+}
+
+#[gpui::test]
+fn multi_question_wraps_and_sends_options_in_payload_order_plus_other(cx: &mut TestAppContext) {
+    let intents = Rc::new(RefCell::new(vec![]));
+    let (_, cx) = question_fixture(
+        json!([{"question":"Which checks?", "multiSelect":true, "options":[{"label":"Unit"}, {"label":"Integration"}]}]),
+        intents.clone(),
+        cx,
+    );
+    question_actions_are_inline(cx);
+    question_click("question-option-0-1", cx);
+    question_click("question-option-0-0", cx);
+    question_click("question-other-0", cx);
+    cx.simulate_input(" Manual ");
+    question_draw(cx);
+    question_click("question-submit", cx);
+    assert_eq!(
+        *intents.borrow(),
+        vec![ChatIntent::AnswerQuestion {
+            request_id: "synthetic-request".into(),
+            answers: vec![QuestionAnswer {
+                question: "Which checks?".into(),
+                selected: vec!["Unit".into(), "Integration".into()],
+                free_text: Some("Manual".into())
+            }]
+        }]
+    );
+    question_is_sending(cx);
+}
+
+#[gpui::test]
+fn other_focus_enter_escape_and_submit_match_iced(cx: &mut TestAppContext) {
+    let intents = Rc::new(RefCell::new(vec![]));
+    let (card, cx) = question_fixture(
+        json!([{"question":"Which policy?", "options":[{"label":"Fixed"}]}]),
+        intents.clone(),
+        cx,
+    );
+    question_click("question-option-0-0", cx);
+    question_click("question-other-0", cx);
+    cx.simulate_input(" Custom policy "); // Other click must move keyboard focus here.
+    cx.simulate_keystrokes("enter escape");
+    question_draw(cx);
+    assert!(intents.borrow().is_empty()); // neither key answers/dismisses an input
+    card.read_with(cx, |card, cx| {
+        assert!(card.drafts[0].selected.is_empty());
+        assert_eq!(
+            card.drafts[0].other.read(cx).value().as_str(),
+            " Custom policy "
+        );
+    });
+    question_actions_are_inline(cx);
+    // shortcut: Iced's browser moves focus Other -> Submit on Tab and Enter
+    // activates it; GPUI has no Tab traversal between buttons (refactor issue
+    // 155). Submit is clicked here instead.
+    question_click("question-submit", cx);
+    assert_eq!(
+        *intents.borrow(),
+        vec![ChatIntent::AnswerQuestion {
+            request_id: "synthetic-request".into(),
+            answers: vec![QuestionAnswer {
+                question: "Which policy?".into(),
+                selected: vec![],
+                free_text: Some("Custom policy".into())
+            }]
+        }]
+    );
+    question_is_sending(cx);
+}
+
+#[gpui::test]
+fn dismiss_has_same_sending_state_and_resolution_removes_question(cx: &mut TestAppContext) {
+    let intents = Rc::new(RefCell::new(vec![]));
+    let (card, cx) = question_fixture(
+        json!([{"question":"Which policy?", "options":[]}]),
+        intents.clone(),
+        cx,
+    );
+    question_actions_are_inline(cx);
+    question_click("question-dismiss", cx);
+    assert_eq!(
+        *intents.borrow(),
+        vec![ChatIntent::DismissQuestion {
+            request_id: "synthetic-request".into()
+        }]
+    );
+    question_is_sending(cx);
+    card.update(cx, |card, cx| {
+        let mut row = card.row.clone();
+        row.request.as_mut().unwrap().resolved = true;
+        card.sync(row, false, cx);
+    });
+    question_draw(cx);
+    assert!(cx.debug_bounds("question-head").is_none());
+    assert!(cx.debug_bounds("question-sending").is_none());
+    assert!(cx.debug_bounds("question-actions").is_none());
+}

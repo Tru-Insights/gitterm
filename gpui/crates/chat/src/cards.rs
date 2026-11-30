@@ -1,17 +1,19 @@
 use crate::{
     adapter::Receipt,
+    appearance::ChatAppearance,
     events::RuntimeRequestKind,
     intents::{ChatIntent, PermissionDecision, Question, QuestionAnswer},
     model::Row,
     view::IntentCallback,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div, px,
+    Styled, Subscription, Window, div, px, relative, rgb,
 };
 use gpui_component::{
-    Disableable, Selectable, Sizable,
-    button::Button,
+    Disableable, Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
 
@@ -27,6 +29,8 @@ pub(crate) struct CardView {
     callback: Option<IntentCallback>,
     read_only: bool,
     pub(super) preview: bool,
+    pub(super) appearance: ChatAppearance,
+    pub(super) pending_count: usize,
     questions: Result<Vec<Question>, String>,
     drafts: Vec<AnswerDraft>,
     deny_reason: Entity<InputState>,
@@ -81,6 +85,8 @@ impl CardView {
         Self {
             deny_reason,
             preview: false,
+            appearance: ChatAppearance::default(),
+            pending_count: 1,
             row,
             callback,
             read_only,
@@ -269,6 +275,296 @@ impl CardView {
             );
         }
     }
+    // Iced's global button CSS and `.rq-options button.selected`.
+    fn question_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        primary: bool,
+        selected: bool,
+        cx: &gpui::App,
+    ) -> Button {
+        let palette = self.appearance.palette();
+        let bg = if primary {
+            rgb(palette.accent).into()
+        } else if selected {
+            gpui::Hsla {
+                a: 0.18,
+                ..rgb(palette.accent).into()
+            }
+        } else {
+            rgb(palette.block).into()
+        };
+        let fg = rgb(if primary { palette.base } else { palette.fg });
+        let hover = if primary {
+            rgb(0x97c6ff).into()
+        } else if selected {
+            bg
+        } else {
+            rgb(palette.border).into()
+        };
+        let border = rgb(if primary || selected {
+            palette.accent
+        } else {
+            palette.strong
+        });
+        Button::new(id)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(border.into())
+                    .foreground(fg.into())
+                    .hover(hover)
+                    .active(hover)
+                    .shadow(false),
+            )
+            .h_auto()
+            .max_w_full()
+            .px(px(14.))
+            .py(px(7.))
+            .line_height(relative(1.2))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .rounded(px(6.))
+            .cursor_pointer()
+    }
+
+    fn render_question(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let appearance = self.appearance;
+        let palette = appearance.palette();
+        let mut content = div()
+            .tab_group()
+            .flex()
+            .flex_col()
+            .text_size(px(appearance.font_size))
+            .text_color(rgb(palette.fg))
+            .line_height(relative(1.2));
+        if self.row.request.as_ref().unwrap().resolved || self.row.decision.is_some() {
+            return content.into_any_element(); // Iced removes the resolved panel.
+        }
+        if self.submitted.is_none() && !self.enabled() {
+            return content
+                .child(if self.row.scope.is_empty() {
+                    "Read-only chat"
+                } else {
+                    "Worker request · read-only"
+                })
+                .into_any_element();
+        }
+        let count = self.questions.as_ref().map_or(0, Vec::len);
+        content = content.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8.))
+                .mb(px(6.))
+                .debug_selector(|| "question-head".into())
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(if count == 1 {
+                            "Claude has a question".into()
+                        } else {
+                            format!("Claude has {count} questions")
+                        }),
+                )
+                .children((self.pending_count > 1).then(|| {
+                    div()
+                        .ml_auto()
+                        .text_color(rgb(palette.muted))
+                        .text_size(px(appearance.size(12.)))
+                        .child(format!("1 of {}", self.pending_count))
+                })),
+        );
+        if self.submitted.is_some() {
+            return content
+                .child(
+                    div()
+                        .debug_selector(|| "question-sending".into())
+                        .text_color(rgb(palette.muted))
+                        .text_size(px(appearance.size(12.)))
+                        .child("Sending answer…"),
+                )
+                .into_any_element();
+        }
+        match &self.questions {
+            Err(error) => content = content.child(error.clone()),
+            Ok(questions) => {
+                for (index, question) in questions.iter().enumerate() {
+                    let draft = &self.drafts[index];
+                    let mut head = div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .mb(px(5.))
+                        .debug_selector(move || format!("question-heading-{index}"));
+                    if !question.header.is_empty() {
+                        head = head.child(
+                            div()
+                                .debug_selector(move || format!("question-chip-{index}"))
+                                .text_size(px(appearance.size(10.)))
+                                .text_color(rgb(palette.base))
+                                .bg(rgb(palette.accent))
+                                .rounded(px(4.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .child(question.header.to_uppercase()),
+                        );
+                    }
+                    head = head.child(question.question.clone());
+                    if question.multi_select {
+                        head = head.child(
+                            div()
+                                .text_color(rgb(palette.muted))
+                                .text_size(px(appearance.size(11.)))
+                                .child("choose any"),
+                        );
+                    }
+                    let mut options = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .debug_selector(move || format!("question-options-{index}"));
+                    for (oi, option) in question.options.iter().enumerate() {
+                        let label = option.label.clone();
+                        let selected = draft.selected.contains(&label);
+                        options = options.child(
+                            self.question_button(
+                                ("option", index * 1000 + oi),
+                                false,
+                                selected,
+                                cx,
+                            )
+                            .debug_selector(move || format!("question-option-{index}-{oi}"))
+                            .accessibility_label(if option.description.is_empty() {
+                                label.clone()
+                            } else {
+                                format!("{label}: {}", option.description)
+                            })
+                            .toggled(selected)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(appearance.size(13.)))
+                                    .child(label.clone())
+                                    .children((!option.description.is_empty()).then(|| {
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("question-option-description-{index}-{oi}")
+                                            })
+                                            .w_full()
+                                            .text_size(px(appearance.size(11.)))
+                                            .text_color(rgb(palette.muted))
+                                            .child(option.description.clone())
+                                    })),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.choose(index, Some(label.clone()), cx),
+                            )),
+                        );
+                    }
+                    options = options.child(
+                        self.question_button(("other", index), false, draft.other_on, cx)
+                            .debug_selector(move || format!("question-other-{index}"))
+                            .accessibility_label("Other…")
+                            .toggled(draft.other_on)
+                            .child(div().text_size(px(appearance.size(13.))).child("Other…"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose(index, None, cx);
+                                if this.enabled() && this.drafts[index].other_on {
+                                    this.drafts[index]
+                                        .other
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                }
+                            })),
+                    );
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .mb(px(10.))
+                            .child(head)
+                            .child(options)
+                            .children(draft.other_on.then(|| {
+                                div()
+                                    .flex()
+                                    .mt(px(6.))
+                                    .debug_selector(move || format!("question-other-row-{index}"))
+                                    .child(
+                                        Input::new(&draft.other)
+                                            .appearance(false)
+                                            .h_auto()
+                                            .flex_1()
+                                            .min_w(px(160.))
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .bg(rgb(palette.alt))
+                                            .text_color(rgb(palette.fg))
+                                            .text_size(px(appearance.size(13.)))
+                                            .line_height(relative(1.2))
+                                            .border_1()
+                                            .border_color(rgb(palette.strong))
+                                            .rounded(px(6.)),
+                                    )
+                            })),
+                    );
+                }
+            }
+        }
+        let disabled = self.answers(cx).is_none();
+        content
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .debug_selector(|| "question-actions".into())
+                    .child(
+                        self.question_button("submit", true, false, cx)
+                            .debug_selector(|| "question-submit".into())
+                            .accessibility_label("Submit")
+                            .child(div().text_size(px(appearance.size(13.))).child("Submit"))
+                            .disabled(disabled)
+                            .when(disabled, |b| b.opacity(0.4))
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                    )
+                    .child(
+                        self.question_button("dismiss", false, false, cx)
+                            .debug_selector(|| "question-dismiss".into())
+                            .accessibility_label("Dismiss")
+                            .child(div().text_size(px(appearance.size(13.))).child("Dismiss"))
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                    ),
+            )
+            // Single-line Input propagates indentation actions rather than the
+            // root's Tab action; move focus as a browser text field does.
+            .on_action(
+                cx.listener(|_, _: &gpui_component::input::IndentInline, window, cx| {
+                    window.focus_next(cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|_, _: &gpui_component::input::OutdentInline, window, cx| {
+                    window.focus_prev(cx)
+                }),
+            )
+            // Iced does not submit the Other input on Enter or dismiss on Esc.
+            .on_action(
+                cx.listener(|_, _: &gpui_component::input::Enter, _, cx| cx.stop_propagation()),
+            )
+            .on_action(
+                cx.listener(|_, _: &gpui_component::input::Escape, _, cx| cx.stop_propagation()),
+            )
+            .into_any_element()
+    }
 }
 fn answer_label(intent: &ChatIntent) -> String {
     match intent {
@@ -351,6 +647,12 @@ fn describe_rule(value: &serde_json::Value) -> String {
 }
 impl Render for CardView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(
+            self.row.request.as_ref().unwrap().kind,
+            RuntimeRequestKind::Question { .. }
+        ) {
+            return self.render_question(cx);
+        }
         let mut content = div().flex().flex_col().gap(px(6.));
         if self.row.request.as_ref().expect("request").resolved {
             return content
@@ -454,93 +756,7 @@ impl Render for CardView {
                         .on_click(cx.listener(|this, _, _, cx| this.deny(cx))),
                 );
             }
-            RuntimeRequestKind::Question { .. } => {
-                match &self.questions {
-                    Err(error) => {
-                        content = content.child(error.clone());
-                    }
-                    Ok(questions) => {
-                        content = content.child(if questions.len() == 1 {
-                            "Claude has a question".into()
-                        } else {
-                            format!("Claude has {} questions", questions.len())
-                        });
-                        for (index, question) in questions.iter().enumerate() {
-                            let draft = &self.drafts[index];
-                            if !question.header.is_empty() {
-                                content = content.child(question.header.clone());
-                            }
-                            content = content.child(question.question.clone());
-                            if question.multi_select {
-                                content = content.child("choose any");
-                            }
-                            for (oi, option) in question.options.iter().enumerate() {
-                                let label = option.label.clone();
-                                content = content.child(
-                                    Button::new(("option", index * 1000 + oi))
-                                        .small()
-                                        .h_auto()
-                                        .min_h(px(24.))
-                                        .py(px(4.))
-                                        .debug_selector(move || format!("question-option-{index}-{oi}"))
-                                        .accessibility_label(if option.description.is_empty() {
-                                            label.clone()
-                                        } else {
-                                            format!("{label}: {}", option.description)
-                                        })
-                                        .child(div().flex().flex_col().w_full().items_start().whitespace_normal()
-                                            .child(label.clone())
-                                            .children((!option.description.is_empty()).then(|| div()
-                                                .debug_selector(move || format!("question-option-description-{index}-{oi}"))
-                                                .w_full()
-                                                .text_size(px(11.))
-                                                .line_height(px(16.))
-                                                .child(option.description.clone()))))
-                                        .selected(draft.selected.contains(&label))
-                                        .toggled(draft.selected.contains(&label))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.choose(index, Some(label.clone()), cx)
-                                        })),
-                                );
-                            }
-                            content = content.child(
-                                Button::new(("other", index))
-                                    .small()
-                                    .label("Other…")
-                                    .selected(draft.other_on)
-                                    .toggled(draft.other_on)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.choose(index, None, cx);
-                                        if this.enabled() && this.drafts[index].other_on {
-                                            this.drafts[index]
-                                                .other
-                                                .read(cx)
-                                                .focus_handle(cx)
-                                                .focus(window, cx);
-                                        }
-                                    })),
-                            );
-                            if draft.other_on {
-                                content = content.child(Input::new(&draft.other));
-                            }
-                        }
-                        let disabled = self.answers(cx).is_none();
-                        content = content.child(
-                            Button::new("submit")
-                                .small()
-                                .label("Submit")
-                                .disabled(disabled)
-                                .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-                        );
-                    }
-                }
-                content = content.child(
-                    Button::new("dismiss")
-                        .small()
-                        .label("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
-                );
-            }
+            RuntimeRequestKind::Question { .. } => unreachable!("rendered separately"),
         }
         content
             .on_action(

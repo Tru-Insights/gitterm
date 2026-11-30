@@ -4746,3 +4746,75 @@ fn live_outside_tool_codex_run_updates_one_card_and_roster_without_persistence(
         assert!(view.fixture_composer.conversation.is_empty());
     });
 }
+
+#[gpui::test]
+fn iced_question_tool_input_stays_and_only_pending_panel_disappears_on_resolution(
+    cx: &mut TestAppContext,
+) {
+    let questions = serde_json::json!([{"question":"Which check?", "options":[{"label":"Unit"}]}]);
+    let (chat, cx) = setup(
+        vec![
+            Record {
+                at_ms: None,
+                entry: Entry::Harness(HarnessEvent::ItemStarted {
+                    id: "synthetic-ask".into(),
+                    kind: ItemKind::ToolCall {
+                        name: "AskUserQuestion".into(),
+                        input: serde_json::json!({}),
+                    },
+                }),
+            },
+            Record {
+                at_ms: None,
+                entry: Entry::Harness(HarnessEvent::RuntimeRequest {
+                    request_id: "synthetic-request".into(),
+                    tool_use_id: "synthetic-ask".into(),
+                    kind: crate::events::RuntimeRequestKind::Question { questions },
+                }),
+            },
+        ],
+        cx,
+    );
+    let intents = Rc::new(std::cell::RefCell::new(vec![]));
+    let captured = intents.clone();
+    chat.update_in(cx, |view, _, cx| {
+        view.set_intent_callback(
+            Rc::new(move |intent, _| {
+                captured.borrow_mut().push(intent);
+                let mut receipt = Receipt::rejected("synthetic");
+                receipt.state = crate::adapter::ReceiptState::ChannelAccepted;
+                receipt
+            }),
+            cx,
+        );
+        view.set_read_only(None, cx);
+    });
+    draw(cx);
+    // Iced always appends the Input label/pre, even for {} (1925-1940).
+    assert_eq!(chat.read_with(cx, |view, _| view.model.rows[0].id), 0);
+    assert!(cx.debug_bounds("tool-input-0").is_some());
+    assert!(cx.debug_bounds("pending-request-panel").is_some());
+    chat.update_in(cx, |view, window, cx| {
+        assert!(view.send_blocked(window, cx))
+    });
+    let dismiss = cx.debug_bounds("question-dismiss").unwrap();
+    cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+    draw(cx);
+    assert!(matches!(
+        &intents.borrow()[0],
+        ChatIntent::DismissQuestion { .. }
+    ));
+    assert!(cx.debug_bounds("question-sending").is_some());
+    chat.update_in(cx, |view, _, cx| {
+        view.append_event(
+            HarnessEvent::RuntimeRequestResolved {
+                request_id: "synthetic-request".into(),
+            },
+            cx,
+        )
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("pending-request-panel").is_none());
+    assert!(cx.debug_bounds("question-sending").is_none());
+    assert!(cx.debug_bounds("tool-input-0").is_some());
+}
