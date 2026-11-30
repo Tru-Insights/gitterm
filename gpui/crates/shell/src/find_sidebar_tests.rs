@@ -137,8 +137,35 @@ fn rows_use_core_order_iced_repo_groups_and_labels() {
         ("Title first", "3h", "claude")
     );
     assert_eq!(rows[0].details, ["↳ Latest first"]);
+    assert_eq!(rows[0].matched_detail, None);
     assert_eq!(rows[0].branch.as_deref(), Some("main"));
     assert_eq!(rows[2].backend.label(), "codex");
+}
+
+#[test]
+fn matched_facts_line_uses_iced_accent_without_highlighting_other_details() {
+    let mut state = State::default();
+    let mut entry = chat("example", "/work", ChatBackend::Claude);
+    entry.facts = Some(gitterm_core::chat_facts::ChatFacts {
+        issue_keys: vec!["TRU-999".into()],
+        ..Default::default()
+    });
+    load(&mut state, None, vec![entry]);
+    state.reduce(Intent::SetFilter(Filter {
+        query: "tru-999".into(),
+        ..Default::default()
+    }));
+    let rows = chats(rows(
+        &state,
+        "tab",
+        &FindFacts::default(),
+        &Disclosures::default(),
+    ));
+    assert_eq!(
+        rows[0].details[rows[0].matched_detail.unwrap()],
+        "matched key TRU-999"
+    );
+    assert_eq!(rows[0].matched_detail, Some(1));
 }
 
 #[test]
@@ -498,6 +525,247 @@ fn native_query_filters_row_and_open_marker_emit_typed_outcomes(cx: &mut TestApp
                 id: ChatRef::local("first")
             }
         ]
+    );
+}
+
+#[gpui::test]
+fn live_find_typing_refinement_click_and_index_refresh(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h4_tests::fixture(cx);
+    let home = root.path().join("home");
+    let transcripts = home.join(".claude/projects/fixture");
+    let work = root.path().join("work");
+    for n in 0..160 {
+        std::fs::write(
+            transcripts.join(format!("placeholder-{n}.jsonl")),
+            serde_json::json!({
+                "type":"user", "cwd":work, "message":{"content":format!("Placeholder topic {n:03}")}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    cx.update(|_, cx| {
+        let services = gitterm_core::preview::service::ServiceContext::production(
+            &root.path().join("iced"),
+            "find-fixture",
+        )
+        .unwrap();
+        crate::chat::policy::install_live(services, cx).unwrap();
+    });
+    click("Find", cx);
+    draw_host(cx);
+    let loaded_at = shell.read_with(cx, |shell, _| {
+        let state = shell.find_state.borrow();
+        let index = state.index(&None).unwrap();
+        assert_eq!(index.entries.len(), 163);
+        index.loaded_at
+    });
+    click("Work", cx);
+    click("Find", cx);
+    draw_host(cx);
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.find_state.borrow().index(&None).unwrap().loaded_at,
+            loaded_at
+        );
+    });
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.find_views[&shell.find_owner(cx)].sidebar.clone()
+    });
+    sidebar.update_in(cx, |view, window, cx| {
+        view.query.update(cx, |input, cx| input.focus(window, cx))
+    });
+    cx.simulate_input("Placeholder topic 15");
+    draw_host(cx);
+    let assert_matches = |expected: usize, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let state = shell.find_state.borrow();
+            let expected_entries = gitterm_core::find::filter_chat_entries(
+                &state.index(&None).unwrap().entries,
+                state.filter().workspace_root.as_deref(),
+                state.filter().backend,
+                &state.filter().query.to_lowercase(),
+            );
+            assert_eq!(state.filtered_entries().len(), expected);
+            assert_eq!(expected_entries.len(), expected);
+        });
+        assert_eq!(cx.debug_bounds("find-chat-2").is_some(), expected > 0);
+        assert_eq!(cx.debug_bounds("find-chat-3").is_some(), expected > 1);
+    };
+    assert_matches(10, cx);
+    cx.simulate_input("7");
+    draw_host(cx);
+    assert_matches(1, cx);
+    click("find-chat-2", cx);
+    draw_host(cx);
+    shell.read_with(cx, |shell, cx| {
+        let state = shell.find_state.borrow();
+        let owner = shell.find_owner(cx);
+        assert_eq!(
+            state.selected(&owner).unwrap().chat,
+            ChatRef::local("placeholder-157")
+        );
+        assert_eq!(
+            state.preview(&owner).unwrap().messages[0].text,
+            "Placeholder topic 157"
+        );
+    });
+    click("find-chat-2", cx);
+    draw_host(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert!(
+            shell
+                .find_state
+                .borrow()
+                .selected(&shell.find_owner(cx))
+                .is_none()
+        )
+    });
+    // Repository file content is not an indexed field in Iced.
+    std::fs::write(work.join("search.txt"), "Only file content").unwrap();
+    sidebar.update_in(cx, |view, window, cx| {
+        view.query.update(cx, |input, cx| input.focus(window, cx))
+    });
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("Only file content");
+    draw_host(cx);
+    assert_matches(0, cx);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("New indexed title");
+    draw_host(cx);
+    assert_matches(0, cx);
+    std::fs::write(
+        transcripts.join("new-chat.jsonl"),
+        serde_json::json!({
+            "type":"user", "cwd":work, "message":{"content":"New indexed title"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.reduce_find(
+            Intent::LoadIndex {
+                machine: None,
+                now: Instant::now(),
+                force: true,
+            },
+            window,
+            cx,
+        )
+    });
+    draw_host(cx);
+    assert_matches(1, cx);
+    click("find-chat-2", cx);
+    draw_host(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell
+                .find_state
+                .borrow()
+                .selected(&shell.find_owner(cx))
+                .unwrap()
+                .chat,
+            ChatRef::local("new-chat")
+        )
+    });
+}
+
+#[gpui::test]
+fn find_inner_scopes_load_remote_indexes_and_remote_workspace_previews(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["remote_agents"] = serde_json::json!([{"id":"mini","name":"Mini","endpoint":"http://127.0.0.1:9","auth":{"type":"token","token_ref":"fixture"}}]);
+        file["workspaces"][1]["tabs"] = serde_json::json!([]);
+        file["workspaces"][1]["location"] = serde_json::json!({"kind":"remote_agent","remote_id":"mini","workspace_id":"fixture","root":"/home/fixture/code"});
+    });
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let fake = std::sync::Arc::new(crate::remote_shell_tests::FakeRemote::default());
+    shell.update(cx, |shell, _| {
+        shell.find_home = Some(home);
+        shell.set_remote_client(fake.clone());
+    });
+    click("Find", cx);
+    draw_host(cx);
+    shell.read_with(cx, |shell, cx| {
+        let state = shell.find_state.borrow();
+        assert!(
+            state.index(&Some("mini".into())).is_some(),
+            "inner scopes need remote counts before Everywhere opens"
+        );
+        let mut filter = state.filter().clone();
+        filter.query = "Remote fixture".into();
+        drop(state);
+        shell
+            .find_state
+            .borrow_mut()
+            .reduce(Intent::SetFilter(filter));
+        let hints = widen_suggestions(&shell.find_state.borrow(), &shell.find_facts(cx));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints[0].outcome,
+            FindOutcome::SetScope(ChatScope::Everywhere)
+        );
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.select_workspace_id(crate::WorkspaceId(2), window, cx)
+    });
+    // Kept-alive workspace panels share header selectors; open the active
+    // workspace via the same host action rather than a hidden header's bounds.
+    shell.update_in(cx, |shell, window, cx| shell.open_find_sidebar(window, cx));
+    draw_host(cx);
+    shell.read_with(cx, |shell, _| {
+        let state = shell.find_state.borrow();
+        assert_eq!(state.filter().machine.as_deref(), Some("mini"));
+        assert_eq!(
+            state.filter().workspace_root.as_deref(),
+            Some(Path::new("/home/fixture/code"))
+        );
+        assert_eq!(state.filtered_entries().len(), 1);
+    });
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.find_views[&shell.find_owner(cx)].sidebar.clone()
+    });
+    let clicked = Rc::new(RefCell::new(vec![]));
+    cx.update(|_, cx| {
+        let clicked = clicked.clone();
+        cx.subscribe(&sidebar, move |_, outcome: &FindOutcome, _| {
+            clicked.borrow_mut().push(outcome.clone())
+        })
+        .detach();
+    });
+    click("find-chat-2", cx);
+    draw_host(cx);
+    assert_eq!(
+        clicked.borrow().last(),
+        Some(&FindOutcome::Select {
+            id: ChatRef::new(Some("mini"), "remote-chat")
+        })
+    );
+    shell.read_with(cx, |shell, cx| {
+        let state = shell.find_state.borrow();
+        let owner = shell.find_owner(cx);
+        assert_eq!(
+            state
+                .selected(&owner)
+                .expect("remote row selects a preview")
+                .chat,
+            ChatRef::new(Some("mini"), "remote-chat")
+        );
+        assert_eq!(
+            state
+                .preview(&owner)
+                .unwrap_or_else(|| panic!("remote preview: {:?}", state.preview_error(&owner)))
+                .messages[0]
+                .text,
+            "Remote fixture prompt"
+        );
+    });
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call == "chat_preview mini /home/fixture/.claude/remote-chat.jsonl")
     );
 }
 
@@ -1824,6 +2092,25 @@ fn find_sidebar_live_index_control_emits_index(cx: &mut TestAppContext) {
     });
     click("find-backfill", cx);
     assert_eq!(*events.borrow(), [FindOutcome::IndexOlderChats]);
+    view.update_in(cx, |view, window, cx| {
+        let mut facts = view.facts.clone();
+        facts.indexing_older = true;
+        view.refresh(facts, window, cx);
+    });
+    click("find-backfill", cx);
+    assert_eq!(*events.borrow(), [FindOutcome::IndexOlderChats]);
+    view.update_in(cx, |view, window, cx| {
+        let mut facts = view.facts.clone();
+        facts.indexing_older = false;
+        facts.indexing_note = Some("Indexed placeholder chats".into());
+        view.refresh(facts, window, cx);
+    });
+    click("find-backfill", cx);
+    assert!(cx.debug_bounds("find-backfill-note").is_some());
+    assert_eq!(
+        *events.borrow(),
+        [FindOutcome::IndexOlderChats, FindOutcome::IndexOlderChats]
+    );
 }
 
 pub(crate) fn load_local_fixture(state: &mut State, id: &str, title: &str) {

@@ -199,6 +199,8 @@ pub struct FindFacts {
     pub relevance_available: bool,
     pub relevance_down: bool,
     pub local_files_openable: bool,
+    pub indexing_older: bool,
+    pub indexing_note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +250,7 @@ struct ChatRow {
     meta: Vec<String>,
     backend: ChatBackend,
     details: Vec<String>,
+    matched_detail: Option<usize>,
     selected: bool,
     child: bool,
     fold: Option<bool>,
@@ -289,6 +292,7 @@ fn chat_row(
     let id = ChatRef::new(machine.as_deref(), &entry.id);
     let open = facts.open(&id);
     let mut details = vec![];
+    let mut matched_detail = None;
     if let Some(latest) = &entry.latest {
         details.push(format!("↳ {latest}"));
     }
@@ -297,6 +301,7 @@ fn chat_row(
         .flatten()
         .and_then(|matched| matched.label())
     {
+        matched_detail = Some(details.len());
         details.push(label);
     }
     if let Some(facts) = &entry.facts {
@@ -340,6 +345,7 @@ fn chat_row(
         meta,
         backend: entry.backend,
         details,
+        matched_detail,
         selected: state.selected(owner).is_some_and(|s| s.chat == id),
         child,
         fold,
@@ -958,6 +964,7 @@ impl FindSidebar {
         let p = Palette::current(cx);
         let selector = id.clone();
         if id == "find-backfill" || id.starts_with("find-widen-") {
+            let disabled = id == "find-backfill" && self.facts.indexing_older;
             return row_button(id, cx)
                 .debug_selector({
                     let selector = selector.clone();
@@ -975,18 +982,20 @@ impl FindSidebar {
                         })
                         .child(control.label.clone()),
                 )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.emit(
-                        if matches!(control.outcome, FindOutcome::IndexOlderChats)
-                            && !crate::chat::policy::is_live(cx)
-                        {
-                            FindOutcome::Unavailable(control.label.clone())
-                        } else {
-                            control.outcome.clone()
-                        },
-                    );
-                }))
+                .when(!disabled, |row| {
+                    row.on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(
+                            if matches!(control.outcome, FindOutcome::IndexOlderChats)
+                                && !crate::chat::policy::is_live(cx)
+                            {
+                                FindOutcome::Unavailable(control.label.clone())
+                            } else {
+                                control.outcome.clone()
+                            },
+                        );
+                    }))
+                })
                 .into_any_element();
         }
         let backend = matches!(control.outcome, FindOutcome::SetBackend(_));
@@ -1340,7 +1349,11 @@ impl Render for FindSidebar {
                             div()
                                 .debug_selector(move || format!("find-detail-{i}-{line}"))
                                 .text_size(px(secondary))
-                                .text_color(rgb(p.subtext0))
+                                .text_color(rgb(if row.matched_detail == Some(line) {
+                                    p.blue
+                                } else {
+                                    p.subtext0
+                                }))
                                 .child(detail),
                         );
                     }
@@ -1392,15 +1405,31 @@ impl Render for FindSidebar {
                 .index(&None)
                 .is_some_and(|index| !index.entries.is_empty())
         {
-            list = list.child(self.control(
-                "find-backfill".into(),
-                Control {
-                    label: "Index older chats".into(),
-                    outcome: FindOutcome::IndexOlderChats,
-                },
-                false,
-                cx,
-            ));
+            list = list.child(
+                self.control(
+                    "find-backfill".into(),
+                    Control {
+                        label: if self.facts.indexing_older {
+                            "Indexing older chats…"
+                        } else {
+                            "Index older chats"
+                        }
+                        .into(),
+                        outcome: FindOutcome::IndexOlderChats,
+                    },
+                    false,
+                    cx,
+                ),
+            );
+            if let Some(note) = &self.facts.indexing_note {
+                list = list.child(
+                    div()
+                        .debug_selector(|| "find-backfill-note".into())
+                        .text_size(px(secondary))
+                        .text_color(rgb(p.muted))
+                        .child(note.clone()),
+                );
+            }
         }
         for (i, control) in widen_suggestions(&state, &self.facts)
             .into_iter()
@@ -3145,6 +3174,8 @@ impl crate::Shell {
             workspaces: self.owner.read(cx).iced_catalog().map(|catalog| catalog.workspaces.iter().chain(&catalog.closed).enumerate().filter(|(_, w)| w.remote_session.is_none() && w.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|(index,w)| WorkspaceFacts { id: index as u64 + 1, name: w.name.clone(), chats: w.chats.clone(), open: w.active }).collect()).unwrap_or_else(|| self.workspaces.iter().map(|w| WorkspaceFacts { id: w.workspace.id.0, name: w.workspace.name.clone(), chats: vec![], open: true }).collect()),
             relevance_available: ranking_key().is_some(),
             relevance_down: false,
+            indexing_older: self.chat_backfill_running,
+            indexing_note: self.chat_backfill_note.clone(),
             local_files_openable: self.active_agent_tab(cx),
         }
     }
@@ -3188,6 +3219,8 @@ impl crate::Shell {
             find_open: self.active(cx).store.regions.sidebar_mode == crate::SidebarMode::Find
                 && !self.active(cx).store.regions.sidebar_collapsed,
             saved: self.saved_facts_generation,
+            indexing_older: self.chat_backfill_running,
+            indexing_note: self.chat_backfill_note.clone(),
             tasks: crate::task_panel::host(cx)
                 .and_then(|h| h.store().as_ref())
                 .map(|s| s.revision()),
@@ -3212,9 +3245,22 @@ impl crate::Shell {
             return;
         }
         let mut filter = self.find_state.borrow().filter().clone();
-        let root = self.data.terminal_cwd(self.active(cx).workspace.id, cx);
-        if filter.machine.is_some() || filter.workspace_root != root {
-            filter.machine = None;
+        let machine = self.active_machine(cx);
+        let workspace = self.active(cx).workspace.id;
+        let root = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace)
+            .map(|saved| match &saved.location {
+                Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
+                    root,
+                    ..
+                }) => PathBuf::from(root),
+                _ => PathBuf::from(&saved.dir),
+            })
+            .or_else(|| self.data.terminal_cwd(workspace, cx));
+        if filter.machine != machine || filter.workspace_root != root {
+            filter.machine = machine;
             filter.workspace_root = root;
             self.reduce_find(Intent::SetFilter(filter), window, cx);
         }
@@ -3332,9 +3378,9 @@ impl crate::Shell {
                 window,
                 cx,
             );
-            if self.find_state.borrow().filter().scope == ChatScope::Everywhere {
-                self.load_remote_indexes(window, cx);
-            }
+            // Iced refreshes all machines even in the inner scopes, so the
+            // widening suggestions can count matches on other machines.
+            self.load_remote_indexes(window, cx);
         }
     }
 
@@ -3498,12 +3544,29 @@ impl crate::Shell {
                 }
                 Effect::LoadPreview(stamp) => {
                     let source = stamp.clone();
+                    let remote = source.chat.remote_id.as_ref().map(|id| {
+                        self.configured_remotes()
+                            .iter()
+                            .find(|r| &r.id == id)
+                            .cloned()
+                    });
+                    let client = self.remote.client.clone();
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = cx
                             .background_executor()
                             .spawn(async move {
-                                if source.chat.remote_id.is_some() {
-                                    return Err("Remote previews not available in preview".into());
+                                if let Some(remote) = remote {
+                                    let remote = remote.ok_or("This remote is no longer configured")?;
+                                    let tail = client.chat_preview(&remote, &source.path, source.backend)?;
+                                    let mut data = PreviewData::from(tail);
+                                    if source.backend == ChatBackend::Claude {
+                                        match client.chat_history(&remote, &source.chat.id) {
+                                            Ok(events) if !events.is_empty() => data.summary = Summary::from_digest(digest::digest(&events)),
+                                            Ok(_) => {},
+                                            Err(error) => eprintln!("[chats] remote summary for {} failed; using preview tail: {error}", source.chat.id),
+                                        }
+                                    }
+                                    return Ok(data);
                                 }
                                 load_preview_data(&source.path, source.backend)
                             })
@@ -3616,6 +3679,7 @@ impl crate::Shell {
         }
         if let FindOutcome::IndexOlderChats = outcome {
             self.index_older_chats(window, cx);
+            self.refresh_find(window, cx);
             return;
         }
         if let FindOutcome::GoToChatOwner { id } = outcome {
@@ -4185,6 +4249,8 @@ pub(crate) struct FactsKey {
     owner: String,
     find_open: bool,
     saved: u64,
+    indexing_older: bool,
+    indexing_note: Option<String>,
     tasks: Option<u64>,
     panes: Vec<PaneFactsKey>,
     workspaces: Vec<(u64, String, String, Option<std::path::PathBuf>)>,

@@ -88,6 +88,14 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
         Err("Remote chat history unavailable".into())
     }
+    fn chat_preview(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _path: &Path,
+        _backend: gitterm_core::chats::ChatBackend,
+    ) -> Result<gitterm_core::chats::ChatPreview, String> {
+        Err("Remote chat preview unavailable".into())
+    }
     fn running_chats(&self, _remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         Err("Remote running chats unavailable".into())
     }
@@ -350,6 +358,16 @@ impl RemoteClient for AgentClient {
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
         block_on(backend.list_chats())?.map_err(|error| error.to_string())
+    }
+    fn chat_preview(
+        &self,
+        remote: &RemoteAgentConfig,
+        path: &Path,
+        backend: gitterm_core::chats::ChatBackend,
+    ) -> Result<gitterm_core::chats::ChatPreview, String> {
+        let client = PreviewSourceHost::backend(remote.clone().into());
+        block_on(client.chat_preview(path.to_string_lossy().into_owned(), backend))?
+            .map_err(|error| error.to_string())
     }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         gitterm_core::remote::ssh_sessions::collect_remote_sessions(host)
