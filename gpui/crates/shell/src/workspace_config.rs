@@ -590,7 +590,8 @@ mod iced_tests {
         let sessions = crate::data::iced_sessions(&catalog.workspaces[1]);
         assert_eq!(sessions.len(), 2); // Owned chats are not extra open tabs.
         assert_eq!(catalog.workspaces[1].chats, ["chat-1", "chat-2"]);
-        assert_eq!(sessions[1].title, "chat-1");
+        // Unindexed conversations keep Iced's repo fallback, not their id (ST1).
+        assert_eq!(sessions[1].title, "api");
         assert_ne!(sessions[0].id, sessions[1].id);
         assert_eq!(snapshot(dir.path()), before);
     }
@@ -2180,5 +2181,195 @@ mod folder_parity_tests {
             std::fs::read(root.path().join("workspaces.json")).unwrap(),
             serde_json::to_vec_pretty(&expected).unwrap()
         );
+    }
+}
+
+pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
+    crate::task_host::chat_index_loaded(index, cx);
+    let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
+        return;
+    };
+    let owner = cx
+        .try_global::<crate::work_sidebar::IcedWorkSource>()
+        .map(|source| source.owner.clone());
+    let claims = owner
+        .as_ref()
+        .and_then(|owner| owner.upgrade())
+        .and_then(|owner| {
+            let catalog = owner.read(cx).iced_catalog()?;
+            Some(
+                catalog
+                    .claims
+                    .iter()
+                    .filter_map(|index| catalog.workspaces.get(*index))
+                    .map(|workspace| (workspace.name.clone(), workspace.dir.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_default();
+    let index = index.to_vec();
+    cx.spawn(async move |cx| {
+        let read = cx
+            .background_executor()
+            .spawn(async move { sync_index_repos(&desktop.0, &index, &claims) })
+            .await;
+        match read {
+            Ok(Some((root, file))) => {
+                if let Some(owner) = owner {
+                    _ = owner.update(cx, |owner, cx| {
+                        owner.apply_desktop_document(&root, file, cx)
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("[workspace] sync repos from chat index: {error}");
+            }
+        }
+    })
+    .detach();
+}
+
+fn sync_index_repos(
+    desktop: &gitterm_core::desktop_store::DesktopStore,
+    index: &[gitterm_core::chats::ChatIndexEntry],
+    claims: &[(String, String)],
+) -> Result<Option<(PathBuf, gitterm_core::workspace_config::WorkspacesFile)>, String> {
+    use gitterm_core::{desktop_store::LoadState, work::summary, workspace_repos as repos};
+    let root = desktop.root().to_path_buf();
+    let snapshot = desktop.snapshot().wait()?;
+    let LoadState::Valid(file) = snapshot.workspaces.loaded else {
+        return Err("Workspaces unavailable for repo discovery".into());
+    };
+    let tasks = gitterm_core::tasks::TaskStore::load(root.join("tasks.json"))
+        .map_err(|error| error.to_string())?;
+    let task_worktrees = tasks
+        .tasks()
+        .iter()
+        .filter_map(|task| task.worktree.path.clone())
+        .collect::<Vec<_>>();
+    let mut joins = Vec::new();
+    for workspace in file.workspaces.iter().filter(|workspace| {
+        workspace.active
+            && !workspace.is_legacy_remote()
+            && workspace_remote_id(workspace).is_none()
+            && gitterm_core::work::catalog::is_work(
+                &workspace.chats,
+                claims
+                    .iter()
+                    .any(|(name, dir)| *name == workspace.name && *dir == workspace.dir),
+            )
+    }) {
+        let work = if workspace.chats.is_empty() {
+            summary::work_chats(index, Path::new(&workspace.dir))
+        } else {
+            summary::chats_under(index, &workspace.chats)
+        };
+        let workers = work
+            .iter()
+            .filter_map(|entry| entry.facts.as_ref())
+            .flat_map(|facts| &facts.children)
+            .filter(|child| child.kind == gitterm_core::chat_facts::ChildKind::Worker)
+            .filter_map(|child| child.task_id.as_deref())
+            .filter_map(|id| tasks.tasks().iter().find(|task| task.task_id == id))
+            .filter(|task| {
+                task.repository
+                    .common_dir
+                    .file_name()
+                    .is_some_and(|name| name == ".git")
+            })
+            .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
+            .collect::<Vec<_>>();
+        let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
+        let dirs = repos::fold_worktrees(
+            repos::auto_repo_candidates(&work, &workers, &task_worktrees, &delegated)
+                .into_iter()
+                .filter(|dir| dir.is_dir()),
+        );
+        let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let listed = workspace
+            .repos
+            .iter()
+            .map(|dir| canonical(Path::new(dir)))
+            .collect::<Vec<_>>();
+        let removed = workspace
+            .repos_removed
+            .iter()
+            .map(|dir| canonical(Path::new(dir)))
+            .collect::<Vec<_>>();
+        let (_, joined) = repos::derive_repo_list(
+            &canonical(Path::new(&workspace.dir)),
+            &listed,
+            &dirs,
+            &[],
+            &removed,
+        );
+        if !joined.is_empty() {
+            joins.push((
+                gitterm_core::workspace_config::WorkspaceTarget::of(workspace),
+                joined,
+            ));
+        }
+    }
+    if joins.is_empty() {
+        return Ok(None);
+    }
+    let file = desktop
+        .try_edit_workspaces(move |file| {
+            for (target, dirs) in joins {
+                file.join_discovered_repos(&target, dirs)?;
+            }
+            Ok(())
+        })
+        .wait()?;
+    Ok(Some((root, file)))
+}
+
+#[cfg(test)]
+mod w6b_tests {
+    use super::*;
+    #[test]
+    fn w6b_bg121_index_load_joins_repos_without_opening_work() {
+        use gitterm_core::{
+            chat_facts::{ChatFacts, RepoTouch},
+            chats::{ChatBackend, ChatIndexEntry},
+        };
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&home).unwrap();
+        git2::Repository::init(&repo).unwrap();
+        std::fs::write(root.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","dir":home,"color":"blue","abbrev":"P","tabs":[],"chats":["placeholder-root"],"repos":[home]}]}).to_string()).unwrap();
+        let desktop = gitterm_core::desktop_store::DesktopStore::open(root.path()).unwrap();
+        let index = vec![ChatIndexEntry {
+            id: "placeholder-root".into(),
+            backend: ChatBackend::Claude,
+            path: "/placeholder/no-transcript.jsonl".into(),
+            cwd: home,
+            repo_root: None,
+            is_worktree: false,
+            branch: None,
+            title: "Placeholder".into(),
+            latest: None,
+            mtime: std::time::SystemTime::now(),
+            size: 0,
+            dead_cwd: false,
+            root_id: None,
+            facts: Some(ChatFacts {
+                repos_touched: vec![RepoTouch {
+                    extra: Default::default(),
+                    dir: repo.clone(),
+                    edits: 1,
+                }],
+                ..Default::default()
+            }),
+        }];
+        let (_, saved) = sync_index_repos(&desktop, &index, &[]).unwrap().unwrap();
+        assert!(
+            saved.workspaces[0]
+                .repos
+                .contains(&repo.to_string_lossy().to_string())
+        );
+        assert!(saved.workspaces[0].repos_added.is_empty());
     }
 }

@@ -86,6 +86,8 @@ pub mod tasks;
 mod terminal_setup;
 mod theme;
 pub mod usage;
+#[cfg(test)]
+mod w6b_tests;
 mod work_background;
 pub mod work_sidebar;
 pub mod workspace_bar;
@@ -150,6 +152,10 @@ pub struct Shell {
     bottom: Entity<bottom_panel::BottomPanel>,
     run_tabs: HashMap<String, bottom_panel::RunTab>,
     run_url_poll: Option<gpui::Task<()>>,
+    cwd_save: Option<gpui::Task<()>>,
+    rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
+    rail_worktrees_poll: Option<(std::path::PathBuf, Instant)>,
+    rail_worktrees_loading: bool,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
@@ -417,8 +423,35 @@ impl Shell {
             bottom.read(cx).input.height,
             cx,
         );
-        subscriptions
-            .push(cx.on_app_quit(|shell: &mut Self, cx| shell.save_remote_tabs_on_quit(cx)));
+        subscriptions.push(cx.on_app_quit(|shell: &mut Self, cx| {
+            for state in &shell.workspaces {
+                let bottom = bottom_pane_ids(state, cx);
+                for (id, pane) in &state.panes {
+                    let pane = pane.read(cx);
+                    if !matches!(pane.content, pane::PaneContent::Terminal(_)) {
+                        continue;
+                    }
+                    let Some(target) = &pane.session else {
+                        continue;
+                    };
+                    if target.task_id.is_some() {
+                        continue;
+                    }
+                    gitterm_core::shutdown::OwnedChild {
+                        kind: if bottom.contains(id) {
+                            format!("bottom terminal PTY {}", target.tab_id)
+                        } else {
+                            format!("terminal PTY tab {}", target.tab_id)
+                        },
+                        task_id: None,
+                        delegation_id: None,
+                        identity: None,
+                    }
+                    .log_if_running(|line| eprintln!("{line}"));
+                }
+            }
+            shell.save_remote_tabs_on_quit(cx)
+        }));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
             for workspace in &this.workspaces {
                 for pane in workspace.panes.values() {
@@ -449,18 +482,40 @@ impl Shell {
                 shell.usage_intent(intent.clone(), cx);
             },
         ));
-        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
-            if window.is_window_active()
-                && let Some(prs) = cx.try_global::<pr_live::LivePrs>()
-            {
-                prs.window_focused(Instant::now());
-            }
-        }));
+        let mut focus_history = FocusHistory::default();
+        if window.is_window_active() {
+            focus_history.focused(Instant::now());
+        }
+        subscriptions.push(
+            cx.observe_window_activation(window, move |shell, window, cx| {
+                if window.is_window_active() {
+                    let now = Instant::now();
+                    if focus_history.focused(now) {
+                        shell.owner.update(cx, |owner, cx| {
+                            owner.dispatch(workspace_status::Intent::Wake, now, cx)
+                        });
+                    }
+                }
+                if window.is_window_active()
+                    && let Some(prs) = cx.try_global::<pr_live::LivePrs>()
+                {
+                    prs.window_focused(Instant::now());
+                }
+            }),
+        );
         // A fixture task launch's terminal becomes a pane here (H5b B10b).
         if let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, event: &task_host::BrowserStopped, cx| {
+                    shell.browser.server_stopped(event.0.clone());
+                    cx.notify();
+                },
+            ));
+            subscriptions.push(cx.observe(&host, |shell, _, cx| shell.refresh_saved_facts(cx)));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
                     shell.refresh_saved_facts(cx)
@@ -473,7 +528,16 @@ impl Shell {
                     shell.adopt_task_terminal(host, launched, window, cx);
                 },
             ));
-            subscriptions.push(cx.observe(&host, |_, _, cx| {
+            subscriptions.push(cx.observe(&host, |shell, host, cx| {
+                if let Some(file) = host
+                    .read(cx)
+                    .chrome_plan_limits()
+                    .filter(|file| **file != shell.usage_input.plan_limits)
+                    .cloned()
+                {
+                    shell.usage_input.plan_limits = file;
+                    shell.sync_usage(cx);
+                }
                 if let Some(prs) = cx.try_global::<pr_live::LivePrs>() {
                     prs.request_worker_scan(cx);
                 }
@@ -533,6 +597,10 @@ impl Shell {
             bottom,
             run_tabs: HashMap::new(),
             run_url_poll: None,
+            cwd_save: None,
+            rail_worktrees: None,
+            rail_worktrees_poll: None,
+            rail_worktrees_loading: false,
             terminal_mirror: None,
             plans_open: false,
             plans_content,
@@ -622,8 +690,22 @@ impl Shell {
                 if shell
                     .update_in(cx, |shell, window, cx| {
                         shell.poll_chats_overview(window, cx);
+                        shell.poll_task_rail_worktrees(cx);
                         shell.auto_tell_pr_news(cx);
                         shell.poll_shown_issue_titles(cx);
+                        shell.sync_git_visibility(false, cx);
+                        if let Some(id) = shell.active_workspace(cx) {
+                            let state = shell.workspace(id);
+                            if state.store.regions.sidebar_mode == SidebarMode::Git
+                                && let Some(view) = state
+                                    .panes
+                                    .get(&format!("workspace-{}-git", state.workspace.layout_key))
+                                    .and_then(|pane| pane.read(cx).git.clone())
+                            {
+                                view.update(cx, |view, cx| view.poll_worktrees(Instant::now(), cx));
+                            }
+                        }
+                        shell.poll_work_overview(cx);
                     })
                     .is_err()
                 {
@@ -1000,11 +1082,11 @@ impl Shell {
             .iter()
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
             .is_some_and(|w| {
-                !w.store.regions.sidebar_collapsed
-                    && matches!(
-                        w.store.regions.sidebar_mode,
-                        SidebarMode::Files | SidebarMode::Git
-                    )
+                w.store.regions.sidebar_mode == SidebarMode::Git
+                    || self
+                        .selected_files
+                        .get(&w.workspace.id)
+                        .is_some_and(|file| file.changed.is_some())
             });
         let reviews: Vec<_> = self
             .workspaces
@@ -1017,6 +1099,26 @@ impl Shell {
                 )
             })
             .collect();
+        if let Some(log) = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .and_then(|h| h.0.read(cx).log_state())
+            .cloned()
+        {
+            let roots = self
+                .active_workspace(cx)
+                .and_then(|id| self.owner.read(cx).iced_workspace(id))
+                .map(|workspace| {
+                    gitterm_core::workspace_config::document_roots(std::path::Path::new(
+                        &workspace.dir,
+                    ))
+                });
+            if let Ok(mut dir) = log.plans_dir.write() {
+                *dir = roots.as_ref().map(|roots| roots.0.clone());
+            }
+            if let Ok(mut dir) = log.docs_dir.write() {
+                *dir = roots.map(|roots| roots.1);
+            }
+        }
         self.owner.update(cx, |owner, cx| {
             owner.set_git_visible(visible, enter, cx);
             for (workspace, visible) in reviews {
@@ -1133,11 +1235,7 @@ impl Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
-        if !self
-            .workspaces
-            .iter()
-            .any(|w| w.workspace.id == id && w.on_bar())
-        {
+        if !self.settle_active_park(id, window, cx) {
             return;
         }
         let changed = Some(id) != self.active_workspace(cx);
@@ -1754,6 +1852,11 @@ impl Shell {
                 cx,
             )
         });
+        if placement == DockPlacement::Bottom {
+            pane.update(cx, |pane, _| {
+                pane.browser_owner_label = Some(browser::bottom_label(&cwd))
+            });
+        }
         if let Some((_, tab)) = imported {
             pane.update(cx, |pane, _| pane.imported_tab = Some(tab));
         }
@@ -2556,6 +2659,7 @@ fn adopt_view(
         cx.notify();
     });
     pane.update(cx, |pane, cx| {
+        Pane::watch_terminal_input(&view, cx);
         pane.content = pane::PaneContent::Terminal(view);
         cx.notify();
     });
@@ -2763,6 +2867,9 @@ impl Shell {
             .iced_catalog()
             .map(Self::saved_facts_catalog_key);
         if key != self.saved_facts_catalog_key {
+            if cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
+                self.work_catalog_saved(cx);
+            }
             self.refresh_saved_facts(cx);
         }
     }
@@ -3027,6 +3134,9 @@ impl Shell {
                     // index resolves one, use Iced's ordinary folder fallback.
                     let untitled = tab.is_some_and(|tab| {
                         tab.chat_session_id.as_deref() == Some(s.title.as_str())
+                            || (tab.chat_session_id.is_some()
+                                && s.title == gitterm_core::checkout_name::repo_name(Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir)))
+                                && state.and_then(|state| state.panes.get(&session_pane_id(s.id))).is_none_or(|pane| pane.read(cx).notification_chat_title.is_none()))
                     });
                     let sidebar = state
                         .and_then(|state| self.work_sidebars.get(&state.workspace.id))
@@ -4061,6 +4171,7 @@ impl Shell {
                 cx.notify();
             }));
         pane.update(cx, |pane, cx| {
+            Pane::watch_terminal_input(&view, cx);
             pane.content = pane::PaneContent::Terminal(view);
             cx.notify();
         });
@@ -4853,9 +4964,7 @@ impl Shell {
             });
         }));
     }
-    /// Iced's Refresh reads the newest Codex rollout's limits. Iced then
-    /// saves them to its plan-limits file; this keeps the reading in memory
-    /// only (shortcut: lost on exit, until GPUI owns that file).
+    /// Both opening Usage and Refresh use the host's shared limits writer.
     fn request_codex_limits(&mut self, cx: &mut Context<Self>) {
         if self.codex_limits_task.is_some() {
             return;
@@ -4864,6 +4973,29 @@ impl Shell {
             return;
         };
         let root = gitterm_core::usage::UsageSources::under(&home).codex_sessions;
+        if let Some(host) = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .map(|h| h.0.clone())
+        {
+            let result = host.update(cx, |host, _| host.request_usage_codex_limits(root));
+            if let Some(result) = result {
+                self.codex_limits_task = Some(cx.spawn(async move |shell, cx| {
+                    let event = result
+                        .await
+                        .unwrap_or(gitterm_core::limits::PlanLimitsEvent::CodexRead(None));
+                    _ = shell.update(cx, |shell, cx| {
+                        shell.codex_limits_task = None;
+                        if let Some(file) =
+                            host.update(cx, |host, cx| host.finish_usage_codex_limits(event, cx))
+                        {
+                            shell.usage_input.plan_limits = file;
+                        }
+                        shell.sync_usage(cx);
+                    });
+                }));
+            }
+            return;
+        }
         self.codex_limits_task = Some(cx.spawn(async move |shell, cx| {
             let reading = cx
                 .background_executor()
@@ -4881,6 +5013,12 @@ impl Shell {
     fn sync_usage(&self, cx: &mut Context<Self>) {
         self.usage_page.update(cx, |page, cx| {
             let mut input = self.usage_input.clone();
+            if let Some(file) = cx
+                .try_global::<task_host::GpuiTaskHost>()
+                .and_then(|host| host.0.read(cx).chrome_plan_limits())
+            {
+                input.plan_limits = file.clone();
+            }
             input.now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -4916,6 +5054,7 @@ impl Shell {
         });
         if self.usage_open {
             self.refresh_usage_limits(cx);
+            self.request_codex_limits(cx);
             self.request_usage_scan(cx);
             self.focus.focus(window, cx);
         } else if let Some(focus) = self.usage_return_focus.take() {
@@ -5343,22 +5482,20 @@ impl Render for Shell {
             let state = self.active(cx);
             let active_tab = state
                 .active_session
-                .and_then(|id| state.panes.get(&session_pane_id(id)))
-                .and_then(|pane| pane.read(cx).task_folder(cx))
-                .and_then(|folder| {
-                    folder
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .or_else(|| {
-                    state
-                        .workspace
-                        .repositories
-                        .first()
-                        .and_then(|repo| std::path::Path::new(repo).file_name())
-                        .map(|name| name.to_string_lossy().into_owned())
+                .map(|_| self.data.status(state.workspace.id, cx).repository);
+            let machine = self
+                .owner
+                .read(cx)
+                .iced_workspace(state.workspace.id)
+                .and_then(workspace_config::workspace_remote_id)
+                .map(|id| {
+                    self.configured_remotes()
+                        .iter()
+                        .find(|remote| remote.id == id)
+                        .map(|remote| remote.name.clone())
+                        .unwrap_or(id)
                 });
-            window.set_window_title(&window_title(
+            let mut title = window_title(
                 if chat::policy::is_live(cx) {
                     "GitTerm V6 Development"
                 } else {
@@ -5366,7 +5503,9 @@ impl Render for Shell {
                 },
                 &state.workspace.name,
                 active_tab.as_deref(),
-            ));
+            );
+            title = title_with_machine(title, machine.as_deref());
+            window.set_window_title(&title);
         }
         for state in &self.workspaces {
             terminal_setup::sync_workspace_insets(state, cx);
@@ -5627,6 +5766,9 @@ fn load_local_workspaces(
 
 /// Bind before menus: native accelerators are derived from the installed keymap.
 fn install_app_menus(cx: &mut App) {
+    if cx.try_global::<lifetime::Shutdown>().is_some() {
+        lifetime::watch_signals(cx);
+    }
     cx.bind_keys(app_menus::key_bindings());
     cx.set_menus(app_menus::menus());
     cx.on_action(|_: &app_menus::Hide, cx| cx.hide());
@@ -5664,12 +5806,22 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                     workspace_config::IcedSettings::default()
                 }
                 gitterm_core::desktop_store::LoadState::Refused(error) => {
-                    anyhow::bail!("Live settings refused: {error}")
+                    eprintln!("Live settings refused (saves disabled): {error}");
+                    workspace_config::IcedSettings::default()
                 }
             };
             let live_desktop = desktop.clone();
+            let settings_refused = matches!(
+                snapshot.settings.loaded,
+                gitterm_core::desktop_store::LoadState::Refused(_)
+            );
             lifetime.barrier.register("desktop-store", move || {
-                desktop.drain().wait().map_err(anyhow::Error::msg)
+                if settings_refused {
+                    desktop.save_workspaces().wait()
+                } else {
+                    desktop.drain().wait()
+                }
+                .map_err(anyhow::Error::msg)
             });
             // UI layout remains GPUI-only; the durable V6 owner is DesktopStore.
             let roots = preview::roots_from_environment(false)?;
@@ -6076,6 +6228,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(host) = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .map(|h| h.0.clone())
+        {
+            host.update(cx, |host, cx| host.probe_task_delivery(task, cx));
+        }
         let mru = self.context_mru.clone();
         if self.active_workspace(cx) != Some(workspace) {
             self.select_workspace_id(workspace, window, cx);
@@ -7621,3 +7779,22 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../test_app.rs"]
 mod test_app;
+
+#[derive(Default)]
+struct FocusHistory(Option<Instant>);
+impl FocusHistory {
+    fn focused(&mut self, now: Instant) -> bool {
+        let wake = self.0.is_some_and(|last| {
+            now.saturating_duration_since(last) > std::time::Duration::from_secs(300)
+        });
+        self.0 = Some(now);
+        wake
+    }
+}
+
+fn title_with_machine(mut title: String, machine: Option<&str>) -> String {
+    if let Some(machine) = machine {
+        title.push_str(&format!(" @ {machine}"));
+    }
+    title
+}

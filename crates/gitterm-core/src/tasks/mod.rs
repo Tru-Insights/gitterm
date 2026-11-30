@@ -19,3 +19,6 @@ pub use validation::*;
 
 #[cfg(feature = "runtime")]
 pub use crate::task_worktree::validate_branch;
+
+#[cfg(all(feature = "runtime", not(test)))]
+pub(crate) use crate::atomic_file::replace_file_atomically;

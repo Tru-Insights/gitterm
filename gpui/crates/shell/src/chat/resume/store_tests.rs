@@ -391,3 +391,24 @@ fn live_unsent_save_is_not_reordered_after_close_by_a_blocked_shutdown_queue() {
             .all(|tab| tab["session_uid"] != "caller")
     );
 }
+
+#[test]
+fn tru274_w6a_bg20_confirmed_chat_keeps_its_other_workspace_owner() {
+    let (root, live, _) = fixture();
+    let path = root.path().join("workspaces.json");
+    let mut file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut other = file.workspaces[0].clone();
+    other.name = "Other placeholder".into();
+    other.dir = root.path().join("other").display().to_string();
+    other.tabs.clear();
+    other.chats = vec!["confirmed-id".into()];
+    file.workspaces.push(other);
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let store = DesktopStore::open(root.path()).unwrap();
+    live.persist(&store).unwrap();
+    let saved: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.workspaces[0].chats, ["earlier-id"]);
+    assert_eq!(saved.workspaces[1].chats, ["confirmed-id"]);
+}

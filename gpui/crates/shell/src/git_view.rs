@@ -45,6 +45,7 @@ pub(crate) struct GitView {
     selected_file: Option<(String, bool)>,
     snapshot: Option<Snapshot>,
     loading: bool,
+    last_worktrees_poll: Option<std::time::Instant>,
     generation: u64,
     operations: std::collections::HashMap<PathBuf, WorktreeOperation>,
     session: Option<crate::data::SessionId>,
@@ -59,9 +60,6 @@ impl GitView {
         if let Some(owner) = data.local_owner() {
             cx.observe(&owner, |this, _, cx| {
                 this.sync_session(cx);
-                if this.mode == Mode::Worktrees {
-                    this.load_worktrees(cx);
-                }
                 cx.notify();
             })
             .detach();
@@ -74,6 +72,7 @@ impl GitView {
             selected_file: None,
             snapshot: None,
             loading: false,
+            last_worktrees_poll: None,
             generation: 0,
             operations: Default::default(),
             session: None,
@@ -102,6 +101,7 @@ impl GitView {
         self.selected = selected;
         self.selected_file = file;
         self.snapshot = None;
+        self.last_worktrees_poll = None;
         self.generation += 1;
         self.loading = false;
     }
@@ -113,7 +113,13 @@ impl GitView {
                 .workspaces
                 .iter()
                 .find(|w| w.id == self.workspace && !w.remote)
-                .map(|w| w.root.clone());
+                .map(|w| {
+                    if self.mode == Mode::Worktrees {
+                        w.folder.clone()
+                    } else {
+                        w.root.clone()
+                    }
+                });
         }
         self.data.terminal_cwd(self.workspace, cx)
     }
@@ -136,11 +142,25 @@ impl GitView {
             cx.notify();
         }
     }
+    pub(crate) fn poll_worktrees(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+        if self.mode == Mode::Worktrees
+            && (self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| Some(&snapshot.root) != self.root(cx).as_ref())
+                || self.last_worktrees_poll.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= std::time::Duration::from_secs(15)
+                }))
+        {
+            self.load_worktrees(cx);
+        }
+    }
     fn load_worktrees(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         let Some(root) = self.root(cx) else { return };
+        self.last_worktrees_poll = Some(std::time::Instant::now());
         self.loading = true;
         self.generation += 1;
         let generation = self.generation;
@@ -157,6 +177,14 @@ impl GitView {
                 this.loading = false;
                 // A followed checkout may have changed while the job was running.
                 if this.root(cx).as_ref() == Some(&root) {
+                    crate::task_panel::worktree_counts_loaded(
+                        snapshot
+                            .worktrees
+                            .iter()
+                            .map(|row| (row.path.clone(), row.counts))
+                            .collect(),
+                        cx,
+                    );
                     this.snapshot = Some(snapshot);
                 } else {
                     this.snapshot = None;
@@ -2251,4 +2279,86 @@ mod tab_context_tests {
             assert_eq!(view.root(cx).as_deref(), Some(root.path()));
         });
     }
+}
+
+#[cfg(test)]
+mod w6b_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    #[gpui::test]
+    fn w6b_bg92_worktrees_ignore_unrelated_owner_notifications(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        git2::Repository::init(root.path()).unwrap();
+        let owner = cx.new(|cx| {
+            let mut model = crate::workspace_status::WorkspaceStatus::default();
+            model.add(root.path().into(), std::time::Instant::now());
+            crate::owner::WorkspaceOwner::new(model, None, cx)
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            GitView::new(
+                WorkspaceId(1),
+                Rc::new(crate::data::LocalData(owner.clone())),
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.set_mode(Mode::Worktrees, cx));
+        cx.run_until_parked();
+        let generation = view.read_with(cx, |view, _| view.generation);
+        owner.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.generation), generation);
+    }
+    #[gpui::test]
+    fn w6b_bg92_worktrees_poll_after_fifteen_seconds_without_status_events(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        git2::Repository::init(root.path()).unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut model = crate::workspace_status::WorkspaceStatus::default();
+            let id = model.add(root.path().into(), std::time::Instant::now());
+            let owner = cx.new(|cx| crate::owner::WorkspaceOwner::new(model, None, cx));
+            GitView::new(id, Rc::new(crate::data::LocalData(owner)), cx)
+        });
+        view.update(cx, |view, cx| view.set_mode(Mode::Worktrees, cx));
+        cx.run_until_parked();
+        let generation = view.read_with(cx, |view, _| view.generation);
+        view.update(cx, |view, cx| {
+            view.poll_worktrees(
+                std::time::Instant::now() + std::time::Duration::from_secs(16),
+                cx,
+            )
+        });
+        assert!(view.read_with(cx, |view, _| view.generation) > generation);
+        cx.run_until_parked();
+    }
+}
+
+// The Tasks rail consumes the same local worktree read as the Git panel.
+pub(crate) fn task_rail_snapshot(
+    root: PathBuf,
+) -> Result<Vec<crate::task_panel::RailWorktree>, String> {
+    let snapshot = collect(root);
+    if let Some(error) = snapshot.error {
+        return Err(error);
+    }
+    Ok(snapshot
+        .worktrees
+        .into_iter()
+        .map(|row| crate::task_panel::RailWorktree {
+            path: row.path,
+            branch: row.branch,
+            current: row.current,
+            detached: row.detached,
+            prunable: row.prunable,
+            available: row.available,
+            counts: row.counts,
+        })
+        .collect())
 }

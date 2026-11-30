@@ -142,12 +142,45 @@ impl Shell {
         let key = state.park_key(cx);
         self.park_intent(None, Intent::Resume(key), window, cx);
     }
+    pub(crate) fn settle_active_park(
+        &mut self,
+        id: crate::WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(state) = self.workspaces.iter().find(|w| w.workspace.id == id) else {
+            return false;
+        };
+        match &state.parked {
+            Some(parked) if parked.running => {
+                if cx
+                    .try_global::<crate::workspace_config::LiveWorkspaces>()
+                    .is_some()
+                {
+                    let key = state.park_key(cx);
+                    self.park_intent(None, Intent::Resume(key), window, cx);
+                    // The successful return completion activates and persists selection.
+                    return false;
+                }
+                let uid = state.runtime_uid;
+                self.park_intent(None, Intent::Return { uid, woke: None }, window, cx);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
     pub(crate) fn wake_terminal(
         &mut self,
         pane: gpui::Entity<crate::pane::Pane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cwd_dirty = pane.update(cx, |pane, _| std::mem::take(&mut pane.cwd_dirty));
+        if cwd_dirty {
+            self.schedule_cwd_save(cx);
+        }
         let chat = match &pane.read(cx).content {
             crate::pane::PaneContent::PreviewChat(view) => Some(view.clone()),
             _ => None,
@@ -403,6 +436,13 @@ impl Shell {
                         && let Some(reason) = woke
                     {
                         notifications.woke.insert(uid, reason);
+                        if reason != park::WakeReason::NeedsYou && notifications.enabled {
+                            notifications.parked_scripts.push(
+                                gitterm_core::attention_notifications::needs_you_notification_script(
+                                    &state.workspace.name, &format!("Back from parked: {}", reason.label())
+                                )
+                            );
+                        }
                     }
                 });
                 if activate {
@@ -810,7 +850,14 @@ impl Shell {
                 match outcome {
                     Outcome::Resume { id } => shell.resume_parked(id.clone(), window, cx),
                     Outcome::ReadyGo(crate::park_sheet::ReadyHome::Open(id)) => {
-                        shell.pick_workspace_id(*id, window, cx)
+                        shell.pick_workspace_id(*id, window, cx);
+                        shell.update_regions(
+                            |regions| {
+                                regions.sidebar_mode = crate::SidebarMode::Work;
+                                regions.sidebar_collapsed = false;
+                            },
+                            cx,
+                        );
                     }
                     Outcome::ReadyGo(crate::park_sheet::ReadyHome::Parked(_)) => {
                         shell.chrome_unavailable("Resume", cx)

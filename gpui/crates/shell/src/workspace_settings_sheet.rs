@@ -1025,8 +1025,7 @@ impl crate::Shell {
         cx.notify();
     }
 
-    /// Iced creates a missing guidelines file; this preview never writes, so a
-    /// missing file is a notice and an existing one opens read-only.
+    /// Live uses Iced's guidelines creator; Preview only opens existing files.
     fn edit_guidelines(
         &mut self,
         workspace: crate::data::WorkspaceId,
@@ -1038,7 +1037,25 @@ impl crate::Shell {
             .read(cx)
             .iced_catalog()
             .map(|catalog| gitterm_core::guidelines::guidelines_path(&catalog.source));
-        let Some(path) = path.filter(|path| path.is_file()) else {
+        let path = if Self::live_preferences(cx) {
+            path.and_then(|path| {
+                match gitterm_core::guidelines::ensure_guidelines_file(
+                    path.parent().expect("guidelines parent"),
+                ) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        self.owner.update(cx, |owner, cx| {
+                            owner.error = Some(format!("Cannot open the guidelines: {error}"));
+                            cx.notify();
+                        });
+                        None
+                    }
+                }
+            })
+        } else {
+            path.filter(|path| path.is_file())
+        };
+        let Some(path) = path else {
             if let Some(sheet) = &self.settings_sheet {
                 sheet.update(cx, |sheet, cx| sheet.unavailable("Edit guidelines", cx));
             }
@@ -1061,3 +1078,30 @@ impl crate::Shell {
 #[cfg(test)]
 #[path = "workspace_settings_sheet_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w6b_tests {
+    use ::core::prelude::v1::test;
+    #[gpui::test]
+    fn w6b_ev168_edit_creates_missing_guidelines_with_iced_bytes(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (root, shell, cx) = crate::h5_tests::fixture(cx);
+        let source = root.path().join("iced");
+        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+        cx.update(|_, cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
+        let workspace = shell.read_with(cx, |shell, cx| shell.active_workspace(cx).unwrap());
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.edit_guidelines(workspace, window, cx))
+        });
+        cx.run_until_parked();
+        let path = gitterm_core::guidelines::guidelines_path(&source);
+        assert!(path.is_file());
+        let expected =
+            gitterm_core::guidelines::ensure_guidelines_file(&root.path().join("iced-writer"))
+                .unwrap();
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            std::fs::read(expected).unwrap()
+        );
+    }
+}

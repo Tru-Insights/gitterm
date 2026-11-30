@@ -1119,8 +1119,10 @@ impl crate::Shell {
                     .get(&crate::session_pane_id(id))
                 && let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
             {
-                chat.clone()
-                    .update(cx, |chat, cx| chat.load_acp_history(cx));
+                chat.clone().update(cx, |chat, cx| {
+                    chat.load_saved_history(cx);
+                    chat.load_acp_history(cx);
+                });
             }
             return;
         }
@@ -1171,6 +1173,7 @@ impl crate::Shell {
         let projects: Option<std::path::PathBuf> = None;
         #[cfg(not(test))]
         let projects = dirs::home_dir().map(|home| home.join(".claude/projects"));
+        let history_id = conversation.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
@@ -1231,8 +1234,7 @@ impl crate::Shell {
                     }
                     Err(error) => pane.update(cx, |p, cx| {
                         p.content = crate::pane::PaneContent::IcedSession(format!(
-                            "{}\nhistory unavailable in preview\n{error}",
-                            p.title
+                            "{history_id}\nhistory unavailable in preview\n{error}"
                         ));
                         cx.notify();
                     }),
@@ -1905,8 +1907,23 @@ impl crate::Shell {
                                         | gitterm_core::park::Effect::Close { .. }
                                         | gitterm_core::park::Effect::Return { activate: true, .. }
                                 );
+                                let activate = match &effect {
+                                    gitterm_core::park::Effect::Return {
+                                        uid,
+                                        activate: true,
+                                        ..
+                                    } => shell
+                                        .workspaces
+                                        .iter()
+                                        .find(|w| w.runtime_uid == *uid)
+                                        .map(|w| w.workspace.id),
+                                    _ => None,
+                                };
                                 shell.apply_park(effect, window, cx);
                                 shell.select_bar_workspace(cx);
+                                if let Some(id) = activate {
+                                    shell.select_workspace_id(id, window, cx);
+                                }
                                 if close_sheet {
                                     shell.park_sheet = None;
                                     shell.park_subscription = None;
@@ -2232,7 +2249,7 @@ impl crate::Shell {
             });
             let Some(tab) = tab else { continue };
             if tab.tab_kind.as_deref() == Some("agent") {
-                if !chats && !remote {
+                if !chats {
                     continue;
                 }
                 if matches!(

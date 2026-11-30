@@ -57,12 +57,15 @@ pub struct Pane {
     pub(crate) startup_command: Option<String>,
     pub(crate) chat_session_id: Option<String>,
     pub(crate) terminal_title: Option<String>,
+    terminal_input_answered: bool,
     center_terminal: bool,
     pub(crate) exited: bool,
     pub(crate) exit_pending: bool,
     pub(crate) terminal_cwd: Option<std::path::PathBuf>,
     /// Iced's restored tracked cwd, until the local shell reports a new cwd.
     pub(crate) terminal_saved_dir: Option<std::path::PathBuf>,
+    pub(crate) cwd_dirty: bool,
+    pub(crate) browser_owner_label: Option<String>,
     pub(crate) workspace: WorkspaceId,
     data: Rc<dyn ShellData>,
     focus: FocusHandle,
@@ -73,7 +76,58 @@ pub struct Pane {
     _release: Subscription,
 }
 impl Pane {
+    pub(crate) fn watch_terminal_input(view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let watched = view.downgrade();
+        view.update(cx, |view, _| {
+            view.add_input_callback(move || {
+                _ = send.send(());
+            })
+        });
+        cx.spawn(async move |pane, cx| {
+            while receive.recv().await.is_some() {
+                if pane.update(cx, |pane, cx| {
+                    if matches!(&pane.content, PaneContent::Terminal(view) if view.downgrade() == watched) { pane.terminal_input(cx); }
+                }).is_err() { break; }
+            }
+        }).detach();
+    }
+    pub(crate) fn terminal_input(&mut self, cx: &mut Context<Self>) {
+        self.terminal_input_answered = true;
+        if let Some(owner) = self.data.local_owner()
+            && let Some(session) = self
+                .id
+                .strip_prefix("session-")
+                .and_then(|s| s.parse().ok())
+                .map(crate::SessionId)
+        {
+            owner.update(cx, |owner, cx| {
+                owner.dispatch(
+                    crate::workspace_status::Intent::Input {
+                        workspace: self.workspace,
+                        session,
+                    },
+                    std::time::Instant::now(),
+                    cx,
+                )
+            });
+        }
+        cx.notify();
+    }
+    pub(crate) fn terminal_attention_reason(
+        &self,
+    ) -> Option<gitterm_core::attention::AttentionReason> {
+        let reason = self
+            .terminal_title
+            .as_deref()
+            .and_then(gitterm_core::attention::terminal_title_attention_reason);
+        reason.filter(|reason| {
+            !self.terminal_input_answered
+                || *reason != gitterm_core::attention::AttentionReason::HumanInputRequired
+        })
+    }
     pub(crate) fn terminal_title_changed(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.terminal_input_answered = false;
         self.terminal_title = Some(title.into());
         if let Some(cwd) = title_directory(title, dirs::home_dir().as_deref()) {
             self.terminal_directory_changed(&cwd, cx);
@@ -85,6 +139,7 @@ impl Pane {
         cwd: &std::path::Path,
         cx: &mut Context<Self>,
     ) {
+        self.cwd_dirty |= self.terminal_cwd.as_deref() != Some(cwd);
         self.terminal_cwd = Some(cwd.into());
         self.terminal_saved_dir = None;
         if let Some(owner) = self.data.local_owner()
@@ -268,6 +323,9 @@ impl Pane {
         if let PaneContent::Error(error) = &content {
             eprintln!("{error}");
         }
+        if let PaneContent::Terminal(view) = &content {
+            Self::watch_terminal_input(view, cx);
+        }
         let terminal_events = if matches!(
             kind,
             PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) | PaneKind::Terminal
@@ -315,6 +373,7 @@ impl Pane {
             title,
             content,
             terminal_title: None,
+            terminal_input_answered: false,
             imported_tab: None,
             startup_command: None,
             chat_session_id: None,
@@ -327,6 +386,11 @@ impl Pane {
             exit_pending: false,
             terminal_cwd,
             terminal_saved_dir: None,
+            cwd_dirty: false,
+            browser_owner_label: match &kind {
+                PaneKind::BottomTerminal(cwd) => Some(crate::browser::bottom_label(cwd)),
+                _ => None,
+            },
             workspace,
             data: data.clone(),
             focus: cx.focus_handle(),
@@ -611,36 +675,11 @@ fn title_directory(title: &str, home: Option<&std::path::Path>) -> Option<std::p
     None
 }
 
-pub(crate) fn record_terminal_progress(
-    store: &mut gitterm_core::tasks::TaskStore,
-    task_id: &str,
-    title: &str,
-) -> Result<(), String> {
-    let line = gitterm_core::attention_notifications::strip_title_status_glyphs(title);
-    if line.is_empty() || line.starts_with('/') || line.starts_with('~') {
-        return Ok(());
-    }
-    let Some(line) = line
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim)
-    else {
-        return Ok(());
-    };
-    let line = if line.chars().count() > 120 {
-        format!("{}…", line.chars().take(120).collect::<String>().trim_end())
+pub(crate) fn task_progress_line(raw: &str) -> Option<String> {
+    let text = raw.lines().find(|line| !line.trim().is_empty())?.trim();
+    Some(if text.chars().count() > 120 {
+        format!("{}…", text.chars().take(120).collect::<String>().trim_end())
     } else {
-        line.into()
-    };
-    let mut progress = store
-        .get(task_id)
-        .ok_or_else(|| format!("Task {task_id} is no longer saved"))?
-        .progress
-        .clone()
-        .unwrap_or_default();
-    progress.last_update_line = Some(line);
-    store
-        .update_progress(task_id, progress, None, &chrono::Utc::now().to_rfc3339())
-        .map_err(|error| error.to_string())?;
-    Ok(())
+        text.into()
+    })
 }

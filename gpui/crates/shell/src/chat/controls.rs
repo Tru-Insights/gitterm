@@ -90,10 +90,13 @@ impl ChatPane {
                 {
                     return;
                 }
-                let result = settings.and_then(|snapshot| match snapshot.settings.loaded {
-                    gitterm_core::desktop_store::LoadState::Valid(settings) => Ok(settings.chat),
-                    gitterm_core::desktop_store::LoadState::Missing => Ok(Default::default()),
-                    gitterm_core::desktop_store::LoadState::Refused(error) => Err(error),
+                let result = settings.map(|snapshot| match snapshot.settings.loaded {
+                    gitterm_core::desktop_store::LoadState::Valid(settings) => settings.chat,
+                    gitterm_core::desktop_store::LoadState::Missing => Default::default(),
+                    gitterm_core::desktop_store::LoadState::Refused(error) => {
+                        eprintln!("Chat settings refused (saves disabled): {error}");
+                        Default::default()
+                    }
                 });
                 match result {
                     Ok(defaults) => {

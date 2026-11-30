@@ -28,6 +28,10 @@ pub enum Intent {
         focused: bool,
     },
     Wake,
+    Input {
+        workspace: WorkspaceId,
+        session: crate::data::SessionId,
+    },
     ContextChanged {
         workspace: WorkspaceId,
         root: PathBuf,
@@ -329,8 +333,23 @@ impl WorkspaceStatus {
                     now,
                 )
             }
+            Intent::Input { workspace, session } => {
+                if self.active_sessions.get(&workspace) == Some(&session) {
+                    if let Some(local) = self.workspaces.iter_mut().find(|w| w.id == workspace) {
+                        local.status.reduce(StatusEvent::Input, now);
+                    }
+                } else if let Some((status, _)) = self.session_status.get_mut(&session) {
+                    status.reduce(StatusEvent::Input, now);
+                }
+                vec![]
+            }
             Intent::Wake => {
-                for workspace in &mut self.workspaces {
+                let active = self.active();
+                if let Some(workspace) = self
+                    .workspaces
+                    .iter_mut()
+                    .find(|workspace| Some(workspace.id) == active)
+                {
                     workspace.status.reduce(StatusEvent::Wake, now);
                 }
                 vec![]

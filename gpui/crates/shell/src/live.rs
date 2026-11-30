@@ -135,9 +135,6 @@ fn validated(store: &DesktopStore) -> Result<Snapshot> {
     if let LoadState::Refused(error) = &snapshot.workspaces.loaded {
         anyhow::bail!("Live workspaces refused: {error}");
     }
-    if let LoadState::Refused(error) = &snapshot.settings.loaded {
-        anyhow::bail!("Live settings refused: {error}");
-    }
     Ok(snapshot)
 }
 #[cfg(test)]
@@ -784,5 +781,28 @@ mod tests {
         assert!(admit(&root, &prefs, &invalid).is_err());
         assert!(!prefs.exists());
         assert_eq!(std::fs::read(&marker).unwrap(), b"prior shutdown evidence");
+    }
+}
+
+#[cfg(test)]
+mod w6b_tests {
+    use super::*;
+    #[test]
+    fn w6b_bg4_malformed_settings_admit_and_preserve_saved_bytes() {
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let bytes = b"{ malformed placeholder settings";
+        std::fs::write(root.path().join("settings.json"), bytes).unwrap();
+        let store = DesktopStore::open(root.path()).unwrap();
+        assert!(validated(&store).is_ok(), "Iced starts with defaults");
+        assert!(
+            store
+                .edit_settings(|_| panic!("refused settings cannot be edited"))
+                .wait()
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("settings.json")).unwrap(),
+            bytes
+        );
     }
 }

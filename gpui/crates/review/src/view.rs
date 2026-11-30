@@ -9,7 +9,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, px, rgb, size,
 };
 use gpui_component::{
-    Root, Sizable,
+    ActiveTheme, Root, Sizable,
     button::Button,
     diff::{Diff, DiffFile, DiffMode, DiffState},
     list::ListItem,
@@ -173,6 +173,13 @@ impl ReviewView {
         Some(self.repo_path.as_ref()?.join(&file.key.1))
     }
 
+    pub fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+        self.prepare(cx);
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
     pub fn model(&self) -> &ReviewModel {
         &self.model
     }
@@ -350,8 +357,8 @@ impl Render for ReviewView {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(rgb(0x1e1e2e))
-                .text_color(rgb(0xcdd6f4))
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
                 .text_size(px(13.))
                 .key_context("NativeReview")
                 .track_focus(&self.focus)
@@ -368,7 +375,7 @@ impl Render for ReviewView {
             .h_full()
             .overflow_y_scroll()
             .flex_shrink_0()
-            .bg(rgb(0x181825))
+            .bg(cx.theme().sidebar)
             .p_3();
         for group in [Group::Staged, Group::Unstaged, Group::Untracked] {
             sidebar = sidebar.child(div().py_2().text_color(rgb(0x9399b2)).child(group.label()));
@@ -411,7 +418,12 @@ impl Render for ReviewView {
             body = body.child(div().p_3().child("Loading repository…"));
         }
         if let Some(error) = &self.model.error {
-            body = body.child(div().p_3().text_color(rgb(0xf38ba8)).child(error.clone()));
+            body = body.child(
+                div()
+                    .p_3()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
         }
         if let Some(index) = self.model.selected {
             let file = &self.model.files[index];
@@ -454,7 +466,12 @@ impl Render for ReviewView {
                     ),
                 );
             } else if let Some(error) = &self.diff_error {
-                body = body.child(div().p_4().text_color(rgb(0xf38ba8)).child(error.clone()));
+                body = body.child(
+                    div()
+                        .p_4()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
             } else if let Some(diff) = &self.diff {
                 body = body.child(
                     div()
@@ -470,8 +487,8 @@ impl Render for ReviewView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1e1e2e))
-            .text_color(rgb(0xcdd6f4))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .text_size(px(13.))
             .key_context("NativeReview")
             .track_focus(&self.focus)

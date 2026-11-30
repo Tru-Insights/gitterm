@@ -151,7 +151,7 @@ pub(super) struct Launched {
     provider: Option<Provider>,
     pub(super) view: gpui::WeakEntity<TerminalView>,
     /// The pane's target, for the reducer's session facts.
-    target: session::Target,
+    pub(super) target: session::Target,
     /// Iced's `task_live_state` for the tab: working from an agent's
     /// launch, none once its child exited.
     pub(super) live: Option<TaskSessionLiveState>,
@@ -163,8 +163,9 @@ pub(super) struct Launched {
     closing: bool,
     shutdown_refused: bool,
     title: Option<String>,
-    process: Option<gitterm_core::worker_process::WorkerProcess>,
+    pub(super) process: Option<gitterm_core::worker_process::WorkerProcess>,
     pub(super) watchdog: super::watchdogs::Watchdog,
+    pub(super) progress_revision: u64,
 }
 
 pub(super) enum Started {
@@ -452,6 +453,7 @@ impl TaskHostOwner {
                 shutdown_refused: false,
                 title: None,
                 watchdog: Default::default(),
+                progress_revision: 0,
                 process: None,
             },
         );
@@ -847,6 +849,7 @@ impl TaskHostOwner {
                 shutdown_refused: false,
                 title: None,
                 watchdog: Default::default(),
+                progress_revision: 0,
                 process,
             },
         );
@@ -1074,7 +1077,16 @@ impl TaskHostOwner {
         if let Some(launched) = self.launched.get_mut(session_id) {
             launched.watchdog.prompt = Default::default();
         }
-        if !resumed_blocked && !resumed_waiting {
+        let resumed_interrupted = self.launched.get(session_id).is_some_and(|launched| {
+            launched.live.is_none()
+                && self
+                    .host
+                    .store()
+                    .as_ref()
+                    .and_then(|store| store.get(&task_id))
+                    .is_some_and(|task| task.lifecycle == TaskLifecycle::Interrupted)
+        });
+        if !resumed_blocked && !resumed_waiting && !resumed_interrupted {
             return;
         }
         if let Some(launched) = self.launched.get_mut(session_id) {
@@ -1545,6 +1557,7 @@ impl TaskHostOwner {
                     shutdown_refused: tab.worker_shutdown_refused,
                     title: None,
                     watchdog: Default::default(),
+                    progress_revision: 0,
                     process,
                 },
             );
@@ -1602,19 +1615,23 @@ impl TaskHostOwner {
             }
         };
         let servers = self.servers.as_ref().ok_or(SHUT_DOWN)?;
-        env.extend(
-            servers
-                .browser
-                .terminal_environment(Some(browser_caller))
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into())),
-        );
-        env.extend(
-            servers
-                .task_mcp
-                .terminal_environment(task_caller)
-                .map(|(k, v)| (k.into(), v.into())),
-        );
+        if servers.browser_available {
+            env.extend(
+                servers
+                    .browser
+                    .terminal_environment(Some(browser_caller))
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into())),
+            );
+        }
+        if servers.task_available {
+            env.extend(
+                servers
+                    .task_mcp
+                    .terminal_environment(task_caller)
+                    .map(|(k, v)| (k.into(), v.into())),
+            );
+        }
         Ok(env)
     }
 
@@ -1625,6 +1642,7 @@ impl TaskHostOwner {
             return;
         }
         self.poll_live_plan_limits(cx);
+        self.flush_task_progress(cx);
         self.persist_live_worker_identities();
         self.expire_live_worker_limits(cx);
         self.poll_task_watchdogs(cx);
@@ -1742,7 +1760,7 @@ impl TaskHostOwner {
         self.plan_limits.as_ref().map(|state| state.file().clone())
     }
 
-    fn update_live_plan_limits(
+    pub(super) fn update_live_plan_limits(
         &mut self,
         event: gitterm_core::limits::PlanLimitsEvent,
         cx: &mut Context<Self>,
@@ -1761,9 +1779,10 @@ impl TaskHostOwner {
         if drain {
             self.save_live_plan_limits(cx);
         }
+        cx.notify();
     }
 
-    fn persist_live_worker_identities(&mut self) {
+    pub(super) fn persist_live_worker_identities(&mut self) {
         let Some(store) = self.host.store_mut().as_mut() else {
             return;
         };
@@ -2420,11 +2439,8 @@ fn spawn_terminal_launch(
                                 .launched
                                 .get(&session)
                                 .map(|launched| launched.task_id.clone())
-                            && let Err(error) = owner.writable_store().and_then(|store| {
-                                crate::pane::record_terminal_progress(store, &task_id, &title)
-                            })
                         {
-                            owner.notice = Some(format!("Save terminal progress: {error}"));
+                            owner.terminal_progress(&task_id, &title);
                         }
                     });
                 });
@@ -2721,6 +2737,9 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) {
         self.observe_claude_rate_limit(reading, cx);
+    }
+    pub(crate) fn test_set_terminal_idle(&mut self, session: &str) {
+        self.launched.get_mut(session).unwrap().live = None;
     }
     pub(crate) fn test_terminal_input(&mut self, session: &str, cx: &mut Context<Self>) {
         self.terminal_input(session, cx);

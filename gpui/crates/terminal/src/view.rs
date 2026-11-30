@@ -575,6 +575,16 @@ impl TerminalView {
         self
     }
 
+    pub fn add_input_callback(&mut self, callback: impl Fn() + Send + Sync + 'static) {
+        let previous = self.input_callback.take();
+        self.input_callback = Some(Arc::new(Box::new(move || {
+            if let Some(previous) = &previous {
+                previous();
+            }
+            callback();
+        })));
+    }
+
     pub fn with_bell_callback(
         mut self,
         callback: impl Fn(&mut Window, &mut Context<TerminalView>) + 'static,

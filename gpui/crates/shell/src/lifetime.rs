@@ -250,6 +250,22 @@ pub(crate) fn shutdown(cx: &mut gpui::App) -> bool {
     true
 }
 
+pub(crate) fn watch_signals(cx: &mut gpui::App) {
+    gitterm_core::shutdown::activate_desktop();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            if gitterm_core::shutdown::signal_requested() {
+                cx.update(quit);
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 pub(crate) fn quit(cx: &mut gpui::App) {
     // Action dispatch may be borrowing a window or entity. Defer until that
     // borrow ends so shutdown callbacks can update every owner and PTY.
@@ -276,6 +292,83 @@ mod tests {
             .unwrap(),
         )
     }
+    #[cfg(unix)]
+    #[gpui::test]
+    fn tru274_w6a_bg111_signal_child(cx: &mut gpui::TestAppContext) {
+        let Some(root) = std::env::var_os("GITTERM_W6A_SIGNAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        cx.background_executor.allow_parking();
+        let roots = roots(&root);
+        let lifetime = Lifetime::acquire(&roots).unwrap();
+        let marker = lifetime.marker.clone();
+        let drained = root.join("drained");
+        lifetime.barrier.register("placeholder", move || {
+            std::fs::write(drained, "drained")?;
+            Ok(())
+        });
+        cx.update(|cx| {
+            cx.set_global(lifetime.barrier.clone());
+            cx.set_global(Shutdown::new(lifetime));
+            crate::install_app_menus(cx);
+        });
+        cx.run_until_parked();
+        std::fs::write(root.join("ready"), "ready").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !gitterm_core::shutdown::signal_requested() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(root.join("drained").is_file());
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tru274_w6a_bg111_sigint_and_sigterm_drain_orderly() {
+        for signal in ["-INT", "-TERM"] {
+            let root = tempfile::tempdir_in("/private/tmp").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lifetime::tests::tru274_w6a_bg111_signal_child",
+                    "--nocapture",
+                ])
+                .env("GITTERM_W6A_SIGNAL_ROOT", root.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !root.path().join("ready").exists() {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(root.path().join("ready").exists());
+            // This PID is exclusively the child this test just started.
+            assert!(
+                std::process::Command::new("/bin/kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[test]
     fn startup_child() {
         let Some(dir) = std::env::var_os("GITTERM_GPUI_LIFETIME_CHILD") else {

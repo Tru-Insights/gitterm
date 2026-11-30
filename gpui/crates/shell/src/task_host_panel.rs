@@ -21,6 +21,103 @@ impl StopTask {
 impl gpui::EventEmitter<StopTask> for TaskHostOwner {}
 
 impl TaskHostOwner {
+    pub(crate) fn probe_task_delivery(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if !self.is_live() || self.is_shut_down() {
+            return;
+        }
+        let Some(task) = self.host.store().as_ref().and_then(|s| s.get(task_id)) else {
+            return;
+        };
+        if !matches!(
+            task.workspace.location,
+            gitterm_core::tasks::WorkspaceLocationIdentity::Local { .. }
+        ) {
+            return;
+        }
+        let Some(path) = task.worktree.path.clone() else {
+            return;
+        };
+        let (id, branch) = (task_id.to_string(), task.branch.clone());
+        if !path.is_dir() {
+            if let Err(error) = self.writable_store().and_then(|s| {
+                s.mark_worktree_missing(&id, &chrono::Utc::now().to_rfc3339())
+                    .map_err(|e| e.to_string())
+            }) {
+                self.raise(error, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let account = match self.panel_gh_account(&id) {
+            Ok(account) => account,
+            Err(error) => {
+                self.raise(error, cx);
+                return;
+            }
+        };
+        let Some(servers) = &self.servers else { return };
+        #[cfg(not(test))]
+        let read = servers
+            .runtime
+            .spawn(gitterm_core::task_worktree::discover_task_delivery(
+                path, branch, account,
+            ));
+        // Test suites never call the user's GitHub CLI or network.
+        #[cfg(test)]
+        let read = {
+            let _ = (path, branch, account, servers);
+            let Some(found) = self.delivery_probe_result.take() else {
+                return;
+            };
+            std::future::ready(Ok::<_, String>(Ok::<_, String>(found)))
+        };
+        cx.spawn(async move |owner, cx| {
+            let result = read
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            _ = owner.update(cx, |owner, cx| {
+                owner.task_delivery_discovered(&id, result, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn task_delivery_discovered(
+        &mut self,
+        id: &str,
+        result: Result<gitterm_core::task_worktree::DeliveryDiscovery, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(found) => {
+                let action = self.reduce(
+                    TaskMutation::RecordDelivery {
+                        task_id: id.into(),
+                        commit_sha: found.local_head.clone(),
+                        pr_url: found.pull_request.as_ref().map(|p| p.url.clone()),
+                        pr_number: found.pull_request.as_ref().map(|p| p.number),
+                    },
+                    &Default::default(),
+                );
+                if let Ok(TaskMutationAction::PersistDelivery { delivery, .. }) = action {
+                    match self.writable_store().and_then(|store| {
+                        store
+                            .record_delivery(id, delivery, &chrono::Utc::now().to_rfc3339())
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(_) => {
+                            self.delivery_probes.insert(id.into(), found);
+                        }
+                        Err(error) => self.raise(error, cx),
+                    }
+                }
+            }
+            Err(error) => self.raise(error, cx),
+        }
+        cx.notify();
+    }
+
     pub(crate) fn panel_facts(&self, cx: &App) -> TaskMutationFacts {
         let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
         let mut facts = self.launch_facts(&settings, cx);

@@ -59,6 +59,7 @@ struct Shared {
     effects_dirty: AtomicBool,
     output_ready: AtomicBool,
     revision: AtomicU64,
+    output_revision: AtomicU64,
     pending: Mutex<PendingEvents>,
     startup: Mutex<(bool, Option<Vec<u8>>)>,
 }
@@ -129,6 +130,12 @@ impl EventProxy {
     }
     pub fn output_ready(&self) -> bool {
         self.0.output_ready.load(Ordering::Acquire)
+    }
+    pub fn output_revision(&self) -> u64 {
+        self.0.output_revision.load(Ordering::Acquire)
+    }
+    pub fn record_output(&self) {
+        self.0.output_revision.fetch_add(1, Ordering::AcqRel);
     }
     pub fn revision(&self) -> u64 {
         self.0.revision.load(Ordering::Acquire)
