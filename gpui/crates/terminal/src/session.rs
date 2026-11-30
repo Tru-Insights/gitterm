@@ -212,6 +212,7 @@ fn drive<T: EventedPty + OnResize>(
             if let Some(mut terminal) = term.try_lock_unfair() {
                 parser.advance(&mut *terminal, &buffer[..buffered]);
                 reports.advance(&buffer[..buffered], events);
+                events.record_output();
                 events.invalidate();
                 if parser.sync_bytes_count() < buffered {
                     events.send_event(Event::Wakeup);

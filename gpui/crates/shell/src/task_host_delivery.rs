@@ -433,9 +433,8 @@ pub(crate) fn forward_turn_ends(
     })
 }
 
-/// The GPUI chat panes, as core resolves a result's requesting chat. Every
-/// preview pane runs its provider on this Mac, so none is remote.
-pub(super) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
+/// The GPUI chat panes, including their workspace's remote identity.
+pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
     chat_panes(cx)
         .into_iter()
         .map(|pane| {
@@ -445,7 +444,7 @@ pub(super) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
                 tab_id: target.tab_id,
                 session_uid: target.session_uid,
                 chat_session_id: pane.chat_session_id(),
-                remote: false,
+                remote: pane.is_remote(),
                 streaming: pane.is_working(),
             }
         })

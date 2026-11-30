@@ -177,6 +177,14 @@ impl GitView {
                 this.loading = false;
                 // A followed checkout may have changed while the job was running.
                 if this.root(cx).as_ref() == Some(&root) {
+                    crate::task_panel::worktree_counts_loaded(
+                        snapshot
+                            .worktrees
+                            .iter()
+                            .map(|row| (row.path.clone(), row.counts))
+                            .collect(),
+                        cx,
+                    );
                     this.snapshot = Some(snapshot);
                 } else {
                     this.snapshot = None;
@@ -2330,4 +2338,27 @@ mod w6b_tests {
         assert!(view.read_with(cx, |view, _| view.generation) > generation);
         cx.run_until_parked();
     }
+}
+
+// The Tasks rail consumes the same local worktree read as the Git panel.
+pub(crate) fn task_rail_snapshot(
+    root: PathBuf,
+) -> Result<Vec<crate::task_panel::RailWorktree>, String> {
+    let snapshot = collect(root);
+    if let Some(error) = snapshot.error {
+        return Err(error);
+    }
+    Ok(snapshot
+        .worktrees
+        .into_iter()
+        .map(|row| crate::task_panel::RailWorktree {
+            path: row.path,
+            branch: row.branch,
+            current: row.current,
+            detached: row.detached,
+            prunable: row.prunable,
+            available: row.available,
+            counts: row.counts,
+        })
+        .collect())
 }

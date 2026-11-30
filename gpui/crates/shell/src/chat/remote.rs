@@ -50,7 +50,9 @@ impl PendingStop {
 }
 impl ChatPane {
     pub(super) fn stop_restoring_remote(&self) -> Result<()> {
-        if !self.history_loading || self.controller.runtime.is_some() {
+        if (!self.history_loading && self.deferred_history.is_none())
+            || self.controller.runtime.is_some()
+        {
             return Ok(());
         }
         let Some(remote) = self.remote.clone() else {
@@ -185,6 +187,46 @@ impl ChatPane {
             cx,
         );
         Ok(())
+    }
+
+    pub(super) fn attach_running_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        let Some(id) = self.saved.session_id.clone() else {
+            return;
+        };
+        let source = self.controller.source.clone();
+        cx.spawn(async move |pane, cx| {
+            let running = cx
+                .background_executor()
+                .spawn(async move {
+                    remote
+                        .running_chats
+                        .lookup(remote.client.as_ref(), &remote.agent, &id)
+                })
+                .await;
+            _ = pane.update(cx, |pane, cx| {
+                if pane.controller.source != source
+                    || pane.deferred_live.is_none()
+                    || pane.controller.runtime.is_some()
+                {
+                    return;
+                }
+                match running {
+                    Ok(Some(id)) => {
+                        if let Err(error) = pane.launch_remote(Some(id), cx) {
+                            pane.resume_failed(format!("Attach remote chat: {error:#}"), cx);
+                        }
+                    }
+                    Err(error) => pane.view.update(cx, |view, cx| {
+                        view.set_status_error(format!("List running remote chats: {error}"), cx)
+                    }),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
     }
 
     /// History precedes the first attach, including redelivered pending requests.

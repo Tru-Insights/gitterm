@@ -125,6 +125,8 @@ fn inputs(open: &[&str]) -> Inputs {
         presets: vec![],
         open_chats: vec![],
         conversations: vec![],
+        worktrees: vec![],
+        delivery_probes: Default::default(),
     }
 }
 

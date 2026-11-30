@@ -243,7 +243,7 @@ impl Fixture {
         window: &mut Window,
         cx: &mut Context<ChatPane>,
     ) -> ChatPane {
-        ChatPane::resume(
+        let mut pane = ChatPane::resume(
             self.shutdown.clone(),
             self.preview.clone(),
             self.workspace.clone(),
@@ -256,7 +256,9 @@ impl Fixture {
             window,
             cx,
         )
-        .unwrap()
+        .unwrap();
+        pane.load_saved_history(cx);
+        pane
     }
 }
 fn wait(
@@ -950,4 +952,80 @@ fn rereview_f1_live_remote_close_sends_shutdown(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn rereview_f1_live_remote_done_sends_shutdown(cx: &mut gpui::TestAppContext) {
     park_remote_stop(cx, "done", false, true);
+}
+
+#[gpui::test]
+fn tru274_w6a_bg64_remote_chat_delivery_facts_are_remote(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let f = Fixture::new(cx, true);
+    let (pane, cx) = cx.add_window_view(|window, cx| f.pane(None, window, cx));
+    let owner = cx.update(|_, cx| {
+        cx.new(|cx| {
+            crate::WorkspaceOwner::new(
+                crate::workspace_status::WorkspaceStatus::default(),
+                None,
+                cx,
+            )
+        })
+    });
+    owner.update(cx, |owner, cx| {
+        owner
+            .chats
+            .insert(pane.read(cx).target().session_uid, pane.clone());
+    });
+    cx.update(|_, cx| {
+        cx.set_global(crate::work_sidebar::IcedWorkSource {
+            config: f.store.root().into(),
+            workspaces: vec![f.workspace.clone()],
+            repos: vec![],
+            owner: owner.downgrade(),
+        })
+    });
+    cx.read(|cx| {
+        let facts = crate::task_host::test_delivery_chats(cx);
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].remote);
+    });
+}
+
+#[gpui::test]
+fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    *f.fake.running.lock().unwrap() = Some("placeholder-chat".into());
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        ChatPane::resume(
+            f.shutdown.clone(),
+            f.preview.clone(),
+            f.workspace.clone(),
+            resume::tab(
+                PathBuf::from(&f.workspace.dir).as_path(),
+                "placeholder-caller".into(),
+                Some("placeholder-session".into()),
+            ),
+            Some(remote::Binding {
+                agent: f.agent.clone(),
+                client: Arc::new(Client(f.fake.clone())),
+                running_chats: Default::default(),
+            }),
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    pane.update(cx, |pane, cx| {
+        assert!(!pane.history_loading);
+        assert!(pane.controller.runtime.is_none());
+        pane.close(cx);
+    });
+    drop(pane);
+    cx.update(|window, _| window.remove_window());
+    let mut stream = call(&f, cx);
+    assert!(matches!(stream.open, ClaudeChatOpen::Chat { .. }));
+    opened(&stream, 0, false);
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+    );
+    drop(stream);
+    f.shutdown.drain().unwrap();
 }

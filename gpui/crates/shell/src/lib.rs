@@ -152,6 +152,10 @@ pub struct Shell {
     bottom: Entity<bottom_panel::BottomPanel>,
     run_tabs: HashMap<String, bottom_panel::RunTab>,
     run_url_poll: Option<gpui::Task<()>>,
+    cwd_save: Option<gpui::Task<()>>,
+    rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
+    rail_worktrees_poll: Option<(std::path::PathBuf, Instant)>,
+    rail_worktrees_loading: bool,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
@@ -419,8 +423,35 @@ impl Shell {
             bottom.read(cx).input.height,
             cx,
         );
-        subscriptions
-            .push(cx.on_app_quit(|shell: &mut Self, cx| shell.save_remote_tabs_on_quit(cx)));
+        subscriptions.push(cx.on_app_quit(|shell: &mut Self, cx| {
+            for state in &shell.workspaces {
+                let bottom = bottom_pane_ids(state, cx);
+                for (id, pane) in &state.panes {
+                    let pane = pane.read(cx);
+                    if !matches!(pane.content, pane::PaneContent::Terminal(_)) {
+                        continue;
+                    }
+                    let Some(target) = &pane.session else {
+                        continue;
+                    };
+                    if target.task_id.is_some() {
+                        continue;
+                    }
+                    gitterm_core::shutdown::OwnedChild {
+                        kind: if bottom.contains(id) {
+                            format!("bottom terminal PTY {}", target.tab_id)
+                        } else {
+                            format!("terminal PTY tab {}", target.tab_id)
+                        },
+                        task_id: None,
+                        delegation_id: None,
+                        identity: None,
+                    }
+                    .log_if_running(|line| eprintln!("{line}"));
+                }
+            }
+            shell.save_remote_tabs_on_quit(cx)
+        }));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
             for workspace in &this.workspaces {
                 for pane in workspace.panes.values() {
@@ -477,6 +508,14 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, event: &task_host::BrowserStopped, cx| {
+                    shell.browser.server_stopped(event.0.clone());
+                    cx.notify();
+                },
+            ));
+            subscriptions.push(cx.observe(&host, |shell, _, cx| shell.refresh_saved_facts(cx)));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
                     shell.refresh_saved_facts(cx)
@@ -558,6 +597,10 @@ impl Shell {
             bottom,
             run_tabs: HashMap::new(),
             run_url_poll: None,
+            cwd_save: None,
+            rail_worktrees: None,
+            rail_worktrees_poll: None,
+            rail_worktrees_loading: false,
             terminal_mirror: None,
             plans_open: false,
             plans_content,
@@ -647,6 +690,7 @@ impl Shell {
                 if shell
                     .update_in(cx, |shell, window, cx| {
                         shell.poll_chats_overview(window, cx);
+                        shell.poll_task_rail_worktrees(cx);
                         shell.auto_tell_pr_news(cx);
                         shell.poll_shown_issue_titles(cx);
                         shell.sync_git_visibility(false, cx);
@@ -1191,11 +1235,7 @@ impl Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
-        if !self
-            .workspaces
-            .iter()
-            .any(|w| w.workspace.id == id && w.on_bar())
-        {
+        if !self.settle_active_park(id, window, cx) {
             return;
         }
         let changed = Some(id) != self.active_workspace(cx);
@@ -1812,6 +1852,11 @@ impl Shell {
                 cx,
             )
         });
+        if placement == DockPlacement::Bottom {
+            pane.update(cx, |pane, _| {
+                pane.browser_owner_label = Some(browser::bottom_label(&cwd))
+            });
+        }
         if let Some((_, tab)) = imported {
             pane.update(cx, |pane, _| pane.imported_tab = Some(tab));
         }
@@ -5721,6 +5766,9 @@ fn load_local_workspaces(
 
 /// Bind before menus: native accelerators are derived from the installed keymap.
 fn install_app_menus(cx: &mut App) {
+    if cx.try_global::<lifetime::Shutdown>().is_some() {
+        lifetime::watch_signals(cx);
+    }
     cx.bind_keys(app_menus::key_bindings());
     cx.set_menus(app_menus::menus());
     cx.on_action(|_: &app_menus::Hide, cx| cx.hide());
@@ -6180,6 +6228,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(host) = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .map(|h| h.0.clone())
+        {
+            host.update(cx, |host, cx| host.probe_task_delivery(task, cx));
+        }
         let mru = self.context_mru.clone();
         if self.active_workspace(cx) != Some(workspace) {
             self.select_workspace_id(workspace, window, cx);

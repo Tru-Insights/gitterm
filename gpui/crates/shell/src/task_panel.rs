@@ -129,6 +129,24 @@ impl Location {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RailWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub current: bool,
+    pub detached: bool,
+    pub prunable: bool,
+    pub available: bool,
+    pub counts: [usize; 3],
+}
+pub(crate) fn worktree_counts_loaded(rows: Vec<(PathBuf, [usize; 3])>, cx: &mut App) {
+    if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone())
+        && host.read(cx).is_live()
+    {
+        host.update(cx, |host, cx| host.worktree_changes(rows, cx));
+    }
+}
+
 /// What the shell knows that the store does not, read at each render.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inputs {
@@ -153,6 +171,9 @@ pub(crate) struct Inputs {
     /// The local chat tabs, by provider conversation id (Iced `find_chat_tab`).
     pub open_chats: Vec<OpenChat>,
     pub conversations: Vec<gitterm_core::task_commands::TaskConversationFact>,
+    pub worktrees: Vec<RailWorktree>,
+    pub delivery_probes:
+        std::collections::HashMap<String, gitterm_core::task_worktree::DeliveryDiscovery>,
 }
 
 /// An open chat tab and the provider conversation it carries.
@@ -392,7 +413,18 @@ pub(crate) fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static s
     let mut rows = vec![("STATE", state_line(task, inputs))];
     let delivery = &task.delivery;
     if let (Some(url), Some(number)) = (&delivery.pr_url, delivery.pr_number) {
-        rows.push(("DELIVERY", format!("PR #{number} · {url}")));
+        let mut copy = format!("PR #{number}");
+        if let Some(probe) = inputs.delivery_probes.get(&task.task_id)
+            && let Some(pr) = &probe.pull_request
+        {
+            if pr.is_draft {
+                copy.push_str(" · draft");
+            }
+            if pr.head_sha != probe.local_head {
+                copy.push_str(" · behind local work");
+            }
+        }
+        rows.push(("DELIVERY", format!("{copy} · {url}")));
     } else if let Some(commit) = &delivery.commit_sha {
         let short: String = commit.chars().take(10).collect();
         rows.push(("DELIVERY", format!("{short} · no PR")));
@@ -613,6 +645,7 @@ pub(crate) enum Write {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TaskPanelOutcome {
+    Worktree(crate::pane::git_view::GitAction),
     Select(String),
     Back,
     Review(String),
@@ -2052,6 +2085,86 @@ pub(crate) fn rail_view(panel: &Entity<TaskPanel>, inputs: Inputs, cx: &App) -> 
         }
         content = content.child(line);
     }
+    if filter == RailFilter::All {
+        let unmanaged: Vec<_> = inputs
+            .worktrees
+            .iter()
+            .filter(|row| {
+                !row.current
+                    && store.is_none_or(|store| {
+                        !store.tasks().iter().any(|task| {
+                            task.worktree
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| same_dir(p, &row.path))
+                        })
+                    })
+            })
+            .collect();
+        if !unmanaged.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(muted(&p))
+                    .child(format!("WORKTREES · {}", unmanaged.len())),
+            );
+        }
+        for row in unmanaged {
+            let name = if row.branch.is_empty() {
+                row.path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| row.path.display().to_string())
+            } else {
+                row.branch.clone()
+            };
+            let count = row.counts.iter().sum::<usize>();
+            let status = if row.prunable {
+                "prunable".into()
+            } else if row.detached {
+                "detached HEAD".into()
+            } else if count > 0 {
+                format!("{count} changed")
+            } else {
+                "clean".into()
+            };
+            let mut entry = div()
+                .flex()
+                .flex_col()
+                .child(name)
+                .child(format!("{} · {status}", row.path.display()));
+            if !inputs.compact {
+                for (label, action) in [
+                    (
+                        "Adopt",
+                        crate::pane::git_view::GitAction::AdoptWorktree(row.path.clone()),
+                    ),
+                    (
+                        "Remove",
+                        crate::pane::git_view::GitAction::RemoveWorktree {
+                            path: row.path.clone(),
+                            force: false,
+                        },
+                    ),
+                ] {
+                    if label == "Adopt" && (!row.available || row.detached || row.prunable) {
+                        continue;
+                    }
+                    let panel = panel.clone();
+                    entry = entry.child(
+                        ghost(format!("rail-{label}-{}", row.path.display()), label).on_click(
+                            move |_, _, cx| {
+                                panel.update(cx, |_, cx| {
+                                    cx.emit(TaskPanelOutcome::Worktree(action.clone()))
+                                })
+                            },
+                        ),
+                    );
+                }
+            }
+            content = content.child(entry);
+        }
+    }
     content.into_any_element()
 }
 
@@ -2844,6 +2957,11 @@ impl crate::Shell {
             window,
             |shell, _, outcome: &TaskPanelOutcome, window, cx| {
                 match outcome {
+                    TaskPanelOutcome::Worktree(action) => {
+                        if let Some(workspace) = shell.active_workspace(cx) {
+                            shell.live_worktree_action(workspace, action, window, cx);
+                        }
+                    }
                     TaskPanelOutcome::Select(task) => shell.activate_rail_task(task, window, cx),
                     // Iced `TaskContextBack` keeps the rail as the host tab's sidebar.
                     TaskPanelOutcome::Back => {
@@ -3025,6 +3143,9 @@ impl crate::Shell {
                 });
             }
             return;
+        }
+        if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) {
+            host.update(cx, |host, cx| host.probe_task_delivery(task_id, cx));
         }
         let inputs = self.task_inputs(cx);
         if let Some(target) = inputs.open_session(task_id) {
@@ -3367,6 +3488,16 @@ impl crate::Shell {
             })
             .collect();
         Inputs {
+            delivery_probes: cx
+                .try_global::<GpuiTaskHost>()
+                .map(|h| h.0.read(cx).delivery_probes.clone())
+                .unwrap_or_default(),
+            worktrees: self
+                .rail_worktrees
+                .as_ref()
+                .filter(|(root, _)| location.dir().is_some_and(|dir| same_dir(root, dir)))
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default(),
             has_workspace: true,
             active_repo: state
                 .active_session
@@ -3411,5 +3542,61 @@ impl crate::Shell {
                 .collect(),
             titles,
         }
+    }
+}
+
+impl crate::Shell {
+    pub(crate) fn poll_task_rail_worktrees(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        let state = self.active(cx);
+        if state.store.regions.sidebar_collapsed
+            || state.store.regions.sidebar_mode != crate::layout::SidebarMode::Tasks
+        {
+            return;
+        }
+        let Some(root) = self.task_inputs(cx).location.dir().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.rail_worktrees_loading
+            || self
+                .rail_worktrees_poll
+                .as_ref()
+                .is_some_and(|(previous, at)| {
+                    previous == &root && at.elapsed() < std::time::Duration::from_secs(15)
+                })
+        {
+            return;
+        }
+        self.rail_worktrees_loading = true;
+        self.rail_worktrees_poll = Some((root.clone(), std::time::Instant::now()));
+        cx.spawn(async move |shell, cx| {
+            let read_root = root.clone();
+            let rows = cx
+                .background_executor()
+                .spawn(async move { crate::pane::git_view::task_rail_snapshot(read_root) })
+                .await;
+            _ = shell.update(cx, |shell, cx| {
+                shell.rail_worktrees_loading = false;
+                match rows {
+                    Ok(rows) => {
+                        worktree_counts_loaded(
+                            rows.iter()
+                                .map(|row| (row.path.clone(), row.counts))
+                                .collect(),
+                            cx,
+                        );
+                        shell.rail_worktrees = Some((root, rows));
+                    }
+                    Err(error) => eprintln!(
+                        "Read task rail worktrees for workspace {}: {error}",
+                        workspace.0
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

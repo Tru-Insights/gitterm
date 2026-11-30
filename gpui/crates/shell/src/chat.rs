@@ -459,6 +459,10 @@ pub(crate) struct ChatPane {
     resume_error: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
+    deferred_history: Option<(
+        Option<PathBuf>,
+        gitterm_core::chat::types::AgentBackendConfig,
+    )>,
     defaults_loading: bool,
     persisted_id: Option<String>,
     _history_load: Option<gpui::Task<()>>,
@@ -623,6 +627,7 @@ impl ChatPane {
             resume_error: None,
             awaiting_resume: false,
             history_loading: false,
+            deferred_history: None,
             defaults_loading: false,
             persisted_id: None,
             _history_load: None,
@@ -1083,6 +1088,7 @@ impl ChatPane {
             resume_error: None,
             awaiting_resume: false,
             history_loading: false,
+            deferred_history: None,
             defaults_loading: false,
             persisted_id: None,
             _history_load: None,
@@ -1250,6 +1256,7 @@ impl ChatPane {
             return false;
         }
         self.deferred_live = None;
+        self.deferred_history = None;
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
@@ -1263,6 +1270,7 @@ impl ChatPane {
         self._history_load = None;
         self.history_loading = false;
         self.deferred_live = None;
+        self.deferred_history = None;
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
     }
@@ -1357,6 +1365,13 @@ impl ChatPane {
             .accepts_stream(source, &self.controller.target)
         {
             return;
+        }
+        if let Some(task_id) = self.controller.target.task_id.clone()
+            && let Some(host) = cx
+                .try_global::<crate::task_host::GpuiTaskHost>()
+                .map(|h| h.0.clone())
+        {
+            host.update(cx, |host, _| host.chat_progress(&task_id, &event));
         }
         let history_gap = matches!(
             &event,

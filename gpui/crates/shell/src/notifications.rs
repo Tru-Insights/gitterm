@@ -115,6 +115,7 @@ pub(crate) struct Notifications {
     pub(crate) enabled: bool,
     panes: Vec<PaneSnapshot>,
     pub(crate) active_task: Option<String>,
+    pub(crate) parked_scripts: Vec<String>,
     pulse_bright: bool,
     pulse_task: Option<gpui::Task<()>>,
     pub(crate) woke: std::collections::HashMap<u64, WakeReason>,
@@ -126,6 +127,7 @@ impl Notifications {
             enabled: true,
             panes: vec![],
             active_task: None,
+            parked_scripts: Vec::new(),
             pulse_bright: false,
             pulse_task: None,
             woke: Default::default(),
@@ -420,9 +422,13 @@ impl WorkspaceOwner {
         {
             host.update(cx, |host, cx| host.acknowledge_task_attention(&task, cx));
         }
-        let Some(state) = self.notifications.as_mut().filter(|s| s.enabled) else {
+        let Some(state) = self.notifications.as_mut() else {
             return vec![];
         };
+        let parked = std::mem::take(&mut state.parked_scripts);
+        if !state.enabled {
+            return vec![];
+        }
         let host = cx
             .try_global::<crate::task_host::GpuiTaskHost>()
             .map(|h| h.0.read(cx));
@@ -524,6 +530,7 @@ impl WorkspaceOwner {
             .observe(now, state.enabled, observations)
             .into_iter()
             .map(|nudge| needs_you_notification_script(&titles[&nudge.target], nudge.label))
+            .chain(parked)
             .collect()
     }
 }
@@ -1066,6 +1073,63 @@ mod chrome_tests {
             bright(cx),
             "failed indicators leave the phase static like Iced"
         );
+    }
+
+    #[gpui::test]
+    fn tru274_w6a_bg108_park_return_posts_iced_notification_text(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, _chat, cx) = fixture(cx);
+        for reason in [
+            WakeReason::Finished,
+            WakeReason::Failed,
+            WakeReason::NeedsYou,
+        ] {
+            shell.update_in(cx, |shell, window, cx| {
+                let uid = shell.workspaces[1].runtime_uid;
+                shell.workspaces[1].parked = Some(crate::park::Parked {
+                    info: gitterm_core::park::Info::new("placeholder", "placeholder".into()),
+                    running: true,
+                    done: false,
+                });
+                shell.apply_park(
+                    gitterm_core::park::Effect::Return {
+                        uid,
+                        activate: false,
+                        woke: Some(reason),
+                    },
+                    window,
+                    cx,
+                );
+                let scripts = shell.owner.update(cx, |owner, cx| {
+                    owner.notification_scripts(Instant::now(), cx)
+                });
+                let expected = format!("Back from parked: {}", reason.label());
+                assert_eq!(
+                    scripts.iter().any(|s| s.contains(&expected)),
+                    reason != WakeReason::NeedsYou
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn tru274_w6a_bg125_selecting_running_park_returns_existing_chat(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, chat, cx) = fixture(cx);
+        shell.update_in(cx, |shell, window, cx| {
+            let id = shell.workspaces[1].workspace.id;
+            shell.workspaces[1].parked = Some(crate::park::Parked {
+                info: gitterm_core::park::Info::new("placeholder", "placeholder".into()),
+                running: true,
+                done: false,
+            });
+            shell.select_workspace_id(id, window, cx);
+            assert!(shell.workspaces[1].on_bar());
+            assert_eq!(shell.active_workspace(cx), Some(id));
+            assert!(shell.workspaces[1].panes.values().any(
+                |p| matches!(&p.read(cx).content, PaneContent::PreviewChat(view) if view == &chat)
+            ));
+        });
     }
 
     #[gpui::test]
