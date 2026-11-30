@@ -7,7 +7,7 @@ use gitterm_core::{
 };
 use gpui::{App, Global};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -35,6 +35,21 @@ pub(crate) struct Snapshot {
         HashMap<gitterm_core::work::pr_discovery::TaskBranch, (String, Vec<prs::BranchPr>)>,
 }
 impl Snapshot {
+    fn poll_due(&self) -> bool {
+        let now = chrono::Utc::now();
+        self.groups
+            .values()
+            .flatten()
+            .flat_map(|group| &group.prs)
+            .any(|pr| {
+                let interval = if self.open_prs.contains(&pr.key.id()) {
+                    prs::OPEN_INTERVAL
+                } else {
+                    prs::PARKED_INTERVAL
+                };
+                pr.due(pr.interval_for(interval), now)
+            })
+    }
     fn reload_watch(&mut self, path: &std::path::Path) -> Result<(), String> {
         if self.watch_dirty {
             self.save_watch(path)?;
@@ -59,6 +74,8 @@ pub(crate) struct LivePrs {
     client: ClientFactory,
     wake: Arc<tokio::sync::Notify>,
     refresh_requested: Arc<AtomicBool>,
+    branches_started: Arc<AtomicBool>,
+    branches_pending: Arc<Mutex<VecDeque<gitterm_core::work::pr_discovery::TaskBranch>>>,
     focused: Arc<Mutex<FocusRefreshes>>,
     worker_scans: Arc<Mutex<gitterm_core::worker_prs::Scans>>,
     pub auto_tell: bool,
@@ -91,6 +108,8 @@ impl LivePrs {
             client: default_client(),
             wake: Default::default(),
             refresh_requested: Default::default(),
+            branches_started: Default::default(),
+            branches_pending: Default::default(),
             focused: Default::default(),
             worker_scans: Default::default(),
             auto_tell,
@@ -158,7 +177,13 @@ impl LivePrs {
                 if this.read(|after| after != &before) {
                     cx.update(|cx| cx.refresh_windows());
                 }
-                let delay = this.focused.lock().unwrap().delay(Instant::now());
+                let branches_pending = !this.branches_pending.lock().unwrap().is_empty();
+                let delay = if branches_pending || this.read(|snapshot| snapshot.poll_due()) {
+                    // Iced publishes one lookup and starts the next at its 200ms tick.
+                    Duration::from_millis(200)
+                } else {
+                    this.focused.lock().unwrap().delay(Instant::now())
+                };
                 tokio::select! {
                     _ = cx.background_executor().timer(delay) => {},
                     _ = this.wake.notified() => {},
@@ -176,7 +201,7 @@ impl LivePrs {
         apply_told(&mut snapshot.watch, &self.pending_told.lock().unwrap());
         snapshot
     }
-    fn refresh(&self) -> Result<(), String> {
+    pub(crate) fn refresh(&self) -> Result<(), String> {
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
@@ -224,7 +249,8 @@ impl LivePrs {
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
-        if self.refresh_requested.swap(false, Ordering::SeqCst) {
+        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
+        if explicit_refresh {
             for pr in snapshot.watch.prs.values_mut() {
                 if !pr.done() {
                     pr.checked_at = None;
@@ -260,34 +286,26 @@ impl LivePrs {
             .branch_reads
             .retain(|branch, _| branches.iter().any(|(_, wanted)| branch == wanted));
         let mut client = (self.client)()?;
-        // Iced publishes one branch lookup per batch; a slow backlog cannot
-        // hold the completed workers behind all remaining reads.
-        for (_, branch) in &branches {
-            let signature = store
-                .delegations()
-                .iter()
-                .filter(|d| {
-                    gitterm_core::work::pr_discovery::task_branch(
-                        &store,
-                        d,
-                        chrono::Utc::now(),
-                        &uid_to_chat,
-                    )
-                    .is_some_and(|(_, b)| b == *branch)
-                })
-                .map(|d| format!("{}:{}", d.created_at, d.status.is_sendable()))
-                .collect::<Vec<_>>()
-                .join(";");
-            if snapshot
-                .branch_reads
-                .get(branch)
-                .is_some_and(|(read, _)| *read == signature)
-            {
-                continue;
+        let next_branch = {
+            // Keep requests outside the published snapshot: a completion while
+            // gh is running must survive publication of that older snapshot.
+            let mut pending = self.branches_pending.lock().unwrap();
+            pending.retain(|branch| branches.iter().any(|(_, b)| b == branch));
+            if !self.branches_started.swap(true, Ordering::SeqCst) || explicit_refresh {
+                for (_, branch) in &branches {
+                    if !pending.contains(branch) {
+                        pending.push_back(branch.clone());
+                    }
+                }
             }
+            pending.pop_front()
+        };
+        // As in Iced, read one startup/Refresh/completion request per batch.
+        // A periodic poll never discovers newly created task branches.
+        if let Some(branch) = next_branch {
             let previous = snapshot
                 .branch_reads
-                .remove(branch)
+                .remove(&branch)
                 .map(|(_, prs)| prs)
                 .unwrap_or_default();
             let found = client.branch_prs(
@@ -305,10 +323,7 @@ impl LivePrs {
                     previous
                 }
             };
-            snapshot
-                .branch_reads
-                .insert(branch.clone(), (signature, found));
-            break;
+            snapshot.branch_reads.insert(branch, ("read".into(), found));
         }
         let mut wanted = Vec::new();
         for workspace in &workspaces {
@@ -458,16 +473,6 @@ impl LivePrs {
             }
         }
         snapshot.error = result.as_ref().err().cloned();
-        if branches
-            .iter()
-            .any(|(_, branch)| !snapshot.branch_reads.contains_key(branch))
-            || snapshot
-                .branch_reads
-                .values()
-                .any(|(stamp, _)| stamp.is_empty())
-        {
-            self.wake.notify_one();
-        }
         let mut published = self.snapshot.lock().unwrap();
         *published = snapshot;
         if result.is_ok() {
@@ -560,9 +565,14 @@ impl LivePrs {
         &self,
         branch: &gitterm_core::work::pr_discovery::TaskBranch,
     ) {
-        if let Some((stamp, _)) = self.snapshot.lock().unwrap().branch_reads.get_mut(branch) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if let Some((stamp, _)) = snapshot.branch_reads.get_mut(branch) {
             stamp.clear();
         }
+        drop(snapshot);
+        let mut pending = self.branches_pending.lock().unwrap();
+        pending.retain(|queued| queued != branch);
+        pending.push_front(branch.clone());
         self.wake.notify_one();
     }
     pub fn wake(&self) {
@@ -790,6 +800,8 @@ impl LivePrs {
             client,
             wake: Default::default(),
             refresh_requested: Default::default(),
+            branches_started: Default::default(),
+            branches_pending: Default::default(),
             focused: Default::default(),
             worker_scans: Default::default(),
             auto_tell: true,
@@ -850,8 +862,8 @@ impl FocusRefreshes {
             .values()
             .map(|at| at.saturating_duration_since(now))
             .min()
-            .unwrap_or(Duration::from_secs(30))
-            .min(Duration::from_secs(30))
+            .unwrap_or(Duration::from_secs(5))
+            .min(Duration::from_secs(5))
     }
     fn request(&mut self, ids: HashSet<String>, now: Instant) {
         for id in ids {
@@ -1063,6 +1075,29 @@ pub(crate) mod tests {
             Ok("done".into())
         }
     }
+    #[test]
+    fn poll_backlog_wakes_for_due_listed_prs_only() {
+        let (_root, live, fake) = fixture();
+        let mut snapshot = live.snapshot();
+        assert!(
+            !snapshot.poll_due(),
+            "unlisted watch entries do not spin the poller"
+        );
+        snapshot.open_prs.insert(fake.watched.key.id());
+        snapshot.groups.insert(
+            "fixture".into(),
+            vec![crate::work_sidebar::PullRequestGroup {
+                root: "fixture-chat".into(),
+                title: "Fixture".into(),
+                prs: vec![fake.watched],
+            }],
+        );
+        assert!(snapshot.poll_due());
+        snapshot.groups.get_mut("fixture").unwrap()[0].prs[0].checked_at =
+            Some(chrono::Utc::now().to_rfc3339());
+        assert!(!snapshot.poll_due());
+    }
+
     pub(crate) fn fixture() -> (tempfile::TempDir, LivePrs, Fake) {
         let dir = tempfile::tempdir().unwrap();
         let mut watched = WatchedPr::new(PrKey::new("owner/repo", 53));
@@ -1785,4 +1820,107 @@ impl LivePrs {
     pub(crate) fn test_due_pr(&self, id: &str) -> bool {
         self.focused.lock().unwrap().due.contains(id)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn run_refresh_churn(
+    config: &std::path::Path,
+    root: &std::path::Path,
+) -> (usize, usize) {
+    let log = root.join("gh.log");
+    let count = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let live = LivePrs::with_client(
+        config,
+        Snapshot::default(),
+        Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?))),
+    );
+    std::fs::write(&log, "").unwrap();
+    // Drain Iced's one-at-a-time startup branch queue, then simulate 3 minutes
+    // by aging observations (the production due gate still selects each poll).
+    for _ in 0..3 {
+        live.refresh().unwrap();
+    }
+    for _ in (5..=180).step_by(5) {
+        let mut watch = prs::WatchFile::load(&prs::WatchFile::path_in(config));
+        for watched in watch.prs.values_mut() {
+            if let Some(at) = watched.checked_at.as_ref() {
+                watched.checked_at = Some(
+                    (chrono::DateTime::parse_from_rfc3339(at).unwrap()
+                        - chrono::Duration::seconds(5))
+                    .to_rfc3339(),
+                );
+            }
+        }
+        watch.save(&prs::WatchFile::path_in(config)).unwrap();
+        live.refresh().unwrap();
+    }
+    let gpui = count();
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.watch.prs.len(), 20);
+    assert!(
+        snapshot.watch.prs.values().all(|pr| pr.error.is_none()),
+        "{:?}",
+        snapshot
+            .watch
+            .prs
+            .values()
+            .filter_map(|pr| pr.error.as_ref())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(snapshot.branch_reads.len(), 3);
+    // Iced service and selection: 20 open PRs, initial read then 120s;
+    // 3 startup branch lookups. Include gh binary detection in both budgets.
+    std::fs::write(&log, "").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut watch = prs::WatchFile::default();
+    let now = chrono::Utc::now();
+    for second in (0..=180).step_by(5) {
+        let at = now + chrono::Duration::seconds(second);
+        let items = (0..20)
+            .filter_map(|i| {
+                let key = merge_plan::PrKey::new(&format!("example/repo-{i:02}"), 1);
+                let w = watch
+                    .prs
+                    .entry(key.id())
+                    .or_insert_with(|| prs::WatchedPr::new(key.clone()));
+                w.due(w.interval_for(prs::OPEN_INTERVAL), at)
+                    .then(|| prs::PollItem {
+                        key,
+                        account: None,
+                        snapshot: w.snapshot.clone(),
+                        etags: w.etags.clone(),
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !items.is_empty() {
+            let outcome = rt.block_on(prs::poll(prs::PollRequest { items }));
+            for result in outcome.results {
+                let (fetched, login) = result.fetched.unwrap();
+                watch.prs.get_mut(&result.key.id()).unwrap().absorb(
+                    fetched,
+                    &login,
+                    &at.to_rfc3339(),
+                );
+            }
+        }
+    }
+    for i in 0..3 {
+        rt.block_on(prs::branch_prs(
+            &format!("example/repo-{i:02}"),
+            "TRU-274-fixture",
+            None,
+        ))
+        .unwrap();
+    }
+    let iced = count() + 1; // OnceLock gh --version ran only in the first path.
+    eprintln!("churn 3min gh GPUI={gpui} Iced={iced}");
+    (gpui, iced)
 }

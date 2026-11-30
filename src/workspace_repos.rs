@@ -69,10 +69,18 @@ pub fn auto_repo_candidates(
     for dir in workers {
         push(dir);
     }
+    let mut roots = std::collections::HashSet::new();
+    let mut dirs = std::collections::HashSet::new();
     for dir in delegated {
+        if !dirs.insert(dir) {
+            continue;
+        }
         let path = crate::worktree_follow::resolve_for_match(dir);
         if let Some(root) = checkout_root(&path) {
-            push(&main_checkout(&root));
+            // Many workers share one checkout; resolve each distinct root once.
+            if roots.insert(root.clone()) {
+                push(&main_checkout(&root));
+            }
         }
     }
     found

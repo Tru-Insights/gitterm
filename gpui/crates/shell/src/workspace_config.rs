@@ -2230,7 +2230,7 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
     .detach();
 }
 
-fn sync_index_repos(
+pub(crate) fn sync_index_repos(
     desktop: &gitterm_core::desktop_store::DesktopStore,
     index: &[gitterm_core::chats::ChatIndexEntry],
     claims: &[(String, String)],

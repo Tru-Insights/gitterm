@@ -846,63 +846,40 @@ impl IcedWorkData {
         };
         // Iced also lists repos with recognized write work and delegated worker
         // targets, even if no file-edit count has been recorded for them yet.
-        if local {
-            let mut candidates: Vec<PathBuf> =
-                saved.repos_added.iter().map(PathBuf::from).collect();
-            for chat in &work_entries {
-                if let Some(chat_facts) = &chat.facts {
-                    candidates.extend(chat_facts.repo_work.iter().cloned());
-                    candidates.extend(
-                        chat_facts
-                            .repos_touched
-                            .iter()
-                            .filter(|repo| repo.edits > 0)
-                            .map(|repo| repo.dir.clone()),
-                    );
-                    candidates.extend(
-                        chat_facts
-                            .checkouts
-                            .iter()
-                            .filter(|checkout| checkout.edits > 0)
-                            .map(|checkout| checkout.repo.clone()),
-                    );
-                    for child in &chat_facts.children {
-                        if child.kind == gitterm_core::chat_facts::ChildKind::Worker
-                            && let Some(task) =
-                                child.task_id.as_deref().and_then(|id| store.get(id))
-                            && task
-                                .repository
-                                .common_dir
-                                .file_name()
-                                .is_some_and(|name| name == ".git")
-                        {
-                            candidates
-                                .extend(task.repository.common_dir.parent().map(Path::to_path_buf));
-                        }
-                    }
-                }
-                for delegation in store
-                    .delegations()
-                    .iter()
-                    .filter(|d| d.parent.chat_session_id.as_deref() == Some(&chat.id))
-                {
-                    candidates.extend(delegation.options.checkout.iter().cloned());
-                    candidates.extend(delegation.options.add_dirs.iter().cloned());
-                    if let DelegationChild::TaskSession { task_id, .. } = &delegation.child
-                        && let Some(task) = store.get(task_id)
-                        && task
-                            .repository
-                            .common_dir
-                            .file_name()
-                            .is_some_and(|name| name == ".git")
-                    {
-                        candidates
-                            .extend(task.repository.common_dir.parent().map(Path::to_path_buf));
-                    }
-                }
-            }
+        if local && measure_branches {
+            let workers = work_entries
+                .iter()
+                .filter_map(|entry| entry.facts.as_ref())
+                .flat_map(|facts| &facts.children)
+                .filter(|child| child.kind == gitterm_core::chat_facts::ChildKind::Worker)
+                .filter_map(|child| child.task_id.as_deref())
+                .filter_map(|id| store.get(id))
+                .filter(|task| {
+                    task.repository
+                        .common_dir
+                        .file_name()
+                        .is_some_and(|name| name == ".git")
+                })
+                .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
+                .collect::<Vec<_>>();
+            let mut delegated = gitterm_core::workspace_repos::delegation_targets(
+                &work_entries,
+                store.delegations(),
+                store.tasks(),
+            );
+            delegated.retain(|dir| !task_worktrees.iter().any(|tree| dir.starts_with(tree)));
+            let candidates = saved.repos_added.iter().map(PathBuf::from).chain(
+                gitterm_core::workspace_repos::auto_repo_candidates(
+                    &work_entries,
+                    &workers,
+                    &task_worktrees,
+                    &delegated,
+                ),
+            );
+            let mut seen = std::collections::HashSet::new();
             for dir in candidates {
-                if !dir.is_dir()
+                if !seen.insert(dir.clone())
+                    || !dir.is_dir()
                     || task_worktrees
                         .iter()
                         .any(|tree: &PathBuf| dir.starts_with(tree))
@@ -958,10 +935,13 @@ impl IcedWorkData {
             repos: facts.repos.iter().map(|r| r.dir.clone()).collect(),
             task_worktrees,
         };
-        let documents = if local {
+        let documents = if local && measure_branches {
             documents::scan(&request, &mut git)
         } else {
-            Default::default()
+            previous
+                .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
+                .map(|data| data.documents.clone())
+                .unwrap_or_default()
         };
         let inputs = Inputs {
             workspace: id,
@@ -1065,75 +1045,38 @@ impl IcedWorkData {
         );
         data.publish_partial(previous, &mut publish);
         if local && measure_branches {
-            let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
-            let key_repos: Vec<_> = data
-                .summary
-                .key_repos
-                .iter()
-                .map(|p| canonical(p))
-                .collect();
-            let mut candidates = data.summary.candidates.clone();
-            for candidate in &mut candidates {
-                candidate.checkout = canonical(&candidate.checkout);
-                candidate.repo = candidate.repo.as_deref().map(canonical);
-            }
-            let mut probes = key_repos.clone();
-            probes.extend(candidates.iter().filter_map(|c| c.repo.clone()));
-            probes.extend(
-                candidates
-                    .iter()
-                    .filter(|c| c.repo.is_none())
-                    .map(|c| c.checkout.clone()),
-            );
-            let mut lists = HashMap::new();
-            let mut seen = std::collections::HashSet::new();
-            for probe in probes {
-                if !seen.insert(probe.clone()) || !probe.is_dir() {
-                    continue;
-                }
-                match gitterm_core::work::documents::GitDiscovery::list_worktrees(&mut git, &probe)
-                {
-                    Ok(list) if !list.is_empty() => {
-                        lists.insert(list[0].path.clone(), list);
-                    }
-                    Ok(_) => {}
-                    Err(error) => data.errors.push(error),
-                }
-            }
-            let owned = resolve_owned(&candidates, &data.summary.issue_keys, &key_repos, &lists);
-            // Publish ownership/counts before the slower status/base reads. The
-            // subtitle must not say "no live checkout" while these are pending.
-            data.branches = owned
-                .into_iter()
-                .map(|mut owned| {
-                    owned.gone = !owned.checkout.is_dir();
-                    BranchStatus {
-                        owned,
-                        base: None,
-                        status: None,
-                        vs_base: None,
-                        error: None,
-                        stamp: GitdirStamp::default(),
-                        checked_at: SystemTime::now(),
-                    }
-                })
-                .collect();
-            data.publish_partial(previous, &mut publish);
-            let result = git.0.block_on(gitterm_core::workspace_overview::refresh(
-                gitterm_core::work::state::RefreshPlan {
-                    // shortcut: Full rediscovers worktrees already listed above (one extra
-                    // `git worktree list` per repo per Work load; Iced lists once). Reusing the
-                    // discovery lost gone/late rows (reviews 28432e3c, 00a5506c); fix with a
-                    // core API that measures already-discovered rows if the cost shows.
-                    mode: gitterm_core::work::state::RefreshMode::Full,
-                    candidates: data.summary.candidates.clone(),
-                    issue_keys: data.summary.issue_keys.clone(),
-                    key_repos: data.summary.key_repos.clone(),
-                    previous: previous
-                        .map(|data| data.branches.clone())
-                        .unwrap_or_default(),
-                },
-            ));
+            let result = git
+                .0
+                .block_on(gitterm_core::workspace_overview::refresh_with_discovery(
+                    gitterm_core::work::state::RefreshPlan {
+                        mode: gitterm_core::work::state::RefreshMode::Full,
+                        candidates: data.summary.candidates.clone(),
+                        issue_keys: data.summary.issue_keys.clone(),
+                        key_repos: data.summary.key_repos.clone(),
+                        previous: previous
+                            .map(|data| data.branches.clone())
+                            .unwrap_or_default(),
+                    },
+                    |owned| {
+                        data.branches = owned
+                            .iter()
+                            .cloned()
+                            .map(|mut owned| {
+                                owned.gone = !owned.checkout.is_dir();
+                                BranchStatus {
+                                    owned,
+                                    base: None,
+                                    status: None,
+                                    vs_base: None,
+                                    error: None,
+                                    stamp: GitdirStamp::default(),
+                                    checked_at: SystemTime::now(),
+                                }
+                            })
+                            .collect();
+                        data.publish_partial(previous, &mut publish);
+                    },
+                ));
             data.branches = result.branches;
             data.errors.extend(result.errors);
         }
@@ -1276,6 +1219,12 @@ impl gitterm_core::work::documents::GitDiscovery for WorkGit {
         Ok(rows)
     }
     fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let dot_git = root.join(".git");
+        if dot_git.is_dir() {
+            return dot_git
+                .canonicalize()
+                .map_err(|error| format!("Resolve {}: {error}", dot_git.display()));
+        }
         let path = self.text(
             root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1285,28 +1234,7 @@ impl gitterm_core::work::documents::GitDiscovery for WorkGit {
 }
 impl WorkGit {
     fn main_checkout(&self, dir: &std::path::Path) -> std::path::PathBuf {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-        let Some(root) = gitterm_core::workers::checkout_root(&dir) else {
-            return dir;
-        };
-        if root.join(".git").is_dir() {
-            return dir;
-        }
-        match self.text(
-            &root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        ) {
-            Ok(common) => {
-                let common = std::path::Path::new(common.trim());
-                if common.file_name().is_some_and(|name| name == ".git")
-                    && let (Some(main), Ok(below)) = (common.parent(), dir.strip_prefix(&root))
-                {
-                    return main.join(below);
-                }
-            }
-            Err(error) => eprintln!("[work-sidebar] fold repo {}: {error}", dir.display()),
-        }
-        dir
+        gitterm_core::workers::main_checkout(dir)
     }
     fn text(&self, root: &std::path::Path, args: &[&str]) -> Result<String, String> {
         let mut read_args = vec!["--no-optional-locks"];
@@ -1975,3 +1903,7 @@ pub(crate) fn scan_work_documents(
         &mut WorkGit(runtime),
     ))
 }
+
+#[cfg(test)]
+#[path = "refresh_churn_tests.rs"]
+mod refresh_churn_tests;

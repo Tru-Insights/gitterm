@@ -4265,7 +4265,9 @@ fn w6b_bg119_hidden_overview_uses_gated_refresh_after_sixty_seconds(cx: &mut gpu
 }
 
 #[gpui::test]
-fn w6b_review_f2_visible_poll_retries_after_task_read_failure(cx: &mut gpui::TestAppContext) {
+fn w6b_review_f2_visible_poll_uses_snapshot_and_explicit_load_retries_tasks(
+    cx: &mut gpui::TestAppContext,
+) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let iced = IcedFixture::new();
@@ -4293,26 +4295,37 @@ fn w6b_review_f2_visible_poll_retries_after_task_read_failure(cx: &mut gpui::Tes
     });
     cx.run_until_parked();
     sidebar.read_with(cx, |view, _| {
-        assert!(!view.loading);
-        assert!(view.error.as_ref().unwrap().contains("task store"));
         assert!(
-            !view.tasks.is_empty(),
-            "failed refresh must retain prior rows"
+            !view.loading,
+            "a branch poll must not reload the task/index snapshot"
         );
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert!(view.state.borrow().pane(1).unwrap().last_refresh.unwrap() > before);
+        assert!(!view.tasks.is_empty(), "polls retain task rows");
     });
-    std::fs::write(tasks, valid).unwrap();
-    sidebar.update(cx, |view, cx| {
-        view.poll(true, before + Duration::from_secs(62), cx);
-        assert!(
-            view.loading,
-            "recovered file must be retried on the next visible poll"
-        );
-    });
+    // Explicit loads still surface task read failures and retain prior rows.
+    sidebar.update(cx, |view, cx| view.load(true, cx));
     cx.run_until_parked();
     sidebar.read_with(cx, |view, _| {
         assert!(!view.loading);
+        assert!(view.error.as_ref().unwrap().contains("task store"));
+        assert!(!view.tasks.is_empty());
+    });
+    std::fs::write(tasks, valid).unwrap();
+    sidebar.update(cx, |view, cx| view.load(true, cx));
+    cx.run_until_parked();
+    let recovered = sidebar.read_with(cx, |view, _| {
+        assert!(!view.loading);
         assert!(view.error.is_none(), "{:?}", view.error);
         assert!(!view.tasks.is_empty());
+        view.state.borrow().pane(1).unwrap().last_refresh.unwrap()
+    });
+    sidebar.update(cx, |view, cx| {
+        view.poll(true, recovered + Duration::from_secs(31), cx)
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |view, _| {
+        assert!(view.state.borrow().pane(1).unwrap().last_refresh.unwrap() > recovered);
     });
 }
 

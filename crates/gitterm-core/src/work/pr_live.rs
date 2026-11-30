@@ -19,6 +19,46 @@ pub trait Github {
         Err("Branch PR reader is not configured".into())
     }
     fn identity(&mut self, account: Option<&str>) -> Result<(Self::Credential, String), String>;
+    /// Read-only polling is separate from the credential-pinned confirmation
+    /// path. The CLI implementation uses Iced's poll service unchanged.
+    fn poll(&mut self, request: prs::PollRequest) -> prs::PollOutcome {
+        let mut outcome = prs::PollOutcome::default();
+        let mut identities = BTreeMap::new();
+        for item in request.items {
+            let identity = identities.entry(item.account.clone()).or_insert_with(|| {
+                self.identity(item.account.as_deref())
+                    .and_then(|(credential, login)| {
+                        if item
+                            .account
+                            .as_deref()
+                            .is_some_and(|user| !user.eq_ignore_ascii_case(&login))
+                        {
+                            return Err("Signed-in account does not match github_accounts".into());
+                        }
+                        Ok((credential, login))
+                    })
+            });
+            let fetched = match identity {
+                Ok((credential, login)) => {
+                    if !outcome
+                        .logins
+                        .iter()
+                        .any(|(account, _)| *account == item.account)
+                    {
+                        outcome.logins.push((item.account, login.clone()));
+                    }
+                    self.fetch(&item.key, &item.snapshot, &item.etags, credential)
+                        .map(|fetched| (fetched, login.clone()))
+                }
+                Err(error) => Err(error.clone()),
+            };
+            outcome.results.push(prs::PollResult {
+                key: item.key,
+                fetched,
+            });
+        }
+        outcome
+    }
     fn fetch(
         &mut self,
         key: &PrKey,
@@ -54,6 +94,9 @@ impl Gh {
 }
 impl Github for Gh {
     type Credential = String;
+    fn poll(&mut self, request: prs::PollRequest) -> prs::PollOutcome {
+        self.0.block_on(prs::poll(request))
+    }
     fn branch_prs(
         &mut self,
         repo: &str,
@@ -215,11 +258,8 @@ pub fn poll_and_save(
     github: &mut (impl Github + ?Sized),
 ) -> Result<BTreeMap<Option<String>, String>, String> {
     let now = chrono::Utc::now();
-    let started = std::time::Instant::now();
-    let mut logins = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
-    let mut count = 0;
-    let mut identities = BTreeMap::new();
+    let mut items = Vec::new();
     // Oldest observations go first, so a permanently pending first batch
     // cannot starve later due PRs at the next polling wake.
     let mut wanted: Vec<_> = wanted.into_iter().collect();
@@ -241,41 +281,35 @@ pub fn poll_and_save(
         if !watched.due(watched.interval_for(interval), now) {
             continue;
         }
-        if count >= 25 || started.elapsed() >= prs::POLL_DEADLINE {
+        if items.len() >= 25 {
             break;
         }
-        count += 1;
-        let account = prs::account_for(key.owner(), accounts);
-        let identity = identities.entry(account.clone()).or_insert_with(|| {
-            let (credential, login) = github.identity(account.as_deref())?;
-            if account
-                .as_deref()
-                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&login))
-            {
-                return Err("Signed-in account does not match github_accounts".to_string());
-            }
-            Ok((credential, login))
+        items.push(prs::PollItem {
+            key,
+            account: prs::account_for(watched.key.owner(), accounts),
+            snapshot: watched.snapshot.clone(),
+            etags: watched.etags.clone(),
         });
-        let result = match identity {
-            Ok((credential, login)) => {
-                logins.insert(account, login.clone());
-                github
-                    .fetch(&key, &watched.snapshot, &watched.etags, credential)
-                    .map(|fetched| (fetched, login.clone()))
-            }
-            Err(error) => Err(error.clone()),
-        };
+    }
+    if items.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let outcome = github.poll(prs::PollRequest { items });
+    for result in outcome.results {
+        let watched = watch
+            .prs
+            .get_mut(&result.key.id())
+            .expect("selected watched PR");
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        match result {
+        match result.fetched {
             Ok((fetched, login)) => {
                 watched.absorb(fetched, &login, &at);
             }
             Err(error) => watched.failed(error, &at),
         }
     }
-    if count > 0 {
-        watch.save(path)?;
-    }
+    watch.save(path)?;
+    let logins = outcome.logins.into_iter().collect();
     Ok(logins)
 }
 
