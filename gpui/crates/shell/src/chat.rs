@@ -485,6 +485,7 @@ pub(crate) struct ChatPane {
     _review_subscription: gpui::Subscription,
     _review_context_load: Option<gpui::Task<()>>,
     created_prs: gitterm_core::work::pr_created::CreatedPrs,
+    pub(crate) find_revision: u64,
 }
 /// The provider finished a turn (Iced's `HarnessEvent::TurnCompleted`).
 #[derive(Clone, Debug)]
@@ -647,6 +648,7 @@ impl ChatPane {
             _review_subscription: review_subscription,
             _review_context_load: None,
             created_prs: Default::default(),
+            find_revision: 0,
         };
         if pane.controller.live {
             pane.init_live_tab(cx);
@@ -1108,6 +1110,7 @@ impl ChatPane {
             _review_subscription: review_subscription,
             _review_context_load: None,
             created_prs: Default::default(),
+            find_revision: 0,
         }
     }
     pub(crate) fn set_roster(&mut self, projection: RosterProjection, cx: &mut Context<Self>) {
@@ -1303,6 +1306,7 @@ impl ChatPane {
         }
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.find_revision = self.find_revision.wrapping_add(1);
         if let Some(id) = self.controller.adapter.state().session_id.clone() {
             self.saved.session_id = Some(id);
         }

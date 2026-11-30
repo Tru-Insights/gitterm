@@ -93,9 +93,10 @@ impl Lifetime {
                     let Some(identity) = &session.launch_identity else {
                         continue;
                     };
-                    let process = gitterm_core::worker_process::macos::info(identity.pid)
-                        .map_err(anyhow::Error::msg)
-                        .context("inspect prior GPUI launch identity")?;
+                    let process =
+                        gitterm_core::worker_process::macos::recorded_launch_info(identity.pid)
+                            .map_err(anyhow::Error::msg)
+                            .context("inspect prior GPUI launch identity")?;
                     ensure!(
                         process
                             .is_none_or(|process| process.start_us.to_string() != identity.birth),
@@ -574,6 +575,16 @@ mod tests {
             .unwrap()
             .birth = "0".into();
         std::fs::write(&tasks, serde_json::to_vec(&reused).unwrap()).unwrap();
+        Lifetime::acquire(&roots).unwrap().finish().unwrap();
+        // A recorded PID now owned by another user (EPERM; launchd is root)
+        // cannot be our launch and must not block startup.
+        reused.tasks[0].sessions[0]
+            .launch_identity
+            .as_mut()
+            .unwrap()
+            .pid = 1;
+        std::fs::write(&tasks, serde_json::to_vec(&reused).unwrap()).unwrap();
+        std::fs::write(roots.root().join(RECOVERY), b"simulated crash").unwrap();
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
         std::fs::write(&tasks, &identities).unwrap();
         std::fs::write(roots.root().join(RECOVERY), b"simulated crash").unwrap();

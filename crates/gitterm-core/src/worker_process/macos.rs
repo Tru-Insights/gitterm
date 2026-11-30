@@ -36,6 +36,10 @@ pub fn child_pids(pid: u32) -> Result<Vec<u32>, String> {
 
 /// `None` when the process is gone.
 pub fn info(pid: u32) -> Result<Option<ProcInfo>, String> {
+    info_or_errno(pid).map_err(|error| format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}"))
+}
+
+fn info_or_errno(pid: u32) -> Result<Option<ProcInfo>, std::io::Error> {
     // SAFETY: proc_bsdinfo is plain data; zeroed is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -53,7 +57,7 @@ pub fn info(pid: u32) -> Result<Option<ProcInfo>, String> {
         let error = errno();
         return match error.raw_os_error() {
             Some(libc::ESRCH) | Some(0) | None => Ok(None),
-            _ => Err(format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}")),
+            _ => Err(error),
         };
     }
     let comm: Vec<u8> = info
@@ -68,6 +72,16 @@ pub fn info(pid: u32) -> Result<Option<ProcInfo>, String> {
         comm: String::from_utf8_lossy(&comm).into_owned(),
         start_us: info.pbi_start_tvsec as i64 * 1_000_000 + info.pbi_start_tvusec as i64,
     }))
+}
+
+/// Like [`info`], for a PID recorded by an earlier launch: a process this
+/// user may not inspect (EPERM, another user's) cannot be one of our launches,
+/// so it counts as gone. The PID was reused after our launch exited.
+pub fn recorded_launch_info(pid: u32) -> Result<Option<ProcInfo>, String> {
+    match info_or_errno(pid) {
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(None),
+        other => other.map_err(|error| format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}")),
+    }
 }
 
 pub fn child_info(parent: u32, pid: u32) -> Result<Option<ProcInfo>, String> {
@@ -100,4 +114,19 @@ pub fn descendants(pid: u32) -> Result<Vec<ProcInfo>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod recorded_launch_tests {
+    use super::*;
+
+    #[test]
+    fn another_users_process_is_not_a_recorded_launch() {
+        // launchd (PID 1) is root's: inspecting it is EPERM for this user.
+        let error = info(1).unwrap_err();
+        assert!(error.contains("Operation not permitted"), "{error}");
+        assert_eq!(recorded_launch_info(1).unwrap(), None);
+        let me = recorded_launch_info(std::process::id()).unwrap().unwrap();
+        assert_eq!(me.pid, std::process::id());
+    }
 }

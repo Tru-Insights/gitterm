@@ -179,14 +179,15 @@ impl ChatView {
             self.update_row_find(index, cx);
         }
         if let Some(found) = self.find.active().cloned() {
-            if let Some(turn) = turns::containing(&turns::group(&self.model.rows), found.row) {
+            if let Some(turn) = turns::containing(&self.derived.get(&self.model).turns, found.row) {
                 let id = self.model.rows[turn.user_row].id;
                 if self.folded_turns.remove(&id) {
                     self.find.opened_turns.insert(id);
                     self.sync_turn_visibility(cx);
                 }
             }
-            let work_folds = turns::work_folds(&self.model);
+            let derived = self.derived.get(&self.model);
+            let work_folds = &derived.work;
             if let Some(work) = work_folds
                 .iter()
                 .find(|fold| fold.range.contains(&found.row))
@@ -197,7 +198,8 @@ impl ChatView {
                     self.sync_runs(cx);
                 }
             }
-            if let Some(run) = tool_runs::group(&self.model, &work_folds)
+            if let Some(run) = derived
+                .runs
                 .iter()
                 .find(|run| run.range.contains(&found.row))
             {

@@ -144,9 +144,53 @@ fn image_url(source: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn assistant_source(source: &str) -> String {
-    match markdown::to_mdast(source, &markdown::ParseOptions::gfm()) {
-        Ok(ast) => prepare(source, &ast),
-        Err(_) => crate::model::literal(source),
+    Parsed::new(source).assistant_source().to_owned()
+}
+
+/// Parsing is independent of width, theme and font. Retain the AST and its
+/// prepared source per message; the native text view owns styled layout.
+pub(crate) struct Parsed {
+    pub source: String,
+    ast: Option<Node>,
+    prepared: std::cell::OnceCell<String>,
+}
+
+impl Parsed {
+    pub fn new(source: &str) -> Self {
+        #[cfg(all(test, target_os = "macos"))]
+        crate::view::perf::MARKDOWN.set(crate::view::perf::MARKDOWN.get() + 1);
+        Self {
+            source: source.to_owned(),
+            ast: markdown::to_mdast(source, &markdown::ParseOptions::gfm()).ok(),
+            prepared: Default::default(),
+        }
+    }
+
+    pub fn assistant_source(&self) -> &str {
+        self.prepared.get_or_init(|| {
+            self.ast.as_ref().map_or_else(
+                || crate::model::literal(&self.source),
+                |ast| prepare(&self.source, ast),
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn substantial(&self) -> bool {
+        self.ast.as_ref().is_none_or(|node| {
+            node.children().is_some_and(|children| {
+                children.iter().any(|node| {
+                    matches!(
+                        node,
+                        Node::Heading(_)
+                            | Node::Table(_)
+                            | Node::List(_)
+                            | Node::Blockquote(_)
+                            | Node::Code(_)
+                    )
+                })
+            })
+        })
     }
 }
 

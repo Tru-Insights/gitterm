@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub watch: prs::WatchFile,
     pub plans: HashMap<String, merge_plan::MergePlan>,
@@ -146,6 +146,7 @@ impl LivePrs {
                 if this.stopped.load(Ordering::SeqCst) {
                     break;
                 }
+                let before = this.snapshot();
                 let worker = this.clone();
                 let result = cx
                     .background_executor()
@@ -154,7 +155,9 @@ impl LivePrs {
                 if let Err(error) = result {
                     this.snapshot.lock().unwrap().error = Some(error);
                 }
-                cx.update(|cx| cx.refresh_windows());
+                if this.read(|after| after != &before) {
+                    cx.update(|cx| cx.refresh_windows());
+                }
                 let delay = this.focused.lock().unwrap().delay(Instant::now());
                 tokio::select! {
                     _ = cx.background_executor().timer(delay) => {},

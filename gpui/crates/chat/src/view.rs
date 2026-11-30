@@ -1,3 +1,4 @@
+mod derived;
 mod external;
 /// The host validates the current chat checkout before opening its editor.
 #[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
@@ -20,6 +21,8 @@ mod tool_runs;
 mod transcript;
 pub use scroll::TranscriptScrollerState;
 use scroll::TranscriptScrollerState as MessageScrollerState;
+#[cfg(test)]
+pub(crate) mod perf;
 mod visual;
 pub use visual::{
     VisualFactory, VisualHost, VisualMessage, VisualPlacement, VisualSurface, visual_link,
@@ -221,6 +224,7 @@ pub struct ChatView {
     /// Completed turns whose live runs are gone (Iced's `unwrapLiveRun`).
     completed_seen: usize,
     model: ChatModel,
+    derived: derived::Cache,
     row_views: Vec<Option<Entity<RowView>>>,
     scroller: Entity<MessageScrollerState>,
     find_input: Entity<InputState>,
@@ -312,6 +316,8 @@ impl ChatView {
         let mut composer_state = crate::composer::ComposerState::default();
         composer_state.project(&fixture_composer, None);
         composer_state.activity_replayed = true;
+        let derived = derived::Cache::default();
+        let history_start = derived.get(&model).initial_start();
         let mut this = Self {
             appearance: ChatAppearance::default(),
             width: Default::default(),
@@ -326,7 +332,7 @@ impl ChatView {
                     }
                 })
                 .unwrap_or_default(),
-            history_start: scroll::initial_start(&model),
+            history_start,
             flashed_row: None,
             flash_timer: None,
             records: Arc::new(records),
@@ -373,6 +379,7 @@ impl ChatView {
             completed_seen: model.completed_turns.len(),
             row_views: vec![None; model.rows.len()],
             model,
+            derived,
             scroller,
             find_input,
             find: TranscriptFind::default(),
@@ -441,6 +448,14 @@ impl ChatView {
 
     /// Supply the chat's worker/task roster without giving the view runtime ownership.
     pub fn set_roster(&mut self, rows: Vec<roster::RosterEntry>, cx: &mut Context<Self>) {
+        if self
+            .roster
+            .iter()
+            .filter(|row| !row.id.starts_with("cx:"))
+            .eq(rows.iter())
+        {
+            return;
+        }
         self.roster = rows;
         self.refresh_external_roster();
         self.sync_activity_tick(cx);
@@ -729,6 +744,7 @@ impl ChatView {
                     let live = self.model.live;
                     self.model = rebuilt;
                     self.model.live = live;
+                    self.derived = derived::Cache::default();
                     for (index, view) in self.row_views.iter().enumerate() {
                         if let Some(view) = view {
                             let row = self.model.rows[index].clone();
@@ -1198,6 +1214,7 @@ impl ChatView {
         self.sync_activity_tick(cx);
         match update.presentation {
             Some(Presentation::Replay) => {
+                self.derived = derived::Cache::default();
                 self.model = ChatModel::from_conversation_for(
                     &state.conversation,
                     self.composer_state.backend,
@@ -1236,7 +1253,7 @@ impl ChatView {
                 self.open_subs.clear();
                 self.completed_seen = self.model.completed_turns.len();
                 self.open_folds_for_attention();
-                self.history_start = scroll::initial_start(&self.model);
+                self.history_start = self.derived.get(&self.model).initial_start();
                 self.scroller
                     .update(cx, |scroller, cx| scroller.reset(self.model.rows.len(), cx));
                 self.reset_find(cx);
@@ -1251,18 +1268,23 @@ impl ChatView {
             }
             None => {}
         }
+        let mut requests_changed = false;
         for row in &mut self.model.rows {
             if let Some(request) = &mut row.request
                 && !request.resolved
             {
                 request.identity = state.request_identity(source, &request.owner, &request.id);
                 request.resolved = request.identity.is_none();
+                requests_changed |= request.resolved;
             }
             if let Some(card) = self.cards.get(&row.id) {
                 card.update(cx, |card, cx| {
                     card.sync(row.clone(), self.read_only_reason.is_some(), cx)
                 });
             }
+        }
+        if requests_changed {
+            self.derived.invalidate();
         }
         // Create the first card even before the transcript has ever been measured.
         self.pending_panel(window, cx);
@@ -1337,10 +1359,8 @@ impl ChatView {
             return view.clone();
         }
         let row = self.model.rows[index].clone();
-        let work_folds = turns::work_folds(&self.model);
-        let run = tool_runs::group(&self.model, &work_folds)
-            .into_iter()
-            .find(|run| run.range.contains(&index));
+        let derived = self.derived.get(&self.model);
+        let run = derived.run_at(index).cloned();
         let run_open = run.as_ref().is_none_or(|run| {
             self.open_runs
                 .contains(&self.model.rows[run.range.start].id)
@@ -1360,18 +1380,12 @@ impl ChatView {
         let run_summary = run
             .filter(|run| run.range.start == index)
             .map(|run| run.label);
-        let groups = turns::group(&self.model.rows);
-        let turn = groups
-            .iter()
-            .find(|turn| turn.user_row == index || turn.contains(index))
-            .cloned();
+        let turn = derived.turn_at(index).cloned();
         let turn_collapsed = turn.as_ref().is_some_and(|turn| {
             self.folded_turns
                 .contains(&self.model.rows[turn.user_row].id)
         });
-        let work = work_folds
-            .into_iter()
-            .find(|fold| fold.range.contains(&index));
+        let work = derived.work_at(index).cloned();
         let work_open = work.as_ref().is_none_or(|fold| {
             self.open_work
                 .contains(&self.model.rows[fold.range.start].id)
@@ -1427,8 +1441,9 @@ impl ChatView {
         let open = self.folded.get(&row.id).copied();
         let queued = self.queued_tag(&row);
         let block_gap = self.block_top_gap(index);
+        let markdown = self.derived.markdown_body(&row);
         let view = cx.new(|cx| {
-            let mut view = RowView::new(row, index, scroller, cx);
+            let mut view = RowView::with_markdown(row, &markdown, index, scroller, cx);
             if let Some(open) = open {
                 view.open = open;
             }
@@ -1472,11 +1487,10 @@ impl ChatView {
         view
     }
     fn sync_runs(&mut self, cx: &mut Context<Self>) {
-        let work_folds = turns::work_folds(&self.model);
-        let runs = tool_runs::group(&self.model, &work_folds);
+        let derived = self.derived.get(&self.model);
         for (index, view) in self.row_views.iter().enumerate() {
             let Some(view) = view else { continue };
-            let run = runs.iter().find(|run| run.range.contains(&index));
+            let run = derived.run_at(index);
             let tooltip = run
                 .map(|run| tool_runs::tooltip(&self.model.rows[run.range.clone()]))
                 .unwrap_or_default();
@@ -1493,7 +1507,7 @@ impl ChatView {
                     .contains(&self.model.rows[run.range.start].id)
             });
             let hidden = run.is_some_and(|run| run.range.start != index && !open);
-            let work = work_folds.iter().find(|fold| fold.range.contains(&index));
+            let work = derived.work_at(index);
             let work_summary = work
                 .filter(|fold| fold.range.start == index)
                 .map(|fold| fold.label.clone());
@@ -1540,7 +1554,8 @@ impl ChatView {
         }
     }
     fn pending_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let pending = self.model.pending_rows();
+        let derived = self.derived.get(&self.model);
+        let pending = &derived.pending;
         if pending.is_empty() {
             return div().into_any_element();
         }
@@ -1619,13 +1634,16 @@ impl ChatView {
         self.sync_turn_visibility(cx);
     }
     fn sync_turn_visibility(&mut self, cx: &mut Context<Self>) {
-        let groups = turns::group(&self.model.rows);
+        let derived = self.derived.get(&self.model);
         let hidden = (0..self.model.rows.len())
             .map(|index| {
-                turns::containing(&groups, index).is_some_and(|turn| {
-                    self.folded_turns
-                        .contains(&self.model.rows[turn.user_row].id)
-                })
+                derived
+                    .turn_at(index)
+                    .filter(|turn| turn.contains(index))
+                    .is_some_and(|turn| {
+                        self.folded_turns
+                            .contains(&self.model.rows[turn.user_row].id)
+                    })
             })
             .collect::<Vec<_>>();
         for (index, view) in self.row_views.iter().enumerate() {
@@ -1645,6 +1663,7 @@ impl ChatView {
     fn start_replay(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.replay.take();
         self.model = ChatModel::default();
+        self.derived = derived::Cache::default();
         self.row_views.clear();
         self.cards.clear();
         self.recent_rows.clear();
@@ -1767,6 +1786,7 @@ impl ChatView {
         changed: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.derived.invalidate();
         self.row_views.resize(self.model.rows.len(), None);
         // Iced opens a live thinking block (a replayed one starts closed)...
         for row in &self.model.rows[count..] {
@@ -2255,14 +2275,15 @@ struct RowView {
     output_full: bool,
 }
 impl RowView {
-    fn new(
+    fn with_markdown(
         row: Row,
+        source: &str,
         index: usize,
         scroller: Entity<MessageScrollerState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let text = cx.new(|cx| {
-            TextViewState::markdown(&copy::markdown_body(&row), cx)
+            TextViewState::markdown(source, cx)
                 .selectable(true)
                 .scrollable(row.tool.is_some())
                 .motion(TextViewMotion::default().with_stream_fade(Duration::from_millis(280)))
