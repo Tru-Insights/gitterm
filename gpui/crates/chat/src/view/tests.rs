@@ -3313,6 +3313,82 @@ fn h11_delegation_fold_shows_kind_model_target_state_marker_and_toggles(cx: &mut
 }
 
 #[gpui::test]
+fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContext) {
+    use crate::delegation::tests::card;
+    let (chat, cx) = setup(vec![], cx);
+    cx.simulate_resize(size(px(1400.), px(1000.)));
+    // Exercise an already rendered anchor, before its worker kind is known.
+    chat.update(cx, |view, cx| {
+        let changed = view
+            .model
+            .apply_agent(&gitterm_core::chat::state::AgentEvent::Other(
+                serde_json::json!({"kind":"delegation_anchor","delegation_id":"review-1"}),
+            ));
+        view.refresh_rows(0, true, changed, cx);
+    });
+    draw(cx);
+    install_card(card("implement", "running"), &chat, cx);
+    let check = |expected: bool, chat: &Entity<ChatView>, cx: &mut VisualTestContext| {
+        chat.read_with(cx, |view, cx| {
+            assert_eq!(view.row_views[0].as_ref().unwrap().read(cx).open, expected);
+        });
+        assert_eq!(cx.debug_bounds("delegation-body-0").is_some(), expected);
+    };
+    check(false, &chat, cx);
+    click_selector("delegation-fold-0".into(), cx);
+    check(true, &chat, cx);
+    install_card(blocked_worker_card(), &chat, cx);
+    check(true, &chat, cx);
+    assert!(cx.debug_bounds("delegation-report-0").is_some());
+    click_selector("delegation-fold-0".into(), cx);
+    check(false, &chat, cx);
+    assert!(cx.debug_bounds("delegation-report-0").is_none());
+    for state in ["running", "blocked", "completed"] {
+        let mut worker = card("implement", state);
+        worker.worker.as_mut().unwrap()["session_state"] = serde_json::json!(state);
+        install_card(worker, &chat, cx);
+        check(false, &chat, cx);
+    }
+    // Row-view eviction must not substitute the default for the user's choice.
+    click_selector("delegation-fold-0".into(), cx);
+    chat.update(cx, |view, _| {
+        view.row_views.fill(None);
+        view.recent_rows.clear();
+    });
+    draw(cx);
+    check(true, &chat, cx);
+    click_selector("delegation-fold-0".into(), cx);
+    let mut adapter = crate::adapter::ChatAdapter::default();
+    let target = gitterm_core::session::Target {
+        tab_id: 1,
+        session_uid: "placeholder-chat".into(),
+        task_id: None,
+        task_session_id: None,
+    };
+    let stamp = adapter.begin_runtime(target);
+    for expected in [false, true] {
+        if expected {
+            click_selector("delegation-fold-0".into(), cx);
+        }
+        let update = adapter.reset_history();
+        chat.update_in(cx, |view, window, cx| {
+            view.present(&stamp, adapter.state(), update, window, cx)
+        });
+        install_card(card("implement", "running"), &chat, cx);
+        check(expected, &chat, cx);
+    }
+    click_selector("roster-dlg:review-1".into(), cx);
+    check(true, &chat, cx);
+    let mut dismissed = card("implement", "completed");
+    dismissed.delegation.dismissed_at = Some("now".into());
+    install_card(dismissed.clone(), &chat, cx);
+    check(false, &chat, cx);
+    chat.update(cx, |view, _| view.row_views.fill(None));
+    draw(cx);
+    check(false, &chat, cx);
+}
+
+#[gpui::test]
 fn worker_disclosures_survive_composer_typing(cx: &mut TestAppContext) {
     let (chat, cx) = setup(finished_turns(3_000), cx);
     let first = chat.read_with(cx, |view, _| view.model.rows.len());
@@ -3329,10 +3405,18 @@ fn worker_disclosures_survive_composer_typing(cx: &mut TestAppContext) {
     });
     cx.simulate_resize(size(px(1200.), px(1600.)));
     draw(cx);
-    // Iced's newCard starts open. The human closes all, then opens one.
-    for index in 0..3 {
-        click_selector(format!("delegation-fold-{}", first + index), cx);
-    }
+    // Workers start closed; only the chosen worker opens.
+    chat.read_with(cx, |view, cx| {
+        for index in 0..3 {
+            assert!(
+                !view.row_views[first + index]
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .open
+            );
+        }
+    });
     click_selector(format!("delegation-fold-{}", first + 1), cx);
     chat.update_in(cx, |view, window, cx| {
         view.composer
@@ -4420,6 +4504,7 @@ fn delegation_card_uses_iced_block_sizes_and_boxes(cx: &mut TestAppContext) {
     let (chat, cx) = setup(vec![], cx);
     cx.simulate_resize(size(px(900.), px(900.)));
     install_card(blocked_worker_card(), &chat, cx);
+    click_selector("delegation-fold-0".into(), cx);
     let card = cx.debug_bounds("delegation-card-0").expect("card");
     let path = cx.debug_bounds("delegation-path-0").expect("path line");
     let banner = cx.debug_bounds("delegation-banner-0").expect("banner box");
@@ -4692,6 +4777,7 @@ fn d24_handoff_sections_space_letters_and_indent_lists_40px(cx: &mut TestAppCont
     let (chat, cx) = setup(vec![], cx);
     cx.simulate_resize(size(px(900.), px(900.)));
     install_card(blocked_worker_card(), &chat, cx);
+    click_selector("delegation-fold-0".into(), cx);
     let body = bounds_of("delegation-body-0".into(), cx);
     let item = bounds_of("delegation-section-item-0-3".into(), cx);
     let indent = f32::from(item.left() - body.left()) - 22.;

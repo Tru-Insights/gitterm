@@ -79,6 +79,7 @@ fn headless(fixture: &Path) -> App {
         review_config: config.review.clone(),
         model_policy: config.policy.clone(),
         delegation_runs: HashMap::new(),
+        worker_card_open: HashMap::new(),
         worker_pr_scans: gitterm::worker_prs::Scans::default(),
         delegation_waiting_counts: HashMap::new(),
         chat_config: config.chat.clone(),

@@ -58,6 +58,7 @@ use gpui_component::{
     text::{RangeHighlight, SelectionFormat, TextView, TextViewMotion, TextViewState},
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     rc::Rc,
@@ -211,6 +212,8 @@ pub struct ChatView {
     /// Counts `render` calls, so eviction knows which rows this frame drew.
     frame: u64,
     folded: HashMap<u64, bool>,
+    /// Worker disclosure belongs to its delegation, not a positional row ID.
+    worker_open: Rc<RefCell<HashMap<String, bool>>>,
     retained_edit_expansion: HashMap<u64, HashSet<usize>>,
     /// Iced's `card.selected`, kept while a card's row view is evicted.
     retained_finding_selection: HashMap<u64, HashSet<String>>,
@@ -369,6 +372,7 @@ impl ChatView {
             recent_rows: VecDeque::new(),
             frame: 0,
             folded: HashMap::new(),
+            worker_open: Rc::default(),
             retained_edit_expansion: HashMap::new(),
             retained_finding_selection: HashMap::new(),
             checkout_head: None,
@@ -1436,8 +1440,17 @@ impl ChatView {
         let block_gap = self.block_top_gap(index);
         let markdown = self.derived.markdown_body(&row);
         let view = cx.new(|cx| {
-            let mut view = RowView::with_markdown(row, &markdown, index, scroller, cx);
-            if let Some(open) = open {
+            let mut view = RowView::with_markdown(
+                row,
+                &markdown,
+                index,
+                scroller,
+                self.worker_open.clone(),
+                cx,
+            );
+            if let Some(open) = open
+                && view.worker_key().is_none()
+            {
                 view.open = open;
             }
             view.sub_open = self.open_subs.contains(&view.row.id);
@@ -2240,6 +2253,7 @@ struct RowView {
     markdown_highlight_theme: Arc<gpui_component::highlighter::HighlightTheme>,
     output_text: Option<Entity<TextViewState>>,
     open: bool,
+    worker_open: Rc<RefCell<HashMap<String, bool>>>,
     /// Iced's nested `details.subagent`, closed until the human opens it.
     sub_open: bool,
     sub_text: Option<Entity<TextViewState>>,
@@ -2273,6 +2287,7 @@ impl RowView {
         source: &str,
         index: usize,
         scroller: Entity<MessageScrollerState>,
+        worker_open: Rc<RefCell<HashMap<String, bool>>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let text = cx.new(|cx| {
@@ -2289,7 +2304,7 @@ impl RowView {
         });
         let open = match (&row.delegation, &row.tool) {
             (None, None) if row.external_run.is_some() => false,
-            (Some(card), _) => card.delegation.dismissed_at.is_none(),
+            (Some(card), _) => !card.is_worker() && card.delegation.dismissed_at.is_none(),
             // Iced opens a tool card, live or replayed, until its result.
             (None, Some(tool)) => tool.output.is_none(),
             // A delegation placeholder starts open, as Iced's newCard.
@@ -2324,6 +2339,7 @@ impl RowView {
             markdown_highlight_theme: copy::assistant_highlight_theme(),
             output_text: None,
             open,
+            worker_open,
             sub_open: false,
             sub_text: None,
             work_failed: 0,
@@ -2344,12 +2360,45 @@ impl RowView {
             cwd: None,
             output_full: false,
         };
+        view.restore_worker_open();
         view.update_output_text(cx);
         view.update_sub_text(cx);
         view.prepare_sent_images(cx);
         view
     }
+    fn worker_key(&self) -> Option<&str> {
+        self.row
+            .delegation
+            .as_ref()
+            .filter(|card| card.is_worker())?;
+        self.row.roster_id.as_deref()
+    }
+    fn retain_worker_open(&self) {
+        if let Some(key) = self.worker_key() {
+            self.worker_open
+                .borrow_mut()
+                .insert(key.to_owned(), self.open);
+        }
+    }
+    fn restore_worker_open(&mut self) {
+        if let Some(key) = self.worker_key() {
+            let saved = self.worker_open.borrow().get(key).copied();
+            if let Some(open) = saved {
+                self.open = open;
+            }
+            if self
+                .row
+                .delegation
+                .as_ref()
+                .is_some_and(|card| card.delegation.dismissed_at.is_some())
+            {
+                self.open = false;
+            }
+        }
+    }
     fn set_row(&mut self, row: Row, cx: &mut Context<Self>) {
+        let first_worker = self.row.delegation.is_none()
+            && row.delegation.as_ref().is_some_and(|card| card.is_worker());
         let images_changed = self.row.images != row.images;
         // Iced's showEdit replaces the diff view, collapsing Show all.
         if self.row.edits() != row.edits() {
@@ -2368,8 +2417,13 @@ impl RowView {
                 .is_some_and(|card| card.delegation.dismissed_at.is_some())
         {
             self.open = false;
+            self.retain_worker_open();
         }
         self.row = row;
+        if first_worker {
+            self.open = false;
+            self.restore_worker_open();
+        }
         self.update_output_text(cx);
         self.update_sub_text(cx);
         if self.visual.is_none() {
@@ -2444,6 +2498,7 @@ impl RowView {
     }
     fn toggle(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.retain_worker_open();
         let opening = self.open;
         self.scroller.update(cx, |state, cx| {
             state.hold_for_toggle(opening, false, cx);

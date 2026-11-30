@@ -22,6 +22,54 @@
   const send = (card) => [...card.querySelectorAll('button')].find((button) => button.textContent === 'Send to Claude');
   try {
     {
+      const id = 'worker-fold';
+      const worker = record(id, 'implement', 'running');
+      window.__appendEvent({ kind: 'delegation_anchor', delegation_id: id });
+      const card = append(worker);
+      const header = card.querySelector('summary');
+      check('new worker starts collapsed', !card.open);
+      // Use the real summary default action, including clicks on its text.
+      if (card.open) header.click();
+      card.querySelector('.dlg-kind').click();
+      check('worker header text opens its body', card.open && card.querySelector('.dlg-body').getBoundingClientRect().height > 0);
+      append({ ...worker, status: { state: 'blocked' } });
+      check('blocked update keeps the same open card node', card === document.querySelector('[data-delegation-id="worker-fold"]') && card.open);
+      header.click();
+      check('blocked worker header closes full report', !card.open && !card.querySelector('.dlg-body').checkVisibility());
+      for (const state of ['running', 'blocked', 'completed']) {
+        append({ ...worker, status: { state } });
+        window.__insertComposerText('draft');
+        check(state + ' update and typing preserve closed worker', !card.open);
+      }
+      const replay = () => {
+        window.__resetConversation();
+        window.__replay([{ kind: 'delegation_anchor', delegation_id: id }, { kind: 'delegation', delegation: { ...worker, status: { state: 'blocked' } } }]);
+        return document.querySelector('[data-delegation-id="worker-fold"]');
+      };
+      let rebuilt = replay();
+      check('closed blocked worker stays closed after reset and replay', !rebuilt.open);
+      if (!rebuilt.open) rebuilt.querySelector('summary').click();
+      rebuilt = replay();
+      check('opened worker stays open after reset and replay', rebuilt.open);
+      rebuilt.querySelector('summary').click();
+      window.__revealRosterItem('dlg:' + id);
+      check('roster reveal opens worker', rebuilt.open);
+      const review = append(record('fold-review', 'review', 'running'));
+      check('review still starts open', review.open);
+      window.__appendEvent({ kind: 'delegation', delegation: record('host-open', 'implement', 'running'), worker_open: true });
+      const restored = document.querySelector('[data-delegation-id="host-open"]');
+      check('host restores open choice in a new card after page eviction', restored.open);
+      restored.querySelector('summary').click();
+      window.__appendEvent({ kind: 'delegation', delegation: record('host-open', 'implement', 'blocked'), worker_open: true });
+      check('stale host update cannot override a newer local close', !restored.open);
+      check('worker click publishes closed choice to host', calls.some((call) => call.type === 'worker_card_open' && call.delegationId === 'host-open' && call.open === false));
+      restored.querySelector('summary').click();
+      append(record('host-open', 'implement', 'completed', { dismissed_at: '2026-11-01T10:02:00Z' }));
+      check('dismissed worker closes', !restored.open);
+      const consult = append(record('fold-consult', 'consult', 'running'));
+      check('consult still starts open', consult.open);
+    }
+    {
       const long = append(record('long-head', 'implement', 'running', { child: { runner: 'task_session', model: 'model · in ' + 'very-long-worktree-name-'.repeat(8) } }));
       const head = long.querySelector('summary').getBoundingClientRect();
       const stateEl = long.querySelector('.dlg-state').getBoundingClientRect();

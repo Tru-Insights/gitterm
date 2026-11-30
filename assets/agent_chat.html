@@ -3133,6 +3133,7 @@
   // replay, since cards are not in Claude's transcript). A card is created
   // at its anchor, or at the end of the timeline when it has none.
   const cards = new Map();       // delegation_id -> card
+  const workerOpen = new Map();  // user disclosure choices, retained through reset/replay
   let checkoutHead = null;       // the tab's current HEAD (__setDelegationHead)
   const SEVERITIES = ['P0', 'P1', 'P2', 'P3'];
   function shortHead(h) { return h ? String(h).slice(0, 7) : '?'; }
@@ -3155,6 +3156,11 @@
       body: root.appendChild(el('div', 'dlg-body')),
       wasDismissed: false, seq: ++rosterSeq,
     };
+    summary.addEventListener('click', (event) => {
+      if (!card.data || !isWorker(card.data)) return;
+      event.preventDefault();
+      setWorkerOpen(card, !root.open);
+    });
     cards.set(id, card);
     append(root);
     return card;
@@ -3167,6 +3173,9 @@
     const d = ev.delegation;
     if (!d || !d.delegation_id) { console.warn('delegation event without a record', ev); return; }
     const card = cards.get(d.delegation_id) || newCard(d.delegation_id);
+    if (!card.data && isWorker(d)) {
+      card.root.open = workerOpen.get(card.id) ?? ev.worker_open ?? false;
+    }
     card.data = d;
     card.activity = ev.activity || null;
     card.held = !!ev.held;
@@ -3181,6 +3190,11 @@
   // worktree_path, branch, session_state, progress, tab_open}) mirrors the
   // task session; the record's status carries done / blocked.
   function isWorker(d) { return d.kind === 'implement'; }
+  function setWorkerOpen(card, open) {
+    card.root.open = open;
+    workerOpen.set(card.id, open);
+    postIpc({ type: 'worker_card_open', delegationId: card.id, open });
+  }
   function workerState(card) { return (card.worker && card.worker.session_state) || state(card.data); }
   function workerHead(card) {
     const w = card.worker || {};
@@ -3270,7 +3284,10 @@
     const dismissed = !!d.dismissed_at;
     const worker = isWorker(d);
     card.root.className = 'dlg ' + (worker ? workerState(card) : st) + (dismissed ? ' dismissed' : '');
-    if (dismissed && !card.wasDismissed) card.root.open = false;
+    if (dismissed && !card.wasDismissed) {
+      if (worker) setWorkerOpen(card, false);
+      else card.root.open = false;
+    }
     card.wasDismissed = dismissed;
     card.kindEl.textContent = worker ? workerHead(card) : kindLabel(d) + ' · ' + childModel(d);
     card.kindEl.title = card.kindEl.textContent;
@@ -3654,7 +3671,11 @@
     showEarlierUntil(target);
     openFoldsAround(target);
     if (target.tagName === 'DETAILS') target.open = true;
-    if (row.details) row.details.open = true;
+    if (row.details) {
+      const card = cards.get(row.details.dataset.delegationId);
+      if (card && card.data && isWorker(card.data)) setWorkerOpen(card, true);
+      else row.details.open = true;
+    }
     follow = false;
     jumpBtn.classList.add('visible');
     target.scrollIntoView({ block: row.details ? 'start' : 'nearest' });
