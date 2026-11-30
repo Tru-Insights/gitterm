@@ -282,11 +282,12 @@ pub(crate) struct IcedCatalog {
 impl IcedCatalog {
     pub fn read(config: &Path) -> Result<Self> {
         let path = config.join("workspaces.json");
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("read Iced workspaces {}", path.display()))?;
-        let file: gitterm_core::workspace_config::WorkspacesFile =
+        let file = gitterm_core::file_read_cache::read(&path, || {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("read Iced workspaces {}", path.display()))?;
             serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse Iced workspaces {}", path.display()))?;
+                .with_context(|| format!("parse Iced workspaces {}", path.display()))
+        })?;
         Ok(Self::from_document(config, file))
     }
     pub(crate) fn from_document(

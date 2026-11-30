@@ -261,6 +261,7 @@ impl Row {
 }
 
 pub struct WorkSidebar {
+    read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     /// Task/worker projections have no clock or disclosure inputs. Replaced
     /// only when authoritative tasks/workers or workspace identity change.
     task_rows_cache: RefCell<Option<Vec<Row>>>,
@@ -377,6 +378,7 @@ impl WorkSidebar {
     }
     pub fn new(workspace: WorkspaceFacts, state: Rc<RefCell<State>>) -> Self {
         Self {
+            read_cache: Default::default(),
             task_rows_cache: RefCell::new(None),
             editor_name: "VS Code".into(),
             workspace,
@@ -632,33 +634,39 @@ impl WorkSidebar {
             .cloned();
         let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cache = self.read_cache.clone();
         let job = cx.background_executor().spawn(async move {
-            let focus = if load_focus && saved.chats.is_empty() {
-                crate::work_background::load_focus(&source.config, std::path::Path::new(&saved.dir))
-            } else {
-                focus
-            };
-            let plans = gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(
-                &source.config,
-            ));
-            let accounts = read_pr_accounts(&source.config);
-            let result = crate::data::IcedWorkData::read(
-                &source.config,
-                &tasks,
-                id,
-                &saved,
-                focus.clone(),
-                previous.as_ref(),
-                |data| {
-                    _ = sender.send((
-                        Ok(data.clone()),
-                        plans.clone(),
-                        accounts.clone(),
-                        focus.clone(),
-                    ));
-                },
-            );
-            _ = sender.send((result, plans, accounts, focus));
+            cache.scope(|| {
+                let focus = if load_focus && saved.chats.is_empty() {
+                    crate::work_background::load_focus(
+                        &source.config,
+                        std::path::Path::new(&saved.dir),
+                    )
+                } else {
+                    focus
+                };
+                let plans = gitterm_core::merge_plan::load_plans(
+                    &gitterm_core::merge_plan::plans_dir(&source.config),
+                );
+                let accounts = read_pr_accounts(&source.config);
+                let result = crate::data::IcedWorkData::read(
+                    &source.config,
+                    &tasks,
+                    id,
+                    &saved,
+                    focus.clone(),
+                    previous.as_ref(),
+                    |data| {
+                        _ = sender.send((
+                            Ok(data.clone()),
+                            plans.clone(),
+                            accounts.clone(),
+                            focus.clone(),
+                        ));
+                    },
+                );
+                _ = sender.send((result, plans, accounts, focus));
+            })
         });
         cx.spawn(async move |view, cx| {
             while let Some((mut result, plans, accounts, loaded_focus)) = receiver.recv().await {
@@ -2659,24 +2667,19 @@ fn marker(expanded: bool) -> &'static str {
 }
 
 fn read_pr_accounts(config: &std::path::Path) -> BTreeMap<String, String> {
-    let path = config.join("github-accounts.json");
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            eprintln!("Read {}: {error}", path.display());
-            BTreeMap::new()
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(error) => {
-            eprintln!("Read {}: {error}", path.display());
-            BTreeMap::new()
-        }
-    }
+    crate::pr_live::read_accounts(config).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        BTreeMap::new()
+    })
 }
 
 impl EventEmitter<WorkSidebarOutcome> for WorkSidebar {}
 
 impl Render for WorkSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::idle_redraw_tests::SIDEBAR_RENDERS
+            .set(crate::idle_redraw_tests::SIDEBAR_RENDERS.get() + 1);
         if !self.has_loaded()
             || self
                 .state

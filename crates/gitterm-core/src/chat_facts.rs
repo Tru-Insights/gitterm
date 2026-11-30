@@ -652,14 +652,16 @@ pub fn facts_path(dir: &Path, backend: ChatBackend, session_id: &str) -> Result<
 
 /// The facts file at `path`; `Ok(None)` when there is none yet.
 pub fn load_facts(path: &Path) -> Result<Option<ChatFacts>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| format!("{} is not a facts file: {error}", path.display()))
+    crate::file_read_cache::read(path, || {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("{} is not a facts file: {error}", path.display()))
+    })
 }
 
 /// A child session named by GitTerm's own records (delegations, tasks).
