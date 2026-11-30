@@ -108,14 +108,14 @@ pub fn read<T: Clone + Send + Sync + 'static, E>(
     let before = stamp(path);
     {
         let mut state = cache.state.lock().unwrap();
-        if let (true, Ok(before)) = (cache.reuse, &before) {
-            if let Some(entry) = state.entries.get(&key) {
-                if &entry.stamp == before {
-                    if let Some(value) = entry.value.downcast_ref::<T>() {
-                        return Ok(value.clone());
-                    }
-                }
-            }
+        let hit = before
+            .as_ref()
+            .ok()
+            .filter(|_| cache.reuse)
+            .and_then(|before| state.entries.get(&key).filter(|e| &e.stamp == before))
+            .and_then(|entry| entry.value.downcast_ref::<T>().cloned());
+        if let Some(value) = hit {
+            return Ok(value);
         }
         state.entries.remove(&key);
         let counts = state.counts.entry(path.to_owned()).or_default();
@@ -123,16 +123,17 @@ pub fn read<T: Clone + Send + Sync + 'static, E>(
         counts.parses += usize::from(matches!(before, Ok(Some(_))));
     }
     let value = load()?;
-    if let (true, Ok(before)) = (cache.reuse, before) {
-        if stamp(path).ok().as_ref() == Some(&before) {
-            cache.state.lock().unwrap().entries.insert(
-                key,
-                Entry {
-                    stamp: before,
-                    value: Box::new(value.clone()),
-                },
-            );
-        }
+    let unchanged = before
+        .ok()
+        .filter(|before| cache.reuse && stamp(path).ok().as_ref() == Some(before));
+    if let Some(before) = unchanged {
+        cache.state.lock().unwrap().entries.insert(
+            key,
+            Entry {
+                stamp: before,
+                value: Box::new(value.clone()),
+            },
+        );
     }
     Ok(value)
 }
