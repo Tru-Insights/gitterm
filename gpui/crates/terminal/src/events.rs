@@ -56,6 +56,7 @@ struct Shared {
     state: Mutex<SessionState>,
     input_rejected: AtomicBool,
     dirty: AtomicBool,
+    notification_pending: AtomicBool,
     effects_dirty: AtomicBool,
     output_ready: AtomicBool,
     revision: AtomicU64,
@@ -147,6 +148,12 @@ impl EventProxy {
     }
     pub fn mark_dirty(&self) {
         self.0.dirty.store(true, Ordering::Release);
+        self.0.notification_pending.store(true, Ordering::Release);
+    }
+    /// Publishing a change must not depend on painting it: hidden terminals
+    /// retain a stale snapshot until shown, but must not keep waking the window.
+    pub fn take_notification(&self) -> bool {
+        self.0.notification_pending.swap(false, Ordering::AcqRel)
     }
     pub fn record_error(&self, error: String) {
         self.set_state(SessionState::Error(error.clone()));
@@ -205,6 +212,20 @@ impl EventListener for EventProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notifications_are_consumed_independently_of_snapshots_and_effects() {
+        let proxy = EventProxy::default();
+        proxy.send_event(Event::Title("Placeholder".into()));
+        assert!(proxy.take_notification());
+        assert!(!proxy.take_notification());
+        assert!(proxy.is_dirty(), "hidden snapshot still needs syncing");
+        assert_eq!(proxy.take().title.as_deref(), Some("Placeholder"));
+        // A new change between notification and paint must publish again.
+        proxy.mark_dirty();
+        proxy.clear_dirty();
+        assert!(proxy.take_notification());
+        assert!(!proxy.take_notification());
+    }
     #[test]
     fn ui_effects_coalesce_and_survive_snapshot_dirty_reset() {
         let proxy = EventProxy::default();

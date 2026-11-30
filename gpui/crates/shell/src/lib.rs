@@ -49,6 +49,8 @@ mod view_preferences;
 pub use live::launch_mode;
 pub use startup_failure::show_startup_failure;
 #[cfg(test)]
+mod idle_redraw_tests;
+#[cfg(test)]
 mod modal_input_tests;
 mod notifications;
 mod owner;
