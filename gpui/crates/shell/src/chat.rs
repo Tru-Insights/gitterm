@@ -22,6 +22,8 @@ mod background_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
+pub(crate) mod queue_fixture;
+#[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
 mod tests;

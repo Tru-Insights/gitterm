@@ -212,6 +212,8 @@ pub struct ComposerState {
     pub checkout_notice: Option<String>,
     started_at_ms: Option<u64>,
     ended_at_ms: Option<u64>,
+    /// Iced's __replay omits elapsed time until a new live turn starts.
+    pub(crate) activity_replayed: bool,
     output_tokens: Option<u64>,
     cost_usd: Option<f64>,
     pub(crate) slash_index: usize,
@@ -374,6 +376,7 @@ impl ComposerState {
         let was_streaming = self.started_at_ms.is_some() && self.ended_at_ms.is_none();
         let mut reset = state.conversation.is_empty();
         let mut activity = "Working".to_string();
+        let mut pending_activity = "Needs you".to_string();
         let mut started = None;
         let mut ended = None;
         let mut completed = None;
@@ -419,6 +422,19 @@ impl ComposerState {
                 AgentEvent::Harness(HarnessEvent::ItemCompleted { .. }) => {
                     activity = "Working".into()
                 }
+                AgentEvent::Harness(HarnessEvent::RuntimeRequest {
+                    request_id, kind, ..
+                }) if state.pending_requests.contains(request_id) => {
+                    pending_activity = match kind {
+                        gitterm_core::chat::types::RuntimeRequestKind::Question { .. } => {
+                            "Waiting for your answer".into()
+                        }
+                        gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                            tool_name,
+                            ..
+                        } => format!("Waiting for approval: {tool_name}"),
+                    };
+                }
                 AgentEvent::Harness(HarnessEvent::ConversationReset { .. }) => {
                     activity = "Working".into();
                     reset = true;
@@ -452,7 +468,7 @@ impl ComposerState {
             }
         });
         self.status = if self.pending_request {
-            "Needs you".into()
+            pending_activity
         } else {
             match &state.state {
                 AgentSessionState::Idle => completed
@@ -715,7 +731,9 @@ impl ComposerState {
     pub fn status_at(&self, now: u64) -> String {
         let mut status = self.status.clone();
         let mut meta = Vec::new();
-        if let Some(start) = self.started_at_ms {
+        if !self.activity_replayed
+            && let Some(start) = self.started_at_ms
+        {
             meta.push(elapsed(
                 self.ended_at_ms.unwrap_or(now).saturating_sub(start),
             ));
@@ -923,9 +941,8 @@ mod ui {
                     .child({ let send = Button::new("send").debug_selector(|| "composer-send".into())
                         .child(div().text_size(px(appearance.size(13.))).child("Send")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.accent)).text_color(rgb(palette.base))
                         .disabled(send_blocked)
-                        // The instance `bg` outlives the disabled style, so a
-                        // read-only chat dims Send and Stop as Iced's `button:disabled` does.
-                        .when(disabled, |send| send.opacity(0.4))
+                        // The instance `bg` outlives the disabled style.
+                        .when(send_blocked, |send| send.opacity(0.4))
                         .on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
                         match self.send_tooltip(disabled || self.pending_request) { Some(tip) => send.tooltip(tip), None => send } })
                     .child(Button::new("stop").custom(ButtonCustomVariant::new(cx).color(rgb(palette.err).into()).foreground(rgb(palette.base).into()).hover(rgb(palette.err).into()).active(rgb(palette.err).into())).debug_selector(|| "composer-stop".into()).child(div().text_size(px(appearance.size(13.))).child("Stop")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.err)).text_color(rgb(palette.base)).border_1().border_color(rgb(palette.err)).rounded(px(6.))

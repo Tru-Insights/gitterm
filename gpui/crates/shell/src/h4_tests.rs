@@ -11,7 +11,7 @@ fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn synthetic_transcript() -> Vec<gitterm_gpui_chat::events::Record> {
+pub(crate) fn synthetic_transcript() -> Vec<gitterm_gpui_chat::events::Record> {
     use gitterm_gpui_chat::events::{Entry, HarnessEvent, ItemKind, Record, TurnStatus};
     let mut records = Vec::new();
     for turn in 0..3_000 {
