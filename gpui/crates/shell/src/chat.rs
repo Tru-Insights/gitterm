@@ -107,8 +107,6 @@ impl Controller {
                 |_, _| {},
             );
         }
-        let mut chat_facts = gitterm_core::chat_facts::runtime::LiveFacts::default();
-        chat_facts.request_catch_up();
         Self {
             adapter,
             target,
@@ -119,7 +117,7 @@ impl Controller {
             live: false,
             remote: false,
             message: 0,
-            chat_facts,
+            chat_facts: Default::default(),
             correlations: HashMap::new(),
             config: resume::default_config(),
         }
@@ -1726,10 +1724,15 @@ impl From<Session> for OwnedRuntime {
 /// existing preview disk queue does. Ordinary close callbacks only enqueue.
 pub(crate) struct RuntimeShutdown {
     sender: std::sync::mpsc::Sender<ShutdownCommand>,
+    maintenance: gitterm_core::shutdown::Operations,
 }
 type FactsJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
+type SnapshotJob = Box<
+    dyn FnOnce(gitterm_core::turn_snapshots::MaintenanceControl) -> std::result::Result<(), String>
+        + Send,
+>;
 enum ShutdownCommand {
-    SnapshotMaintenance(FactsJob),
+    SnapshotMaintenance(SnapshotJob),
     Facts(
         FactsJob,
         tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
@@ -1747,6 +1750,8 @@ enum ShutdownCommand {
 impl RuntimeShutdown {
     pub fn new() -> Arc<Self> {
         let (sender, receiver) = std::sync::mpsc::channel();
+        let maintenance = gitterm_core::shutdown::Operations::default();
+        let periodic = maintenance.clone();
         std::thread::Builder::new()
             .name("preview-chat-shutdown".into())
             .spawn(move || {
@@ -1757,9 +1762,35 @@ impl RuntimeShutdown {
                 while let Ok(command) = receiver.recv() {
                     match command {
                         ShutdownCommand::SnapshotMaintenance(job) => {
-                            if let Err(error) = job() {
-                                eprintln!("[turns] cleanup failed: {error}");
-                                errors.push(error);
+                            if periodic.started() {
+                                continue;
+                            }
+                            let cancelled = periodic.clone();
+                            let control = gitterm_core::turn_snapshots::MaintenanceControl {
+                                cancelled: Arc::new(move || cancelled.started()),
+                            };
+                            let (send, receive) = std::sync::mpsc::sync_channel(1);
+                            let started = std::thread::Builder::new()
+                                .name("chat-snapshot-maintenance".into())
+                                .spawn(move || {
+                                    if let Err(error) = job(control) {
+                                        eprintln!("[turns] cleanup failed: {error}");
+                                    }
+                                    let _ = send.send(());
+                                });
+                            if let Err(error) = started {
+                                eprintln!("[turns] start cleanup: {error}");
+                            } else {
+                                // Iced drops periodic jobs from its quit barrier.
+                                // Let an in-flight git child drain under core's
+                                // store lock, without blocking required saves.
+                                while !periodic.started() {
+                                    match receive.recv_timeout(std::time::Duration::from_millis(10))
+                                    {
+                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                        _ => break,
+                                    }
+                                }
                             }
                         }
                         ShutdownCommand::Facts(job, reply) => {
@@ -1808,7 +1839,13 @@ impl RuntimeShutdown {
                 }
             })
             .expect("create preview chat shutdown thread");
-        Arc::new(Self { sender })
+        Arc::new(Self {
+            sender,
+            maintenance,
+        })
+    }
+    pub(crate) fn begin_quit(&self) {
+        self.maintenance.begin(crate::lifetime::DRAIN_TIMEOUT);
     }
     fn enqueue(&self, session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
         // Preview has no persistent recorder, and uses this token to cancel

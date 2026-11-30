@@ -187,6 +187,7 @@ impl WorkspaceOwner {
             });
         }
         let chat_quit = cx.on_app_quit(|owner: &mut Self, cx| {
+            owner.chat_shutdown.begin_quit();
             for chat in owner.chats.values() {
                 chat.update(cx, |chat, cx| chat.quit_runtime(cx));
             }

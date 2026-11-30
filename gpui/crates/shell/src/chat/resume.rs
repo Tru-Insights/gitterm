@@ -497,6 +497,12 @@ impl ChatPane {
         else {
             return;
         };
+        // Like Iced's start_agent_history_load: catch up when this local chat
+        // is selected, rather than scanning every restored pane on quit.
+        if self.remote.is_none() {
+            self.controller.chat_facts.request_catch_up();
+            self.flush_chat_facts(true, cx);
+        }
         // Launch-setting events belong after admission; they are not live output.
         if let Some(launch) = &self.deferred_live {
             self.controller.seed_launch(&launch.settings.borrow());
@@ -747,12 +753,32 @@ mod tests {
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
             assert!(!pane.history_loading);
+            assert!(!pane.controller.chat_facts.has_pending());
             assert!(
                 !format!("{:?}", pane.controller.adapter.state().conversation)
                     .contains("placeholder history")
             );
             assert!(pane.controller.runtime.is_none());
         });
+        let facts = gitterm_core::chat_facts::runtime::facts_path(
+            &gitterm_core::chat_facts::runtime::facts_dir(&dir.path().join("live")),
+            gitterm_core::chats::ChatBackend::Claude,
+            "placeholder-history-bg33",
+        )
+        .unwrap();
+        assert!(!facts.exists(), "hidden history must not schedule catch-up");
+        pane.update(cx, |pane, cx| pane.load_saved_history(cx));
+        let shutdown = pane.read_with(cx, |pane, _| pane.shutdown.clone());
+        shutdown.drain().unwrap();
+        let before = std::fs::read(&facts).unwrap();
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            assert!(!pane.controller.chat_facts.has_pending());
+            assert!(pane.chat_facts_job(true, cx).is_none());
+            pane.quit_runtime(cx);
+        });
+        shutdown.drain().unwrap();
+        assert_eq!(std::fs::read(facts).unwrap(), before);
     }
 
     #[gpui::test]

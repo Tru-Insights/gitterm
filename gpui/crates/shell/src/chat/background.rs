@@ -9,12 +9,16 @@ use std::{
 
 const SNAPSHOT_SWEEP: Duration = Duration::from_secs(3600);
 
+#[cfg(test)]
+#[path = "quit_tests.rs"]
+mod quit_tests;
+
 fn snapshot_job(
     root: PathBuf,
     workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
     chats: Option<Vec<String>>,
-) -> FactsJob {
-    Box::new(move || {
+) -> SnapshotJob {
+    Box::new(move |control| {
         let roots = gitterm_core::turn_snapshots::SnapshotRoots::new(
             root.join("turn-snapshots"),
             std::env::temp_dir(),
@@ -37,17 +41,18 @@ fn snapshot_job(
             .enable_all()
             .build()
             .map_err(|e| format!("snapshot maintenance runtime: {e}"))?
-            .block_on(gitterm_core::turn_snapshots::maintain(
+            .block_on(gitterm_core::turn_snapshots::maintain_cancellable(
                 &roots,
                 gitterm_core::chat_facts::facts_dir(&root),
                 dirs,
                 chats,
+                control,
             ))
     })
 }
 
 impl RuntimeShutdown {
-    fn enqueue_snapshot_maintenance(&self, job: FactsJob) -> Result<(), String> {
+    fn enqueue_snapshot_maintenance(&self, job: SnapshotJob) -> Result<(), String> {
         self.sender
             .send(ShutdownCommand::SnapshotMaintenance(job))
             .map_err(|_| "snapshot maintenance queue stopped".to_string())
