@@ -1554,6 +1554,14 @@ impl ChatView {
                 })
             })
             .clone();
+        card.update(cx, |card, cx| {
+            if card.appearance != self.appearance || card.pending_count != pending.len() {
+                card.appearance = self.appearance;
+                card.pending_count = pending.len();
+                cx.notify();
+            }
+        });
+        let question = self.model.rows[index].kind == RowKind::Question;
         div()
             .id("pending-request-panel")
             .debug_selector(|| "pending-request-panel".into())
@@ -1572,7 +1580,7 @@ impl ChatView {
             .when(position > 0, |panel| {
                 panel.child("Earlier worker requests · read-only")
             })
-            .when(pending.len() > 1, |panel| {
+            .when(pending.len() > 1 && !question, |panel| {
                 panel.child(format!("{} of {}", position + 1, pending.len()))
             })
             .child(
