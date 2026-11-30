@@ -1,7 +1,6 @@
 //! Issue 87: an adopted task pane closes and reports as Iced's task tab.
 use super::*;
 use crate::workspace_bar::AttentionKind;
-use gpui::Focusable as _;
 
 /// A shell over `launches` whose first launch, of `task` (Codex), is
 /// adopted and started, with its task session.
@@ -134,8 +133,9 @@ fn a_blocked_worker_pane_needs_the_user_until_typed_into(cx: &mut TestAppContext
     report(&launches, &task, &session, "blocked", vcx);
     assert_eq!(attention(vcx), Some(AttentionKind::NeedsYou));
 
-    let pane = vcx.read(|cx| shell.read(cx).active(cx).panes[&crate::session_pane_id(id)].clone());
-    vcx.update(|window, cx| pane.read(cx).focus_handle(cx).focus(window, cx));
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.select_session_id(id, window, cx)
+    });
     vcx.run_until_parked();
     vcx.simulate_keystrokes("x");
     assert_eq!(attention(vcx), None);
@@ -460,8 +460,9 @@ fn blocked_worker<'a>(
     shell.update(vcx, |shell, _| shell.selected_task = Some(task.clone()));
     report(launches, &task, &session, "blocked", vcx);
     let id = session_holding(&shell, &session, vcx).unwrap();
-    let pane = vcx.read(|cx| shell.read(cx).active(cx).panes[&crate::session_pane_id(id)].clone());
-    vcx.update(|window, cx| pane.read(cx).focus_handle(cx).focus(window, cx));
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.select_session_id(id, window, cx)
+    });
     vcx.run_until_parked();
     (shell, vcx, task, session)
 }

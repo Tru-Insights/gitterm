@@ -1745,6 +1745,7 @@ impl Shell {
         {
             return;
         }
+        let focus = !matches!(&launch, Some(PaneStart::Adopt { focus: false, .. }));
         let live = self.live_chat_enabled(cx);
         let transient_run = live && matches!(&launch, Some(PaneStart::Launch(_)));
         let used: HashSet<_> = self
@@ -1914,7 +1915,7 @@ impl Shell {
                     },
                 });
         }
-        if placement == DockPlacement::Center {
+        if focus && placement == DockPlacement::Center {
             state.active_session = Some(SessionId(id));
         }
         if placement == DockPlacement::Bottom {
@@ -1937,12 +1938,15 @@ impl Shell {
             }
             None | Some(PaneStart::RestoreBottom) => {}
         }
-        if placement == DockPlacement::Center {
+        if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
             self.activate_session_context(workspace, SessionId(id), cx);
             self.workspace_mut_for_context(workspace).active_session = Some(SessionId(id));
         }
-        if self.workspace(workspace).on_bar() {
+        if !focus {
+            // A background worker belongs in the strip, outside the visible dock.
+            cx.notify();
+        } else if self.workspace(workspace).on_bar() {
             self.show_workspace_pane(workspace, &pane_id, window, cx);
         } else {
             // Keep-running workspaces receive their tab without taking focus.
@@ -1999,6 +2003,7 @@ impl Shell {
                 view,
                 target,
                 startup_command: launched.startup_command.clone(),
+                focus: launched.focus,
             }),
             window,
             cx,
@@ -2022,8 +2027,20 @@ impl Shell {
             .iter()
             .find(|s| self.workspace(workspace).panes.get(&session_pane_id(s.id)) == Some(&pane))
             .map(|s| s.id);
+        if !launched.focus {
+            // No dock event is emitted for a background tab; save its inventory explicitly.
+            save_layout(self.workspace_mut_for_context(workspace), cx);
+        }
         if let Some(id) = id {
             self.persist_live_local_terminal(workspace, id, false, cx);
+            if !launched.focus {
+                // OpenTabs selects its last tab; preserve the user's saved selection too.
+                self.persist_live_selection(
+                    workspace,
+                    self.workspace(workspace).active_session,
+                    cx,
+                );
+            }
         }
         Some(pane)
     }
@@ -6856,6 +6873,7 @@ enum PaneStart {
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {
+        focus: bool,
         view: Entity<gitterm_terminal::TerminalView>,
         target: gitterm_core::session::Target,
         /// What the terminal runs, kept on its layout entry as Iced keeps it
