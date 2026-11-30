@@ -102,6 +102,101 @@ fn names(view: &Entity<FilesView>, cx: &mut VisualTestContext) -> Vec<String> {
 
 // All clicks use GPUI's headless platform, never native windows or OS input.
 #[gpui::test]
+fn restored_session_all_folders_clears_panel_and_parent_stays_within_repo(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("work");
+    let repo = fixture.path().join("example-repo");
+    let config = fixture.path().join("config");
+    fs::create_dir_all(home.join("docs")).unwrap();
+    fs::create_dir_all(repo.join("child/nested")).unwrap();
+    fs::create_dir(&config).unwrap();
+    fs::write(repo.join("root.txt"), "root").unwrap();
+    fs::write(repo.join("child/child.txt"), "child").unwrap();
+    let document = serde_json::from_value(serde_json::json!({
+        "active_workspace": 0,
+        "workspaces": [{"name":"Example work", "abbrev":"EW", "color":"blue",
+            "dir":home, "chats":["placeholder-chat"], "repos":[repo],
+            "tabs":[{"dir":repo.join("child"), "repo_dir":repo, "session_uid":"placeholder-session"}]}]
+    }))
+    .unwrap();
+    let catalog = crate::workspace_config::IcedCatalog::from_document(&config, document);
+    let model = WorkspaceStatus::from_iced(&catalog);
+    let workspace = crate::data::WorkspaceId(1);
+    let mut store = WorkspaceStore::new(&config);
+    store.iced = Some(catalog);
+    let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
+    let (view, cx) = cx
+        .add_window_view(|_, cx| FilesView::new(workspace, Rc::new(LocalData(owner.clone())), cx));
+    draw(cx);
+    click(cx, "files-root-1");
+    wait_for(&view, "root.txt", cx);
+    assert!(cx.debug_bounds("files-parent").is_none());
+    click_entry(&view, "child", cx);
+    wait_for(&view, "child.txt", cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.parent()),
+        Some(repo.clone())
+    );
+    click(cx, "files-parent");
+    wait_for(&view, "root.txt", cx);
+    assert!(cx.debug_bounds("files-parent").is_none());
+    click(cx, "files-all-folders");
+    // A real session keeps panel_repo in the owner; asynchronous owner updates
+    // must not put Files straight back into that repo after the click.
+    owner.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    assert!(cx.debug_bounds("files-root-0").is_some());
+    assert!(cx.debug_bounds("files-root-1").is_some());
+    assert!(cx.debug_bounds("files-root-2").is_some());
+    assert!(cx.debug_bounds("files-all-folders").is_none());
+    assert!(cx.debug_bounds("files-parent").is_none());
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.roots.as_ref().unwrap(),
+            &[home.clone(), repo.clone(), home.join("docs")]
+        );
+    });
+    owner.read_with(cx, |owner, _| {
+        let session = owner.model.active_sessions[&workspace];
+        assert!(owner.model.session_contexts[&session].panel_repo.is_none());
+        assert_eq!(
+            owner.model.session_contexts[&session].cwd,
+            repo.join("child")
+        );
+    });
+    click(cx, "files-root-2");
+    click(cx, "files-all-folders");
+    owner.read_with(cx, |owner, _| {
+        let session = owner.model.active_sessions[&workspace];
+        assert_eq!(
+            owner.model.session_contexts[&session].cwd,
+            repo.join("child")
+        );
+    });
+    owner.update(cx, |owner, cx| {
+        let session = owner.model.active_sessions[&workspace];
+        owner
+            .model
+            .session_contexts
+            .get_mut(&session)
+            .unwrap()
+            .task_root = Some(repo.clone());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("files-root-1").is_some(),
+        "a task context is not an explicit Files root selection"
+    );
+    click(cx, "files-root-1");
+    wait_for(&view, "root.txt", cx);
+    assert!(cx.debug_bounds("files-parent").is_none());
+}
+
+#[gpui::test]
 fn folder_click_replaces_listing_and_parent_returns_without_inline_expansion(
     cx: &mut TestAppContext,
 ) {

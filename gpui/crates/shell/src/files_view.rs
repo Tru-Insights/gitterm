@@ -195,6 +195,33 @@ impl FilesView {
         }
         self.navigate(root, cx);
     }
+    fn all_folders(&mut self, cx: &mut Context<Self>) {
+        self.browsing_root = None;
+        if let Some(owner) = &self.owner {
+            owner.update(cx, |owner, cx| {
+                if !self.remote
+                    && let Some(tab) = self
+                        .session
+                        .and_then(|id| owner.model.session_contexts.get_mut(&id))
+                {
+                    // Iced's OpenRepoPanel(Files, None) clears the panel override,
+                    // not just the rendered list. Otherwise sync reopens the repo.
+                    tab.panel_repo = None;
+                    let root = tab.panel_root();
+                    owner.dispatch(
+                        crate::workspace_status::Intent::ContextChanged {
+                            workspace: self.workspace,
+                            root,
+                        },
+                        std::time::Instant::now(),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        }
+        self.sync(cx);
+    }
     fn navigate(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
         self.directory = directory.clone();
         if let Some(owner) = &self.owner {
@@ -386,8 +413,13 @@ impl FilesView {
                 self.source_root = root;
                 self.browsing_root = None;
             }
-            if overridden {
-                self.browsing_root = Some(self.source_root.clone());
+            if !self.remote
+                && let Some(tab) =
+                    session.and_then(|id| owner.read(cx).model.session_contexts.get(&id))
+            {
+                // Iced shows All folders only for an explicit repo selection;
+                // a task or followed worktree does not select a Files root.
+                self.browsing_root = tab.panel_repo.clone();
             }
             if !self.remote
                 && let Some(saved) = owner.read(cx).iced_workspace(self.workspace)
@@ -661,10 +693,7 @@ impl Render for FilesView {
                                 .debug_selector(|| "files-all-folders-label".into())
                                 .child("← All folders"),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browsing_root = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.all_folders(cx))),
                 ),
             );
         }

@@ -3030,6 +3030,7 @@ impl crate::Shell {
             )
             .collect();
         self.chat_backfill_running = true;
+        self.chat_backfill_note = None;
         self.owner.update(cx, |owner, cx| {
             owner.error = None;
             cx.notify();
@@ -3047,6 +3048,7 @@ impl crate::Shell {
             _ = shell.update_in(cx, |shell, window, cx| {
                 shell.chat_backfill_running = false;
                 let note = match result { Ok(report) => report.summary(), Err(error) => format!("Indexing failed: {error}") };
+                shell.chat_backfill_note = Some(note.clone());
                 shell.owner.update(cx, |owner, cx| { owner.error = Some(note); cx.notify(); });
                 shell.reduce_find(gitterm_core::find::state::Intent::LoadIndex { machine: None, now: std::time::Instant::now(), force: true }, window, cx);
                 for sidebar in shell.work_sidebars.values() { sidebar.update(cx, |sidebar, cx| sidebar.load(true, cx)); }
