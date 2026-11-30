@@ -422,14 +422,6 @@ pub(super) fn block_starts_from(
     }
     starts
 }
-#[cfg(test)]
-pub(super) fn initial_start(model: &ChatModel) -> usize {
-    let starts = block_starts(model);
-    starts
-        .get(crate::interactions::history_start(starts.len()))
-        .copied()
-        .unwrap_or(0)
-}
 
 #[cfg(test)]
 #[path = "scroll_tests.rs"]

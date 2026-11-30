@@ -2277,17 +2277,16 @@ impl WorkSidebar {
             }) && let Some(groups) = snapshot
                 .groups
                 .get(&crate::workspace_config::iced_layout_key(saved))
+                && self.pull_requests != *groups
             {
-                if self.pull_requests != *groups {
-                    self.pull_requests = groups.clone();
-                }
+                self.pull_requests = groups.clone();
             }
             for group in &mut self.pull_requests {
                 for pr in &mut group.prs {
-                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id()) {
-                        if pr != watched {
-                            *pr = watched.clone();
-                        }
+                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id())
+                        && pr != watched
+                    {
+                        *pr = watched.clone();
                     }
                 }
             }

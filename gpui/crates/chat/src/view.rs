@@ -2238,16 +2238,6 @@ struct RowView {
     output_full: bool,
 }
 impl RowView {
-    #[cfg(test)]
-    fn new(
-        row: Row,
-        index: usize,
-        scroller: Entity<MessageScrollerState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let source = copy::markdown_body(&row);
-        Self::with_markdown(row, &source, index, scroller, cx)
-    }
     fn with_markdown(
         row: Row,
         source: &str,
