@@ -13,7 +13,6 @@ struct SlideViewport {
 pub(super) struct WorkspaceSlide {
     pub shell: WeakEntity<Shell>,
     pub panels: HashMap<WorkspaceId, gpui::Stateful<gpui::Div>>,
-    pub background_work: Vec<(WorkspaceId, Entity<work_sidebar::WorkSidebar>)>,
 }
 impl RenderOnce for WorkspaceSlide {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -94,31 +93,6 @@ impl RenderOnce for WorkspaceSlide {
                     .children(contents.remove(&id)),
             );
         }
-        // A neighbour's Work sidebar is now mounted in the strip; do not mount
-        // the same retained entity a second time for background fact loading.
-        let background_work = self
-            .background_work
-            .into_iter()
-            .filter_map(|(id, sidebar)| {
-                let state = shell
-                    .read(cx)
-                    .workspaces
-                    .iter()
-                    .find(|w| w.workspace.id == id)?;
-                let visible = !contents.contains_key(&id)
-                    && !state.store.regions.sidebar_collapsed
-                    && state.store.regions.sidebar_mode == SidebarMode::Work;
-                (!visible).then_some(sidebar)
-            })
-            .collect::<Vec<_>>();
-        panels = panels.child(
-            div()
-                .absolute()
-                .size(px(0.))
-                .invisible()
-                .overflow_hidden()
-                .children(background_work),
-        );
         let weak = self.shell;
         panels.child(
             gpui::canvas(

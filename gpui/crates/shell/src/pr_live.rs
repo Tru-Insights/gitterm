@@ -83,6 +83,29 @@ pub(crate) struct LivePrs {
 }
 pub(crate) type ClientFactory =
     Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
+
+fn read_pr_index(
+    config: &std::path::Path,
+    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+    links: &[chat_facts::ChildLink],
+    home: Option<&std::path::Path>,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    // The Live reader already catches up unhosted chats and attaches facts.
+    // A second catch-up with an empty hosted set rescans active conversations
+    // that Iced leaves to their live writers.
+    let mut index = home
+        .map(|home| crate::data::read_live_chat_index(config, workspaces, home))
+        .unwrap_or_default();
+    for entry in chat_facts::saved_facts_index(&chat_facts::facts_dir(config), links, |message| {
+        eprintln!("{message}")
+    }) {
+        if !index.iter().any(|existing| existing.id == entry.id) {
+            index.push(entry);
+        }
+    }
+    chat_facts::resolve_tree(&mut index, links);
+    index
+}
 #[cfg(not(test))]
 fn default_client() -> ClientFactory {
     Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?)))
@@ -223,28 +246,10 @@ impl LivePrs {
         }
         let facts = chat_facts::facts_dir(&self.root);
         #[cfg(not(test))]
-        let mut index = dirs::home_dir()
-            .map(|home| crate::data::read_live_chat_index(&self.root, &workspaces, &home))
-            .unwrap_or_default();
+        let home = dirs::home_dir();
         #[cfg(test)]
-        let mut index = Vec::new();
-        let owned = workspaces
-            .iter()
-            .flat_map(|workspace| workspace.chats.iter().cloned())
-            .collect();
-        let hosted = Default::default();
-        chat_facts::runtime::catch_up_workspace_prs(&index, &owned, &hosted, &facts, None);
-        chat_facts::attach_facts(&mut index, &facts);
-        for entry in chat_facts::saved_facts_index(&facts, &links, |message| eprintln!("{message}"))
-        {
-            if !index
-                .iter()
-                .any(|e: &gitterm_core::chats::ChatIndexEntry| e.id == entry.id)
-            {
-                index.push(entry);
-            }
-        }
-        chat_facts::resolve_tree(&mut index, &links);
+        let home: Option<PathBuf> = None;
+        let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
         let mut snapshot = self.snapshot();
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
@@ -1043,6 +1048,50 @@ impl crate::Shell {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn pr_index_catches_up_once_and_leaves_hosted_chats_to_live_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let transcript = home.join(".claude/projects/placeholder/placeholder-chat.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let lines = [
+            serde_json::json!({"type":"user","cwd":root.path(),"timestamp":"2026-11-29T10:00:00Z","message":{"content":"Placeholder request"}}),
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"create","input":{"command":"gh pr create"}}]}}),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/example/placeholder/pull/1"}]}}),
+        ];
+        std::fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let mut workspace: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(serde_json::json!({
+            "name":"Placeholder", "dir":root.path(), "abbrev":"P", "color":"blue", "chats":["placeholder-chat"],
+            "tabs":[{"dir":root.path(), "tab_kind":"agent", "chat_session_id":"placeholder-chat", "agent_config":{"backend":"claude", "model":"default"}}]
+        })).unwrap();
+        let facts = chat_facts::facts_path(
+            &chat_facts::facts_dir(root.path()),
+            gitterm_core::chats::ChatBackend::Claude,
+            "placeholder-chat",
+        )
+        .unwrap();
+        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home));
+        assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
+        assert!(
+            !facts.exists(),
+            "hosted chat must not be caught up a second time"
+        );
+        workspace.tabs.clear();
+        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home));
+        assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
+        let saved = chat_facts::load_facts(&facts).unwrap().unwrap();
+        assert_eq!(saved.prs.len(), 1);
+        assert_eq!(saved.prs[0].key().id(), "example/placeholder#1");
+    }
+
     use gitterm_core::{
         merge_plan::{PrKey, PrState},
         prs::{Fetched, PrSnapshot, PullCore, WatchedPr},

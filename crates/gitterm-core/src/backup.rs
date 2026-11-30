@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString},
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     ops::ControlFlow,
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
@@ -166,6 +166,10 @@ fn read_regular(path: &Path) -> io::Result<fs::File> {
         return Err(invalid(format!("not a regular file: {}", path.display())));
     }
     Ok(file)
+}
+fn read_json<T: serde::de::DeserializeOwned>(reader: impl Read) -> io::Result<T> {
+    // serde_json's reader otherwise requests one byte per read syscall.
+    Ok(serde_json::from_reader(BufReader::new(reader))?)
 }
 fn excluded(name: &str) -> bool {
     // Chrome's regenerable directories use capitalized names on disk.
@@ -513,8 +517,7 @@ fn create_with(
     // inside the state root. Exclude them before walking any source contents.
     let tasks = root.join("tasks.json");
     if fs::symlink_metadata(&tasks).is_ok_and(|meta| meta.is_file() && !meta.is_symlink()) {
-        let document: crate::tasks::TaskStoreDocument =
-            serde_json::from_reader(read_regular(&tasks)?)?;
+        let document: crate::tasks::TaskStoreDocument = read_json(read_regular(&tasks)?)?;
         manifest.worktrees.extend(
             document
                 .tasks
@@ -689,7 +692,7 @@ fn verify_data(
     root: &Path,
     mut check: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Manifest> {
-    let manifest: Manifest = serde_json::from_reader(read_regular(&destination.join(MANIFEST))?)?;
+    let manifest: Manifest = read_json(read_regular(&destination.join(MANIFEST))?)?;
     if manifest.root != root {
         return Err(invalid("backup root differs from selected root"));
     }
@@ -761,6 +764,55 @@ pub fn verify(destination: &Path, root: &Path) -> io::Result<Manifest> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn large_manifest_uses_bounded_reads_and_verifies_without_changing_bytes() {
+        struct CountReads<'a> {
+            file: fs::File,
+            reads: &'a mut usize,
+        }
+        impl Read for CountReads<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                *self.reads += 1;
+                self.file.read(bytes)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("desktop");
+        let destination = temp.path().join("backup");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(destination.join("state")).unwrap();
+        let manifest = Manifest {
+            root: fs::canonicalize(&root).unwrap(),
+            entries: (0..20000)
+                .map(|id| Entry {
+                    path: format!("chat-meta/placeholder-{id:05}-{}", "x".repeat(100)).into(),
+                    kind: Kind::Absent,
+                })
+                .collect(),
+            worktrees: vec![],
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        assert!(bytes.len() > 3_000_000);
+        let path = destination.join(MANIFEST);
+        fs::write(&path, &bytes).unwrap();
+        fs::write(destination.join(COMPLETE), b"verified\n").unwrap();
+        let mut reads = 0;
+        let decoded: Manifest = read_json(CountReads {
+            file: read_regular(&path).unwrap(),
+            reads: &mut reads,
+        })
+        .unwrap();
+        assert!(reads <= bytes.len().div_ceil(8192) + 2, "{reads} reads");
+        assert_eq!(serde_json::to_vec_pretty(&decoded).unwrap(), bytes);
+        let verified = verify(&destination, &root).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&verified).unwrap(), bytes);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        eprintln!(
+            "large backup manifest: {} bytes, {reads} reads",
+            bytes.len()
+        );
+    }
+
     #[test]
     fn original_bytes_verified_absence_failure_and_no_source_mutation() {
         let temp = tempfile::tempdir().unwrap();

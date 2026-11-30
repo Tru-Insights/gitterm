@@ -7,6 +7,7 @@ use gpui::App;
 #[derive(Default)]
 pub(crate) struct RosterFacts {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    pub workspace_tasks: std::collections::HashMap<u64, std::collections::HashSet<String>>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
 }
@@ -51,8 +52,27 @@ impl RosterFacts {
     pub(crate) fn read(source: &std::path::Path, tasks: &TaskSource) -> anyhow::Result<Self> {
         let store = tasks.load()?;
         let catalog = crate::workspace_config::IcedCatalog::read(source)?;
+        // Resolve path aliases on the existing background read, never during
+        // rendering/navigation. Membership shares this roster snapshot's life.
+        let workspace_tasks = catalog
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, workspace)| {
+                (
+                    index as u64 + 1,
+                    store
+                        .tasks()
+                        .iter()
+                        .filter(|task| task_in_workspace(task, workspace))
+                        .map(|task| task.task_id.clone())
+                        .collect(),
+                )
+            })
+            .collect();
         Ok(Self {
             tasks: store.tasks().to_vec(),
+            workspace_tasks,
             workers: store.delegations().iter().rev().cloned().collect(),
             tabs: catalog
                 .workspaces
@@ -529,6 +549,47 @@ pub(crate) struct IcedWorkData {
     documents: gitterm_core::work::documents::ScanResult,
     errors: Vec<String>,
 }
+
+fn task_in_workspace(
+    task: &gitterm_core::tasks::TaskRecord,
+    saved: &gitterm_core::workspace_config::WorkspaceConfig,
+) -> bool {
+    use gitterm_core::tasks::{TaskLifecycle, WorkspaceLocationIdentity};
+    use std::path::Path;
+    if task.lifecycle == TaskLifecycle::Archived {
+        return false;
+    }
+    let equal = |a: &Path, b: &Path| {
+        a == b
+            || a.canonicalize().unwrap_or_else(|_| a.to_owned())
+                == b.canonicalize().unwrap_or_else(|_| b.to_owned())
+    };
+    match (&task.workspace.location, &saved.location) {
+        (WorkspaceLocationIdentity::Local { directory }, _)
+            if crate::work_background::local(saved) =>
+        {
+            let root = match &saved.location {
+                Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
+                    Path::new(root)
+                }
+                _ => Path::new(&saved.dir),
+            };
+            equal(directory, Path::new(&saved.dir)) || equal(directory, root)
+        }
+        (
+            WorkspaceLocationIdentity::RemoteAgent {
+                remote_id: a,
+                root: ar,
+            },
+            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
+                remote_id: b,
+                root: br,
+                ..
+            }),
+        ) => a == b && ar == br,
+        _ => false,
+    }
+}
 impl IcedWorkData {
     pub fn read(
         config: &std::path::Path,
@@ -660,17 +721,12 @@ impl IcedWorkData {
             a.canonicalize().unwrap_or_else(|_| a.to_owned())
                 == b.canonicalize().unwrap_or_else(|_| b.to_owned())
         };
-        let workspace_root = match &saved.location {
-            Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
-                Path::new(root)
-            }
-            _ => Path::new(&saved.dir),
-        };
-        let mut tasks: Vec<_> = store.tasks().iter().filter(|t| t.lifecycle != TaskLifecycle::Archived && match (&t.workspace.location, &saved.location) {
-            (WorkspaceLocationIdentity::Local { directory }, _) if local => equal(directory, Path::new(&saved.dir)) || equal(directory, workspace_root),
-            (WorkspaceLocationIdentity::RemoteAgent { remote_id: a, root: ar }, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { remote_id: b, root: br, .. })) => a == b && ar == br,
-            _ => false,
-        }).cloned().collect();
+        let mut tasks: Vec<_> = store
+            .tasks()
+            .iter()
+            .filter(|task| task_in_workspace(task, saved))
+            .cloned()
+            .collect();
         tasks.sort_by(|a, b| {
             crate::tasks::sort_bucket(a)
                 .cmp(&crate::tasks::sort_bucket(b))
