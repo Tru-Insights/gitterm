@@ -55,8 +55,10 @@ impl RenderOnce for WorkspaceSlide {
         cx.set_global(SlideProbe(viewport.downgrade()));
         let offset = viewport.read(cx).slide.offset;
         let moving = viewport.read(cx).slide.moving();
+        // RenderOnce reads do not subscribe Shell to the retained viewport.
+        // Repaint its owner only while a slide changes, including its final frame.
         if moving || was_moving {
-            let tick = viewport.clone();
+            let tick = shell.clone();
             window.on_next_frame(move |_, cx| tick.update(cx, |_, cx| cx.notify()));
         }
         let mut panels = div().relative().size_full().overflow_hidden();
@@ -124,14 +126,13 @@ impl RenderOnce for WorkspaceSlide {
                 move |bounds, hitbox, window, cx| {
                     let measured = f32::from(bounds.size.width);
                     if viewport.read(cx).width != measured {
-                        viewport.update(cx, |state, cx| {
-                            state.width = measured;
-                            cx.notify();
-                        });
+                        viewport.update(cx, |state, _| state.width = measured);
+                        _ = weak.update(cx, |_, cx| cx.notify());
                     }
                     let ids: Vec<_> = order.iter().map(|&i| input.workspaces[i].id).collect();
                     let count = ids.len();
                     let peek_state = viewport.clone();
+                    let peek_shell = weak.clone();
                     window.on_mouse_event(
                         move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                             if phase == gpui::DispatchPhase::Capture {
@@ -146,10 +147,8 @@ impl RenderOnce for WorkspaceSlide {
                                     (false, false)
                                 };
                                 if peek_state.read(cx).slide.peek != peek {
-                                    peek_state.update(cx, |state, cx| {
-                                        state.slide.peek = peek;
-                                        cx.notify();
-                                    });
+                                    peek_state.update(cx, |state, _| state.slide.peek = peek);
+                                    _ = peek_shell.update(cx, |_, cx| cx.notify());
                                 }
                             }
                             let _ = window;
@@ -174,11 +173,10 @@ impl RenderOnce for WorkspaceSlide {
                             }
                             _ => return,
                         };
-                        let target = viewport.update(cx, |state, cx| {
-                            let target = state.slide.scroll(delta, ids.len(), Instant::now());
-                            cx.notify();
-                            target
+                        let target = viewport.update(cx, |state, _| {
+                            state.slide.scroll(delta, ids.len(), Instant::now())
                         });
+                        _ = weak.update(cx, |_, cx| cx.notify());
                         if let Some(target) = target.and_then(|pos| ids.get(pos)).copied() {
                             let _ = weak.update(cx, |shell, cx| {
                                 shell.select_workspace_id(target, window, cx)

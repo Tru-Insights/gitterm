@@ -37,6 +37,7 @@ pub(super) fn containing(turns: &[Turn], row: usize) -> Option<&Turn> {
 /// folds everything from its prompt up to its last tool call or thinking.
 /// Narration stays inside the fold; what needs the human and substantial
 /// answers stay out and split it.
+#[derive(Clone)]
 pub(super) struct WorkFold {
     pub range: std::ops::Range<usize>,
     pub label: String,
@@ -45,7 +46,17 @@ pub(super) struct WorkFold {
     pub failed: usize,
 }
 
+#[cfg(test)]
 pub(super) fn work_folds(model: &crate::model::ChatModel) -> Vec<WorkFold> {
+    work_folds_with(model, &mut substantial)
+}
+
+pub(super) fn work_folds_with(
+    model: &crate::model::ChatModel,
+    substantial: &mut impl FnMut(&Row) -> bool,
+) -> Vec<WorkFold> {
+    #[cfg(all(test, target_os = "macos"))]
+    crate::view::perf::FOLDS.set(crate::view::perf::FOLDS.get() + 1);
     // Tool cards whose request still waits, or waited when its turn ended.
     let held: std::collections::HashSet<usize> = model
         .rows
@@ -75,7 +86,7 @@ pub(super) fn work_folds(model: &crate::model::ChatModel) -> Vec<WorkFold> {
                         && row.tool.as_ref().is_some_and(|tool| tool.is_error)
                 })
                 .count();
-            for range in fold_segment(segment, offset, &held) {
+            for range in fold_segment(segment, offset, &held, substantial) {
                 folds.push(WorkFold {
                     range: offset + range.start..offset + range.end,
                     label: label.clone(),
@@ -107,6 +118,7 @@ fn fold_segment(
     segment: &[Row],
     first: usize,
     held: &std::collections::HashSet<usize>,
+    substantial: &mut impl FnMut(&Row) -> bool,
 ) -> Vec<std::ops::Range<usize>> {
     let Some(last) = segment.iter().rposition(is_work) else {
         return Vec::new(); // a reply with no work: nothing to fold
@@ -171,7 +183,8 @@ fn keeps_out_of_fold(row: &Row, held: bool) -> bool {
 
 /// Iced's `isSubstantialAssistantText`: an answer long or structured enough
 /// to stay visible.
-fn substantial(row: &Row) -> bool {
+#[cfg(test)]
+pub(super) fn substantial(row: &Row) -> bool {
     if row.kind != RowKind::Assistant {
         return false;
     }
@@ -180,20 +193,7 @@ fn substantial(row: &Row) -> bool {
         return true;
     }
     // Iced keeps text it cannot parse visible rather than hide an answer.
-    markdown::to_mdast(&row.body, &markdown::ParseOptions::gfm()).map_or(true, |node| {
-        node.children().is_some_and(|children| {
-            children.iter().any(|node| {
-                matches!(
-                    node,
-                    markdown::mdast::Node::Heading(_)
-                        | markdown::mdast::Node::Table(_)
-                        | markdown::mdast::Node::List(_)
-                        | markdown::mdast::Node::Blockquote(_)
-                        | markdown::mdast::Node::Code(_)
-                )
-            })
-        })
-    })
+    crate::markdown::Parsed::new(&row.body).substantial()
 }
 
 #[cfg(test)]

@@ -814,7 +814,10 @@ impl TaskHostOwner {
             Some(worker.choice.preset_index),
             &settings,
             facts,
-            label,
+            launch::LaunchPresentation {
+                label,
+                focus: false,
+            },
             cx,
         );
         let (task_session_id, queue_position) = match launched {

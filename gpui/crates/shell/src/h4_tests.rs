@@ -3,12 +3,232 @@ use super::*;
 use find_sidebar::{FindOutcome, ResumeMode};
 use gitterm_core::chats::ChatRef;
 use gpui::{TestAppContext, VisualTestContext};
+use std::sync::Arc;
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
 }
+
+fn synthetic_transcript() -> Vec<gitterm_gpui_chat::events::Record> {
+    use gitterm_gpui_chat::events::{Entry, HarnessEvent, ItemKind, Record, TurnStatus};
+    let mut records = Vec::new();
+    for turn in 0..3_000 {
+        let entries = [
+            Entry::UserPrompt(format!("Placeholder prompt {turn}")),
+            Entry::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }),
+            Entry::Harness(HarnessEvent::ItemStarted {
+                id: format!("tool-{turn}"),
+                kind: ItemKind::ToolCall {
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command":"placeholder"}),
+                },
+            }),
+            Entry::Harness(HarnessEvent::ItemCompleted {
+                id: format!("tool-{turn}"),
+                output: "synthetic output".into(),
+                is_error: false,
+            }),
+            Entry::Harness(HarnessEvent::TextDelta(
+                "## Synthetic answer\n\n**Long markdown** with `code`. ".repeat(24),
+            )),
+            Entry::Harness(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: serde_json::Value::Null,
+                rate_limit: None,
+                cost_usd: None,
+            }),
+        ];
+        records.extend(
+            entries
+                .into_iter()
+                .map(|entry| Record { at_ms: None, entry }),
+        );
+    }
+    records
+}
+
+fn synthetic_roster() -> data::RosterFacts {
+    use gitterm_core::tasks::*;
+    let mut facts = data::RosterFacts::default();
+    for n in 0..876 {
+        let id = format!("placeholder-task-{n}");
+        let mut task = crate::tasks::fixture_task(&id, "Placeholder task", "task/placeholder");
+        task.lifecycle = TaskLifecycle::Running;
+        facts.tasks.push(task);
+        facts.workers.push(Delegation::new_requested(
+            NewDelegation {
+                kind: DelegationKind::Implement,
+                parent: DelegationParent {
+                    session_uid: "owner-first".into(),
+                    chat_session_id: Some("first".into()),
+                    workspace: "First".into(),
+                    cwd: "/fixture".into(),
+                },
+                child: DelegationChild::TaskSession {
+                    task_id: id.clone(),
+                    task_session_id: Some(format!("child-{n}")),
+                    conversation: None,
+                    preset_name: Some("Codex".into()),
+                    model: Some("placeholder".into()),
+                    role: None,
+                },
+                brief: "Placeholder worker".into(),
+                target: None,
+                previous: None,
+                options: Default::default(),
+            },
+            "2026-01-01T00:00:00Z",
+        ));
+        facts.workers.last_mut().unwrap().status = DelegationStatus::Running;
+        facts.tabs.push(serde_json::from_value(serde_json::json!({"dir":"/fixture", "task_id":id, "task_session_id":format!("child-{n}")})).unwrap());
+    }
+    facts
+}
+
+#[gpui::test]
+fn unchanged_shell_frames_reuse_find_facts(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = fixture_records(cx, synthetic_transcript());
+    shell.update(cx, |shell, cx| {
+        shell.roster_facts = Some(synthetic_roster());
+        cx.notify();
+    });
+    click(cx, "Find");
+    for _ in 0..3 {
+        draw(cx);
+    }
+    let before = find_sidebar::FIND_FACTS.get();
+    assert!(before > 0);
+    for _ in 0..20 {
+        shell.update_in(cx, |shell, window, cx| {
+            cx.notify();
+            std::hint::black_box(shell.render(window, cx).into_any_element());
+        });
+        draw(cx);
+    }
+    assert_eq!(
+        find_sidebar::FIND_FACTS.get(),
+        before,
+        "no-op notify must not rebuild Find facts or tab snapshots"
+    );
+    click(cx, "Work");
+    let closed = find_sidebar::FIND_FACTS.get();
+    shell.update_in(cx, |shell, window, cx| {
+        std::hint::black_box(shell.render(window, cx).into_any_element());
+    });
+    assert_eq!(
+        find_sidebar::FIND_FACTS.get(),
+        closed,
+        "closed Find must not scan transcripts"
+    );
+}
+
+#[gpui::test]
+fn dead_workers_use_reconciled_tasks_and_do_not_repeat_activity_ticks(cx: &mut TestAppContext) {
+    use gitterm_core::{
+        preview::{Preview, ProtectedRoots},
+        tasks::*,
+    };
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    let stale = synthetic_roster();
+    let mut tasks = stale.tasks.clone();
+    for task in &mut tasks {
+        task.lifecycle = TaskLifecycle::Interrupted;
+    }
+    let source = root.path().join("host-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("tasks.json"),
+        serde_json::to_vec(&TaskStoreDocument {
+            tasks,
+            delegations: stale.workers.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let roots = Arc::new(
+        Preview::validate(
+            &root.path().join("host-preview"),
+            ProtectedRoots::new(&root.path().join("fixture-home"), [source.clone()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let (sender, receiver) = gitterm_core::task_commands::runtime::command_channel();
+    let host = cx
+        .update(|_, cx| {
+            task_host::TaskHostOwner::start(
+                task_host::HostConfig {
+                    roots,
+                    iced_config: source,
+                    ingress: task_host::Ingress::Channel(sender, receiver),
+                },
+                cx,
+            )
+        })
+        .unwrap();
+    cx.update(|_, cx| cx.set_global(task_host::GpuiTaskHost(host.clone())));
+    let chat = shell.update_in(cx, |shell, window, cx| {
+        shell.roster_facts = Some(stale);
+        let workspace = shell.active(cx);
+        let chat = workspace
+            .panes
+            .values()
+            .find_map(|pane| match &pane.read(cx).content {
+                pane::PaneContent::PreviewChat(chat) => Some(chat.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let projection = shell.roster_for_view(workspace.workspace.id, &chat, cx);
+        assert_eq!(
+            projection.rows.len(),
+            10,
+            "Iced retains the ten newest finished workers"
+        );
+        assert!(
+            projection
+                .rows
+                .iter()
+                .all(|row| !row.state.is_live() && row.ended_at_ms.is_some())
+        );
+        // Isolate the roster clock from the host's unrelated one-shot history
+        // and sidebar loads. It runs even when this view has not been painted.
+        cx.new(|cx| {
+            let mut view = gitterm_gpui_chat::ChatView::new(vec![], window, cx);
+            view.set_roster(projection.rows, cx);
+            view
+        })
+    });
+    for _ in 0..3 {
+        draw(cx);
+    }
+    // Finish the one-shot card/text animations before counting clock ticks.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    draw(cx);
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let count = notifications.clone();
+    let _subscription =
+        cx.update(|_, cx| cx.observe(&chat, move |_, _| count.set(count.get() + 1)));
+    for _ in 0..6 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        draw(cx);
+    }
+    assert_eq!(
+        notifications.get(),
+        0,
+        "only dead workers: no repeating activity notification"
+    );
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -18,6 +238,13 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 pub(super) fn fixture(
     cx: &mut TestAppContext,
+) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext) {
+    fixture_records(cx, vec![])
+}
+
+fn fixture_records(
+    cx: &mut TestAppContext,
+    records: Vec<gitterm_gpui_chat::events::Record>,
 ) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext) {
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
@@ -59,7 +286,7 @@ pub(super) fn fixture(
             cwd: work.clone(),
             provider: store.guard.as_ref().unwrap().preview().provider(),
             session_id: Some(id.into()),
-            records: vec![],
+            records: records.clone(),
         });
     }
     let (shell, cx) = cx.add_window_view(|window, cx| {

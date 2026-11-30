@@ -3,7 +3,7 @@ use crate::events::{Entry, HarnessEvent, ItemKind, TurnStatus, parse_fixture};
 use gpui::{TestAppContext, VisualTestContext};
 use std::time::Instant;
 
-fn setup(
+pub(super) fn setup(
     records: Vec<Record>,
     cx: &mut TestAppContext,
 ) -> (Entity<ChatView>, &mut VisualTestContext) {
@@ -20,7 +20,7 @@ fn setup(
     });
     (chat, cx)
 }
-fn draw(cx: &mut VisualTestContext) {
+pub(super) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| {
         _ = window.draw(cx);
@@ -4023,7 +4023,7 @@ fn live_running_turn_shows_its_work_unfolded_from_the_left(cx: &mut TestAppConte
 }
 
 /// `count` finished turns: prompt, thinking, two tools, final text.
-fn finished_turns(count: usize) -> Vec<Record> {
+pub(super) fn finished_turns(count: usize) -> Vec<Record> {
     let mut lines = Vec::new();
     for turn in 0..count {
         let at = turn as u64 * 10_000;

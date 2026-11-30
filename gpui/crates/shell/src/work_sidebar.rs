@@ -212,14 +212,14 @@ struct Control {
     action: Action,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PullRequestGroup {
     pub root: String,
     pub title: String,
     pub prs: Vec<gitterm_core::prs::WatchedPr>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Row {
     label: String,
     small: bool,
@@ -261,6 +261,9 @@ impl Row {
 }
 
 pub struct WorkSidebar {
+    /// Task/worker projections have no clock or disclosure inputs. Replaced
+    /// only when authoritative tasks/workers or workspace identity change.
+    task_rows_cache: RefCell<Option<Vec<Row>>>,
     pub(crate) editor_name: String,
     workspace: WorkspaceFacts,
     /// Shared reducer; blocking reads run through the read-only data adapter.
@@ -374,6 +377,7 @@ impl WorkSidebar {
     }
     pub fn new(workspace: WorkspaceFacts, state: Rc<RefCell<State>>) -> Self {
         Self {
+            task_rows_cache: RefCell::new(None),
             editor_name: "VS Code".into(),
             workspace,
             state,
@@ -740,6 +744,7 @@ impl WorkSidebar {
                             this.pr_accounts = accounts;
                             data.apply(&mut this.state.borrow_mut());
                             this.workspace = data.facts;
+                            this.task_rows_cache.replace(None);
                             this.tasks = data.tasks;
                             this.workers = data.workers;
                             this.running_task_ids = data.running_task_ids;
@@ -936,6 +941,7 @@ impl WorkSidebar {
         if workspace.auto_added != self.workspace.auto_added {
             self.dismissed_auto.clear();
         }
+        self.task_rows_cache.replace(None);
         self.workspace = workspace;
         cx.notify();
     }
@@ -1111,8 +1117,20 @@ impl WorkSidebar {
         for error in &pane.errors {
             rows.push(Row::text(summary::shorten(error, 200)));
         }
-        self.task_rows(&mut rows);
-        self.attention_rows(&mut rows);
+        if self.task_rows_cache.borrow().is_none() {
+            let mut tasks = Vec::new();
+            self.task_rows(&mut tasks);
+            self.attention_rows(&mut tasks);
+            self.task_rows_cache.replace(Some(tasks));
+        }
+        rows.extend(
+            self.task_rows_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
         rows
     }
 
@@ -2259,18 +2277,25 @@ impl WorkSidebar {
             }) && let Some(groups) = snapshot
                 .groups
                 .get(&crate::workspace_config::iced_layout_key(saved))
+                && self.pull_requests != *groups
             {
                 self.pull_requests = groups.clone();
             }
             for group in &mut self.pull_requests {
                 for pr in &mut group.prs {
-                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id()) {
+                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id())
+                        && pr != watched
+                    {
                         *pr = watched.clone();
                     }
                 }
             }
-            self.pr_plans = snapshot.plans.clone();
-            self.pr_accounts = snapshot.accounts.clone();
+            if self.pr_plans != snapshot.plans {
+                self.pr_plans = snapshot.plans.clone();
+            }
+            if self.pr_accounts != snapshot.accounts {
+                self.pr_accounts = snapshot.accounts.clone();
+            }
             if let Some(login) = snapshot.logins.get(&None) {
                 self.active_login = Some(login.clone());
             }

@@ -191,7 +191,7 @@ impl ChatView {
         if self.find_open {
             return;
         }
-        let start = scroll::initial_start(&self.model);
+        let start = self.derived.get(&self.model).initial_start();
         if self.history_start < start {
             let old = self.history_start;
             self.history_start = start;
@@ -205,7 +205,8 @@ impl ChatView {
         if self.find_open || self.history_start == 0 {
             return;
         }
-        let starts = scroll::block_starts(&self.model);
+        let derived = self.derived.get(&self.model);
+        let starts = &derived.starts;
         let hidden = starts.partition_point(|index| *index < self.history_start);
         let restored = crate::interactions::blocks_restored_by_fold(hidden, starts.len() - hidden);
         if restored == 0 {
@@ -220,7 +221,8 @@ impl ChatView {
     }
     pub(super) fn show_earlier(&mut self, cx: &mut Context<Self>) {
         let old = self.history_start;
-        let starts = scroll::block_starts(&self.model);
+        let derived = self.derived.get(&self.model);
+        let starts = &derived.starts;
         let hidden = starts.partition_point(|index| *index < old);
         self.history_start = starts.get(hidden.saturating_sub(50)).copied().unwrap_or(0);
         self.scroller.update(cx, |state, cx| {
@@ -230,14 +232,12 @@ impl ChatView {
     }
     /// Iced's `openFoldsAround`: the work fold and tool run holding a row.
     pub(super) fn open_folds_around(&mut self, index: usize) {
-        let work_folds = turns::work_folds(&self.model);
+        let derived = self.derived.get(&self.model);
+        let work_folds = &derived.work;
         for fold in work_folds.iter().filter(|fold| fold.range.contains(&index)) {
             self.open_work.insert(self.model.rows[fold.range.start].id);
         }
-        for run in tool_runs::group(&self.model, &work_folds)
-            .iter()
-            .filter(|run| run.range.contains(&index))
-        {
+        for run in derived.runs.iter().filter(|run| run.range.contains(&index)) {
             self.open_runs.insert(self.model.rows[run.range.start].id);
         }
     }
@@ -269,7 +269,8 @@ impl ChatView {
         };
         if index < self.history_start && !self.find_open {
             let old = self.history_start;
-            let starts = scroll::block_starts(&self.model);
+            let derived = self.derived.get(&self.model);
+            let starts = &derived.starts;
             let block = starts
                 .partition_point(|start| *start <= index)
                 .saturating_sub(1);
@@ -278,18 +279,16 @@ impl ChatView {
                 state.remeasure_items(self.history_start.saturating_sub(1)..old, cx);
             });
         }
-        if let Some(turn) = turns::containing(&turns::group(&self.model.rows), index) {
+        if let Some(turn) = turns::containing(&self.derived.get(&self.model).turns, index) {
             self.folded_turns.remove(&self.model.rows[turn.user_row].id);
             self.sync_turn_visibility(cx);
         }
-        let work_folds = turns::work_folds(&self.model);
+        let derived = self.derived.get(&self.model);
+        let work_folds = &derived.work;
         for fold in work_folds.iter().filter(|fold| fold.range.contains(&index)) {
             self.open_work.insert(self.model.rows[fold.range.start].id);
         }
-        for run in tool_runs::group(&self.model, &work_folds)
-            .iter()
-            .filter(|run| run.range.contains(&index))
-        {
+        for run in derived.runs.iter().filter(|run| run.range.contains(&index)) {
             self.open_runs.insert(self.model.rows[run.range.start].id);
         }
         self.sync_runs(cx);

@@ -212,6 +212,8 @@ pub struct Shell {
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
+    find_key: RefCell<Option<find_sidebar::FactsKey>>,
+    find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
     chat_backfill_running: bool,
@@ -661,6 +663,8 @@ impl Shell {
             new_work_subscription: None,
             find_state: Default::default(),
             find_views: HashMap::new(),
+            find_key: RefCell::new(None),
+            find_expiry: std::cell::Cell::new(None),
             #[cfg(test)]
             find_home: None,
             chat_backfill_running: false,
@@ -1745,6 +1749,7 @@ impl Shell {
         {
             return;
         }
+        let focus = !matches!(&launch, Some(PaneStart::Adopt { focus: false, .. }));
         let live = self.live_chat_enabled(cx);
         let transient_run = live && matches!(&launch, Some(PaneStart::Launch(_)));
         let used: HashSet<_> = self
@@ -1914,7 +1919,7 @@ impl Shell {
                     },
                 });
         }
-        if placement == DockPlacement::Center {
+        if focus && placement == DockPlacement::Center {
             state.active_session = Some(SessionId(id));
         }
         if placement == DockPlacement::Bottom {
@@ -1937,12 +1942,15 @@ impl Shell {
             }
             None | Some(PaneStart::RestoreBottom) => {}
         }
-        if placement == DockPlacement::Center {
+        if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
             self.activate_session_context(workspace, SessionId(id), cx);
             self.workspace_mut_for_context(workspace).active_session = Some(SessionId(id));
         }
-        if self.workspace(workspace).on_bar() {
+        if !focus {
+            // A background worker belongs in the strip, outside the visible dock.
+            cx.notify();
+        } else if self.workspace(workspace).on_bar() {
             self.show_workspace_pane(workspace, &pane_id, window, cx);
         } else {
             // Keep-running workspaces receive their tab without taking focus.
@@ -1999,6 +2007,7 @@ impl Shell {
                 view,
                 target,
                 startup_command: launched.startup_command.clone(),
+                focus: launched.focus,
             }),
             window,
             cx,
@@ -2022,8 +2031,20 @@ impl Shell {
             .iter()
             .find(|s| self.workspace(workspace).panes.get(&session_pane_id(s.id)) == Some(&pane))
             .map(|s| s.id);
+        if !launched.focus {
+            // No dock event is emitted for a background tab; save its inventory explicitly.
+            save_layout(self.workspace_mut_for_context(workspace), cx);
+        }
         if let Some(id) = id {
             self.persist_live_local_terminal(workspace, id, false, cx);
+            if !launched.focus {
+                // OpenTabs selects its last tab; preserve the user's saved selection too.
+                self.persist_live_selection(
+                    workspace,
+                    self.workspace(workspace).active_session,
+                    cx,
+                );
+            }
         }
         Some(pane)
     }
@@ -2952,6 +2973,7 @@ impl Shell {
                 let source = catalog.source.clone();
                 match result.1 {
                     Ok(facts) => {
+                        shell.find_key.replace(None);
                         shell.roster_facts = Some(facts);
                         shell.sync_rosters(cx);
                     }
@@ -6453,8 +6475,20 @@ impl Shell {
         else {
             return WorkerTab::Closed;
         };
+        if let Some(host) = cx.try_global::<task_host::GpuiTaskHost>()
+            && let Some(tab) = host
+                .0
+                .read(cx)
+                .worker_tab(task_id, task_session_id.as_deref(), cx)
+        {
+            return tab;
+        }
         if let Some(facts) = &self.roster_facts {
-            return facts.worker_tab(task_id, task_session_id.as_deref());
+            return facts.worker_tab_with_tasks(
+                task_id,
+                task_session_id.as_deref(),
+                self.roster_tasks(facts, cx),
+            );
         }
         let open = self.workspaces.iter().flat_map(|w| &w.sessions).find(|s| {
             self.session_tab(s.id, cx).is_some_and(|t| {
@@ -6481,6 +6515,18 @@ impl Shell {
         } else {
             WorkerTab::Idle
         }
+    }
+
+    /// The live store is reconciled at startup and updated at each process edge.
+    /// Async disk facts can still describe the process from the previous launch.
+    fn roster_tasks<'a>(
+        &'a self,
+        facts: &'a data::RosterFacts,
+        cx: &'a App,
+    ) -> &'a [gitterm_core::tasks::TaskRecord] {
+        crate::task_panel::host(cx)
+            .and_then(|host| host.store().as_ref())
+            .map_or(facts.tasks.as_slice(), |store| store.tasks())
     }
 
     fn roster_for_view(
@@ -6568,7 +6614,9 @@ impl Shell {
             })
             .cloned()
             .collect();
-        chat::RosterProjection::new(&facts.tasks, &workers, |worker| self.worker_tab(worker, cx))
+        chat::RosterProjection::new(self.roster_tasks(facts, cx), &workers, |worker| {
+            self.worker_tab(worker, cx)
+        })
     }
 
     fn sync_rosters(&self, cx: &mut Context<Self>) {
@@ -6856,6 +6904,7 @@ enum PaneStart {
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {
+        focus: bool,
         view: Entity<gitterm_terminal::TerminalView>,
         target: gitterm_core::session::Target,
         /// What the terminal runs, kept on its layout entry as Iced keeps it
