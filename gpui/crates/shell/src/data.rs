@@ -11,10 +11,20 @@ pub(crate) struct RosterFacts {
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
 }
 impl RosterFacts {
+    #[cfg(test)]
     pub(crate) fn worker_tab(
         &self,
         task_id: &str,
         session: Option<&str>,
+    ) -> gitterm_core::delegations::WorkerTab {
+        self.worker_tab_with_tasks(task_id, session, &self.tasks)
+    }
+
+    pub(crate) fn worker_tab_with_tasks(
+        &self,
+        task_id: &str,
+        session: Option<&str>,
+        tasks: &[gitterm_core::tasks::TaskRecord],
     ) -> gitterm_core::delegations::WorkerTab {
         use gitterm_core::{delegations::WorkerTab, tasks::TaskLifecycle};
         if !self.tabs.iter().any(|tab| {
@@ -22,8 +32,7 @@ impl RosterFacts {
                 && session.is_none_or(|id| tab.task_session_id.as_deref() == Some(id))
         }) {
             WorkerTab::Closed
-        } else if self
-            .tasks
+        } else if tasks
             .iter()
             .any(|task| task.task_id == task_id && task.lifecycle == TaskLifecycle::WaitingForInput)
         {

@@ -265,7 +265,11 @@ impl ChatView {
         let state = self.scroller.read(cx).list.clone();
         let count = state.item_count();
         let owner = cx.entity().downgrade();
-        let hidden = block_starts(&self.model).partition_point(|index| *index < self.history_start);
+        let hidden = self
+            .derived
+            .get(&self.model)
+            .starts
+            .partition_point(|index| *index < self.history_start);
         div()
             .id("messages")
             .size_full()
@@ -380,9 +384,20 @@ impl ChatView {
 }
 
 /// Iced pages top-level blocks: a tool run or completed-work fold counts once.
+#[cfg(test)]
 pub(super) fn block_starts(model: &ChatModel) -> Vec<usize> {
     let work = turns::work_folds(model);
     let runs = tool_runs::group(model, &work);
+    block_starts_from(model, &work, &runs)
+}
+
+pub(super) fn block_starts_from(
+    model: &ChatModel,
+    work: &[turns::WorkFold],
+    runs: &[tool_runs::Run],
+) -> Vec<usize> {
+    #[cfg(test)]
+    perf::BLOCKS.set(perf::BLOCKS.get() + 1);
     let mut ends = HashMap::new();
     for range in work
         .iter()
@@ -407,6 +422,7 @@ pub(super) fn block_starts(model: &ChatModel) -> Vec<usize> {
     }
     starts
 }
+#[cfg(test)]
 pub(super) fn initial_start(model: &ChatModel) -> usize {
     let starts = block_starts(model);
     starts

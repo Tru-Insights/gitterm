@@ -2,6 +2,7 @@
 use crate::model::{Row, RowKind, Tool};
 use std::{collections::HashSet, ops::Range};
 
+#[derive(Clone)]
 pub(super) struct Run {
     pub range: Range<usize>,
     pub label: String,

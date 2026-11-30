@@ -212,6 +212,8 @@ pub struct Shell {
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
+    find_key: RefCell<Option<find_sidebar::FactsKey>>,
+    find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
     chat_backfill_running: bool,
@@ -661,6 +663,8 @@ impl Shell {
             new_work_subscription: None,
             find_state: Default::default(),
             find_views: HashMap::new(),
+            find_key: RefCell::new(None),
+            find_expiry: std::cell::Cell::new(None),
             #[cfg(test)]
             find_home: None,
             chat_backfill_running: false,
@@ -2952,6 +2956,7 @@ impl Shell {
                 let source = catalog.source.clone();
                 match result.1 {
                     Ok(facts) => {
+                        shell.find_key.replace(None);
                         shell.roster_facts = Some(facts);
                         shell.sync_rosters(cx);
                     }
@@ -6453,8 +6458,20 @@ impl Shell {
         else {
             return WorkerTab::Closed;
         };
+        if let Some(host) = cx.try_global::<task_host::GpuiTaskHost>()
+            && let Some(tab) = host
+                .0
+                .read(cx)
+                .worker_tab(task_id, task_session_id.as_deref(), cx)
+        {
+            return tab;
+        }
         if let Some(facts) = &self.roster_facts {
-            return facts.worker_tab(task_id, task_session_id.as_deref());
+            return facts.worker_tab_with_tasks(
+                task_id,
+                task_session_id.as_deref(),
+                self.roster_tasks(facts, cx),
+            );
         }
         let open = self.workspaces.iter().flat_map(|w| &w.sessions).find(|s| {
             self.session_tab(s.id, cx).is_some_and(|t| {
@@ -6481,6 +6498,18 @@ impl Shell {
         } else {
             WorkerTab::Idle
         }
+    }
+
+    /// The live store is reconciled at startup and updated at each process edge.
+    /// Async disk facts can still describe the process from the previous launch.
+    fn roster_tasks<'a>(
+        &'a self,
+        facts: &'a data::RosterFacts,
+        cx: &'a App,
+    ) -> &'a [gitterm_core::tasks::TaskRecord] {
+        crate::task_panel::host(cx)
+            .and_then(|host| host.store().as_ref())
+            .map_or(facts.tasks.as_slice(), |store| store.tasks())
     }
 
     fn roster_for_view(
@@ -6568,7 +6597,9 @@ impl Shell {
             })
             .cloned()
             .collect();
-        chat::RosterProjection::new(&facts.tasks, &workers, |worker| self.worker_tab(worker, cx))
+        chat::RosterProjection::new(self.roster_tasks(facts, cx), &workers, |worker| {
+            self.worker_tab(worker, cx)
+        })
     }
 
     fn sync_rosters(&self, cx: &mut Context<Self>) {

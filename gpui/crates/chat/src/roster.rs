@@ -17,7 +17,7 @@ impl WorkerState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterEntry {
     pub id: String,
     /// Iced's worker label, e.g. "Worker · Codex" or "Consult · Claude".

@@ -87,11 +87,15 @@ impl LiveWork {
         cx.set_global(this.clone());
         cx.spawn(async move |cx| {
             loop {
+                let before = this.notes.lock().unwrap().note().map(str::to_owned);
                 let worker = this.clone();
                 cx.background_executor()
                     .spawn(async move { worker.poll_notes() })
                     .await;
-                cx.update(|cx| cx.refresh_windows());
+                let after = this.notes.lock().unwrap().note().map(str::to_owned);
+                if after != before {
+                    cx.update(|cx| cx.refresh_windows());
+                }
                 if this.stopped.load(Ordering::SeqCst) {
                     break;
                 }

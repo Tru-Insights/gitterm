@@ -2884,6 +2884,8 @@ impl crate::Shell {
     }
 
     fn find_facts(&self, cx: &gpui::App) -> FindFacts {
+        #[cfg(test)]
+        FIND_FACTS.set(FIND_FACTS.get() + 1);
         let mut sessions = vec![];
         let mut snapshot = overview::OverviewSnapshot::default();
         let mut digests = vec![];
@@ -3147,10 +3149,95 @@ impl crate::Shell {
         }
     }
 
+    fn find_facts_key(&self, cx: &gpui::App) -> FactsKey {
+        let panes = self
+            .workspaces
+            .iter()
+            .flat_map(|w| {
+                w.sessions.iter().filter_map(|session| {
+                    let pane = w.panes.get(&crate::session_pane_id(session.id))?.read(cx);
+                    let chat = match &pane.content {
+                        crate::pane::PaneContent::PreviewChat(chat) => {
+                            let entity = chat.entity_id();
+                            let chat = chat.read(cx);
+                            let (state, records) = chat.find_source();
+                            Some(ChatFactsKey {
+                                entity,
+                                session_id: state.session_id.clone(),
+                                source_revision: chat.find_revision,
+                                reducer_revision: state.revision,
+                                events: state.conversation.len(),
+                                records: records.len(),
+                                pending_requests: state.pending_requests.len(),
+                                state: format!("{:?}", state.state),
+                                cwd: chat.cwd().to_owned(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(PaneFactsKey {
+                        session: session.id.0,
+                        title: pane.tab_title(),
+                        chat,
+                    })
+                })
+            })
+            .collect();
+        FactsKey {
+            owner: self.find_owner(cx),
+            find_open: self.active(cx).store.regions.sidebar_mode == crate::SidebarMode::Find
+                && !self.active(cx).store.regions.sidebar_collapsed,
+            saved: self.saved_facts_generation,
+            tasks: crate::task_panel::host(cx)
+                .and_then(|h| h.store().as_ref())
+                .map(|s| s.revision()),
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|w| {
+                    (
+                        w.workspace.id.0,
+                        w.workspace.name.clone(),
+                        self.data.status(w.workspace.id, cx).branch,
+                        self.data.terminal_cwd(w.workspace.id, cx),
+                    )
+                })
+                .collect(),
+            panes,
+        }
+    }
+
     pub(crate) fn ensure_find_views(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if self.active_workspace(cx).is_none() {
             return;
         }
+        let mut filter = self.find_state.borrow().filter().clone();
+        let root = self.data.terminal_cwd(self.active(cx).workspace.id, cx);
+        if filter.machine.is_some() || filter.workspace_root != root {
+            filter.machine = None;
+            filter.workspace_root = root;
+            self.reduce_find(Intent::SetFilter(filter), window, cx);
+        }
+        let regions = &self.active(cx).store.regions;
+        if regions.sidebar_mode != crate::SidebarMode::Find || regions.sidebar_collapsed {
+            self.find_key.replace(None);
+            for views in self.find_views.values() {
+                views
+                    .sidebar
+                    .update(cx, |sidebar, _| sidebar.active = false);
+            }
+            return;
+        }
+        let key = self.find_facts_key(cx);
+        if self.find_key.borrow().as_ref() == Some(&key)
+            && self
+                .find_expiry
+                .get()
+                .is_none_or(|at| std::time::SystemTime::now() <= at)
+        {
+            return;
+        }
+        self.find_key.replace(Some(key));
         let mut alive = HashSet::new();
         for workspace in &self.workspaces {
             if workspace.sessions.is_empty() {
@@ -3172,6 +3259,7 @@ impl crate::Shell {
         });
         let owner = self.find_owner(cx);
         let facts = self.find_facts(cx);
+        self.note_find_expiry(&facts);
         if !self.find_views.contains_key(&owner) {
             let sidebar = cx.new(|cx| {
                 FindSidebar::new(
@@ -3211,19 +3299,12 @@ impl crate::Shell {
                 },
             );
         }
-        let mut filter = self.find_state.borrow().filter().clone();
-        let root = self.data.terminal_cwd(self.active(cx).workspace.id, cx);
-        if filter.machine.is_some() || filter.workspace_root != root {
-            filter.machine = None;
-            filter.workspace_root = root;
-            self.reduce_find(Intent::SetFilter(filter), window, cx);
-        }
         if self
             .find_views
             .values()
             .any(|views| views.sidebar.read(cx).facts != facts)
         {
-            self.refresh_find(window, cx);
+            self.refresh_find_facts(facts, window, cx);
         }
         let regions = &self.active(cx).store.regions;
         let find_open =
@@ -3262,7 +3343,37 @@ impl crate::Shell {
         if self.active_workspace(cx).is_none() {
             return;
         }
+        self.find_key.replace(None);
+        let regions = &self.active(cx).store.regions;
+        if regions.sidebar_mode != crate::SidebarMode::Find || regions.sidebar_collapsed {
+            return;
+        }
         let facts = self.find_facts(cx);
+        self.refresh_find_facts(facts, window, cx);
+    }
+
+    fn note_find_expiry(&self, facts: &FindFacts) {
+        let now = std::time::SystemTime::now();
+        self.find_expiry.set(
+            facts
+                .overview
+                .chats
+                .iter()
+                .flat_map(|chat| &chat.children)
+                .chain(facts.overview.detached.iter().map(|row| &row.child))
+                .filter_map(|child| child.finished_at?.checked_add(overview::RECENT_WINDOW))
+                .filter(|at| *at >= now)
+                .min(),
+        );
+    }
+
+    fn refresh_find_facts(
+        &self,
+        facts: FindFacts,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.note_find_expiry(&facts);
         let owner = self.find_owner(cx);
         let regions = &self.active(cx).store.regions;
         let find_open =
@@ -4060,4 +4171,41 @@ mod background_parity_tests {
         assert!(shrank.pending.is_none());
         assert_eq!(shrank.gist.asked.as_deref(), Some("Example request"));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FIND_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Navigation, authoritative task facts and per-chat reducer revisions. Index,
+/// remote and transcript read completions explicitly clear this key in refresh_find.
+#[derive(PartialEq)]
+pub(crate) struct FactsKey {
+    owner: String,
+    find_open: bool,
+    saved: u64,
+    tasks: Option<u64>,
+    panes: Vec<PaneFactsKey>,
+    workspaces: Vec<(u64, String, String, Option<std::path::PathBuf>)>,
+}
+
+#[derive(PartialEq)]
+struct PaneFactsKey {
+    session: u64,
+    title: String,
+    chat: Option<ChatFactsKey>,
+}
+
+#[derive(PartialEq)]
+struct ChatFactsKey {
+    entity: gpui::EntityId,
+    session_id: Option<String>,
+    source_revision: u64,
+    reducer_revision: u64,
+    events: usize,
+    records: usize,
+    pending_requests: usize,
+    state: String,
+    cwd: std::path::PathBuf,
 }

@@ -1771,15 +1771,19 @@ impl TaskHostOwner {
         let Some(state) = self.plan_limits.as_mut() else {
             return;
         };
+        let before = state.file().clone();
         let drain = state.complete_event(
             event,
             &gitterm_core::plan_limits::PlanLimitsFile::path_in(&self.iced_config),
             chrono::Utc::now().timestamp(),
         );
+        let changed = state.file() != &before;
         if drain {
             self.save_live_plan_limits(cx);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(super) fn persist_live_worker_identities(&mut self) {
@@ -2192,6 +2196,30 @@ impl TaskHostOwner {
         holders.sort();
         holders.dedup();
         holders
+    }
+
+    /// Match Iced's worker_info: saved tab presence is not a live harness signal.
+    pub(crate) fn worker_tab(
+        &self,
+        task: &str,
+        session: Option<&str>,
+        cx: &App,
+    ) -> Option<gitterm_core::delegations::WorkerTab> {
+        use gitterm_core::delegations::WorkerTab;
+        let launched = session
+            .and_then(|id| self.launched.get(id))
+            .filter(|launched| launched.task_id == task)?;
+        Some(if launched.view.upgrade().is_none() {
+            WorkerTab::Closed
+        } else if session.is_some_and(|session| self.session_live(session, cx)) {
+            match launched.live {
+                Some(TaskSessionLiveState::AwaitingInput) => WorkerTab::AwaitingInput,
+                Some(TaskSessionLiveState::Working) => WorkerTab::Working,
+                None => WorkerTab::Idle,
+            }
+        } else {
+            WorkerTab::Idle
+        })
     }
 
     /// Whether launched session `session_id` still has a running terminal.
