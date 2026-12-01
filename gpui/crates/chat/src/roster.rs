@@ -28,6 +28,11 @@ pub struct RosterEntry {
     pub state: WorkerState,
     pub started_at_ms: Option<u64>,
     pub ended_at_ms: Option<u64>,
+    /// Completion usage takes precedence over wall time, as in Iced.
+    pub duration_ms: Option<u64>,
+    pub tokens: Option<u64>,
+    /// Appearance order, shared with transcript cards for missing/equal times.
+    pub sequence: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct RosterRow {
@@ -38,15 +43,25 @@ pub struct RosterRow {
     pub state: WorkerState,
 }
 
-/// Preserve the host's roster order; Iced supplies rows in its display order.
+/// Preserve host-only order; merge chat-owned rows like Iced: live, then newest.
 pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
     let mut ordered: Vec<_> = input.iter().collect();
-    if input.iter().any(|row| row.id.starts_with("cx:")) {
+    if input
+        .iter()
+        .any(|row| row.id.starts_with("cx:") || row.id.starts_with("sub:"))
+    {
         let mut top: Vec<_> = input
             .iter()
             .filter(|row| exec_parent(&row.id).is_none())
             .collect();
-        top.sort_by_key(|row| std::cmp::Reverse((row.state.is_live(), row.started_at_ms)));
+        top.sort_by(|a, b| {
+            b.state.is_live().cmp(&a.state.is_live()).then_with(|| {
+                match (a.started_at_ms, b.started_at_ms) {
+                    (Some(a), Some(b)) if a != b => b.cmp(&a),
+                    _ => b.sequence.cmp(&a.sequence),
+                }
+            })
+        });
         ordered = top
             .into_iter()
             .flat_map(|row| {
@@ -61,7 +76,7 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
     ordered
         .into_iter()
         .map(|row| {
-            let what = if row.id.starts_with("cx:") {
+            let what = if row.id.starts_with("cx:") || row.id.starts_with("sub:") {
                 row.activity.clone()
             } else if row.checkout.is_empty() {
                 String::new()
@@ -91,12 +106,19 @@ pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
 fn elapsed_text(row: &RosterEntry, now_ms: u64) -> String {
     let duration = match (row.state.is_live(), row.started_at_ms) {
         (true, Some(started_at_ms)) => Some(now_ms.saturating_sub(started_at_ms)),
-        (false, Some(started_at_ms)) => row
-            .ended_at_ms
-            .map(|ended_at_ms| ended_at_ms.saturating_sub(started_at_ms)),
-        (_, None) => None,
+        (false, start) => row.duration_ms.or_else(|| {
+            start.and_then(|start| row.ended_at_ms.map(|end| end.saturating_sub(start)))
+        }),
+        (true, None) => None,
     };
-    duration.map_or_else(String::new, elapsed)
+    let mut parts = Vec::new();
+    if let Some(duration) = duration {
+        parts.push(elapsed(duration));
+    }
+    if let Some(tokens) = row.tokens {
+        parts.push(format!("↓ {tokens} tokens"));
+    }
+    parts.join(" · ")
 }
 
 fn exec_parent(id: &str) -> Option<&str> {
@@ -297,6 +319,47 @@ mod tests {
         }
     }
     #[test]
+    fn subagents_merge_with_delegations_by_live_then_start_or_appearance() {
+        let entry = |id: &str, state, start, sequence| RosterEntry {
+            id: id.into(),
+            name: "Subagent".into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: "starting".into(),
+            state,
+            started_at_ms: start,
+            ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence,
+        };
+        let input = [
+            entry("dlg:done", WorkerState::Done, Some(30_000), 1),
+            entry("sub:older", WorkerState::Running, Some(10_000), 2),
+            entry("dlg:live", WorkerState::Running, Some(20_000), 3),
+            entry("sub:newer", WorkerState::Running, Some(20_000), 4),
+        ];
+        assert_eq!(
+            rows(&input, 40_000)
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sub:newer", "dlg:live", "sub:older", "dlg:done"]
+        );
+        let input = [
+            entry("sub:unknown", WorkerState::Done, None, 10),
+            entry("dlg:known", WorkerState::Done, Some(30_000), 8),
+            entry("sub:unknown-newer", WorkerState::Done, None, 11),
+        ];
+        assert_eq!(
+            rows(&input, 40_000)
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sub:unknown-newer", "sub:unknown", "dlg:known"]
+        );
+    }
+    #[test]
     fn worker_roster_shows_worktree_folder_name() {
         for path in [
             "/Users/placeholder/.config/placeholder/worktrees/repo/TRU-274-placeholder-worker",
@@ -313,6 +376,9 @@ mod tests {
                     state: WorkerState::Running,
                     started_at_ms: None,
                     ended_at_ms: None,
+                    duration_ms: None,
+                    tokens: None,
+                    sequence: 0,
                 }],
                 0,
             )
@@ -335,6 +401,9 @@ mod tests {
             state,
             started_at_ms,
             ended_at_ms,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
         };
         let input = vec![
             worker("new", WorkerState::Running, Some(2_000), None),
@@ -380,6 +449,9 @@ mod tests {
             state: WorkerState::Running,
             started_at_ms: Some(0),
             ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
         };
 
         let rows = rows(
@@ -424,6 +496,9 @@ mod tests {
             state,
             started_at_ms,
             ended_at_ms,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
         };
         let iced_order = vec![
             worker("live", WorkerState::Running, Some(3_000), None),
@@ -459,6 +534,9 @@ mod external_tests {
             state,
             started_at_ms: Some(start),
             ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
         };
         let entries = [
             row("done", WorkerState::Done, 9000),
@@ -524,7 +602,7 @@ mod clock_tests {
     #[gpui::test]
     fn child_clock_publishes_only_changed_text_and_freezes_on_completion(cx: &mut TestAppContext) {
         let row = RosterEntry {
-            id: "cx:placeholder:child".into(),
+            id: "sub:placeholder".into(),
             name: "Worker".into(),
             model: String::new(),
             checkout: String::new(),
@@ -532,6 +610,9 @@ mod clock_tests {
             state: WorkerState::Running,
             started_at_ms: Some(0),
             ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
         };
         let clock = cx.new(|cx| Clock::new(row.clone(), cx));
         clock.update(cx, |clock, cx| clock.tick(120_000, cx));

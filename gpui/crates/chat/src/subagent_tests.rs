@@ -186,6 +186,9 @@ fn s02_subagent_request_shows_waiting_until_resolved() {
     )));
     model.apply(&harness(inside(&["agent"], request)));
     assert_eq!(sub(&model, 0).state_text(), "waiting for approval · 1 tool");
+    let roster = roster::rows(&model.subagent_roster(), 0);
+    assert_eq!(roster[0].what, "waiting for approval");
+    assert_eq!(roster[0].state, roster::WorkerState::Running);
     assert_eq!(model.reopened, [model.rows[0].id]);
     // The request keeps its own (hidden) row for the footer panel.
     assert_eq!(model.pending_rows(), [1]);
@@ -196,4 +199,208 @@ fn s02_subagent_request_shows_waiting_until_resolved() {
         },
     )));
     assert_eq!(sub(&model, 0).state_text(), "running · 1 tool");
+}
+
+fn at(ms: u64, event: HarnessEvent) -> Record {
+    Record {
+        at_ms: Some(ms),
+        entry: Entry::Harness(event),
+    }
+}
+
+#[test]
+fn roster_background_stays_live_after_agent_result_then_freezes_usage_and_resumes() {
+    let mut model = ChatModel::default();
+    model.apply(&at(
+        1_000,
+        tool(
+            "agent",
+            "Agent",
+            serde_json::json!({
+                "description": "Check retry", "subagent_type": "reviewer", "model": "input-model"
+            }),
+        ),
+    ));
+    let row = |model: &ChatModel, now| roster::rows(&model.subagent_roster(), now).remove(0);
+    assert_eq!(row(&model, 2_000).what, "Check retry — starting");
+    model.apply(&at(
+        2_000,
+        inside(
+            &["agent"],
+            HarnessEvent::TurnStarted {
+                session_id: None,
+                model: Some("event-model".into()),
+            },
+        ),
+    ));
+    model.apply(&at(3_000, done("agent", false)));
+    assert_eq!(row(&model, 4_000).state, roster::WorkerState::Running);
+    assert_eq!(row(&model, 4_000).elapsed, "3.0s");
+    assert_eq!(row(&model, 5_000).elapsed, "4.0s");
+    assert!(!roster::shows_dismiss(row(&model, 5_000).state));
+    model.apply(&harness(inside(
+        &["agent"],
+        HarnessEvent::TextDelta("First\n Latest ".into()),
+    )));
+    assert_eq!(row(&model, 5_000).what, "Check retry — Latest");
+    model.apply(&harness(inside(
+        &["agent"],
+        tool(
+            "read",
+            "Read",
+            serde_json::json!({
+                "description": "Inspect module", "file_path": "src/placeholder.rs"
+            }),
+        ),
+    )));
+    assert_eq!(
+        row(&model, 5_000).what,
+        "Check retry — Read: Inspect module"
+    );
+    assert_eq!(row(&model, 5_000).name, "reviewer · input-model");
+    model.apply(&at(9_000, inside(&["agent"], HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: serde_json::json!({"duration_ms": 6_000, "output_tokens": 123, "total_tokens": 456}),
+        cost_usd: None, rate_limit: None
+    })));
+    let finished = row(&model, 100_000);
+    assert_eq!(finished.what, "Check retry — done");
+    assert_eq!(finished.state, roster::WorkerState::Done);
+    assert!(roster::shows_dismiss(finished.state));
+    assert_eq!(finished.elapsed, "6.0s · ↓ 123 tokens");
+    assert_eq!(row(&model, 200_000), finished);
+    model.apply(&at(
+        20_000,
+        inside(
+            &["agent"],
+            HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            },
+        ),
+    ));
+    assert_eq!(row(&model, 22_000).elapsed, "2.0s");
+    model.apply(&at(
+        23_000,
+        inside(&["agent"], turn_done(TurnStatus::Interrupted)),
+    ));
+    assert_eq!(row(&model, 100_000).elapsed, "3.0s");
+    assert_eq!(row(&model, 100_000).what, "Check retry — stopped");
+}
+
+#[test]
+fn roster_foreground_ends_with_call_and_freezes_wall_clock() {
+    for (failed, state, word) in [
+        (false, roster::WorkerState::Done, "done"),
+        (true, roster::WorkerState::Failed, "failed"),
+    ] {
+        let mut model = ChatModel::default();
+        model.apply(&at(1_000, tool("agent", "Task", Value::Null)));
+        model.apply(&at(4_000, done("agent", failed)));
+        let rows = roster::rows(&model.subagent_roster(), 100_000);
+        assert_eq!(rows[0].name, "Subagent");
+        assert_eq!(rows[0].what, word);
+        assert_eq!(rows[0].state, state);
+        assert_eq!(rows[0].elapsed, "3.0s");
+    }
+}
+
+#[test]
+fn roster_replay_keeps_last_ten_finished_and_all_running_and_live_rows() {
+    let mut records = Vec::new();
+    for n in 0..13 {
+        let id = format!("agent-{n}");
+        records.push(harness(tool(&id, "Agent", Value::Null)));
+        if n != 1 {
+            records.push(harness(done(&id, false)));
+        }
+    }
+    let mut model = ChatModel::from_records(&records);
+    let ids = |model: &ChatModel| {
+        model
+            .subagent_roster()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&model),
+        [
+            "sub:agent-12",
+            "sub:agent-11",
+            "sub:agent-10",
+            "sub:agent-9",
+            "sub:agent-8",
+            "sub:agent-7",
+            "sub:agent-6",
+            "sub:agent-5",
+            "sub:agent-4",
+            "sub:agent-3",
+            "sub:agent-1"
+        ]
+    );
+    assert!(
+        roster::rows(&model.subagent_roster(), 100_000)
+            .iter()
+            .all(|row| row.elapsed.is_empty()),
+        "replay never invents a start/end time"
+    );
+    for n in 13..25 {
+        let id = format!("agent-{n}");
+        model.apply(&at(1_000, tool(&id, "Agent", Value::Null)));
+        model.apply(&at(2_000, done(&id, false)));
+    }
+    assert_eq!(ids(&model).len(), 23, "live completions are not capped");
+}
+
+#[test]
+fn roster_replay_reads_start_marker_usage_and_restarted_marker() {
+    use gitterm_core::chat::state::AgentEvent;
+    let h = AgentEvent::Harness;
+    let marker = |at| {
+        AgentEvent::Other(
+            serde_json::json!({"kind":"subagent_started_at", "id":"agent", "at_ms":at}),
+        )
+    };
+    let start = || {
+        inside(
+            &["agent"],
+            HarnessEvent::TurnStarted {
+                session_id: None,
+                model: Some("event-model".into()),
+            },
+        )
+    };
+    let mut model = ChatModel::from_conversation(&[
+        h(tool("agent", "Agent", Value::Null)),
+        h(start()),
+        marker(1_000),
+        h(inside(
+            &["agent"],
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: serde_json::json!({"duration_ms":3_000,"total_tokens":9}),
+                cost_usd: None,
+                rate_limit: None,
+            },
+        )),
+    ]);
+    let row = roster::rows(&model.subagent_roster(), 100_000).remove(0);
+    assert_eq!(row.elapsed, "3.0s · ↓ 9 tokens");
+    assert_eq!(row.name, "Subagent · event-model");
+    // A replayed resumed run drops the old usage and learns its new marker.
+    let events = [
+        h(tool("agent", "Agent", Value::Null)),
+        h(start()),
+        marker(1_000),
+        h(inside(&["agent"], turn_done(TurnStatus::Completed))),
+        h(start()),
+        marker(10_000),
+    ];
+    model = ChatModel::from_conversation(&events);
+    assert_eq!(model.subagent_roster()[0].started_at_ms, Some(10_000));
+    assert_eq!(
+        roster::rows(&model.subagent_roster(), 12_000)[0].elapsed,
+        "2.0s"
+    );
 }

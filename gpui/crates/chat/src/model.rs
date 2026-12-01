@@ -79,6 +79,8 @@ pub struct SubTool {
     pub name: String,
     /// Iced's chip `title`: the call's salient argument, else its name.
     pub tip: String,
+    /// Iced roster: description first, then the salient argument.
+    pub activity: String,
     /// The chip's `done`/`error` class once its result arrives: `Some(is_error)`.
     pub result: Option<bool>,
 }
@@ -97,9 +99,14 @@ pub struct Subagent {
     pub model: Option<String>,
     /// Running when its turn ended: Iced folds then, so the card stays out.
     pub running_at_turn_end: bool,
+    pub started_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub tokens: Option<u64>,
+    pub from_replay: bool,
 }
 impl Subagent {
-    fn new() -> Self {
+    fn new(at: Option<u64>, replaying: bool) -> Self {
         Self {
             state: SubState::Running,
             tracked: false,
@@ -108,6 +115,16 @@ impl Subagent {
             text: String::new(),
             model: None,
             running_at_turn_end: false,
+            started_at_ms: (!replaying).then(|| at.unwrap_or_else(crate::composer::now_ms)),
+            ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            from_replay: replaying,
+        }
+    }
+    fn finish(&mut self, at: Option<u64>, replaying: bool) {
+        if !replaying && self.started_at_ms.is_some() && self.ended_at_ms.is_none() {
+            self.ended_at_ms = Some(at.unwrap_or_else(crate::composer::now_ms));
         }
     }
     /// Iced's `.sa-desc`: description, type and model.
@@ -424,8 +441,62 @@ pub struct ChatModel {
     /// An event was applied live since the model was built: Iced groups a
     /// running turn's tools only then (`refreshLiveRuns` skips a replay).
     pub live: bool,
+    replaying: bool,
 }
 impl ChatModel {
+    /// Iced's `subagentRow` and replay retention, newest appearance first.
+    pub fn subagent_roster(&self) -> Vec<roster::RosterEntry> {
+        let mut replayed_done = 0;
+        self.rows
+            .iter()
+            .rev()
+            .filter_map(|row| {
+                let tool = row.tool.as_ref()?;
+                let sub = tool.sub.as_ref()?;
+                if sub.from_replay && sub.state != SubState::Running {
+                    replayed_done += 1;
+                    if replayed_done > 10 {
+                        return None;
+                    }
+                }
+                let doing = match sub.state {
+                    SubState::Running if sub.waiting => "waiting for approval".into(),
+                    SubState::Running => sub
+                        .tools
+                        .last()
+                        .map(|tool| tool.activity.clone())
+                        .or_else(|| sub.latest().filter(|line| !line.is_empty()))
+                        .unwrap_or_else(|| "starting".into()),
+                    SubState::Done => "done".into(),
+                    SubState::Failed => "failed".into(),
+                    SubState::Stopped => "stopped".into(),
+                };
+                let text = |key: &str| tool.input[key].as_str().filter(|s| !s.is_empty());
+                Some(roster::RosterEntry {
+                    id: row.roster_id.clone()?,
+                    name: text("subagent_type").unwrap_or("Subagent").into(),
+                    model: text("model")
+                        .or(sub.model.as_deref())
+                        .unwrap_or_default()
+                        .into(),
+                    checkout: String::new(),
+                    activity: text("description")
+                        .map(|desc| format!("{desc} — {doing}"))
+                        .unwrap_or(doing),
+                    state: match sub.state {
+                        SubState::Running => roster::WorkerState::Running,
+                        SubState::Done => roster::WorkerState::Done,
+                        SubState::Failed | SubState::Stopped => roster::WorkerState::Failed,
+                    },
+                    started_at_ms: sub.started_at_ms,
+                    ended_at_ms: sub.ended_at_ms,
+                    duration_ms: sub.duration_ms,
+                    tokens: sub.tokens,
+                    sequence: row.id,
+                })
+            })
+            .collect()
+    }
     pub fn with_backend(backend: Option<gitterm_core::chat::types::AgentBackend>) -> Self {
         Self {
             backend,
@@ -626,7 +697,10 @@ impl ChatModel {
         records: &[Record],
         backend: Option<gitterm_core::chat::types::AgentBackend>,
     ) -> Self {
-        let mut model = Self::with_backend(backend);
+        let mut model = Self {
+            replaying: true,
+            ..Self::with_backend(backend)
+        };
         for record in records {
             model.apply(record);
         }
@@ -634,6 +708,7 @@ impl ChatModel {
         model.completions.clear();
         model.reopened.clear();
         model.live = false;
+        model.replaying = false;
         model
     }
     /// Rows are a disposable projection of core State::conversation.
@@ -644,13 +719,17 @@ impl ChatModel {
         events: &[gitterm_core::chat::state::AgentEvent],
         backend: Option<gitterm_core::chat::types::AgentBackend>,
     ) -> Self {
-        let mut model = Self::with_backend(backend);
+        let mut model = Self {
+            replaying: true,
+            ..Self::with_backend(backend)
+        };
         for event in events {
             model.apply_agent(event);
         }
         model.completions.clear();
         model.reopened.clear();
         model.live = false;
+        model.replaying = false;
         model
     }
     pub fn apply_agent(&mut self, event: &gitterm_core::chat::state::AgentEvent) -> Vec<usize> {
@@ -666,6 +745,16 @@ impl ChatModel {
             AgentEvent::Other(value) if value["kind"] == "subagent_started_at" => {
                 if let (Some(id), Some(at)) = (value["id"].as_str(), value["at_ms"].as_u64()) {
                     self.turn_start.insert(id.into(), at);
+                    if let Some(&index) = self.items.get(&(String::new(), id.into()))
+                        && let Some(sub) = self.rows[index]
+                            .tool
+                            .as_mut()
+                            .and_then(|tool| tool.sub.as_mut())
+                        && sub.started_at_ms.is_none()
+                    {
+                        sub.started_at_ms = Some(at);
+                        return vec![index];
+                    }
                 }
                 return vec![];
             }
@@ -1011,7 +1100,8 @@ impl ChatModel {
                     output: None,
                     is_error: false,
                     badge: None,
-                    sub: matches!(name.as_str(), "Agent" | "Task").then(Subagent::new),
+                    sub: matches!(name.as_str(), "Agent" | "Task")
+                        .then(|| Subagent::new(at, self.replaying)),
                 });
                 self.items.insert((scope.into(), id.clone()), index);
                 self.refresh_tool(index);
@@ -1055,6 +1145,7 @@ impl ChatModel {
                         } else {
                             SubState::Done
                         };
+                        sub.finish(at, self.replaying);
                     }
                     self.completions.push(self.rows[index].id);
                     self.refresh_tool(index);
@@ -1263,7 +1354,7 @@ impl ChatModel {
                         ) {
                             self.end_requests(ends_turn(inner), changed);
                         }
-                        self.subagent_event(parent_tool_use_id, inner, changed);
+                        self.subagent_event(parent_tool_use_id, inner, at, changed);
                     }
                 }
                 self.request_owner.pop();
@@ -1589,7 +1680,13 @@ impl ChatModel {
     /// Iced's `subagentEvent`: an event from inside a subagent updates the
     /// block in its root Agent card. Grandchildren roll up into the same
     /// block; an event for a call this chat never saw is dropped.
-    fn subagent_event(&mut self, parent: &str, event: &HarnessEvent, changed: &mut Vec<usize>) {
+    fn subagent_event(
+        &mut self,
+        parent: &str,
+        event: &HarnessEvent,
+        at: Option<u64>,
+        changed: &mut Vec<usize>,
+    ) {
         let root = if self
             .items
             .contains_key(&(String::new(), parent.to_string()))
@@ -1606,9 +1703,18 @@ impl ChatModel {
         };
         let row_id = self.rows[index].id;
         let tool = self.rows[index].tool.as_mut().expect("tool row");
-        let sub = tool.sub.get_or_insert_with(Subagent::new);
+        let sub = tool
+            .sub
+            .get_or_insert_with(|| Subagent::new(at, self.replaying));
         match event {
             HarnessEvent::TurnStarted { model, .. } => {
+                if sub.tracked && sub.state != SubState::Running {
+                    sub.started_at_ms =
+                        (!self.replaying).then(|| at.unwrap_or_else(crate::composer::now_ms));
+                    sub.ended_at_ms = None;
+                    sub.duration_ms = None;
+                    sub.tokens = None;
+                }
                 sub.tracked = true;
                 sub.state = SubState::Running;
                 if let Some(model) = model {
@@ -1616,7 +1722,13 @@ impl ChatModel {
                 }
                 self.reopened.push(row_id);
             }
-            HarnessEvent::TurnCompleted { status, .. } => {
+            HarnessEvent::TurnCompleted { status, usage, .. } => {
+                sub.tokens = usage["output_tokens"]
+                    .as_u64()
+                    .or(usage["total_tokens"].as_u64())
+                    .or(sub.tokens);
+                sub.duration_ms = usage["duration_ms"].as_u64().or(sub.duration_ms);
+                sub.finish(at, self.replaying);
                 sub.state = match status {
                     TurnStatus::Completed => SubState::Done,
                     TurnStatus::Interrupted => SubState::Stopped,
@@ -1641,6 +1753,12 @@ impl ChatModel {
                     id: id.clone(),
                     name: name.clone(),
                     tip,
+                    activity: input["description"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| salient(name, input))
+                        .map(|desc| format!("{name}: {desc}"))
+                        .unwrap_or_else(|| name.clone()),
                     result: None,
                 });
                 // Separate the text before and after each tool call.

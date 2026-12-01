@@ -405,6 +405,8 @@ impl ChatView {
             replay_position: 0,
             _subscriptions: subscriptions,
         };
+        this.refresh_external_roster();
+        this.sync_activity_tick(cx);
         this.open_folds_for_attention();
         this
     }
@@ -466,8 +468,13 @@ impl ChatView {
         if self
             .roster
             .iter()
-            .filter(|row| !row.id.starts_with("cx:"))
-            .eq(rows.iter())
+            .filter(|row| !row.id.starts_with("cx:") && !row.id.starts_with("sub:"))
+            .map(|row| {
+                let mut row = row.clone();
+                row.sequence = 0;
+                row
+            })
+            .eq(rows.iter().cloned())
         {
             return;
         }
@@ -1322,7 +1329,8 @@ impl ChatView {
             }
             None => {}
         }
-        self.sync_card_clocks();
+        self.refresh_external_roster();
+        self.sync_activity_tick(cx);
         let mut requests_changed = false;
         for row in &mut self.model.rows {
             if let Some(request) = &mut row.request
@@ -1850,7 +1858,8 @@ impl ChatView {
         changed: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.sync_card_clocks();
+        self.refresh_external_roster();
+        self.sync_activity_tick(cx);
         self.derived.invalidate();
         self.row_views.resize(self.model.rows.len(), None);
         // Iced opens a live thinking block (a replayed one starts closed)...
