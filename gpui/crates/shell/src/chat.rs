@@ -138,6 +138,12 @@ impl Controller {
             };
         self.adapter.seed_launch_settings(settings);
     }
+    /// Claude keys each message by this id. A per-launch counter repeated
+    /// after a restart and Claude silently skipped the repeat (a lost message,
+    /// 2026-11-30); Iced uses a fresh UUID per message, so GPUI does too.
+    fn next_message_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
     #[cfg(test)]
     fn dispatch(&mut self, intent: ChatIntent) -> (Receipt, Update) {
         self.dispatch_from(
@@ -184,7 +190,7 @@ impl Controller {
             config: self.config.clone(),
             process_running: (self.ready || self.live) && self.runtime.is_some(),
             just_spawned: self.live && self.just_spawned,
-            message_id: format!("{}-{}", self.target.session_uid, self.message),
+            message_id: self.next_message_id(),
         };
         let prepared = match self.adapter.admit(intent, facts) {
             Ok(prepared) => prepared,

@@ -1936,3 +1936,19 @@ fn folder_refusal_shows_only_the_clone_reason_not_sign_in() {
     assert!(!text.contains("Sign in"), "{text}");
     assert!(!text.contains("/login"), "{text}");
 }
+
+#[test]
+fn message_ids_are_fresh_uuids_even_for_the_same_chat_after_a_restart() {
+    // A restarted app resumes the same chat with a new controller; reusing an
+    // id Claude already has makes it drop the message.
+    let before = Controller::new();
+    let mut after = Controller::new();
+    after.target = before.target.clone();
+    let first = before.next_message_id();
+    let again = after.next_message_id();
+    assert_ne!(first, again);
+    assert_ne!(first, before.next_message_id());
+    for id in [&first, &again] {
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "{id} is not a UUID");
+    }
+}
