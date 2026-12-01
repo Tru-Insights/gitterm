@@ -822,3 +822,105 @@ fn tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes(cx: &mut TestA
     golive19_stop(&shell, cx);
     host.update(cx, |host, _| host.shutdown());
 }
+
+/// The real final-worker event closes only the worker after its live save;
+/// a coordinator chat in the same workspace keeps its tab and context.
+#[gpui::test]
+fn tru274_final_worker_close_keeps_active_chat_after_live_save(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru274_final_worker_close_keeps_active_chat_after_live_save") {
+        return;
+    }
+    tru274_isolate_processes();
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    fixture.write_iced(
+        vec![task_at(
+            "placeholder-task",
+            TaskLifecycle::Completed,
+            &git.repo,
+        )],
+        vec![],
+    );
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([
+            {"dir":git.repo,"session_uid":"placeholder-general"},
+            {"dir":git.repo,"session_uid":"placeholder-worker","task_id":"placeholder-task","task_session_id":"placeholder-worker-session"}
+        ]),
+        json!([]),
+    );
+    let (host, _) = golive19_start(&fixture, cx);
+    golive19_capture(&host, cx);
+    let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    let chat = add_caller_chat(&shell, &host, &fixture, cx);
+    let chat_id = crate::SessionId(chat.read_with(cx, |chat, _| chat.target().tab_id as u64));
+    let target = shell.update_in(cx, |shell, window, cx| {
+        shell.activate_session_id(chat_id, window, cx).unwrap();
+        let state = shell.active(cx);
+        state.panes[&crate::session_pane_id(state.sessions[1].id)]
+            .read(cx)
+            .session
+            .clone()
+            .unwrap()
+    });
+    crate::h2_tests::draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.active(cx).active_session, Some(chat_id));
+        assert_eq!(shell.selected_task, None);
+        assert!(
+            shell
+                .strip_input(cx)
+                .sessions
+                .iter()
+                .any(|s| s.id == chat_id)
+        );
+    });
+    // Emitted by close_live_final_workers after the finished worker stops.
+    host.update(cx, |_, cx| {
+        cx.emit(crate::task_host::FinalWorkerClose {
+            target: target.clone(),
+        })
+    });
+    tru274_wait(&shell, cx);
+    wait_until(cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            !shell
+                .active(cx)
+                .panes
+                .values()
+                .any(|pane| pane.read(cx).session.as_ref() == Some(&target))
+        })
+    });
+    crate::h2_tests::draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.active(cx).active_session,
+            Some(chat_id),
+            "worker completion took the coordinator tab"
+        );
+        assert_eq!(
+            shell.selected_task, None,
+            "worker completion selected its task overview"
+        );
+        let strip = shell.strip_input(cx);
+        assert_eq!(strip.sessions.len(), 2, "General tabs remain in the strip");
+        assert!(strip.sessions.iter().any(|s| s.id == chat_id));
+        let pane = shell
+            .active_chat_pane(cx)
+            .expect("coordinator chat is visible");
+        let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content else {
+            panic!("coordinator chat")
+        };
+        assert_eq!(view, &chat);
+    });
+    assert!(
+        cx.debug_bounds(Box::leak(
+            format!("pstrip-session-{}", chat_id.0).into_boxed_str()
+        ))
+        .is_some()
+    );
+    golive19_stop(&shell, cx);
+    host.update(cx, |host, cx| host.quit(cx));
+}
