@@ -249,7 +249,17 @@ impl gpui::EventEmitter<crate::review::ReviewOutcome> for ChatView {}
 impl gpui::EventEmitter<crate::events::ComposerEvent> for ChatView {}
 impl gpui::EventEmitter<crate::interactions::TranscriptAction> for ChatView {}
 
+struct TranscriptChanged;
+impl gpui::EventEmitter<TranscriptChanged> for ChatView {}
+
 impl ChatView {
+    /// Composer changes redraw the footer only. Every transcript-affecting
+    /// update explicitly publishes here, including folds, find, and typography.
+    fn notify_transcript(cx: &mut Context<Self>) {
+        cx.notify();
+        cx.emit(TranscriptChanged);
+    }
+
     pub fn new(records: Vec<Record>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = cx.weak_entity();
         let transcript_surface = cx.new(|_| TranscriptSurface(owner));
@@ -292,11 +302,13 @@ impl ChatView {
             if this.scroller.read(cx).is_following_tail() {
                 this.new_messages = false;
             }
-            cx.notify();
+            Self::notify_transcript(cx);
         }));
-        subscriptions.push(cx.observe_self(|view, cx| {
-            view.transcript_surface.update(cx, |_, cx| cx.notify());
-        }));
+        subscriptions.push(
+            cx.subscribe(&cx.entity(), |view, _, _: &TranscriptChanged, cx| {
+                view.transcript_surface.update(cx, |_, cx| cx.notify());
+            }),
+        );
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut fixture_composer = gitterm_core::chat::state::State::default();
@@ -422,7 +434,7 @@ impl ChatView {
             self.scroller.update(cx, |state, cx| {
                 state.remeasure_items(0..self.model.rows.len(), cx)
             });
-            cx.notify();
+            Self::notify_transcript(cx);
         }
     }
 
@@ -458,7 +470,7 @@ impl ChatView {
                 state.remeasure_items(0..self.model.rows.len(), cx);
             });
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 
     /// Supply the chat's worker/task roster without giving the view runtime ownership.
@@ -474,7 +486,7 @@ impl ChatView {
         self.roster = rows;
         self.refresh_external_roster();
         self.sync_activity_tick(cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 
     pub fn set_delegations(
@@ -543,7 +555,7 @@ impl ChatView {
             _ => unreachable!(),
         }
         cx.emit(outcome);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 
     /// Iced's `__reviewNote`: a warning note in the transcript saying why an
@@ -567,14 +579,14 @@ impl ChatView {
         self.composer.update(cx, |input, cx| {
             crate::composer::insert_dictation(input, text, focus, window, cx);
         });
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub fn set_status_error(&mut self, error: String, cx: &mut Context<Self>) {
         if self.read_only_reason.as_deref() == Some(error.as_str()) {
             return;
         }
         self.composer_state.notice = Some(error);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 
     fn sync_card_clocks(&mut self) {
@@ -641,7 +653,7 @@ impl ChatView {
             }
         }
         if self.composer_state.streaming || card_changed {
-            cx.notify();
+            Self::notify_transcript(cx);
         }
     }
 
@@ -654,7 +666,7 @@ impl ChatView {
                 cx.notify();
             });
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Live hosts may answer with the provider's offered persistent permission.
     /// This flag controls permission cards only, not delegation/review actions.
@@ -666,7 +678,7 @@ impl ChatView {
                 cx.notify();
             });
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Remote Live permissions are applied by the agent on its own machine.
     pub fn enable_live_permissions(&mut self, cx: &mut Context<Self>) {
@@ -710,7 +722,7 @@ impl ChatView {
     }
     pub fn set_guidelines_status(&mut self, applied: bool, cx: &mut Context<Self>) {
         self.composer_state.guidelines_status = Some(applied);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Install the app-owned delivery seam. No session/harness is started by the view.
     pub fn set_intent_callback(&mut self, callback: IntentCallback, cx: &mut Context<Self>) {
@@ -719,7 +731,7 @@ impl ChatView {
             card.update(cx, |card, cx| card.set_callback(self.callback.clone(), cx));
         }
         self.sync_queued(cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub fn set_read_only(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
         self.read_only_reason = reason;
@@ -739,7 +751,7 @@ impl ChatView {
             }
         }
         self.sync_queued(cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Saved tab settings fill gaps in history; recorded acknowledgements win.
     /// This is display state only and grants no runtime or picker authority.
@@ -775,7 +787,7 @@ impl ChatView {
             };
         }
         self.composer_state.project(&self.fixture_composer, None);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Replace externally prepared image payloads; native ingress also supplies thumbnails.
     pub fn set_images(
@@ -786,7 +798,7 @@ impl ChatView {
         gitterm_core::chat::types::validate_images(&images)?;
         self.image_previews = vec![None; images.len()];
         self.images = images;
-        cx.notify();
+        Self::notify_transcript(cx);
         Ok(())
     }
     pub fn set_backend(
@@ -819,7 +831,7 @@ impl ChatView {
             self.review.open = false;
         }
         self.sync_queued(cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Picks made before the session is ready are held and sent when it starts.
     fn settings_enabled(&self) -> bool {
@@ -845,7 +857,7 @@ impl ChatView {
         }
         self.composer_state.checkout_notice = None;
         self.reproject();
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// The host's source for the checkout menu, asked again whenever it opens.
     pub fn set_checkout_source(
@@ -854,13 +866,13 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.checkout_source = Some(source);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Live card actions are executed by the owning task host. Preview and
     /// fixture views retain their existing notices.
     pub fn enable_delegation_actions(&mut self, cx: &mut Context<Self>) {
         self.delegation_actions_live = true;
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// The host's gate for delegation card dismissals.
     pub fn set_dismiss_gate(
@@ -869,7 +881,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_gate = Some(gate);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     fn reproject(&mut self) {
         let state = self.shadow.as_ref().unwrap_or(&self.fixture_composer);
@@ -921,7 +933,7 @@ impl ChatView {
             state.notice = Some(reason);
             self.reproject();
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn choose_checkout(
         &mut self,
@@ -944,7 +956,7 @@ impl ChatView {
             }
         }
         self.focus_composer(window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Iced posts `open_checkout`; the host validates and opens this checkout.
     pub(crate) fn open_checkout_in_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -956,11 +968,11 @@ impl ChatView {
             cx,
         );
         self.focus_composer(window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn close_picker(&mut self, cx: &mut Context<Self>) {
         self.composer_state.picker = None;
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn toggle_picker(
         &mut self,
@@ -988,7 +1000,7 @@ impl ChatView {
         } else {
             Some(picker)
         };
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn choose_setting(
         &mut self,
@@ -1025,7 +1037,7 @@ impl ChatView {
             }
         }
         self.focus_composer(window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     fn cycle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(change) = self
@@ -1053,12 +1065,12 @@ impl ChatView {
             && let Some(callback) = &self.callback
         {
             self.control_receipt = Some(callback(ChatIntent::Withdraw { message_id }, cx));
-            cx.notify();
+            Self::notify_transcript(cx);
         }
     }
     pub(crate) fn reopen_slash(&mut self, cx: &mut Context<Self>) {
         self.composer_state.slash_dismissed = false;
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn select_slash(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only_reason.is_some()
@@ -1075,7 +1087,7 @@ impl ChatView {
             input.set_selected_range(end..end, cx);
             input.focus_handle(cx).focus(window, cx);
         });
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     fn slash_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.read_only_reason.is_some()
@@ -1104,7 +1116,7 @@ impl ChatView {
             .scroll_to_item(self.composer_state.slash_index + 1);
         window.prevent_default();
         cx.stop_propagation();
-        cx.notify();
+        Self::notify_transcript(cx);
         true
     }
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1137,7 +1149,7 @@ impl ChatView {
             self.image_previews.clear();
             self.update_receipt(receipt, window, cx);
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Apply only the matching attempt. Keep rejected/uncertain drafts intact;
     /// a write or terminal receipt clears only the exact draft, preserving newer edits.
@@ -1204,7 +1216,7 @@ impl ChatView {
         for card in self.cards.values() {
             card.update(cx, |card, cx| card.update_receipt(receipt, cx));
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Consume reducer presentation effects even when State::revision is unchanged.
     pub fn present(
@@ -1351,7 +1363,7 @@ impl ChatView {
             gitterm_core::chat::types::AgentSessionState::Streaming
         );
         self.sync_queued(cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         if self.read_only_reason.is_none()
@@ -1359,7 +1371,7 @@ impl ChatView {
             && let Some(callback) = &self.callback
         {
             self.control_receipt = Some(callback(ChatIntent::Stop, cx));
-            cx.notify();
+            Self::notify_transcript(cx);
         }
     }
     fn jump(&mut self, cx: &mut Context<Self>) {
@@ -1367,7 +1379,7 @@ impl ChatView {
         self.trim_history(cx);
         self.scroller
             .update(cx, |state, cx| state.scroll_to_end(cx));
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Retained scroll state for embedding hosts (independent of dock layout).
     pub fn scroller(&self) -> &Entity<MessageScrollerState> {
@@ -1489,7 +1501,7 @@ impl ChatView {
         let visual_expand: visual::VisualExpand = Rc::new(move |reply, cx| {
             _ = visual_owner.update(cx, |view, cx| {
                 view.expanded_visual = reply;
-                cx.notify();
+                Self::notify_transcript(cx);
             });
         });
         let scroller = self.scroller.clone();
@@ -1722,7 +1734,7 @@ impl ChatView {
         }
         self.scroller
             .update(cx, |state, cx| state.remeasure_items(0..hidden.len(), cx));
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     fn start_replay(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.replay.take();
@@ -1758,10 +1770,10 @@ impl ChatView {
             }
             _ = this.update(cx, |this, cx| {
                 this.replay = None;
-                cx.notify();
+                Self::notify_transcript(cx);
             });
         }));
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Append one normalized live event. Only ingestion changes the transcript.
     pub fn append_event(&mut self, event: HarnessEvent, cx: &mut Context<Self>) {
@@ -1933,7 +1945,7 @@ impl ChatView {
             }
         }
         self.replay_position += 1;
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 }
 impl Focusable for ChatView {
@@ -2050,7 +2062,7 @@ impl Render for ChatView {
                 if this.review.open {
                     this.close_review(window, cx);
                 } else if this.composer_state.picker.take().is_some() {
-                    cx.notify();
+                    Self::notify_transcript(cx);
                 } else if !this.slash_key("escape", window, cx) {
                     cx.propagate();
                 }
@@ -2061,7 +2073,7 @@ impl Render for ChatView {
                 }
                 this.composer_state.picker = None;
                 this.composer_state.slash_dismissed = true;
-                cx.notify();
+                Self::notify_transcript(cx);
             }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2109,7 +2121,7 @@ impl Render for ChatView {
                 } else if this.find_open {
                     this.close_find(action, window, cx);
                 } else if this.composer_state.picker.take().is_some() {
-                    cx.notify();
+                    Self::notify_transcript(cx);
                 } else if this.model.pending_rows().is_empty() {
                     // Iced forwards Escape to the host unless a page layer
                     // (find, a menu, the review popover, the request panel)
@@ -3198,7 +3210,7 @@ mod row_tests;
 mod tests;
 
 /// A stable layout boundary for the expensive transcript. Real ChatView
-/// changes invalidate it via observe_self; roster clock ticks do not.
+/// changes invalidate it explicitly; composer and roster clock ticks do not.
 struct TranscriptSurface(gpui::WeakEntity<ChatView>);
 impl Render for TranscriptSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

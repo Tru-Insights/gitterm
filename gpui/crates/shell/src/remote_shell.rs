@@ -249,6 +249,7 @@ impl Shell {
                 vec![]
             }
         };
+        cx.notify();
         self.remote.remotes.clone()
     }
 

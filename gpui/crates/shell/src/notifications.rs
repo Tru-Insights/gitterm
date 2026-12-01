@@ -198,6 +198,8 @@ impl Shell {
         id: SessionId,
         cx: &App,
     ) -> SessionAttention {
+        #[cfg(test)]
+        crate::typing_redraw_tests::ATTENTION.set(crate::typing_redraw_tests::ATTENTION.get() + 1);
         let mut live = state
             .panes
             .get(&crate::session_pane_id(id))

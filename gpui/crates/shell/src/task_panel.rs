@@ -3413,6 +3413,9 @@ impl crate::Shell {
     }
 
     pub(crate) fn task_inputs(&self, cx: &App) -> Inputs {
+        #[cfg(test)]
+        crate::typing_redraw_tests::TASK_INPUTS
+            .set(crate::typing_redraw_tests::TASK_INPUTS.get() + 1);
         let Some(workspace) = self.active_workspace(cx) else {
             return Inputs::default();
         };

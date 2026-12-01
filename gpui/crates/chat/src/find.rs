@@ -233,7 +233,7 @@ impl ChatView {
                 state.scroll_to_item(found.row, cx);
             });
         }
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(super) fn navigate(
         &mut self,
@@ -255,7 +255,8 @@ impl ChatView {
             self.find.saved_scroller = Some(self.scroller.clone());
             let temporary =
                 cx.new(|cx| MessageScrollerState::searching(self.model.rows.len(), top, cx));
-            self.find.scroll_subscription = Some(cx.observe(&temporary, |_, _, cx| cx.notify()));
+            self.find.scroll_subscription =
+                Some(cx.observe(&temporary, |_, _, cx| Self::notify_transcript(cx)));
             self.replace_find_scroller(temporary, cx);
             self.find_open = true;
             self.find.search(&self.model, self.find.query.clone());
@@ -330,7 +331,7 @@ impl ChatView {
         }
         self.find.scroll_subscription = None;
         self.composer.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(super) fn reset_find(&mut self, cx: &mut Context<Self>) {
         self.find.opened.clear();

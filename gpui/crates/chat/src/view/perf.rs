@@ -77,7 +77,12 @@ fn composer_typing_reuses_long_transcript_derivations(cx: &mut TestAppContext) {
             .update(cx, |input, cx| input.focus(window, cx));
     });
     tests::draw(cx);
+    // GPUI refreshes the entire window when switching mouse/keyboard modality.
+    // Set keyboard modality before measuring actual composer edits.
+    cx.simulate_keystrokes("left");
+    tests::draw(cx);
     let before = counts();
+    let renders = TRANSCRIPTS.get();
     let anchor = chat.read_with(cx, |view, cx| view.scroller.read(cx).logical_scroll_top());
     for _ in 0..20 {
         cx.simulate_input("x");
@@ -90,6 +95,11 @@ fn composer_typing_reuses_long_transcript_derivations(cx: &mut TestAppContext) {
         counts(),
         before,
         "typing must not regroup or parse the transcript"
+    );
+    assert_eq!(
+        TRANSCRIPTS.get(),
+        renders,
+        "typing must reuse transcript layout and paint"
     );
     chat.read_with(cx, |view, cx| {
         assert_eq!(

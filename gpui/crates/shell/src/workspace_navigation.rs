@@ -23,7 +23,7 @@ impl RenderOnce for WorkspaceSlide {
             return div();
         };
         let host = shell.read(cx);
-        let input = host.bar_input(cx);
+        let input = host.chrome.bar_input(host, cx);
         let chips: Vec<_> = input
             .workspaces
             .iter()

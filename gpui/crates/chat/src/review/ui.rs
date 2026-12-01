@@ -387,12 +387,12 @@ impl ChatView {
         self.review.error = None;
         self.focus.focus(window, cx);
         cx.emit(ReviewOutcome::ContextRequested);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.review.open = false;
         self.focus_composer(window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub fn set_review_context(
         &mut self,
@@ -401,7 +401,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.review.load(context, window, cx);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub fn submit_review(&mut self, cx: &mut Context<Self>) {
         if self.review.open
@@ -424,6 +424,6 @@ impl ChatView {
     }
     pub fn show_review_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.review.error = Some(error);
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 }

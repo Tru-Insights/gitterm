@@ -3354,7 +3354,7 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     chat.update(cx, |view, cx| {
         view.row_views.fill(None);
         view.recent_rows.clear();
-        cx.notify();
+        ChatView::notify_transcript(cx);
     });
     draw(cx);
     check(true, &chat, cx);
@@ -3386,7 +3386,7 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     check(false, &chat, cx);
     chat.update(cx, |view, cx| {
         view.row_views.fill(None);
-        cx.notify();
+        ChatView::notify_transcript(cx);
     });
     draw(cx);
     check(false, &chat, cx);

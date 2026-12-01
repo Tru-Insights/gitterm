@@ -48,6 +48,7 @@ mod startup_failure;
 mod view_preferences;
 pub use live::launch_mode;
 pub use startup_failure::show_startup_failure;
+mod chrome_cache;
 #[cfg(test)]
 mod idle_redraw_tests;
 #[cfg(test)]
@@ -87,6 +88,8 @@ pub mod task_switcher;
 pub mod tasks;
 mod terminal_setup;
 mod theme;
+#[cfg(test)]
+mod typing_redraw_tests;
 pub mod usage;
 #[cfg(test)]
 mod w6b_tests;
@@ -147,6 +150,9 @@ struct WorkspaceDock {
     _adopted: Vec<Subscription>,
 }
 pub struct Shell {
+    chrome: chrome_cache::Chrome,
+    render_dirty: bool,
+    render_viewport: Option<gpui::Size<gpui::Pixels>>,
     #[cfg(feature = "stt")]
     dictation: dictation::Dictation,
     data: Rc<dyn ShellData>,
@@ -600,7 +606,16 @@ impl Shell {
             .push(cx.observe(&owner, |shell, _, cx| shell.sync_settings_sheet_pending(cx)));
         // Panes, their sessions and the active one change with the shell.
         subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
+        subscriptions.push(cx.observe_self(|shell, cx| {
+            shell.render_dirty = true;
+            shell.chrome.invalidate(cx);
+        }));
+        subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
+        let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
+            chrome,
+            render_dirty: true,
+            render_viewport: None,
             data,
             content,
             bottom,
@@ -699,10 +714,11 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
+                    .timer(chrome_cache::AGE_INTERVAL)
                     .await;
                 if shell
                     .update_in(cx, |shell, window, cx| {
+                        shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
                         shell.poll_task_rail_worktrees(cx);
                         shell.auto_tell_pr_news(cx);
@@ -2813,6 +2829,8 @@ impl Shell {
             .is_none_or(|c| c.repos_on_bar)
     }
     fn bar_input(&self, cx: &App) -> workspace_bar::Input {
+        #[cfg(test)]
+        typing_redraw_tests::BARS.set(typing_redraw_tests::BARS.get() + 1);
         let active = self
             .workspaces
             .iter()
@@ -3016,6 +3034,8 @@ impl Shell {
         .detach();
     }
     fn spine_input(&self, cx: &App) -> spine::Input {
+        #[cfg(test)]
+        typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let tab_attention: Vec<_> = self
             .workspaces
             .iter()
@@ -3074,7 +3094,7 @@ impl Shell {
             chrono::Utc::now().timestamp(),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
         );
-        spine::Input {
+        let input = spine::Input {
             workspaces: self.chrome_workspaces(cx),
             active: self.active_workspace(cx),
             repos_on_bar: self.repos_on_bar(cx),
@@ -3106,7 +3126,15 @@ impl Shell {
                                     _ => false,
                                 }
                             }),
-                        std::time::SystemTime::now(),
+                        {
+                            #[cfg(test)]
+                            let now = typing_redraw_tests::NOW
+                                .get()
+                                .unwrap_or_else(std::time::SystemTime::now);
+                            #[cfg(not(test))]
+                            let now = std::time::SystemTime::now();
+                            now
+                        },
                     )
                 }))
                 .collect(),
@@ -3133,9 +3161,14 @@ impl Shell {
             usage_open: self.usage_open,
             usage_hint,
             usage_badge,
-        }
+        };
+        #[cfg(test)]
+        typing_redraw_tests::ROWS.with_borrow_mut(|rows| *rows = input.attention.clone());
+        input
     }
     fn strip_input(&self, cx: &App) -> session_strip::Input {
+        #[cfg(test)]
+        typing_redraw_tests::STRIPS.set(typing_redraw_tests::STRIPS.get() + 1);
         let state = self
             .workspaces
             .iter()
@@ -3257,7 +3290,7 @@ impl Shell {
         let weak = cx.weak_entity();
         let menu_owner = weak.clone();
         workspace_bar::render(
-            &self.bar_input(cx),
+            &self.chrome.bar_input(self, cx),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| {
@@ -3434,11 +3467,7 @@ impl Shell {
             sidebar = self.git_sidebar(sidebar, state);
         }
         if !regions.sidebar_collapsed && regions.sidebar_mode == SidebarMode::Tasks {
-            sidebar = sidebar.children(
-                self.task_panel
-                    .as_ref()
-                    .map(|panel| task_panel::rail_view(panel, self.task_inputs(cx), cx)),
-            );
+            sidebar = sidebar.children(self.task_panel.as_ref().map(|_| self.chrome.task_rail()));
         }
         if !regions.sidebar_collapsed && regions.sidebar_mode == SidebarMode::Agent {
             sidebar = sidebar.children(self.agent_sidebars.get(&state.workspace.id).cloned());
@@ -4410,11 +4439,19 @@ impl Shell {
         true
     }
     fn active_agent_tab(&self, cx: &App) -> bool {
-        let strip = self.strip_input(cx);
-        strip
-            .sessions
+        let Some(state) = self
+            .workspaces
             .iter()
-            .any(|s| Some(s.id) == strip.active && s.kind == data::SessionKind::Chat)
+            .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
+        else {
+            return false;
+        };
+        state.sessions.iter().any(|session| {
+            Some(session.id) == state.active_session
+                && session.kind == data::SessionKind::Chat
+                && self.session_task(session.id, cx) == self.selected_task
+                && !bottom_pane_ids(state, cx).contains(&session_pane_id(session.id))
+        })
     }
     fn menu_context(&self, window: &mut Window, cx: &mut App) -> String {
         use gpui_component::WindowExt;
@@ -5491,120 +5528,20 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         idle_redraw_tests::SHELL_RENDERS.set(idle_redraw_tests::SHELL_RENDERS.get() + 1);
-        self.ensure_task_panel(window, cx);
+        // GPUI visits ancestors of a dirty input. Only real Shell changes or
+        // resize need the workspace/session walks and view synchronization.
+        let viewport = window.viewport_size();
+        if self.render_dirty || self.render_viewport != Some(viewport) {
+            self.render_dirty = false;
+            self.render_viewport = Some(viewport);
+            self.prepare_render(window, cx);
+        }
         // Plans replaces the dock in the rendered tree. A retained terminal
         // cannot keep keyboard focus there: its detached path misses Escape.
         if self.plans_open && self.focused_terminal(window, cx).is_some() {
             self.focus.focus(window, cx);
         }
         gitterm_terminal::InputGate::set(self.pty_blocked(cx), cx);
-        if self.active_workspace(cx).is_some() {
-            let state = self.active(cx);
-            let active_tab = state
-                .active_session
-                .map(|_| self.data.status(state.workspace.id, cx).repository);
-            let machine = self
-                .owner
-                .read(cx)
-                .iced_workspace(state.workspace.id)
-                .and_then(workspace_config::workspace_remote_id)
-                .map(|id| {
-                    self.configured_remotes()
-                        .iter()
-                        .find(|remote| remote.id == id)
-                        .map(|remote| remote.name.clone())
-                        .unwrap_or(id)
-                });
-            let mut title = window_title(
-                if chat::policy::is_live(cx) {
-                    "GitTerm V6 Development"
-                } else {
-                    "GitTerm GPUI Preview"
-                },
-                &state.workspace.name,
-                active_tab.as_deref(),
-            );
-            title = title_with_machine(title, machine.as_deref());
-            window.set_window_title(&title);
-        }
-        for state in &self.workspaces {
-            terminal_setup::sync_workspace_insets(state, cx);
-            for pane in state.panes.values() {
-                if let pane::PaneContent::Chat(view) = &pane.read(cx).content {
-                    view.clone()
-                        .update(cx, |view, cx| view.set_width(theme::chat_width(cx), cx));
-                }
-                let terminal = match &pane.read(cx).content {
-                    pane::PaneContent::Terminal(view) => Some(view.clone()),
-                    _ => None,
-                };
-                if let Some(view) = terminal {
-                    theme::sync_terminal_typography(&view, cx);
-                }
-            }
-        }
-        self.sync_content_selection(cx);
-        self.sync_plans_viewer(window, cx);
-        if let Some(switcher) = &self.task_switcher {
-            let inputs = self.switcher_inputs(cx);
-            switcher.update(cx, |s, cx| s.set_inputs(inputs, cx));
-        }
-        self.content.update(cx, |content, cx| {
-            content.picker = self.browser.evidence_open
-                || self.plans_open
-                || self.task_switcher.is_some()
-                || self.usage_open
-                || self.session_picker.is_some()
-                || self.park_sheet.is_some()
-                || self.new_work_sheet.is_some()
-                || self.settings_sheet.is_some()
-                || self.phone_panel().is_some()
-                || self.task_panel_modal_open(cx);
-            content.sync_covers(window, cx);
-        });
-        self.ensure_work_sidebars(window, cx);
-        self.sync_review_selection(cx);
-        self.ensure_rosters(window, cx);
-        for (id, sidebar) in &self.work_sidebars {
-            sidebar.update(cx, |sidebar, _| {
-                sidebar.editor_name = gitterm_core::editor::display_name(&self.editor)
-            });
-            if !self.run_sidebar_subscriptions.contains_key(id) {
-                let subscription = cx.subscribe_in(
-                    sidebar,
-                    window,
-                    |shell, _, outcome: &work_sidebar::WorkSidebarOutcome, window, cx| {
-                        if let work_sidebar::WorkSidebarOutcome::OpenTask { task } = outcome {
-                            shell.activate_task(task, window, cx);
-                        }
-                        if let work_sidebar::WorkSidebarOutcome::OpenEditor { dir } = outcome {
-                            shell.open_editor(
-                                content::actions::OpenEditor::configured(dir.clone(), None),
-                                window,
-                                cx,
-                            );
-                        }
-                        if let work_sidebar::WorkSidebarOutcome::OpenDocument { workspace, path } =
-                            outcome
-                        {
-                            shell.open_work_document(WorkspaceId(*workspace), path, window, cx);
-                        }
-                        shell.repo_outcome(outcome, window, cx);
-                        // The repo row's ▶ is an explicit Run, as in Iced (RunRepoCommand).
-                        if let work_sidebar::WorkSidebarOutcome::RunRepoCommand { repo } = outcome {
-                            shell.run_repo(
-                                gitterm_core::workspace_config::RepoKey::local(repo),
-                                window,
-                                cx,
-                            );
-                        }
-                    },
-                );
-                self.run_sidebar_subscriptions.insert(*id, subscription);
-            }
-        }
-        self.ensure_find_views(window, cx);
-        self.refresh_bottom_panel(window, cx);
         let p = Palette::current(cx);
         if !self.workspaces.iter().any(|state| state.on_bar()) {
             return self
@@ -5616,7 +5553,7 @@ impl Render for Shell {
                 .text_size(gpui_component::Theme::global(cx).font_size)
                 .bg(rgb(p.base))
                 .text_color(rgb(p.text))
-                .child(self.spine(cx))
+                .child(self.chrome.spine())
                 .child(
                     div()
                         .flex_1()
@@ -5624,7 +5561,7 @@ impl Render for Shell {
                         .h_full()
                         .flex()
                         .flex_col()
-                        .child(self.session_strip(cx))
+                        .child(self.chrome.session_strip())
                         .child(
                             div()
                                 .flex_1()
@@ -5643,7 +5580,7 @@ impl Render for Shell {
                                         .map(|error| div().text_color(rgb(p.red)).child(error)),
                                 ),
                         )
-                        .child(self.workspace_bar(cx)),
+                        .child(self.chrome.workspace_bar()),
                 )
                 .children(self.new_work_sheet.clone())
                 .children(self.remote_overlays())
@@ -5657,7 +5594,7 @@ impl Render for Shell {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.session_strip(cx));
+            .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));
         }
@@ -5705,7 +5642,7 @@ impl Render for Shell {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.finish_resize(window, cx)),
             )
-            .child(self.spine(cx))
+            .child(self.chrome.spine())
             .child(
                 content
                     .child(self.workspace_slide(cx))
@@ -5734,7 +5671,7 @@ impl Render for Shell {
                                     })),
                             )
                     }))
-                    .child(self.workspace_bar(cx)),
+                    .child(self.chrome.workspace_bar()),
             )
             .children(self.session_picker.clone())
             .children(self.park_sheet.clone())
@@ -5744,6 +5681,7 @@ impl Render for Shell {
             .children(
                 self.task_panel
                     .as_ref()
+                    .filter(|_| self.task_panel_modal_open(cx))
                     .and_then(|panel| task_panel::modal_view(panel, self.task_inputs(cx), cx)),
             )
             .children(self.remote_overlays())
@@ -7869,4 +7807,119 @@ fn title_with_machine(mut title: String, machine: Option<&str>) -> String {
         title.push_str(&format!(" @ {machine}"));
     }
     title
+}
+
+impl Shell {
+    fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        typing_redraw_tests::PREPARES.set(typing_redraw_tests::PREPARES.get() + 1);
+        self.ensure_task_panel(window, cx);
+        if self.active_workspace(cx).is_some() {
+            let state = self.active(cx);
+            let active_tab = state
+                .active_session
+                .map(|_| self.data.status(state.workspace.id, cx).repository);
+            let machine = self
+                .owner
+                .read(cx)
+                .iced_workspace(state.workspace.id)
+                .and_then(workspace_config::workspace_remote_id)
+                .map(|id| {
+                    self.configured_remotes()
+                        .iter()
+                        .find(|remote| remote.id == id)
+                        .map(|remote| remote.name.clone())
+                        .unwrap_or(id)
+                });
+            let mut title = window_title(
+                if chat::policy::is_live(cx) {
+                    "GitTerm V6 Development"
+                } else {
+                    "GitTerm GPUI Preview"
+                },
+                &state.workspace.name,
+                active_tab.as_deref(),
+            );
+            title = title_with_machine(title, machine.as_deref());
+            window.set_window_title(&title);
+        }
+        for state in &self.workspaces {
+            terminal_setup::sync_workspace_insets(state, cx);
+            for pane in state.panes.values() {
+                if let pane::PaneContent::Chat(view) = &pane.read(cx).content {
+                    view.clone()
+                        .update(cx, |view, cx| view.set_width(theme::chat_width(cx), cx));
+                }
+                let terminal = match &pane.read(cx).content {
+                    pane::PaneContent::Terminal(view) => Some(view.clone()),
+                    _ => None,
+                };
+                if let Some(view) = terminal {
+                    theme::sync_terminal_typography(&view, cx);
+                }
+            }
+        }
+        self.sync_content_selection(cx);
+        self.sync_plans_viewer(window, cx);
+        if let Some(switcher) = &self.task_switcher {
+            let inputs = self.switcher_inputs(cx);
+            switcher.update(cx, |s, cx| s.set_inputs(inputs, cx));
+        }
+        self.content.update(cx, |content, cx| {
+            content.picker = self.browser.evidence_open
+                || self.plans_open
+                || self.task_switcher.is_some()
+                || self.usage_open
+                || self.session_picker.is_some()
+                || self.park_sheet.is_some()
+                || self.new_work_sheet.is_some()
+                || self.settings_sheet.is_some()
+                || self.phone_panel().is_some()
+                || self.task_panel_modal_open(cx);
+            content.sync_covers(window, cx);
+        });
+        self.ensure_work_sidebars(window, cx);
+        self.sync_review_selection(cx);
+        self.ensure_rosters(window, cx);
+        for (id, sidebar) in &self.work_sidebars {
+            sidebar.update(cx, |sidebar, _| {
+                sidebar.editor_name = gitterm_core::editor::display_name(&self.editor)
+            });
+            if !self.run_sidebar_subscriptions.contains_key(id) {
+                let subscription = cx.subscribe_in(
+                    sidebar,
+                    window,
+                    |shell, _, outcome: &work_sidebar::WorkSidebarOutcome, window, cx| {
+                        if let work_sidebar::WorkSidebarOutcome::OpenTask { task } = outcome {
+                            shell.activate_task(task, window, cx);
+                        }
+                        if let work_sidebar::WorkSidebarOutcome::OpenEditor { dir } = outcome {
+                            shell.open_editor(
+                                content::actions::OpenEditor::configured(dir.clone(), None),
+                                window,
+                                cx,
+                            );
+                        }
+                        if let work_sidebar::WorkSidebarOutcome::OpenDocument { workspace, path } =
+                            outcome
+                        {
+                            shell.open_work_document(WorkspaceId(*workspace), path, window, cx);
+                        }
+                        shell.repo_outcome(outcome, window, cx);
+                        // The repo row's ▶ is an explicit Run, as in Iced (RunRepoCommand).
+                        if let work_sidebar::WorkSidebarOutcome::RunRepoCommand { repo } = outcome {
+                            shell.run_repo(
+                                gitterm_core::workspace_config::RepoKey::local(repo),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                );
+                self.run_sidebar_subscriptions.insert(*id, subscription);
+            }
+        }
+        self.ensure_find_views(window, cx);
+        self.refresh_bottom_panel(window, cx);
+    }
 }
