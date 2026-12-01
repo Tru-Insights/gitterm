@@ -302,6 +302,7 @@ pub struct Chat {
     state: Mutex<ChatState>,
     live: broadcast::Sender<SeqEvent>,
     clock: ChatClock,
+    watcher: Watcher,
 }
 
 impl Chat {
@@ -318,6 +319,21 @@ impl Chat {
     /// recorded before the process gets it, so the echo always comes ahead
     /// of the message's lifecycle events and the turn it starts.
     pub fn send(&self, command: HarnessCommand) -> Result<(), String> {
+        if let HarnessCommand::Answer { request_id, .. } = &command {
+            let mut state = self.lock();
+            if !state
+                .standing
+                .requests
+                .iter()
+                .any(|(id, _)| id == request_id)
+            {
+                return Err("that prompt was already answered".into());
+            }
+            self.process.send(command.clone())?;
+            state.standing.requests.retain(|(id, _)| id != request_id);
+            state.last_activity = (self.clock)();
+            return Ok(());
+        }
         match &command {
             HarnessCommand::Shutdown => eprintln!(
                 "[agent] claude_chat {}: a client asked it to shut down",
@@ -388,6 +404,9 @@ impl Chat {
         // too) sees each event either in its replay or live, never both
         // and never neither. No receivers is fine: nobody is attached.
         let _ = self.live.send(seq_event);
+        if let Some(watcher) = self.watcher.lock().expect("chat watcher poisoned").as_ref() {
+            watcher.observe(&self.chat_id, event);
+        }
     }
 
     fn info(&self) -> Option<ChatInfo> {
@@ -482,12 +501,20 @@ impl Drop for ChatAttachment {
     }
 }
 
+/// Receives original ingestion only, never replay or standing-state delivery.
+pub trait ChatEventWatcher: Send + Sync {
+    fn observe(&self, chat_id: &str, event: &HarnessEvent);
+}
+
+type Watcher = Arc<Mutex<Option<Arc<dyn ChatEventWatcher>>>>;
+
 /// Every chat the agent is running.
 pub struct ClaudeChatRegistry {
     chats: Mutex<HashMap<String, Arc<Chat>>>,
     limits: ChatLimits,
     spawner: ChatSpawner,
     clock: ChatClock,
+    watcher: Watcher,
 }
 
 impl ClaudeChatRegistry {
@@ -509,7 +536,15 @@ impl ClaudeChatRegistry {
             limits,
             spawner,
             clock,
+            watcher: Arc::default(),
         })
+    }
+
+    /// Install once before accepting phone traffic. Existing and future chats share it.
+    pub fn set_watcher(&self, watcher: Arc<dyn ChatEventWatcher>) {
+        let mut slot = self.watcher.lock().expect("chat watcher poisoned");
+        assert!(slot.is_none(), "a chat event watcher is already installed");
+        *slot = Some(watcher);
     }
 
     pub fn limits(&self) -> ChatLimits {
@@ -581,6 +616,7 @@ impl ClaudeChatRegistry {
             }),
             live,
             clock: self.clock.clone(),
+            watcher: self.watcher.clone(),
         });
         let attachment = chat
             .attach(after_seq, false)
@@ -890,6 +926,52 @@ mod tests {
 
     fn decode(event: &SeqEvent) -> HarnessEvent {
         serde_json::from_str(&event.json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_phone_watcher_covers_all_chats_and_never_observes_redelivery() {
+        use super::super::phone_push::PhonePushWatcher;
+        use super::super::phones::PushKind;
+        use std::time::Instant;
+        let h = Harness::new(ChatLimits::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(5);
+        h.registry.set_watcher(Arc::new(PhonePushWatcher::new(
+            start,
+            Arc::new(move || now),
+            tx,
+        )));
+        let first = h.registry.start_or_attach(config(None), None);
+        let second = h.registry.start_or_attach(config(None), None);
+        h.emit(0, request("r1"));
+        h.emit(1, request("r2"));
+        settle(&first.chat, 1).await;
+        settle(&second.chat, 1).await;
+        let a = rx.try_recv().unwrap();
+        let b = rx.try_recv().unwrap();
+        assert_eq!(a.kind, PushKind::NeedsYou);
+        assert_eq!(b.kind, PushKind::NeedsYou);
+        assert_ne!(a.chat_id, b.chat_id);
+        for chat in [&first.chat, &second.chat] {
+            let back = h.registry.attach(chat.chat_id(), Some(0)).unwrap();
+            assert_eq!(back.replay.len(), 1);
+            let fresh = h.registry.attach(chat.chat_id(), None).unwrap();
+            assert_eq!(fresh.redelivered.len(), 1);
+        }
+        assert!(rx.try_recv().is_err());
+        h.emit(0, HarnessEvent::ProcessExited { code: None });
+        wait_until(|| {
+            !h.registry
+                .list()
+                .iter()
+                .any(|chat| chat.chat_id == first.opened.chat_id)
+        })
+        .await;
+        let stopped = rx.try_recv().unwrap();
+        assert_eq!(stopped.kind, PushKind::Stopped);
+        assert_eq!(stopped.chat_id, first.opened.chat_id);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

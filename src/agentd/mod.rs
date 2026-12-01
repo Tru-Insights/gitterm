@@ -3,6 +3,7 @@ pub mod client;
 pub mod config;
 pub mod git;
 pub mod phone_http;
+pub mod phone_push;
 pub mod phones;
 pub mod protocol;
 pub mod server;

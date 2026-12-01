@@ -94,6 +94,57 @@ impl PhoneScope {
     }
 }
 
+/// Push events contain no transcript or repository data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushKind {
+    NeedsYou,
+    Finished,
+    Failed,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushEnvironment {
+    Sandbox,
+    Production,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRegistration {
+    pub apns_token: String,
+    pub environment: PushEnvironment,
+    pub notify: Vec<PushKind>,
+}
+
+// Device tokens must never appear in debug logs.
+impl std::fmt::Debug for PushRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushRegistration")
+            .field("environment", &self.environment)
+            .field("notify", &self.notify)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PushRegistration {
+    pub fn validate(&self) -> Result<(), String> {
+        // APNs token lengths are not fixed. Bound input without assuming 32 bytes.
+        if self.apns_token.is_empty()
+            || self.apns_token.len() > 512
+            || !self.apns_token.len().is_multiple_of(2)
+            || !self.apns_token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(
+                "apns_token must be an even-length hexadecimal token (at most 512 characters)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One paired phone as `phones.json` stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhoneRecord {
@@ -105,6 +156,8 @@ pub struct PhoneRecord {
     pub created_unix_secs: u64,
     #[serde(default)]
     pub last_seen_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushRegistration>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -319,6 +372,7 @@ impl PhoneRegistry {
             token_sha256: hex(&sha256(&token)),
             created_unix_secs: created,
             last_seen_unix_secs: created,
+            push: None,
         };
         let mut phones = inner.phones.clone();
         phones.push(record.clone());
@@ -369,6 +423,34 @@ impl PhoneRegistry {
 
     pub fn list(&self) -> Vec<PhoneInfo> {
         self.lock().phones.iter().map(PhoneInfo::from).collect()
+    }
+
+    /// Save only after validating; a failed write leaves the live registration intact.
+    pub fn register_push(&self, id: &str, push: PushRegistration) -> Result<bool, String> {
+        push.validate()?;
+        let mut inner = self.lock();
+        let mut phones = inner.phones.clone();
+        let Some(phone) = phones.iter_mut().find(|phone| phone.id == id) else {
+            return Ok(false);
+        };
+        phone.push = Some(push);
+        write_phones(&self.path, &phones)?;
+        inner.phones = phones;
+        Ok(true)
+    }
+
+    /// Resolve registrations at delivery time, so queued notifications respect revocation.
+    pub fn push_targets(&self, kind: PushKind) -> Vec<(String, PushRegistration)> {
+        self.lock()
+            .phones
+            .iter()
+            .filter_map(|phone| {
+                let push = phone.push.as_ref()?;
+                push.notify
+                    .contains(&kind)
+                    .then(|| (phone.id.clone(), push.clone()))
+            })
+            .collect()
     }
 
     /// Forget a phone. Its token stops working at once and its sockets are
@@ -666,6 +748,89 @@ mod tests {
         )
         .unwrap();
         (dir, registry, now)
+    }
+
+    #[test]
+    fn push_registration_persists_privately_and_revocation_drops_it() {
+        let (dir, registry, _) = registry();
+        let pairing = registry.create_pairing("phone", PhoneScope::View).unwrap();
+        let paired = registry.redeem(&pairing.code).unwrap();
+        // This is also the old on-disk shape: absent push fields must load.
+        let old = std::fs::read_to_string(registry.path()).unwrap();
+        assert!(!old.contains("push"));
+        assert!(PhoneRegistry::load(dir.path())
+            .unwrap()
+            .push_targets(PushKind::NeedsYou)
+            .is_empty());
+        let push = PushRegistration {
+            apns_token: "ab".repeat(32),
+            environment: PushEnvironment::Sandbox,
+            notify: vec![PushKind::NeedsYou],
+        };
+        assert!(registry
+            .register_push(&paired.phone.id, push.clone())
+            .unwrap());
+        let loaded = PhoneRegistry::load(dir.path()).unwrap();
+        assert_eq!(
+            loaded.push_targets(PushKind::NeedsYou),
+            vec![(paired.phone.id.clone(), push)]
+        );
+        assert!(loaded.push_targets(PushKind::Failed).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(registry.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        registry.revoke(&paired.phone.id).unwrap();
+        assert!(registry.push_targets(PushKind::NeedsYou).is_empty());
+        assert!(PhoneRegistry::load(dir.path()).unwrap().list().is_empty());
+        assert!(!std::fs::read_to_string(registry.path())
+            .unwrap()
+            .contains("apns_token"));
+    }
+
+    #[test]
+    fn push_registration_rejects_malformed_tokens_without_replacing_valid_data() {
+        let (_dir, registry, _) = registry();
+        let paired = registry
+            .redeem(
+                &registry
+                    .create_pairing("phone", PhoneScope::Act)
+                    .unwrap()
+                    .code,
+            )
+            .unwrap();
+        let mut push = PushRegistration {
+            apns_token: "ab".repeat(32),
+            environment: PushEnvironment::Production,
+            notify: vec![PushKind::Finished],
+        };
+        registry
+            .register_push(&paired.phone.id, push.clone())
+            .unwrap();
+        for invalid in [
+            "".into(),
+            "abc".into(),
+            "zz".into(),
+            "aa".repeat(257),
+            "ab\ncd".into(),
+        ] {
+            push.apns_token = invalid;
+            assert!(registry
+                .register_push(&paired.phone.id, push.clone())
+                .is_err());
+        }
+        assert_eq!(
+            registry.push_targets(PushKind::Finished)[0].1.apns_token,
+            "ab".repeat(32)
+        );
     }
 
     #[test]

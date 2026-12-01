@@ -14,6 +14,9 @@
 //! cannot set headers on a WebSocket, and a token in the URL would be
 //! logged by proxies).
 //!
+//! Protocol 1, native actions, push registration and manual HTTPS setup are
+//! documented in `docs/PHONE_PROTOCOL.md`.
+//!
 //! Live chats travel over a WebSocket rather than server-sent events: it
 //! carries the token in its first frame instead of the URL, and a phone's
 //! commands ride the same socket the way the desktop's gRPC stream carries
@@ -51,6 +54,7 @@ pub struct PhoneServerConfig {
     /// Asked for explicitly (`--phone-addr`): failing to start is an error
     /// rather than a logged "phone access disabled".
     pub required: bool,
+    pub apns: Option<super::config::ApnsConfig>,
 }
 
 /// Recent conversations listed beside the running chats.
@@ -185,6 +189,8 @@ enum ApiError {
     BadRequest(String),
     NotFound(String),
     Internal(String),
+    Forbidden(String),
+    Conflict(String),
 }
 
 impl ApiError {
@@ -203,6 +209,12 @@ impl ApiError {
                     response.headers_mut().insert(header::RETRY_AFTER, value);
                 }
                 response
+            }
+            Self::Forbidden(message) => {
+                json_response(StatusCode::FORBIDDEN, &json!({"error": message}))
+            }
+            Self::Conflict(message) => {
+                json_response(StatusCode::CONFLICT, &json!({"error": message}))
             }
             Self::BadRequest(message) => {
                 json_response(StatusCode::BAD_REQUEST, &json!({ "error": message }))
@@ -357,6 +369,24 @@ pub fn routes(
         .and(remote)
         .and(with_state.clone())
         .and_then(handle_history);
+    let push = warp::post()
+        .and(warp::path!("api" / "devices" / "push"))
+        .and(warp::body::content_length_limit(MAX_PAIR_BODY_BYTES))
+        .and(warp::body::bytes())
+        .and(auth)
+        .and(remote)
+        .and(with_state.clone())
+        .and_then(handle_push);
+    let action = warp::post()
+        .and(warp::path!("api" / "chats" / String / String))
+        .and(warp::body::content_length_limit(
+            MAX_SOCKET_MESSAGE_BYTES as u64,
+        ))
+        .and(warp::body::bytes())
+        .and(auth)
+        .and(remote)
+        .and(with_state.clone())
+        .and_then(handle_action);
     let socket = warp::path!("api" / "ws")
         .and(warp::ws())
         .and(remote)
@@ -386,6 +416,10 @@ pub fn routes(
         .unify()
         .or(history)
         .unify()
+        .or(push)
+        .unify()
+        .or(action)
+        .unify()
         .or(socket)
         .unify()
 }
@@ -398,6 +432,79 @@ pub fn spawn(state: PhoneState, bind_addr: SocketAddr) -> Result<SocketAddr, Str
         .map_err(|err| format!("could not listen on {bind_addr}: {err}"))?;
     tokio::spawn(server);
     Ok(addr)
+}
+
+async fn handle_push(
+    body: warp::hyper::body::Bytes,
+    authorization: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    let result = (|| {
+        let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        let push: super::phones::PushRegistration = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::BadRequest("invalid push registration".into()))?;
+        push.validate().map_err(ApiError::BadRequest)?;
+        if !state
+            .phones
+            .register_push(&phone.id, push)
+            .map_err(ApiError::Internal)?
+        {
+            return Err(ApiError::Unauthorized("this phone was revoked"));
+        }
+        Ok(json_response(StatusCode::OK, &json!({"ok": true})))
+    })();
+    Ok(result.unwrap_or_else(ApiError::into_response))
+}
+
+async fn handle_action(
+    chat_id: String,
+    action: String,
+    body: warp::hyper::body::Bytes,
+    authorization: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    let result = (|| {
+        let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        phone
+            .scope
+            .may_send_commands()
+            .map_err(|s| ApiError::Forbidden(s.into()))?;
+        if !matches!(action.as_str(), "send" | "answer") {
+            return Err(ApiError::NotFound("unknown phone action".into()));
+        }
+        let attachment = state
+            .claude_chats
+            .attach(&chat_id, None)
+            .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
+        let mut command: Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::BadRequest("a command must be a JSON object".into()))?;
+        let object = command
+            .as_object_mut()
+            .ok_or_else(|| ApiError::BadRequest("a command must be a JSON object".into()))?;
+        object.insert("type".into(), json!(action));
+        if action == "send" {
+            object.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
+        }
+        let message = Message::text(command.to_string());
+        match act(&phone, &attachment.chat, &message) {
+            None => Ok(json_response(StatusCode::OK, &json!({"ok": true}))),
+            Some(frame) => {
+                let message = frame["message"]
+                    .as_str()
+                    .unwrap_or("command failed")
+                    .to_string();
+                match frame["type"].as_str() {
+                    Some("refused") if action == "answer" => Err(ApiError::Conflict(message)),
+                    Some("refused") => Err(ApiError::Forbidden(message)),
+                    Some("invalid") => Err(ApiError::BadRequest(message)),
+                    _ => Err(ApiError::Internal(message)),
+                }
+            }
+        }
+    })();
+    Ok(result.unwrap_or_else(ApiError::into_response))
 }
 
 #[derive(Deserialize)]
@@ -431,7 +538,8 @@ async fn handle_pair(
                 &json!({
                     "token": paired.token,
                     "phone": phone_json(&paired.phone),
-                    "agent": state.agent_name,
+                    "protocol": 1,
+                "agent": state.agent_name,
                 }),
             ))
         }
@@ -491,6 +599,7 @@ async fn handle_chats(
         Ok((running, recent)) => Ok(json_response(
             StatusCode::OK,
             &json!({
+                "protocol": 1,
                 "agent": state.agent_name,
                 "phone": phone_json(&phone),
                 "running": running,
@@ -812,6 +921,7 @@ async fn relay(
         sink,
         json!({
             "type": "opened",
+            "protocol": 1,
             "chat_id": opened.chat_id,
             "claude_session_id": opened.claude_session_id,
             "head_seq": opened.head_seq,
@@ -1102,7 +1212,11 @@ fn act(phone: &PhoneInfo, chat: &Chat, message: &Message) -> Option<Value> {
                 chat.chat_id()
             );
             Some(rejection(
-                "failed",
+                if err == "that prompt was already answered" {
+                    "refused"
+                } else {
+                    "failed"
+                },
                 format!("the chat could not take that: {err}"),
                 about.as_ref().map(|(key, value)| (*key, value.as_str())),
             ))
@@ -1215,6 +1329,7 @@ mod tests {
             .await;
         let opened = recv_json(&mut client).await;
         assert_eq!(opened["type"], "opened");
+        assert_eq!(opened["protocol"], 1);
         assert_eq!(opened["scope"], scope.label());
         assert_eq!(recv_json(&mut client).await["type"], "history");
         client
@@ -1240,6 +1355,262 @@ mod tests {
             .expect("a socket message in time")
             .expect("an open socket");
         serde_json::from_str(message.to_str().expect("a text message")).unwrap()
+    }
+
+    fn request(id: &str) -> HarnessEvent {
+        HarnessEvent::RuntimeRequest {
+            request_id: id.into(),
+            tool_use_id: "tool".into(),
+            kind: crate::harness::RuntimeRequestKind::Permission {
+                tool_name: "Bash".into(),
+                input: json!({"command":"private prompt"}),
+                suggestions: vec![],
+                decision_reason: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn http_actions_share_socket_validation_and_claim_answers_once() {
+        let mut fx = fixture();
+        let filters = routes(fx.state.clone());
+        let (view, _) = paired_token(&fx.phones, PhoneScope::View);
+        let (act_token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let post = |chat: &str, action: &str, token: &str, body: Value| {
+            warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{chat}/{action}"))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&body)
+        };
+        for action in ["answer", "send"] {
+            assert_eq!(
+                post(&fx.chat_id, action, &view, json!({}))
+                    .reply(&filters)
+                    .await
+                    .status(),
+                403
+            );
+            assert_eq!(
+                post("unknown", action, &act_token, json!({}))
+                    .reply(&filters)
+                    .await
+                    .status(),
+                404
+            );
+            assert_eq!(
+                post(&fx.chat_id, action, "unknown", json!({}))
+                    .reply(&filters)
+                    .await
+                    .status(),
+                401
+            );
+        }
+        for text in [" ".into(), "x".repeat(MAX_PHONE_PROMPT_BYTES + 1)] {
+            assert_eq!(
+                post(&fx.chat_id, "send", &act_token, json!({"text":text}))
+                    .reply(&filters)
+                    .await
+                    .status(),
+                400
+            );
+        }
+        assert_eq!(
+            post(&fx.chat_id, "send", &act_token, json!({"text":"hello"}))
+                .reply(&filters)
+                .await
+                .status(),
+            200
+        );
+        let HarnessCommand::SendUserMessage(prompt) = next_command(&mut fx).await else {
+            panic!("expected prompt")
+        };
+        assert_eq!(prompt.text, "hello");
+        assert!(uuid::Uuid::parse_str(prompt.id.as_deref().unwrap()).is_ok());
+        fx.events.send(request("answer-1")).unwrap();
+        // Wait for original ingestion, including the message echo preceding it.
+        while !fx._desktop.chat.awaits_answer("answer-1") {
+            fx._desktop.live.recv().await.unwrap();
+        }
+        let answer = json!({"request_id":"answer-1","decision":{"kind":"allow"}});
+        let first = post(&fx.chat_id, "answer", &act_token, answer.clone());
+        let second = post(&fx.chat_id, "answer", &act_token, answer);
+        let (a, b) = tokio::join!(first.reply(&filters), second.reply(&filters));
+        let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409]);
+        assert!(
+            matches!(next_command(&mut fx).await, HarnessCommand::Answer { request_id, .. } if request_id == "answer-1")
+        );
+        assert!(fx.commands.try_recv().is_err());
+        assert_eq!(
+            post(
+                &fx.chat_id,
+                "answer",
+                &act_token,
+                json!({"request_id":"", "decision":{"kind":"allow"}})
+            )
+            .reply(&filters)
+            .await
+            .status(),
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_http_answer_leaves_request_available_for_retry() {
+        let mut fx = fixture();
+        let filters = routes(fx.state.clone());
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        fx.events.send(request("retry")).unwrap();
+        fx._desktop.live.recv().await.unwrap();
+        fx.commands.close();
+        let response = warp::test::request()
+            .method("POST")
+            .path(&format!("/api/chats/{}/answer", fx.chat_id))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"request_id":"retry", "decision":{"kind":"allow"}}))
+            .reply(&filters)
+            .await;
+        assert_eq!(response.status(), 500);
+        assert!(fx._desktop.chat.awaits_answer("retry"));
+    }
+
+    #[tokio::test]
+    async fn push_http_is_authenticated_validated_and_removed_on_revoke() {
+        let fx = fixture();
+        let filters = routes(fx.state.clone());
+        let (token, id) = paired_token(&fx.phones, PhoneScope::View);
+        let registration = json!({"apns_token":"ab".repeat(32),"environment":"sandbox","notify":["needs_you","failed"]});
+        let post = |token: &str, body: Value| {
+            warp::test::request()
+                .method("POST")
+                .path("/api/devices/push")
+                .header("authorization", format!("Bearer {token}"))
+                .json(&body)
+        };
+        assert_eq!(
+            post("wrong", registration.clone())
+                .reply(&filters)
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(
+            post(&token, registration.clone())
+                .reply(&filters)
+                .await
+                .status(),
+            200
+        );
+        use super::super::phones::PushKind;
+        assert_eq!(fx.phones.push_targets(PushKind::NeedsYou).len(), 1);
+        for (field, value) in [
+            ("apns_token", json!("bad/token")),
+            ("environment", json!("other")),
+            ("notify", json!(["other"])),
+        ] {
+            let mut bad = registration.clone();
+            bad[field] = value;
+            assert_eq!(post(&token, bad).reply(&filters).await.status(), 400);
+        }
+        fx.phones.revoke(&id).unwrap();
+        assert!(fx.phones.push_targets(PushKind::NeedsYou).is_empty());
+        assert_eq!(
+            post(&token, registration).reply(&filters).await.status(),
+            401
+        );
+    }
+
+    #[test]
+    fn protocol_one_default_http_responses() {
+        const CHILD: &str = "GITTERM_PHONE_PROTOCOL_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            // A child HOME avoids process-wide environment races and never touches real transcripts.
+            let home = tempfile::tempdir().unwrap();
+            let project = home.path().join(".claude/projects/fixture");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join("fixture-history-1.jsonl"),
+                include_str!("../../tests/fixtures/native-chat/history/claude.jsonl"),
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agentd::phone_http::tests::protocol_one_default_http_responses",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut fx = fixture();
+            let phones = PhoneRegistry::load_with_clock(fx._dir.path(), Arc::new(|| std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))).unwrap();
+            fx.phones = phones.clone();
+            fx.state.phones = phones;
+            let filters = routes(fx.state.clone());
+            let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+            let response = warp::test::request().path("/api/history?session=fixture-history-1")
+                .header("authorization", format!("Bearer {token}")).reply(&filters).await;
+            assert_eq!(response.status(), 200);
+            let events: Value = serde_json::from_str(include_str!("../../tests/fixtures/native-chat/history/page.json")).unwrap();
+            let expected = json!({"session_id":"fixture-history-1", "events": events});
+            assert_eq!(response.body().as_ref(), expected.to_string().as_bytes());
+            let loaded = history_events("fixture-history-1").unwrap().unwrap();
+            assert_eq!(json!(loaded), expected["events"]); // Socket uses this same loader.
+            let phone = fx.phones.authenticate(&token).unwrap();
+            let (running, recent) = chats_listing(fx.chats.list());
+            let expected = json!({"protocol":1, "agent":"test-agent", "phone":phone_json(&phone), "running":running, "recent":recent});
+            let response = warp::test::request().path("/api/chats")
+                .header("authorization", format!("Bearer {token}")).reply(&filters).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.body().as_ref(), expected.to_string().as_bytes());
+        });
+    }
+
+    #[test]
+    fn protocol_one_history_payload_shape_is_legacy_page_payloads() {
+        use crate::harness::transcript::{TimedEntry, TranscriptEntry};
+        let entries = vec![
+            TimedEntry {
+                at: None,
+                entry: TranscriptEntry::UserPrompt("hello".into()),
+            },
+            TimedEntry {
+                at: None,
+                entry: TranscriptEntry::Harness(HarnessEvent::TextDelta("reply".into())),
+            },
+            TimedEntry {
+                at: Some("2026-01-01T00:00:00Z".into()),
+                entry: TranscriptEntry::Harness(HarnessEvent::SubagentEvent {
+                    parent_tool_use_id: "agent-1".into(),
+                    event: Box::new(HarnessEvent::TurnStarted {
+                        session_id: None,
+                        model: None,
+                    }),
+                }),
+            },
+        ];
+        let payloads = crate::chat_page::history_payloads(entries);
+        assert_eq!(
+            payloads,
+            vec![
+                json!({"type":"user_prompt", "text":"hello"}),
+                json!({"kind":"harness", "event":{"type":"text_delta", "data":"reply"}}),
+                json!({"kind":"harness", "event":{"type":"subagent_event", "data":{"parent_tool_use_id":"agent-1", "event":{"type":"turn_started", "data":{"session_id":null, "model":null}}}}}),
+                json!({"kind":"subagent_started_at", "id":"agent-1", "at_ms":1767225600000i64}),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1399,6 +1770,7 @@ mod tests {
             .await;
         let opened = recv_json(&mut client).await;
         assert_eq!(opened["type"], "opened");
+        assert_eq!(opened["protocol"], 1);
         assert_eq!(opened["scope"], "view");
         let history = recv_json(&mut client).await;
         assert_eq!(history["type"], "history");
@@ -1510,15 +1882,8 @@ mod tests {
         let deny = json!({"type": "answer", "request_id": "r1",
             "decision": {"kind": "deny", "message": "not now"}});
         client.send_text(deny.to_string()).await;
-        assert_eq!(
-            next_command(&mut fx).await,
-            HarnessCommand::Answer {
-                request_id: "r1".into(),
-                decision: RuntimeDecision::Deny {
-                    message: "not now".into()
-                },
-            }
-        );
+        assert_eq!(recv_json(&mut client).await["type"], "refused");
+        assert!(fx.commands.try_recv().is_err());
         // Once resolved (by any client), a late answer goes no further.
         fx.events
             .send(crate::harness::HarnessEvent::RuntimeRequestResolved {

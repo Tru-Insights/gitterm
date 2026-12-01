@@ -12,6 +12,17 @@ pub struct AgentConfigFile {
     pub bind_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns: Option<ApnsConfig>,
+}
+
+/// APNs credentials are local agent configuration, never device input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApnsConfig {
+    pub p8_path: PathBuf,
+    pub key_id: String,
+    pub team_id: String,
+    pub bundle_id: String,
 }
 
 impl AgentConfigFile {
@@ -33,20 +44,59 @@ impl AgentConfigFile {
         Self::dir_under(home).join("config.json")
     }
 
-    pub fn load() -> Option<Self> {
-        let path = Self::file_path();
-        if path.exists() {
-            let contents = std::fs::read_to_string(path).ok()?;
-            serde_json::from_str(&contents).ok()
-        } else {
-            None
-        }
+    pub fn load() -> Result<Option<Self>, String> {
+        Self::load_from_path(&Self::file_path())
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Result<Option<Self>, String> {
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!(
+                    "could not read agent config {}: {err}",
+                    path.display()
+                ))
+            }
+        };
+        serde_json::from_str(&contents).map(Some).map_err(|err| {
+            // Parser diagnostics can echo credential input; report only its location.
+            format!(
+                "invalid agent config {} at line {}, column {}",
+                path.display(),
+                err.line(),
+                err.column()
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_apns_configuration_fails_instead_of_being_disabled_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(AgentConfigFile::load_from_path(&path).unwrap().is_none());
+        std::fs::write(&path, r#"{"apns":{"p8_path":"fixture.p8"}}"#).unwrap();
+        assert!(AgentConfigFile::load_from_path(&path)
+            .unwrap_err()
+            .contains("invalid agent config"));
+        std::fs::write(&path, r#"{"apns":"private credential input"}"#).unwrap();
+        assert!(!AgentConfigFile::load_from_path(&path)
+            .unwrap_err()
+            .contains("private credential input"));
+    }
+
+    #[test]
+    fn old_agent_config_has_no_apns_configuration() {
+        let config: AgentConfigFile =
+            serde_json::from_str(r#"{"bind_addr":"127.0.0.1:8797","agent_name":"fixture"}"#)
+                .unwrap();
+        assert!(config.apns.is_none());
+    }
 
     #[test]
     fn agent_config_is_isolated_from_v5() {

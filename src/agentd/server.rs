@@ -1228,8 +1228,19 @@ fn start_phone_server(
     claude_chats: Arc<ClaudeChatRegistry>,
 ) -> Result<PhoneAccess, String> {
     let phones = PhoneRegistry::load(&config.store_dir)?;
-    let state = PhoneState::new(agent_name.to_string(), phones.clone(), claude_chats)?;
+    let state = PhoneState::new(agent_name.to_string(), phones.clone(), claude_chats.clone())?;
+    let sender = config
+        .apns
+        .clone()
+        .map(super::phone_push::ApnsSender::new)
+        .transpose()?;
     let addr = super::phone_http::spawn(state, config.bind_addr)?;
+    match sender {
+        Some(sender) => {
+            claude_chats.set_watcher(super::phone_push::start(phones.clone(), Arc::new(sender)))
+        }
+        None => eprintln!("[phone] APNs is unconfigured; push notifications disabled"),
+    }
     if addr.ip().is_unspecified() {
         eprintln!(
             "[phone] listening on {addr}, a wildcard address: pairing links will name it as is; bind a specific address for links a phone can open"
