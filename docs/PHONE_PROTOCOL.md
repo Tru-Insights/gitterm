@@ -103,9 +103,24 @@ One watcher observes original events from all hosted chats:
 Needs-you inherits the desktop's `NeedsYouNotifier`: the first five seconds of
 watcher startup consume transitions silently, a standing reason never repeats,
 and a cleared/re-raised reason for the same chat is suppressed for 60 seconds.
-A second chat has its own transitions. Push payloads contain only `chat_id`,
-`kind`, and `aps.alert.title` with a fixed generic title. They never include
-chat text, repository names, prompts, questions, tool inputs, or error details.
+A second chat has its own transitions. Every push contains `chat_id`, `kind`,
+`aps.alert.title` with a fixed generic title, `aps.mutable-content: 1`, and
+`aps.thread-id` equal to `chat_id`.
+
+A `needs_you` push also contains top-level `request_id`, the pending runtime
+request id accepted by `POST /api/chats/{chat_id}/answer`, and `aps.category`:
+`GT_PERMISSION` for a permission request or `GT_QUESTION` for a question. If
+several requests are pending, it identifies the oldest pending request.
+For example, a permission push is:
+
+```json
+{"chat_id":"chat-1","kind":"needs_you","request_id":"permission-1","aps":{"alert":{"title":"GitTerm needs your input"},"mutable-content":1,"thread-id":"chat-1","category":"GT_PERMISSION"}}
+```
+
+The `finished`, `failed`, and `stopped` pushes omit both `request_id` and
+`aps.category`; their titles are respectively `GitTerm turn finished`,
+`GitTerm turn failed`, and `GitTerm chat stopped`. Pushes never include chat
+text, repository names or paths, prompts, questions, tool inputs, or error details.
 
 ## HTTPS with Tailscale Serve (manual)
 

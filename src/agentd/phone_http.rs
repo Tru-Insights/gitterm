@@ -1233,11 +1233,26 @@ mod tests {
     use crate::harness::{HarnessCommand, HarnessEvent};
     use tokio::sync::mpsc;
 
-    struct FakeProcess(mpsc::UnboundedSender<HarnessCommand>);
+    struct FakeProcess {
+        commands: mpsc::UnboundedSender<HarnessCommand>,
+        correlations: Arc<Mutex<Vec<gitterm_core::chat::runtime::CommandCorrelation>>>,
+    }
 
     impl ChatProcess for FakeProcess {
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            correlation: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            self.send(command)?;
+            self.correlations.lock().unwrap().push(correlation);
+            Ok(())
+        }
+
         fn send(&self, command: HarnessCommand) -> Result<(), String> {
-            self.0.send(command).map_err(|_| "fake gone".to_string())
+            self.commands
+                .send(command)
+                .map_err(|_| "fake gone".to_string())
         }
     }
 
@@ -1247,8 +1262,9 @@ mod tests {
         phones: Arc<PhoneRegistry>,
         chats: Arc<ClaudeChatRegistry>,
         /// Events into the fake chat, and the commands it received.
-        events: mpsc::UnboundedSender<HarnessEvent>,
+        events: super::super::claude_chats::TestEvents,
         commands: mpsc::UnboundedReceiver<HarnessCommand>,
+        correlations: Arc<Mutex<Vec<gitterm_core::chat::runtime::CommandCorrelation>>>,
         chat_id: String,
         /// Holds the chat open, as a desktop client would.
         _desktop: ChatAttachment,
@@ -1260,19 +1276,24 @@ mod tests {
         let phones = PhoneRegistry::load(dir.path()).unwrap();
         let fakes: Arc<Mutex<Vec<FakeChannels>>> = Arc::default();
         type FakeChannels = (
-            mpsc::UnboundedSender<HarnessEvent>,
+            super::super::claude_chats::TestEvents,
             mpsc::UnboundedReceiver<HarnessCommand>,
         );
+        let correlations = Arc::new(Mutex::new(Vec::new()));
         let chats = {
             let fakes = fakes.clone();
+            let correlations = correlations.clone();
             ClaudeChatRegistry::with_parts(
                 ChatLimits::default(),
                 Arc::new(move |_config| {
-                    let (event_tx, event_rx) = mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = super::super::claude_chats::test_event_channel();
                     let (command_tx, command_rx) = mpsc::unbounded_channel();
                     fakes.lock().unwrap().push((event_tx, command_rx));
                     (
-                        Box::new(FakeProcess(command_tx)) as Box<dyn ChatProcess>,
+                        Box::new(FakeProcess {
+                            commands: command_tx,
+                            correlations: correlations.clone(),
+                        }) as Box<dyn ChatProcess>,
                         event_rx,
                     )
                 }),
@@ -1304,6 +1325,7 @@ mod tests {
             chats,
             events,
             commands,
+            correlations,
             chat_id: desktop.opened.chat_id.clone(),
             _desktop: desktop,
         }
@@ -1474,6 +1496,99 @@ mod tests {
             .await;
         assert_eq!(response.status(), 500);
         assert!(fx._desktop.chat.awaits_answer("retry"));
+    }
+
+    #[tokio::test]
+    async fn rejected_delivery_allows_valid_retry_and_accepted_answer_returns_409() {
+        use gitterm_core::chat::runtime::DeliveryOutcome;
+        for rejection in [
+            "remember choice was not offered; not delivered",
+            "write zero; not delivered",
+        ] {
+            let mut fx = fixture();
+            let filters = routes(fx.state.clone());
+            let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+            fx.events.send(request("retry")).unwrap();
+            fx._desktop.live.recv().await.unwrap();
+            let chat_id = fx.chat_id.clone();
+            let post = |decision: Value| {
+                warp::test::request()
+                    .method("POST")
+                    .path(&format!("/api/chats/{chat_id}/answer"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .json(&json!({"request_id":"retry", "decision":decision}))
+            };
+            let invalid = json!({"kind":"allow","remember":{"type":"setMode","mode":"acceptEdits","destination":"session"}});
+            assert_eq!(post(invalid).reply(&filters).await.status(), 200);
+            assert!(matches!(
+                next_command(&mut fx).await,
+                HarnessCommand::Answer { .. }
+            ));
+            // Channel acceptance is not resolution: standing state must survive.
+            assert!(fx._desktop.chat.awaits_answer("retry"));
+            let correlation = fx.correlations.lock().unwrap().pop().unwrap();
+            fx.events
+                .outcome(correlation, DeliveryOutcome::Rejected(rejection.into()));
+            // SessionIo emits the error after the receipt on the same ordered stream.
+            fx.events
+                .send(HarnessEvent::Error(rejection.into()))
+                .unwrap();
+            fx._desktop.live.recv().await.unwrap();
+            let valid = json!({"kind":"allow"});
+            assert_eq!(post(valid.clone()).reply(&filters).await.status(), 200);
+            assert!(matches!(
+                next_command(&mut fx).await,
+                HarnessCommand::Answer {
+                    decision: RuntimeDecision::Allow { remember: None, .. },
+                    ..
+                }
+            ));
+            let correlation = fx.correlations.lock().unwrap().pop().unwrap();
+            fx.events
+                .send(HarnessEvent::RuntimeRequestResolved {
+                    request_id: "retry".into(),
+                })
+                .unwrap();
+            fx.events.outcome(correlation, DeliveryOutcome::Written);
+            fx._desktop.live.recv().await.unwrap();
+            assert!(!fx._desktop.chat.awaits_answer("retry"));
+            assert_eq!(post(valid).reply(&filters).await.status(), 409);
+            assert!(fx.commands.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_answer_delivery_keeps_duplicate_blocked() {
+        use gitterm_core::chat::runtime::DeliveryOutcome;
+        let mut fx = fixture();
+        let filters = routes(fx.state.clone());
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        fx.events.send(request("uncertain")).unwrap();
+        fx._desktop.live.recv().await.unwrap();
+        let post = || {
+            warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{}/answer", fx.chat_id))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&json!({"request_id":"uncertain","decision":{"kind":"allow"}}))
+        };
+        assert_eq!(post().reply(&filters).await.status(), 200);
+        let correlation = fx.correlations.lock().unwrap().pop().unwrap();
+        fx.events.outcome(
+            correlation,
+            DeliveryOutcome::Uncertain("partial write".into()),
+        );
+        fx.events
+            .send(HarnessEvent::Error("partial write".into()))
+            .unwrap();
+        fx._desktop.live.recv().await.unwrap();
+        assert!(fx._desktop.chat.awaits_answer("uncertain"));
+        assert_eq!(post().reply(&filters).await.status(), 409);
+        assert!(matches!(
+            next_command(&mut fx).await,
+            HarnessCommand::Answer { .. }
+        ));
+        assert!(fx.commands.try_recv().is_err());
     }
 
     #[tokio::test]

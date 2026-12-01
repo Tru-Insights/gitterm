@@ -1,6 +1,6 @@
 //! Agent-side phone notifications (protocol 1). Only original chat ingestion
 //! enters the watcher; attachments and history cannot produce notifications.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -24,12 +24,19 @@ use tokio_rustls::{rustls, TlsConnector};
 use super::claude_chats::ChatEventWatcher;
 use super::config::ApnsConfig;
 use super::phones::{PhoneRegistry, PushEnvironment, PushKind, PushRegistration};
-use crate::harness::{HarnessEvent, TurnStatus};
+use crate::harness::{HarnessEvent, RuntimeRequestKind, TurnStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushNotice {
     pub chat_id: String,
     pub kind: PushKind,
+    pub request: Option<PushRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushRequest {
+    pub request_id: String,
+    pub category: &'static str,
 }
 
 impl PushNotice {
@@ -41,7 +48,15 @@ impl PushNotice {
             PushKind::Failed => "GitTerm turn failed",
             PushKind::Stopped => "GitTerm chat stopped",
         };
-        json!({"aps": {"alert": {"title": title}}, "chat_id": self.chat_id, "kind": self.kind})
+        let mut payload = json!({
+            "aps": {"alert": {"title": title}, "mutable-content": 1, "thread-id": self.chat_id},
+            "chat_id": self.chat_id, "kind": self.kind
+        });
+        if let (PushKind::NeedsYou, Some(request)) = (self.kind, &self.request) {
+            payload["request_id"] = json!(request.request_id);
+            payload["aps"]["category"] = json!(request.category);
+        }
+        payload
     }
 }
 
@@ -58,7 +73,7 @@ pub trait PushSender: Send + Sync {
 
 #[derive(Default)]
 struct WatchedChat {
-    requests: HashSet<String>,
+    requests: Vec<PushRequest>,
     ended: bool,
 }
 
@@ -106,12 +121,27 @@ impl ChatEventWatcher for PhonePushWatcher {
         let mut policy = self.policy.lock().expect("phone push policy poisoned");
         let chat = policy.chats.entry(chat_id.to_string()).or_default();
         let kind = match event {
-            HarnessEvent::RuntimeRequest { request_id, .. } => {
-                chat.requests.insert(request_id.clone());
+            HarnessEvent::RuntimeRequest {
+                request_id, kind, ..
+            } => {
+                if !chat
+                    .requests
+                    .iter()
+                    .any(|request| request.request_id == *request_id)
+                {
+                    chat.requests.push(PushRequest {
+                        request_id: request_id.clone(),
+                        category: match kind {
+                            RuntimeRequestKind::Permission { .. } => "GT_PERMISSION",
+                            RuntimeRequestKind::Question { .. } => "GT_QUESTION",
+                        },
+                    });
+                }
                 None
             }
             HarnessEvent::RuntimeRequestResolved { request_id } => {
-                chat.requests.remove(request_id);
+                chat.requests
+                    .retain(|request| request.request_id != *request_id);
                 None
             }
             HarnessEvent::TurnStarted { .. } => {
@@ -148,6 +178,13 @@ impl ChatEventWatcher for PhonePushWatcher {
         let nudges = policy.needs_you.observe((self.clock)(), true, observations);
         for nudge in nudges {
             let _ = self.notices.send(PushNotice {
+                request: Some(
+                    policy.chats[&nudge.target]
+                        .requests
+                        .first()
+                        .expect("needs-you transition requires a pending request")
+                        .clone(),
+                ),
                 chat_id: nudge.target,
                 kind: PushKind::NeedsYou,
             });
@@ -156,6 +193,7 @@ impl ChatEventWatcher for PhonePushWatcher {
             let _ = self.notices.send(PushNotice {
                 chat_id: chat_id.to_string(),
                 kind,
+                request: None,
             });
         }
     }
@@ -386,7 +424,6 @@ impl PushSender for ApnsSender {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::RuntimeRequestKind;
 
     fn request(id: &str, question: bool) -> HarnessEvent {
         HarnessEvent::RuntimeRequest {
@@ -447,11 +484,25 @@ mod tests {
             rx.try_recv().unwrap(),
             PushNotice {
                 chat_id: "one".into(),
-                kind: PushKind::NeedsYou
+                kind: PushKind::NeedsYou,
+                request: Some(PushRequest {
+                    request_id: "question".into(),
+                    category: "GT_QUESTION"
+                }),
             }
         );
         watcher.observe("two", &request("permission", false));
-        assert_eq!(rx.try_recv().unwrap().chat_id, "two");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PushNotice {
+                chat_id: "two".into(),
+                kind: PushKind::NeedsYou,
+                request: Some(PushRequest {
+                    request_id: "permission".into(),
+                    category: "GT_PERMISSION"
+                }),
+            }
+        );
         // Observing another chat must not clear this chat's raised state.
         watcher.observe("one", &request("question", true));
         assert!(rx.try_recv().is_err());
@@ -504,28 +555,49 @@ mod tests {
     }
 
     #[test]
-    fn payload_has_only_chat_id_kind_and_generic_title() {
-        for kind in [
-            PushKind::NeedsYou,
-            PushKind::Finished,
-            PushKind::Failed,
-            PushKind::Stopped,
+    fn payload_pins_exact_private_json_for_each_kind() {
+        for (kind, request, expected) in [
+            (
+                PushKind::NeedsYou,
+                Some(PushRequest {
+                    request_id: "permission-1".into(),
+                    category: "GT_PERMISSION",
+                }),
+                json!({"chat_id":"chat-1","kind":"needs_you","request_id":"permission-1","aps":{"alert":{"title":"GitTerm needs your input"},"mutable-content":1,"thread-id":"chat-1","category":"GT_PERMISSION"}}),
+            ),
+            (
+                PushKind::NeedsYou,
+                Some(PushRequest {
+                    request_id: "question-1".into(),
+                    category: "GT_QUESTION",
+                }),
+                json!({"chat_id":"chat-1","kind":"needs_you","request_id":"question-1","aps":{"alert":{"title":"GitTerm needs your input"},"mutable-content":1,"thread-id":"chat-1","category":"GT_QUESTION"}}),
+            ),
+            (
+                PushKind::Finished,
+                None,
+                json!({"chat_id":"chat-1","kind":"finished","aps":{"alert":{"title":"GitTerm turn finished"},"mutable-content":1,"thread-id":"chat-1"}}),
+            ),
+            (
+                PushKind::Failed,
+                None,
+                json!({"chat_id":"chat-1","kind":"failed","aps":{"alert":{"title":"GitTerm turn failed"},"mutable-content":1,"thread-id":"chat-1"}}),
+            ),
+            (
+                PushKind::Stopped,
+                None,
+                json!({"chat_id":"chat-1","kind":"stopped","aps":{"alert":{"title":"GitTerm chat stopped"},"mutable-content":1,"thread-id":"chat-1"}}),
+            ),
         ] {
-            let payload = PushNotice {
-                chat_id: "chat-1".into(),
-                kind,
-            }
-            .payload();
-            assert_eq!(payload.as_object().unwrap().len(), 3);
-            assert_eq!(payload["chat_id"], "chat-1");
-            assert_eq!(payload["kind"], json!(kind));
-            let title = match kind {
-                PushKind::NeedsYou => "GitTerm needs your input",
-                PushKind::Finished => "GitTerm turn finished",
-                PushKind::Failed => "GitTerm turn failed",
-                PushKind::Stopped => "GitTerm chat stopped",
-            };
-            assert_eq!(payload["aps"], json!({"alert":{"title":title}}));
+            assert_eq!(
+                PushNotice {
+                    chat_id: "chat-1".into(),
+                    kind,
+                    request
+                }
+                .payload(),
+                expected
+            );
         }
     }
 

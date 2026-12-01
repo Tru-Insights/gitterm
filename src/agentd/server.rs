@@ -1669,13 +1669,21 @@ mod tests {
     struct FakeChatProcess(tokio::sync::mpsc::UnboundedSender<HarnessCommand>);
 
     impl super::super::claude_chats::ChatProcess for FakeChatProcess {
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            _: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            self.send(command)
+        }
+
         fn send(&self, command: HarnessCommand) -> Result<(), String> {
             self.0.send(command).map_err(|_| "fake gone".to_string())
         }
     }
 
     type FakeChat = (
-        tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+        super::super::claude_chats::TestEvents,
         tokio::sync::mpsc::UnboundedReceiver<HarnessCommand>,
     );
 
@@ -1692,7 +1700,7 @@ mod tests {
             ClaudeChatRegistry::with_parts(
                 ChatLimits::default(),
                 Arc::new(move |_config| {
-                    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = super::super::claude_chats::test_event_channel();
                     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawned.lock().unwrap().push((event_tx, command_rx));
                     (

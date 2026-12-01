@@ -20,6 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gitterm_core::chat::runtime::{CommandCorrelation, DeliveryOutcome, RuntimeEvent};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::harness::claude::{ClaudeSession, ClaudeSessionConfig};
@@ -136,18 +137,31 @@ impl EventBuffer {
 /// tests.
 pub trait ChatProcess: Send + Sync {
     fn send(&self, command: HarnessCommand) -> Result<(), String>;
+    fn send_answer(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+    ) -> Result<(), String>;
 }
 
 impl ChatProcess for ClaudeSession {
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
         ClaudeSession::send(self, command)
     }
+
+    fn send_answer(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+    ) -> Result<(), String> {
+        self.send_chat(command, correlation).map(|_| ())
+    }
 }
 
 /// Starts a chat's process; its events arrive on the receiver and end
 /// with `ProcessExited`.
 pub type ChatSpawner = Arc<
-    dyn Fn(ClaudeSessionConfig) -> (Box<dyn ChatProcess>, mpsc::UnboundedReceiver<HarnessEvent>)
+    dyn Fn(ClaudeSessionConfig) -> (Box<dyn ChatProcess>, mpsc::UnboundedReceiver<RuntimeEvent>)
         + Send
         + Sync,
 >;
@@ -225,6 +239,9 @@ struct ChatState {
     head_seq: u64,
     buffer: EventBuffer,
     standing: Standing,
+    /// Reservations block duplicates until resolution; rejected writes release them.
+    answers: HashMap<CommandCorrelation, String>,
+    next_answer: u64,
     attached: u32,
     last_activity: SystemTime,
     exited: bool,
@@ -256,6 +273,7 @@ impl ChatState {
             HarnessEvent::TurnCompleted { .. } => {
                 self.standing.turn = None;
                 self.standing.requests.clear();
+                self.answers.clear();
             }
             HarnessEvent::RuntimeRequest { request_id, .. } => {
                 self.standing
@@ -264,6 +282,7 @@ impl ChatState {
             }
             HarnessEvent::RuntimeRequestResolved { request_id } => {
                 self.standing.requests.retain(|(id, _)| id != request_id);
+                self.answers.retain(|_, id| id != request_id);
             }
             HarnessEvent::PermissionModeChanged(_) => {
                 self.standing.permission_mode = Some(seq_event.clone());
@@ -274,6 +293,7 @@ impl ChatState {
                 self.exited = true;
                 self.standing.turn = None;
                 self.standing.requests.clear();
+                self.answers.clear();
             }
             _ => {}
         }
@@ -326,11 +346,14 @@ impl Chat {
                 .requests
                 .iter()
                 .any(|(id, _)| id == request_id)
+                || state.answers.values().any(|id| id == request_id)
             {
                 return Err("that prompt was already answered".into());
             }
-            self.process.send(command.clone())?;
-            state.standing.requests.retain(|(id, _)| id != request_id);
+            let correlation = CommandCorrelation(state.next_answer);
+            state.next_answer += 1;
+            self.process.send_answer(command.clone(), correlation)?;
+            state.answers.insert(correlation, request_id.clone());
             state.last_activity = (self.clock)();
             return Ok(());
         }
@@ -523,7 +546,7 @@ impl ClaudeChatRegistry {
         Self::with_parts(
             limits,
             Arc::new(|config| {
-                let (session, events) = ClaudeSession::spawn(config);
+                let (session, events) = ClaudeSession::spawn_runtime(config);
                 (Box::new(session) as Box<dyn ChatProcess>, events)
             }),
             Arc::new(SystemTime::now),
@@ -609,6 +632,8 @@ impl ClaudeChatRegistry {
                     self.limits.buffer_max_bytes,
                 ),
                 standing: Standing::default(),
+                answers: HashMap::new(),
+                next_answer: 1,
                 attached: 0,
                 last_activity: now,
                 exited: false,
@@ -695,10 +720,23 @@ impl ClaudeChatRegistry {
 async fn pump(
     registry: Weak<ClaudeChatRegistry>,
     chat: Arc<Chat>,
-    mut events: mpsc::UnboundedReceiver<HarnessEvent>,
+    mut events: mpsc::UnboundedReceiver<RuntimeEvent>,
 ) {
     let mut exited = false;
     while let Some(event) = events.recv().await {
+        let event = match event {
+            RuntimeEvent::Harness(event) => event,
+            RuntimeEvent::CommandOutcome {
+                correlation,
+                outcome,
+            } => {
+                // An uncertain write must never be retried: the CLI may have received it.
+                if matches!(outcome, DeliveryOutcome::Rejected(_)) {
+                    chat.lock().answers.remove(&correlation);
+                }
+                continue;
+            }
+        };
         exited = matches!(event, HarnessEvent::ProcessExited { .. });
         chat.ingest(&event);
         if exited {
@@ -725,6 +763,29 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct TestEvents(mpsc::UnboundedSender<RuntimeEvent>);
+#[cfg(test)]
+impl TestEvents {
+    pub fn send(&self, event: HarnessEvent) -> Result<(), mpsc::error::SendError<RuntimeEvent>> {
+        self.0.send(RuntimeEvent::Harness(event))
+    }
+    pub fn outcome(&self, correlation: CommandCorrelation, outcome: DeliveryOutcome) {
+        self.0
+            .send(RuntimeEvent::CommandOutcome {
+                correlation,
+                outcome,
+            })
+            .unwrap();
+    }
+}
+#[cfg(test)]
+pub(super) fn test_event_channel() -> (TestEvents, mpsc::UnboundedReceiver<RuntimeEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (TestEvents(tx), rx)
 }
 
 #[cfg(test)]
@@ -790,6 +851,13 @@ mod tests {
     }
 
     impl ChatProcess for FakeProcess {
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            _: CommandCorrelation,
+        ) -> Result<(), String> {
+            self.send(command)
+        }
         fn send(&self, command: HarnessCommand) -> Result<(), String> {
             self.commands
                 .send(command)
@@ -799,7 +867,7 @@ mod tests {
 
     struct Spawned {
         resume: Option<String>,
-        events: mpsc::UnboundedSender<HarnessEvent>,
+        events: TestEvents,
         commands: mpsc::UnboundedReceiver<HarnessCommand>,
     }
 
@@ -816,7 +884,7 @@ mod tests {
             let spawner: ChatSpawner = {
                 let spawned = spawned.clone();
                 Arc::new(move |config: ClaudeSessionConfig| {
-                    let (event_tx, event_rx) = mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = test_event_channel();
                     let (command_tx, command_rx) = mpsc::unbounded_channel();
                     spawned.lock().unwrap().push(Spawned {
                         resume: config.resume.clone(),
