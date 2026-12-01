@@ -1274,6 +1274,9 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
                 state: roster::WorkerState::Running,
                 started_at_ms: Some(crate::composer::now_ms().saturating_sub(186_000)),
                 ended_at_ms: None,
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
             }],
             cx,
         );
@@ -1347,6 +1350,9 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
         state: roster::WorkerState::Running,
         started_at_ms: Some(0),
         ended_at_ms: None,
+        duration_ms: None,
+        tokens: None,
+        sequence: 0,
     };
     chat.update_in(cx, |view, _, cx| view.set_roster(vec![row.clone()], cx));
     draw(cx);
@@ -2327,6 +2333,9 @@ fn install_card(
                 state: roster::WorkerState::Done,
                 started_at_ms: Some(0),
                 ended_at_ms: Some(0),
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
             }],
             cx,
         );
@@ -4047,6 +4056,9 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     state: roster::WorkerState::Running,
                     started_at_ms: Some(crate::composer::now_ms().saturating_sub(5_000)),
                     ended_at_ms: None,
+                    duration_ms: None,
+                    tokens: None,
+                    sequence: 0,
                 },
                 roster::RosterEntry {
                     id: "worker-2".into(),
@@ -4057,6 +4069,9 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     state: roster::WorkerState::Done,
                     started_at_ms: Some(0),
                     ended_at_ms: Some(60_000),
+                    duration_ms: None,
+                    tokens: None,
+                    sequence: 0,
                 },
             ],
             cx,

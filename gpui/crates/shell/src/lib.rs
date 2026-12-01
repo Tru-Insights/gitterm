@@ -6830,6 +6830,9 @@ fn roster_entries(
                     },
                 ),
                 ended_at_ms: (!live).then(|| stamp(&worker.updated_at)).flatten(),
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
             }
         })
         .collect();

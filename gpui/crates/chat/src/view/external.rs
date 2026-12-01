@@ -16,7 +16,9 @@ impl ChatView {
         self.refresh_rows(count, following, changed, cx);
     }
     pub(super) fn refresh_external_roster(&mut self) {
-        self.roster.retain(|row| !row.id.starts_with("cx:"));
+        self.roster
+            .retain(|row| !row.id.starts_with("cx:") && !row.id.starts_with("sub:"));
+        self.roster.extend(self.model.subagent_roster());
         for run in self.external_runs.values() {
             let running = run.state == RunState::Running;
             let id = format!("cx:{}", run.key);
@@ -44,6 +46,9 @@ impl ChatView {
                 },
                 started_at_ms: u64::try_from(run.started_at_ms).ok(),
                 ended_at_ms: run.ended_at_ms.and_then(|at| u64::try_from(at).ok()),
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
             });
             for sub in &run.subagents {
                 self.roster.push(roster::RosterEntry {
@@ -81,7 +86,22 @@ impl ChatView {
                     },
                     started_at_ms: None,
                     ended_at_ms: None,
+                    duration_ms: None,
+                    tokens: None,
+                    sequence: 0,
                 });
+            }
+        }
+        // Iced breaks equal/unknown start times by when a card first appeared.
+        let sequences: std::collections::HashMap<_, _> = self
+            .model
+            .rows
+            .iter()
+            .filter_map(|row| Some((row.roster_id.as_deref()?, row.id)))
+            .collect();
+        for row in &mut self.roster {
+            if let Some(sequence) = sequences.get(row.id.as_str()) {
+                row.sequence = *sequence;
             }
         }
     }
