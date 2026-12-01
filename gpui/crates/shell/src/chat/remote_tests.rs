@@ -353,13 +353,18 @@ fn golive20b_remote_start_permission_close_and_legacy(cx: &mut gpui::TestAppCont
     assert_eq!(config["cwd"], "/remote/project");
     assert!(config["resume"].is_null());
     let prompt = receive_command(&mut stream, cx);
+    let message_id = prompt["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(message_id).unwrap().get_version_num(),
+        4
+    );
     assert_eq!(
         prompt,
         serde_json::to_value(HarnessCommand::SendUserMessage(
             gitterm_core::chat::types::UserPrompt {
                 text: "synthetic prompt".into(),
                 images: vec![],
-                id: Some("placeholder-caller-1".into())
+                id: Some(message_id.into())
             }
         ))
         .unwrap()
