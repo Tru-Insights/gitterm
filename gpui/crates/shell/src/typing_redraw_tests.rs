@@ -32,6 +32,9 @@ fn composer_typing_does_not_rebuild_shell_projections(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
     h2_tests::click(cx, "pstrip-workspace-2");
+    // The 400ms workspace slide changes the rail's clipping bounds even with
+    // no input. Finish that navigation work before measuring composer edits.
+    workspace_navigation::settle_slide(cx, 0);
     let chat = shell.read_with(cx, |shell, cx| {
         let pane = shell.active_chat_pane(cx).expect("fixture history chat");
         let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
