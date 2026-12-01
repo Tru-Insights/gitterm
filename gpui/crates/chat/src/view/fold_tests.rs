@@ -146,21 +146,6 @@ fn s08_roster_flash_outlines_the_card_without_moving_it(cx: &mut TestAppContext)
         vec![harness(tool("agent", "Agent", serde_json::json!({})))],
         cx,
     );
-    chat.update(cx, |view, cx| {
-        view.set_roster(
-            vec![roster::RosterEntry {
-                id: "sub:agent".into(),
-                name: "Subagent".into(),
-                model: String::new(),
-                checkout: String::new(),
-                activity: String::new(),
-                state: roster::WorkerState::Running,
-                started_at_ms: Some(0),
-                ended_at_ms: None,
-            }],
-            cx,
-        )
-    });
     draw(cx);
     let id = chat.read_with(cx, |view, _| view.model.rows[0].id);
     let before = bounds(format!("tool-card-{id}"), cx).unwrap();
@@ -334,4 +319,74 @@ fn f05_fold_summary_shows_the_failed_count(cx: &mut TestAppContext) {
     let label = bounds(format!("work-fold-label-{id}"), cx).unwrap();
     let failed = bounds(format!("work-fold-failed-{id}"), cx).expect("failed count");
     assert!(label.left() < failed.left() && failed.right() <= label.right());
+}
+
+#[gpui::test]
+fn subagent_roster_updates_background_state_reveals_and_dismisses_locally(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    append(
+        &chat,
+        &[
+            harness(tool(
+                "agent",
+                "Agent",
+                serde_json::json!({"description":"Check module"}),
+            )),
+            harness(inside(
+                &["agent"],
+                HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                },
+            )),
+            harness(done("agent", false)),
+        ],
+        cx,
+    );
+    chat.update(cx, |view, cx| view.set_roster(vec![], cx));
+    draw(cx);
+    chat.read_with(cx, |view, _| {
+        assert_eq!(
+            view.roster.len(),
+            1,
+            "host roster refresh preserves the chat's agent"
+        );
+        assert_eq!(view.roster[0].state, roster::WorkerState::Running);
+        assert!(view.activity_tick.is_some());
+    });
+    assert!(bounds("roster-sub:agent".into(), cx).is_some());
+    assert!(bounds("roster-dismiss-sub:agent".into(), cx).is_none());
+    click("roster-sub:agent".into(), cx);
+    chat.read_with(cx, |view, cx| {
+        assert!(view.row_views[0].as_ref().unwrap().read(cx).sub_open);
+        assert!(!view.scroller.read(cx).is_following_tail());
+    });
+    append(
+        &chat,
+        &[harness(inside(
+            &["agent"],
+            turn_done(TurnStatus::Completed),
+        ))],
+        cx,
+    );
+    chat.read_with(cx, |view, _| {
+        assert_eq!(view.roster[0].state, roster::WorkerState::Done);
+        assert!(
+            view.activity_tick.is_none(),
+            "finished agent no longer needs ticks"
+        );
+    });
+    click("roster-dismiss-sub:agent".into(), cx);
+    assert!(bounds("roster-sub:agent".into(), cx).is_none());
+    // Later host/model updates do not resurrect a dismissed row.
+    chat.update(cx, |view, cx| view.set_roster(vec![], cx));
+    append(
+        &chat,
+        &[harness(HarnessEvent::TextDelta("Finished.".into()))],
+        cx,
+    );
+    assert!(bounds("roster-sub:agent".into(), cx).is_none());
+    chat.read_with(cx, |view, _| {
+        assert!(view.model.rows[0].tool.as_ref().unwrap().sub.is_some())
+    });
 }
