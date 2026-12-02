@@ -247,6 +247,21 @@ impl Shell {
                 }),
                 |pane| pane.font_family(".SystemUIFont"),
             )
+            .when(
+                pane.is_some_and(|p| matches!(p.read(cx).content, pane::PaneContent::Terminal(_))),
+                |host| {
+                    host.capture_any_mouse_down(|event, _, cx| {
+                        if event.button == gpui::MouseButton::Right {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .capture_any_mouse_up(|event, _, cx| {
+                        if event.button == gpui::MouseButton::Right {
+                            cx.stop_propagation();
+                        }
+                    })
+                },
+            )
             .children(pane.cloned())
     }
 }

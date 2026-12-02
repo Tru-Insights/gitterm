@@ -491,7 +491,7 @@ fn file_navigation_edit_and_escape_use_existing_file_open_route(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn terminal_secondary_click_opens_context_menu_and_hidden_pty_receives_no_app_chords(
+fn terminal_secondary_click_has_no_popup_and_hidden_pty_receives_no_app_chords(
     cx: &mut TestAppContext,
 ) {
     let _test_app = crate::test_app::Cleanup::new(cx);
@@ -518,8 +518,7 @@ fn terminal_secondary_click_opens_context_menu_and_hidden_pty_receives_no_app_ch
         gpui::Modifiers::none(),
     );
     draw(cx);
-    cx.simulate_keystrokes("down escape");
-    draw(cx);
+    cx.read(|cx| assert!(!gpui::base::GlobalState::is_in_deferred_context(cx)));
     dispatch(TabSelect { index: 0 }, cx);
     // Deliberately retain stale PTY focus after its pane has been hidden.
     cx.update(|window, cx| terminal.read(cx).focus_handle().clone().focus(window, cx));
