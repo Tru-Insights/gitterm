@@ -116,12 +116,33 @@ fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mu
                     state: roster::WorkerState::Running,
                     started_at_ms: Some(now - 120_000),
                     ended_at_ms: None,
+                    duration_ms: None,
+                    tokens: None,
+                    sequence: 0,
                 })
                 .collect(),
             cx,
         )
     });
+    chat.update(cx, |view, cx| {
+        view.append_record(
+            &crate::events::Record {
+                at_ms: Some(now - 120_000),
+                entry: crate::events::Entry::Harness(crate::model::subagent_tests::tool(
+                    "placeholder-agent",
+                    "Agent",
+                    serde_json::json!({}),
+                )),
+            },
+            cx,
+        );
+    });
     tests::draw(cx);
+    assert!(chat.read_with(cx, |view, _| {
+        view.roster
+            .iter()
+            .any(|row| row.id == "sub:placeholder-agent")
+    }));
     let before = TRANSCRIPTS.get();
     let clocks = chat.read_with(cx, |view, _| {
         view.roster_clocks.values().cloned().collect::<Vec<_>>()

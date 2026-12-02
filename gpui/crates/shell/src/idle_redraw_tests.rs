@@ -192,6 +192,9 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
                 state: gitterm_gpui_chat::model::roster::WorkerState::Running,
                 started_at_ms: Some(chrono::Utc::now().timestamp_millis() as u64 - 120_000),
                 ended_at_ms: None,
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
             })
             .collect();
         pane.test_view()
