@@ -831,7 +831,7 @@ mod ui {
     use super::*;
     use crate::view::ChatView;
     use gpui::{
-        Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+        Context, Div, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, Stateful,
         StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgb,
     };
     use gpui_component::{
@@ -840,6 +840,110 @@ mod ui {
         input::{Textarea, TextareaState},
     };
 
+    /// Shared Iced-style popup surface for slash and composer chip menus.
+    fn plain_menu(
+        id: &'static str,
+        palette: crate::ChatPalette,
+        min_width: f32,
+        max_height: f32,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .absolute()
+            .bottom(gpui::relative(1.))
+            .mb(px(6.))
+            .left_0()
+            .min_w(px(min_width))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .p(px(4.))
+            .bg(rgb(palette.alt))
+            .border_1()
+            .border_color(rgb(palette.strong))
+            .rounded(px(8.))
+    }
+
+    /// Plain, non-button menu row. Callers attach their existing click behavior.
+    fn plain_menu_row(
+        id: String,
+        appearance: crate::ChatAppearance,
+        palette: crate::ChatPalette,
+        selected: bool,
+        disabled: bool,
+    ) -> Stateful<Div> {
+        let selector = id.clone();
+        div()
+            .id(id)
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(8.))
+            .py(px(5.))
+            .text_size(px(appearance.size(12.5)))
+            .text_color(rgb(palette.fg))
+            .when(selected, |row| row.bg(rgb(palette.block)))
+            .when(disabled, |row| row.opacity(0.45))
+            .hover(|row| row.bg(rgb(palette.block)))
+    }
+
+    fn menu_hint(
+        text: impl Into<gpui::SharedString>,
+        appearance: crate::ChatAppearance,
+        palette: crate::ChatPalette,
+    ) -> Div {
+        div()
+            .px(px(8.))
+            .pt(px(4.))
+            .pb(px(2.))
+            .text_size(px(appearance.size(11.)))
+            .text_color(rgb(palette.muted))
+            .whitespace_nowrap()
+            .child(text.into())
+    }
+
+    fn menu_section(
+        text: &str,
+        first: bool,
+        appearance: crate::ChatAppearance,
+        palette: crate::ChatPalette,
+    ) -> Stateful<Div> {
+        let selector = match text {
+            "Effort" => "effort-section",
+            "Context window" => "context-section",
+            _ => "menu-section",
+        };
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .px(px(8.))
+            .pt(px(6.))
+            .pb(px(2.))
+            .mt(px(if first { 0. } else { 4. }))
+            .when(!first, |section| {
+                section.border_t_1().border_color(rgb(palette.border))
+            })
+            .text_size(px(appearance.size(10.5)))
+            .text_color(rgb(palette.muted))
+            .child(text.to_uppercase())
+    }
+
+    fn menu_mark(
+        mark: &str,
+        appearance: crate::ChatAppearance,
+        palette: crate::ChatPalette,
+    ) -> Div {
+        div()
+            .w(px(12.))
+            .flex_none()
+            .text_size(px(appearance.size(12.)))
+            .text_color(rgb(palette.accent))
+            .child(mark.to_owned())
+    }
     impl ComposerState {
         pub(crate) fn render_activity(
             &self,
@@ -908,31 +1012,25 @@ mod ui {
                     let waiting = !self.commands_ready && !self.slash_dismissed && draft.starts_with('/') && !draft[1..].chars().any(char::is_whitespace);
                     let selected = self.slash_index.min(matches.len().saturating_sub(1));
                     (!matches.is_empty() || waiting).then(|| {
-                        div().id("slash-commands").debug_selector(|| "slash-commands".into())
-                            .absolute().bottom(gpui::relative(1.)).left_0().right_0()
-                            .max_h(px(360.)).overflow_y_scroll().track_scroll(slash_scroll)
-                            .flex().flex_col().p(px(6.)).bg(rgb(palette.block)).border_1().border_color(rgb(palette.strong)).rounded(px(6.))
-                            .child(div().text_size(px(appearance.size(12.))).text_color(rgb(palette.muted)).child(if waiting {
+                        plain_menu("slash-commands", palette, 210., 360.)
+                            .right_0()
+                            .track_scroll(slash_scroll)
+                            .child(menu_hint(if waiting {
                                 "Commands · listed after the session starts"
-                            } else { "Commands · ↑↓ choose · Enter runs · Tab fills in" }))
+                            } else { "Commands · ↑↓ choose · Enter runs · Tab fills in" }, appearance, palette))
                             .children(matches.into_iter().enumerate().map(|(index, command)| {
                                 let name = command.name.clone();
                                 let selector = format!("slash-{name}");
-                                let row = Button::new(gpui::SharedString::from(format!("slash-{name}")))
-                                    .debug_selector(move || selector.clone());
-                                let row = match command.tooltip() {
-                                    Some(tip) => row.tooltip(tip.to_string()),
-                                    None => row,
-                                };
-                                row
-                                    .px(px(8.)).py(px(5.)).cursor_pointer()
-                                    .w_full().h_auto().justify_start()
-                                    .bg(rgb(if index == selected { palette.border } else { palette.block }))
+                                plain_menu_row(selector, appearance, palette, index == selected, false)
+                                    .cursor_pointer()
+                                    .gap(px(12.))
                                     .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| { window.prevent_default(); cx.stop_propagation(); })
                                     .on_click(cx.listener(move |view, _, window, cx| view.select_slash(&name, window, cx)))
-                                    .child(div().flex().flex_col().items_start()
-                                        .child(div().child(command.label()))
-                                        .child(div().text_size(px(appearance.size(12.))).text_color(rgb(palette.muted)).child(command.description.clone())))
+                                    .when_some(command.tooltip().map(str::to_owned), |row, tip| row.tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                    }))
+                                    .child(div().id(format!("slash-label-{index}")).debug_selector(move || format!("slash-label-{index}")).w(gpui::relative(0.32)).min_w(px(140.)).overflow_hidden().child(command.label()))
+                                    .child(div().flex_1().min_w_0().text_size(px(appearance.size(12.))).text_color(rgb(palette.muted)).overflow_hidden().child(command.description.clone()))
                             }))
                     })
                 }).flatten())
@@ -991,56 +1089,59 @@ mod ui {
                     }))
                     .children(review.open.then(|| review.render(self.streaming || self.pending_request, appearance, cx))))
                 .children(self.picker.filter(|picker| *picker == crate::pickers::Picker::Checkout).map(|_| {
-                    div().id("checkout-picker").debug_selector(|| "checkout-picker".into())
-                        .absolute().bottom(gpui::relative(1.)).left_0().w(px(380.)).max_h(px(360.)).overflow_y_scroll()
-                        .flex().flex_col().p(px(6.)).bg(rgb(palette.block)).border_1().border_color(rgb(palette.strong)).rounded(px(6.))
+                    plain_menu("checkout-picker", palette, 210., 320.)
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .children((!disabled && self.checkout_locked.is_none()).then(|| div().text_color(rgb(palette.muted)).child("Run this chat in")))
+                        .children((!disabled && self.checkout_locked.is_none()).then(|| menu_hint("Run this chat in", appearance, palette)))
                         .children(self.checkout_choices.iter().filter(|_| !disabled && self.checkout_locked.is_none()).enumerate().map(|(index, choice)| {
                             let (path, label) = (choice.path.clone(), choice.label.clone());
                             let current = self.checkout_path.as_deref() == Some(choice.path.as_str());
-                            Button::new(gpui::SharedString::from(format!("checkout-option-{index}")))
-                                .debug_selector(move || format!("checkout-option-{index}"))
-                                .w_full().h_auto().justify_start()
+                            plain_menu_row(format!("checkout-option-{index}"), appearance, palette, false, false)
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.choose_checkout(&path, &label, window, cx);
                                     cx.stop_propagation();
                                 }))
-                                .child(div().flex().flex_col().items_start()
-                                    .child(format!("{} {}", if current { "✓" } else { " " }, choice.label))
-                                    .children((!choice.detail.is_empty()).then(|| div().text_color(rgb(palette.muted)).child(choice.detail.clone()))))
+                                .child(menu_mark(if current { "✓" } else { "" }, appearance, palette))
+                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(choice.label.clone()))
+                                .children((!choice.detail.is_empty()).then(|| div().ml_auto().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_align(gpui::TextAlign::Right).text_size(px(appearance.size(11.))).text_color(rgb(palette.muted)).child(choice.detail.clone())))
                         }))
-                        .child(Button::new("checkout-open-editor")
-                            .debug_selector(|| "checkout-open-editor".into())
-                            .w_full().h_auto().justify_start()
+                        .child(plain_menu_row("checkout-open-editor".into(), appearance, palette, false, false)
+                            .cursor_pointer()
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_checkout_in_editor(window, cx);
                                 cx.stop_propagation();
                             }))
-                            .child(div().flex().flex_col().items_start()
-                                .child("  Open in editor")
-                                .child(div().text_color(rgb(palette.muted)).child("Open this checkout folder"))))
+                            .child(menu_mark("", appearance, palette))
+                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child("Open in editor"))
+                            .child(div().ml_auto().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_align(gpui::TextAlign::Right).text_size(px(appearance.size(11.))).text_color(rgb(palette.muted)).child("Open this checkout folder")))
                 }))
                 .children(self.picker.filter(|picker| !disabled && *picker != crate::pickers::Picker::Checkout).map(|picker| {
                     let options = self.catalog.options(picker);
-                    div().id("setting-picker").debug_selector(|| "setting-picker".into())
-                        .absolute().bottom(gpui::relative(1.)).left_0().w(px(380.)).max_h(px(360.)).overflow_y_scroll()
-                        .flex().flex_col().p(px(6.)).bg(rgb(palette.block)).border_1().border_color(rgb(palette.strong)).rounded(px(6.))
+                    plain_menu("setting-picker", palette, if picker == crate::pickers::Picker::Mode { 190. } else { 210. }, 320.)
                         .on_click(|_, _, cx| cx.stop_propagation())
+                        .children((picker == crate::pickers::Picker::Mode || picker == crate::pickers::Picker::Model).then(|| menu_hint(options.first().map_or("", |row| row.section), appearance, palette)))
+                        .children((picker == crate::pickers::Picker::Effort && options.first().is_some_and(|row| row.section != "Effort")).then(|| menu_section("Effort", true, appearance, palette)))
+                        .children((picker == crate::pickers::Picker::Effort && options.first().is_some_and(|row| row.section != "Effort")).then(|| menu_hint("This model has no effort setting", appearance, palette)))
                         .children(options.iter().enumerate().map(|(index, row)| {
                             let change = row.change.clone();
-                            div().flex().flex_col()
-                                .children((index == 0 || options[index - 1].section != row.section).then(|| div().text_color(rgb(palette.muted)).child(row.section)))
-                                .child(Button::new(gpui::SharedString::from(format!("setting-option-{index}")))
-                                    .debug_selector(move || format!("setting-option-{index}"))
-                                    .w_full().h_auto().justify_start().disabled(row.disabled)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.choose_setting(change.clone(), window, cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(div().flex().flex_col().items_start()
-                                        .child(format!("{} {}", if row.selected { "✓" } else if self.pending_setting.as_ref() == Some(&row.change) { "…" } else { " " }, row.label))
-                                        .children((!row.description.is_empty()).then(|| div().text_color(rgb(palette.muted)).child(row.description.clone())))))
+                            let new_section = index == 0 || options[index - 1].section != row.section;
+                            let mark = if row.selected { "✓" } else if self.pending_setting.as_ref() == Some(&row.change) { "…" } else { "" };
+                            let mut option = plain_menu_row(format!("setting-option-{index}"), appearance, palette, false, row.disabled)
+                                .when(!row.disabled, |item| item.cursor_pointer().on_click(cx.listener(move |view, _, window, cx| {
+                                    view.choose_setting(change.clone(), window, cx);
+                                    cx.stop_propagation();
+                                })));
+                            option = option.child(menu_mark(mark, appearance, palette))
+                                .child(div().id(format!("setting-label-{index}")).debug_selector(move || format!("setting-label-{index}")).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(row.label.clone()))
+                                .children((!row.description.is_empty()).then(|| div().ml_auto().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_align(gpui::TextAlign::Right).text_size(px(appearance.size(11.))).text_color(rgb(palette.muted)).child(row.description.clone())));
+                            if picker == crate::pickers::Picker::Effort {
+                                div().flex().flex_col()
+                                    .children(new_section.then(|| menu_section(row.section, index == 0 && row.section == "Effort", appearance, palette)))
+                                    .child(option.into_any_element())
+                                    .into_any_element()
+                            } else {
+                                option.into_any_element()
+                            }
                         }))
                 }))
         }
