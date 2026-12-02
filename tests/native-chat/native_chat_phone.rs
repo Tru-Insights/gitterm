@@ -8,6 +8,14 @@ mod support;
 
 struct Fake(mpsc::UnboundedSender<HarnessCommand>);
 impl ChatProcess for Fake {
+    fn send_answer(
+        &self,
+        command: HarnessCommand,
+        _: gitterm_core::chat::runtime::CommandCorrelation,
+    ) -> Result<(), String> {
+        self.send(command)
+    }
+
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
         self.0
             .send(command)
@@ -18,7 +26,7 @@ impl ChatProcess for Fake {
 #[tokio::test]
 async fn native_chat_phone_payload_reconnect_and_command_goldens() {
     let dir = tempfile::tempdir().unwrap();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = super::super::claude_chats::test_event_channel();
     let (command_tx, mut command_rx) = mpsc::unbounded_channel();
     let slot = Arc::new(Mutex::new(Some((event_rx, command_tx))));
     let chats = ClaudeChatRegistry::with_parts(

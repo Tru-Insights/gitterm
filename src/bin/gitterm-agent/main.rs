@@ -63,7 +63,7 @@ fn parse_serve_config(
     args: impl IntoIterator<Item = String>,
 ) -> Result<AgentServerConfig, Box<dyn Error + Send + Sync>> {
     let storage = agent_config_dir()?;
-    let file_config = AgentConfigFile::load().unwrap_or_default();
+    let file_config = AgentConfigFile::load()?.unwrap_or_default();
     let mut bind_addr = std::env::var(AGENT_ADDR_ENV)
         .ok()
         .or(file_config.bind_addr)
@@ -108,6 +108,7 @@ fn parse_serve_config(
             bind_addr: phone_addr,
             store_dir: storage,
             required,
+            apns: file_config.apns,
         }
     });
 
