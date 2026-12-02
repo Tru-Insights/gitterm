@@ -770,8 +770,11 @@ fn unix_secs(time: SystemTime) -> u64 {
 pub(super) struct TestEvents(mpsc::UnboundedSender<RuntimeEvent>);
 #[cfg(test)]
 impl TestEvents {
-    pub fn send(&self, event: HarnessEvent) -> Result<(), mpsc::error::SendError<RuntimeEvent>> {
-        self.0.send(RuntimeEvent::Harness(event))
+    pub fn send(
+        &self,
+        event: HarnessEvent,
+    ) -> Result<(), Box<mpsc::error::SendError<RuntimeEvent>>> {
+        self.0.send(RuntimeEvent::Harness(event)).map_err(Box::new)
     }
     pub fn outcome(&self, correlation: CommandCorrelation, outcome: DeliveryOutcome) {
         self.0
