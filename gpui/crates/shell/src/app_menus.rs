@@ -594,6 +594,15 @@ shortcuts![
     ("ctrl-enter", SubmitReview, Some("NativeChat && IcedReview")),
 ];
 
+/// GPUI terminal paste is a host binding; Iced has no terminal Cmd+V binding.
+pub fn terminal_key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        "cmd-v",
+        Paste,
+        Some("GitTermShell && IcedMain && IcedTerminal"),
+    )]
+}
+
 /// Iced's menu bar is muda's NSMenu: AppKit resolves its key equivalents
 /// before winit sees the key, and Iced's menu poll (`CheckMenu`) dispatches
 /// with no modal check. So every item of `menus()` and its accelerator still
@@ -1107,6 +1116,20 @@ mod tests {
         for absent in ["cmd-o", "cmd-w", "alt-shift-c", "alt-shift-x"] {
             assert!(!actual.iter().any(|(key, _)| key == absent));
         }
+    }
+
+    #[test]
+    fn terminal_paste_binding_is_limited_to_focused_terminal_context() {
+        let bindings = terminal_key_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].action().name(), "gitterm_iced::Paste");
+        let expected = KeyBinding::new(
+            "cmd-v",
+            Escape,
+            Some("GitTermShell && IcedMain && IcedTerminal"),
+        );
+        assert_eq!(bindings[0].keystrokes(), expected.keystrokes());
+        assert_eq!(bindings[0].predicate(), expected.predicate());
     }
 
     #[test]
