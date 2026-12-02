@@ -73,6 +73,8 @@ mod remote_shell;
 #[cfg(test)]
 mod remote_shell_tests;
 mod review_reload;
+#[cfg(test)]
+mod roster_sync_tests;
 pub mod session_picker;
 pub mod session_strip;
 mod sessions;
@@ -149,6 +151,17 @@ struct WorkspaceDock {
     /// Event delivery for task terminals a restore adopted into panes.
     _adopted: Vec<Subscription>,
 }
+/// Membership and saved identities used for roster ownership and worker-tab lookup.
+#[derive(PartialEq, Eq)]
+struct RosterPane {
+    workspace: WorkspaceId,
+    directory: Option<String>,
+    local: bool,
+    chat: Option<gpui::EntityId>,
+    session_uid: Option<String>,
+    task_id: Option<String>,
+    task_session_id: Option<String>,
+}
 pub struct Shell {
     chrome: chrome_cache::Chrome,
     render_dirty: bool,
@@ -209,6 +222,9 @@ pub struct Shell {
     context_mru: Vec<Option<String>>,
     roster_subscriptions: HashMap<gpui::EntityId, (Subscription, Subscription)>,
     roster_observers: HashMap<WorkspaceId, Subscription>,
+    roster_topology_seen: HashMap<String, RosterPane>,
+    roster_inputs_seen: HashMap<gpui::EntityId, chat::RosterInputs>,
+    roster_projections_seen: HashMap<gpui::EntityId, chat::RosterProjection>,
     /// Running chats the cached Work sidebars last showed (their "N running").
     work_running_seen: Vec<(std::path::PathBuf, Option<String>)>,
     roster_facts: Option<data::RosterFacts>,
@@ -530,7 +546,10 @@ impl Shell {
                     cx.notify();
                 },
             ));
-            subscriptions.push(cx.observe(&host, |shell, _, cx| shell.refresh_saved_facts(cx)));
+            subscriptions.push(cx.observe(&host, |shell, _, cx| {
+                shell.sync_rosters(cx);
+                shell.refresh_saved_facts(cx);
+            }));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
                     shell.refresh_saved_facts(cx)
@@ -674,6 +693,9 @@ impl Shell {
             context_mru: vec![None],
             roster_subscriptions: HashMap::new(),
             roster_observers: HashMap::new(),
+            roster_topology_seen: HashMap::new(),
+            roster_inputs_seen: HashMap::new(),
+            roster_projections_seen: HashMap::new(),
             work_running_seen: Vec::new(),
             roster_facts: None,
             read_cache: Default::default(),
@@ -2932,6 +2954,7 @@ impl Shell {
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
             self.roster_facts = None;
+            self.sync_rosters(cx);
             self.saved_facts
                 .replace(workspace_bar::SavedFacts::default());
             self.saved_facts_error = None;
@@ -6474,16 +6497,16 @@ impl Shell {
             .map_or(facts.tasks.as_slice(), |store| store.tasks())
     }
 
-    fn roster_for_view(
+    fn roster_inputs_for_view(
         &self,
         workspace: WorkspaceId,
         view: &Entity<chat::ChatPane>,
         cx: &App,
-    ) -> chat::RosterProjection {
+    ) -> chat::RosterInputs {
         let Some(facts) = &self.roster_facts else {
             // An imported chat waits for the first authoritative store read.
             if self.owner.read(cx).iced_catalog().is_some() {
-                return chat::RosterProjection::default();
+                return chat::RosterInputs::default();
             }
             // Sample/test hosts have no Iced catalog.
             return self
@@ -6491,7 +6514,7 @@ impl Shell {
                 .get(&workspace)
                 .map(|sidebar| {
                     let sidebar = sidebar.read(cx);
-                    chat::RosterProjection::new(sidebar.tasks(), sidebar.workers(), |worker| {
+                    chat::RosterInputs::new(sidebar.tasks(), sidebar.workers(), |worker| {
                         self.worker_tab(worker, cx)
                     })
                 })
@@ -6559,21 +6582,96 @@ impl Shell {
             })
             .cloned()
             .collect();
-        chat::RosterProjection::new(self.roster_tasks(facts, cx), &workers, |worker| {
+        chat::RosterInputs::new(self.roster_tasks(facts, cx), &workers, |worker| {
             self.worker_tab(worker, cx)
         })
     }
 
-    fn sync_rosters(&self, cx: &mut Context<Self>) {
-        for w in &self.workspaces {
-            for pane in w.panes.values() {
-                if let pane::PaneContent::PreviewChat(view) = &pane.read(cx).content {
-                    let rows = self.roster_for_view(w.workspace.id, view, cx);
-                    view.clone()
-                        .update(cx, |view, cx| view.set_roster(rows, cx));
-                }
+    fn roster_for_view(&self, inputs: &chat::RosterInputs) -> chat::RosterProjection {
+        #[cfg(test)]
+        roster_sync_tests::PROJECTIONS.set(roster_sync_tests::PROJECTIONS.get() + 1);
+        chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
+            inputs.tabs[&worker.delegation_id]
+        })
+    }
+
+    fn sync_rosters(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        roster_sync_tests::SYNCS.set(roster_sync_tests::SYNCS.get() + 1);
+        let chats: Vec<_> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| {
+                w.panes
+                    .values()
+                    .filter_map(|pane| match &pane.read(cx).content {
+                        pane::PaneContent::PreviewChat(view) => {
+                            Some((w.workspace.id, view.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        self.roster_inputs_seen
+            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
+        self.roster_projections_seen
+            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
+        for (workspace, view) in chats {
+            let id = view.entity_id();
+            let inputs = self.roster_inputs_for_view(workspace, &view, cx);
+            if self.roster_inputs_seen.get(&id) == Some(&inputs) {
+                continue;
+            }
+            let rows = self.roster_for_view(&inputs);
+            self.roster_inputs_seen.insert(id, inputs);
+            if self.roster_projections_seen.get(&id) != Some(&rows) {
+                self.roster_projections_seen.insert(id, rows.clone());
+                view.update(cx, |view, cx| view.set_roster(rows, cx));
             }
         }
+    }
+
+    fn roster_topology(&self, cx: &App) -> HashMap<String, RosterPane> {
+        self.workspaces
+            .iter()
+            .flat_map(|w| {
+                let local = self
+                    .owner
+                    .read(cx)
+                    .iced_workspace(w.workspace.id)
+                    .is_some_and(|saved| {
+                        !saved.is_legacy_remote()
+                            && !matches!(saved.location,
+                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+                    });
+                w.panes.iter().map(move |(key, pane)| {
+                    let tab = w
+                        .sessions
+                        .iter()
+                        .find(|s| session_pane_id(s.id) == *key)
+                        .and_then(|s| self.session_tab(s.id, cx));
+                    (
+                        key.clone(),
+                        RosterPane {
+                            workspace: w.workspace.id,
+                            directory: self
+                                .owner
+                                .read(cx)
+                                .iced_workspace(w.workspace.id)
+                                .map(|w| w.dir.clone()),
+                            local,
+                            chat: match &pane.read(cx).content {
+                                pane::PaneContent::PreviewChat(view) => Some(view.entity_id()),
+                                _ => None,
+                            },
+                            session_uid: tab.and_then(|t| t.session_uid.clone()),
+                            task_id: tab.and_then(|t| t.task_id.clone()),
+                            task_session_id: tab.and_then(|t| t.task_session_id.clone()),
+                        },
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The Work sidebar is a cached view: a chat starting or finishing a turn
@@ -6633,15 +6731,23 @@ impl Shell {
                         }
                     },
                 );
-                let activity = cx.observe(&view, |shell, _, cx| {
-                    shell.sync_rosters(cx);
-                    shell.sync_work_running(cx);
+                let mut seen = view.read(cx).roster_activity();
+                let activity = cx.observe(&view, move |shell, view, cx| {
+                    let next = view.read(cx).roster_activity();
+                    if next != seen {
+                        seen = next;
+                        shell.sync_rosters(cx);
+                        shell.sync_work_running(cx);
+                    }
                 });
                 self.roster_subscriptions
                     .insert(view.entity_id(), (subscription, activity));
-                let rows = self.roster_for_view(w.workspace.id, &view, cx);
-                view.update(cx, |view, cx| view.set_roster(rows, cx));
             }
+        }
+        let topology = self.roster_topology(cx);
+        if topology != self.roster_topology_seen {
+            self.roster_topology_seen = topology;
+            self.sync_rosters(cx);
         }
     }
 

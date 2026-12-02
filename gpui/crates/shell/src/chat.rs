@@ -338,10 +338,53 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct RosterProjection {
     pub rows: Vec<gitterm_gpui_chat::model::roster::RosterEntry>,
     pub cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
+}
+/// Only records used by this chat, plus each worker's effective live tab state.
+#[derive(Default, PartialEq)]
+pub(crate) struct RosterInputs {
+    pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    pub workers: Vec<gitterm_core::tasks::Delegation>,
+    pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
+}
+impl RosterInputs {
+    pub fn new(
+        tasks: &[gitterm_core::tasks::TaskRecord],
+        workers: &[gitterm_core::tasks::Delegation],
+        tab: impl Fn(&gitterm_core::tasks::Delegation) -> gitterm_core::delegations::WorkerTab,
+    ) -> Self {
+        let task_ids: std::collections::HashSet<_> = workers
+            .iter()
+            .filter_map(|worker| match &worker.child {
+                gitterm_core::tasks::DelegationChild::TaskSession { task_id, .. } => Some(task_id),
+                _ => None,
+            })
+            .collect();
+        Self {
+            tasks: tasks
+                .iter()
+                .filter(|task| task_ids.contains(&task.task_id))
+                .cloned()
+                .collect(),
+            workers: workers.to_vec(),
+            tabs: workers
+                .iter()
+                .map(|worker| (worker.delegation_id.clone(), tab(worker)))
+                .collect(),
+        }
+    }
+}
+
+/// Runtime chunks notify ChatPane too; only these host roster inputs invalidate it.
+#[derive(PartialEq)]
+pub(crate) struct RosterActivity {
+    uid: String,
+    session_id: Option<String>,
+    cwd: PathBuf,
+    working: bool,
 }
 impl RosterProjection {
     pub fn new(
@@ -496,6 +539,10 @@ impl ChatPane {
     #[cfg(feature = "stt")]
     pub(crate) fn dictation_view(&self) -> Entity<ChatView> {
         self.view.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_cards(&self) -> &[gitterm_gpui_chat::delegation::DelegationCard] {
+        &self.cards
     }
     #[cfg(test)]
     pub(crate) fn test_view(&self) -> Entity<ChatView> {
@@ -1138,6 +1185,8 @@ impl ChatPane {
     }
 
     fn show_cards(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::roster_sync_tests::CARDS.set(crate::roster_sync_tests::CARDS.get() + 1);
         let cards = with_held(&self.cards, &self.held);
         self.view
             .update(cx, |view, cx| view.set_delegations(cards, cx));
@@ -1197,6 +1246,14 @@ impl ChatPane {
     /// The provider chat id Iced keys its turn snapshots by.
     pub(crate) fn chat_session_id(&self) -> Option<String> {
         self.saved.session_id.clone()
+    }
+    pub(crate) fn roster_activity(&self) -> RosterActivity {
+        RosterActivity {
+            uid: self.saved.uid.clone(),
+            session_id: self.saved.session_id.clone(),
+            cwd: self.saved.cwd.clone(),
+            working: self.is_working(),
+        }
     }
     pub(crate) fn matches_chat(&self, id: &str) -> bool {
         self.saved.uid == id || self.saved.session_id.as_deref() == Some(id)
