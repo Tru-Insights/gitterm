@@ -34,12 +34,11 @@ fn multiline_clipboard_paste_waits_for_enter_in_real_zsh(cx: &mut TestAppContext
             view.backend.sync() && view.backend.mode().contains(TermMode::BRACKETED_PASTE)
         })
     });
-    entity.update(cx, |view, _| {
-        crate::clipboard::Clipboard::new()
-            .unwrap()
-            .set_text("printf 'EXEC_%s\\n' ONE\nprintf 'EXEC_%s\\n' TWO\n".into())
-            .unwrap();
-        assert!(view.paste_from_clipboard());
+    entity.update(cx, |view, cx| {
+        cx.write_to_clipboard(::gpui::ClipboardItem::new_string(
+            "printf 'EXEC_%s\\n' ONE\nprintf 'EXEC_%s\\n' TWO\n".into(),
+        ));
+        assert!(view.paste_from_clipboard(cx));
     });
     std::thread::sleep(Duration::from_millis(700));
     entity.update(cx, |view, _| {
