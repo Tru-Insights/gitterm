@@ -231,6 +231,7 @@ async fn main() {
             bind_addr: phone_addr,
             store_dir: store.path().to_path_buf(),
             required: true,
+            apns: None,
         }),
     }));
     let backend = RemoteAgentBackend::new(RemoteAgentClientConfig {

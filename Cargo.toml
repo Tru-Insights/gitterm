@@ -52,7 +52,7 @@ chrono = "0.4"
 libc = "0.2"
 base64 = "0.22"
 futures-util = "0.3"
-hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
+hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp"] }
 # TLS for the TypeSafe Jev client (src/jev.rs). Both crates are already in
 # the tree through tonic's tls-roots (rustls 0.23 on ring, native roots), so
 # naming them adds no new crates and no C toolchain (reqwest 0.13's rustls

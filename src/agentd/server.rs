@@ -1228,8 +1228,19 @@ fn start_phone_server(
     claude_chats: Arc<ClaudeChatRegistry>,
 ) -> Result<PhoneAccess, String> {
     let phones = PhoneRegistry::load(&config.store_dir)?;
-    let state = PhoneState::new(agent_name.to_string(), phones.clone(), claude_chats)?;
+    let state = PhoneState::new(agent_name.to_string(), phones.clone(), claude_chats.clone())?;
+    let sender = config
+        .apns
+        .clone()
+        .map(super::phone_push::ApnsSender::new)
+        .transpose()?;
     let addr = super::phone_http::spawn(state, config.bind_addr)?;
+    match sender {
+        Some(sender) => {
+            claude_chats.set_watcher(super::phone_push::start(phones.clone(), Arc::new(sender)))
+        }
+        None => eprintln!("[phone] APNs is unconfigured; push notifications disabled"),
+    }
     if addr.ip().is_unspecified() {
         eprintln!(
             "[phone] listening on {addr}, a wildcard address: pairing links will name it as is; bind a specific address for links a phone can open"
@@ -1658,13 +1669,21 @@ mod tests {
     struct FakeChatProcess(tokio::sync::mpsc::UnboundedSender<HarnessCommand>);
 
     impl super::super::claude_chats::ChatProcess for FakeChatProcess {
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            _: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            self.send(command)
+        }
+
         fn send(&self, command: HarnessCommand) -> Result<(), String> {
             self.0.send(command).map_err(|_| "fake gone".to_string())
         }
     }
 
     type FakeChat = (
-        tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+        super::super::claude_chats::TestEvents,
         tokio::sync::mpsc::UnboundedReceiver<HarnessCommand>,
     );
 
@@ -1681,7 +1700,7 @@ mod tests {
             ClaudeChatRegistry::with_parts(
                 ChatLimits::default(),
                 Arc::new(move |_config| {
-                    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = super::super::claude_chats::test_event_channel();
                     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawned.lock().unwrap().push((event_tx, command_rx));
                     (
