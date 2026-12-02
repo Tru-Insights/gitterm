@@ -71,12 +71,6 @@ fn tru274_live_terminal_clipboard_paste_reaches_tab_and_bottom_ptys(cx: &mut Tes
     }
 }
 
-#[gpui::test]
-fn tru274_live_terminal_context_paste_reaches_bottom_panel_pty(cx: &mut TestAppContext) {
-    if !child("tru274_live_terminal_context_paste_reaches_bottom_panel_pty") {
-        terminal_keys_case(false, false, true, cx);
-    }
-}
 
 fn terminal_keys_case(
     app_cursor: bool,
@@ -207,7 +201,7 @@ fn terminal_keys_case(
     });
     assert_eq!(probes.borrow().len(), 2);
 
-    for (bottom, pane, view) in &terminals {
+    for (bottom, _, view) in &terminals {
         if !split && !bottom {
             continue;
         }
@@ -253,35 +247,6 @@ fn terminal_keys_case(
             expected.extend_from_slice(paste.as_bytes());
             assert_eq!(std::fs::read(&probes.borrow()[index]).unwrap(), expected);
 
-            let context_paste = "context-paste-placeholder";
-            cx.update(|_, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(context_paste.to_owned()))
-            });
-            if *bottom && !split {
-                let pane_id = cx.read(|cx| pane.read(cx).id.clone());
-                let pane_selector = Box::leak(pane_id.into_boxed_str());
-                let bounds = cx
-                    .debug_bounds(pane_selector)
-                    .expect("bottom terminal surface");
-                cx.simulate_mouse_down(
-                    bounds.center(),
-                    gpui::MouseButton::Right,
-                    gpui::Modifiers::none(),
-                );
-                cx.simulate_mouse_up(
-                    bounds.center(),
-                    gpui::MouseButton::Right,
-                    gpui::Modifiers::none(),
-                );
-                queue_draw(cx);
-                cx.simulate_keystrokes("down enter");
-                queue_draw(cx);
-                expected.extend_from_slice(context_paste.as_bytes());
-                terminal_key_wait(cx, |_| {
-                    std::fs::read(&probes.borrow()[index]).unwrap().len() >= expected.len()
-                });
-                assert_eq!(std::fs::read(&probes.borrow()[index]).unwrap(), expected);
-            }
         }
         let before: Vec<_> = probes
             .borrow()

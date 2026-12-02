@@ -3722,7 +3722,20 @@ impl Shell {
             .cloned()
             .map(|pane| {
                 Rc::new(move |_: &mut Window, _: &mut App| {
-                    div().size_full().child(pane.clone()).into_any_element()
+                    div()
+                        .size_full()
+                        .capture_any_mouse_down(|event, _, cx| {
+                            if event.button == gpui::MouseButton::Right {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .capture_any_mouse_up(|event, _, cx| {
+                            if event.button == gpui::MouseButton::Right {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(pane.clone())
+                        .into_any_element()
                 }) as bottom_panel::ContentSlot
             });
         self.bottom.update(cx, |panel, cx| {
@@ -4525,9 +4538,6 @@ impl Shell {
         {
             context.push_str(" IcedTerminalSearch");
         }
-        if self.focused_terminal(window, cx).is_some() {
-            context.push_str(" IcedTerminal");
-        }
         if !modal
             && !chat
             && self.focused_terminal(window, cx).is_none()
@@ -4956,16 +4966,8 @@ impl Shell {
             .on_action(Self::background(cx, |_, _: &Cut, w, cx| {
                 w.dispatch_action(Box::new(gpui_component::input::Cut), cx)
             }))
-            .on_action(Self::background(cx, |this, _: &Paste, w, cx| {
-                if let Some(terminal) = this.focused_terminal(w, cx) {
-                    terminal.update(cx, |terminal, cx| {
-                        if terminal.paste_unless_blocked(cx) {
-                            cx.notify();
-                        }
-                    });
-                } else {
-                    w.dispatch_action(Box::new(gpui_component::input::Paste), cx)
-                }
+            .on_action(Self::background(cx, |_, _: &Paste, w, cx| {
+                w.dispatch_action(Box::new(gpui_component::input::Paste), cx)
             }))
             .on_action(Self::background(cx, |_, _: &SelectAll, w, cx| {
                 w.dispatch_action(Box::new(gpui_component::input::SelectAll), cx)
@@ -5492,16 +5494,22 @@ impl Shell {
             return;
         }
         let stroke = &event.keystroke;
-        let reserved = cx.key_bindings().borrow().bindings().any(|binding| {
-            binding.action().name().starts_with("gitterm_iced::")
-                && binding.keystrokes().first().is_some_and(|key| {
-                    key.key() == stroke.key && *key.modifiers() == stroke.modifiers
-                })
-                && (stroke.modifiers.platform
-                    || stroke.modifiers.control
-                    || stroke.modifiers.alt
-                    || stroke.key == "escape")
-        });
+        // Iced: Cmd+C / Cmd+V belong to whatever has focus; a terminal copies
+        // and pastes them itself (src/main.rs chord table). The chat's own
+        // Cmd+C/V bindings must not reserve them away from a PTY.
+        let focus_owned = stroke.modifiers == gpui::Modifiers::command()
+            && matches!(stroke.key.as_str(), "c" | "v");
+        let reserved = !focus_owned
+            && cx.key_bindings().borrow().bindings().any(|binding| {
+                binding.action().name().starts_with("gitterm_iced::")
+                    && binding.keystrokes().first().is_some_and(|key| {
+                        key.key() == stroke.key && *key.modifiers() == stroke.modifiers
+                    })
+                    && (stroke.modifiers.platform
+                        || stroke.modifiers.control
+                        || stroke.modifiers.alt
+                        || stroke.key == "escape")
+            });
         if reserved {
             // Unimplemented actions stay unavailable for native menu validation,
             // but their reserved chords must never fall through to a PTY.
@@ -5735,7 +5743,6 @@ fn install_app_menus(cx: &mut App) {
         lifetime::watch_signals(cx);
     }
     cx.bind_keys(app_menus::key_bindings());
-    cx.bind_keys(app_menus::terminal_key_bindings());
     cx.set_menus(app_menus::menus());
     cx.on_action(|_: &app_menus::Hide, cx| cx.hide());
     cx.on_action(|_: &app_menus::HideOthers, cx| cx.hide_other_apps());
