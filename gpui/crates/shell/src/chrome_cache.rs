@@ -12,6 +12,13 @@
 //! - Theme/typography: Theme global observer. Bounds/text style: GPUI cache key.
 //! - Waiting age and time-dependent usage tooltip: the existing 5s Shell poll.
 //!
+//! Rail inputs survive geometry-only redraws; the panel's projection survives
+//! Shell notifications unless its store revision, location, filter, directory
+//! snapshot or worktree rows change. Directory identities refresh outside render
+//! on task revision/path-set changes, including workspace and worktree paths.
+//! Missing worktrees are checked on the same 5s tick; only changed presence
+//! invalidates the rail. Slides notify their viewport, never Shell/chrome.
+//!
 //! Shared bar facts also serve the slide's layout. Action handlers keep reading
 //! fresh projections: they can change selection before notification delivery.
 use super::*;
@@ -40,7 +47,9 @@ impl Render for ChromeView {
                 Region::TaskRail => shell
                     .task_panel
                     .as_ref()
-                    .map(|panel| task_panel::rail_view(panel, shell.task_inputs(cx), cx))
+                    .map(|panel| {
+                        task_panel::rail_view(panel, shell.chrome.task_input(shell, cx), cx)
+                    })
                     .unwrap_or_else(|| div().into_any_element()),
             })
             .unwrap_or_else(|_| div().into_any_element())
@@ -52,6 +61,7 @@ pub(super) struct Chrome {
     bar: Entity<ChromeView>,
     task_rail: Entity<ChromeView>,
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
+    task_input: RefCell<Option<Rc<task_panel::Inputs>>>,
 }
 impl Chrome {
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
@@ -68,20 +78,32 @@ impl Chrome {
             bar: view(Region::Bar),
             task_rail: view(Region::TaskRail),
             bar_input: RefCell::new(None),
+            task_input: RefCell::new(None),
         }
     }
     /// Shell's state notifications cover catalog/order/color, selection, task and
     /// worker snapshots, pane attention/title/running state, usage and pulse.
     pub(super) fn invalidate(&self, cx: &mut App) {
         self.bar_input.borrow_mut().take();
-        for view in [&self.spine, &self.strip, &self.bar, &self.task_rail] {
+        self.invalidate_task_rail(cx);
+        for view in [&self.spine, &self.strip, &self.bar] {
             view.update(cx, |_, cx| cx.notify());
         }
+    }
+    pub(super) fn invalidate_task_rail(&self, cx: &mut App) {
+        self.task_input.borrow_mut().take();
+        self.task_rail.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn bar_input(&self, shell: &Shell, cx: &App) -> Rc<workspace_bar::Input> {
         self.bar_input
             .borrow_mut()
             .get_or_insert_with(|| Rc::new(shell.bar_input(cx)))
+            .clone()
+    }
+    fn task_input(&self, shell: &Shell, cx: &App) -> Rc<task_panel::Inputs> {
+        self.task_input
+            .borrow_mut()
+            .get_or_insert_with(|| Rc::new(shell.task_inputs(cx)))
             .clone()
     }
     pub(super) fn tick(&self, cx: &mut App) {

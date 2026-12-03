@@ -164,6 +164,7 @@ struct RosterPane {
 }
 pub struct Shell {
     chrome: chrome_cache::Chrome,
+    task_directories: Rc<task_panel::DirectorySnapshot>,
     render_dirty: bool,
     render_viewport: Option<gpui::Size<gpui::Pixels>>,
     #[cfg(feature = "stt")]
@@ -627,12 +628,14 @@ impl Shell {
         subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
         subscriptions.push(cx.observe_self(|shell, cx| {
             shell.render_dirty = true;
+            shell.sync_task_directories(cx);
             shell.chrome.invalidate(cx);
         }));
         subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
             chrome,
+            task_directories: Default::default(),
             render_dirty: true,
             render_viewport: None,
             data,
@@ -740,6 +743,7 @@ impl Shell {
                     .await;
                 if shell
                     .update_in(cx, |shell, window, cx| {
+                        shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
                         shell.poll_task_rail_worktrees(cx);
@@ -824,6 +828,7 @@ impl Shell {
         if shell.active_chat_pane(cx).is_some() {
             shell.focus_active_chat_composer(window, cx);
         }
+        shell.sync_task_directories(cx);
         Ok(shell)
     }
     fn sync_content_selection(&self, cx: &mut Context<Self>) {

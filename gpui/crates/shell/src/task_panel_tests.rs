@@ -113,6 +113,7 @@ fn target(task_id: &str) -> Target {
 
 fn inputs(open: &[&str]) -> Inputs {
     Inputs {
+        directories: Default::default(),
         workspace_name: "Fixture".into(),
         has_workspace: true,
         location: Location::local(DIR),
@@ -148,7 +149,27 @@ struct Surfaces {
 impl gpui::Render for Surfaces {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         cx.observe(&self.panel, |_, _, cx| cx.notify()).detach();
-        let inputs = self.inputs.borrow().clone();
+        let mut inputs = self.inputs.borrow().clone();
+        let store = host(cx).and_then(|host| host.store().as_ref());
+        let mut paths: Vec<_> = inputs
+            .worktrees
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        if let Location::Local { dir, root } = &inputs.location {
+            paths.extend([dir.clone(), root.clone()]);
+        }
+        if let Some(store) = store {
+            for task in store.tasks() {
+                if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location {
+                    paths.push(directory.clone());
+                }
+                paths.extend(task.worktree.path.clone());
+            }
+        }
+        let mut directories = DirectorySnapshot::resolve(store.map(TaskStore::revision), paths);
+        directories.missing_worktrees = missing_task_worktrees(store);
+        inputs.directories = Rc::new(directories);
         div()
             .size_full()
             .flex()
@@ -1686,4 +1707,293 @@ fn start_names_the_first_preset_and_the_picker_lists_presets(cx: &mut TestAppCon
             .collect::<Vec<_>>()
     });
     assert_eq!(labels, ["Fixture Agent", "Pi", "Terminal"]);
+}
+
+thread_local! {
+    pub(super) static RAIL_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DIRECTORY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[gpui::test]
+fn tru274_task_rail_reuses_projection_during_slide_and_clock_frames(cx: &mut TestAppContext) {
+    let clock = crate::workspace_navigation::SlideClock::new();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let fixture = Fixture::new();
+    let records = (0..6)
+        .map(|i| {
+            let mut task = task(&format!("placeholder-{i}"), TaskLifecycle::Ready);
+            task.workspace.location = WorkspaceLocationIdentity::Local {
+                directory: if i < 3 {
+                    "/fixture/folder"
+                } else {
+                    "/fixture/work"
+                }
+                .into(),
+            };
+            task
+        })
+        .collect();
+    fixture.write_iced(records);
+    let _host = fixture.start(cx);
+    let (_root, shell, cx) = crate::h2_tests::fixture_catalog(cx, false);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.ensure_task_panel(window, cx);
+        for state in &mut shell.workspaces {
+            state.store.regions.sidebar_mode = crate::SidebarMode::Tasks;
+            state.store.regions.sidebar_collapsed = false;
+        }
+        cx.notify();
+    });
+    crate::h2_tests::draw(cx);
+    assert!(cx.debug_bounds("task-row-placeholder-0").is_some());
+    let counts = || {
+        (
+            RAIL_PROJECTIONS.get(),
+            DIRECTORY_CHECKS.get(),
+            CANONICALIZATIONS.get(),
+        )
+    };
+    let before = counts();
+    for _ in 0..20 {
+        crate::h2_tests::draw(cx);
+    }
+    assert_eq!(counts(), before, "unchanged frames reuse rail facts");
+    crate::h2_tests::click(cx, "pstrip-workspace-2");
+    assert!(cx.debug_bounds("task-row-placeholder-3").is_some());
+    let before = counts();
+    let chrome = || {
+        (
+            crate::typing_redraw_tests::SPINES.get(),
+            crate::typing_redraw_tests::STRIPS.get(),
+            crate::typing_redraw_tests::BARS.get(),
+            crate::typing_redraw_tests::TASK_INPUTS.get(),
+        )
+    };
+    let chrome_before = chrome();
+    for _ in 0..20 {
+        clock.advance(std::time::Duration::from_millis(10), cx);
+        crate::h2_tests::draw(cx);
+    }
+    assert_eq!(counts(), before, "slide geometry must reuse rail facts");
+    assert_eq!(
+        chrome(),
+        chrome_before,
+        "slide frames must not invalidate fixed chrome or rail inputs"
+    );
+    crate::workspace_navigation::settle_slide(cx, 0);
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(crate::notifications::Notifications::new(
+                std::time::Instant::now(),
+            ))
+        });
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("fixture chat")
+        };
+        chat.clone().update(cx, |chat, cx| {
+            chat.notification_attention.event(
+                &gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                    request_id: "placeholder-input".into(),
+                    tool_use_id: "placeholder-tool".into(),
+                    kind: gitterm_core::chat::types::RuntimeRequestKind::Question {
+                        questions: serde_json::json!([]),
+                    },
+                },
+                true,
+            );
+            cx.notify();
+        });
+        shell.sync_notification_panes(cx);
+    });
+    crate::h2_tests::draw(cx);
+    let before = counts();
+    let mut bright = shell.read_with(cx, |shell, cx| shell.attention_pulse(cx));
+    for _ in 0..12 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        crate::h2_tests::draw(cx);
+        let next = shell.read_with(cx, |shell, cx| shell.attention_pulse(cx));
+        assert_ne!(next, bright, "exercise the real Iced 500ms attention pulse");
+        bright = next;
+    }
+    assert_eq!(
+        counts(),
+        before,
+        "pulse and Iced age ticks do not change rail facts"
+    );
+}
+
+#[gpui::test]
+fn tru274_cached_rail_tracks_tasks_workspace_paths_and_symlinks(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let fixture = Fixture::new();
+    let workspace = fixture.worktree("workspace");
+    let alias = fixture.dir.path().join("alias");
+    std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+    let mut first = in_dir(
+        task("placeholder-linked", TaskLifecycle::Running),
+        &alias.join("."),
+    );
+    let checkout = fixture.worktree("checkout");
+    let checkout_alias = fixture.dir.path().join("checkout-alias");
+    std::os::unix::fs::symlink(&checkout, &checkout_alias).unwrap();
+    first = with_worktree(first, checkout_alias);
+    fixture.write_iced(vec![first.clone()]);
+    let host = fixture.start(cx);
+    let (_root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"][0]["dir"] = serde_json::json!(workspace);
+        file["workspaces"][0]["tabs"][0]["dir"] = serde_json::json!(workspace);
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.ensure_task_panel(window, cx);
+        shell.rail_worktrees = Some((
+            alias.clone(),
+            vec![RailWorktree {
+                path: checkout,
+                branch: "placeholder-branch".into(),
+                current: false,
+                detached: false,
+                prunable: false,
+                available: true,
+                counts: [0; 3],
+            }],
+        ));
+        shell.show_task_rail(cx);
+    });
+    draw(cx);
+    assert!(visible("task-row-placeholder-linked", cx));
+    shell.read_with(cx, |shell, cx| {
+        let input = shell.task_inputs(cx);
+        assert_eq!(
+            input.worktrees.len(),
+            1,
+            "aliased rail worktree root matches"
+        );
+        assert!(in_workspace(&first, &input.location));
+        let panel = shell.task_panel.as_ref().unwrap().read(cx);
+        let model =
+            panel.rail_projection(super::host(cx).unwrap().store().as_ref().unwrap(), &input);
+        assert!(
+            model.unmanaged.is_empty(),
+            "managed symlink must not appear as unmanaged"
+        );
+        assert_eq!(model.rows[0].lifecycle, TaskLifecycle::Running);
+    });
+    let baseline = RAIL_PROJECTIONS.get();
+    let checked_checkout = fixture.worktree("checked-checkout");
+    let added = with_worktree(
+        in_dir(
+            task("placeholder-added", TaskLifecycle::Ready),
+            &workspace.join("."),
+        ),
+        checked_checkout.clone(),
+    );
+    host.update(cx, |host, cx| {
+        host.host_mut()
+            .store_mut()
+            .as_mut()
+            .unwrap()
+            .insert(added)
+            .unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(visible("task-row-placeholder-added", cx));
+    assert!(RAIL_PROJECTIONS.get() > baseline);
+    first.lifecycle = TaskLifecycle::Failed;
+    first.attempts[0].state = AttemptState::Failed;
+    first.attempts[0].ended_at = Some(first.updated_at.clone());
+    first.active_attempt_id = None;
+    host.update(cx, |host, cx| {
+        host.host_mut()
+            .store_mut()
+            .as_mut()
+            .unwrap()
+            .replace(first.clone())
+            .unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        visible("task-archive-failed", cx),
+        "state change reaches cached rail"
+    );
+    host.update(cx, |host, cx| {
+        host.host_mut()
+            .store_mut()
+            .as_mut()
+            .unwrap()
+            .archive(&first.task_id, "2026-01-01T00:00:00Z")
+            .unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(!visible("task-row-placeholder-linked", cx));
+    click("task-filter-archived", cx);
+    assert!(visible("task-row-placeholder-linked", cx));
+    click("task-filter-all", cx);
+    assert!(!visible("task-archive-finished", cx));
+    std::fs::remove_dir(&checked_checkout).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    assert!(
+        visible("task-archive-finished", cx),
+        "missing worktree refreshes on Iced tick"
+    );
+    std::fs::create_dir(&checked_checkout).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    assert!(
+        !visible("task-archive-finished", cx),
+        "restored worktree refreshes on Iced tick"
+    );
+    let other = fixture.worktree("other-workspace");
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, cx| {
+            owner.model.workspaces[0].folder = other;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(
+        !visible("task-row-placeholder-added", cx),
+        "workspace path invalidates membership"
+    );
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, cx| {
+            owner.model.workspaces[0].folder = alias;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(
+        visible("task-row-placeholder-added", cx),
+        "differently spelled directory still matches"
+    );
+}
+
+#[test]
+fn tru274_directory_snapshot_preserves_same_dir_results() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&directory, &alias).unwrap();
+    let paths = vec![
+        directory.clone(),
+        alias,
+        directory.join("."),
+        root.path().join("missing"),
+        root.path().join("missing/.."),
+        PathBuf::from("."),
+        std::env::current_dir().unwrap(),
+    ];
+    let snapshot = DirectorySnapshot::resolve(None, paths.clone());
+    for a in &paths {
+        for b in &paths {
+            assert_eq!(snapshot.same_dir(a, b), same_dir(a, b), "{a:?} vs {b:?}");
+        }
+    }
 }
