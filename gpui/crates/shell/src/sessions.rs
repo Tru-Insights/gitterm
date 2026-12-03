@@ -79,7 +79,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(requested, confirmed, false, window, cx);
+        self.close_target_saved(requested, confirmed, false, false, window, cx);
     }
 
     fn close_target_saved(
@@ -87,6 +87,7 @@ impl crate::Shell {
         requested: &Target,
         confirmed: bool,
         persisted: bool,
+        final_worker: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -94,6 +95,7 @@ impl crate::Shell {
             return;
         }
         let live = self.live_chat_enabled(cx);
+        let active_workspace = self.active_workspace(cx);
         let Some(state) = self.workspaces.iter_mut().find(|state| {
             state
                 .panes
@@ -167,7 +169,9 @@ impl crate::Shell {
                         owner.error = Some(format!("Close terminal: {error}"));
                         cx.notify();
                     });
-                    self.show_session(workspace, id, false, window, cx);
+                    if !final_worker {
+                        self.show_session(workspace, id, false, window, cx);
+                    }
                     return;
                 }
                 Ok(Some(save)) => {
@@ -186,14 +190,23 @@ impl crate::Shell {
                                     shell.owner.update(cx, |owner, cx| {
                                         owner.publish_workspace(saved, false, cx);
                                     });
-                                    shell.close_target_saved(&requested, true, true, window, cx);
+                                    shell.close_target_saved(
+                                        &requested,
+                                        true,
+                                        true,
+                                        final_worker,
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 Err(error) => {
                                     shell.owner.update(cx, |owner, cx| {
                                         owner.error = Some(format!("Close terminal: {error}"));
                                         cx.notify();
                                     });
-                                    shell.show_session(workspace, id, false, window, cx);
+                                    if !final_worker {
+                                        shell.show_session(workspace, id, false, window, cx);
+                                    }
                                 }
                             }
                         });
@@ -204,6 +217,15 @@ impl crate::Shell {
                 Ok(None) => {}
             }
         }
+        // Capture Iced's FinalWorkerStopped context at the actual removal,
+        // after any asynchronous live save. Restoring before that save returns
+        // lets its continuation select the finished task over the user's chat.
+        let other_active = state
+            .active_session
+            .filter(|active| final_worker && *active != id);
+        let preserve_selection = final_worker
+            && (other_active.is_some() || active_workspace != Some(state.workspace.id));
+        let selection = self.selected_task.clone();
         // Iced's `close_task_tab`: a launched task session's close folds into
         // its task, then dropping the PTY hangs up its child and reaps it.
         if let (Some(session), Some(host)) = (
@@ -251,6 +273,13 @@ impl crate::Shell {
         }
         self.persist_remote_tabs(workspace, cx);
         self.focus.focus(window, cx);
+        if let Some(active) = other_active {
+            self.show_session(workspace, active, true, window, cx);
+        }
+        if preserve_selection {
+            self.selected_task = selection;
+            self.remember_context(self.selected_task.clone());
+        }
         cx.notify();
     }
 
@@ -318,39 +347,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let Some(workspace) = self.workspaces.iter().find(|state| {
-            state
-                .panes
-                .values()
-                .any(|pane| pane.read(cx).session.as_ref() == Some(target))
-        }) else {
-            return;
-        };
-        let workspace_id = workspace.workspace.id;
-        let other_active = workspace.active_session.filter(|id| {
-            workspace
-                .panes
-                .get(&crate::session_pane_id(*id))
-                .is_none_or(|pane| pane.read(cx).session.as_ref() != Some(target))
-        });
-        let preserve_selection =
-            other_active.is_some() || self.active_workspace(cx) != Some(workspace_id);
-        let selection = self.selected_task.clone();
-        self.close_target_with(target, true, window, cx);
-        if let Some(active) = other_active
-            && self
-                .workspace(workspace_id)
-                .sessions
-                .iter()
-                .any(|session| session.id == active)
-        {
-            self.show_session(workspace_id, active, true, window, cx);
-        }
-        if preserve_selection {
-            self.selected_task = selection;
-            self.remember_context(self.selected_task.clone());
-        }
-        cx.notify();
+        self.close_target_saved(target, true, false, true, window, cx);
     }
 
     /// Makes session `id` of `workspace` its active session and the pane

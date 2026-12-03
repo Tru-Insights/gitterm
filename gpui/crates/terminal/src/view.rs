@@ -737,17 +737,15 @@ impl TerminalView {
         }
 
         let key = event.keystroke.key.to_lowercase();
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && key == "c"
-            && (self.copy_selection() || event.keystroke.modifiers.platform)
-        {
+        // Iced's macOS terminal (iced_term bindings.rs platform bindings): only
+        // Cmd copies and pastes. Ctrl+C is always ETX and Ctrl+V reaches the
+        // shell, even with a selection or right after a paste.
+        if event.keystroke.modifiers.platform && key == "c" {
+            self.copy_selection();
             return;
         }
 
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && key == "v"
-            && self.paste_unless_blocked(_cx)
-        {
+        if event.keystroke.modifiers.platform && key == "v" && self.paste_unless_blocked(_cx) {
             _cx.notify();
             return;
         }
@@ -1078,13 +1076,11 @@ impl TerminalView {
     /// A paste from the keyboard or the context menu: dropped while the host
     /// blocks PTY writes.
     pub fn paste_unless_blocked(&self, cx: &App) -> bool {
-        !InputGate::blocked(cx) && self.paste_from_clipboard()
+        !InputGate::blocked(cx) && self.paste_from_clipboard(cx)
     }
 
-    pub fn paste_from_clipboard(&self) -> bool {
-        if let Ok(mut clipboard) = crate::clipboard::Clipboard::new()
-            && let Ok(text) = clipboard.get_text()
-        {
+    pub fn paste_from_clipboard(&self, cx: &App) -> bool {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             return self.wrote_input(self.backend.paste(&text));
         }
         false

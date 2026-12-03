@@ -261,9 +261,9 @@ fn terminal_inset_uses_actual_main_and_bottom_dock_placement(cx: &mut TestAppCon
                     cx,
                 );
             }
-            // Execute the host's render-time sync, including its actual dock lookup.
-            use gpui::Render;
-            drop(shell.render(window, cx));
+            // Run the host's state-change preparation before notification delivery,
+            // including the actual dock lookup (normal frames run it after delivery).
+            shell.prepare_render(window, cx);
             let state = shell.active(cx);
             let bottom = crate::bottom_pane_ids(state, cx);
             assert_eq!(bottom.len(), 1);

@@ -409,10 +409,10 @@ impl ChatView {
                     }
                 }
                 this.prepare_next_image(cx);
-                cx.notify();
+                Self::notify_transcript(cx);
             });
         }));
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(crate) fn remove_image(
         &mut self,
@@ -425,7 +425,7 @@ impl ChatView {
             self.image_previews.remove(index);
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-            cx.notify();
+            Self::notify_transcript(cx);
         }
     }
 }

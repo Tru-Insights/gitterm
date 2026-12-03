@@ -23,7 +23,7 @@ impl RenderOnce for WorkspaceSlide {
             return div();
         };
         let host = shell.read(cx);
-        let input = host.bar_input(cx);
+        let input = host.chrome.bar_input(host, cx);
         let chips: Vec<_> = input
             .workspaces
             .iter()
@@ -44,20 +44,21 @@ impl RenderOnce for WorkspaceSlide {
         let selected = input.active.map(|id| id.0).unwrap_or(0);
         let width = viewport.read(cx).width;
         let was_moving = viewport.read(cx).slide.moving();
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = SLIDE_TIME.get().unwrap_or(now);
         viewport.update(cx, |viewport, _| {
-            viewport
-                .slide
-                .sync(selected, position, width, Instant::now());
-            viewport.slide.tick(position, Instant::now());
+            viewport.slide.sync(selected, position, width, now);
+            viewport.slide.tick(position, now);
         });
         #[cfg(test)]
         cx.set_global(SlideProbe(viewport.downgrade()));
         let offset = viewport.read(cx).slide.offset;
         let moving = viewport.read(cx).slide.moving();
-        // RenderOnce reads do not subscribe Shell to the retained viewport.
-        // Repaint its owner only while a slide changes, including its final frame.
+        // The window tracks this viewport's reads. Animate it without notifying
+        // Shell: that would invalidate every chrome region on every frame.
         if moving || was_moving {
-            let tick = shell.clone();
+            let tick = viewport.clone();
             window.on_next_frame(move |_, cx| tick.update(cx, |_, cx| cx.notify()));
         }
         let mut panels = div().relative().size_full().overflow_hidden();
@@ -668,6 +669,40 @@ struct DebugPiFixture {
 }
 #[cfg(test)]
 impl gpui::Global for DebugPiFixture {}
+
+#[cfg(test)]
+thread_local! {
+    static SLIDE_TIME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(super) struct SlideClock;
+#[cfg(test)]
+impl SlideClock {
+    pub(super) fn new() -> Self {
+        SLIDE_TIME.set(Some(Instant::now()));
+        Self
+    }
+    pub(super) fn advance(&self, elapsed: std::time::Duration, cx: &mut gpui::VisualTestContext) {
+        SLIDE_TIME.set(Some(SLIDE_TIME.get().unwrap() + elapsed));
+        cx.read(|cx| {
+            assert!(
+                cx.global::<SlideProbe>()
+                    .0
+                    .upgrade()
+                    .unwrap()
+                    .read(cx)
+                    .slide
+                    .moving()
+            )
+        });
+    }
+}
+#[cfg(test)]
+impl Drop for SlideClock {
+    fn drop(&mut self) {
+        SLIDE_TIME.set(None);
+    }
+}
 
 /// Finish the real slide state before headless interaction tests target controls.
 #[cfg(test)]

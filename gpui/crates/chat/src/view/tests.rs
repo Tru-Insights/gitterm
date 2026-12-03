@@ -1772,6 +1772,80 @@ fn setting_pickers_open_choose_dismiss_and_keep_acknowledged_labels(cx: &mut Tes
 }
 
 #[gpui::test]
+fn picker_menu_rows_are_plain_left_aligned_and_effort_has_two_sections(cx: &mut TestAppContext) {
+    use crate::pickers::Picker;
+    let records = [
+        HarnessEvent::Ready {
+            session_id: None,
+            permission_mode: Some("default".into()),
+            models: vec![serde_json::json!({"value":"opus", "displayName":"Opus", "supportsEffort":true, "supportedEffortLevels":["low","high"]})],
+            modes: vec![],
+            commands: vec![],
+        },
+        HarnessEvent::ModelChanged("opus".into()),
+        HarnessEvent::PermissionModeChanged("default".into()),
+        HarnessEvent::EffortChanged { effort: None, applied: None },
+    ]
+    .into_iter()
+    .map(|event| Record { at_ms: None, entry: Entry::Harness(event) })
+    .collect();
+    let (chat, cx) = setup(records, cx);
+    cx.simulate_resize(size(px(1200.), px(900.)));
+    chat.update_in(cx, |view, _, cx| {
+        view.set_intent_callback(Rc::new(|_, _| written()), cx);
+        view.set_read_only(None, cx);
+    });
+    draw(cx);
+
+    for (chip, picker, count) in [
+        ("composer-mode", Picker::Mode, 4),
+        ("composer-effort", Picker::Effort, 5),
+    ] {
+        let chip_center = cx.debug_bounds(chip).unwrap().center();
+        cx.simulate_click(chip_center, gpui::Modifiers::none());
+        draw(cx);
+        let menu = cx
+            .debug_bounds("setting-picker")
+            .expect("picker menu visible");
+        let first = cx
+            .debug_bounds("setting-option-0")
+            .expect("first row visible");
+        let label = cx
+            .debug_bounds("setting-label-0")
+            .expect("first label visible");
+        assert!(label.origin.x > menu.origin.x + px(20.));
+        assert!(
+            label.origin.x < menu.origin.x + px(50.),
+            "label should begin near the left edge, not be centered"
+        );
+        let mut previous_bottom = first.origin.y + first.size.height;
+        for index in 1..count {
+            let selectors = [
+                "setting-option-0",
+                "setting-option-1",
+                "setting-option-2",
+                "setting-option-3",
+                "setting-option-4",
+            ];
+            let row = cx
+                .debug_bounds(selectors[index])
+                .expect("picker row visible");
+            assert!(
+                row.origin.y >= previous_bottom,
+                "row {index} overlaps the previous option"
+            );
+            previous_bottom = row.origin.y + row.size.height;
+        }
+        if picker == Picker::Effort {
+            assert!(cx.debug_bounds("effort-section").is_some());
+            assert!(cx.debug_bounds("context-section").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+    }
+}
+
+#[gpui::test]
 fn review_chip_opens_iced_composer_and_escape_cancel_close_it(cx: &mut TestAppContext) {
     use crate::review::{ReviewContext, ReviewOutcome};
     let (chat, cx) = setup(vec![], cx);
@@ -3363,7 +3437,7 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     chat.update(cx, |view, cx| {
         view.row_views.fill(None);
         view.recent_rows.clear();
-        cx.notify();
+        ChatView::notify_transcript(cx);
     });
     draw(cx);
     check(true, &chat, cx);
@@ -3395,7 +3469,7 @@ fn worker_disclosure_survives_updates_eviction_and_replay(cx: &mut TestAppContex
     check(false, &chat, cx);
     chat.update(cx, |view, cx| {
         view.row_views.fill(None);
-        cx.notify();
+        ChatView::notify_transcript(cx);
     });
     draw(cx);
     check(false, &chat, cx);

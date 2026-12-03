@@ -724,7 +724,16 @@ impl IcedWorkData {
         let mut tasks: Vec<_> = store
             .tasks()
             .iter()
-            .filter(|task| task_in_workspace(task, saved))
+            .filter(|task| {
+                task_in_workspace(task, saved)
+                    // Work lists activity across its repos; Iced's task rail
+                    // and switcher retain the workspace's root-only scope.
+                    || (local
+                        && task.lifecycle != TaskLifecycle::Archived
+                        && matches!(&task.workspace.location,
+                            WorkspaceLocationIdentity::Local { directory }
+                                if saved.repos.iter().any(|repo| equal(directory, Path::new(repo)))))
+            })
             .cloned()
             .collect();
         tasks.sort_by(|a, b| {

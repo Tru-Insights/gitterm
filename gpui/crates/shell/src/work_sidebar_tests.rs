@@ -1722,6 +1722,53 @@ pub(super) fn tree_snapshot(
 }
 
 #[test]
+fn tru274_work_list_includes_task_from_non_primary_repo() {
+    use gitterm_core::tasks::{TaskLifecycle, TaskStoreDocument};
+    let mut fixture = IcedFixture::new();
+    // The task lives in the second listed repo, not the workspace's root.
+    fixture.workspace.location = Some(
+        gitterm_core::remote::config::WorkspaceLocationConfig::Local {
+            root: fixture.workspace.dir.clone(),
+        },
+    );
+    std::fs::write(
+        fixture.config.join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [&fixture.workspace]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = fixture.config.join("tasks.json");
+    let mut document: TaskStoreDocument =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut archived = document.tasks[0].clone();
+    archived.task_id = "archived-secondary-task".into();
+    archived.lifecycle = TaskLifecycle::Archived;
+    archived.archived_at = Some("2026-01-02T00:00:00Z".into());
+    document.tasks.push(archived);
+    std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+    let work = fixture.load();
+    assert_eq!(
+        work.tasks
+            .iter()
+            .map(|task| task.task_id.as_str())
+            .collect::<Vec<_>>(),
+        ["task-1"],
+        "Work must include the task in the workspace's non-primary repo"
+    );
+    // Iced's task rail and switcher use the workspace root, independently
+    // of the Work overview's per-repo task activity.
+    let roster = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
+    assert!(roster.workspace_tasks[&1].is_empty());
+    assert!(!crate::task_panel::in_workspace(
+        &work.tasks[0],
+        &crate::task_panel::Location::local(fixture.workspace.dir.clone()),
+    ));
+}
+
+#[test]
 fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mtimes() {
     let fixture = IcedFixture::new();
     let home = fixture.root.path().join("harness-home");

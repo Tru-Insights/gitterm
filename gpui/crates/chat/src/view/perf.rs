@@ -77,7 +77,12 @@ fn composer_typing_reuses_long_transcript_derivations(cx: &mut TestAppContext) {
             .update(cx, |input, cx| input.focus(window, cx));
     });
     tests::draw(cx);
+    // GPUI refreshes the entire window when switching mouse/keyboard modality.
+    // Set keyboard modality before measuring actual composer edits.
+    cx.simulate_keystrokes("left");
+    tests::draw(cx);
     let before = counts();
+    let renders = TRANSCRIPTS.get();
     let anchor = chat.read_with(cx, |view, cx| view.scroller.read(cx).logical_scroll_top());
     for _ in 0..20 {
         cx.simulate_input("x");
@@ -90,6 +95,11 @@ fn composer_typing_reuses_long_transcript_derivations(cx: &mut TestAppContext) {
         counts(),
         before,
         "typing must not regroup or parse the transcript"
+    );
+    assert_eq!(
+        TRANSCRIPTS.get(),
+        renders,
+        "typing must reuse transcript layout and paint"
     );
     chat.read_with(cx, |view, cx| {
         assert_eq!(
@@ -175,21 +185,20 @@ fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mu
 #[gpui::test]
 fn running_delegation_card_duration_is_never_frozen_by_transcript_cache(cx: &mut TestAppContext) {
     let (chat, cx) = tests::setup(vec![], cx);
-    chat.update(cx, |view, cx| {
-        view.set_delegations(
-            vec![crate::delegation::tests::card("implement", "running")],
-            cx,
-        )
-    });
-    tests::draw(cx);
-    chat.read_with(cx, |view, _| assert!(!view.timed_cards.is_empty()));
-    let before = TRANSCRIPTS.get();
-    chat.update(cx, |view, cx| {
-        view.tick_activity(crate::composer::now_ms() + 2_000, cx)
-    });
-    tests::draw(cx);
-    assert!(
-        TRANSCRIPTS.get() > before,
-        "the running duration still paints at its original sampling cadence"
-    );
+    for kind in ["consult", "implement"] {
+        chat.update(cx, |view, cx| {
+            view.set_delegations(vec![crate::delegation::tests::card(kind, "running")], cx)
+        });
+        tests::draw(cx);
+        chat.read_with(cx, |view, _| assert!(!view.timed_cards.is_empty()));
+        let before = TRANSCRIPTS.get();
+        chat.update(cx, |view, cx| {
+            view.tick_activity(crate::composer::now_ms() + 2_000, cx)
+        });
+        tests::draw(cx);
+        assert!(
+            TRANSCRIPTS.get() > before,
+            "the running duration still paints at its original sampling cadence"
+        );
+    }
 }

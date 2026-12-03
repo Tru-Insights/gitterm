@@ -34,12 +34,11 @@ fn multiline_clipboard_paste_waits_for_enter_in_real_zsh(cx: &mut TestAppContext
             view.backend.sync() && view.backend.mode().contains(TermMode::BRACKETED_PASTE)
         })
     });
-    entity.update(cx, |view, _| {
-        crate::clipboard::Clipboard::new()
-            .unwrap()
-            .set_text("printf 'EXEC_%s\\n' ONE\nprintf 'EXEC_%s\\n' TWO\n".into())
-            .unwrap();
-        assert!(view.paste_from_clipboard());
+    entity.update(cx, |view, cx| {
+        cx.write_to_clipboard(::gpui::ClipboardItem::new_string(
+            "printf 'EXEC_%s\\n' ONE\nprintf 'EXEC_%s\\n' TWO\n".into(),
+        ));
+        assert!(view.paste_from_clipboard(cx));
     });
     std::thread::sleep(Duration::from_millis(700));
     entity.update(cx, |view, _| {
@@ -1221,4 +1220,86 @@ fn golive10_adopted_callbacks_preserve_launch_owner(cx: &mut TestAppContext) {
             "{pair:?}: {events:?}"
         );
     }
+}
+
+#[::gpui::test]
+fn ctrl_c_interrupts_even_with_a_selection_like_iced(cx: &mut TestAppContext) {
+    // Iced's macOS terminal: only Cmd copies; Ctrl+C is always ETX. A stale
+    // selection (e.g. after a paste) must not turn Ctrl+C into a copy.
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    use gpui_kit::Modifiers;
+    cx.background_executor.allow_parking();
+    let mut settings = BackendSettings {
+        program: "/bin/zsh".into(),
+        args: vec!["-d".into(), "-f".into(), "-i".into()],
+        ..Default::default()
+    };
+    settings.env.insert("PROMPT".into(), "GATE> ".into());
+    let backend = Backend::new(settings).unwrap();
+    let handle = cx.add_window(|_, cx| TerminalView::new(backend, Default::default(), cx));
+    let text = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |view, _, _| {
+                view.backend.sync();
+                view.backend.get_all_text().unwrap_or_default()
+            })
+            .unwrap()
+    };
+    wait(|| {
+        handle
+            .update(cx, |view, _, _| {
+                view.backend.sync() && view.backend.mode().contains(TermMode::BRACKETED_PASTE)
+            })
+            .unwrap()
+    });
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.write_input_bytes(b"echo pasted-line"));
+        })
+        .unwrap();
+    wait(|| text(cx).contains("GATE> echo pasted-line"));
+    handle
+        .update(cx, |view, window, cx| {
+            *view.layout_metrics.lock() = LayoutMetrics {
+                origin: point(px(0.), px(0.)),
+                cell_width: px(10.),
+                cell_height: px(20.),
+                cols: 80,
+                rows: 24,
+            };
+            view.mouse_down(
+                &MouseDownEvent {
+                    position: point(px(15.), px(5.)),
+                    click_count: 1,
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.mouse_up(&MouseUpEvent {
+                position: point(px(95.), px(5.)),
+                ..Default::default()
+            });
+            assert!(view.backend.sync());
+            assert!(view.has_selection(), "fixture needs a live selection");
+            view.on_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: "c".into(),
+                        modifiers: Modifiers {
+                            control: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    // zsh aborts the edited line and prints a fresh prompt on ETX (the
+    // text dump trims the new prompt's trailing space).
+    wait(|| text(cx).matches("GATE>").count() >= 2);
 }

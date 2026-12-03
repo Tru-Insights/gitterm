@@ -36,7 +36,12 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     select::{Select, SelectEvent, SelectState},
 };
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 #[cfg(test)]
 #[path = "task_panel_tests.rs"]
@@ -129,7 +134,7 @@ impl Location {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RailWorktree {
     pub path: PathBuf,
     pub branch: String,
@@ -150,6 +155,7 @@ pub(crate) fn worktree_counts_loaded(rows: Vec<(PathBuf, [usize; 3])>, cx: &mut 
 /// What the shell knows that the store does not, read at each render.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inputs {
+    pub(crate) directories: Rc<DirectorySnapshot>,
     pub workspace_name: String,
     /// Whether a workspace is active at all (Iced `active_workspace()`).
     pub has_workspace: bool,
@@ -225,17 +231,73 @@ pub(crate) fn host(cx: &App) -> Option<&TaskHost> {
         .map(|host| host.0.read(cx).host())
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || a.canonicalize().unwrap_or_else(|_| a.to_owned())
-            == b.canonicalize().unwrap_or_else(|_| b.to_owned())
+/// Resolved on Shell notifications, never by layout/prepaint. This is scoped to
+/// the current records and workspace/worktree paths, rather than a process cache.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirectorySnapshot {
+    revision: Option<u64>,
+    paths: HashMap<PathBuf, PathBuf>,
+    missing_worktrees: HashSet<String>,
+}
+impl DirectorySnapshot {
+    fn resolve(revision: Option<u64>, paths: Vec<PathBuf>) -> Self {
+        let paths = paths
+            .into_iter()
+            .map(|path| {
+                let resolved = resolve_directory(&path);
+                (path, resolved)
+            })
+            .collect();
+        Self {
+            revision,
+            paths,
+            missing_worktrees: HashSet::new(),
+        }
+    }
+    fn same_dir(&self, a: &Path, b: &Path) -> bool {
+        a == b
+            || self.paths.get(a).map_or(a, PathBuf::as_path)
+                == self.paths.get(b).map_or(b, PathBuf::as_path)
+    }
 }
 
-/// Iced `task_belongs_to_workspace`.
+fn missing_task_worktrees(store: Option<&TaskStore>) -> HashSet<String> {
+    store
+        .into_iter()
+        .flat_map(|store| {
+            store
+                .tasks()
+                .iter()
+                .filter(|task| store.task_worktree_missing(&task.task_id))
+                .map(|task| task.task_id.clone())
+        })
+        .collect()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(test)]
+    tests::DIRECTORY_CHECKS.set(tests::DIRECTORY_CHECKS.get() + 1);
+    a == b || resolve_directory(a) == resolve_directory(b)
+}
+fn resolve_directory(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    tests::CANONICALIZATIONS.set(tests::CANONICALIZATIONS.get() + 1);
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+/// Iced `task_belongs_to_workspace`. Actions recheck the filesystem; rendering
+/// uses the same predicate with the notification-time directory snapshot.
 pub(crate) fn in_workspace(task: &TaskRecord, location: &Location) -> bool {
+    in_workspace_by(task, location, same_dir)
+}
+fn in_workspace_by(
+    task: &TaskRecord,
+    location: &Location,
+    same: impl Fn(&Path, &Path) -> bool,
+) -> bool {
     match (&task.workspace.location, location) {
         (WorkspaceLocationIdentity::Local { directory }, Location::Local { dir, root }) => {
-            same_dir(directory, root) || same_dir(directory, dir)
+            same(directory, root) || same(directory, dir)
         }
         (
             WorkspaceLocationIdentity::RemoteAgent {
@@ -262,10 +324,23 @@ pub(crate) struct Rail<'a> {
 }
 
 pub(crate) fn rail<'a>(store: &'a TaskStore, location: &Location, filter: RailFilter) -> Rail<'a> {
+    rail_by(store, location, filter, same_dir, |task| {
+        store.task_worktree_missing(&task.task_id)
+    })
+}
+fn rail_by<'a>(
+    store: &'a TaskStore,
+    location: &Location,
+    filter: RailFilter,
+    same: impl Fn(&Path, &Path) -> bool,
+    missing: impl Fn(&TaskRecord) -> bool,
+) -> Rail<'a> {
+    #[cfg(test)]
+    tests::RAIL_PROJECTIONS.set(tests::RAIL_PROJECTIONS.get() + 1);
     let tasks: Vec<_> = store
         .tasks()
         .iter()
-        .filter(|task| in_workspace(task, location))
+        .filter(|task| in_workspace_by(task, location, &same))
         .collect();
     let live = |task: &&TaskRecord| task.lifecycle != TaskLifecycle::Archived;
     let mut rows: Vec<_> = tasks
@@ -297,13 +372,78 @@ pub(crate) fn rail<'a>(store: &'a TaskStore, location: &Location, filter: RailFi
         finished: tasks
             .iter()
             .copied()
-            .filter(|task| {
-                !task.lifecycle.is_active()
-                    && live(task)
-                    && store.task_worktree_missing(&task.task_id)
-            })
+            .filter(|task| !task.lifecycle.is_active() && live(task) && missing(task))
             .collect(),
         rows,
+    }
+}
+
+// GPUI's paint cache misses during slides (absolute bounds and clipping are
+// cache keys). Keep membership, sorting and unmanaged-worktree discovery even
+// when geometry requires another element tree.
+struct RailProjection {
+    active: usize,
+    needs_you: usize,
+    failed: usize,
+    finished: usize,
+    rows: Vec<TaskRecord>,
+    unmanaged: Vec<usize>,
+}
+struct CachedRail {
+    revision: u64,
+    location: Location,
+    filter: RailFilter,
+    directories: Rc<DirectorySnapshot>,
+    worktrees: Vec<RailWorktree>,
+    projection: Rc<RailProjection>,
+}
+impl TaskPanel {
+    fn rail_projection(&self, store: &TaskStore, inputs: &Inputs) -> Rc<RailProjection> {
+        let mut cache = self.rail_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.revision == store.revision()
+            && cached.location == inputs.location
+            && cached.filter == self.filter
+            && Rc::ptr_eq(&cached.directories, &inputs.directories)
+            && cached.worktrees == inputs.worktrees
+        {
+            return cached.projection.clone();
+        }
+        let same = |a: &Path, b: &Path| inputs.directories.same_dir(a, b);
+        let model = rail_by(store, &inputs.location, self.filter, same, |task| {
+            inputs.directories.missing_worktrees.contains(&task.task_id)
+        });
+        let projection = Rc::new(RailProjection {
+            active: model.active,
+            needs_you: model.needs_you,
+            failed: model.failed.len(),
+            finished: model.finished.len(),
+            rows: model.rows.into_iter().cloned().collect(),
+            unmanaged: inputs
+                .worktrees
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    !row.current
+                        && !store.tasks().iter().any(|task| {
+                            task.worktree
+                                .path
+                                .as_deref()
+                                .is_some_and(|path| same(path, &row.path))
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        });
+        *cache = Some(CachedRail {
+            revision: store.revision(),
+            location: inputs.location.clone(),
+            filter: self.filter,
+            directories: inputs.directories.clone(),
+            worktrees: inputs.worktrees.clone(),
+            projection: projection.clone(),
+        });
+        projection
     }
 }
 
@@ -891,6 +1031,7 @@ pub(crate) enum Modal {
 
 #[derive(Default)]
 pub(crate) struct TaskPanel {
+    rail_cache: RefCell<Option<CachedRail>>,
     pub filter: RailFilter,
     pub modal: Option<Modal>,
     /// The latest refusal, where Iced shows `task_ui_error`.
@@ -1836,13 +1977,17 @@ fn ghost(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button 
 }
 
 /// Iced `view_task_rail`, for the sidebar's Tasks mode.
-pub(crate) fn rail_view(panel: &Entity<TaskPanel>, inputs: Inputs, cx: &App) -> gpui::AnyElement {
+pub(crate) fn rail_view(
+    panel: &Entity<TaskPanel>,
+    inputs: impl Into<Rc<Inputs>>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let inputs = inputs.into();
     let p = Palette::current(cx);
     let state = panel.read(cx);
     let filter = state.filter;
     let store = host(cx).and_then(|host| host.store().as_ref());
-    let model = store.map(|store| rail(store, &inputs.location, filter));
-    let inputs = std::rc::Rc::new(inputs);
+    let model = store.map(|store| state.rail_projection(store, &inputs));
     let mut content = div()
         .id("task-rail")
         .debug_selector(|| "task-rail".into())
@@ -1979,17 +2124,17 @@ pub(crate) fn rail_view(panel: &Entity<TaskPanel>, inputs: Inputs, cx: &App) -> 
                     "Archived".into(),
                     RailFilter::Archived,
                 ))
-                .when(!model.failed.is_empty(), |row| {
+                .when(model.failed > 0, |row| {
                     row.child(danger_chip(
                         "task-archive-failed",
-                        format!("Archive failed · {}", model.failed.len()),
+                        format!("Archive failed · {}", model.failed),
                         Write::ArchiveFailed,
                     ))
                 })
-                .when(!model.finished.is_empty(), |row| {
+                .when(model.finished > 0, |row| {
                     row.child(danger_chip(
                         "task-archive-finished",
-                        format!("Archive {} finished", model.finished.len()),
+                        format!("Archive {} finished", model.finished),
                         Write::ArchiveFinished,
                     ))
                 }),
@@ -2014,7 +2159,7 @@ pub(crate) fn rail_view(panel: &Entity<TaskPanel>, inputs: Inputs, cx: &App) -> 
             },
         ));
     }
-    for task in model.rows {
+    for task in &model.rows {
         let selected = inputs.selected.as_deref() == Some(task.task_id.as_str());
         let issue = task.issue.as_ref().map(|issue| issue.key.clone());
         let mut title = div()
@@ -2086,20 +2231,10 @@ pub(crate) fn rail_view(panel: &Entity<TaskPanel>, inputs: Inputs, cx: &App) -> 
         content = content.child(line);
     }
     if filter == RailFilter::All {
-        let unmanaged: Vec<_> = inputs
-            .worktrees
+        let unmanaged: Vec<_> = model
+            .unmanaged
             .iter()
-            .filter(|row| {
-                !row.current
-                    && store.is_none_or(|store| {
-                        !store.tasks().iter().any(|task| {
-                            task.worktree
-                                .path
-                                .as_deref()
-                                .is_some_and(|p| same_dir(p, &row.path))
-                        })
-                    })
-            })
+            .map(|&index| &inputs.worktrees[index])
             .collect();
         if !unmanaged.is_empty() {
             content = content.child(
@@ -3412,7 +3547,62 @@ impl crate::Shell {
         );
     }
 
+    /// Called at construction and on state notifications, before any frame.
+    pub(crate) fn sync_task_directories(&mut self, cx: &App) {
+        let store = host(cx).and_then(|host| host.store().as_ref());
+        let revision = store.map(TaskStore::revision);
+        let mut paths = Vec::new();
+        if let Some(store) = store {
+            for task in store.tasks() {
+                if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location {
+                    paths.push(directory.clone());
+                }
+                paths.extend(task.worktree.path.clone());
+            }
+        }
+        for workspace in self.data.workspaces(cx) {
+            paths.extend(self.data.terminal_cwd(workspace.id, cx));
+            if let Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) =
+                self.owner
+                    .read(cx)
+                    .iced_workspace(workspace.id)
+                    .and_then(|saved| saved.location.as_ref())
+            {
+                paths.push(root.into());
+            }
+        }
+        if let Some((root, rows)) = &self.rail_worktrees {
+            paths.push(root.clone());
+            paths.extend(rows.iter().map(|row| row.path.clone()));
+        }
+        paths.sort();
+        paths.dedup();
+        if self.task_directories.revision != revision
+            || paths.len() != self.task_directories.paths.len()
+            || paths
+                .iter()
+                .any(|path| !self.task_directories.paths.contains_key(path))
+        {
+            let mut snapshot = DirectorySnapshot::resolve(revision, paths);
+            snapshot.missing_worktrees = missing_task_worktrees(store);
+            self.task_directories = Rc::new(snapshot);
+        }
+    }
+
+    /// Worktrees can disappear without a record write. Preserve Iced's missing
+    /// worktree affordance on its tick, without filesystem reads during render.
+    pub(crate) fn sync_task_worktree_presence(&mut self, cx: &mut Context<Self>) {
+        let missing = missing_task_worktrees(host(cx).and_then(|host| host.store().as_ref()));
+        if self.task_directories.missing_worktrees != missing {
+            Rc::make_mut(&mut self.task_directories).missing_worktrees = missing;
+            self.chrome.invalidate_task_rail(cx);
+        }
+    }
+
     pub(crate) fn task_inputs(&self, cx: &App) -> Inputs {
+        #[cfg(test)]
+        crate::typing_redraw_tests::TASK_INPUTS
+            .set(crate::typing_redraw_tests::TASK_INPUTS.get() + 1);
         let Some(workspace) = self.active_workspace(cx) else {
             return Inputs::default();
         };
@@ -3488,6 +3678,7 @@ impl crate::Shell {
             })
             .collect();
         Inputs {
+            directories: self.task_directories.clone(),
             delivery_probes: cx
                 .try_global::<GpuiTaskHost>()
                 .map(|h| h.0.read(cx).delivery_probes.clone())
@@ -3495,7 +3686,11 @@ impl crate::Shell {
             worktrees: self
                 .rail_worktrees
                 .as_ref()
-                .filter(|(root, _)| location.dir().is_some_and(|dir| same_dir(root, dir)))
+                .filter(|(root, _)| {
+                    location
+                        .dir()
+                        .is_some_and(|dir| self.task_directories.same_dir(root, dir))
+                })
                 .map(|(_, rows)| rows.clone())
                 .unwrap_or_default(),
             has_workspace: true,

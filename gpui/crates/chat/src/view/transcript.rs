@@ -66,7 +66,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.imported_offer = offer;
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(super) fn render_imported_offer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let offer = &self.imported_offer;
@@ -217,7 +217,7 @@ impl ChatView {
         self.scroller.update(cx, |state, cx| {
             state.remeasure_items(self.history_start.saturating_sub(1)..old, cx);
         });
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     pub(super) fn show_earlier(&mut self, cx: &mut Context<Self>) {
         let old = self.history_start;
@@ -228,7 +228,7 @@ impl ChatView {
         self.scroller.update(cx, |state, cx| {
             state.remeasure_items(self.history_start.saturating_sub(1)..old, cx);
         });
-        cx.notify();
+        Self::notify_transcript(cx);
     }
     /// Iced's `openFoldsAround`: the work fold and tool run holding a row.
     pub(super) fn open_folds_around(&mut self, index: usize) {
@@ -331,7 +331,7 @@ impl ChatView {
                             cx.notify();
                         });
                     }
-                    cx.notify();
+                    Self::notify_transcript(cx);
                 }
             });
         }));

@@ -224,10 +224,10 @@ impl ChatView {
             cx.background_executor().timer(COPIED_FOR).await;
             _ = this.update(cx, |view, cx| {
                 view.selection_copied = None;
-                cx.notify();
+                Self::notify_transcript(cx);
             });
         }));
-        cx.notify();
+        Self::notify_transcript(cx);
     }
 
     fn selected_payload(&self, markdown: bool, window: &mut Window, cx: &mut App) -> String {

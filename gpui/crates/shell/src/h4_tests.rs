@@ -185,7 +185,8 @@ fn dead_workers_use_reconciled_tasks_and_do_not_repeat_activity_ticks(cx: &mut T
                 _ => None,
             })
             .unwrap();
-        let projection = shell.roster_for_view(workspace.workspace.id, &chat, cx);
+        let inputs = shell.roster_inputs_for_view(workspace.workspace.id, &chat, cx);
+        let projection = shell.roster_for_view(&inputs);
         assert_eq!(
             projection.rows.len(),
             10,

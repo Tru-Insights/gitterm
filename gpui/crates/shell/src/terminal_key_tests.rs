@@ -46,25 +46,38 @@ fn tru274_live_terminal_return_reaches_pty(cx: &mut TestAppContext) {
 #[gpui::test]
 fn tru274_live_terminal_keys_with_chat(cx: &mut TestAppContext) {
     if !child("tru274_live_terminal_keys_with_chat") {
-        terminal_keys_case(false, true, cx);
+        terminal_keys_case(false, true, false, cx);
     }
 }
 
 #[gpui::test]
 fn tru274_live_terminal_application_cursor_keys_reach_pty(cx: &mut TestAppContext) {
     if !child("tru274_live_terminal_application_cursor_keys_reach_pty") {
-        terminal_keys_case(true, true, cx);
+        terminal_keys_case(true, true, false, cx);
     }
 }
 
 #[gpui::test]
 fn tru274_live_terminal_bottom_keys_with_chat(cx: &mut TestAppContext) {
     if !child("tru274_live_terminal_bottom_keys_with_chat") {
-        terminal_keys_case(false, false, cx);
+        terminal_keys_case(false, false, false, cx);
     }
 }
 
-fn terminal_keys_case(app_cursor: bool, split: bool, cx: &mut TestAppContext) {
+#[gpui::test]
+fn tru274_live_terminal_clipboard_paste_reaches_tab_and_bottom_ptys(cx: &mut TestAppContext) {
+    if !child("tru274_live_terminal_clipboard_paste_reaches_tab_and_bottom_ptys") {
+        terminal_keys_case(false, true, true, cx);
+    }
+}
+
+
+fn terminal_keys_case(
+    app_cursor: bool,
+    split: bool,
+    exercise_paste: bool,
+    cx: &mut TestAppContext,
+) {
     use gpui_component::dock::DockLayout;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -195,6 +208,46 @@ fn terminal_keys_case(app_cursor: bool, split: bool, cx: &mut TestAppContext) {
         cx.update(|window, cx| view.read(cx).focus_handle().clone().focus(window, cx));
         queue_draw(cx);
         cx.update(|window, cx| assert!(view.read(cx).focus_handle().is_focused(window)));
+        if exercise_paste {
+            assert!(
+                !cx.read(gitterm_terminal::InputGate::blocked),
+                "terminal paste gate unexpectedly closed"
+            );
+            let paste = "paste-placeholder";
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste.to_owned()))
+            });
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some(paste.to_owned())
+            );
+            let before: Vec<_> = probes
+                .borrow()
+                .iter()
+                .map(|path| std::fs::read(path).unwrap())
+                .collect();
+            cx.simulate_keystrokes("cmd-v");
+            terminal_key_wait(cx, |_| {
+                probes.borrow().iter().zip(&before).any(|(path, before)| {
+                    std::fs::read(path).unwrap().len() >= before.len() + paste.len()
+                })
+            });
+            let index = probes
+                .borrow()
+                .iter()
+                .zip(&before)
+                .position(|(path, before)| std::fs::read(path).unwrap().len() > before.len())
+                .unwrap();
+            assert_eq!(
+                index,
+                usize::from(!*bottom),
+                "paste targeted wrong terminal"
+            );
+            let mut expected = before[index].clone();
+            expected.extend_from_slice(paste.as_bytes());
+            assert_eq!(std::fs::read(&probes.borrow()[index]).unwrap(), expected);
+
+        }
         let before: Vec<_> = probes
             .borrow()
             .iter()
@@ -368,6 +421,31 @@ fn terminal_keys_case(app_cursor: bool, split: bool, cx: &mut TestAppContext) {
         shell.open_new_work_sheet(window, cx)
     });
     queue_draw(cx);
+    if exercise_paste {
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "blocked-paste-placeholder".to_owned(),
+            ))
+        });
+        let bottom = terminals.iter().find(|(bottom, _, _)| *bottom).unwrap();
+        cx.update(|window, cx| bottom.2.read(cx).focus_handle().clone().focus(window, cx));
+        queue_draw(cx);
+        cx.simulate_keystrokes("cmd-v");
+        std::thread::sleep(Duration::from_millis(250));
+        queue_draw(cx);
+        for (path, bytes) in probes.borrow().iter().zip(&before) {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                *bytes,
+                "modal paste reached PTY"
+            );
+        }
+        let name = cx
+            .debug_bounds("workspace-sheet-name")
+            .expect("new work name input");
+        cx.simulate_click(name.center(), gpui::Modifiers::none());
+        queue_draw(cx);
+    }
     cx.simulate_keystrokes("enter");
     queue_draw(cx);
     shell.read_with(cx, |shell, cx| {
@@ -386,11 +464,39 @@ fn terminal_keys_case(app_cursor: bool, split: bool, cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     queue_draw(cx);
     assert!(shell.read_with(cx, |shell, _| shell.new_work_sheet.is_none()));
+    let allowed_after_modal = if exercise_paste {
+        let bottom = terminals.iter().find(|(bottom, _, _)| *bottom).unwrap();
+        let index = usize::from(!bottom.0);
+        let paste = "after-modal-placeholder";
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste.to_owned())));
+        cx.update(|window, cx| bottom.2.read(cx).focus_handle().clone().focus(window, cx));
+        queue_draw(cx);
+        cx.simulate_keystrokes("cmd-v");
+        terminal_key_wait(cx, |_| {
+            std::fs::read(&probes.borrow()[index]).unwrap().len()
+                >= before[index].len() + paste.len()
+        });
+        let mut expected = before[index].clone();
+        expected.extend_from_slice(paste.as_bytes());
+        assert_eq!(std::fs::read(&probes.borrow()[index]).unwrap(), expected);
+        Some((index, expected))
+    } else {
+        None
+    };
     for (path, bytes) in probes.borrow().iter().zip(before) {
+        let index = probes
+            .borrow()
+            .iter()
+            .position(|candidate| candidate == path)
+            .unwrap();
+        let expected = allowed_after_modal
+            .as_ref()
+            .filter(|(paste_index, _)| *paste_index == index)
+            .map_or(bytes, |(_, expected)| expected.clone());
         assert_eq!(
             std::fs::read(path).unwrap(),
-            bytes,
-            "background PTY received an input's Enter"
+            expected,
+            "background PTY input"
         );
     }
     golive19_stop(&shell, cx);
