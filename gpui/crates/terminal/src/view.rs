@@ -737,17 +737,15 @@ impl TerminalView {
         }
 
         let key = event.keystroke.key.to_lowercase();
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && key == "c"
-            && (self.copy_selection() || event.keystroke.modifiers.platform)
-        {
+        // Iced's macOS terminal (iced_term bindings.rs platform bindings): only
+        // Cmd copies and pastes. Ctrl+C is always ETX and Ctrl+V reaches the
+        // shell, even with a selection or right after a paste.
+        if event.keystroke.modifiers.platform && key == "c" {
+            self.copy_selection();
             return;
         }
 
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && key == "v"
-            && self.paste_unless_blocked(_cx)
-        {
+        if event.keystroke.modifiers.platform && key == "v" && self.paste_unless_blocked(_cx) {
             _cx.notify();
             return;
         }
