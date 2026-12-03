@@ -404,6 +404,161 @@ fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn tru274_new_gpui_parent_keeps_late_consult_and_worker_after_save(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (fixture, shell, cx) = fixture(cx, false);
+    let conversation = "resumed-placeholder-chat";
+    let chat = cx.update(|window, cx| {
+        let services = gitterm_core::preview::service::ServiceContext::production(
+            &fixture.source,
+            "late-gpui-parent-test",
+        )
+        .unwrap();
+        crate::chat::policy::install_live(services, cx).unwrap();
+        shell.update(cx, |shell, cx| {
+            // The real indexed-chat open path mints fresh_target's gpui-<pid>-<n> UID.
+            shell
+                .open_saved_live_chat(
+                    WorkspaceId(1),
+                    conversation,
+                    Some(gitterm_core::chats::ChatIndexEntry {
+                        id: conversation.into(),
+                        backend: gitterm_core::chats::ChatBackend::Claude,
+                        path: fixture.root.path().join("placeholder.jsonl"),
+                        cwd: fixture.recent_old.clone(),
+                        repo_root: None,
+                        is_worktree: false,
+                        branch: None,
+                        title: "Placeholder conversation".into(),
+                        latest: None,
+                        mtime: std::time::SystemTime::now(),
+                        size: 0,
+                        dead_cwd: false,
+                        facts: None,
+                        root_id: None,
+                    }),
+                    window,
+                    cx,
+                )
+                .unwrap();
+            let state = shell.active(cx);
+            let pane = state.panes[&session_pane_id(state.active_session.unwrap())].read(cx);
+            let pane::PaneContent::PreviewChat(chat) = &pane.content else {
+                panic!("resumed chat must be mounted");
+            };
+            chat.clone()
+        })
+    });
+    draw(cx);
+    let uid = chat.read_with(cx, |chat, _| chat.target().session_uid);
+    assert!(uid.starts_with(&format!("gpui-{}-", std::process::id())));
+    let tab = crate::chat::resume::tab(&fixture.recent_old, uid.clone(), Some(conversation.into()));
+    // Publish the same confirmed tab that the first provider turn saves, then let
+    // the periodic roster read observe it on disk while the original pane stays open.
+    cx.update(|_, cx| {
+        shell.read(cx).owner.clone().update(cx, |owner, cx| {
+            let workspace = owner.iced_workspace(WorkspaceId(1)).unwrap().clone();
+            owner.confirm_live_tab(&workspace.name, &workspace.dir, tab.clone(), cx);
+        })
+    });
+    let path = fixture.source.join("workspaces.json");
+    let mut file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file.workspaces[0].tabs.push(tab.clone());
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let path = fixture.source.join("tasks.json");
+    let mut document: TaskStoreDocument =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut worker = document.delegations[0].clone();
+    worker.delegation_id = "gpui-worker".into();
+    worker.parent.session_uid = uid.clone();
+    worker.parent.chat_session_id = Some(conversation.into());
+    let mut consult = worker.clone();
+    consult.delegation_id = "gpui-consult".into();
+    consult.kind = DelegationKind::Consult;
+    consult.child = DelegationChild::CodexConsult {
+        thread_id: None,
+        model: None,
+    };
+    document.delegations.extend([consult, worker]);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(15));
+    draw(cx);
+    chat.read_with(cx, |chat, _| {
+        let consult = chat
+            .test_cards()
+            .iter()
+            .find(|card| card.delegation.delegation_id == "gpui-consult")
+            .expect("late running consult card in newly opened parent");
+        assert_eq!(consult.state_class(), "running");
+        let start = gitterm_core::work::summary::parse_stamp(&consult.delegation.updated_at)
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(consult.state_text(start + 2_000), "running 0:02");
+        assert_eq!(consult.state_text(start + 3_000), "running 0:03");
+        assert!(chat.test_cards().iter().any(|card|
+            card.delegation.delegation_id == "gpui-worker" && card.worker.is_some()));
+    });
+    assert!(cx.debug_bounds("roster-dlg:gpui-worker").is_some());
+    assert!(cx.debug_bounds("roster-dlg:gpui-consult").is_some());
+}
+
+#[gpui::test]
+fn tru274_restored_gpui_parent_keeps_saved_uid_and_delegations(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let services = gitterm_core::preview::service::ServiceContext::production(
+        root.path(),
+        "restored-gpui-parent-test",
+    )
+    .unwrap();
+    cx.update(|cx| crate::chat::policy::install_live(services, cx).unwrap());
+    // A UID from a previous process is data, not a PID that must still be alive.
+    let uid = "gpui-4242-7";
+    let (_fixture, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["active_workspace"] = serde_json::json!(1);
+        file["workspaces"][1]["tabs"][1]["session_uid"] = serde_json::json!(uid);
+        // Provider claims are process-wide, including across parallel test apps.
+        file["workspaces"][1]["tabs"][1]["chat_session_id"] =
+            serde_json::json!("restored-gpui-placeholder-chat");
+    });
+    cx.update(|window, cx| shell.update(cx, |shell, cx| {
+        shell.restore_live_workspace_sessions(WorkspaceId(2), window, cx);
+        let state = shell.workspace(WorkspaceId(2));
+        let session = state.sessions.iter().find(|session| {
+            shell.session_tab(session.id, cx)
+                .is_some_and(|tab| tab.session_uid.as_deref() == Some(uid))
+        }).unwrap().id;
+        let pane = state.panes[&session_pane_id(session)].read(cx);
+        let pane::PaneContent::PreviewChat(chat) = &pane.content else {
+            panic!("restored chat must be mounted");
+        };
+        let chat = chat.clone();
+        assert_eq!(chat.read(cx).target().session_uid, uid);
+        assert_eq!(shell.session_tab(session, cx).unwrap().session_uid.as_deref(), Some(uid));
+        let consult: Delegation = serde_json::from_value(serde_json::json!({
+            "delegation_id":"restored-consult", "kind":"consult",
+            "parent":{"session_uid":uid,"chat_session_id":"restored-gpui-placeholder-chat","workspace":"Named work","cwd":"/fixture/work"},
+            "child":{"runner":"codex_consult"}, "brief":"Placeholder question",
+            "status":{"state":"running"}, "created_at":"2026-11-20T12:00:00Z", "updated_at":"2026-11-20T12:01:00Z"
+        })).unwrap();
+        let worker: Delegation = serde_json::from_value(serde_json::json!({
+            "delegation_id":"restored-worker", "kind":"implement", "parent":consult.parent,
+            "child":{"runner":"task_session","task_id":"placeholder-task"}, "brief":"Placeholder task",
+            "status":{"state":"running"}, "created_at":"2026-11-20T12:00:00Z", "updated_at":"2026-11-20T12:01:00Z"
+        })).unwrap();
+        let tabs = shell.owner.read(cx).iced_workspace(WorkspaceId(2)).unwrap().tabs.clone();
+        shell.roster_facts = Some(data::RosterFacts { workers: vec![consult, worker], tabs, ..Default::default() });
+        shell.sync_rosters(cx);
+        assert_eq!(chat.read(cx).test_cards().len(), 2);
+        assert!(chat.read(cx).test_cards().iter().any(|card| card.worker.is_some()));
+    }));
+}
+
+#[gpui::test]
 fn roster_periodic_read_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, false);

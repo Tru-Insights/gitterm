@@ -6570,11 +6570,14 @@ impl Shell {
                     return chats
                         .iter()
                         .find(|(v, _)| v.entity_id() == view.entity_id())
-                        .is_some_and(|(_, tab)| {
-                            tab.is_some_and(|tab| {
-                                tab.session_uid.as_deref()
-                                    == Some(worker.parent.session_uid.as_str())
-                            })
+                        .is_some_and(|(v, tab)| {
+                            // Newly opened panes keep their runtime ID after saving;
+                            // it need not equal the restored tab's catalog ID.
+                            v.read(cx).target().session_uid == worker.parent.session_uid
+                                || tab.is_some_and(|tab| {
+                                    tab.session_uid.as_deref()
+                                        == Some(worker.parent.session_uid.as_str())
+                                })
                         });
                 }
                 roster_chat_owner(

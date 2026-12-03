@@ -185,21 +185,20 @@ fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mu
 #[gpui::test]
 fn running_delegation_card_duration_is_never_frozen_by_transcript_cache(cx: &mut TestAppContext) {
     let (chat, cx) = tests::setup(vec![], cx);
-    chat.update(cx, |view, cx| {
-        view.set_delegations(
-            vec![crate::delegation::tests::card("implement", "running")],
-            cx,
-        )
-    });
-    tests::draw(cx);
-    chat.read_with(cx, |view, _| assert!(!view.timed_cards.is_empty()));
-    let before = TRANSCRIPTS.get();
-    chat.update(cx, |view, cx| {
-        view.tick_activity(crate::composer::now_ms() + 2_000, cx)
-    });
-    tests::draw(cx);
-    assert!(
-        TRANSCRIPTS.get() > before,
-        "the running duration still paints at its original sampling cadence"
-    );
+    for kind in ["consult", "implement"] {
+        chat.update(cx, |view, cx| {
+            view.set_delegations(vec![crate::delegation::tests::card(kind, "running")], cx)
+        });
+        tests::draw(cx);
+        chat.read_with(cx, |view, _| assert!(!view.timed_cards.is_empty()));
+        let before = TRANSCRIPTS.get();
+        chat.update(cx, |view, cx| {
+            view.tick_activity(crate::composer::now_ms() + 2_000, cx)
+        });
+        tests::draw(cx);
+        assert!(
+            TRANSCRIPTS.get() > before,
+            "the running duration still paints at its original sampling cadence"
+        );
+    }
 }
