@@ -321,6 +321,89 @@ fn new_work_button_follows_chat_recency(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (fixture, shell, cx) = fixture(cx, false);
+    let chat = shell.read_with(cx, |shell, cx| {
+        shell
+            .active(cx)
+            .panes
+            .values()
+            .find_map(|pane| match &pane.read(cx).content {
+                pane::PaneContent::PreviewChat(chat) => Some(chat.clone()),
+                _ => None,
+            })
+            .unwrap()
+    });
+    assert!(cx.debug_bounds("roster-dlg:late-worker").is_none());
+    chat.read_with(cx, |chat, _| {
+        assert!(
+            !chat
+                .test_cards()
+                .iter()
+                .any(|card| { card.delegation.delegation_id == "late-worker" })
+        );
+    });
+    let path = fixture.source.join("tasks.json");
+    let mut document: TaskStoreDocument =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut task = document
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "open")
+        .unwrap()
+        .clone();
+    task.task_id = "late-task".into();
+    task.workspace.location = WorkspaceLocationIdentity::Local {
+        directory: fixture.recent_old.clone(),
+    };
+    task.repository.common_dir = fixture.recent_old.join(".git");
+    task.sessions.clear();
+    let mut worker = document.delegations[0].clone();
+    worker.delegation_id = "late-worker".into();
+    worker.child = DelegationChild::TaskSession {
+        task_id: task.task_id.clone(),
+        task_session_id: None,
+        conversation: None,
+        preset_name: Some("Codex".into()),
+        model: None,
+        role: None,
+    };
+    document.tasks.push(task);
+    document.delegations.push(worker);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(15));
+    draw(cx);
+    assert!(cx.debug_bounds("roster-dlg:late-worker").is_some());
+    chat.read_with(cx, |chat, _| {
+        let card = chat
+            .test_cards()
+            .iter()
+            .find(|card| card.delegation.delegation_id == "late-worker")
+            .expect("late worker card in the already-open requesting chat");
+        assert!(
+            card.worker.is_some(),
+            "card retains the non-primary repo task"
+        );
+    });
+    // Try Iced's history-identity fallback as well as the exact parent tab UID.
+    document.delegations.last_mut().unwrap().parent.session_uid = "closed-parent".into();
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(15));
+    draw(cx);
+    assert!(cx.debug_bounds("roster-dlg:late-worker").is_some());
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.test_cards().iter().any(|card| {
+            card.delegation.delegation_id == "late-worker"
+                && card.delegation.parent.session_uid == "closed-parent"
+                && card.worker.is_some()
+        }));
+    });
+}
+
+#[gpui::test]
 fn roster_periodic_read_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, false);
