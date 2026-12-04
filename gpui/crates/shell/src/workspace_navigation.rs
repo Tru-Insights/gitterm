@@ -98,14 +98,13 @@ impl RenderOnce for WorkspaceSlide {
         panels.child(
             gpui::canvas(
                 move |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-                move |bounds, hitbox, window, cx| {
+                move |bounds, _hitbox, window, cx| {
                     let measured = f32::from(bounds.size.width);
                     if viewport.read(cx).width != measured {
                         viewport.update(cx, |state, _| state.width = measured);
                         _ = weak.update(cx, |_, cx| cx.notify());
                     }
-                    let ids: Vec<_> = order.iter().map(|&i| input.workspaces[i].id).collect();
-                    let count = ids.len();
+                    let count = order.len();
                     let peek_state = viewport.clone();
                     let peek_shell = weak.clone();
                     window.on_mouse_event(
@@ -129,36 +128,6 @@ impl RenderOnce for WorkspaceSlide {
                             let _ = window;
                         },
                     );
-                    // Leave vertical scrolling with the terminal/chat. The strip
-                    // only consumes the horizontal component of this gesture.
-                    window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
-                        if !hitbox.is_hovered(window) || !bounds.contains(&event.position) {
-                            return;
-                        }
-                        let delta = match event.delta {
-                            gpui::ScrollDelta::Pixels(delta)
-                                if delta.x != px(0.) && phase == gpui::DispatchPhase::Capture =>
-                            {
-                                -f32::from(delta.x)
-                            }
-                            gpui::ScrollDelta::Lines(delta)
-                                if delta.x != 0. && phase == gpui::DispatchPhase::Capture =>
-                            {
-                                -delta.x * 60.
-                            }
-                            _ => return,
-                        };
-                        let target = viewport.update(cx, |state, _| {
-                            state.slide.scroll(delta, ids.len(), Instant::now())
-                        });
-                        _ = weak.update(cx, |_, cx| cx.notify());
-                        if let Some(target) = target.and_then(|pos| ids.get(pos)).copied() {
-                            let _ = weak.update(cx, |shell, cx| {
-                                shell.select_workspace_id(target, window, cx)
-                            });
-                            cx.stop_propagation();
-                        }
-                    });
                 },
             )
             .absolute()
@@ -743,7 +712,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn workspace_swipe_gesture_sequence_changes_workspace_and_edge_peek(cx: &mut TestAppContext) {
+    fn horizontal_scroll_keeps_workspace_and_edge_peek_updates(cx: &mut TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
         let (_root, shell, cx) = h6_tests::sample(cx);
         let bounds = cx.debug_bounds("workspace-slide-host").unwrap();
@@ -761,23 +730,17 @@ mod tests {
             )
         });
         let first = cx.read(|cx| shell.read(cx).active_workspace(cx));
-        let scroll = |cx: &mut VisualTestContext, x: f32| {
-            cx.simulate_event(gpui::ScrollEvent {
-                position: bounds.center(),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(0.))),
-                touch_phase: gpui::TouchPhase::Moved,
-                ..Default::default()
-            });
-            draw(cx);
-        };
-        scroll(cx, -f32::from(bounds.size.width) * 0.49);
-        cx.read(|cx| assert_eq!(shell.read(cx).active_workspace(cx), first));
-        scroll(cx, -f32::from(bounds.size.width) * 0.02);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(-bounds.size.width, px(0.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw(cx);
         cx.read(|cx| {
-            assert_ne!(shell.read(cx).active_workspace(cx), first);
+            assert_eq!(shell.read(cx).active_workspace(cx), first);
             let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
-            assert_eq!(viewport.read(cx).slide.from, first.map(|id| id.0));
-            assert!(viewport.read(cx).slide.moving());
+            assert!(!viewport.read(cx).slide.moving());
         });
         cx.simulate_mouse_move(
             gpui::point(bounds.origin.x + px(29.), bounds.center().y),
