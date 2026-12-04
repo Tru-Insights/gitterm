@@ -742,6 +742,8 @@ mod tests {
             let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
             assert!(!viewport.read(cx).slide.moving());
         });
+        // Still on the first workspace, so only the right edge has a
+        // neighbour to peek at.
         cx.simulate_mouse_move(
             gpui::point(bounds.origin.x + px(29.), bounds.center().y),
             None,
@@ -750,10 +752,26 @@ mod tests {
         draw(cx);
         cx.read(|cx| {
             let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
-            assert_eq!(viewport.read(cx).slide.peek, (true, false));
+            assert_eq!(viewport.read(cx).slide.peek, (false, false));
         });
         cx.simulate_mouse_move(
-            gpui::point(bounds.origin.x + px(30.), bounds.center().y),
+            gpui::point(
+                bounds.origin.x + bounds.size.width - px(29.),
+                bounds.center().y,
+            ),
+            None,
+            gpui::Modifiers::none(),
+        );
+        draw(cx);
+        cx.read(|cx| {
+            let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
+            assert_eq!(viewport.read(cx).slide.peek, (false, true));
+        });
+        cx.simulate_mouse_move(
+            gpui::point(
+                bounds.origin.x + bounds.size.width - px(30.),
+                bounds.center().y,
+            ),
             None,
             gpui::Modifiers::none(),
         );
@@ -764,15 +782,21 @@ mod tests {
         });
     }
 
-    fn scroll_panel(cx: &mut VisualTestContext, fraction: f32) {
+    /// Puts the strip part-way to the next workspace, as an animated
+    /// selection passes through. Swipes no longer move it (Tracey 2026-12-03).
+    fn scroll_panel(cx: &mut VisualTestContext, shell: &Entity<Shell>, fraction: f32) {
         let bounds = cx.debug_bounds("workspace-slide-host").unwrap();
-        cx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
-        draw(cx);
-        cx.simulate_event(gpui::ScrollEvent {
-            position: bounds.center(),
-            delta: gpui::ScrollDelta::Pixels(gpui::point(-bounds.size.width * fraction, px(0.))),
-            touch_phase: gpui::TouchPhase::Moved,
-            ..Default::default()
+        cx.update(|_, cx| {
+            let count = shell.read(cx).workspaces.len();
+            let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
+            viewport.update(cx, |state, cx| {
+                state.slide.scroll(
+                    f32::from(bounds.size.width) * fraction,
+                    count,
+                    Instant::now(),
+                );
+                cx.notify();
+            });
         });
         draw(cx);
     }
@@ -818,7 +842,7 @@ mod tests {
         assert_eq!(sidebar.size.width, px(240.));
         assert_eq!(main.origin.x, divider.right());
         assert!(cx.debug_bounds("workspace-sidebar-2").is_none());
-        scroll_panel(cx, 0.25);
+        scroll_panel(cx, &shell, 0.25);
         let shift = host.size.width * 0.25;
         assert_x(cx, "sidebar", sidebar.origin.x - shift);
         assert_x(cx, "sidebar-divider", divider.origin.x - shift);
@@ -915,7 +939,7 @@ mod tests {
         let host = cx.debug_bounds("workspace-slide-host").unwrap();
         let close = cx.debug_bounds("close-file-viewer").unwrap();
         let main = cx.debug_bounds("workspace-main-1").unwrap();
-        scroll_panel(cx, 0.25);
+        scroll_panel(cx, &shell, 0.25);
         assert_x(
             cx,
             "close-file-viewer",
@@ -936,8 +960,14 @@ mod tests {
         assert_x(cx, "workspace-main-1", main.origin.x);
         assert!(cx.debug_bounds("workspace-sidebar-2").is_none());
         // The same retained viewer is rendered when it belongs to the outgoing
-        // neighbour after crossing Iced's halfway selection threshold.
-        scroll_panel(cx, 0.75);
+        // neighbour once the next workspace is selected mid-slide.
+        scroll_panel(cx, &shell, 0.75);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.select_workspace_id(WorkspaceId(2), window, cx)
+            })
+        });
+        draw(cx);
         cx.read(|cx| assert_eq!(shell.read(cx).active_workspace(cx), Some(WorkspaceId(2))));
         assert_x(
             cx,
