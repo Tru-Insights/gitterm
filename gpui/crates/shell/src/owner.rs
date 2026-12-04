@@ -119,6 +119,9 @@ impl WorkspaceOwner {
                     let now = Instant::now();
                     if owner
                         .update(cx, |owner, cx| {
+                            if crate::safe_mode::active(cx) {
+                                return;
+                            }
                             if now.saturating_duration_since(last) > Duration::from_secs(300) {
                                 owner.dispatch(Intent::Wake, now, cx);
                             }

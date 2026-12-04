@@ -47,7 +47,7 @@ impl TaskHostOwner {
         }
         let auto_tell = self.auto_tell();
         let chats = delivery_chats(cx);
-        let tick = if self.is_live() {
+        let tick = if self.is_live() && !crate::safe_mode::active(cx) {
             self.host.deliver_finished(&chats, auto_tell)
         } else {
             let own = &self.own_delegations;
@@ -166,12 +166,25 @@ impl TaskHostOwner {
 
     /// Iced's `flush_held_delegation`: at most one submitted prompt per chat.
     pub(super) fn flush_chat(&mut self, tab_id: usize, auto_tell: bool, cx: &mut Context<Self>) {
+        // With no new request for this chat, leave even reducer-held old results untouched.
+        if crate::safe_mode::active(cx)
+            && !self.host.store().as_ref().is_some_and(|store| {
+                store.delegations().iter().any(|d| {
+                    self.own_delegations.contains_key(&d.delegation_id)
+                        && delivery_chats(cx).iter().any(|chat| {
+                            chat.tab_id == tab_id && chat.session_uid == d.parent.session_uid
+                        })
+                })
+            })
+        {
+            return;
+        }
         // Read again for each chat: the previous submission changed its state.
         let chats = delivery_chats(cx);
         if !chats.iter().any(|chat| chat.tab_id == tab_id) {
             eprintln!("[delegation] not sent: requesting chat tab {tab_id} is gone");
         }
-        let effects = if self.is_live() {
+        let effects = if self.is_live() && !crate::safe_mode::active(cx) {
             self.host.flush_delivery(&chats, tab_id, auto_tell)
         } else {
             let own = &self.own_delegations;

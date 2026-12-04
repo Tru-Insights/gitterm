@@ -410,7 +410,7 @@ impl ChatPane {
                     .context("Saved ACP history cannot be restored")?;
             }
             pane.configure_acp(config, cx);
-            if restoring {
+            if restoring && !crate::safe_mode::active(cx) {
                 pane.history_loading = true;
             }
             return Ok(pane);

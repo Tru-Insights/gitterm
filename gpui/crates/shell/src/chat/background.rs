@@ -116,6 +116,9 @@ impl crate::Shell {
             .push(cx.observe_in(&owner, window, move |shell, _, window, cx| {
                 shell.watch_turn_titles(&watched, &titles, window, cx);
             }));
+        if crate::safe_mode::active(cx) {
+            return;
+        }
         self.sweep_turn_snapshots(cx);
         cx.spawn(async move |shell, cx| {
             loop {

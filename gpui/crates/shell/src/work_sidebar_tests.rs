@@ -4469,3 +4469,19 @@ fn refresh_runtime_failure_keeps_rows_and_allows_next_poll() {
             .any(|effect| matches!(effect, Effect::Refresh { .. }))
     );
 }
+
+#[gpui::test]
+fn safe_mode_work_poll_does_not_start_a_load(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
+    let view = cx.new(|_| fixture(true));
+    view.update(cx, |view, cx| {
+        let before = format!("{:?}", view.state.borrow());
+        let now = Instant::now() + Duration::from_secs(600);
+        view.poll(true, now, cx);
+        assert_eq!(format!("{:?}", view.state.borrow()), before);
+        cx.set_global(crate::safe_mode::SafeMode(false));
+        view.poll(true, now, cx);
+        assert_ne!(format!("{:?}", view.state.borrow()), before);
+    });
+}

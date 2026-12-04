@@ -246,7 +246,14 @@ impl TaskHostOwner {
             policy: &policy,
             running_workers: self.running_codex_workers(cx),
         };
-        for effect in self.host.admit_delegations(capacity, &callers) {
+        let effects = if crate::safe_mode::active(cx) {
+            let own = &self.own_delegations;
+            self.host
+                .admit_delegations_where(capacity, &callers, |d| own.contains_key(&d.delegation_id))
+        } else {
+            self.host.admit_delegations(capacity, &callers)
+        };
+        for effect in effects {
             match effect {
                 Effect::CheckStart {
                     id,

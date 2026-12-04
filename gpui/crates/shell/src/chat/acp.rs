@@ -86,7 +86,8 @@ impl ChatPane {
     }
 
     pub(crate) fn load_acp_history(&mut self, cx: &mut Context<Self>) {
-        if !self.history_loading
+        if crate::safe_mode::active(cx)
+            || !self.history_loading
             || self.controller.runtime.is_some()
             || self.resume_error.is_some()
             || !matches!(self.controller.config.backend(), AgentBackend::Acp(_))
