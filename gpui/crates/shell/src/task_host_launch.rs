@@ -1680,7 +1680,9 @@ impl TaskHostOwner {
         if !self.is_live() || self.is_shut_down() {
             return;
         }
-        self.poll_live_plan_limits(cx);
+        if !crate::safe_mode::active(cx) {
+            self.poll_live_plan_limits(cx);
+        }
         self.flush_task_progress(cx);
         self.persist_live_worker_identities();
         self.expire_live_worker_limits(cx);

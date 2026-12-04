@@ -2072,3 +2072,39 @@ fn restore_checks_the_saved_form_before_the_rewrite(cx: &mut TestAppContext) {
         cx,
     );
 }
+
+#[gpui::test]
+fn safe_mode_paused_terminal_keeps_saved_metadata_on_layout_save(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    let git = GitFixture::new(&fixture);
+    fixture.write_iced(
+        vec![task_at("worker", TaskLifecycle::Running, &git.worktree)],
+        vec![],
+    );
+    let _chats = Chats::new(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
+    let (owner, _) = fixture.start(cx);
+    let agent = FakeAgent::new();
+    let command = agent.dir.path().join("codex").display().to_string();
+    let config = tempfile::tempdir().unwrap();
+    let saved = serde_json::json!({"cwd":git.worktree, "startup_command":command,
+        "task_id":"worker", "task_session_id":"child-1", "chat_session_id":"saved-conversation"});
+    let (shell, vcx) = restored_shell(&owner, &git.root, config.path(), saved, cx);
+    assert_eq!(agent.runs(), 0);
+    assert!(!vcx.read(|cx| only_pane(&shell, cx).read(cx).terminal_alive()));
+    let path = vcx.read(|cx| shell.read(cx).active(cx).store.path.clone());
+    std::fs::remove_file(&path).unwrap();
+    vcx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            crate::save_layout(&mut shell.workspaces[0], cx)
+        })
+    });
+    wait_until(vcx, |_| saved_sessions(&path).is_some());
+    let sessions = saved_sessions(&path).unwrap();
+    assert_eq!(sessions[0]["startup_command"], command);
+    assert_eq!(sessions[0]["chat_session_id"], "saved-conversation");
+    assert_eq!(sessions[0]["task_session_id"], "child-1");
+    assert_eq!(agent.runs(), 0);
+}

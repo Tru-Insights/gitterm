@@ -512,7 +512,11 @@ impl TaskHostOwner {
                 lock.root() == services.state_root(),
                 "Live task host root differs from locked root"
             );
-            let store = direct_store(&lock)?;
+            let store = if crate::safe_mode::active(cx) {
+                TaskStore::load(TaskStore::path_for_config_root(lock.root()))?
+            } else {
+                direct_store(&lock)?
+            };
             (lock, store, None, services)
         } else {
             roots.create_private_dir(roots.root())?;
@@ -653,7 +657,7 @@ impl TaskHostOwner {
             Default::default()
         };
         let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
-        if live {
+        if live && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
         Ok(cx.new(|cx| {
@@ -677,7 +681,7 @@ impl TaskHostOwner {
                     }
                 }
             });
-            let reseed = (!live).then(|| {
+            let reseed = (!live && !crate::safe_mode::active(cx)).then(|| {
                 cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                     loop {
                         cx.background_executor().timer(RESEED_POLL).await;

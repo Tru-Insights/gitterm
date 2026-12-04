@@ -8,7 +8,8 @@ use std::time::Duration;
 
 impl ChatPane {
     pub(super) fn watch_external_runs(&mut self, cx: &mut Context<Self>) {
-        if self._external_watch.is_some()
+        if crate::safe_mode::active(cx)
+            || self._external_watch.is_some()
             || !self.controller.live
             || self.controller.remote
             || self.controller.config.backend() != AgentBackend::Claude

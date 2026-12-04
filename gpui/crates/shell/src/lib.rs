@@ -44,6 +44,7 @@ pub mod launch;
 mod layout;
 mod lifetime;
 mod live;
+mod safe_mode;
 mod startup_failure;
 mod view_preferences;
 pub use live::launch_mode;
@@ -522,7 +523,7 @@ impl Shell {
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
                     let now = Instant::now();
-                    if focus_history.focused(now) {
+                    if focus_history.focused(now) && !safe_mode::active(cx) {
                         shell.owner.update(cx, |owner, cx| {
                             owner.dispatch(workspace_status::Intent::Wake, now, cx)
                         });
@@ -549,7 +550,9 @@ impl Shell {
             ));
             subscriptions.push(cx.observe(&host, |shell, _, cx| {
                 shell.sync_rosters(cx);
-                shell.refresh_saved_facts(cx);
+                if !safe_mode::active(cx) {
+                    shell.refresh_saved_facts(cx);
+                }
             }));
             subscriptions.push(
                 cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
@@ -617,7 +620,7 @@ impl Shell {
                 },
             ));
         }
-        if local {
+        if local && !safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
                 owner.dispatch(Intent::Opened, Instant::now(), cx)
             });
@@ -743,6 +746,9 @@ impl Shell {
                     .await;
                 if shell
                     .update_in(cx, |shell, window, cx| {
+                        if safe_mode::active(cx) {
+                            return;
+                        }
                         shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
@@ -778,7 +784,9 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
-        shell.refresh_saved_facts(cx);
+        if !safe_mode::active(cx) {
+            shell.refresh_saved_facts(cx);
+        }
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             loop {
@@ -786,7 +794,11 @@ impl Shell {
                     .timer(std::time::Duration::from_secs(15))
                     .await;
                 if weak
-                    .update(cx, |shell, cx| shell.refresh_saved_facts(cx))
+                    .update(cx, |shell, cx| {
+                        if !safe_mode::active(cx) {
+                            shell.refresh_saved_facts(cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -2462,9 +2474,10 @@ fn build_workspace(
         }
     };
     let local = data.local_owner().is_some();
-    let stopped = data
-        .local_owner()
-        .is_some_and(|owner| owner.read(cx).stopped_workspaces.contains(&workspace.id));
+    let stopped = safe_mode::active(cx)
+        || data
+            .local_owner()
+            .is_some_and(|owner| owner.read(cx).stopped_workspaces.contains(&workspace.id));
     let imported = data
         .local_owner()
         .is_some_and(|owner| owner.read(cx).iced_workspace(workspace.id).is_some());
@@ -2598,6 +2611,15 @@ fn build_workspace(
                 cx,
             )
         });
+        if safe_mode::active(cx)
+            && let Some(saved) = &saved
+        {
+            // A paused pane still owns its saved metadata through layout saves.
+            pane.update(cx, |pane, _| {
+                pane.startup_command = saved.startup_command.clone();
+                pane.chat_session_id = saved.chat_session_id.clone();
+            });
+        }
         if let Some(saved) = &saved
             && restore_error.is_some()
         {
@@ -2937,6 +2959,9 @@ impl Shell {
         }
     }
     fn refresh_saved_facts_if_catalog_changed(&mut self, cx: &mut Context<Self>) {
+        if safe_mode::active(cx) {
+            return;
+        }
         let key = self
             .owner
             .read(cx)
@@ -3454,15 +3479,29 @@ impl Shell {
                         .when(regions.sidebar_collapsed, |s| s.justify_center().px_0())
                         .rounded_none()
                         .text_color(rgb(if selected { p.text } else { p.subtext0 }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_regions(
-                                |regions| {
-                                    regions.sidebar_mode = mode;
-                                    regions.sidebar_collapsed = false;
-                                },
-                                cx,
-                            )
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if mode == SidebarMode::Find && safe_mode::active(cx) {
+                                    this.open_find_sidebar(window, cx);
+                                    return;
+                                }
+                                this.update_regions(
+                                    |regions| {
+                                        regions.sidebar_mode = mode;
+                                        regions.sidebar_collapsed = false;
+                                    },
+                                    cx,
+                                );
+                                if mode == SidebarMode::Work
+                                    && safe_mode::active(cx)
+                                    && let Some(sidebar) = this
+                                        .active_workspace(cx)
+                                        .and_then(|id| this.work_sidebars.get(&id))
+                                {
+                                    sidebar.update(cx, |sidebar, cx| sidebar.load(true, cx));
+                                }
+                            },
+                        )),
                     ),
             );
         }
@@ -4703,6 +4742,9 @@ impl Shell {
                         },
                         cx,
                     );
+                    if safe_mode::active(cx) {
+                        this.open_find_sidebar(w, cx);
+                    }
                     this.ensure_find_views(w, cx);
                     this.focus.focus(w, cx);
                 },
@@ -5595,6 +5637,7 @@ impl Render for Shell {
                         .h_full()
                         .flex()
                         .flex_col()
+                        .children(safe_mode::banner(cx))
                         .child(self.chrome.session_strip())
                         .child(
                             div()
@@ -5628,6 +5671,7 @@ impl Render for Shell {
             .h_full()
             .flex()
             .flex_col()
+            .children(safe_mode::banner(cx))
             .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));
@@ -5763,6 +5807,8 @@ fn install_app_menus(cx: &mut App) {
 }
 
 pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: bool) -> Result<()> {
+    let started = Instant::now();
+    let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
     let (settings, roots, lifetime, live_snapshot, live_services, live_desktop) = match mode {
         launch::LaunchMode::Preview => {
             let settings = workspace_config::load_iced_settings();
@@ -5905,7 +5951,16 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     );
     let task_host = (!sample).then(|| task_host::HostConfig::production(preview.roots.clone()));
     let platform = gpui_kit::platform::current_platform(false);
-    gpui::Application::with_platform(platform.clone()).run(move |cx| {
+    let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(
+        std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--restart-normally")
+            .chain([std::ffi::OsString::from("--restart-normally")])
+            .collect(),
+    );
+    app.run(move |cx| {
+        cx.set_global(safe_mode);
+        launch_marker.install(started.elapsed(), cx);
         // Replace GPUI's native App::shutdown-only callback: AppKit termination
         // does not return from run(), so cleanup after run() cannot own drains.
         platform.on_quit(lifetime::native_quit_callback(cx));
@@ -5999,7 +6054,7 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             data, owner, &config, true, &settings, window, cx,
                         )
                         .expect("create local shell");
-                        if empty_preview_start {
+                        if empty_preview_start && !safe_mode::active(cx) {
                             terminal_setup::start_initial_terminal(&mut shell, window, cx);
                         }
                         shell.sync_git_visibility(false, cx);

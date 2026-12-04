@@ -149,6 +149,9 @@ impl LivePrs {
             barrier.register("pr-watch", move || drain.finish());
         }
         cx.set_global(this.clone());
+        if crate::safe_mode::active(cx) {
+            return;
+        }
         let workers = this.clone();
         cx.spawn(async move |cx| {
             loop {

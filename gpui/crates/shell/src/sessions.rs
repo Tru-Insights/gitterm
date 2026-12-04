@@ -2159,11 +2159,12 @@ impl crate::Shell {
                 saved.location,
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
             );
-        if remote {
+        if remote && !crate::safe_mode::active(cx) {
             self.restore_remote_terminals(workspace, &saved, window, cx);
         }
         let imported = self.owner.read(cx).iced_sessions(&saved);
         if !remote
+            && !crate::safe_mode::active(cx)
             && saved.done_at.is_none()
             && crate::bottom_pane_ids(self.workspace(workspace), cx).is_empty()
             && !saved.bottom_terminals.is_empty()
@@ -2206,7 +2207,7 @@ impl crate::Shell {
         for session in &sessions {
             let pane_id = crate::session_pane_id(session.id);
             let pane = self.workspace(workspace).panes[&pane_id].clone();
-            if bottom.contains(&pane_id) {
+            if bottom.contains(&pane_id) && !crate::safe_mode::active(cx) {
                 if !self.run_tabs.contains_key(&pane_id) {
                     pane.update(cx, |pane, cx| pane.resume_terminal(window, cx));
                 }
@@ -2265,7 +2266,7 @@ impl crate::Shell {
                         cx.notify();
                     });
                 }
-            } else if !remote {
+            } else if !remote && !crate::safe_mode::active(cx) {
                 let pane =
                     self.workspace(workspace).panes[&crate::session_pane_id(session.id)].clone();
                 if pane.read(cx).session.is_none() {
@@ -2431,11 +2432,12 @@ impl crate::Shell {
         let bottom = crate::bottom_pane_ids(state, cx);
         if bottom.is_empty()
             && let Some(saved) = self.owner.read(cx).iced_workspace(state.workspace.id)
-            && (saved.is_legacy_remote()
+            && (crate::safe_mode::active(cx)
+                || saved.is_legacy_remote()
                 || crate::workspace_config::workspace_remote_id(saved).is_some())
         {
-            // Remote bottom descriptors have not been mounted without a GPUI
-            // layout. Parking must retain the inventory we did not load.
+            // Unmounted descriptors (remote or safe mode) retain their inventory
+            // when the user parks or saves the workspace.
             return saved.bottom_terminals.clone();
         }
         bottom

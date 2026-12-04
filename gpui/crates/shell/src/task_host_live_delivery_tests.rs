@@ -305,7 +305,7 @@ fn live_delivery_restores_unstarted_background_parent_without_selecting_it(cx: &
     if child("live_delivery_restores_unstarted_background_parent_without_selecting_it") {
         return;
     }
-    deliver_to_restored_unstarted_parent(false, cx);
+    deliver_to_restored_unstarted_parent(false, false, cx);
 }
 
 #[gpui::test]
@@ -314,10 +314,17 @@ fn live_card_send_launches_restored_unstarted_parent(cx: &mut TestAppContext) {
     if child("live_card_send_launches_restored_unstarted_parent") {
         return;
     }
-    deliver_to_restored_unstarted_parent(true, cx);
+    deliver_to_restored_unstarted_parent(true, false, cx);
 }
 
-fn deliver_to_restored_unstarted_parent(manual: bool, cx: &mut TestAppContext) {
+#[gpui::test]
+fn safe_mode_keeps_held_restored_parent_result_undelivered(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("safe_mode_keeps_held_restored_parent_result_undelivered") { return; }
+    deliver_to_restored_unstarted_parent(false, true, cx);
+}
+
+fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestAppContext) {
     let mut d = LiveDelivery::new(cx);
     d.result("background-restart", cx);
     // Persist two open chats, with a different chat selected in another workspace.
@@ -333,6 +340,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, cx: &mut TestAppContext) {
     ).unwrap();
     d.stop(cx);
     wait_until(cx, |_| HostLock::acquire(&d.fixture.iced).is_ok());
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(safe)));
     let (restarted, _) = start(&d.fixture, cx);
     d.owner = restarted;
     let services = d.owner.read_with(cx, |owner, _| owner.host().services().clone());
@@ -384,6 +392,22 @@ fn deliver_to_restored_unstarted_parent(manual: bool, cx: &mut TestAppContext) {
             id: "background-restart".into(), finding_ids: vec![],
         }, cx));
     } else {
+        d.tick(cx);
+    }
+    if safe {
+        for _ in 0..3 { d.tick(cx); }
+        assert_eq!(shell.read_with(cx, |shell, _| shell.browser.bar(crate::workspace_bar::Colors::new(true)).action),
+            Some(crate::workspace_bar::BrowserAction::Open));
+        d.owner.update(cx, |owner, cx| owner.chat_turn_ended(tab, cx));
+        assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
+        assert!(pane.read_with(cx, |pane, _| pane.user_prompts().is_empty()));
+        let record = TaskStore::load(d.fixture.source()).unwrap()
+            .delegation("background-restart").unwrap().clone();
+        assert!(!record.is_delivered());
+        assert!(record.dismissed_at.is_none());
+        assert!(d.owner.read_with(cx, |owner, _| owner.host().delivery_held(tab, "background-restart")));
+        // A normal launch uses the unchanged path and delivers the same held report.
+        cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
         d.tick(cx);
     }
     assert!(d.record("background-restart", cx).is_delivered());
@@ -714,5 +738,31 @@ fn live_card_cancel_stops_fake_running_consult(cx: &mut TestAppContext) {
     assert!(record.dismissed_at.is_some());
     d.tick(cx);
     assert!(d.sent.borrow().is_empty());
+    d.stop(cx);
+}
+
+#[gpui::test]
+fn safe_mode_leaves_old_codex_requests_queued_while_new_requests_run(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("safe_mode_leaves_old_codex_requests_queued_while_new_requests_run") { return; }
+    let d = LiveDelivery::new(cx);
+    let mut old = finished_review("old-queued", &d, cx);
+    old.status = DelegationStatus::Requested;
+    old.result = None;
+    d.owner.update(cx, |owner, _| owner.host_mut().store_mut().as_mut().unwrap().insert_delegation(old).unwrap());
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
+    d.owner.update(cx, |owner, cx| owner.start_queued_runs(cx));
+    assert_eq!(d.record("old-queued", cx).status, DelegationStatus::Requested);
+    assert!(!d._fake.file("ready", 1).exists());
+    // The same caller can request new work without admitting or failing the saved request.
+    d.insert_result(finished_review("rerun-source", &d, cx), cx);
+    d.action(CardAction::RerunDelegation { id: "rerun-source".into() }, cx);
+    wait_until(cx, |cx| d.owner.read_with(cx, |owner, _| owner.host().store().as_ref().unwrap().delegations().len() == 3));
+    let new = d.owner.read_with(cx, |owner, _| owner.host().store().as_ref().unwrap().delegations()[2].delegation_id.clone());
+    wait_until(cx, |cx| d.record(&new, cx).status.is_final());
+    d.tick(cx);
+    assert!(d.record(&new, cx).is_delivered());
+    assert!(!d.record("rerun-source", cx).is_delivered());
+    assert_eq!(d.record("old-queued", cx).status, DelegationStatus::Requested);
     d.stop(cx);
 }
