@@ -30,6 +30,29 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 
+/// A failed executor build still completes the reducer's refresh job. Keep
+/// the previous rows so the next poll can retry without clearing the sidebar.
+fn refresh_branches(
+    plan: gitterm_core::work::state::RefreshPlan,
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+) -> gitterm_core::work::state::RefreshOutcome {
+    match runtime {
+        Ok(runtime) => runtime.block_on(gitterm_core::workspace_overview::refresh(plan)),
+        Err(error) => {
+            let error = format!("Work refresh runtime: {error}");
+            eprintln!("[work] {error}");
+            gitterm_core::work::state::RefreshOutcome {
+                mode: plan.mode,
+                branches: plan.previous,
+                errors: vec![error],
+                git_runs: 0,
+                skipped_unchanged: 0,
+                took: std::time::Duration::ZERO,
+            }
+        }
+    }
+}
+
 /// Read authority comes from the owner's resolved Iced catalog. Sample views
 /// and tests without an imported catalog never consult the user's config.
 #[derive(Clone)]
@@ -484,11 +507,12 @@ impl WorkSidebar {
                 // repo discovery or documents (which have their own triggers).
                 Effect::Refresh { stamp, plan } => {
                     let read = cx.background_executor().spawn(async move {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("Work refresh runtime")
-                            .block_on(gitterm_core::workspace_overview::refresh(plan))
+                        refresh_branches(
+                            plan,
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build(),
+                        )
                     });
                     cx.spawn(async move |view, cx| {
                         let result = read.await;

@@ -781,6 +781,7 @@ impl ChatPane {
         self.dispatch_from(
             intent,
             gitterm_core::chat_facts::runtime::PromptSource::Human,
+            None,
             cx,
         )
     }
@@ -788,6 +789,7 @@ impl ChatPane {
         &mut self,
         intent: ChatIntent,
         source: gitterm_core::chat_facts::runtime::PromptSource,
+        host: Option<&crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Receipt {
         if self.defaults_loading {
@@ -811,7 +813,7 @@ impl ChatPane {
                     return Receipt::rejected(error);
                 }
             }
-            if let Err(error) = self.launch_live(cx) {
+            if let Err(error) = self.launch_live(host, cx) {
                 self.shutdown_runtime(cx);
                 let error = if matches!(
                     self.controller.config.backend(),
@@ -848,11 +850,16 @@ impl ChatPane {
         }
         self.pending.push(update);
         self.changed(cx);
-        self.flush_chat_facts(true, cx);
+        self.flush_chat_facts(true, host, cx);
         receipt
     }
     /// Capture a job synchronously, so quit can drain it without UI callbacks.
-    fn chat_facts_job(&mut self, force: bool, cx: &gpui::App) -> Option<FactsJob> {
+    fn chat_facts_job(
+        &mut self,
+        force: bool,
+        host: Option<&crate::task_host::TaskHostOwner>,
+        cx: &gpui::App,
+    ) -> Option<FactsJob> {
         use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
         if !self.controller.live
             || self.remote.is_some()
@@ -887,9 +894,12 @@ impl ChatPane {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let host = host
+            .map(|host| host.host())
+            .or_else(|| crate::task_panel::host(cx));
         let children = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .zip(crate::task_panel::host(cx).and_then(|host| host.store().as_ref()))
+            .zip(host.and_then(|host| host.store().as_ref()))
             .map(|(source, store)| {
                 facts::links_for_parent(
                     &crate::data::iced_chat_links(&source.workspaces, store),
@@ -926,8 +936,13 @@ impl ChatPane {
             .map(|_| ())
         }))
     }
-    fn flush_chat_facts(&mut self, force: bool, cx: &mut Context<Self>) {
-        let Some(job) = self.chat_facts_job(force, cx) else {
+    fn flush_chat_facts(
+        &mut self,
+        force: bool,
+        host: Option<&crate::task_host::TaskHostOwner>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.chat_facts_job(force, host, cx) else {
             return;
         };
         let source = self.controller.source.clone();
@@ -951,7 +966,7 @@ impl ChatPane {
                         .update(cx, |view, cx| view.set_status_error(error, cx));
                 }
                 if pane.controller.chat_facts.has_pending() {
-                    pane.flush_chat_facts(true, cx);
+                    pane.flush_chat_facts(true, None, cx);
                 }
             });
         })
@@ -961,18 +976,22 @@ impl ChatPane {
         // Earlier jobs already own their observations and precede this one in
         // the queue. Don't wait for their UI acknowledgements during quit.
         self.controller.chat_facts.flush_done();
-        if let Some(job) = self.chat_facts_job(true, cx)
+        if let Some(job) = self.chat_facts_job(true, None, cx)
             && let Err(error) = self.shutdown.enqueue_facts(job)
         {
             eprintln!("[chat-facts] final GPUI flush: {error}");
         }
     }
-    fn launch_live(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    fn launch_live(
+        &mut self,
+        host: Option<&crate::task_host::TaskHostOwner>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if matches!(
             self.controller.config.backend(),
             gitterm_core::chat::types::AgentBackend::Acp(_)
         ) {
-            return self.launch_acp(cx);
+            return self.launch_acp(host, cx);
         }
         if self.remote.is_some() {
             return self.launch_remote(None, cx);
@@ -983,7 +1002,7 @@ impl ChatPane {
             .context("Live chat already launched")?;
         // Resolve descriptors while the caller and matching host are still on
         // the UI thread, before the runtime does any asynchronous preparation.
-        let servers = live_mcp_servers(&launch.services, &launch.caller, cx)?;
+        let servers = live_mcp_servers(&launch.services, &launch.caller, host, cx)?;
         let settings = launch.settings.borrow().clone();
         let workspace = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
@@ -1044,6 +1063,22 @@ impl ChatPane {
     /// host's result delivery. The receipt is the composer's own:
     /// `ChannelAccepted` means the runtime took the prompt, as Iced's
     /// `submit_prompt` Ok does; any other state means nothing was sent.
+    pub(crate) fn submit_prompt_from_host(
+        &mut self,
+        text: String,
+        host: &crate::task_host::TaskHostOwner,
+        cx: &mut Context<Self>,
+    ) -> Receipt {
+        self.dispatch_from(
+            ChatIntent::Send {
+                text,
+                images: vec![],
+            },
+            gitterm_core::chat_facts::runtime::PromptSource::Application,
+            Some(host),
+            cx,
+        )
+    }
     pub(crate) fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Receipt {
         self.dispatch_from(
             ChatIntent::Send {
@@ -1051,6 +1086,7 @@ impl ChatPane {
                 images: vec![],
             },
             gitterm_core::chat_facts::runtime::PromptSource::Application,
+            None,
             cx,
         )
     }
@@ -1549,7 +1585,7 @@ impl ChatPane {
         if history_gap {
             self.reload_remote_history(false, cx);
         }
-        self.flush_chat_facts(turn_ended || exited, cx);
+        self.flush_chat_facts(turn_ended || exited, None, cx);
         if turn_ended {
             self.refresh_checkout_head(cx);
             cx.emit(TurnEnded(rate_limit));
@@ -2081,12 +2117,17 @@ fn live_config(
 fn live_mcp_servers(
     services: &gitterm_core::preview::service::ServiceContext,
     caller: &str,
+    host: Option<&crate::task_host::TaskHostOwner>,
     cx: &gpui::App,
 ) -> Result<Vec<gitterm_core::harness::claude::ClaudeMcpServer>> {
-    let host = cx
-        .try_global::<crate::task_host::GpuiTaskHost>()
-        .context("Live Claude requires the live task/browser host; it is unavailable")?;
-    let host = host.0.read(cx);
+    let host = match host {
+        Some(host) => host,
+        None => cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .context("Live Claude requires the live task/browser host; it is unavailable")?
+            .0
+            .read(cx),
+    };
     validate_live_host(services, host.host().services())?;
     let servers = host.claude_mcp_servers(caller);
     anyhow::ensure!(

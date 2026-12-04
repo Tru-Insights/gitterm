@@ -308,6 +308,7 @@ impl ChatPane {
                         images: vec![],
                     },
                     gitterm_core::chat_facts::runtime::PromptSource::Application,
+                    None,
                     cx,
                 );
                 match receipt.state {

@@ -93,18 +93,22 @@ impl ChatPane {
         {
             return;
         }
-        if let Err(error) = self.launch_acp(cx) {
+        if let Err(error) = self.launch_acp(None, cx) {
             self.history_loading = false;
             self.resume_failed(format!("{error:#}"), cx);
         }
     }
 
-    pub(super) fn launch_acp(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn launch_acp(
+        &mut self,
+        host: Option<&crate::task_host::TaskHostOwner>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let launch = self
             .deferred_live
             .as_ref()
             .context("Live launch policy missing")?;
-        let servers = live_servers(&launch.services, &launch.caller, cx)?;
+        let servers = live_servers(&launch.services, &launch.caller, host, cx)?;
         let workspace = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
             .and_then(|source| source.owner.upgrade())
@@ -237,17 +241,21 @@ pub(super) fn start_live_acp(
 fn live_servers(
     services: &ServiceContext,
     caller: &str,
+    host: Option<&crate::task_host::TaskHostOwner>,
     cx: &gpui::App,
 ) -> Result<Vec<AcpMcpServer>> {
     #[cfg(test)]
     if let Some(servers) = tests::SERVERS.with(|servers| servers.borrow().clone()) {
         return Ok(servers);
     }
-    let host = cx
-        .try_global::<crate::task_host::GpuiTaskHost>()
-        .context("Live ACP requires the live task/browser host; it is unavailable")?
-        .0
-        .read(cx);
+    let host = match host {
+        Some(host) => host,
+        None => cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .context("Live ACP requires the live task/browser host; it is unavailable")?
+            .0
+            .read(cx),
+    };
     validate_live_host(services, host.host().services())?;
     let servers = host.acp_mcp_servers(caller);
     anyhow::ensure!(

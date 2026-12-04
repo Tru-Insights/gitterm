@@ -4427,3 +4427,45 @@ fn w6b_is3_issue_group_toggle_persists_per_workspace(cx: &mut gpui::TestAppConte
             .contains(&gitterm_core::issues::IssueGroup::Done)
     );
 }
+
+#[test]
+fn refresh_runtime_failure_keeps_rows_and_allows_next_poll() {
+    let sidebar = fixture(false);
+    let mut state = sidebar.state.borrow_mut();
+    let now = Instant::now() + Duration::from_secs(60);
+    let poll = |now| Intent::Poll {
+        workspace: 7,
+        visible: true,
+        now,
+        wall_time: SystemTime::now(),
+    };
+    let (stamp, plan) = state
+        .reduce(poll(now))
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Refresh { stamp, plan } => Some((stamp, plan)),
+            _ => None,
+        })
+        .expect("refresh due");
+    let previous = format!("{:?}", plan.previous);
+    assert!(!plan.previous.is_empty());
+    let result = refresh_branches(plan, Err(std::io::Error::other("fixture runtime failure")));
+    assert_eq!(format!("{:?}", result.branches), previous);
+    assert_eq!(
+        result.errors,
+        ["Work refresh runtime: fixture runtime failure"]
+    );
+    state.reduce(Intent::RefreshFinished {
+        stamp,
+        result,
+        now,
+        visible: true,
+    });
+    assert_eq!(format!("{:?}", state.pane(7).unwrap().branches), previous);
+    assert!(
+        state
+            .reduce(poll(now + Duration::from_secs(60)))
+            .iter()
+            .any(|effect| matches!(effect, Effect::Refresh { .. }))
+    );
+}

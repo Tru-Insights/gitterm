@@ -737,7 +737,7 @@ fn f2_facts_write_completes_across_runtime_generations(cx: &mut gpui::TestAppCon
         p.saved.session_id = Some("placeholder-old".into());
         p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
         p.controller.chat_facts.observe_user_text("OLD-12");
-        p.flush_chat_facts(true, cx);
+        p.flush_chat_facts(true, None, cx);
         let old = p.controller.source.clone();
         p.controller.source = p
             .controller
@@ -751,7 +751,7 @@ fn f2_facts_write_completes_across_runtime_generations(cx: &mut gpui::TestAppCon
             RuntimeEvent::Harness(HarnessEvent::TextDelta("stale".into())),
             cx,
         );
-        p.flush_chat_facts(true, cx);
+        p.flush_chat_facts(true, None, cx);
     });
     release.send(()).unwrap();
     shutdown.drain().unwrap();
@@ -781,7 +781,7 @@ fn f2_facts_write_completes_across_runtime_generations(cx: &mut gpui::TestAppCon
     );
     pane.update(cx, |p, cx| {
         p.controller.chat_facts.observe_user_text("NEXT-56");
-        p.flush_chat_facts(true, cx);
+        p.flush_chat_facts(true, None, cx);
     });
     wait(cx, |_| {
         gitterm_core::chat_facts::load_facts(&path("placeholder-new"))

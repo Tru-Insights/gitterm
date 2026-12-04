@@ -387,7 +387,9 @@ impl TaskHostOwner {
             return None;
         };
         let receipt = pane.update(cx, |pane, cx| {
-            pane.submit_prompt(submission.batch.message.clone(), cx)
+            // Launch may need MCP descriptors. Pass this lease rather than
+            // letting the pane read our entity again (also for card sends).
+            pane.submit_prompt_from_host(submission.batch.message.clone(), self, cx)
         });
         Some(match receipt.state {
             ReceiptState::ChannelAccepted => DeliveryCompletion::Accepted,

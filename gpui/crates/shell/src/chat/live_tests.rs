@@ -899,7 +899,7 @@ fn chat_facts_f6_quit_drains_buffered_facts_behind_in_flight_write(cx: &mut gpui
     });
     pane.update(cx, |pane, cx| {
         pane.controller.chat_facts.observe_user_text("ACME-12");
-        pane.flush_chat_facts(true, cx);
+        pane.flush_chat_facts(true, None, cx);
         // Still in flight: quit must not depend on its UI completion callback.
         pane.controller.chat_facts.observe_user_text("OPS-12");
         assert!(
