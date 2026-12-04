@@ -50,6 +50,18 @@ impl WorkspaceOwner {
         store: Option<WorkspaceStore>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_executor(model, store, cx, || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .build()
+        })
+    }
+    fn new_with_executor(
+        model: WorkspaceStatus,
+        store: Option<WorkspaceStore>,
+        cx: &mut Context<Self>,
+        create_executor: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime>,
+    ) -> Self {
         if let Some(catalog) = store.as_ref().and_then(|store| store.iced.as_ref()) {
             cx.set_global(crate::work_sidebar::IcedWorkSource {
                 config: catalog.source.clone(),
@@ -60,13 +72,15 @@ impl WorkspaceOwner {
         }
         let (jobs, mut receiver) = StatusRuntime::new();
         let jobs = Arc::new(jobs);
-        let executor = store.as_ref().map(|_| {
-            Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .build()
-                    .expect("create GPUI status executor"),
-            )
+        let mut startup_error = None;
+        let executor = store.as_ref().and_then(|_| match create_executor() {
+            Ok(executor) => Some(Arc::new(executor)),
+            Err(error) => {
+                let error = format!("Create GPUI status executor: {error}");
+                eprintln!("{error}");
+                startup_error = Some(error);
+                None
+            }
         });
         let (file_sender, mut file_receiver) =
             tokio::sync::mpsc::unbounded_channel::<crate::files::Outcome>();
@@ -144,14 +158,16 @@ impl WorkspaceOwner {
             let workers = review_workers.clone();
             quit = Some(cx.on_app_quit(move |_, _| {
                 let shutdown = shutdown.clone();
-                let workers = {
-                    let mut workers = workers.lock().unwrap();
-                    workers.closed = true;
-                    if managed_shutdown {
-                        Vec::new()
-                    } else {
-                        std::mem::take(&mut workers.jobs)
+                let workers = match crate::lock(&workers, "Close review workers") {
+                    Ok(mut workers) => {
+                        workers.closed = true;
+                        if managed_shutdown {
+                            Vec::new()
+                        } else {
+                            std::mem::take(&mut workers.jobs)
+                        }
                     }
+                    Err(_) => Vec::new(),
                 };
                 shutdown.close();
                 async move {
@@ -173,7 +189,8 @@ impl WorkspaceOwner {
             let executor = executor.clone();
             barrier.register("status-review-jobs", move || {
                 let workers = {
-                    let mut workers = workers.lock().unwrap();
+                    let mut workers = crate::lock(&workers, "Drain review workers")
+                        .map_err(anyhow::Error::msg)?;
                     workers.closed = true;
                     std::mem::take(&mut workers.jobs)
                 };
@@ -218,7 +235,7 @@ impl WorkspaceOwner {
             #[cfg(test)]
             source_client: Arc::new(crate::remote_client::Offline),
             file_sender,
-            error: None,
+            error: startup_error,
             workspace_save_pending: false,
             chats: Default::default(),
             chat_shutdown,
@@ -1114,7 +1131,9 @@ impl WorkspaceOwner {
         if !force && !state.visible {
             return;
         }
-        let mut workers = self.review_workers.lock().unwrap();
+        let Ok(mut workers) = crate::lock(&self.review_workers, "Start review worker") else {
+            return;
+        };
         if workers.closed || !state.request(crate::review_reload::SnapshotKey::new(local), force) {
             return;
         }
@@ -1620,5 +1639,31 @@ mod parity_tests {
 impl WorkspaceOwner {
     pub(crate) fn test_git_visible(&self) -> bool {
         self.git_visible
+    }
+}
+
+#[cfg(test)]
+mod executor_failure_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn status_executor_failure_reaches_owner_error(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(root.path());
+        let owner = cx.new(|cx| {
+            WorkspaceOwner::new_with_executor(Default::default(), Some(store), cx, || {
+                Err(std::io::Error::other("fixture executor unavailable"))
+            })
+        });
+        owner.update(cx, |owner, cx| {
+            assert!(owner.executor.is_none());
+            assert_eq!(
+                owner.error.as_deref(),
+                Some("Create GPUI status executor: fixture executor unavailable")
+            );
+            owner.dispatch(Intent::Maintenance { focused: false }, Instant::now(), cx);
+        });
     }
 }

@@ -34,7 +34,7 @@ use gpui_component::{
 /// the previous rows so the next poll can retry without clearing the sidebar.
 fn refresh_branches(
     plan: gitterm_core::work::state::RefreshPlan,
-    runtime: std::io::Result<tokio::runtime::Runtime>,
+    runtime: std::io::Result<std::sync::Arc<tokio::runtime::Runtime>>,
 ) -> gitterm_core::work::state::RefreshOutcome {
     match runtime {
         Ok(runtime) => runtime.block_on(gitterm_core::workspace_overview::refresh(plan)),
@@ -51,6 +51,43 @@ fn refresh_branches(
             }
         }
     }
+}
+
+// One driver and one executing round across the window's retained sidebars.
+// Waiting plans stay in each sidebar's slot, so a newer request replaces them.
+#[derive(Clone)]
+struct WorkRefreshExecutor {
+    runtime: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
+    permit: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl Default for WorkRefreshExecutor {
+    fn default() -> Self {
+        Self {
+            runtime: Default::default(),
+            permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+impl gpui::Global for WorkRefreshExecutor {}
+impl WorkRefreshExecutor {
+    fn runtime(&self) -> std::io::Result<std::sync::Arc<tokio::runtime::Runtime>> {
+        let mut runtime = crate::lock(&self.runtime, "Acquire Work refresh runtime")
+            .map_err(std::io::Error::other)?;
+        if runtime.is_none() {
+            *runtime = Some(std::sync::Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?,
+            ));
+        }
+        Ok(runtime.as_ref().expect("Work runtime initialized").clone())
+    }
+}
+struct PendingRefresh {
+    stamp: gitterm_core::work::state::Stamp,
+    plan: gitterm_core::work::state::RefreshPlan,
+    visible: bool,
 }
 
 /// Read authority comes from the owner's resolved Iced catalog. Sample views
@@ -332,6 +369,10 @@ pub struct WorkSidebar {
     login_error: Option<String>,
     /// How the login is read; tests can never reach the real gh.
     login_reader: LoginReader,
+    refresh_running: bool,
+    refresh_pending: std::sync::Arc<std::sync::Mutex<Option<PendingRefresh>>>,
+    #[cfg(test)]
+    refresh_probe: Option<std::sync::Arc<tests::RefreshProbe>>,
 }
 
 /// Reads gh's active login. Runs on a background thread.
@@ -440,6 +481,10 @@ impl WorkSidebar {
             login_reading: false,
             login_error: None,
             login_reader: default_login_reader(),
+            refresh_running: false,
+            refresh_pending: Default::default(),
+            #[cfg(test)]
+            refresh_probe: None,
         }
     }
 
@@ -506,27 +551,14 @@ impl WorkSidebar {
                 // Like Iced, periodic rounds refresh branches, not the index,
                 // repo discovery or documents (which have their own triggers).
                 Effect::Refresh { stamp, plan } => {
-                    let read = cx.background_executor().spawn(async move {
-                        refresh_branches(
+                    self.queue_refresh(
+                        PendingRefresh {
+                            stamp,
                             plan,
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build(),
-                        )
-                    });
-                    cx.spawn(async move |view, cx| {
-                        let result = read.await;
-                        _ = view.update(cx, |view, cx| {
-                            view.state.borrow_mut().reduce(Intent::RefreshFinished {
-                                stamp,
-                                result,
-                                now: std::time::Instant::now(),
-                                visible,
-                            });
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                            visible,
+                        },
+                        cx,
+                    );
                 }
                 Effect::BuildSummary { .. } => self.load(true, cx),
                 Effect::RefreshIndex { .. } => {}
@@ -550,6 +582,72 @@ impl WorkSidebar {
                 }
             }
         }
+    }
+
+    fn queue_refresh(&mut self, request: PendingRefresh, cx: &mut Context<Self>) {
+        let queued =
+            if let Ok(mut pending) = crate::lock(&self.refresh_pending, "Queue Work refresh") {
+                *pending = Some(request);
+                true
+            } else {
+                false
+            };
+        if queued {
+            self.start_refresh(cx);
+        }
+    }
+
+    fn start_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_running {
+            return;
+        }
+        self.refresh_running = true;
+        let pending = self.refresh_pending.clone();
+        let executor = cx.default_global::<WorkRefreshExecutor>().clone();
+        #[cfg(test)]
+        let probe = self.refresh_probe.clone();
+        let read = cx.background_executor().spawn(async move {
+            let _permit = match executor.permit.acquire().await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    eprintln!("Schedule Work refresh: {error}");
+                    return None;
+                }
+            };
+            let request = crate::lock(&pending, "Take waiting Work refresh")
+                .ok()?
+                .take()?;
+            let runtime = executor.runtime();
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.wait().await;
+            }
+            let result = refresh_branches(request.plan, runtime);
+            Some((request.stamp, request.visible, result))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = read.await;
+            _ = view.update(cx, |view, cx| {
+                view.refresh_running = false;
+                if let Some((stamp, visible, result)) = result {
+                    view.state.borrow_mut().reduce(
+                        gitterm_core::work::state::Intent::RefreshFinished {
+                            stamp,
+                            result,
+                            now: std::time::Instant::now(),
+                            visible,
+                        },
+                    );
+                }
+                let waiting = crate::lock(&view.refresh_pending, "Read waiting Work refresh")
+                    .is_ok_and(|pending| pending.is_some());
+                if waiting {
+                    view.start_refresh(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load(&mut self, force: bool, cx: &mut Context<Self>) {

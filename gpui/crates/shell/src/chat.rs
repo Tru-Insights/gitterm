@@ -1816,96 +1816,108 @@ enum ShutdownCommand {
 }
 impl RuntimeShutdown {
     pub fn new() -> Arc<Self> {
+        Self::new_with_spawn(|job| {
+            std::thread::Builder::new()
+                .name("preview-chat-shutdown".into())
+                .spawn(job)
+        })
+    }
+    fn new_with_spawn(
+        start: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Arc<Self> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let maintenance = gitterm_core::shutdown::Operations::default();
         let periodic = maintenance.clone();
-        std::thread::Builder::new()
-            .name("preview-chat-shutdown".into())
-            .spawn(move || {
-                let executor = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .expect("create preview chat shutdown executor");
-                let mut errors = Vec::new();
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        ShutdownCommand::SnapshotMaintenance(job) => {
-                            if periodic.started() {
-                                continue;
-                            }
-                            let cancelled = periodic.clone();
-                            let control = gitterm_core::turn_snapshots::MaintenanceControl {
-                                cancelled: Arc::new(move || cancelled.started()),
-                            };
-                            let (send, receive) = std::sync::mpsc::sync_channel(1);
-                            let started = std::thread::Builder::new()
-                                .name("chat-snapshot-maintenance".into())
-                                .spawn(move || {
-                                    if let Err(error) = job(control) {
-                                        eprintln!("[turns] cleanup failed: {error}");
-                                    }
-                                    let _ = send.send(());
-                                });
-                            if let Err(error) = started {
-                                eprintln!("[turns] start cleanup: {error}");
-                            } else {
-                                // Iced drops periodic jobs from its quit barrier.
-                                // Let an in-flight git child drain under core's
-                                // store lock, without blocking required saves.
-                                while !periodic.started() {
-                                    match receive.recv_timeout(std::time::Duration::from_millis(10))
-                                    {
-                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                                        _ => break,
-                                    }
+        let started = start(Box::new(move || {
+            let executor = match tokio::runtime::Builder::new_current_thread().build() {
+                Ok(executor) => executor,
+                Err(error) => {
+                    eprintln!("Create preview chat shutdown executor: {error}");
+                    return;
+                }
+            };
+            let mut errors = Vec::new();
+            while let Ok(command) = receiver.recv() {
+                match command {
+                    ShutdownCommand::SnapshotMaintenance(job) => {
+                        if periodic.started() {
+                            continue;
+                        }
+                        let cancelled = periodic.clone();
+                        let control = gitterm_core::turn_snapshots::MaintenanceControl {
+                            cancelled: Arc::new(move || cancelled.started()),
+                        };
+                        let (send, receive) = std::sync::mpsc::sync_channel(1);
+                        let started = std::thread::Builder::new()
+                            .name("chat-snapshot-maintenance".into())
+                            .spawn(move || {
+                                if let Err(error) = job(control) {
+                                    eprintln!("[turns] cleanup failed: {error}");
+                                }
+                                let _ = send.send(());
+                            });
+                        if let Err(error) = started {
+                            eprintln!("[turns] start cleanup: {error}");
+                        } else {
+                            // Iced drops periodic jobs from its quit barrier.
+                            // Let an in-flight git child drain under core's
+                            // store lock, without blocking required saves.
+                            while !periodic.started() {
+                                match receive.recv_timeout(std::time::Duration::from_millis(10)) {
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                    _ => break,
                                 }
                             }
                         }
-                        ShutdownCommand::Facts(job, reply) => {
-                            let result = job();
-                            if let Err(error) = &result {
-                                eprintln!("[chat-facts] GPUI flush: {error}");
-                                errors.push(error.clone());
-                            }
-                            let _ = reply.send(result);
+                    }
+                    ShutdownCommand::Facts(job, reply) => {
+                        let result = job();
+                        if let Err(error) = &result {
+                            eprintln!("[chat-facts] GPUI flush: {error}");
+                            errors.push(error.clone());
                         }
-                        ShutdownCommand::StopRemote(stop) => {
-                            if let Err(error) = stop.run(&executor) {
-                                let error = format!("Stop restoring remote chat: {error:#}");
-                                eprintln!("{error}");
-                                errors.push(error);
-                            }
-                        }
-                        ShutdownCommand::Session(mut session) => {
-                            if let Err(error) = executor.block_on(session.completed()) {
-                                eprintln!("Reap preview Claude: {error}");
-                                errors.push(error);
-                            }
-                        }
-                        ShutdownCommand::Persist(receipt, reply) => {
-                            let result = receipt.wait().map_err(|error| {
-                                format!("Save confirmed Claude session: {error:#}")
-                            });
-                            if let Err(error) = &result {
-                                errors.push(error.clone());
-                            }
-                            let _ = reply.send(result);
-                        }
-                        #[cfg(test)]
-                        ShutdownCommand::Wait(gate) => {
-                            let _ = gate.recv();
-                        }
-                        ShutdownCommand::Drain(reply) => {
-                            let result = if errors.is_empty() {
-                                Ok(())
-                            } else {
-                                Err(std::mem::take(&mut errors).join("; "))
-                            };
-                            let _ = reply.send(result);
+                        let _ = reply.send(result);
+                    }
+                    ShutdownCommand::StopRemote(stop) => {
+                        if let Err(error) = stop.run(&executor) {
+                            let error = format!("Stop restoring remote chat: {error:#}");
+                            eprintln!("{error}");
+                            errors.push(error);
                         }
                     }
+                    ShutdownCommand::Session(mut session) => {
+                        if let Err(error) = executor.block_on(session.completed()) {
+                            eprintln!("Reap preview Claude: {error}");
+                            errors.push(error);
+                        }
+                    }
+                    ShutdownCommand::Persist(receipt, reply) => {
+                        let result = receipt
+                            .wait()
+                            .map_err(|error| format!("Save confirmed Claude session: {error:#}"));
+                        if let Err(error) = &result {
+                            errors.push(error.clone());
+                        }
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(test)]
+                    ShutdownCommand::Wait(gate) => {
+                        let _ = gate.recv();
+                    }
+                    ShutdownCommand::Drain(reply) => {
+                        let result = if errors.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(std::mem::take(&mut errors).join("; "))
+                        };
+                        let _ = reply.send(result);
+                    }
                 }
-            })
-            .expect("create preview chat shutdown thread");
+            }
+        }));
+        if let Err(error) = started {
+            eprintln!("Create preview chat shutdown thread: {error}");
+        }
         Arc::new(Self {
             sender,
             maintenance,
@@ -2234,4 +2246,23 @@ fn start_runtime(
     provider.clone().start(cwd, mcp_servers).with_context(|| {
         format!("Sign in once with a personal Pro/Max account in the isolated root:\n{command}")
     })
+}
+
+#[test]
+fn failed_chat_shutdown_thread_reports_queue_error() {
+    let shutdown = RuntimeShutdown::new_with_spawn(|_| {
+        Err(std::io::Error::other("fixture thread unavailable"))
+    });
+    assert!(
+        shutdown
+            .drain()
+            .unwrap_err()
+            .to_string()
+            .contains("shutdown queue stopped")
+    );
+    assert!(
+        shutdown
+            .enqueue_facts(Box::new(|| panic!("failed queue cannot run facts")))
+            .is_err()
+    );
 }

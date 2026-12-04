@@ -13,7 +13,10 @@ pub(crate) struct StopTask {
 }
 impl StopTask {
     pub(crate) fn complete(&self, result: Result<(), String>) {
-        if let Some(send) = self.completion.lock().unwrap().take() {
+        let Ok(mut completion) = crate::lock(&self.completion, "Complete task stop") else {
+            return;
+        };
+        if let Some(send) = completion.take() {
             _ = send.send(result);
         }
     }

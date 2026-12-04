@@ -1,6 +1,19 @@
 #![cfg(target_os = "macos")]
 extern crate gpui_kit as gpui;
 
+/// Automatic jobs report poisoned state rather than turning one failed worker
+/// into another panic. Callers keep their existing skip/error-UI policy.
+fn lock<'a, T>(
+    mutex: &'a std::sync::Mutex<T>,
+    operation: &str,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    mutex.lock().map_err(|error| {
+        let error = format!("{operation}: {error}");
+        eprintln!("{error}");
+        error
+    })
+}
+
 mod agent_sidebar;
 #[cfg(test)]
 mod agent_tests;
@@ -2337,11 +2350,13 @@ fn subscribe_dock(state: &WorkspaceDock, cx: &mut Context<Shell>) -> Subscriptio
     let id = state.workspace.id;
     cx.subscribe(&state.dock, move |this, dock, _: &DockEvent, cx| {
         let imported = this.owner.read(cx).iced_workspace(id).is_some();
-        let state = this
-            .workspaces
-            .iter_mut()
-            .find(|w| w.workspace.id == id)
-            .expect("owned workspace");
+        let Some(state) = this.workspaces.iter_mut().find(|w| w.workspace.id == id) else {
+            eprintln!(
+                "Deliver dock layout for workspace {}: workspace was removed",
+                id.0
+            );
+            return;
+        };
         if let Some(terminals) = &mut state.store.terminals {
             let layout = dock.read(cx).dump(cx);
             let order = layout::pane_order(&layout);
@@ -5907,14 +5922,14 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
             folders.is_empty(),
             "Preview workspaces come from Iced; add work in Iced GitTerm"
         );
-        let model = workspace_config::load_iced_workspaces(&mut store);
+        let model = workspace_config::load_iced_workspaces(&mut store)?;
         (model, None)
     };
     let empty_preview_start = !sample && model.workspaces.is_empty();
     if empty_preview_start {
         let catalog = store.iced.as_mut().expect("loaded Iced catalog");
         if catalog.source.as_os_str().is_empty() {
-            catalog.source = workspace_config::iced_config_dir();
+            catalog.source = workspace_config::iced_config_dir()?;
         }
         catalog
             .workspaces
@@ -5949,7 +5964,9 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
         &title_workspace,
         title_tab.as_deref(),
     );
-    let task_host = (!sample).then(|| task_host::HostConfig::production(preview.roots.clone()));
+    let task_host = (!sample)
+        .then(|| task_host::HostConfig::production(preview.roots.clone()))
+        .transpose()?;
     let platform = gpui_kit::platform::current_platform(false);
     let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(
         std::env::args_os()
@@ -5975,8 +5992,7 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
             let draining = connect.clone();
             cx.global::<lifetime::Barrier>()
                 .register("remote-connect", move || {
-                    draining.close();
-                    Ok(())
+                    draining.close().map_err(anyhow::Error::msg)
                 });
             cx.set_global(connect);
         }
@@ -7057,6 +7073,25 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use gpui_component::dock::{InsertTarget, PaneRef};
+
+    #[gpui::test]
+    fn late_dock_event_for_removed_workspace_is_skipped(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let root = tempfile::tempdir().unwrap();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(Rc::new(data::SampleData), root.path(), window, cx).unwrap()
+        });
+        cx.run_until_parked();
+        let (dock, path) = shell.update(cx, |shell, _| {
+            let removed = shell.workspaces.pop().unwrap();
+            (removed.dock, removed.store.path)
+        });
+        let before = std::fs::read(&path).ok();
+        dock.update(cx, |_, cx| cx.emit(DockEvent::LayoutChanged));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&path).ok(), before);
+    }
 
     #[gpui::test]
     fn shell_open_with_active_chat_focuses_composer(cx: &mut TestAppContext) {

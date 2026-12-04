@@ -584,14 +584,14 @@ impl ConversationClaim {
         Ok(claim)
     }
     fn insert(&self, key: String) -> Result<()> {
-        let mut owned = self.keys.lock().expect("owned conversation keys");
+        let mut owned =
+            crate::lock(&self.keys, "Claim conversation keys").map_err(anyhow::Error::msg)?;
         if owned.contains(&key) {
             return Ok(());
         }
         ensure!(
-            conversations()
-                .lock()
-                .expect("conversation registry")
+            crate::lock(conversations(), "Claim conversation registry")
+                .map_err(anyhow::Error::msg)?
                 .insert(key.clone()),
             "Conversation is already open"
         );
@@ -623,13 +623,17 @@ impl ConversationClaim {
 }
 impl Drop for ConversationClaim {
     fn drop(&mut self) {
-        let mut registry = conversations().lock().expect("conversation registry");
-        for key in self
-            .keys
-            .get_mut()
-            .expect("owned conversation keys")
-            .drain()
-        {
+        let Ok(mut registry) = crate::lock(conversations(), "Release conversation registry") else {
+            return;
+        };
+        let keys = match self.keys.get_mut() {
+            Ok(keys) => keys,
+            Err(error) => {
+                eprintln!("Release conversation keys: {error}");
+                return;
+            }
+        };
+        for key in keys.drain() {
             registry.remove(&key);
         }
     }
@@ -1096,4 +1100,23 @@ mod live_validation_tests {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn poisoned_owned_conversation_keys_refuse_claim_without_panicking_on_drop() {
+    let claim = ConversationClaim {
+        keys: Default::default(),
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = claim.keys.lock().unwrap();
+        panic!("fixture interrupted claim");
+    }));
+    assert!(
+        claim
+            .insert("fixture-never-claimed".into())
+            .unwrap_err()
+            .to_string()
+            .contains("Claim conversation keys")
+    );
+    drop(claim);
 }

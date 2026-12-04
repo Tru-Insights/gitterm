@@ -196,12 +196,12 @@ pub(crate) struct HostConfig {
     pub ingress: Ingress,
 }
 impl HostConfig {
-    pub(crate) fn production(roots: Arc<Preview>) -> Self {
-        Self {
+    pub(crate) fn production(roots: Arc<Preview>) -> Result<Self> {
+        Ok(Self {
             roots,
-            iced_config: crate::workspace_config::iced_config_dir(),
+            iced_config: crate::workspace_config::iced_config_dir()?,
             ingress: Ingress::Process,
-        }
+        })
     }
 }
 
@@ -606,7 +606,15 @@ impl TaskHostOwner {
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if log.bound_port.lock().unwrap().is_some() {
+                    if log
+                        .bound_port
+                        .lock()
+                        .map_err(|error| {
+                            eprintln!("Read GPUI log listener port: {error}");
+                            anyhow::anyhow!("Read GPUI log listener port: {error}")
+                        })?
+                        .is_some()
+                    {
                         return Ok(());
                     }
                     anyhow::ensure!(

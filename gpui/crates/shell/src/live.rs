@@ -195,7 +195,11 @@ fn admit_with_progress(
         }
         let created = backup::create_with_progress(root, backup_parent, true, |a, b, c, d| {
             if let Some(progress) = progress {
-                *progress.counts.lock().unwrap() = (a, b, c, d);
+                let Ok(mut counts) = crate::lock(&progress.counts, "Publish Live backup progress")
+                else {
+                    return ControlFlow::Break(());
+                };
+                *counts = (a, b, c, d);
                 if progress.phase.load(Ordering::SeqCst) == CANCELLED {
                     return ControlFlow::Break(());
                 }

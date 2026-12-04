@@ -1093,7 +1093,7 @@ pub(crate) struct WorktreeLease {
 impl WorktreeOperations {
     pub(crate) fn begin(&self, path: &std::path::Path) -> Result<WorktreeLease, String> {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !self.0.lock().unwrap().insert(path.clone()) {
+        if !crate::lock(&self.0, "Begin worktree operation")?.insert(path.clone()) {
             return Err("Worktree operation is already running".into());
         }
         Ok(WorktreeLease {
@@ -1104,7 +1104,9 @@ impl WorktreeOperations {
 }
 impl Drop for WorktreeLease {
     fn drop(&mut self) {
-        self.operations.0.lock().unwrap().remove(&self.path);
+        if let Ok(mut operations) = crate::lock(&self.operations.0, "Finish worktree operation") {
+            operations.remove(&self.path);
+        }
     }
 }
 
