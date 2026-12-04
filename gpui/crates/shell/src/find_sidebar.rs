@@ -3368,7 +3368,7 @@ impl crate::Shell {
                 sidebar.request_rank(cx);
             });
         }
-        if find_open {
+        if find_open && !crate::safe_mode::active(cx) {
             self.reduce_find(
                 Intent::LoadIndex {
                     machine: None,
@@ -3603,6 +3603,18 @@ impl crate::Shell {
             },
             cx,
         );
+        if crate::safe_mode::active(cx) {
+            self.reduce_find(
+                Intent::LoadIndex {
+                    machine: None,
+                    now: std::time::Instant::now(),
+                    force: false,
+                },
+                window,
+                cx,
+            );
+            self.load_remote_indexes(window, cx);
+        }
     }
 
     pub(crate) fn find_outcome(

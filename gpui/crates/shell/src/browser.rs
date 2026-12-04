@@ -370,7 +370,14 @@ impl Shell {
                         shell.browser.available = false;
                         return None;
                     };
+                    let was_available = shell.browser.available;
                     shell.browser.available = true;
+                    if crate::safe_mode::active(cx) {
+                        if !was_available {
+                            cx.notify();
+                        }
+                        return None;
+                    }
                     if shell.browser.action.is_some() {
                         return None;
                     }

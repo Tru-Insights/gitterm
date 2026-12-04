@@ -51,16 +51,27 @@ impl TaskHost {
         capacity: RunnerCapacity<'_>,
         callers: &HashMap<String, Caller>,
     ) -> Vec<Effect> {
+        self.admit_delegations_where(capacity, callers, |_| true)
+    }
+
+    /// Admit only requests owned by this launch while startup recovery is active.
+    pub fn admit_delegations_where(
+        &mut self,
+        capacity: RunnerCapacity<'_>,
+        callers: &HashMap<String, Caller>,
+        eligible: impl Fn(&Delegation) -> bool,
+    ) -> Vec<Effect> {
         let Some(store) = self.authority.store().as_ref() else {
             return Vec::new();
         };
         let all = store.delegations();
         let allowed = |delegation: &Delegation| {
-            delegation_targets(delegation).iter().all(|target| {
-                self.services
-                    .runner(RunnerEffect::QueuePromotion, Some(target))
-                    .is_ok()
-            })
+            eligible(delegation)
+                && delegation_targets(delegation).iter().all(|target| {
+                    self.services
+                        .runner(RunnerEffect::QueuePromotion, Some(target))
+                        .is_ok()
+                })
         };
         // Production allows every target, so it keeps reducing the stored
         // slice itself.

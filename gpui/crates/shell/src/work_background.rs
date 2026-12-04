@@ -77,6 +77,9 @@ impl LiveWork {
             barrier.register("work-maintenance", move || drain.finish());
         }
         cx.set_global(this.clone());
+        if crate::safe_mode::active(cx) {
+            return;
+        }
         cx.spawn(async move |cx| {
             loop {
                 let before = this.notes.lock().unwrap().note().map(str::to_owned);

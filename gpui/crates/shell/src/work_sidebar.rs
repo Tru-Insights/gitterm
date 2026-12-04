@@ -488,7 +488,7 @@ impl WorkSidebar {
 
     pub(crate) fn poll(&mut self, visible: bool, now: std::time::Instant, cx: &mut Context<Self>) {
         use gitterm_core::work::state::{Effect, Intent};
-        if self.loading {
+        if crate::safe_mode::active(cx) || self.loading {
             return;
         }
         if visible && self.state.borrow().pane(self.workspace.id).is_none() {
@@ -2704,12 +2704,13 @@ impl Render for WorkSidebar {
         #[cfg(test)]
         crate::idle_redraw_tests::SIDEBAR_RENDERS
             .set(crate::idle_redraw_tests::SIDEBAR_RENDERS.get() + 1);
-        if !self.has_loaded()
-            || self
-                .state
-                .borrow()
-                .pane(self.workspace.id)
-                .is_some_and(|pane| pane.summary_stale)
+        if !crate::safe_mode::active(cx)
+            && (!self.has_loaded()
+                || self
+                    .state
+                    .borrow()
+                    .pane(self.workspace.id)
+                    .is_some_and(|pane| pane.summary_stale))
         {
             self.load(false, cx);
         }

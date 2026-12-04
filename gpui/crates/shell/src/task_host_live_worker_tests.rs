@@ -1605,3 +1605,36 @@ fn tru274_review_f6_grid_edits_do_not_stamp_task_activity(cx: &mut TestAppContex
     });
     host.update(cx, |host, cx| host.quit(cx));
 }
+
+#[gpui::test]
+fn safe_mode_preserves_restored_worker_queue_for_normal_restart(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("safe_mode_preserves_restored_worker_queue_for_normal_restart") { return; }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    worker_settings(&fixture);
+    fresh_limits(&fixture, true);
+    let (owner, sender) = start(&fixture, cx);
+    fake.prepare_recorder(&owner, cx);
+    let created = create(cx, &sender, &git.repo);
+    let id = created["task_id"].as_str().unwrap();
+    assert_eq!(launch_live(cx, &sender, id, "Codex").unwrap()["queued"], true);
+    owner.update(cx, |owner, cx| owner.quit(cx));
+    wait_until(cx, |_| HostLock::acquire(&fixture.iced).is_ok());
+    fresh_limits(&fixture, false);
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
+    let (safe, _) = start(&fixture, cx);
+    fake.prepare_recorder(&safe, cx);
+    safe.update(cx, |owner, cx| { owner.live_worker_tick(cx); owner.start_queued_runs(cx); });
+    assert!(!fake.file("ready", 1).exists());
+    assert_eq!(stored_task(&safe, id, cx).lifecycle, TaskLifecycle::Queued);
+    safe.update(cx, |owner, cx| owner.quit(cx));
+    wait_until(cx, |_| HostLock::acquire(&fixture.iced).is_ok());
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(false)));
+    let (normal, _) = start(&fixture, cx);
+    fake.prepare_recorder(&normal, cx);
+    normal.update(cx, |owner, cx| owner.live_worker_tick(cx));
+    wait_until(cx, |_| fake.file("ready", 1).exists());
+    normal.update(cx, |owner, cx| owner.quit(cx));
+}

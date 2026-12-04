@@ -719,3 +719,45 @@ fn acp_replay_restores_requested_worker_anchor() {
     );
     assert_eq!(model.rows[anchor + 1].body, "after worker");
 }
+
+#[gpui::test]
+fn case_safe_mode_restored_acp_starts_only_on_send(cx: &mut gpui::TestAppContext) {
+    let Some((root, preview, workspace)) = prepare(cx, "safe-mode") else {
+        return;
+    };
+    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
+    let shutdown = RuntimeShutdown::new();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        ChatPane::resume(
+            shutdown.clone(),
+            preview,
+            workspace,
+            saved(&root, Some("placeholder-safe-session")),
+            None,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    pane.update(cx, |pane, cx| pane.load_acp_history(cx));
+    cx.run_until_parked();
+    assert_eq!(launches(&root), 0);
+    pane.update(cx, |pane, cx| {
+        assert!(!pane.history_loading);
+        assert_eq!(
+            send(pane, "placeholder safe prompt", cx).state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    });
+    wait(&pane, cx, |pane| {
+        pane.controller.ready && !pane.is_working()
+    });
+    assert_eq!(launches(&root), 1);
+    assert!(
+        wire(&root)
+            .iter()
+            .any(|frame| frame["method"] == "session/prompt")
+    );
+    pane.update(cx, |pane, cx| pane.close(cx));
+    shutdown.drain().unwrap();
+}
