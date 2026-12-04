@@ -39,7 +39,9 @@ struct ConnectSave(LiveConnectRoot);
 impl Drop for ConnectSave {
     fn drop(&mut self) {
         let (state, drained) = &*self.0.queue;
-        state.lock().unwrap().pending -= 1;
+        if let Ok(mut state) = crate::lock(state, "Complete remote connection save") {
+            state.pending -= 1;
+        }
         drained.notify_all();
     }
 }
@@ -49,7 +51,7 @@ impl ConnectSave {
         known: &[RemoteAgentConfig],
         draft: ConnectDraft<'_>,
     ) -> Result<RemoteAgentConfig, String> {
-        let _serial = self.0.serial.lock().unwrap();
+        let _serial = crate::lock(&self.0.serial, "Save remote connection")?;
         save_remote_connect(self.0.root(), known, draft)
     }
 }
@@ -65,17 +67,25 @@ impl LiveConnectRoot {
     pub(crate) fn root(&self) -> &std::path::Path {
         self.lease.root()
     }
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(&self) -> Result<(), String> {
         let (state, drained) = &*self.queue;
-        let mut state = state.lock().unwrap();
+        let mut state = crate::lock(state, "Close remote connection saves")?;
         state.closed = true;
         // Disk writes finish without needing a UI completion to run.
         while state.pending != 0 {
-            state = drained.wait(state).unwrap();
+            state = match drained.wait(state) {
+                Ok(state) => state,
+                Err(error) => {
+                    let error = format!("Wait for remote connection saves: {error}");
+                    eprintln!("{error}");
+                    return Err(error);
+                }
+            };
         }
+        Ok(())
     }
     fn admit(&self) -> Result<ConnectSave, String> {
-        let mut state = self.queue.0.lock().unwrap();
+        let mut state = crate::lock(&self.queue.0, "Admit remote connection save")?;
         if state.closed {
             return Err("Remote connection save refused: GitTerm is shutting down".into());
         }
@@ -419,6 +429,25 @@ mod tests {
     use gpui::TestAppContext;
 
     #[test]
+    fn poisoned_connect_queue_drain_reports_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = LiveConnectRoot::new(Arc::new(
+            gitterm_core::state_lock::StateLock::acquire(root.path()).unwrap(),
+        ));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = writer.queue.0.lock().unwrap();
+            panic!("fixture interrupted save queue");
+        }));
+        assert!(
+            writer
+                .close()
+                .unwrap_err()
+                .contains("Close remote connection saves")
+        );
+        assert!(writer.admit().is_err());
+    }
+
+    #[test]
     fn live_writer_keeps_the_lease_and_refuses_writes_after_shutdown_drain() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("v6");
@@ -427,7 +456,7 @@ mod tests {
         drop(lease);
         assert!(gitterm_core::state_lock::StateLock::acquire(&root).is_err());
         let queued = writer.clone();
-        writer.close();
+        writer.close().unwrap();
         let error = queued.admit().err().unwrap();
         assert!(error.contains("shutting down"));
         assert!(!root.join(REMOTE_AGENTS_FILE).exists());
@@ -465,7 +494,7 @@ mod tests {
         let closing = writer.clone();
         let (done, drained) = std::sync::mpsc::channel();
         let close = std::thread::spawn(move || {
-            closing.close();
+            closing.close().unwrap();
             done.send(()).unwrap();
         });
         while !writer.queue.0.lock().unwrap().closed {

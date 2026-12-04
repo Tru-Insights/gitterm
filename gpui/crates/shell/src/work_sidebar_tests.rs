@@ -100,6 +100,10 @@ fn chat_review_target_reuses_work_row_and_ignores_gone_checkouts() {
 }
 
 fn fixture_with_branch(owned: bool, first_branch: &str) -> WorkSidebar {
+    fixture_at(owned, first_branch, 7)
+}
+
+fn fixture_at(owned: bool, first_branch: &str, workspace: u64) -> WorkSidebar {
     let now = Instant::now();
     let wall_time = SystemTime::now();
     let entries = vec![
@@ -112,7 +116,7 @@ fn fixture_with_branch(owned: bool, first_branch: &str) -> WorkSidebar {
     ];
     let mut state = State::default();
     state.reduce(Intent::SetInputs(Inputs {
-        workspace: 7,
+        workspace,
         source: if owned {
             Source::Owned(vec!["recent".into(), "old".into()])
         } else {
@@ -123,7 +127,7 @@ fn fixture_with_branch(owned: bool, first_branch: &str) -> WorkSidebar {
         documents: None,
     }));
     let effects = state.reduce(Intent::Open {
-        workspace: 7,
+        workspace,
         now,
         wall_time,
     });
@@ -167,7 +171,7 @@ fn fixture_with_branch(owned: bool, first_branch: &str) -> WorkSidebar {
     });
     WorkSidebar::new(
         WorkspaceFacts {
-            id: 7,
+            id: workspace,
             name: "Parity".into(),
             dir: "/work".into(),
             home: "/repos/home".into(),
@@ -4483,5 +4487,172 @@ fn safe_mode_work_poll_does_not_start_a_load(cx: &mut gpui::TestAppContext) {
         cx.set_global(crate::safe_mode::SafeMode(false));
         view.poll(true, now, cx);
         assert_ne!(format!("{:?}", view.state.borrow()), before);
+    });
+}
+
+// Hold real poll jobs after executor creation so the switch burst is deterministic.
+// The fixture has no imported config and its branch paths do not exist.
+pub(super) struct RefreshProbe {
+    started: std::sync::atomic::AtomicUsize,
+    gate: tokio::sync::Semaphore,
+}
+impl RefreshProbe {
+    pub(super) async fn wait(&self) {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.gate.acquire().await.unwrap().forget();
+    }
+}
+
+#[gpui::test]
+fn rapid_workspace_switch_refresh_descriptors(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let probe = std::sync::Arc::new(RefreshProbe {
+        started: Default::default(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let views: Vec<_> = (0..50)
+        .map(|index| {
+            cx.new(|_| {
+                let mut view = fixture_at(false, "tru-274", index + 1);
+                view.refresh_probe = Some(probe.clone());
+                view
+            })
+        })
+        .collect();
+    let descriptors = || std::fs::read_dir("/dev/fd").unwrap().count();
+    let cold = descriptors();
+    cx.update(|cx| {
+        cx.default_global::<WorkRefreshExecutor>()
+            .runtime()
+            .unwrap();
+    });
+    let before = descriptors();
+    let now = Instant::now() + Duration::from_secs(600);
+    // Select each workspace once, then revisit them while all reads are pending.
+    // poll is the exact path used by Shell::poll_work_overview for the selection.
+    for view in &views {
+        view.update(cx, |view, cx| view.poll(true, now, cx));
+        cx.run_until_parked();
+    }
+    for view in views.iter().cycle().take(50) {
+        view.update(cx, |view, cx| view.poll(true, now, cx));
+    }
+    cx.run_until_parked();
+    let in_flight = probe.started.load(std::sync::atomic::Ordering::SeqCst);
+    let during = descriptors();
+    probe.gate.add_permits(100);
+    cx.run_until_parked();
+    let after = descriptors();
+    let completed = probe.started.load(std::sync::atomic::Ordering::SeqCst);
+    cx.update(|cx| drop(cx.remove_global::<WorkRefreshExecutor>()));
+    let stopped = descriptors();
+    let report = format!(
+        "rapid-switch: 50 workspaces, 100 selections, in-flight={in_flight}, completed={completed}, fd cold={cold}, warmed={before}, during={during}, drained={after}, stopped={stopped}\n"
+    );
+    eprintln!("{report}");
+    assert_eq!(in_flight, 1, "one executing refresh across all workspaces");
+    assert_eq!(completed, 50, "all workspaces still refresh");
+    // Other tests share this process's descriptor table when the suite runs
+    // in parallel, so compare with a margin. Before the fix, this stress
+    // added about 200 descriptors (one runtime per in-flight refresh).
+    const NOISE: usize = 40;
+    assert!(
+        during <= before + NOISE,
+        "switching must not allocate more executors: {before} -> {during}"
+    );
+    assert!(
+        after <= before + NOISE,
+        "drained descriptors return near the warmed baseline: {before} -> {after}"
+    );
+    assert!(
+        stopped <= cold + NOISE,
+        "the shared executor releases its descriptors on teardown: {cold} -> {stopped}"
+    );
+}
+
+#[gpui::test]
+fn waiting_work_refresh_keeps_only_latest_request(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let executor = cx.update(|cx| cx.default_global::<WorkRefreshExecutor>().clone());
+    let permit = executor.permit.try_acquire().unwrap();
+    let probe = std::sync::Arc::new(RefreshProbe {
+        started: Default::default(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let view = cx.new(|_| {
+        let mut v = fixture(false);
+        v.refresh_probe = Some(probe.clone());
+        v
+    });
+    // Hold the shared permit while catalog/focus changes replace waiting plans.
+    for generation in 1..=50 {
+        view.update(cx, |view, cx| {
+            view.queue_refresh(
+                PendingRefresh {
+                    stamp: gitterm_core::work::state::Stamp {
+                        workspace: 7,
+                        generation,
+                    },
+                    plan: gitterm_core::work::state::RefreshPlan {
+                        mode: RefreshMode::Full,
+                        candidates: vec![],
+                        issue_keys: vec![],
+                        key_repos: vec![],
+                        previous: vec![],
+                    },
+                    visible: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 0);
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.refresh_pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .stamp
+                .generation,
+            50
+        );
+    });
+    drop(permit);
+    cx.run_until_parked();
+    assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A request arriving during execution must run next, with intermediate plans replaced.
+    for generation in 51..=100 {
+        view.update(cx, |view, cx| {
+            view.queue_refresh(
+                PendingRefresh {
+                    stamp: gitterm_core::work::state::Stamp {
+                        workspace: 7,
+                        generation,
+                    },
+                    plan: gitterm_core::work::state::RefreshPlan {
+                        mode: RefreshMode::Full,
+                        candidates: vec![],
+                        issue_keys: vec![],
+                        key_repos: vec![],
+                        previous: vec![],
+                    },
+                    visible: true,
+                },
+                cx,
+            )
+        });
+    }
+    probe.gate.add_permits(2);
+    cx.run_until_parked();
+    assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    view.read_with(cx, |view, _| {
+        assert!(!view.refresh_running);
+        assert!(view.refresh_pending.lock().unwrap().is_none());
     });
 }

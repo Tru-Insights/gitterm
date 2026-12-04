@@ -391,10 +391,13 @@ pub(crate) fn iced_layout_key(w: &gitterm_core::workspace_config::WorkspaceConfi
     crate::layout::workspace_layout_key(Path::new(&identity))
 }
 
-pub(crate) fn iced_config_dir() -> PathBuf {
+pub(crate) fn iced_config_dir() -> Result<PathBuf> {
     gitterm_core::config_paths::desktop_config_dir()
-        .expect("resolve read-only Iced config root")
-        .to_path_buf()
+        .map(Path::to_path_buf)
+        .map_err(|error| {
+            eprintln!("Resolve read-only Iced config root: {error}");
+            anyhow::Error::from(error)
+        })
 }
 
 /// Later Live startup shares its lifetime lease with the full-document owner.
@@ -428,7 +431,10 @@ pub(crate) type IcedSettings = gitterm_core::settings::SettingsWithVoice<
 >;
 
 pub(crate) fn load_iced_settings() -> IcedSettings {
-    load_iced_settings_from(&iced_config_dir())
+    match iced_config_dir() {
+        Ok(root) => load_iced_settings_from(&root),
+        Err(_) => IcedSettings::default(),
+    }
 }
 
 /// Read authority only: no migration, directory creation, lease or write-back.
@@ -448,8 +454,8 @@ pub(crate) fn load_iced_settings_from(config: &Path) -> IcedSettings {
 
 pub(crate) fn load_iced_workspaces(
     store: &mut WorkspaceStore,
-) -> crate::workspace_status::WorkspaceStatus {
-    load_iced_workspaces_from(store, &iced_config_dir())
+) -> Result<crate::workspace_status::WorkspaceStatus> {
+    Ok(load_iced_workspaces_from(store, &iced_config_dir()?))
 }
 pub(crate) fn load_iced_workspaces_from(
     store: &mut WorkspaceStore,
@@ -473,6 +479,43 @@ pub(crate) fn load_iced_workspaces_from(
 mod iced_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn invalid_iced_root_is_reported_without_panicking() {
+        const CHILD: &str = "GITTERM_BAD_ROOT_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            assert!(iced_config_dir().is_err());
+            let _ = load_iced_settings();
+            let mut store = WorkspaceStore::new(&root.join("preview"));
+            assert!(load_iced_workspaces(&mut store).is_err());
+            assert!(!root.join("preview").exists());
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let bad = root.path().join("loop");
+        std::os::unix::fs::symlink(&bad, &bad).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace_config::iced_tests::invalid_iced_root_is_reported_without_panicking",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("HOME", home)
+            .env("GITTERM_V6_CONFIG_DIR", bad)
+            .env("GITTERM_GPUI_CONFIG_DIR", root.path().join("preview"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn settings_missing_or_invalid_use_iced_defaults_without_writing() {
@@ -663,7 +706,7 @@ mod iced_tests {
         const CHILD: &str = "GITTERM_PSRC_FIXTURE_CHILD";
         if let Some(preview) = std::env::var_os(CHILD) {
             let mut store = WorkspaceStore::new(Path::new(&preview));
-            let model = load_iced_workspaces(&mut store);
+            let model = load_iced_workspaces(&mut store).unwrap();
             assert_eq!(model.workspaces.len(), 2);
             assert_eq!(
                 store.iced.as_ref().unwrap().workspaces[1].name,

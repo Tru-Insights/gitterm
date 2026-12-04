@@ -182,17 +182,26 @@ impl LivePrs {
                     .spawn(async move { worker.refresh() })
                     .await;
                 if let Err(error) = result {
-                    this.snapshot.lock().unwrap().error = Some(error);
+                    eprintln!("[pr-watch] refresh: {error}");
+                    if let Ok(mut snapshot) =
+                        crate::lock(&this.snapshot, "Publish PR refresh error")
+                    {
+                        snapshot.error = Some(error);
+                    }
                 }
                 if this.read(|after| after != &before) {
                     cx.update(|cx| cx.refresh_windows());
                 }
-                let branches_pending = !this.branches_pending.lock().unwrap().is_empty();
+                let branches_pending =
+                    crate::lock(&this.branches_pending, "Read pending PR branches")
+                        .is_ok_and(|pending| !pending.is_empty());
                 let delay = if branches_pending || this.read(|snapshot| snapshot.poll_due()) {
                     // Iced publishes one lookup and starts the next at its 200ms tick.
                     Duration::from_millis(200)
                 } else {
-                    this.focused.lock().unwrap().delay(Instant::now())
+                    crate::lock(&this.focused, "Read focused PR schedule")
+                        .map(|focused| focused.delay(Instant::now()))
+                        .unwrap_or(Duration::from_secs(5))
                 };
                 tokio::select! {
                     _ = cx.background_executor().timer(delay) => {},
@@ -203,13 +212,28 @@ impl LivePrs {
         .detach();
     }
     pub fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> R {
-        read(&self.snapshot.lock().unwrap())
+        match crate::lock(&self.snapshot, "Read PR snapshot") {
+            Ok(snapshot) => read(&snapshot),
+            Err(error) => read(&Snapshot {
+                error: Some(error),
+                ..Default::default()
+            }),
+        }
     }
     pub fn snapshot(&self) -> Snapshot {
-        let saved = self.snapshot.lock().unwrap();
+        self.try_snapshot().unwrap_or_else(|error| Snapshot {
+            error: Some(error),
+            ..Default::default()
+        })
+    }
+    fn try_snapshot(&self) -> Result<Snapshot, String> {
+        let saved = crate::lock(&self.snapshot, "Read PR snapshot")?;
         let mut snapshot = saved.clone();
-        apply_told(&mut snapshot.watch, &self.pending_told.lock().unwrap());
-        snapshot
+        apply_told(
+            &mut snapshot.watch,
+            &*crate::lock(&self.pending_told, "Read pending PR news")?,
+        );
+        Ok(snapshot)
     }
     pub(crate) fn refresh(&self) -> Result<(), String> {
         self.read_cache.scope(|| self.refresh_cached())
@@ -219,6 +243,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
+        drop(crate::lock(&self.snapshot, "Read PR snapshot")?);
         let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
         let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
@@ -240,7 +265,7 @@ impl LivePrs {
         #[cfg(test)]
         let home: Option<PathBuf> = None;
         let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
-        let mut snapshot = self.snapshot();
+        let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
@@ -257,7 +282,7 @@ impl LivePrs {
         }
         snapshot.links = links;
         snapshot.index = index;
-        for id in self.focused.lock().unwrap().take_due(Instant::now()) {
+        for id in crate::lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
             if let Some(pr) = snapshot.watch.prs.get_mut(&id)
                 && !pr.done()
             {
@@ -284,7 +309,7 @@ impl LivePrs {
         let next_branch = {
             // Keep requests outside the published snapshot: a completion while
             // gh is running must survive publication of that older snapshot.
-            let mut pending = self.branches_pending.lock().unwrap();
+            let mut pending = crate::lock(&self.branches_pending, "Access pending PR branches")?;
             pending.retain(|branch| branches.iter().any(|(_, b)| b == branch));
             if !self.branches_started.swap(true, Ordering::SeqCst) || explicit_refresh {
                 for (_, branch) in &branches {
@@ -468,10 +493,10 @@ impl LivePrs {
             }
         }
         snapshot.error = result.as_ref().err().cloned();
-        let mut published = self.snapshot.lock().unwrap();
+        let mut published = crate::lock(&self.snapshot, "Access PR snapshot")?;
         *published = snapshot;
         if result.is_ok() {
-            self.pending_told.lock().unwrap().retain(|(pr, key)| {
+            crate::lock(&self.pending_told, "Access pending PR news")?.retain(|(pr, key)| {
                 !published
                     .watch
                     .prs
@@ -513,7 +538,7 @@ impl LivePrs {
         let result = guard.execute(confirm, github);
         // An action success or failure requests the next read, like Iced.
         // Read the whole saved document even if startup's first poll failed.
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         if let Some(pr) = snapshot.watch.prs.get_mut(&confirm.key.id()) {
             pr.checked_at = None;
@@ -532,7 +557,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
         // Flush any earlier failed poll save before changing a local field.
         if snapshot.watch_dirty {
             snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
@@ -562,12 +587,17 @@ impl LivePrs {
         &self,
         branch: &gitterm_core::work::pr_discovery::TaskBranch,
     ) {
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let Ok(mut snapshot) = crate::lock(&self.snapshot, "Access PR snapshot") else {
+            return;
+        };
         if let Some((stamp, _)) = snapshot.branch_reads.get_mut(branch) {
             stamp.clear();
         }
         drop(snapshot);
-        let mut pending = self.branches_pending.lock().unwrap();
+        let Ok(mut pending) = crate::lock(&self.branches_pending, "Access pending PR branches")
+        else {
+            return;
+        };
         pending.retain(|queued| queued != branch);
         pending.push_front(branch.clone());
         self.wake.notify_one();
@@ -576,14 +606,17 @@ impl LivePrs {
         self.wake.notify_one();
     }
     pub(crate) fn row_opened(&self, id: String, now: Instant) {
-        self.focused.lock().unwrap().request([id].into(), now);
+        let Ok(mut focused) = crate::lock(&self.focused, "Request focused PR refresh") else {
+            return;
+        };
+        focused.request([id].into(), now);
         self.wake();
     }
     pub fn window_focused(&self, now: Instant) {
-        self.focused
-            .lock()
-            .unwrap()
-            .request(self.read(|s| s.open_prs.clone()), now);
+        let Ok(mut focused) = crate::lock(&self.focused, "Request focused PR refresh") else {
+            return;
+        };
+        focused.request(self.read(|s| s.open_prs.clone()), now);
         self.wake();
     }
     pub fn request_worker_scan(&self, cx: &App) {
@@ -641,7 +674,9 @@ impl LivePrs {
                     .or_insert_with(|| chat.clone());
             }
         }
-        let mut scans = self.worker_scans.lock().unwrap();
+        let Ok(mut scans) = crate::lock(&self.worker_scans, "Scan worker PRs") else {
+            return false;
+        };
         if self.stopped.load(Ordering::SeqCst) {
             return false;
         }
@@ -701,7 +736,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         for (pr, news) in items {
             if let Some(item) = snapshot
@@ -714,7 +749,7 @@ impl LivePrs {
             }
         }
         snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
-        let mut pending = self.pending_told.lock().unwrap();
+        let mut pending = crate::lock(&self.pending_told, "Access pending PR news")?;
         for item in items {
             pending.remove(item);
         }
@@ -746,7 +781,7 @@ impl LivePrs {
         let bytes =
             serde_json::to_vec_pretty(&facts).map_err(|e| format!("Encode PR facts: {e}"))?;
         merge_plan::write_atomically(&path, &bytes)?;
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
         let root = chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
         let found = snapshot.found.entry(root).or_default();
         for pr in prs {
@@ -763,7 +798,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
-        let mut snapshot = self.snapshot.lock().unwrap();
+        let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         if gitterm_core::work::pr_actions::take_unseen_comments(&mut snapshot.watch, key) {
             snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
@@ -793,8 +828,10 @@ impl LivePrs {
             .user_ops
             .lock()
             .map_err(|_| anyhow::anyhow!("PR watch lock poisoned"))?;
-        let mut snapshot = self.snapshot.lock().unwrap();
-        let pending = self.pending_told.lock().unwrap();
+        let mut snapshot =
+            crate::lock(&self.snapshot, "Access PR snapshot").map_err(anyhow::Error::msg)?;
+        let pending = crate::lock(&self.pending_told, "Access pending PR news")
+            .map_err(anyhow::Error::msg)?;
         if !pending.is_empty() {
             snapshot
                 .reload_watch(&prs::WatchFile::path_in(&self.root))
@@ -1050,10 +1087,11 @@ impl crate::Shell {
             );
             let receipt = chat.update(cx, |chat, cx| chat.submit_prompt(tell.prompt, cx));
             if receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
-                live.pending_told
-                    .lock()
-                    .unwrap()
-                    .extend(tell.items.iter().cloned());
+                let Ok(mut pending) = crate::lock(&live.pending_told, "Queue told PR news") else {
+                    continue;
+                };
+                pending.extend(tell.items.iter().cloned());
+                drop(pending);
                 let live = live.clone();
                 cx.background_executor()
                     .spawn(async move {
@@ -2050,4 +2088,25 @@ pub(crate) fn run_refresh_churn(
     let iced = count() + 1; // OnceLock gh --version ran only in the first path.
     eprintln!("churn 3min gh GPUI={gpui} Iced={iced}");
     (gpui, iced)
+}
+
+#[test]
+fn poisoned_pr_snapshot_reports_error_and_stops_refresh() {
+    let (_root, live, _) = tests::fixture();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = live.snapshot.lock().unwrap();
+        panic!("fixture interrupted publication");
+    }));
+    assert!(live.read(|snapshot| snapshot.error.is_some()));
+    assert!(
+        live.try_snapshot()
+            .err()
+            .unwrap()
+            .contains("Read PR snapshot")
+    );
+    assert!(live.refresh().unwrap_err().contains("Read PR snapshot"));
+    live.request_task_branch(&gitterm_core::work::pr_discovery::TaskBranch {
+        repo: "owner/repo".into(),
+        branch: "fixture".into(),
+    });
 }

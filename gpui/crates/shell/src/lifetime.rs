@@ -20,11 +20,15 @@ impl Barrier {
         label: &'static str,
         drain: impl FnOnce() -> Result<()> + Send + 'static,
     ) {
-        self.0.lock().unwrap().push((label, Box::new(drain)));
+        if let Ok(mut drains) = crate::lock(&self.0, "Register shutdown phase") {
+            drains.push((label, Box::new(drain)));
+        }
     }
     fn finish_with_timeout(&self, timeout: Duration) -> Result<()> {
         let mut errors = Vec::new();
-        let drains = std::mem::take(&mut *self.0.lock().unwrap());
+        let drains = std::mem::take(
+            &mut *crate::lock(&self.0, "Drain shutdown phases").map_err(anyhow::Error::msg)?,
+        );
         for (label, drain) in drains {
             let started = std::time::Instant::now();
             let (send, receive) = std::sync::mpsc::sync_channel(1);

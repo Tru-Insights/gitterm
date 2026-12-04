@@ -48,7 +48,10 @@ impl LiveWork {
             .filter(|_| settings.work_notes.auto_commit && !isolated)
             .map(|home| work_notes::NotesWriter::authorize(home.join("Work"), true).map(Arc::new))
             .transpose()
-            .expect("absolute home/Work notes writer");
+            .unwrap_or_else(|error| {
+                eprintln!("[work-notes] authorize notes writer: {error}");
+                None
+            });
         if settings.work_notes.auto_commit && isolated {
             eprintln!(
                 "[work-notes] isolated config dir: {} is not committed",
@@ -82,12 +85,16 @@ impl LiveWork {
         }
         cx.spawn(async move |cx| {
             loop {
-                let before = this.notes.lock().unwrap().note().map(str::to_owned);
+                let before = crate::lock(&this.notes, "Read Work notes status")
+                    .ok()
+                    .and_then(|notes| notes.note().map(str::to_owned));
                 let worker = this.clone();
                 cx.background_executor()
                     .spawn(async move { worker.poll_notes() })
                     .await;
-                let after = this.notes.lock().unwrap().note().map(str::to_owned);
+                let after = crate::lock(&this.notes, "Read Work notes status")
+                    .ok()
+                    .and_then(|notes| notes.note().map(str::to_owned));
                 if after != before {
                     cx.update(|cx| cx.refresh_windows());
                 }
@@ -121,10 +128,14 @@ impl LiveWork {
         self.poll_notes_with_clock(Instant::now);
     }
     fn poll_notes_with_clock(&self, clock: impl Fn() -> Instant) {
-        let _serial = self.notes_serial.lock().unwrap();
+        let Ok(_serial) = crate::lock(&self.notes_serial, "Poll Work notes") else {
+            return;
+        };
         while !self.stopped.load(Ordering::SeqCst) {
             let next = {
-                let mut notes = self.notes.lock().unwrap();
+                let Ok(mut notes) = crate::lock(&self.notes, "Schedule Work notes") else {
+                    return;
+                };
                 notes
                     .next_job(clock())
                     .map(|job| (notes.root().to_owned(), job))
@@ -133,13 +144,23 @@ impl LiveWork {
                 break;
             };
             let periodic = matches!(job, work_notes::Job::Probe | work_notes::Job::Status);
-            let _writing = (!periodic).then(|| self.notes_writing.lock().unwrap());
+            let _writing = if periodic {
+                None
+            } else {
+                let Ok(writing) = crate::lock(&self.notes_writing, "Write Work notes") else {
+                    return;
+                };
+                Some(writing)
+            };
             let result = work_notes::run(&root, job, self.writer.as_deref());
-            self.notes.lock().unwrap().finish(result, clock());
+            let Ok(mut notes) = crate::lock(&self.notes, "Complete Work notes") else {
+                return;
+            };
+            notes.finish(result, clock());
         }
     }
     pub fn notes_note(&self, dir: &Path, is_work: bool) -> Option<String> {
-        let notes = self.notes.lock().unwrap();
+        let notes = crate::lock(&self.notes, "Read Work notes status").ok()?;
         notes
             .note()
             .filter(|_| is_work && notes.covers(dir))
@@ -150,7 +171,9 @@ impl LiveWork {
         workspace: &gitterm_core::workspace_config::WorkspaceConfig,
         claims: bool,
     ) {
-        let mut notes = self.notes.lock().unwrap();
+        let Ok(mut notes) = crate::lock(&self.notes, "Park Work notes") else {
+            return;
+        };
         if (!workspace.chats.is_empty() || claims)
             && local(workspace)
             && notes.covers(Path::new(&workspace.dir))
@@ -160,10 +183,9 @@ impl LiveWork {
         }
     }
     pub fn queue_focus(&self, folder: PathBuf, focus: Focus) {
-        self.focus_pending
-            .lock()
-            .unwrap()
-            .push_back((folder, focus));
+        if let Ok(mut pending) = crate::lock(&self.focus_pending, "Queue Work focus") {
+            pending.push_back((folder, focus));
+        }
     }
     pub fn flush_focus(&self) -> Result<(), String> {
         let _serial = self
@@ -171,11 +193,14 @@ impl LiveWork {
             .lock()
             .map_err(|_| "focus writes lock poisoned")?;
         loop {
-            let Some((folder, focus)) = self.focus_pending.lock().unwrap().front().cloned() else {
+            let Some((folder, focus)) = crate::lock(&self.focus_pending, "Flush Work focus")?
+                .front()
+                .cloned()
+            else {
                 return Ok(());
             };
             save_focus(&self.root, &folder, &focus)?;
-            self.focus_pending.lock().unwrap().pop_front();
+            crate::lock(&self.focus_pending, "Flush Work focus")?.pop_front();
         }
     }
     pub fn poll_issues(&self, keys: Vec<String>) -> Result<(), String> {

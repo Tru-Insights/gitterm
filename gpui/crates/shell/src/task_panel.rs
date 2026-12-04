@@ -2936,7 +2936,9 @@ fn create_form(
         .and_then(|branch| {
             suggested_task_worktree_path(
                 &form.repository_path,
-                &crate::workspace_config::iced_config_dir().join("worktrees"),
+                &crate::workspace_config::iced_config_dir()
+                    .ok()?
+                    .join("worktrees"),
                 branch,
             )
         })

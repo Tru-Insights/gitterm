@@ -135,35 +135,49 @@ impl Writer {
         let worker = core.clone();
         let completion = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let finished = completion.clone();
-        std::thread::spawn(move || {
-            while let Ok(command) = receiver.recv() {
-                match command {
-                    SaveCommand::Replace(path, bytes, reply) => {
-                        let result = worker.replace_layout(&path, &bytes).map_err(|error| {
-                            std::io::Error::new(
-                                error.kind(),
-                                format!("save {}: {error}", path.display()),
-                            )
-                        });
-                        // Quit may drain while UI completion tasks cannot run.
-                        if let Err(error) = &result {
-                            eprintln!("{error}");
+        let started = std::thread::Builder::new()
+            .name("gpui-preview-writer".into())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        SaveCommand::Replace(path, bytes, reply) => {
+                            let result = worker.replace_layout(&path, &bytes).map_err(|error| {
+                                std::io::Error::new(
+                                    error.kind(),
+                                    format!("save {}: {error}", path.display()),
+                                )
+                            });
+                            // Quit may drain while UI completion tasks cannot run.
+                            if let Err(error) = &result {
+                                eprintln!("{error}");
+                            }
+                            let _ = reply.send(result);
                         }
-                        let _ = reply.send(result);
-                    }
-                    SaveCommand::Close(reply) => {
-                        let result = worker.close();
-                        *finished.0.lock().unwrap() =
-                            Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
-                        let _ = reply.send(result);
-                        finished.1.notify_all();
-                        return;
+                        SaveCommand::Close(reply) => {
+                            let result = worker.close();
+                            match finished.0.lock() {
+                                Ok(mut done) => {
+                                    *done = Some(
+                                        result.as_ref().map(|_| ()).map_err(ToString::to_string),
+                                    )
+                                }
+                                Err(error) => eprintln!("Complete GPUI preview writer: {error}"),
+                            }
+                            let _ = reply.send(result);
+                            finished.1.notify_all();
+                            return;
+                        }
                     }
                 }
-            }
-            *finished.0.lock().unwrap() = Some(worker.close().map_err(|error| error.to_string()));
-            finished.1.notify_all();
-        });
+                match finished.0.lock() {
+                    Ok(mut done) => *done = Some(worker.close().map_err(|error| error.to_string())),
+                    Err(error) => eprintln!("Complete GPUI preview writer: {error}"),
+                }
+                finished.1.notify_all();
+            });
+        if let Err(error) = started {
+            eprintln!("Start GPUI preview writer: {error}");
+        }
         Self {
             core,
             sender: std::sync::Mutex::new(Some(sender)),
@@ -200,11 +214,17 @@ impl Writer {
             .completion
             .1
             .wait_timeout_while(
-                self.completion.0.lock().unwrap(),
+                self.completion.0.lock().map_err(|error| {
+                    eprintln!("Drain GPUI preview writer: {error}");
+                    anyhow::anyhow!("Drain GPUI preview writer: {error}")
+                })?,
                 crate::lifetime::DRAIN_TIMEOUT,
                 |done| done.is_none(),
             )
-            .unwrap();
+            .map_err(|error| {
+                eprintln!("Wait for GPUI preview writer: {error}");
+                anyhow::anyhow!("Wait for GPUI preview writer: {error}")
+            })?;
         done.as_ref()
             .context("shutdown phase preview-writer: timeout")?
             .clone()
