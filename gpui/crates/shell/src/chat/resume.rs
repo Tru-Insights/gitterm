@@ -501,7 +501,7 @@ impl ChatPane {
         // is selected, rather than scanning every restored pane on quit.
         if self.remote.is_none() {
             self.controller.chat_facts.request_catch_up();
-            self.flush_chat_facts(true, cx);
+            self.flush_chat_facts(true, None, cx);
         }
         // Launch-setting events belong after admission; they are not live output.
         if let Some(launch) = &self.deferred_live {
@@ -774,7 +774,7 @@ mod tests {
         cx.run_until_parked();
         pane.update(cx, |pane, cx| {
             assert!(!pane.controller.chat_facts.has_pending());
-            assert!(pane.chat_facts_job(true, cx).is_none());
+            assert!(pane.chat_facts_job(true, None, cx).is_none());
             pane.quit_runtime(cx);
         });
         shutdown.drain().unwrap();

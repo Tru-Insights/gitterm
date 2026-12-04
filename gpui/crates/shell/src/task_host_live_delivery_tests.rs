@@ -300,11 +300,24 @@ fn live_delivery_busy_closed_and_restart_preserve_undelivered_results(cx: &mut T
 }
 
 #[gpui::test]
-fn live_delivery_restores_background_parent_without_selecting_it(cx: &mut TestAppContext) {
+fn live_delivery_restores_unstarted_background_parent_without_selecting_it(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("live_delivery_restores_background_parent_without_selecting_it") {
+    if child("live_delivery_restores_unstarted_background_parent_without_selecting_it") {
         return;
     }
+    deliver_to_restored_unstarted_parent(false, cx);
+}
+
+#[gpui::test]
+fn live_card_send_launches_restored_unstarted_parent(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("live_card_send_launches_restored_unstarted_parent") {
+        return;
+    }
+    deliver_to_restored_unstarted_parent(true, cx);
+}
+
+fn deliver_to_restored_unstarted_parent(manual: bool, cx: &mut TestAppContext) {
     let mut d = LiveDelivery::new(cx);
     d.result("background-restart", cx);
     // Persist two open chats, with a different chat selected in another workspace.
@@ -343,13 +356,37 @@ fn live_delivery_restores_background_parent_without_selecting_it(cx: &mut TestAp
     let pane = shell.read_with(cx, |shell, cx| {
         shell.owner.read(cx).chats.get(&d.parent).cloned()
     }).expect("restored background parent must be registered before any selection");
-    // Exercise the actual chat send path, with only a synthetic provider process.
+    // Leave the restored pane unstarted. Delivery must launch it while the
+    // task host is leased, then acknowledge only the accepted prompt.
     let program = super::delivery_tests::fake_claude(d.fixture.iced.parent().unwrap());
-    pane.update_in(cx, |pane, window, cx| {
-        pane.start_fake_runtime(d.fixture.roots.clone(), &program, window, cx)
-    }).unwrap();
-    d.owner.update(cx, |owner, _| owner.submit_hook = None);
-    wait_until(cx, |cx| pane.read_with(cx, |pane, _| pane.runtime_ready()));
+    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/claude");
+    std::fs::copy(program, bin).unwrap();
+    assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
+    let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
+    let chats = vec![pane.read_with(cx, |pane, _| gitterm_core::task_host::DeliveryChat {
+        tab_id: tab,
+        session_uid: pane.target().session_uid,
+        chat_session_id: pane.chat_session_id(),
+        remote: false,
+        streaming: true,
+    })];
+    d.owner.update(cx, |owner, _| {
+        owner.submit_hook = None;
+        if !manual {
+            // The result is held until the restored chat can accept a prompt.
+            let effects = owner.host_mut().flush_delivery(&chats, tab, true);
+            assert!(!effects.iter().any(|effect| matches!(effect, DeliveryEffect::Submit(_))));
+            assert!(owner.host().delivery_held(tab, "background-restart"));
+        }
+    });
+    if manual {
+        d.owner.update(cx, |owner, cx| owner.card_action(tab, CardAction::SendDelegation {
+            id: "background-restart".into(), finding_ids: vec![],
+        }, cx));
+    } else {
+        d.tick(cx);
+    }
+    assert!(d.record("background-restart", cx).is_delivered());
     for _ in 0..3 {
         d.tick(cx);
     }

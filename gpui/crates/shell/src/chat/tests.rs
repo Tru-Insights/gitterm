@@ -1952,3 +1952,43 @@ fn message_ids_are_fresh_uuids_even_for_the_same_chat_after_a_restart() {
         assert!(uuid::Uuid::parse_str(id).is_ok(), "{id} is not a UUID");
     }
 }
+
+#[gpui::test]
+fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let (dir, preview) = fixture();
+    let owner = start_host(cx, dir.path(), &preview);
+    let services = gitterm_core::preview::service::ServiceContext::production(
+        &dir.path().join("live"),
+        "facts-test",
+    )
+    .unwrap();
+    let saved = SavedChat {
+        uid: "facts-caller".into(),
+        cwd: dir.path().into(),
+        provider: preview.provider(),
+        session_id: Some("facts-chat".into()),
+        records: vec![],
+    };
+    let (pane, _) = cx.add_window_view(|window, cx| {
+        let mut pane = ChatPane::history(RuntimeShutdown::new(), saved, window, cx);
+        pane.controller.live = true;
+        pane.live_tab = Some(resume::LiveTab {
+            services,
+            workspace_name: "Facts".into(),
+            workspace_dir: dir.path().display().to_string(),
+            location: None,
+            tab: resume::tab(dir.path(), "facts-caller".into(), Some("facts-chat".into())),
+        });
+        pane.controller.chat_facts.request_catch_up();
+        pane
+    });
+    owner.update(cx, |owner, cx| {
+        pane.update(cx, |pane, cx| {
+            // This capture also runs synchronously after a delivery prompt.
+            assert!(pane.chat_facts_job(true, Some(owner), cx).is_some());
+        });
+    });
+}
