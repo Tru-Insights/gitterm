@@ -4551,18 +4551,24 @@ fn rapid_workspace_switch_refresh_descriptors(cx: &mut gpui::TestAppContext) {
     let report = format!(
         "rapid-switch: 50 workspaces, 100 selections, in-flight={in_flight}, completed={completed}, fd cold={cold}, warmed={before}, during={during}, drained={after}, stopped={stopped}\n"
     );
-    std::fs::write("/private/tmp/tru274-refresh-fixed.txt", &report).unwrap();
     eprintln!("{report}");
     assert_eq!(in_flight, 1, "one executing refresh across all workspaces");
     assert_eq!(completed, 50, "all workspaces still refresh");
-    assert_eq!(during, before, "switching must not allocate more executors");
-    assert_eq!(
-        after, before,
-        "drained descriptors return to the warmed baseline"
+    // Other tests share this process's descriptor table when the suite runs
+    // in parallel, so compare with a margin. Before the fix, this stress
+    // added about 200 descriptors (one runtime per in-flight refresh).
+    const NOISE: usize = 40;
+    assert!(
+        during <= before + NOISE,
+        "switching must not allocate more executors: {before} -> {during}"
     );
-    assert_eq!(
-        stopped, cold,
-        "the shared executor releases its descriptors on teardown"
+    assert!(
+        after <= before + NOISE,
+        "drained descriptors return near the warmed baseline: {before} -> {after}"
+    );
+    assert!(
+        stopped <= cold + NOISE,
+        "the shared executor releases its descriptors on teardown: {cold} -> {stopped}"
     );
 }
 
