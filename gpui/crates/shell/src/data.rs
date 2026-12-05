@@ -1622,6 +1622,15 @@ impl SessionContext {
     }
 }
 
+fn is_tool_input_delta(event: &gitterm_core::chat::types::HarnessEvent) -> bool {
+    use gitterm_core::chat::types::HarnessEvent;
+    match event {
+        HarnessEvent::ItemInputDelta { .. } => true,
+        HarnessEvent::SubagentEvent { event, .. } => is_tool_input_delta(event),
+        _ => false,
+    }
+}
+
 impl crate::WorkspaceOwner {
     /// Tool inputs use the same streamed-input tracker and worktree decision
     /// policy as Iced. Git discovery runs off the UI thread.
@@ -1648,7 +1657,13 @@ impl crate::WorkspaceOwner {
         let home: Option<std::path::PathBuf> = None;
         #[cfg(not(test))]
         let home = dirs::home_dir();
-        for event in events.iter().skip(tab.observed_events) {
+        // State::record merges consecutive input deltas into the final row.
+        // Consume that row only once a later row makes it immutable; advancing
+        // by length while it is still growing loses every subsequent fragment.
+        let mutable_tail = matches!(events.last(),
+            Some(gitterm_core::chat::state::AgentEvent::Harness(event)) if is_tool_input_delta(event));
+        let ready = events.len() - usize::from(mutable_tail);
+        for event in events.iter().take(ready).skip(tab.observed_events) {
             if let gitterm_core::chat::state::AgentEvent::Harness(event) = event {
                 let candidates = tab.follow.tracker.observe(event, home.as_deref());
                 if !candidates.is_empty() {
@@ -1656,7 +1671,7 @@ impl crate::WorkspaceOwner {
                 }
             }
         }
-        tab.observed_events = events.len();
+        tab.observed_events = ready;
         if tab.follow_pending.is_empty() || tab.follow_listing {
             return;
         }
@@ -1753,6 +1768,116 @@ mod tab_context_tests {
     };
     use gpui::{AppContext, TestAppContext};
     use std::time::{Duration, Instant};
+
+    #[gpui::test]
+    fn streamed_tool_inputs_survive_conversation_merging(cx: &mut TestAppContext) {
+        use gitterm_core::{
+            chat::state::{Intent, State},
+            chat_facts::runtime::LiveFacts,
+            harness::claude_parser::{ClaudeFrameParser, ParsedFrame},
+            work::pr_created::CreatedPrs,
+        };
+
+        let _app = crate::test_app::Cleanup::new(cx);
+        let fixtures = [
+            include_str!(
+                "../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+            ),
+            include_str!("../../../../tests/fixtures/claude/turn_pr_create_assistant_early.jsonl"),
+        ];
+        // An observer can run between every fragment or after a whole batch.
+        for fixture in fixtures {
+            for batch in [1, 3, usize::MAX] {
+                for nested in [false, true] {
+                    let mut model = crate::workspace_status::WorkspaceStatus::default();
+                    let workspace = model.add("/repos/api".into(), Instant::now());
+                    let session = SessionId(41);
+                    model.session_contexts.insert(
+                        session,
+                        SessionContext {
+                            cwd: "/repos/api".into(),
+                            terminal_dir: None,
+                            repo: "/repos/api".into(),
+                            task_root: None,
+                            task_context: false,
+                            panel_repo: None,
+                            follow: Default::default(),
+                            observed_events: 0,
+                            // Keep candidates in the queue; this test needs no git discovery.
+                            follow_listing: true,
+                            follow_pending: Vec::new(),
+                        },
+                    );
+                    let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, None, cx));
+                    let mut parser = ClaudeFrameParser::new();
+                    let mut state = State::default();
+                    let mut live = LiveFacts::default();
+                    let mut prs = CreatedPrs::default();
+                    let mut created = Vec::new();
+                    let mut count = 0;
+                    for line in fixture.lines() {
+                        for frame in parser.parse_line(line) {
+                            let ParsedFrame::Event(mut event) = frame else {
+                                continue;
+                            };
+                            if nested {
+                                event = HarnessEvent::SubagentEvent {
+                                    parent_tool_use_id: "placeholder-agent".into(),
+                                    event: Box::new(event),
+                                };
+                            }
+                            live.observe(&event, None);
+                            created.extend(prs.observe(&event));
+                            state.reduce(Intent::Record {
+                                event: AgentEvent::Harness(event),
+                                now_ms: None,
+                            });
+                            count += 1;
+                            if count % batch == 0 {
+                                owner.update(cx, |owner, cx| {
+                                    owner.observe_session_worktree_events(
+                                        workspace,
+                                        session,
+                                        &state.conversation,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    owner.update(cx, |owner, cx| {
+                        owner.observe_session_worktree_events(
+                            workspace,
+                            session,
+                            &state.conversation,
+                            cx,
+                        );
+                        // Re-observation must not duplicate a completed call.
+                        owner.observe_session_worktree_events(
+                            workspace,
+                            session,
+                            &state.conversation,
+                            cx,
+                        );
+                    });
+                    assert_eq!(
+                        created.iter().map(|pr| pr.key().id()).collect::<Vec<_>>(),
+                        ["fake/repo#1"]
+                    );
+                    assert_eq!(live.take_due(Instant::now(), true).unwrap().prs.len(), 1);
+                    owner.read_with(cx, |owner, _| {
+                        assert_eq!(
+                            owner.model.session_contexts[&session].follow_pending,
+                            vec![vec![std::path::PathBuf::from(
+                                "/repos/api-worktrees/feature"
+                            )]],
+                            "batch={batch}, nested={nested}"
+                        );
+                    });
+                }
+            }
+        }
+    }
 
     #[gpui::test]
     fn tab_context_gap5_tools_follow_worktree_and_toggle_preserves_working_directory(

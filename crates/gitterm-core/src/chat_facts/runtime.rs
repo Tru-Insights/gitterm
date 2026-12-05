@@ -299,6 +299,10 @@ impl RawFacts {
                     || !read_only.contains(&id)
             });
         }
+        self.append_created_prs(facts)
+    }
+
+    fn append_created_prs(&self, facts: &mut ChatFacts) -> Vec<PrRef> {
         let mut added = Vec::new();
         for pr in &self.prs {
             let id = pr.key().id();
@@ -315,6 +319,20 @@ impl RawFacts {
             }
         }
         added
+    }
+
+    /// An old rule gets one additive upgrade. Incomplete scans remain due;
+    /// normal reconciliation retains its existing removal rules after upgrade.
+    fn catch_up_created_prs(&self, facts: &mut ChatFacts) -> Vec<PrRef> {
+        if facts.created_prs_version < CREATED_PRS_VERSION {
+            let added = self.append_created_prs(facts);
+            if !self.scan_incomplete {
+                facts.created_prs_version = CREATED_PRS_VERSION;
+            }
+            added
+        } else {
+            self.reconcile_prs(facts)
+        }
     }
 
     /// Resolves every touch against git and folds the result into `facts`.
@@ -978,7 +996,7 @@ fn catch_up_from_transcript(
     };
     let mut facts = existing.unwrap_or_default();
     recompute_issue_keys(&mut facts, path, &raw, resolver)?;
-    let added = raw.reconcile_prs(&mut facts);
+    let added = raw.catch_up_created_prs(&mut facts);
     if !stale || raw.scan_incomplete {
         if added.is_empty() {
             return Ok((facts, added));
@@ -1113,8 +1131,13 @@ pub fn catch_up_workspace_prs(
             };
         let previous = facts.prs.clone();
         let confirmed = facts.live_created_prs.len();
-        let added = scan.reconcile_prs(&mut facts).len();
-        if recomputed || facts.prs != previous || facts.live_created_prs.len() != confirmed {
+        let old_version = facts.created_prs_version;
+        let added = scan.catch_up_created_prs(&mut facts).len();
+        if recomputed
+            || facts.created_prs_version != old_version
+            || facts.prs != previous
+            || facts.live_created_prs.len() != confirmed
+        {
             // PRs and legacy issue keys were recorded, so the file must not look as current
             // as a full scan: keep its old time (a new file gets the epoch),
             // and a later catch-up or backfill still absorbs the rest.
@@ -2096,6 +2119,7 @@ pub fn backfill_claude(
             facts.backfilled
                 && facts.documents_backfilled
                 && facts.issue_keys_version >= ISSUE_KEYS_VERSION
+                && facts.created_prs_version >= CREATED_PRS_VERSION
                 && !stale
         }) {
             report.already += 1;
@@ -2125,7 +2149,7 @@ pub fn backfill_claude(
             report.failed += 1;
             continue;
         }
-        raw.reconcile_prs(&mut facts);
+        raw.catch_up_created_prs(&mut facts);
         let complete = !raw.scan_incomplete;
         if complete {
             let mut scan = ChatFacts::default();
@@ -2491,6 +2515,7 @@ branch refs/heads/tracey/tru-12-thing
         let mut expected = old;
         expected["issue_keys"] = json!(facts.issue_keys);
         expected["issue_keys_version"] = json!(ISSUE_KEYS_VERSION);
+        expected["created_prs_version"] = json!(CREATED_PRS_VERSION);
         assert_eq!(
             serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
             expected
@@ -3607,6 +3632,8 @@ branch refs/heads/tracey/tru-12-thing
             ("cat <<'EOF'\ngh pr create\nEOF", false),
             ("cat <<EOF\ngh pr create\nEOF", false),
             (r#"bash -c 'echo "gh pr create"'"#, false),
+            ("bash -lc 'gh pr create --repo acme/api --title example'", true),
+            ("cat > /tmp/example-pr.sh <<'EOF'\ngh pr create --repo fake/repo\nEOF\nbash /tmp/example-pr.sh", true),
             ("git push && gh pr create --fill", true),
             ("gh pr create --title 'A title' --body 'Details'", true),
             ("cd /tmp; /usr/local/bin/gh pr create --fill", true),
@@ -3691,6 +3718,105 @@ branch refs/heads/tracey/tru-12-thing
                 "transcript: {command}"
             );
         }
+    }
+
+    #[test]
+    fn claude_pr_create_assistant_before_stop() {
+        check_claude_pr_create_order(false, false);
+    }
+
+    #[test]
+    fn claude_pr_create_assistant_after_stop() {
+        check_claude_pr_create_order(true, false);
+    }
+
+    #[test]
+    fn claude_pr_create_assistant_after_first_partial() {
+        check_claude_pr_create_order(false, true);
+    }
+
+    fn check_claude_pr_create_order(after_stop: bool, early: bool) {
+        use crate::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        // Keep every fragment: assistant ordering alone must not affect
+        // collection. The fixture uses only placeholder paths and URLs.
+        let fixture = if early {
+            include_str!("../../../../tests/fixtures/claude/turn_pr_create_assistant_early.jsonl")
+        } else {
+            include_str!(
+                "../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+            )
+        };
+        let mut lines: Vec<Value> = fixture
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if after_stop {
+            let assistant =
+                lines.remove(lines.iter().position(|v| v["type"] == "assistant").unwrap());
+            let stop = lines
+                .iter()
+                .position(|v| v["event"]["type"] == "content_block_stop")
+                .unwrap();
+            lines.insert(stop + 1, assistant);
+        }
+        let mut parser = ClaudeFrameParser::default();
+        let mut live = LiveFacts::default();
+        let mut follow = ToolInputTracker::default();
+        let mut paths = Vec::new();
+        for line in lines {
+            for frame in parser.parse_line(&line.to_string()) {
+                if let ParsedFrame::Event(event) = frame {
+                    live.observe(&event, None);
+                    paths.extend(follow.observe(&event, None));
+                }
+            }
+        }
+        assert_eq!(
+            live.pending.live_created_prs,
+            vec!["fake/repo#1"],
+            "after_stop={after_stop}, early={early}"
+        );
+        assert_eq!(live.pending.prs.len(), 1);
+        assert_eq!(paths, vec![PathBuf::from("/repos/api-worktrees/feature")]);
+    }
+
+    #[test]
+    fn claude_pr_create_ignores_interleaved_subagent_stream_indexes() {
+        use crate::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        let fixture = include_str!(
+            "../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+        );
+        let mut parser = ClaudeFrameParser::new();
+        let mut live = LiveFacts::default();
+        let mut follow = ToolInputTracker::default();
+        let mut paths = Vec::new();
+        for line in fixture.lines() {
+            // The child's message_start and index 0 must never touch the
+            // parent's current tool mapping, including after its first delta.
+            for child in [
+                json!({"type":"message_start"}),
+                json!({"type":"content_block_start", "index":0, "content_block":{
+                    "type":"tool_use", "id":"placeholder-child", "name":"Bash", "input":{}
+                }}),
+                json!({"type":"content_block_delta", "index":0, "delta":{
+                    "type":"input_json_delta", "partial_json":"child fragment"
+                }}),
+            ] {
+                assert!(parser.parse_line(&json!({
+                    "type":"stream_event", "parent_tool_use_id":"placeholder-agent", "event":child
+                }).to_string()).is_empty());
+            }
+            for frame in parser.parse_line(line) {
+                if let ParsedFrame::Event(event) = frame {
+                    live.observe(&event, None);
+                    paths.extend(follow.observe(&event, None));
+                }
+            }
+        }
+        assert_eq!(live.pending.live_created_prs, ["fake/repo#1"]);
+        assert_eq!(paths, [PathBuf::from("/repos/api-worktrees/feature")]);
     }
 
     #[test]
@@ -4152,6 +4278,126 @@ branch refs/heads/tracey/tru-12-thing
     }
 
     #[test]
+    fn script_pr_rule_upgrade_is_additive_and_backfills_once_even_when_current() {
+        for mode in ["chat", "workspace", "backfill"] {
+            let temp = tempfile::tempdir().unwrap();
+            let transcript = temp.path().join("placeholder.jsonl");
+            let lines = [
+                pr_result_lines("read", "grep create example.rs", 9),
+                pr_result_lines("wrapped", "bash -lc 'gh pr create --repo acme/api'", 42),
+                pr_result_lines("script", "cat > /tmp/example-pr.sh <<'EOF'\ngh pr create --repo acme/api\nEOF\nbash /tmp/example-pr.sh", 43),
+                pr_result_lines("duplicate", "bash -ec 'gh pr create --repo acme/api'", 42),
+            ];
+            std::fs::write(&transcript, lines.join("\n")).unwrap();
+            set_mtime(&transcript, SystemTime::UNIX_EPOCH);
+            let dir = temp.path().join("facts");
+            let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
+            let mut known = ChatFacts {
+                issue_keys_version: ISSUE_KEYS_VERSION,
+                backfilled: true,
+                documents_backfilled: true,
+                ..ChatFacts::default()
+            };
+            for number in [10, 9] {
+                known.add_pr(
+                    merge_plan::pr_urls_in(&format!("https://github.com/acme/api/pull/{number}"))
+                        .remove(0),
+                );
+            }
+            known.live_created_prs.push("acme/api#10".into());
+            write_facts(&path, &known).unwrap();
+            let target = BackfillTarget {
+                id: "placeholder".into(),
+                path: transcript.clone(),
+                mtime: SystemTime::UNIX_EPOCH,
+            };
+            match mode {
+                "chat" => {
+                    let added = flush_live(
+                        &dir,
+                        ChatBackend::Claude,
+                        "placeholder",
+                        RawFacts::default(),
+                        vec![],
+                        Some(&transcript),
+                        FactPaths::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        added.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+                        [42, 43]
+                    );
+                }
+                "workspace" => {
+                    let mut chat = entry("placeholder", "Example");
+                    chat.path = transcript.clone();
+                    assert_eq!(
+                        catch_up_workspace_prs(
+                            &[chat],
+                            &HashSet::from(["placeholder".into()]),
+                            &HashSet::new(),
+                            &dir,
+                            None
+                        ),
+                        2
+                    );
+                }
+                _ => {
+                    let report = backfill_claude(
+                        vec![target.clone()],
+                        &dir,
+                        &HashSet::new(),
+                        &[],
+                        10,
+                        FactPaths::default(),
+                    );
+                    assert_eq!(report.scanned, 1);
+                }
+            }
+            let upgraded = load_facts(&path).unwrap().unwrap();
+            assert_eq!(
+                upgraded.prs.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+                [10, 9, 42, 43],
+                "{mode}"
+            );
+            assert_eq!(
+                upgraded.live_created_prs,
+                ["acme/api#10", "acme/api#42", "acme/api#43"],
+                "{mode}"
+            );
+            assert_eq!(upgraded.created_prs_version, CREATED_PRS_VERSION);
+            // Re-open from disk as a later process would; the saved version, not
+            // an in-memory timestamp, prevents this migration from repeating.
+            let bytes = std::fs::read(&path).unwrap();
+            let report = backfill_claude(
+                vec![target],
+                &dir,
+                &HashSet::new(),
+                &[],
+                10,
+                FactPaths::default(),
+            );
+            assert_eq!(report.already, 1, "{mode}");
+            assert_eq!(report.scanned, 0, "{mode}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn incomplete_pr_rule_upgrade_remains_due() {
+        let mut facts = ChatFacts::default();
+        let raw = RawFacts {
+            scan_incomplete: true,
+            prs: merge_plan::pr_urls_in("https://github.com/fake/repo/pull/1"),
+            ..RawFacts::default()
+        };
+        assert_eq!(raw.catch_up_created_prs(&mut facts).len(), 1);
+        assert_eq!(facts.created_prs_version, 0);
+        assert!(raw.catch_up_created_prs(&mut facts).is_empty());
+        assert_eq!(facts.created_prs_version, 0);
+    }
+
+    #[test]
     fn workspace_chats_get_missed_prs_from_their_transcripts() {
         // TRU-238: a chat the workspace owns, not open in a tab, whose facts
         // lack a PR its transcript created, gets it; a hosted chat and a chat
@@ -4489,7 +4735,10 @@ branch refs/heads/tracey/tru-12-thing
             .unwrap();
             let dir = temp.path().join("facts");
             let path = facts_path(&dir, ChatBackend::Claude, "session").unwrap();
-            let mut known = ChatFacts::default();
+            let mut known = ChatFacts {
+                created_prs_version: CREATED_PRS_VERSION,
+                ..ChatFacts::default()
+            };
             for number in [41, 42, 43, 45, 46, 47, 48, 49] {
                 known.add_pr(
                     merge_plan::pr_urls_in(&format!("https://github.com/acme/api/pull/{number}"))
@@ -4566,7 +4815,10 @@ branch refs/heads/tracey/tru-12-thing
                 .join("\n"),
         )
         .unwrap();
-        let mut known = ChatFacts::default();
+        let mut known = ChatFacts {
+            created_prs_version: CREATED_PRS_VERSION,
+            ..ChatFacts::default()
+        };
         known.add_issue_key("DEMO-42");
         known.prs = merge_plan::pr_urls_in(output);
         let path = facts_path(temp.path(), ChatBackend::Claude, "session").unwrap();

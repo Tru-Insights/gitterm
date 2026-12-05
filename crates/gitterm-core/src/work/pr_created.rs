@@ -1,4 +1,4 @@
-//! Iced's literal PR-create recognition, shared without changing its scanner.
+//! Literal PR-create recognition shared by both frontends and transcript scans.
 use crate::chat::{tool_input::ToolInputTracker, types::HarnessEvent};
 use crate::merge_plan::{self, PrRef};
 use std::collections::HashMap;
@@ -16,26 +16,54 @@ pub fn created_prs(command: &str, output: &str) -> Vec<PrRef> {
 /// Whether the shell actually invokes `gh pr create`, including chains,
 /// environment assignments, executable paths and command substitutions.
 /// Quoting preserves literal executable tokens; quoted phrases, comments and
-/// heredoc bodies are not separate command words.
+/// heredoc bodies are commands only when written to a script run in this input.
 pub fn is_gh_pr_create(command: &str) -> bool {
-    pr_create_command_kind(command) == Some(true)
+    pr_create_command_kind(command, 0) == Some(true)
 }
 
 /// Unknown wrapper options cannot establish a literal create invocation.
-fn pr_create_command_kind(command: &str) -> Option<bool> {
+fn pr_create_command_kind(command: &str, depth: usize) -> Option<bool> {
+    if depth >= 8 {
+        return None;
+    }
     let commands = ShellScanner(command.chars().peekable(), 0, false).commands(false)?;
     let mut unknown = false;
-    for command in &commands {
-        match shell_command_creates_pr(command) {
+    for (index, command) in commands.iter().enumerate() {
+        match shell_command_creates_pr(command, depth) {
             Some(true) => return Some(true),
             None => unknown = true,
             Some(false) => {}
+        }
+        if let Some(target) = script_target(command) {
+            let mut previous = command;
+            for later in &commands[index + 1..] {
+                if runs_script(later, previous, target) {
+                    if let Some(body) = command.heredoc_body.as_deref() {
+                        match pr_create_command_kind(body, depth + 1) {
+                            Some(true) => return Some(true),
+                            None => unknown = true,
+                            Some(false) => {}
+                        }
+                    }
+                    break;
+                }
+                // A replacement write invalidates the earlier script's contents.
+                if later
+                    .stdout_target
+                    .as_deref()
+                    .is_some_and(|file| same_script(target, file))
+                    || script_target(later).is_some_and(|file| same_script(target, file))
+                {
+                    break;
+                }
+                previous = later;
+            }
         }
     }
     (!unknown).then_some(false)
 }
 
-fn shell_command_creates_pr(command: &ShellCommand) -> Option<bool> {
+fn shell_command_creates_pr(command: &ShellCommand, depth: usize) -> Option<bool> {
     let words = &command.words;
     let mut at = 0;
     let mut env_assignments = false;
@@ -44,7 +72,9 @@ fn shell_command_creates_pr(command: &ShellCommand) -> Option<bool> {
             at += 1;
             continue;
         }
-        if command.quoted[at] && word.rsplit('/').next() != Some("gh") {
+        if command.quoted[at]
+            && !matches!(word.rsplit('/').next(), Some("gh" | "bash" | "sh" | "zsh"))
+        {
             return Some(false);
         }
         if matches!(
@@ -63,6 +93,26 @@ fn shell_command_creates_pr(command: &ShellCommand) -> Option<bool> {
                     && !command.quoted[at]
                     && !command.quoted[at + 1],
             );
+        }
+        if matches!(executable, "bash" | "sh" | "zsh") {
+            while let Some(option) = words.get(at).filter(|word| word.starts_with('-')) {
+                at += 1;
+                if option == "--" {
+                    break;
+                }
+                // Long options can take arguments; don't guess which word is the script.
+                if option.starts_with("--")
+                    || !option[1..]
+                        .chars()
+                        .all(|ch| "abcefhiklmnprstuvxBCEHPT".contains(ch))
+                {
+                    return None;
+                }
+                if option.contains('c') {
+                    return pr_create_command_kind(words.get(at)?, depth + 1);
+                }
+            }
+            return Some(false);
         }
         if !matches!(
             executable,
@@ -106,6 +156,46 @@ fn shell_command_creates_pr(command: &ShellCommand) -> Option<bool> {
     Some(false)
 }
 
+/// Only literal file names can link a write to a later invocation.
+fn same_script(left: &str, right: &str) -> bool {
+    !left.is_empty()
+        && !left.contains(['$', '\0', '`'])
+        && left.trim_start_matches("./") == right.trim_start_matches("./")
+}
+
+fn script_target(command: &ShellCommand) -> Option<&str> {
+    command.heredoc_body.as_ref()?;
+    match command.words.first()?.rsplit('/').next()? {
+        "cat" if command.words.len() == 1 => command.stdout_target.as_deref(),
+        "tee" if command.words.len() == 2 && !command.words[1].starts_with('-') => {
+            Some(&command.words[1])
+        }
+        _ => None,
+    }
+}
+
+fn runs_script(command: &ShellCommand, previous: &ShellCommand, target: &str) -> bool {
+    let Some(executable) = command.words.first() else {
+        return false;
+    };
+    match executable.rsplit('/').next().unwrap_or(executable) {
+        "bash" | "sh" | "zsh" | "source" | "." => command
+            .words
+            .get(1)
+            .is_some_and(|file| same_script(target, file)),
+        _ => {
+            same_script(target, executable)
+                && previous.separator == "&&"
+                && previous.words.first().map(String::as_str) == Some("chmod")
+                && previous.words.get(1).map(String::as_str) == Some("+x")
+                && previous
+                    .words
+                    .get(2)
+                    .is_some_and(|file| same_script(target, file))
+        }
+    }
+}
+
 pub fn shell_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
@@ -124,6 +214,8 @@ pub struct ShellCommand {
     pub quoted: Vec<bool>,
     pub assignments: Vec<bool>,
     pub stdout_redirected: bool,
+    stdout_target: Option<String>,
+    heredoc_body: Option<String>,
 }
 
 #[derive(Default)]
@@ -155,7 +247,7 @@ impl ShellScanner<'_> {
         let mut commands = Vec::new();
         let mut current = ShellCommand::default();
         let mut children = Vec::new();
-        let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
+        let mut heredocs: Vec<(String, bool, bool, usize, bool)> = Vec::new();
         while let Some(&ch) = self.0.peek() {
             match ch {
                 ch if ch.is_whitespace() && ch != '\n' => {
@@ -173,14 +265,19 @@ impl ShellScanner<'_> {
                     self.0.next();
                     current.separator = ch.to_string();
                     finish_shell_command(&mut commands, &mut current, &mut children);
-                    for (delimiter, strip_tabs, quoted) in heredocs.drain(..) {
-                        self.heredoc(&delimiter, strip_tabs, quoted)?;
+                    for (delimiter, strip_tabs, quoted, owner, stdin) in heredocs.drain(..) {
+                        let body = self.heredoc(&delimiter, strip_tabs, quoted)?;
+                        if stdin {
+                            if let Some(command) = commands.get_mut(owner) {
+                                command.heredoc_body = Some(body);
+                            }
+                        }
                     }
                 }
                 ';' | '&' | '|' => {
                     self.0.next();
                     if ch == '&' && self.0.peek() == Some(&'>') {
-                        self.redirect(&mut current, &mut heredocs, Some(1))?;
+                        self.redirect(&mut current, &mut heredocs, Some(1), commands.len())?;
                     } else {
                         if current.words.is_empty() {
                             self.2 = true;
@@ -207,7 +304,7 @@ impl ShellScanner<'_> {
                     self.1 -= 1;
                     return Some(commands);
                 }
-                '<' | '>' => self.redirect(&mut current, &mut heredocs, None)?,
+                '<' | '>' => self.redirect(&mut current, &mut heredocs, None, commands.len())?,
                 _ => {
                     let word = self.word(true)?;
                     if !word.quoted
@@ -215,7 +312,12 @@ impl ShellScanner<'_> {
                         && word.text.bytes().all(|byte| byte.is_ascii_digit())
                         && matches!(self.0.peek(), Some('<' | '>'))
                     {
-                        self.redirect(&mut current, &mut heredocs, Some(word.text.parse().ok()?))?;
+                        self.redirect(
+                            &mut current,
+                            &mut heredocs,
+                            Some(word.text.parse().ok()?),
+                            commands.len(),
+                        )?;
                     } else {
                         children.extend(word.commands);
                         current.nested = nested;
@@ -294,8 +396,9 @@ impl ShellScanner<'_> {
     fn redirect(
         &mut self,
         current: &mut ShellCommand,
-        heredocs: &mut Vec<(String, bool, bool)>,
+        heredocs: &mut Vec<(String, bool, bool, usize, bool)>,
         fd: Option<u32>,
+        owner: usize,
     ) -> Option<()> {
         self.2 = true;
         let operator = self.0.next()?;
@@ -327,14 +430,22 @@ impl ShellScanner<'_> {
         }
         if operator == '>' && fd.unwrap_or(1) == 1 {
             current.stdout_redirected = true;
+            current.stdout_target = Some(target.text.clone());
         }
         if heredoc {
-            heredocs.push((target.text, strip_tabs, target.quoted));
+            heredocs.push((
+                target.text,
+                strip_tabs,
+                target.quoted,
+                owner,
+                fd.unwrap_or(0) == 0,
+            ));
         }
         Some(())
     }
 
-    fn heredoc(&mut self, delimiter: &str, strip_tabs: bool, quoted: bool) -> Option<()> {
+    fn heredoc(&mut self, delimiter: &str, strip_tabs: bool, quoted: bool) -> Option<String> {
+        let mut body = String::new();
         loop {
             let mut line = String::new();
             loop {
@@ -358,8 +469,14 @@ impl ShellScanner<'_> {
                 &line
             }) == delimiter
             {
-                return Some(());
+                return Some(body);
             }
+            body.push_str(if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            });
+            body.push('\n');
             self.0.peek()?;
         }
     }
@@ -426,6 +543,89 @@ impl CreatedPrs {
 mod tests {
     use super::*;
     use crate::chat::types::ItemKind;
+    #[test]
+    fn shell_c_scripts_reuse_literal_rules_with_bounded_recursion() {
+        let body = r#"export GH_TOKEN=$(gh auth token --user placeholder)
+gh pr create --repo acme/api --base develop --head example --title "Example" --body "Details
+with escaped \`backticks\`.""#;
+        for shell in ["bash", "sh", "zsh", "/bin/bash"] {
+            for flag in ["-c", "-lc", "-ec", "-euc"] {
+                let command = format!("{shell} {flag} '{body}'");
+                assert!(is_gh_pr_create(&command), "{command}");
+                assert_eq!(
+                    created_prs(&command, "https://github.com/acme/api/pull/42").len(),
+                    1
+                );
+            }
+        }
+        assert!(is_gh_pr_create(
+            r#"bash -c 'sh -ec "gh pr create --repo fake/repo"'"#
+        ));
+        for command in [
+            "bash -c 'echo gh pr create'",
+            "bash -c 'command -v gh pr create'",
+            "bash -c '# gh pr create'",
+            r#"bash -c 'echo "gh pr create"'"#,
+            "bash --help 'gh pr create'",
+        ] {
+            assert!(!is_gh_pr_create(command), "{command}");
+        }
+        let mut nested = "gh pr create".to_string();
+        for _ in 0..10 {
+            nested = format!("bash -c {}", shell_quote(&nested));
+        }
+        assert!(!is_gh_pr_create(&nested));
+    }
+
+    fn shell_quote(script: &str) -> String {
+        format!("'{}'", script.replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn heredoc_script_requires_a_later_invocation_of_the_same_file() {
+        let body = r#"url=$(linear issue create --title example)
+cat > /tmp/example-body.md <<'BODY'
+Details with `backticks`.
+BODY
+gh pr create --repo fake/repo --title example --body-file /tmp/example-body.md"#;
+        for writer in [
+            "cat > /tmp/example-pr.sh <<'EOF'",
+            "cat <<'EOF' > /tmp/example-pr.sh",
+            "tee /tmp/example-pr.sh <<EOF",
+        ] {
+            for runner in [
+                "bash /tmp/example-pr.sh",
+                "sh /tmp/example-pr.sh",
+                "zsh /tmp/example-pr.sh",
+                "source /tmp/example-pr.sh",
+                ". /tmp/example-pr.sh",
+                "chmod +x /tmp/example-pr.sh && /tmp/example-pr.sh",
+            ] {
+                let command = format!("{writer}\n{body}\nEOF\n{runner}");
+                assert!(is_gh_pr_create(&command), "{command}");
+            }
+            for runner in [
+                "",
+                "cat /tmp/example-pr.sh",
+                "bash /tmp/other.sh",
+                "echo bash /tmp/example-pr.sh",
+            ] {
+                let command = format!("{writer}\n{body}\nEOF\n{runner}");
+                assert!(!is_gh_pr_create(&command), "{command}");
+            }
+        }
+        assert!(is_gh_pr_create("cat > example-pr.sh <<'EOF'\ngh pr create --repo acme/api\nEOF\nchmod +x example-pr.sh && ./example-pr.sh"));
+        for command in [
+            "bash /tmp/example-pr.sh; cat > /tmp/example-pr.sh <<'EOF'\ngh pr create\nEOF",
+            "cat <<'EOF'\ngh pr create\nEOF\nbash /tmp/example-pr.sh",
+            "cat > /tmp/example-pr.sh <<'EOF'\necho gh pr create\nEOF\nbash /tmp/example-pr.sh",
+            "cat > /tmp/example-pr.sh <<'EOF'\ngh pr create\nEOF\necho overwritten > /tmp/example-pr.sh\nbash /tmp/example-pr.sh",
+            "cat > /tmp/example-pr.sh 3<<'EOF'\ngh pr create\nEOF\nbash /tmp/example-pr.sh",
+        ] {
+            assert!(!is_gh_pr_create(command), "{command}");
+        }
+    }
+
     #[test]
     fn live_pr_create_observer_uses_iceds_literal_scanner() {
         for (command, creates) in [

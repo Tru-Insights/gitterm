@@ -52,6 +52,7 @@ mod h8_tests;
 mod h9_tests;
 #[cfg(test)]
 mod hookup_tests;
+mod key_trace;
 #[path = "../../../src/launch.rs"]
 pub mod launch;
 mod layout;
@@ -4478,6 +4479,18 @@ impl Shell {
         });
         focused_main.or_else(|| self.active_main_terminal(cx))
     }
+    /// Where keyboard focus is, for the TB key trace.
+    fn focus_kind(&self, window: &Window, cx: &App) -> &'static str {
+        if self.focused_chat(window, cx).is_some() {
+            "chat"
+        } else if self.focused_terminal(window, cx).is_some() {
+            "terminal"
+        } else if window.focused(cx).is_some() {
+            "other"
+        } else {
+            "none"
+        }
+    }
     fn focused_chat(&self, window: &Window, cx: &App) -> Option<gpui::EntityId> {
         self.workspaces
             .iter()
@@ -4711,6 +4724,10 @@ impl Shell {
             .track_focus(&self.focus)
             .key_context(menu_context.as_str())
             .capture_key_down(cx.listener(Self::guard_app_shortcut))
+            // TB diagnostic: a key that reaches here was not consumed below.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                key_trace::trace("bubble", &event.keystroke, this.focus_kind(window, cx), "");
+            }))
             // Iced's key handler closes a modal on Escape before any page-local
             // Escape (the composer's slash menu, an input, find or review).
             .capture_action(cx.listener(Self::modal_escape::<gpui_component::input::Escape>))
@@ -5491,7 +5508,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let focus = self.focus_kind(window, cx);
+        key_trace::trace("capture", &event.keystroke, focus, "");
         if self.browser.evidence_open {
+            key_trace::trace("stopped", &event.keystroke, focus, "by=browser-evidence");
             if event.keystroke.key == "escape" {
                 self.close_browser_evidence(window, cx);
             }
@@ -5501,6 +5521,7 @@ impl Shell {
         // A terminal can hold focus behind these (its focus is set in code,
         // or the sheet's field lost it); no key may reach its PTY.
         if self.pty_blocked(cx) && self.focused_terminal(window, cx).is_some() {
+            key_trace::trace("stopped", &event.keystroke, focus, "by=pty-blocked");
             // Iced's key handler closes the surface on Escape wherever focus
             // is; only the PTY write is dropped.
             if event.keystroke.key == "escape" {
@@ -5573,6 +5594,7 @@ impl Shell {
                         || stroke.key == "escape")
             });
         if reserved {
+            key_trace::trace("stopped", &event.keystroke, focus, "by=reserved-chord");
             // Unimplemented actions stay unavailable for native menu validation,
             // but their reserved chords must never fall through to a PTY.
             cx.stop_propagation();
