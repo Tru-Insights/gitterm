@@ -215,7 +215,8 @@ impl Projection {
                     },
                     title,
                     detail: detail.or_else(|| row.tooltip.clone()),
-                    folded: row.collapsible(),
+                    // GPUI shows thinking open (italic text); only tool work folds.
+                    folded: row.collapsible() && kind != RowKind::Thinking,
                 })
             })
             .collect();
@@ -690,6 +691,12 @@ mod tests {
             let rows = projection.snapshot().rows;
             assert_eq!(rows[0].side, RowSide::Agent, "{kind:?}");
             assert_eq!(rows[0].sender, None);
+            if matches!(
+                kind,
+                CoreRowKind::Thinking | CoreRowKind::Legacy(LegacyBlock::Thinking)
+            ) {
+                assert!(!rows[0].folded, "thinking stays open, as in GPUI");
+            }
         }
         projection.model.rows[0].kind = CoreRowKind::Worker;
         projection.model.rows[0].title = "Core tests".into();
