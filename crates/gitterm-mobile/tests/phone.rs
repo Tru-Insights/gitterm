@@ -146,6 +146,11 @@ async fn pair_list_history_live_prompt_and_answer() {
     assert!(initial.can_reply);
     assert!(initial.rows.iter().any(|r| r.markdown == "Hello fixture"));
     assert!(initial.rows.iter().any(|r| r.kind == RowKind::Subagent));
+    assert!(initial
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Subagent)
+        .all(|r| r.side == RowSide::Agent && r.sender.is_none()));
     fx.frames
         .send(event(1, json!({"type":"text_delta","data":" live"})))
         .unwrap();

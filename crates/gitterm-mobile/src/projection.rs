@@ -4,7 +4,7 @@ use gitterm_core::chat::{
     transcript_model::{
         cards::permission_salient,
         intents::{Question, QuestionSequence},
-        model::{ChatModel, LegacyBlock, RowKind as CoreRowKind},
+        model::{ChatModel, LegacyBlock, Row, RowKind as CoreRowKind},
     },
     types::{AgentSessionState, RuntimeDecision, RuntimeRequestKind},
 };
@@ -152,9 +152,12 @@ impl Projection {
                     CoreRowKind::Worker | CoreRowKind::Delegation => RowKind::Subagent,
                     _ => RowKind::Notice,
                 };
+                let (side, sender) = row_origin(row);
                 RowView {
                     id: row.id,
                     kind,
+                    side,
+                    sender,
                     markdown: row.body.clone(),
                     title: (!row.title.is_empty()).then(|| row.title.clone()),
                     detail: row
@@ -209,6 +212,30 @@ impl Projection {
         }
     }
 }
+// Core already distinguishes owner prompts, GitTerm deliveries and worker cards.
+fn row_origin(row: &Row) -> (RowSide, Option<String>) {
+    if row.delivery.is_some() {
+        return (RowSide::Incoming, Some("GitTerm delivery".into()));
+    }
+    match row.kind {
+        CoreRowKind::User => (RowSide::Incoming, None),
+        CoreRowKind::Worker | CoreRowKind::Delegation => {
+            let sender = if let Some(card) = &row.delegation {
+                if card.is_worker() {
+                    format!("Worker · {}", card.target())
+                } else {
+                    card.header()
+                }
+            } else if row.title.is_empty() {
+                "Worker".into()
+            } else {
+                format!("Worker · {}", row.title)
+            };
+            (RowSide::Incoming, Some(sender))
+        }
+        _ => (RowSide::Agent, None),
+    }
+}
 fn decode(value: &Value) -> Result<AgentEvent> {
     if value["kind"] == "harness" {
         let event = serde_json::from_value(value["event"].clone())
@@ -216,7 +243,10 @@ fn decode(value: &Value) -> Result<AgentEvent> {
         validate_questions(&event)?;
         Ok(AgentEvent::Harness(event))
     } else if value["type"] == "user_prompt" && value["text"].is_string()
-        || value["kind"] == "subagent_started_at"
+        || matches!(
+            value["kind"].as_str(),
+            Some("subagent_started_at" | "delegation" | "delegation_anchor")
+        )
     {
         Ok(AgentEvent::Other(value.clone()))
     } else {
@@ -249,4 +279,101 @@ fn validate_questions(event: &gitterm_core::chat::types::HarnessEvent) -> Result
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitterm_core::chat::{state::AgentEvent, types::HarnessEvent};
+
+    #[test]
+    fn owner_and_relayed_owner_prompts_are_incoming_without_sender() {
+        for event in [
+            AgentEvent::user_prompt("Owner prompt"),
+            AgentEvent::relayed_prompt(Some("phone-1"), "Owner prompt", 0, false),
+            AgentEvent::Harness(HarnessEvent::UserMessageEcho {
+                id: None,
+                text: "Owner prompt".into(),
+                image_count: 0,
+                delivery: None,
+            }),
+        ] {
+            let projection = Projection {
+                model: ChatModel::from_conversation(&[event]),
+                ..Default::default()
+            };
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].side, RowSide::Incoming);
+            assert_eq!(rows[0].sender, None);
+        }
+    }
+
+    #[test]
+    fn delivery_card_uses_core_detection_and_has_sender() {
+        let mut projection = Projection::default();
+        projection
+            .history(&json!([{"type":"user_prompt", "text":format!(
+                "{}\nWorker reports done\nReady\nFull record: delegation_get worker-1",
+                gitterm_core::chat::history::DELIVERY_SOURCE_LINE
+            )}]))
+            .unwrap();
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows[0].side, RowSide::Incoming);
+        assert_eq!(rows[0].sender.as_deref(), Some("GitTerm delivery"));
+        assert!(rows[0].markdown.contains("Ready"));
+    }
+
+    #[test]
+    fn worker_and_review_cards_are_incoming_with_core_labels() {
+        for (kind, sender) in [
+            ("implement", "Worker · Build bridge"),
+            ("review", "Codex review · test-model"),
+        ] {
+            let mut projection = Projection::default();
+            projection.history(&json!([{
+                "kind":"delegation", "delegation": {
+                    "delegation_id":"job-1", "kind":kind,
+                    "parent":{"session_uid":"parent","workspace":"sample","cwd":"/private/tmp/sample"},
+                    "child":{"runner":"codex_review","model":"test-model"},
+                    "brief":"Build bridge", "status":{"state":"completed"},
+                    "created_at":"2026-12-05T00:00:00Z", "updated_at":"2026-12-05T00:01:00Z"
+                }
+            }])).unwrap();
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].side, RowSide::Incoming);
+            assert_eq!(rows[0].sender.as_deref(), Some(sender));
+        }
+    }
+
+    #[test]
+    fn agent_rows_and_tool_subagents_stay_on_agent_side() {
+        let mut projection = Projection {
+            model: ChatModel::from_conversation(&[AgentEvent::user_prompt("seed")]),
+            ..Default::default()
+        };
+        for kind in [
+            CoreRowKind::Assistant,
+            CoreRowKind::Thinking,
+            CoreRowKind::Tool,
+            CoreRowKind::Status,
+            CoreRowKind::Warning,
+            CoreRowKind::Error,
+            CoreRowKind::Visual,
+            CoreRowKind::Legacy(LegacyBlock::Thinking),
+            CoreRowKind::Legacy(LegacyBlock::Tool),
+            CoreRowKind::Legacy(LegacyBlock::ToolResult),
+        ] {
+            projection.model.rows[0].kind = kind;
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows[0].side, RowSide::Agent, "{kind:?}");
+            assert_eq!(rows[0].sender, None);
+        }
+        projection.model.rows[0].kind = CoreRowKind::Worker;
+        projection.model.rows[0].title = "Core tests".into();
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows[0].side, RowSide::Incoming);
+        assert_eq!(rows[0].sender.as_deref(), Some("Worker · Core tests"));
+    }
 }

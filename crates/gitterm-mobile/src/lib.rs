@@ -93,10 +93,17 @@ pub enum RowKind {
     Subagent,
     Notice,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RowSide {
+    Incoming,
+    Agent,
+}
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RowView {
     pub id: u64,
     pub kind: RowKind,
+    pub side: RowSide,
+    pub sender: Option<String>,
     pub markdown: String,
     pub title: Option<String>,
     pub detail: Option<String>,

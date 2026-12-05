@@ -35,7 +35,8 @@ Swift async throws. `Client(address:token:)` is a throwing constructor.
   accepts free text (including joined multi-select labels). Deny dismisses a
   question. Requests clear on the server's resolution event, not HTTP acceptance.
 - Enums: `Scope(view, act, full)`, `ChatState(idle, working, needsYou, stopped)`,
-  `RowKind(user, assistant, thinking, tool, subagent, notice)`.
+  `RowKind(user, assistant, thinking, tool, subagent, notice)`,
+  `RowSide(incoming, agent)`.
 - `MobileError` distinguishes invalid input, connection/TLS failure, protocol
   errors, HTTP status errors, read-only/disconnected handles, and closed handles.
 
@@ -52,8 +53,8 @@ HTTP status), using UniFFI flat-error lowering.
 
 ## Core projection
 
-Wire harness wrappers decode to core `AgentEvent::Harness`; user prompts and
-subagent timing stay `AgentEvent::Other`. History runs through core state and
+Wire harness wrappers decode to core `AgentEvent::Harness`; user prompts,
+delegation cards/anchors and subagent timing stay `AgentEvent::Other`. History runs through core state and
 `ChatModel::from_conversation`. Live events use `State::reduce(Event)`,
 `State::reduce(Record)` and `ChatModel::apply_agent`, as the GPUI ingestion path
 does. Mobile maps rows; it never reconstructs tool calls, text blocks, request
@@ -68,6 +69,13 @@ resolution or turn state from raw deltas.
 | Error, Status, Warning | Notice |
 | Permission / Question | PromptView (core hides these transcript rows) |
 | Withdrawn | Omitted (core hidden row) |
+
+`side` is `Incoming` for owner/relayed owner prompts, GitTerm delivery cards,
+and worker/delegation rows; replies, thinking, tools (including nested tool
+subagents) and notices are `Agent`. `sender` is absent for owner prompts and
+agent output, `GitTerm delivery` for delivery cards, and a core-derived worker
+or delegation label otherwise. Core's relayed owner prompt type carries no
+agent identity; the bridge does not infer one from prompt text.
 
 `id` is the core row ID (stable during live append; history replacement can
 reassign IDs). `markdown` is core's row body, `title` its optional nonempty title,
