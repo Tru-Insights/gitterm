@@ -1,8 +1,9 @@
 use crate::*;
 use gitterm_core::chat::{
-    state::{AgentEvent, Intent, State},
+    state::{AgentEvent, Effect, Intent, State},
     transcript_model::{
         cards::permission_salient,
+        composer::{now_ms, ComposerState},
         intents::{Question, QuestionSequence},
         model::{ChatModel, LegacyBlock, Row, RowKind as CoreRowKind},
     },
@@ -12,6 +13,8 @@ use gitterm_core::chat::{
 #[derive(Default)]
 pub(crate) struct Projection {
     pub state: State,
+    /// GPUI's composer status ("Working 12s · ↓ 3868 tokens · $0.12 session").
+    pub composer: ComposerState,
     pub model: ChatModel,
     pub cursor: u64,
     pub connected: bool,
@@ -48,6 +51,10 @@ impl Projection {
         }
         self.state.reduce(Intent::HistoryLoaded(events));
         self.model = ChatModel::from_conversation(&self.state.conversation);
+        // As GPUI does for a replay: show the status, not a stale timer.
+        self.composer = ComposerState::default();
+        self.composer.project(&self.state, None);
+        self.composer.activity_replayed = true;
         Ok(())
     }
     pub fn event(&mut self, frame: &Value, fresh: bool) -> Result<()> {
@@ -67,7 +74,19 @@ impl Projection {
         if let AgentEvent::Harness(event) = &event {
             self.questions.observe(event);
         }
-        self.state.reduce(Intent::Event(event.clone()));
+        let effect = self.state.reduce(Intent::Event(event.clone()));
+        let effects = match &effect {
+            Effect::Event(effects) => Some(effects),
+            _ => None,
+        };
+        self.composer.project(&self.state, effects);
+        // As GPUI: a live turn start restarts the visible timer after a replay.
+        if matches!(
+            &event,
+            AgentEvent::Harness(gitterm_core::chat::types::HarnessEvent::TurnStarted { .. })
+        ) {
+            self.composer.activity_replayed = false;
+        }
         self.state.reduce(Intent::Record {
             event: event.clone(),
             now_ms: None,
@@ -77,6 +96,12 @@ impl Projection {
             self.cursor = seq;
         }
         Ok(())
+    }
+    /// GPUI's status line above the reply box, timed against now.
+    pub fn status_line(&self) -> Option<String> {
+        self.composer
+            .activity_visible()
+            .then(|| self.composer.status_at(now_ms()))
     }
     pub fn can_reply(&self) -> bool {
         self.connected
@@ -302,6 +327,7 @@ impl Projection {
             }
         }
         ChatSnapshot {
+            status: self.status_line(),
             rows,
             items,
             prompt,
@@ -667,6 +693,24 @@ mod tests {
             assert_eq!(rows[0].side, RowSide::Incoming);
             assert_eq!(rows[0].sender.as_deref(), Some(sender));
         }
+    }
+
+    #[test]
+    fn status_line_follows_gpui_composer() {
+        let mut projection = Projection::default();
+        projection.history(&serde_json::json!([])).unwrap();
+        assert_eq!(
+            projection.snapshot().status,
+            None,
+            "hidden until activity, as in GPUI"
+        );
+        projection.connected = true;
+        let started = serde_json::json!({"seq": 1, "redelivered": false, "event": {"kind": "harness",
+            "event": serde_json::to_value(gitterm_core::chat::types::HarnessEvent::TurnStarted {
+                session_id: Some("s1".into()), model: None }).unwrap()}});
+        projection.event(&started, false).unwrap();
+        let status = projection.snapshot().status.expect("visible while working");
+        assert!(!status.is_empty() && status != "Ready", "{status}");
     }
 
     #[test]

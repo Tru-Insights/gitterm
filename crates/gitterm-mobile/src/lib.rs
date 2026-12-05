@@ -145,6 +145,8 @@ pub struct PromptView {
 }
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ChatSnapshot {
+    /// GPUI's status line above the reply box; None while it hides it.
+    pub status: Option<String>,
     pub rows: Vec<RowView>,
     pub items: Vec<ChatItem>,
     pub prompt: Option<PromptView>,
@@ -494,6 +496,10 @@ impl ChatHandle {
                 json!({"request_id":request_id,"decision":decision}),
             )
             .await
+    }
+    /// The status line recomputed now, so the elapsed time ticks between events.
+    pub async fn status_line(&self) -> Option<String> {
+        self.projection.lock().await.status_line()
     }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
