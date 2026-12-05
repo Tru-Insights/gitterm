@@ -412,6 +412,28 @@ mod workspace_tests {
     }
 
     #[test]
+    fn gpui_phone_listing_fixture_projects_workspace_groups_and_chats() {
+        let value: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gpui/chats.json")).unwrap();
+        let groups = workspace_groups(transport::catalog_from_json(&value).unwrap(), "Agent");
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| (group.id.as_str(), group.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("1", "Product"), ("2", "Archive")]
+        );
+        assert_eq!(groups[0].open.len(), 1);
+        assert_eq!(groups[0].open[0].id, "fixture-chat");
+        assert_eq!(groups[0].open[0].title, "Running fixture");
+        assert_eq!(groups[0].open[0].repo, "product");
+        assert_eq!(groups[1].recent.len(), 1);
+        assert_eq!(groups[1].recent[0].id, "recent-session");
+        assert_eq!(groups[1].recent[0].title, "Recent fixture");
+        assert_eq!(groups[1].recent[0].state, ChatState::Stopped);
+    }
+
+    #[test]
     fn mini_without_workspace_fields_uses_the_paired_agent_name() {
         let groups = workspace_groups(
             catalog(include_str!("../tests/fixtures/chats/mini.json")),

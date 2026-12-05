@@ -1,0 +1,48 @@
+{
+  "protocol": 1,
+  "agent": "Fixture Mac",
+  "phone": {"id": "phone-fixture", "name": "Fixture phone", "scope": "full"},
+  "workspaces": [
+    {"id": 1, "name": "Product"},
+    {"id": 2, "name": "Archive"}
+  ],
+  "running": [
+    {
+      "chat_id": "fixture-chat",
+      "claude_session_id": "running-session",
+      "backend": "claude",
+      "title": "Running fixture",
+      "repo": "product",
+      "cwd": "/fixture/product",
+      "state": "idle",
+      "created_unix_secs": 0,
+      "last_activity_unix_secs": 0,
+      "attached_clients": 0,
+      "workspace": {"id": 1, "name": "Product"}
+    }
+  ],
+  "recent": [
+    {
+      "session_id": "running-session",
+      "backend": "claude",
+      "title": "Running fixture",
+      "cwd": "/fixture/product",
+      "repo": "product",
+      "branch": "main",
+      "mtime_unix_secs": 1700000123,
+      "running_chat_id": "fixture-chat",
+      "workspace": {"id": 1, "name": "Product"}
+    },
+    {
+      "session_id": "recent-session",
+      "backend": "claude",
+      "title": "Recent fixture",
+      "cwd": "/fixture/archive",
+      "repo": "archive",
+      "branch": "main",
+      "mtime_unix_secs": 1700000123,
+      "running_chat_id": null,
+      "workspace": {"id": 2, "name": "Archive"}
+    }
+  ]
+}
