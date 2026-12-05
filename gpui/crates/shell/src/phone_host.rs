@@ -58,7 +58,7 @@ impl Config {
     }
     fn save(&self, root: &Path) -> Result<(), String> {
         std::fs::create_dir_all(root).map_err(|e| format!("Create phone config directory: {e}"))?;
-        gitterm_core::atomic_file::write_atomically(
+        write_phone_file_atomically(
             &root.join(CONFIG_FILE),
             &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
         )
@@ -83,6 +83,44 @@ impl Config {
         addresses.first().copied().map(|ip| SocketAddr::from((ip, self.port)))
             .ok_or_else(|| "Phone access needs a Tailscale IPv4 address (100.64.0.0/10). Connect Tailscale, then retry.".into())
     }
+}
+
+#[cfg(unix)]
+fn write_phone_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no file name", path.display()))?;
+    let temporary = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        gitterm_core::atomic_file::replace_file_atomically(&temporary, path)
+    })();
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("cannot write {}: {error}", path.display())
+    })
+}
+
+#[cfg(not(unix))]
+fn write_phone_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    gitterm_core::atomic_file::write_atomically(path, bytes)
 }
 
 /// Read assigned interface addresses; never fall back to a wildcard or LAN listener.
@@ -496,14 +534,10 @@ impl Service {
         }
         self.status = "Starting phone access…".into();
         let generation = self.generation;
-        let root = self.root.clone();
         let config = self.config.clone();
-        let host = self.host.clone();
         let started = cx.background_executor().spawn(async move {
             let address = config.address(interface_addresses()?)?;
-            let phones = PhoneRegistry::load(&root)?;
-            let state = PhoneState::new("This Mac".into(), phones.clone(), host)?;
-            Ok::<_, String>((address, phones, state))
+            Ok::<_, String>(address)
         });
         cx.spawn(async move |service, cx| {
             let result = started.await;
@@ -517,7 +551,7 @@ impl Service {
     fn finish_start(
         &mut self,
         generation: u64,
-        result: Result<(SocketAddr, Arc<PhoneRegistry>, PhoneState), String>,
+        result: Result<SocketAddr, String>,
         cx: &mut Context<Self>,
     ) {
         if self.generation != generation || !self.config.enabled {
@@ -525,7 +559,9 @@ impl Service {
         }
         // Binding is quick and stays on the owner thread: a prepared start
         // cannot open a listener after the user has turned access off.
-        let result = result.and_then(|(address, phones, state)| {
+        let result = result.and_then(|address| {
+            let phones = PhoneRegistry::load(&self.root)?;
+            let state = PhoneState::new("This Mac".into(), phones.clone(), self.host.clone())?;
             let _entered = self.executor.enter();
             let server = gitterm_core::remote::phone::phone_http::spawn_owned(state, address)?;
             Ok((address, phones, server))
@@ -773,19 +809,66 @@ mod tests {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        let phones = PhoneRegistry::load(dir.path()).unwrap();
         service.update(cx, |service, cx| {
-            let state = PhoneState::new("Fixture".into(), phones, service.host.clone()).unwrap();
             service.generation = 1;
             service.config.enabled = false;
-            service.finish_start(
-                0,
-                Ok((address, PhoneRegistry::load(dir.path()).unwrap(), state)),
-                cx,
-            );
+            service.finish_start(0, Ok(address), cx);
             assert!(service.server_is_stopped());
         });
         assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[gpui::test]
+    fn revocation_during_startup_is_seen_by_the_server_registry(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| Service::install(dir.path().into(), cx).unwrap());
+        let service = cx.read_global::<PhoneAccess, _>(|phone, _| phone.0.clone());
+        let startup_registry = PhoneRegistry::load(dir.path()).unwrap();
+        let pairing = startup_registry
+            .create_pairing(
+                "fixture",
+                gitterm_core::remote::phone::phones::PhoneScope::Act,
+            )
+            .unwrap();
+        let paired = startup_registry.redeem(&pairing.code).unwrap();
+        assert!(startup_registry.authenticate(&paired.token).is_some());
+
+        // The background startup has loaded its registry, but the service has
+        // not installed it yet. Revocation loads and persists through the same
+        // on-disk registry that finish_start will read.
+        cx.update(|cx| service.read(cx).revoke(&paired.phone.id).unwrap());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        service.update(cx, |service, cx| {
+            service.generation = 1;
+            service.config.enabled = true;
+            service.finish_start(1, Ok(address), cx);
+            let phones = service.phones.as_ref().unwrap();
+            assert!(phones.authenticate(&paired.token).is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_config_atomic_writes_are_private_for_new_and_replaced_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let config = Config::default();
+        config.save(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Config {
+            enabled: true,
+            ..config
+        }
+        .save(dir.path())
+        .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     }
 
     #[test]

@@ -273,10 +273,35 @@ impl ChatPane {
                             .map(|suggestion| PermissionDecision::AllowAlways { suggestion })
                             .unwrap_or(PermissionDecision::Allow),
                     },
-                    RuntimeDecision::Deny { message } => ChatIntent::Permission {
-                        request_id,
-                        decision: PermissionDecision::Deny { reason: message },
-                    },
+                    RuntimeDecision::Deny { message } => {
+                        let is_question = self
+                            .controller
+                            .adapter
+                            .state()
+                            .conversation
+                            .iter()
+                            .rev()
+                            .find_map(|event| match event {
+                                AgentEvent::Harness(HarnessEvent::RuntimeRequest {
+                                    request_id: id,
+                                    kind,
+                                    ..
+                                }) if id == &request_id => Some(matches!(
+                                    kind,
+                                    gitterm_core::chat::types::RuntimeRequestKind::Question { .. }
+                                )),
+                                _ => None,
+                            })
+                            .ok_or("No pending request for that decision")?;
+                        if is_question {
+                            ChatIntent::DismissQuestion { request_id }
+                        } else {
+                            ChatIntent::Permission {
+                                request_id,
+                                decision: PermissionDecision::Deny { reason: message },
+                            }
+                        }
+                    }
                     RuntimeDecision::AnswerQuestion { mut answers } => {
                         let questions = self
                             .controller
@@ -636,17 +661,20 @@ mod tests {
                     chat.clone(),
                     HarnessCommand::Answer {
                         request_id: "question".into(),
-                        decision: RuntimeDecision::AnswerQuestion {
-                            answers: std::collections::BTreeMap::from([
-                                ("Alpha?".into(), "One".into()),
-                                ("Zeta?".into(), "Two".into())
-                            ]),
+                        decision: RuntimeDecision::Deny {
+                            message: "dismissed on phone".into(),
                         },
                     },
                     visual
                 ),
                 Ok(())
             );
+            wait(visual, || {
+                trace(&root).iter().any(|frame| {
+                    frame["type"] == "control_response"
+                        && frame["response"]["request_id"] == "question"
+                })
+            });
             wait(visual, || chat.awaits_answer("deny"));
             assert_eq!(
                 command(
