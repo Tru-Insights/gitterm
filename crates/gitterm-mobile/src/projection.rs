@@ -153,22 +153,49 @@ impl Projection {
                     _ => RowKind::Notice,
                 };
                 let (side, sender) = row_origin(row);
+                let tool = row.tool.as_ref();
+                let detail = tool.map(|tool| {
+                    let mut detail =
+                        gitterm_core::chat::transcript_model::model::tool_input_text(tool);
+                    if let Some(output) = &tool.output {
+                        if !detail.is_empty() {
+                            detail.push_str("\n\n");
+                        }
+                        detail.push_str(if tool.is_error { "Error\n" } else { "Result\n" });
+                        detail.push_str(output);
+                    }
+                    detail
+                });
+                let title = if let Some(tool) = tool {
+                    let summary = gitterm_core::chat::transcript_model::model::salient(
+                        &tool.name,
+                        &tool.input,
+                    )
+                    .and_then(|summary| summary.lines().next())
+                    .filter(|summary| !summary.is_empty());
+                    let title = if let Some(summary) = summary {
+                        let short = summary.chars().take(80).collect::<String>();
+                        format!("{} · {}", row.title, short)
+                    } else {
+                        row.title.clone()
+                    };
+                    Some(title)
+                } else {
+                    (!row.title.is_empty()).then(|| row.title.clone())
+                };
                 RowView {
                     id: row.id,
                     kind,
                     side,
                     sender,
-                    markdown: row.body.clone(),
-                    title: (!row.title.is_empty()).then(|| row.title.clone()),
-                    detail: row
-                        .tool
-                        .as_ref()
-                        .map(|tool| {
-                            gitterm_core::chat::transcript_model::model::tool_input_text(tool)
-                        })
-                        .or_else(|| row.tooltip.clone()),
-                    folded: row.collapsible()
-                        && row.tool.as_ref().is_none_or(|t| t.output.is_some()),
+                    markdown: if tool.is_some() {
+                        String::new()
+                    } else {
+                        row.body.clone()
+                    },
+                    title,
+                    detail: detail.or_else(|| row.tooltip.clone()),
+                    folded: row.collapsible(),
                 }
             })
             .collect();
@@ -284,7 +311,57 @@ fn validate_questions(event: &gitterm_core::chat::types::HarnessEvent) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitterm_core::chat::{state::AgentEvent, types::HarnessEvent};
+    use gitterm_core::chat::{
+        state::AgentEvent,
+        types::{HarnessEvent, ItemKind},
+    };
+
+    #[test]
+    fn running_and_completed_tool_rows_are_folded_with_raw_data_in_detail() {
+        let started = AgentEvent::Harness(HarnessEvent::ItemStarted {
+            id: "tool-1".into(),
+            kind: ItemKind::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command":"cargo test"}),
+            },
+        });
+        let running = Projection {
+            model: ChatModel::from_conversation(std::slice::from_ref(&started)),
+            ..Default::default()
+        }
+        .snapshot()
+        .rows
+        .remove(0);
+        assert!(running.folded);
+        assert!(running
+            .title
+            .as_deref()
+            .is_some_and(|title| { title.contains("Bash") && title.contains("cargo test") }));
+        assert!(!running.markdown.contains("cargo test"));
+        assert!(running
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("cargo test")));
+
+        let completed = AgentEvent::Harness(HarnessEvent::ItemCompleted {
+            id: "tool-1".into(),
+            output: "all tests passed".into(),
+            is_error: false,
+        });
+        let done = Projection {
+            model: ChatModel::from_conversation(&[started, completed]),
+            ..Default::default()
+        }
+        .snapshot()
+        .rows
+        .remove(0);
+        assert!(done.folded);
+        assert!(!done.markdown.contains("cargo test"));
+        assert!(!done.markdown.contains("all tests passed"));
+        let detail = done.detail.as_deref().unwrap();
+        assert!(detail.contains("cargo test"));
+        assert!(detail.contains("all tests passed"));
+    }
 
     #[test]
     fn owner_and_relayed_owner_prompts_are_incoming_without_sender() {

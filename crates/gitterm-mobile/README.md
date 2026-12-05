@@ -78,10 +78,12 @@ or delegation label otherwise. Core's relayed owner prompt type carries no
 agent identity; the bridge does not infer one from prompt text.
 
 `id` is the core row ID (stable during live append; history replacement can
-reassign IDs). `markdown` is core's row body, `title` its optional nonempty title,
-`detail` core's tool-input text or tooltip. `folded` defaults collapsible thinking
-and completed work cards closed; running tools remain open. Swift can render
-this flag without deriving tool state. Visual rows retain core's textual body;
+reassign IDs). `markdown` is the non-tool row body, `title` its optional title,
+`detail` carries raw tool input and output (or a non-tool tooltip); tool
+`markdown` stays empty and its title carries the tool name and salient input
+summary. `folded` defaults every collapsible thinking and work row closed,
+including running tools. Swift can render this flag without deriving tool state.
+Visual rows retain core's textual body;
 the bridge does not execute embedded HTML. Images and richer desktop-only cards
 are outside this fixed mobile DTO.
 
