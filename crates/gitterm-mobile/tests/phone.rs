@@ -171,8 +171,10 @@ async fn pair_list_history_live_prompt_and_answer() {
         .unwrap();
     until(&mut rx, |s| s.prompt.is_none()).await;
     handle.send("Next turn".into()).await.unwrap();
-    assert_eq!(fx.actions.load(Ordering::SeqCst), 2);
+    handle.interrupt().await.unwrap();
+    assert_eq!(fx.actions.load(Ordering::SeqCst), 3);
     handle.close();
+    assert!(matches!(handle.interrupt().await, Err(MobileError::Closed)));
     assert!(matches!(
         handle.send("closed".into()).await,
         Err(MobileError::Closed)
@@ -188,6 +190,10 @@ async fn view_scope_and_stopped_history_are_read_only() {
     assert!(!snapshot.can_reply);
     assert!(matches!(
         handle.send("refused".into()).await,
+        Err(MobileError::ReadOnly)
+    ));
+    assert!(matches!(
+        handle.interrupt().await,
         Err(MobileError::ReadOnly)
     ));
     assert_eq!(fx.actions.load(Ordering::SeqCst), 0);

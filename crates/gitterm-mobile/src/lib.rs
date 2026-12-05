@@ -3,6 +3,8 @@
 mod apple_tls;
 mod projection;
 mod transport;
+mod voice;
+pub use voice::*;
 
 use futures_util::{SinkExt, StreamExt};
 use projection::Projection;
@@ -145,6 +147,8 @@ pub struct PromptView {
 }
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ChatSnapshot {
+    pub reply_speech: Option<SpeechView>,
+    pub prompt_speech: Option<String>,
     /// GPUI's status line above the reply box; None while it hides it.
     pub status: Option<String>,
     pub rows: Vec<RowView>,
@@ -497,6 +501,12 @@ impl ChatHandle {
         }
         self.transport
             .action(&self.id, "send", json!({"text":text}))
+            .await
+    }
+    pub async fn interrupt(&self) -> Result<()> {
+        self.writable().await?;
+        self.transport
+            .action(&self.id, "interrupt", json!({}))
             .await
     }
     pub async fn answer(&self, request_id: String, decision: Decision) -> Result<()> {
