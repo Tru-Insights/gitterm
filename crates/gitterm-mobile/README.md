@@ -20,6 +20,11 @@ Swift async throws. `Client(address:token:)` is a throwing constructor.
 - `Client.listChats() -> [ChatSummary]`: running chats plus recent stopped
   sessions, excluding recent entries already listed as running. A stopped
   entry's `id` is its session ID; running entries use the server chat ID.
+- `Client.listWorkspaces() -> [WorkspaceGroup]`: workspace groups in server
+  display order, including empty workspaces, followed by groups for unlisted
+  workspace IDs. Chats without workspace metadata are grouped under the agent
+  name; construct with `Client.withAgentName(address:token:agentName:)` using
+  the name from `Pairing` (or use `Client(address:token:)` for the fallback).
 - `Client.openChat(id:listener:) -> ChatHandle`: opens a running socket or reads
   a stopped session via `GET /api/history`. The listener receives complete
   `ChatSnapshot(rows, prompt, state, canReply)` values, starting with history.

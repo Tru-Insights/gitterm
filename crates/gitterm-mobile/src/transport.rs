@@ -22,11 +22,17 @@ pub(crate) struct Transport {
 }
 pub(crate) struct Catalog {
     pub entries: Vec<CatalogEntry>,
+    pub workspaces: Vec<WorkspaceDescriptor>,
+}
+pub(crate) struct WorkspaceDescriptor {
+    pub id: String,
+    pub name: String,
 }
 pub(crate) struct CatalogEntry {
     pub summary: ChatSummary,
     pub running: bool,
     pub session: Option<String>,
+    pub workspace: Option<(String, String)>,
 }
 fn connection(_: impl std::fmt::Display) -> MobileError {
     MobileError::Connection {
@@ -152,57 +158,96 @@ impl Transport {
     }
     pub async fn catalog(&self) -> Result<Catalog> {
         let value = self.request("GET", "api/chats", None).await?;
-        check_protocol(&value)?;
-        Scope::parse(&value["phone"]["scope"])?;
-        let mut entries = Vec::new();
-        for row in value["running"]
-            .as_array()
-            .ok_or_else(|| protocol("missing running chats"))?
-        {
-            let state = match row["state"].as_str() {
-                Some("idle") => ChatState::Idle,
-                Some("turn_running") => ChatState::Working,
-                Some("awaiting_input") => ChatState::NeedsYou,
-                _ => return Err(protocol("unknown chat activity")),
-            };
-            entries.push(CatalogEntry {
-                summary: ChatSummary {
-                    id: string(row, "chat_id")?,
-                    title: row["title"].as_str().unwrap_or("Untitled chat").into(),
-                    repo: string(row, "repo")?,
-                    state,
-                    last_activity_unix: row["last_activity_unix_secs"]
-                        .as_u64()
-                        .ok_or_else(|| protocol("missing last activity"))?,
-                },
-                running: true,
-                session: row["claude_session_id"].as_str().map(str::to_owned),
-            });
-        }
-        for row in value["recent"]
-            .as_array()
-            .ok_or_else(|| protocol("missing recent chats"))?
-        {
-            if row["running_chat_id"].as_str().is_some() {
-                continue;
-            }
-            let id = string(row, "session_id")?;
-            entries.push(CatalogEntry {
-                summary: ChatSummary {
-                    id: id.clone(),
-                    title: string(row, "title")?,
-                    repo: string(row, "repo")?,
-                    state: ChatState::Stopped,
-                    last_activity_unix: row["mtime_unix_secs"]
-                        .as_u64()
-                        .ok_or_else(|| protocol("missing history activity"))?,
-                },
-                running: false,
-                session: Some(id),
-            });
-        }
-        Ok(Catalog { entries })
+        parse_catalog(&value)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn catalog_from_json(value: &Value) -> Result<Catalog> {
+    parse_catalog(value)
+}
+
+fn parse_catalog(value: &Value) -> Result<Catalog> {
+    check_protocol(value)?;
+    Scope::parse(&value["phone"]["scope"])?;
+    let workspaces = match value.get("workspaces") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(items) => items
+            .as_array()
+            .ok_or_else(|| protocol("workspaces is not an array"))?
+            .iter()
+            .map(|item| {
+                Ok(WorkspaceDescriptor {
+                    id: string(item, "id")?,
+                    name: string(item, "name")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let mut entries = Vec::new();
+    for row in value["running"]
+        .as_array()
+        .ok_or_else(|| protocol("missing running chats"))?
+    {
+        let state = match row["state"].as_str() {
+            Some("idle") => ChatState::Idle,
+            Some("turn_running") => ChatState::Working,
+            Some("awaiting_input") => ChatState::NeedsYou,
+            _ => return Err(protocol("unknown chat activity")),
+        };
+        entries.push(CatalogEntry {
+            summary: ChatSummary {
+                id: string(row, "chat_id")?,
+                title: row["title"].as_str().unwrap_or("Untitled chat").into(),
+                repo: string(row, "repo")?,
+                state,
+                last_activity_unix: row["last_activity_unix_secs"]
+                    .as_u64()
+                    .ok_or_else(|| protocol("missing last activity"))?,
+            },
+            running: true,
+            session: row["claude_session_id"].as_str().map(str::to_owned),
+            workspace: parse_workspace(row)?,
+        });
+    }
+    for row in value["recent"]
+        .as_array()
+        .ok_or_else(|| protocol("missing recent chats"))?
+    {
+        if row["running_chat_id"].as_str().is_some() {
+            continue;
+        }
+        let id = string(row, "session_id")?;
+        entries.push(CatalogEntry {
+            summary: ChatSummary {
+                id: id.clone(),
+                title: string(row, "title")?,
+                repo: string(row, "repo")?,
+                state: ChatState::Stopped,
+                last_activity_unix: row["mtime_unix_secs"]
+                    .as_u64()
+                    .ok_or_else(|| protocol("missing history activity"))?,
+            },
+            running: false,
+            session: Some(id),
+            workspace: parse_workspace(row)?,
+        });
+    }
+    Ok(Catalog {
+        entries,
+        workspaces,
+    })
+}
+
+fn parse_workspace(row: &Value) -> Result<Option<(String, String)>> {
+    if row.get("workspace").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let workspace = &row["workspace"];
+    Ok(Some((string(workspace, "id")?, string(workspace, "name")?)))
+}
+
+impl Transport {
     pub async fn action(&self, id: &str, action: &str, body: Value) -> Result<()> {
         let mut url = self.base.clone();
         url.path_segments_mut()

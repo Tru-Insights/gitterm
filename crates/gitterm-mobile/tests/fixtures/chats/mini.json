@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "phone": {"scope": "act"},
+  "running": [
+    {"chat_id": "mini-running", "title": "Mini open", "repo": "repo", "state": "awaiting_input", "last_activity_unix_secs": 3}
+  ],
+  "recent": [
+    {"session_id": "mini-recent", "title": "Mini old", "repo": "repo", "mtime_unix_secs": 2}
+  ]
+}

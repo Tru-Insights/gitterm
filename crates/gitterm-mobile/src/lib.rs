@@ -76,6 +76,14 @@ pub struct ChatSummary {
     pub state: ChatState,
     pub last_activity_unix: u64,
 }
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WorkspaceGroup {
+    pub id: String,
+    pub name: String,
+    pub needs_you_count: u32,
+    pub open: Vec<ChatSummary>,
+    pub recent: Vec<ChatSummary>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RowKind {
     User,
@@ -178,6 +186,7 @@ fn check_protocol(value: &Value) -> Result<()> {
 #[derive(uniffi::Object)]
 pub struct Client {
     transport: Arc<Transport>,
+    agent_name: String,
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl Client {
@@ -185,6 +194,23 @@ impl Client {
     pub fn new(address: String, token: String) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             transport: Arc::new(Transport::new(&address, token)?),
+            agent_name: "This agent".into(),
+        }))
+    }
+    /// Construct a client with the agent name returned by `pair`.
+    #[uniffi::constructor]
+    pub fn with_agent_name(
+        address: String,
+        token: String,
+        agent_name: String,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            transport: Arc::new(Transport::new(&address, token)?),
+            agent_name: if agent_name.is_empty() {
+                "This agent".into()
+            } else {
+                agent_name
+            },
         }))
     }
     pub async fn list_chats(&self) -> Result<Vec<ChatSummary>> {
@@ -192,6 +218,10 @@ impl Client {
             .catalog()
             .await
             .map(|c| c.entries.into_iter().map(|e| e.summary).collect())
+    }
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceGroup>> {
+        let catalog = self.transport.catalog().await?;
+        Ok(workspace_groups(catalog, &self.agent_name))
     }
     pub async fn open_chat(
         &self,
@@ -244,6 +274,122 @@ impl Client {
         });
         *handle.task.lock().expect("task lock") = Some(task.abort_handle());
         Ok(handle)
+    }
+}
+
+fn workspace_groups(catalog: transport::Catalog, agent_name: &str) -> Vec<WorkspaceGroup> {
+    let mut groups: Vec<WorkspaceGroup> = catalog
+        .workspaces
+        .into_iter()
+        .map(|workspace| WorkspaceGroup {
+            id: workspace.id,
+            name: workspace.name,
+            needs_you_count: 0,
+            open: Vec::new(),
+            recent: Vec::new(),
+        })
+        .collect();
+    for entry in catalog.entries {
+        let (id, name) = entry
+            .workspace
+            .unwrap_or_else(|| (String::new(), agent_name.to_owned()));
+        let index = groups
+            .iter()
+            .position(|group| group.id == id)
+            .unwrap_or_else(|| {
+                groups.push(WorkspaceGroup {
+                    id: id.clone(),
+                    name,
+                    needs_you_count: 0,
+                    open: Vec::new(),
+                    recent: Vec::new(),
+                });
+                groups.len() - 1
+            });
+        if entry.running {
+            if entry.summary.state == ChatState::NeedsYou {
+                groups[index].needs_you_count += 1;
+            }
+            groups[index].open.push(entry.summary);
+        } else {
+            groups[index].recent.push(entry.summary);
+        }
+    }
+    groups
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    fn catalog(fixture: &str) -> transport::Catalog {
+        let value: Value = serde_json::from_str(fixture).unwrap();
+        transport::catalog_from_json(&value).unwrap()
+    }
+
+    #[test]
+    fn workspace_order_keeps_empty_groups_and_appends_unknown_groups_first_seen() {
+        let groups = workspace_groups(
+            catalog(include_str!("../tests/fixtures/chats/workspaces.json")),
+            "Fixture agent",
+        );
+        assert_eq!(
+            groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            ["w2", "empty", "w1", "unknown-b", "unknown-a"]
+        );
+        assert_eq!(groups[1].name, "Empty workspace");
+        assert_eq!(
+            groups[0]
+                .open
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["running-w2"]
+        );
+        assert_eq!(
+            groups[2]
+                .open
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["running-w1"]
+        );
+        assert_eq!(groups[2].needs_you_count, 1);
+        assert_eq!(groups[3].open[0].id, "running-unknown-b");
+        assert_eq!(groups[3].recent[0].id, "recent-unknown-b");
+        assert_eq!(groups[4].open[0].id, "running-unknown-a");
+    }
+
+    #[test]
+    fn mini_without_workspace_fields_uses_the_paired_agent_name() {
+        let groups = workspace_groups(
+            catalog(include_str!("../tests/fixtures/chats/mini.json")),
+            "Mini agent",
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "");
+        assert_eq!(groups[0].name, "Mini agent");
+        assert_eq!(groups[0].open.len(), 1);
+        assert_eq!(groups[0].recent.len(), 1);
+    }
+
+    #[test]
+    fn old_payload_without_workspace_fields_still_parses() {
+        let groups = workspace_groups(
+            catalog(include_str!("../tests/fixtures/chats/legacy.json")),
+            "This agent",
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "This agent");
+        assert_eq!(groups[0].needs_you_count, 1);
+    }
+
+    #[test]
+    fn empty_paired_agent_name_uses_the_default_label() {
+        let client =
+            Client::with_agent_name("http://127.0.0.1".into(), "token".into(), String::new())
+                .unwrap();
+        assert_eq!(client.agent_name, "This agent");
     }
 }
 
