@@ -393,6 +393,7 @@ impl Row {
 
 #[derive(Debug)]
 pub struct CompletedTurn {
+    pub succeeded: bool,
     pub rows: Range<usize>,
     pub duration_ms: Option<u64>,
     /// Iced's fold segments: one per prompt in the turn, each with its own
@@ -1306,7 +1307,7 @@ impl ChatModel {
                     self.orphan(scope, request_id, "request resolution", changed);
                 }
             }
-            HarnessEvent::TurnCompleted { .. } => {
+            HarnessEvent::TurnCompleted { status, .. } => {
                 self.streams.remove(scope);
                 let turn_start = self.turn_start.remove(scope);
                 let end = self.turn_end.remove(scope).or(at);
@@ -1317,7 +1318,13 @@ impl ChatModel {
                         .map_or(0, |index| index + 1)
                 });
                 if scope.is_empty() {
-                    self.complete_turn(start, turn_start, end, changed);
+                    self.complete_turn(
+                        start,
+                        turn_start,
+                        end,
+                        matches!(status, TurnStatus::Completed),
+                        changed,
+                    );
                     self.busy = false;
                 }
                 // Iced reports completion/usage in the activity strip; an
@@ -1514,7 +1521,7 @@ impl ChatModel {
                     if let Some(start) = self.turn_row_start.remove(scope) {
                         let turn_start = self.turn_start.remove(scope);
                         let end = self.turn_end.remove(scope).or(at);
-                        self.complete_turn(start, turn_start, end, changed);
+                        self.complete_turn(start, turn_start, end, false, changed);
                     }
                 }
                 let harness = self.harness_name();
@@ -1665,6 +1672,7 @@ impl ChatModel {
         start: usize,
         turn_start: Option<u64>,
         end: Option<u64>,
+        succeeded: bool,
         changed: &mut Vec<usize>,
     ) {
         let duration_ms = turn_start
@@ -1685,6 +1693,7 @@ impl ChatModel {
         }
         segments.push((segment_start, end));
         self.completed_turns.push(CompletedTurn {
+            succeeded,
             rows: rows.clone(),
             duration_ms,
             segments,

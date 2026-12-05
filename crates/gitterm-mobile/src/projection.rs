@@ -327,6 +327,8 @@ impl Projection {
             }
         }
         ChatSnapshot {
+            reply_speech: gitterm_core::chat::voice::reply_speech(&self.model).map(Into::into),
+            prompt_speech: prompt.as_ref().map(crate::voice::prompt_text),
             status: self.status_line(),
             rows,
             items,
@@ -447,6 +449,10 @@ mod fold_tests {
         let run = fold(&turn.items[0]);
         assert_eq!(run.kind, FoldKind::ToolRun);
         assert_eq!(run.label, "Ran 3 commands and read 2 files");
+        assert_eq!(
+            snapshot.reply_speech.unwrap().text,
+            "Ran 3 commands and read 2 files."
+        );
         assert_eq!(run.items.len(), 5);
     }
 
