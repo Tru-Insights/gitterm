@@ -269,15 +269,12 @@ fn decode(value: &Value) -> Result<AgentEvent> {
             .map_err(|_| protocol("invalid harness event"))?;
         validate_questions(&event)?;
         Ok(AgentEvent::Harness(event))
-    } else if value["type"] == "user_prompt" && value["text"].is_string()
-        || matches!(
-            value["kind"].as_str(),
-            Some("subagent_started_at" | "delegation" | "delegation_anchor")
-        )
-    {
+    } else if value.is_object() {
+        // Every other entry goes to core's reducer as-is, exactly as GPUI
+        // feeds it (`AgentEvent::webview_payload`); core decides what it shows.
         Ok(AgentEvent::Other(value.clone()))
     } else {
-        Err(protocol("unknown history/event payload"))
+        Err(protocol("history/event entry is not an object"))
     }
 }
 
@@ -452,5 +449,23 @@ mod tests {
         let rows = projection.snapshot().rows;
         assert_eq!(rows[0].side, RowSide::Incoming);
         assert_eq!(rows[0].sender.as_deref(), Some("Worker · Core tests"));
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn unrecognised_entries_reach_core_instead_of_failing_the_history() {
+        // GPUI records entries the agent never sends; one must not blank the chat.
+        let mut projection = Projection::default();
+        projection
+            .history(&serde_json::json!([
+                {"type": "user_prompt", "text": "hello"},
+                {"kind": "something_gpui_records", "detail": 1}
+            ]))
+            .unwrap();
+        assert!(decode(&serde_json::json!("not an object")).is_err());
     }
 }
