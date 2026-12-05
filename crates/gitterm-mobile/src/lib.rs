@@ -109,6 +109,24 @@ pub struct RowView {
     pub detail: Option<String>,
     pub folded: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FoldKind {
+    Turn,
+    ToolRun,
+}
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FoldView {
+    pub id: String,
+    pub kind: FoldKind,
+    pub label: String,
+    pub failed_count: u32,
+    pub items: Vec<ChatItem>,
+}
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ChatItem {
+    Row { row: RowView },
+    Fold { fold: FoldView },
+}
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum PromptKind {
     Permission {
@@ -128,6 +146,7 @@ pub struct PromptView {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ChatSnapshot {
     pub rows: Vec<RowView>,
+    pub items: Vec<ChatItem>,
     pub prompt: Option<PromptView>,
     pub state: ChatState,
     pub can_reply: bool,

@@ -128,12 +128,14 @@ impl Projection {
                 AgentSessionState::Idle => ChatState::Idle,
             }
         };
-        let rows = self
+        let row_views: Vec<Option<RowView>> = self
             .model
             .rows
             .iter()
-            .filter(|row| !row.hidden())
             .map(|row| {
+                if row.hidden() {
+                    return None;
+                }
                 let kind = match row.kind {
                     CoreRowKind::User => RowKind::User,
                     CoreRowKind::Assistant => RowKind::Assistant,
@@ -166,24 +168,42 @@ impl Projection {
                     }
                     detail
                 });
-                let title = if let Some(tool) = tool {
-                    let summary = gitterm_core::chat::transcript_model::model::salient(
-                        &tool.name,
-                        &tool.input,
-                    )
-                    .and_then(|summary| summary.lines().next())
-                    .filter(|summary| !summary.is_empty());
-                    let title = if let Some(summary) = summary {
-                        let short = summary.chars().take(80).collect::<String>();
-                        format!("{} · {}", row.title, short)
-                    } else {
-                        row.title.clone()
-                    };
-                    Some(title)
+                let title = if kind == RowKind::Tool {
+                    Some(match tool {
+                        Some(tool) => {
+                            let brief = gitterm_core::chat::transcript_model::tool_runs::tool_brief(
+                                row, None,
+                            );
+                            if brief.is_empty() {
+                                tool.name.clone()
+                            } else {
+                                format!("{} · {brief}", tool.name)
+                            }
+                        }
+                        None => row.title.clone(),
+                    })
                 } else {
-                    (!row.title.is_empty()).then(|| row.title.clone())
+                    if let Some(tool) = tool.filter(|_| kind == RowKind::Subagent) {
+                        let summary = gitterm_core::chat::transcript_model::model::salient(
+                            &tool.name,
+                            &tool.input,
+                        )
+                        .and_then(|summary| summary.lines().next())
+                        .filter(|summary| !summary.is_empty());
+                        Some(if let Some(summary) = summary {
+                            format!(
+                                "{} · {}",
+                                row.title,
+                                summary.chars().take(80).collect::<String>()
+                            )
+                        } else {
+                            row.title.clone()
+                        })
+                    } else {
+                        (!row.title.is_empty()).then(|| row.title.clone())
+                    }
                 };
-                RowView {
+                Some(RowView {
                     id: row.id,
                     kind,
                     side,
@@ -196,11 +216,93 @@ impl Projection {
                     title,
                     detail: detail.or_else(|| row.tooltip.clone()),
                     folded: row.collapsible(),
-                }
+                })
             })
             .collect();
+        let rows: Vec<RowView> = row_views.iter().flatten().cloned().collect();
+        let folds = gitterm_core::chat::transcript_model::turns::work_folds(&self.model);
+        let runs = gitterm_core::chat::transcript_model::tool_runs::group(&self.model, &folds);
+        let fold_starts: std::collections::HashMap<usize, _> =
+            folds.iter().map(|fold| (fold.range.start, fold)).collect();
+        let run_starts: std::collections::HashMap<usize, _> =
+            runs.iter().map(|run| (run.range.start, run)).collect();
+        let make_run = |run: &gitterm_core::chat::transcript_model::tool_runs::Run| {
+            let id = row_views[run.range.clone()]
+                .iter()
+                .flatten()
+                .next()
+                .map(|row| row.id.to_string())
+                .unwrap_or_else(|| self.model.rows[run.range.start].id.to_string());
+            FoldView {
+                id,
+                kind: FoldKind::ToolRun,
+                label: run.label.clone(),
+                failed_count: self.model.rows[run.range.clone()]
+                    .iter()
+                    .filter(|row| row.tool.as_ref().is_some_and(|tool| tool.is_error))
+                    .count() as u32,
+                items: row_views[run.range.clone()]
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .map(|row| ChatItem::Row { row })
+                    .collect(),
+            }
+        };
+        let mut items = Vec::new();
+        let mut index = 0;
+        while index < self.model.rows.len() {
+            if let Some(fold) = fold_starts.get(&index) {
+                let mut folded_items = Vec::new();
+                let mut nested = fold.range.start;
+                while nested < fold.range.end {
+                    if let Some(run) = run_starts.get(&nested) {
+                        folded_items.push(ChatItem::Fold {
+                            fold: make_run(run),
+                        });
+                        nested = run.range.end;
+                    } else {
+                        if let Some(row) = &row_views[nested] {
+                            folded_items.push(ChatItem::Row { row: row.clone() });
+                        }
+                        nested += 1;
+                    }
+                }
+                let id = row_views[fold.range.clone()]
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|row| row.id.to_string())
+                    .unwrap_or_else(|| self.model.rows[fold.range.start].id.to_string());
+                items.push(ChatItem::Fold {
+                    fold: FoldView {
+                        id,
+                        kind: FoldKind::Turn,
+                        label: fold.label.clone(),
+                        failed_count: fold.failed as u32,
+                        items: folded_items,
+                    },
+                });
+                index = fold.range.end;
+            } else if let Some(run) = run_starts.get(&index).filter(|run| {
+                !folds
+                    .iter()
+                    .any(|fold| fold.range.contains(&run.range.start))
+            }) {
+                items.push(ChatItem::Fold {
+                    fold: make_run(run),
+                });
+                index = run.range.end;
+            } else {
+                if let Some(row) = &row_views[index] {
+                    items.push(ChatItem::Row { row: row.clone() });
+                }
+                index += 1;
+            }
+        }
         ChatSnapshot {
             rows,
+            items,
             prompt,
             state,
             can_reply: self.can_reply(),
@@ -237,6 +339,151 @@ impl Projection {
                 message: "decision does not match this prompt".into(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use gitterm_core::chat::transcript_model::{
+        events::{Entry, HarnessEvent, ItemKind, Record, TurnStatus},
+        model::ChatModel,
+    };
+
+    fn record(entry: Entry) -> Record {
+        Record { at_ms: None, entry }
+    }
+
+    fn prompt() -> Record {
+        record(Entry::UserPrompt("Do the work".into()))
+    }
+
+    fn tool(id: &str, name: &str, input: serde_json::Value) -> Record {
+        record(Entry::Harness(HarnessEvent::ItemStarted {
+            id: id.into(),
+            kind: ItemKind::ToolCall {
+                name: name.into(),
+                input,
+            },
+        }))
+    }
+
+    fn result(id: &str, error: bool) -> Record {
+        record(Entry::Harness(HarnessEvent::ItemCompleted {
+            id: id.into(),
+            output: "ok".into(),
+            is_error: error,
+        }))
+    }
+
+    fn projection(records: &[Record]) -> Projection {
+        Projection {
+            model: ChatModel::from_records(records),
+            ..Projection::default()
+        }
+    }
+
+    fn fold(item: &ChatItem) -> &FoldView {
+        match item {
+            ChatItem::Fold { fold } => fold,
+            ChatItem::Row { .. } => panic!("expected fold"),
+        }
+    }
+
+    #[test]
+    fn finished_turn_exposes_iced_work_fold_with_nested_run_label() {
+        let records = vec![
+            prompt(),
+            tool("b1", "Bash", serde_json::json!({"command":"one"})),
+            result("b1", false),
+            tool("b2", "Bash", serde_json::json!({"command":"two"})),
+            result("b2", false),
+            tool("b3", "Bash", serde_json::json!({"command":"three"})),
+            result("b3", false),
+            tool("r1", "Read", serde_json::json!({"file_path":"a.rs"})),
+            result("r1", false),
+            tool("r2", "Read", serde_json::json!({"file_path":"b.rs"})),
+            result("r2", false),
+            record(Entry::Harness(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: serde_json::Value::Null,
+                cost_usd: None,
+                rate_limit: None,
+            })),
+        ];
+        let snapshot = projection(&records).snapshot();
+        let turn = fold(&snapshot.items[1]);
+        assert_eq!(turn.kind, FoldKind::Turn);
+        assert_eq!(turn.label, "Worked");
+        assert_eq!(turn.failed_count, 0);
+        assert_eq!(turn.items.len(), 1);
+        let run = fold(&turn.items[0]);
+        assert_eq!(run.kind, FoldKind::ToolRun);
+        assert_eq!(run.label, "Ran 3 commands and read 2 files");
+        assert_eq!(run.items.len(), 5);
+    }
+
+    #[test]
+    fn live_turn_uses_iced_now_run_label() {
+        let mut model = ChatModel::default();
+        model.apply(&prompt());
+        model.apply(&tool("b1", "Bash", serde_json::json!({"command":"one"})));
+        model.apply(&result("b1", false));
+        model.apply(&tool("b2", "Bash", serde_json::json!({"command":"two"})));
+        let mut projection = Projection {
+            model,
+            ..Projection::default()
+        };
+        projection
+            .model
+            .apply(&record(Entry::Harness(HarnessEvent::TextDelta(
+                "Still working".into(),
+            ))));
+        let snapshot = projection.snapshot();
+        let run = fold(&snapshot.items[1]);
+        assert_eq!(run.kind, FoldKind::ToolRun);
+        assert_eq!(run.label, "Ran 2 commands · now: two");
+    }
+
+    #[test]
+    fn failed_tool_remains_outside_the_turn_fold() {
+        let records = vec![
+            prompt(),
+            tool("ok", "Bash", serde_json::json!({"command":"ok"})),
+            result("ok", false),
+            tool("bad", "Bash", serde_json::json!({"command":"bad"})),
+            result("bad", true),
+            record(Entry::Harness(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: serde_json::Value::Null,
+                cost_usd: None,
+                rate_limit: None,
+            })),
+        ];
+        let snapshot = projection(&records).snapshot();
+        let turn = fold(&snapshot.items[1]);
+        assert_eq!(turn.kind, FoldKind::Turn);
+        assert_eq!(turn.failed_count, 1);
+        assert!(
+            matches!(snapshot.items[2], ChatItem::Row { ref row } if row.kind == RowKind::Tool && row.detail.as_deref().is_some_and(|detail| detail.contains("bad")))
+        );
+        assert!(turn.items.iter().all(|item| match item {
+            ChatItem::Fold { fold } => fold.items.iter().all(|item| match item {
+                ChatItem::Row { row } =>
+                    row.kind != RowKind::Tool
+                        || !row
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains("bad")),
+                ChatItem::Fold { .. } => true,
+            }),
+            ChatItem::Row { row } =>
+                row.kind != RowKind::Tool
+                    || !row
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("bad")),
+        }));
     }
 }
 // Core already distinguishes owner prompts, GitTerm deliveries and worker cards.
