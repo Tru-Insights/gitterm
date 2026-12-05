@@ -193,6 +193,15 @@ impl ChatIndexEntry {
                 .is_some_and(|root| root.starts_with(ws_dir))
     }
 
+    /// Whether this chat belongs in a workspace's Find scope, either by
+    /// location or because the workspace owns its session/root chat id.
+    pub fn in_workspace_or_owned(&self, ws_dir: &Path, owned_chat_ids: &[String]) -> bool {
+        self.in_workspace(ws_dir)
+            || owned_chat_ids
+                .iter()
+                .any(|id| id == &self.id || self.root_id.as_ref() == Some(id))
+    }
+
     /// The transcript was modified moments ago yet no GitTerm tab owns
     /// it — likely a session running in a plain terminal GitTerm didn't
     /// start. Callers overlay this with the live-tab registry.
