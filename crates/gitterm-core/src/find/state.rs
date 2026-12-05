@@ -33,6 +33,7 @@ pub struct Filter {
     pub backend: Option<ChatBackend>,
     pub machine: Machine,
     pub workspace_root: Option<PathBuf>,
+    pub workspace_chat_ids: Vec<String>,
 }
 #[derive(Debug, Default)]
 pub struct Index {
@@ -144,11 +145,9 @@ impl<P> State<P> {
             })
             .filter(|(_, entry)| {
                 self.filter.scope != ChatScope::Workspace
-                    || self
-                        .filter
-                        .workspace_root
-                        .as_ref()
-                        .is_some_and(|root| entry.in_workspace(root))
+                    || self.filter.workspace_root.as_ref().is_some_and(|root| {
+                        entry.in_workspace_or_owned(root, &self.filter.workspace_chat_ids)
+                    })
             })
             .filter(|(_, entry)| {
                 self.filter

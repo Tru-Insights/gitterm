@@ -1,6 +1,6 @@
 use super::*;
 use gitterm_core::{
-    chats::{ChatPreview, ChatPreviewMessage},
+    chats::{ChatPreview, ChatPreviewMessage, ChatRef, ChatScope},
     find::state::{Effect, Filter},
 };
 use gpui::{TestAppContext, VisualTestContext};
@@ -94,6 +94,30 @@ fn fixture() -> (State, FindFacts) {
             ..FindFacts::default()
         },
     )
+}
+
+#[test]
+fn find_sidebar_workspace_scope_shows_owned_chat_outside_workspace_folder() {
+    let mut state = State::default();
+    load(
+        &mut state,
+        None,
+        vec![chat("owned-chat", "/w", ChatBackend::Claude)],
+    );
+    state.reduce(Intent::SetFilter(Filter {
+        scope: ChatScope::Workspace,
+        workspace_root: Some("/w/acme".into()),
+        workspace_chat_ids: vec!["owned-chat".into()],
+        ..Filter::default()
+    }));
+    let rows = chats(rows(
+        &state,
+        "tab",
+        &FindFacts::default(),
+        &Disclosures::default(),
+    ));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ChatRef::local("owned-chat"));
 }
 
 fn chats(rows: Vec<Row>) -> Vec<ChatRow> {
@@ -584,6 +608,7 @@ fn live_find_typing_refinement_click_and_index_refresh(cx: &mut TestAppContext) 
             let expected_entries = gitterm_core::find::filter_chat_entries(
                 &state.index(&None).unwrap().entries,
                 state.filter().workspace_root.as_deref(),
+                &state.filter().workspace_chat_ids,
                 state.filter().backend,
                 &state.filter().query.to_lowercase(),
             );

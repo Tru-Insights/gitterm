@@ -48,7 +48,7 @@ fn core_filters_match_the_existing_iced_trace() {
     .into_iter()
     .enumerate()
     {
-        let actual = filter_chat_entries(&entries, root, backend, query);
+        let actual = filter_chat_entries(&entries, root, &[], backend, query);
         assert_eq!(
             json!(actual
                 .iter()
@@ -57,8 +57,38 @@ fn core_filters_match_the_existing_iced_trace() {
             trace[i]["ids"]
         );
     }
-    assert!(filter_chat_entries(&entries, None, Some(ChatBackend::Pi), "").is_empty());
-    assert!(filter_chat_entries(&entries, None, None, "missing").is_empty());
+    assert!(filter_chat_entries(&entries, None, &[], Some(ChatBackend::Pi), "").is_empty());
+    assert!(filter_chat_entries(&entries, None, &[], None, "missing").is_empty());
+}
+
+#[test]
+fn core_workspace_filter_includes_owned_ids_outside_the_folder() {
+    let owned = ChatIndexEntry {
+        id: "owned-session".into(),
+        backend: ChatBackend::Claude,
+        path: PathBuf::new(),
+        cwd: PathBuf::from("/w"),
+        repo_root: None,
+        is_worktree: false,
+        branch: None,
+        title: "owned".into(),
+        latest: None,
+        mtime: UNIX_EPOCH,
+        size: 0,
+        dead_cwd: true,
+        facts: None,
+        root_id: None,
+    };
+    let entries = [owned];
+    let ids = vec!["owned-session".to_string()];
+    assert_eq!(
+        filter_chat_entries(&entries, Some(Path::new("/w/acme")), &ids, None, "")
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["owned-session"]
+    );
+    assert!(filter_chat_entries(&entries, Some(Path::new("/w/acme")), &[], None, "").is_empty());
 }
 
 #[test]

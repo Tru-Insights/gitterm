@@ -245,16 +245,17 @@ fn preview_from_lines(lines: &[String], backend: ChatBackend) -> ChatPreview {
 }
 
 /// Chats in their existing order, filtered by workspace, backend and lowercase query.
-/// The host chooses the workspace root from its scope/machine selection.
+/// The host supplies the workspace root and owned chat ids from its active scope.
 pub fn filter_chat_entries<'a>(
     entries: &'a [ChatIndexEntry],
     ws_root: Option<&Path>,
+    owned_chat_ids: &[String],
     backend_filter: Option<ChatBackend>,
     query: &str,
 ) -> Vec<&'a ChatIndexEntry> {
     entries
         .iter()
-        .filter(|entry| ws_root.is_none_or(|dir| entry.in_workspace(dir)))
+        .filter(|entry| ws_root.is_none_or(|dir| entry.in_workspace_or_owned(dir, owned_chat_ids)))
         .filter(|entry| backend_filter.is_none_or(|backend| entry.backend == backend))
         .filter(|entry| entry.matches_query(query))
         .collect()
