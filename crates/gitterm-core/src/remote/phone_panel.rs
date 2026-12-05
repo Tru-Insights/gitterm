@@ -306,6 +306,18 @@ impl<Q> PhonePanel<Q> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_pairing_link_carries_the_whole_pairing_url() {
+        assert_eq!(
+            super::app_pairing_link("http://100.64.0.1:17778/pair#Ab-12_c"),
+            "gitterm://pair?url=http%3A%2F%2F100.64.0.1%3A17778%2Fpair%23Ab-12_c"
+        );
+        let link =
+            url::Url::parse(&super::app_pairing_link("https://host.ts.net/pair#x y")).unwrap();
+        let (_, value) = link.query_pairs().find(|(k, _)| k == "url").unwrap();
+        assert_eq!(value, "https://host.ts.net/pair#x y");
+    }
+
     use super::*;
 
     type Panel = PhonePanel<()>;
@@ -445,6 +457,13 @@ impl<Q> std::fmt::Debug for IssuedPairing<Q> {
             .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
+}
+
+/// The link GitTerm's pairing QR code holds: `gitterm://pair?url=<pairing URL>`.
+/// The iPhone camera opens the GitTerm app with it, and the app pairs.
+pub fn app_pairing_link(pairing_url: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(pairing_url.as_bytes()).collect();
+    format!("gitterm://pair?url={encoded}")
 }
 
 pub const PHONE_QR_SCALE: usize = 6;

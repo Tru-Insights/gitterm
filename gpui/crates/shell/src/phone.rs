@@ -34,7 +34,8 @@ pub const EXPLANATION: &str = "Scan the code with the phone's camera; the phone 
      same tailnet. It can view this machine's chats; allowed to send, \
      it can also message them, answer their prompts and stop a turn. \
      To change what a phone may do, revoke it and pair it again.";
-pub const SHORT_CODE_HINT: &str = "Using the home-screen app? Open it and type this code.";
+pub const SHORT_CODE_HINT: &str =
+    "Scan with your iPhone camera to open the GitTerm app, or type this code in the app.";
 /// Iced's texts while the list loads and when it is empty.
 pub const LOADING: &str = "Loading…";
 pub const NO_PHONES: &str = "None yet.";
@@ -169,7 +170,7 @@ impl PhonePanel {
         cx: &mut Context<Self>,
     ) {
         self.panel.pairing_created(remote_id, result, |url| {
-            let qr = phone_panel::pairing_qr(url)?;
+            let qr = phone_panel::pairing_qr(&phone_panel::app_pairing_link(url))?;
             let image = image::RgbaImage::from_raw(qr.side, qr.side, qr.pixels)
                 .ok_or("Invalid pairing QR pixels")?;
             Ok(Arc::new(gpui::RenderImage::new([image::Frame::new(image)])))
@@ -368,11 +369,19 @@ impl Render for PhonePanel {
                     )
                     .child(text(SHORT_CODE_HINT.into(), 11., p.subtext0));
             }
+            let link = pairing.url.clone();
             card = card.child(
                 block
                     .child(
                         mono(pairing.url.clone().into(), 11., p.subtext0)
                             .debug_selector(|| "phone-pairing-url".into()),
+                    )
+                    .child(
+                        outline("phone-copy-link".into(), "Copy link", p.blue)
+                            .debug_selector(|| "phone-copy-link".into())
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))
+                            }),
                     )
                     .child(text(
                         format!(
