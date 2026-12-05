@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "GitTermCore"
+ffi_module_name = "GitTermCoreFFI"
+generate_module_map = true
