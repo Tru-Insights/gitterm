@@ -1,0 +1,38 @@
+//! Protocol-1 phone service, shared by the agent and desktop hosts.
+pub mod claude_chats;
+pub mod phone_http;
+pub mod phone_push;
+pub mod phones;
+
+use crate::chat::types::HarnessCommand;
+use claude_chats::{Chat, ChatAttachment};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+pub type CommandFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Host-owned chat discovery and transcript access. Only native chats belong here.
+pub trait PhoneHost: Send + Sync {
+    /// Blocking discovery; the server runs this off the UI and async threads.
+    fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String>;
+    /// Hosts may add discovery metadata without changing the agent's response.
+    fn listing(&self) -> Result<Value, String> {
+        let (running, recent) = self.list_chats()?;
+        Ok(serde_json::json!({"running": running, "recent": recent}))
+    }
+    fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
+    fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
+    /// Complete admission through the host's normal composer/permission path.
+    fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
+        Box::pin(async move { chat.send(command) })
+    }
+}
+
+/// APNs credentials are local agent configuration, never device input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApnsConfig {
+    pub p8_path: PathBuf,
+    pub key_id: String,
+    pub team_id: String,
+    pub bundle_id: String,
+}

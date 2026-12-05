@@ -220,7 +220,7 @@
       case 'opened':
         retry = 0;
         if (message.claude_session_id) sessionId = message.claude_session_id;
-        actScope = message.scope === 'act';
+        actScope = message.scope === 'act' || message.scope === 'full';
         document.body.classList.toggle('phone-view', !actScope);
         refreshAct();
         state('Live', 'live');

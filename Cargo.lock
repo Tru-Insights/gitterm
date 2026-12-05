@@ -2288,9 +2288,11 @@ name = "gitterm-core"
 version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
+ "base64 0.22.1",
  "chrono",
  "cpal",
  "dirs",
+ "futures-util",
  "git2",
  "hyper 0.14.32",
  "libc",
@@ -2300,6 +2302,7 @@ dependencies = [
  "qrcode",
  "ring",
  "rmcp",
+ "rustls-native-certs",
  "schemars",
  "serde",
  "serde_json",
@@ -2307,6 +2310,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "toml 0.8.2",

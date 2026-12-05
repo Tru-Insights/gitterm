@@ -74,6 +74,8 @@ pub struct PhonePanel {
     /// copied over when a pairing is asked for.
     pub panel: phone_panel::PhonePanel<PairingImage>,
     name: Entity<InputState>,
+    pub(crate) local: bool,
+    pub(crate) full: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,9 +106,20 @@ impl PhonePanel {
         Self {
             panel: phone_panel::PhonePanel::open(remote_id, machine_name),
             list_generation: 0,
+            local: false,
+            full: false,
             name,
             _subscriptions: vec![subscription],
         }
+    }
+
+    pub(crate) fn observe_access(
+        &mut self,
+        service: &Entity<crate::phone_host::Service>,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions
+            .push(cx.observe(service, |_, _, cx| cx.notify()));
     }
 
     pub fn device_name(&self, cx: &App) -> String {
@@ -245,7 +258,7 @@ impl Render for PhonePanel {
                     ),
             )
             .child(create);
-        let allow = div().debug_selector(|| "phone-allow-act".into()).child(
+        let mut allow = div().debug_selector(|| "phone-allow-act".into()).child(
             Checkbox::new("phone-allow-act-box")
                 .label(ALLOW_ACT_LABEL)
                 .checked(self.panel.allow_act)
@@ -256,6 +269,37 @@ impl Render for PhonePanel {
                 })),
         );
 
+        if self.local {
+            let mut scopes = div().flex().gap(px(8.));
+            for (label, act, full) in [
+                ("view", false, false),
+                ("act", true, false),
+                ("full", true, true),
+            ] {
+                let selected = self.panel.allow_act == act && self.full == full;
+                scopes = scopes.child(
+                    Button::new(format!("phone-scope-{label}"))
+                        .small()
+                        .label(if selected {
+                            format!("✓ {label}")
+                        } else {
+                            label.into()
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.panel.set_allow_act(act);
+                            this.full = full;
+                            cx.notify();
+                        })),
+                );
+            }
+            allow = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(text("Access for this phone".into(), 11., p.subtext0))
+                .child(scopes);
+        }
         let mut card = div()
             .id("phone-panel-card")
             .debug_selector(|| "phone-panel-card".into())
@@ -279,10 +323,36 @@ impl Render for PhonePanel {
                 )
                 .debug_selector(|| "phone-title".into()),
             )
-            .child(text(EXPLANATION.into(), 11., p.muted))
+            .child(text(if self.local { "Pair over Tailscale to view this Mac's native chats, send messages, answer prompts and stop turns. Full currently allows the same chat actions as act." } else { EXPLANATION }.into(), 11., p.muted))
             .child(name_row)
             .child(allow);
 
+        if self.local {
+            if let Some(service) = cx
+                .try_global::<crate::phone_host::PhoneAccess>()
+                .map(|s| s.0.clone())
+            {
+                let state = service.read(cx);
+                let enabled = state.config.enabled;
+                let status = state.status.clone();
+                card = card
+                    .child(
+                        Checkbox::new("phone-access-enabled")
+                            .label("Phone access")
+                            .checked(enabled)
+                            .on_click(move |checked, _, cx| {
+                                service.update(cx, |service, cx| service.set_enabled(*checked, cx));
+                            }),
+                    )
+                    .child(text(status.into(), 11., p.subtext0));
+            } else {
+                card = card.child(text(
+                    "Phone access is available in Live mode.".into(),
+                    11.,
+                    p.muted,
+                ));
+            }
+        }
         if let Some(pairing) = &self.panel.pairing {
             let mut block = div().flex().flex_col().items_center().gap(px(6.)).child(
                 div()

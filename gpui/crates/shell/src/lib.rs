@@ -76,6 +76,7 @@ mod pane;
 mod park;
 pub mod park_sheet;
 pub mod phone;
+mod phone_host;
 mod plans_viewer;
 mod pr_confirm;
 mod pr_live;
@@ -645,6 +646,7 @@ impl Shell {
         subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
         subscriptions.push(cx.observe_self(|shell, cx| {
             shell.render_dirty = true;
+            shell.sync_phone_workspaces(cx);
             shell.sync_task_directories(cx);
             shell.chrome.invalidate(cx);
         }));
@@ -753,6 +755,7 @@ impl Shell {
             #[cfg(test)]
             dock_fixture: false,
         };
+        shell.sync_phone_workspaces(cx);
         cx.spawn_in(window, async move |shell, cx| {
             loop {
                 cx.background_executor()
@@ -6039,6 +6042,12 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                     startup_failure::show(cx, &format!("start GPUI task host: {error:#}"));
                     return;
                 }
+            }
+            if let Some(services) = &chat_services
+                && let Err(error) =
+                    phone_host::Service::install(services.state_root().to_path_buf(), cx)
+            {
+                eprintln!("Phone access unavailable: {error}");
             }
             if let Some(services) = chat_services
                 && let Err(error) = chat::policy::install_live(services, cx)

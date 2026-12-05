@@ -913,6 +913,9 @@ impl Input {
             }
         }
         entries.push(format!("Show {} chats", machine.name));
+        if machine.key == workspace::LOCAL_GROUP {
+            entries.push("Pair a phone…".into());
+        }
         if machine.key.starts_with("agent:") {
             if !machine.connected {
                 entries.push("Reconnect…".into());
@@ -1951,7 +1954,8 @@ pub(crate) mod tests {
                 "Add a repo to Docs and the release…",
                 "Open a repo…",
                 "Show repos on the bar too",
-                "Show this Mac chats"
+                "Show this Mac chats",
+                "Pair a phone…"
             ]
         );
         assert!(matches!(

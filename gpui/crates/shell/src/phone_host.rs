@@ -1,0 +1,1058 @@
+//! This Mac's native-chat phone host. No terminal handles enter this module.
+use gitterm_core::{
+    chat::{
+        state::AgentEvent,
+        types::{HarnessCommand, HarnessEvent},
+    },
+    remote::{
+        phone::{
+            CommandFuture, PhoneHost,
+            claude_chats::{Chat, ChatAttachment},
+            phone_http::PhoneState,
+            phones::PhoneRegistry,
+        },
+        phone_panel::{PairedPhoneInfo, PhonePairing},
+    },
+};
+use gpui::{App, AppContext, Context, Entity, Global};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{mpsc, oneshot};
+
+const CONFIG_FILE: &str = "phone-host.json";
+pub const DEFAULT_PORT: u16 = 17778;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub enabled: bool,
+    pub port: u16,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_PORT,
+        }
+    }
+}
+impl Config {
+    fn load(root: &Path) -> Result<Self, String> {
+        match std::fs::read(root.join(CONFIG_FILE)) {
+            Ok(bytes) => {
+                let config: Self = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("Read {CONFIG_FILE}: {e}"))?;
+                if config.port == 0 {
+                    return Err("Phone port must be nonzero".into());
+                }
+                Ok(config)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Read {CONFIG_FILE}: {e}")),
+        }
+    }
+    fn save(&self, root: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(root).map_err(|e| format!("Create phone config directory: {e}"))?;
+        gitterm_core::atomic_file::write_atomically(
+            &root.join(CONFIG_FILE),
+            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
+        )
+    }
+    pub fn address(
+        &self,
+        addresses: impl IntoIterator<Item = IpAddr>,
+    ) -> Result<SocketAddr, String> {
+        if !self.enabled {
+            return Err("Phone access is off".into());
+        }
+        let mut addresses: Vec<_> = addresses
+            .into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]) => {
+                    Some(ip)
+                }
+                _ => None,
+            })
+            .collect();
+        addresses.sort();
+        addresses.first().copied().map(|ip| SocketAddr::from((ip, self.port)))
+            .ok_or_else(|| "Phone access needs a Tailscale IPv4 address (100.64.0.0/10). Connect Tailscale, then retry.".into())
+    }
+}
+
+/// Read assigned interface addresses; never fall back to a wildcard or LAN listener.
+fn interface_addresses() -> Result<Vec<IpAddr>, String> {
+    let mut head = std::ptr::null_mut();
+    // getifaddrs owns this linked list until freeifaddrs; copy only AF_INET values.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(format!(
+            "Read network interfaces: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut next = head;
+    let mut result = Vec::new();
+    while !next.is_null() {
+        let entry = unsafe { &*next };
+        if !entry.ifa_addr.is_null()
+            && unsafe { (*entry.ifa_addr).sa_family } as i32 == libc::AF_INET
+        {
+            let addr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+            result.push(IpAddr::V4(Ipv4Addr::from(
+                addr.sin_addr.s_addr.to_ne_bytes(),
+            )));
+        }
+        next = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+    Ok(result)
+}
+pub(crate) fn native_session_ids(
+    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+) -> std::collections::HashSet<String> {
+    use gitterm_core::remote::config::WorkspaceLocationConfig;
+    workspaces
+        .iter()
+        .filter(|workspace| {
+            !workspace.is_legacy_remote()
+                && matches!(
+                    workspace.location,
+                    None | Some(WorkspaceLocationConfig::Local { .. })
+                )
+        })
+        .flat_map(|workspace| &workspace.tabs)
+        .filter(|tab| {
+            tab.tab_kind.as_deref() == Some("agent")
+                && tab
+                    .agent_config
+                    .as_ref()
+                    .is_some_and(|config| config.backend().is_native())
+        })
+        .filter_map(|tab| tab.chat_session_id.clone())
+        .collect()
+}
+
+pub(crate) struct Command {
+    pub command: HarnessCommand,
+    pub request: Option<gitterm_core::chat::state::RequestIdentity>,
+    pub reply: oneshot::Sender<Result<(), String>>,
+}
+struct NativeChat {
+    chat: Arc<Chat>,
+    backend: String,
+    title: Option<String>,
+    repo: String,
+    history: Vec<Value>,
+    requests: HashMap<String, gitterm_core::chat::state::RequestIdentity>,
+    commands: mpsc::UnboundedSender<Command>,
+    workspace: Option<u64>,
+}
+#[derive(Default)]
+struct Workspaces {
+    ordered: Vec<Value>,
+    by_id: HashMap<u64, Value>,
+    by_session: HashMap<String, Value>,
+}
+#[derive(Default)]
+pub(crate) struct NativeHost {
+    chats: Mutex<HashMap<String, NativeChat>>,
+    recent: Mutex<Vec<Value>>,
+    workspaces: Mutex<Workspaces>,
+}
+impl NativeHost {
+    pub fn register(
+        &self,
+        id: &str,
+        cwd: &Path,
+        session: Option<String>,
+        backend: String,
+        commands: mpsc::UnboundedSender<Command>,
+    ) -> Arc<Chat> {
+        let chat = Chat::external(
+            id.into(),
+            cwd.to_string_lossy().into_owned(),
+            session.or_else(|| Some(id.into())),
+        );
+        let repo = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.chats.lock().expect("phone chats poisoned").insert(
+            id.into(),
+            NativeChat {
+                chat: chat.clone(),
+                backend,
+                title: None,
+                repo,
+                history: vec![],
+                requests: HashMap::new(),
+                commands,
+                workspace: None,
+            },
+        );
+        chat
+    }
+    pub fn set_chat_workspace(&self, id: &str, workspace: u64) {
+        if let Some(chat) = self.chats.lock().expect("phone chats poisoned").get_mut(id) {
+            chat.workspace = Some(workspace);
+        }
+    }
+    fn set_workspaces(&self, catalog: &crate::workspace_config::IcedCatalog, visible: &[usize]) {
+        let by_id: HashMap<_, _> = catalog
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, w)| {
+                let id = index as u64 + 1;
+                (id, json!({"id": id, "name": w.name}))
+            })
+            .collect();
+        let mut by_session = HashMap::new();
+        for (index, workspace) in catalog.workspaces.iter().enumerate() {
+            for id in native_session_ids(std::slice::from_ref(workspace)) {
+                by_session
+                    .entry(id)
+                    .or_insert_with(|| by_id[&(index as u64 + 1)].clone());
+            }
+        }
+        *self.workspaces.lock().expect("phone workspaces poisoned") = Workspaces {
+            ordered: visible
+                .iter()
+                .map(|index| by_id[&(*index as u64 + 1)].clone())
+                .collect(),
+            by_id,
+            by_session,
+        };
+    }
+    pub fn remove(&self, id: &str) {
+        if let Some(chat) = self.chats.lock().expect("phone chats poisoned").remove(id) {
+            chat.chat
+                .ingest(&HarnessEvent::ProcessExited { code: None });
+        }
+    }
+    /// History, authority, and numbered events share the attachment boundary.
+    pub fn publish(
+        &self,
+        id: &str,
+        title: Option<String>,
+        history: &[AgentEvent],
+        requests: HashMap<String, gitterm_core::chat::state::RequestIdentity>,
+        events: &[HarnessEvent],
+        reset: bool,
+    ) {
+        if let Some(chat) = self.chats.lock().expect("phone chats poisoned").get_mut(id) {
+            chat.title = title;
+            chat.history = history
+                .iter()
+                .filter_map(AgentEvent::webview_payload)
+                .collect();
+            chat.requests = requests;
+            if reset {
+                chat.chat.reset_history();
+            }
+            for event in events {
+                chat.chat.ingest(event);
+            }
+        }
+    }
+    pub fn indexed(
+        &self,
+        index: &[gitterm_core::chats::ChatIndexEntry],
+        native_ids: &std::collections::HashSet<String>,
+    ) {
+        // Only conversations GPUI can resume natively. Terminal-backed indexed
+        // Codex/pi entries never become phone history or command targets.
+        *self.recent.lock().expect("phone recent poisoned") = index.iter().filter(|e| native_ids.contains(&e.id) && e.backend == gitterm_core::chats::ChatBackend::Claude).take(30).map(|e| json!({
+            "session_id": e.id, "backend": "claude", "title": e.title, "cwd": e.cwd.to_string_lossy(), "repo": e.group_name(), "branch": e.branch,
+            "mtime_unix_secs": e.mtime.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(), "running_chat_id": Value::Null,
+        })).collect();
+    }
+}
+impl PhoneHost for NativeHost {
+    fn listing(&self) -> Result<Value, String> {
+        let (mut running, mut recent) = self.list_chats()?;
+        let chats = self.chats.lock().map_err(|_| "phone chats poisoned")?;
+        let workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| "phone workspaces poisoned")?;
+        // A runtime is discoverable after its native tab has an owning workspace.
+        running.retain_mut(|row| {
+            let workspace = row["chat_id"]
+                .as_str()
+                .and_then(|id| chats.get(id))
+                .and_then(|chat| chat.workspace)
+                .and_then(|id| workspaces.by_id.get(&id));
+            if let Some(workspace) = workspace {
+                row["workspace"] = workspace.clone();
+            }
+            workspace.is_some()
+        });
+        recent.retain_mut(|row| {
+            let workspace = running
+                .iter()
+                .find(|chat| chat["claude_session_id"] == row["session_id"])
+                .map(|chat| &chat["workspace"])
+                .or_else(|| {
+                    row["session_id"]
+                        .as_str()
+                        .and_then(|id| workspaces.by_session.get(id))
+                });
+            if let Some(workspace) = workspace {
+                row["workspace"] = workspace.clone();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(json!({"running": running, "recent": recent, "workspaces": workspaces.ordered}))
+    }
+    fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+        let chats = self.chats.lock().map_err(|_| "phone chats poisoned")?;
+        let mut running: Vec<_> = chats.values().filter_map(|chat| {
+            let info = chat.chat.info()?;
+            Some(json!({ "chat_id": info.chat_id, "claude_session_id": info.claude_session_id, "backend": chat.backend,
+                "title": chat.title, "repo": chat.repo, "cwd": info.cwd, "state": match info.activity {
+                    gitterm_core::remote::phone::claude_chats::ChatActivity::Idle => "idle",
+                    gitterm_core::remote::phone::claude_chats::ChatActivity::TurnRunning => "turn_running",
+                    gitterm_core::remote::phone::claude_chats::ChatActivity::AwaitingInput => "awaiting_input",
+                }, "created_unix_secs": info.created_unix_secs, "last_activity_unix_secs": info.last_activity_unix_secs, "attached_clients": info.attached_clients }))
+        }).collect();
+        running.sort_by_key(|row| {
+            (
+                std::cmp::Reverse(row["last_activity_unix_secs"].as_u64().unwrap_or(0)),
+                row["chat_id"].as_str().unwrap_or("").to_string(),
+            )
+        });
+        let mut recent = self
+            .recent
+            .lock()
+            .map_err(|_| "phone recent poisoned")?
+            .clone();
+        for row in &mut recent {
+            row["running_chat_id"] = if let Some(chat) = running
+                .iter_mut()
+                .find(|chat| chat["claude_session_id"] == row["session_id"])
+            {
+                chat["title"] = row["title"].clone();
+                chat["repo"] = row["repo"].clone();
+                chat["chat_id"].clone()
+            } else {
+                Value::Null
+            };
+        }
+        Ok((running, recent))
+    }
+    fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
+        {
+            let chats = self.chats.lock().map_err(|_| "phone chats poisoned")?;
+            if let Some(chat) = chats.values().find(|chat| {
+                chat.chat
+                    .info()
+                    .is_some_and(|i| i.chat_id == id || i.claude_session_id.as_deref() == Some(id))
+            }) {
+                return Ok(Some(chat.history.clone()));
+            }
+        }
+        // Authorization to read history comes from the native-only recent listing.
+        if !self
+            .recent
+            .lock()
+            .map_err(|_| "phone recent poisoned")?
+            .iter()
+            .any(|r| r["session_id"] == id)
+        {
+            return Ok(None);
+        }
+        gitterm_core::remote::phone::phone_http::history_events(id)
+    }
+    fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+        let chats = self.chats.lock().ok()?;
+        let chat = chats.get(id)?;
+        let mut attachment = chat.chat.attach(after, true)?;
+        if after.is_none() || attachment.opened.gap {
+            attachment.history = Some(chat.history.clone());
+        }
+        Some(attachment)
+    }
+    fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
+        let target = self.chats.lock().ok().and_then(|chats| {
+            chats.get(chat.chat_id()).map(|c| {
+                let request = match &command {
+                    HarnessCommand::Answer { request_id, .. } => {
+                        c.requests.get(request_id).cloned()
+                    }
+                    _ => None,
+                };
+                (c.commands.clone(), request)
+            })
+        });
+        Box::pin(async move {
+            let (sender, request) = target.ok_or("Native chat is closed")?;
+            if matches!(command, HarnessCommand::Answer { .. }) && request.is_none() {
+                return Err("that prompt was already answered".into());
+            }
+            let (reply, answer) = oneshot::channel();
+            sender
+                .send(Command {
+                    command,
+                    request,
+                    reply,
+                })
+                .map_err(|_| "Native chat is closed")?;
+            // Do not time out and retry a command which the UI may still admit.
+            answer
+                .await
+                .map_err(|_| "Native chat closed before admitting the command".to_string())?
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PhoneAccess(pub Entity<Service>);
+impl Global for PhoneAccess {}
+pub(crate) struct Service {
+    pub host: Arc<NativeHost>,
+    pub config: Config,
+    pub status: String,
+    pub phones: Option<Arc<PhoneRegistry>>,
+    pub address: Option<SocketAddr>,
+    root: PathBuf,
+    executor: Arc<tokio::runtime::Runtime>,
+    server: Option<gitterm_core::remote::phone::phone_http::Server>,
+    generation: u64,
+    valid: bool,
+}
+impl Service {
+    #[cfg(test)]
+    pub(crate) fn server_is_stopped(&self) -> bool {
+        self.server.is_none() && self.address.is_none()
+    }
+
+    pub fn install(root: PathBuf, cx: &mut App) -> Result<(), String> {
+        let executor = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
+        let config = Config::load(&root);
+        let valid = config.is_ok();
+        let status = config
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "Phone access is off".into());
+        let service = cx.new(|_| Self {
+            host: Arc::default(),
+            config: config.unwrap_or_default(),
+            status,
+            phones: None,
+            address: None,
+            root,
+            executor,
+            server: None,
+            generation: 0,
+            valid,
+        });
+        cx.set_global(PhoneAccess(service.clone()));
+        service.update(cx, |s, cx| {
+            if s.valid && s.config.enabled {
+                s.start(cx);
+            }
+        });
+        Ok(())
+    }
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.valid {
+            return;
+        }
+        let config = Config {
+            enabled,
+            ..self.config.clone()
+        };
+        if let Err(error) = config.save(&self.root) {
+            self.status = error;
+            cx.notify();
+            return;
+        }
+        self.config = config;
+        self.start(cx);
+    }
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.server = None;
+        self.address = None;
+        if !self.config.enabled {
+            self.status = "Phone access is off".into();
+            cx.notify();
+            return;
+        }
+        self.status = "Starting phone access…".into();
+        let generation = self.generation;
+        let root = self.root.clone();
+        let config = self.config.clone();
+        let host = self.host.clone();
+        let started = cx.background_executor().spawn(async move {
+            let address = config.address(interface_addresses()?)?;
+            let phones = PhoneRegistry::load(&root)?;
+            let state = PhoneState::new("This Mac".into(), phones.clone(), host)?;
+            Ok::<_, String>((address, phones, state))
+        });
+        cx.spawn(async move |service, cx| {
+            let result = started.await;
+            _ = service.update(cx, |service, cx| {
+                service.finish_start(generation, result, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn finish_start(
+        &mut self,
+        generation: u64,
+        result: Result<(SocketAddr, Arc<PhoneRegistry>, PhoneState), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation || !self.config.enabled {
+            return;
+        }
+        // Binding is quick and stays on the owner thread: a prepared start
+        // cannot open a listener after the user has turned access off.
+        let result = result.and_then(|(address, phones, state)| {
+            let _entered = self.executor.enter();
+            let server = gitterm_core::remote::phone::phone_http::spawn_owned(state, address)?;
+            Ok((address, phones, server))
+        });
+        match result {
+            Ok((address, phones, server)) => {
+                self.address = Some(address);
+                self.phones = Some(phones);
+                self.server = Some(server);
+                self.status = "Phone access is on · native chats only".into();
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
+    }
+    pub fn list(&self) -> Result<Vec<PairedPhoneInfo>, String> {
+        let phones = match &self.phones {
+            Some(phones) => phones.clone(),
+            None => PhoneRegistry::load(&self.root)?,
+        };
+        Ok(phones
+            .list()
+            .into_iter()
+            .map(|p| PairedPhoneInfo {
+                id: p.id,
+                name: p.name,
+                scope: p.scope.label().into(),
+                created_unix_secs: p.created_unix_secs,
+                last_seen_unix_secs: p.last_seen_unix_secs,
+            })
+            .collect())
+    }
+    pub fn pair(&self, name: &str, scope: &str) -> Result<PhonePairing, String> {
+        let address = self.address.ok_or_else(|| self.status.clone())?;
+        let phones = self.phones.as_ref().ok_or_else(|| self.status.clone())?;
+        let pairing = phones.create_pairing(
+            name,
+            gitterm_core::remote::phone::phones::PhoneScope::parse(scope)?,
+        )?;
+        Ok(PhonePairing {
+            pairing_url: format!("http://{address}/pair#{}", pairing.code),
+            short_code: pairing.short_code,
+            expires_unix_secs: pairing
+                .expires
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            scope: pairing.scope.label().into(),
+        })
+    }
+    pub fn revoke(&self, id: &str) -> Result<bool, String> {
+        let phones = match &self.phones {
+            Some(phones) => phones.clone(),
+            None => PhoneRegistry::load(&self.root)?,
+        };
+        phones.revoke(id)
+    }
+}
+
+impl crate::Shell {
+    pub(crate) fn sync_phone_workspaces(&self, cx: &App) {
+        let Some(service) = cx.try_global::<PhoneAccess>() else {
+            return;
+        };
+        if let Some(catalog) = self.owner.read(cx).iced_catalog() {
+            service
+                .0
+                .read(cx)
+                .host
+                .set_workspaces(catalog, &self.visible_workspace_indices(cx));
+        }
+    }
+    pub(crate) fn open_local_phone_panel(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::phone::{PhonePanel, PhonePanelOutcome};
+        let key = gitterm_core::workspace::LOCAL_GROUP;
+        let panel = cx.new(|cx| {
+            let mut panel = PhonePanel::new(key.into(), "This Mac".into(), window, cx);
+            panel.local = true;
+            panel
+        });
+        if let Some(service) = cx.try_global::<PhoneAccess>().map(|s| s.0.clone()) {
+            panel.update(cx, |panel, cx| panel.observe_access(&service, cx));
+        }
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |shell, _, outcome: &PhonePanelOutcome, window, cx| {
+                match outcome {
+                    PhonePanelOutcome::Close => {
+                        shell.remote.phone = None;
+                        shell.cover_sheet(
+                            shell.new_work_sheet.is_some() || shell.folder_picker().is_some(),
+                            window,
+                            cx,
+                        );
+                    }
+                    _ => shell.local_phone_call(Some(outcome.clone()), cx),
+                }
+                cx.notify();
+            },
+        );
+        self.remote.phone = Some((panel, subscription));
+        self.cover_sheet(true, window, cx);
+        self.local_phone_call(None, cx);
+        cx.notify();
+    }
+    fn local_phone_call(
+        &mut self,
+        outcome: Option<crate::phone::PhonePanelOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::phone::PhonePanelOutcome;
+        use gitterm_core::remote::phone_panel::PhoneRequest;
+        let Some(panel) = self.phone_panel().cloned() else {
+            return;
+        };
+        let service = cx.try_global::<PhoneAccess>().map(|s| s.0.clone());
+        let call = panel.update(cx, |panel, cx| {
+            panel.panel.set_device_name(panel.device_name(cx));
+            let resolve = |_: &str| {
+                service
+                    .clone()
+                    .ok_or_else(|| "Phone access is available in Live mode.".to_string())
+            };
+            let scope = if panel.full {
+                "full"
+            } else if panel.panel.allow_act {
+                "act"
+            } else {
+                "view"
+            };
+            let call = match outcome {
+                Some(PhonePanelOutcome::Create) => panel.panel.create_with_scope(scope, resolve),
+                Some(PhonePanelOutcome::Revoke(id)) => panel.panel.revoke(id, resolve),
+                _ => panel.panel.list(resolve),
+            };
+            cx.notify();
+            call
+        });
+        let Some(call) = call else {
+            return;
+        };
+        let key = call.remote_id;
+        // Pair/revoke persist through the same registry used by the live server.
+        // They never pass through the Iced DesktopStore/settings writer.
+        match call.request {
+            PhoneRequest::List => {
+                let result = call.client.read(cx).list();
+                panel.update(cx, |p, cx| p.phones_loaded(&key, result, cx));
+            }
+            PhoneRequest::Create { device_name, scope } => {
+                let result = call.client.read(cx).pair(&device_name, scope);
+                panel.update(cx, |p, cx| p.pairing_created(&key, result, cx));
+            }
+            PhoneRequest::Revoke { id } => {
+                let result = call.client.read(cx).revoke(&id);
+                panel.update(cx, |p, cx| {
+                    p.panel.revoked(&key, result, |_| Ok(()));
+                    cx.notify();
+                });
+                self.local_phone_call(None, cx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitterm_core::chat::types::{RuntimeRequestKind, TurnStatus};
+    #[test]
+    fn workspace_listing_uses_bar_order_and_tab_identity_and_tracks_rename() {
+        use gitterm_core::{
+            chats::{ChatBackend, ChatIndexEntry},
+            workspace_config::WorkspacesFile,
+        };
+        let file: WorkspacesFile = serde_json::from_value(json!({"active_workspace":0,"workspaces":[
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":"/fixture/repo", "tabs":[
+                {"dir":"/fixture/repo", "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":"recent"}
+            ]},
+            {"name":"Second", "abbrev":"S", "color":"blue", "dir":"/fixture/repo", "tabs":[]}
+        ]})).unwrap();
+        let mut catalog =
+            crate::workspace_config::IcedCatalog::from_document(Path::new("/fixture/config"), file);
+        catalog.order = vec![1, 0];
+        let host = NativeHost::default();
+        host.set_workspaces(&catalog, &catalog.visible_order(None));
+        let entry = ChatIndexEntry {
+            id: "recent".into(),
+            backend: ChatBackend::Claude,
+            path: "/fixture/recent.jsonl".into(),
+            cwd: "/fixture/repo".into(),
+            repo_root: None,
+            is_worktree: false,
+            branch: None,
+            title: "Recent".into(),
+            latest: None,
+            mtime: std::time::SystemTime::UNIX_EPOCH,
+            size: 0,
+            dead_cwd: false,
+            facts: None,
+            root_id: None,
+        };
+        host.indexed(&[entry], &native_session_ids(&catalog.workspaces));
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        host.register(
+            "native-pi",
+            Path::new("/fixture/repo"),
+            Some("recent".into()),
+            "pi".into(),
+            commands,
+        );
+        host.set_chat_workspace("native-pi", 2);
+        let listing = host.listing().unwrap();
+        assert_eq!(
+            listing["workspaces"],
+            json!([{"id":2,"name":"Second"},{"id":1,"name":"First"}])
+        );
+        assert_eq!(listing["running"][0]["backend"], "pi");
+        assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
+        // Running ownership takes precedence over an older saved tab identity.
+        assert_eq!(listing["recent"][0]["workspace"], listing["workspaces"][0]);
+        host.remove("native-pi");
+        catalog.workspaces[0].name = "Renamed".into();
+        catalog.order = vec![0, 1];
+        host.set_workspaces(&catalog, &[0]);
+        let listing = host.listing().unwrap();
+        assert!(listing["running"].as_array().unwrap().is_empty());
+        assert_eq!(listing["workspaces"], json!([{"id":1,"name":"Renamed"}]));
+        assert_eq!(
+            listing["recent"][0]["workspace"],
+            json!({"id":1,"name":"Renamed"})
+        );
+    }
+    #[gpui::test]
+    fn a_prepared_start_cannot_listen_after_access_is_off(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| Service::install(dir.path().into(), cx).unwrap());
+        let service = cx.read_global::<PhoneAccess, _>(|phone, _| phone.0.clone());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let phones = PhoneRegistry::load(dir.path()).unwrap();
+        service.update(cx, |service, cx| {
+            let state = PhoneState::new("Fixture".into(), phones, service.host.clone()).unwrap();
+            service.generation = 1;
+            service.config.enabled = false;
+            service.finish_start(
+                0,
+                Ok((address, PhoneRegistry::load(dir.path()).unwrap(), state)),
+                cx,
+            );
+            assert!(service.server_is_stopped());
+        });
+        assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[test]
+    fn phone_config_is_opt_in_tailnet_ipv4_only_and_keeps_settings_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = b"{\"unknown_setting\":true}\n";
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let config = Config::load(dir.path()).unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.port, 17778);
+        let tailnet = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+        assert!(config.address([tailnet]).is_err());
+        let config = Config {
+            enabled: true,
+            ..config
+        };
+        for address in [
+            "127.0.0.1",
+            "192.0.2.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "::1",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(config.address([address.parse().unwrap()]).is_err());
+        }
+        assert!(config.address([]).is_err());
+        assert_eq!(
+            config.address([tailnet]).unwrap(),
+            SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 17778))
+        );
+        assert!(config.address(["100.127.255.255".parse().unwrap()]).is_ok());
+        config.save(dir.path()).unwrap();
+        assert!(Config::load(dir.path()).unwrap().enabled);
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json")).unwrap(),
+            settings
+        );
+        std::fs::write(dir.path().join(CONFIG_FILE), b"malformed").unwrap();
+        assert!(Config::load(dir.path()).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join(CONFIG_FILE)).unwrap(),
+            b"malformed"
+        );
+    }
+    #[test]
+    fn native_history_authority_excludes_cli_agent_and_legacy_remote_workspaces() {
+        use gitterm_core::{
+            remote::config::WorkspaceLocationConfig,
+            workspace_config::{RemoteSessionConfig, WorkspaceConfig},
+        };
+        let local: WorkspaceConfig = serde_json::from_value(json!({
+            "name":"Fixture", "abbrev":"F", "color":"blue", "dir":"/fixture/repo", "tabs":[
+                {"dir":"/fixture/repo", "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":"native"},
+                {"dir":"/fixture/repo", "chat_session_id":"terminal"}
+            ]
+        })).unwrap();
+        let mut agent = local.clone();
+        agent.location = Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id: "fixture".into(),
+            workspace_id: "fixture".into(),
+            root: "/fixture/repo".into(),
+        });
+        let mut legacy = local.clone();
+        legacy.remote_session = Some(RemoteSessionConfig {
+            label: "Fixture".into(),
+            host_name: "fixture.invalid".into(),
+            ssh_target: "fixture.invalid".into(),
+            identity_file: String::new(),
+            tmux_path: "tmux".into(),
+            session_name: "fixture".into(),
+            remote_dir: "/fixture/repo".into(),
+            shell_command: "sh".into(),
+            codex_command: None,
+            claude_command: None,
+        });
+        assert!(native_session_ids(&[agent, legacy]).is_empty());
+        assert_eq!(
+            native_session_ids(&[local]),
+            std::collections::HashSet::from(["native".into()])
+        );
+    }
+
+    #[test]
+    fn terminal_sessions_are_absent_even_when_the_backend_also_has_native_chats() {
+        use gitterm_core::chats::{ChatBackend, ChatIndexEntry};
+        let entry = |id: &str, backend| ChatIndexEntry {
+            id: id.into(),
+            backend,
+            path: format!("/fixture/{id}.jsonl").into(),
+            cwd: "/fixture/repo".into(),
+            repo_root: None,
+            is_worktree: false,
+            branch: None,
+            title: id.into(),
+            latest: None,
+            mtime: std::time::SystemTime::UNIX_EPOCH,
+            size: 0,
+            dead_cwd: false,
+            facts: None,
+            root_id: None,
+        };
+        let host = NativeHost::default();
+        host.indexed(
+            &[
+                entry("native", ChatBackend::Claude),
+                entry("claude-cli", ChatBackend::Claude),
+                entry("codex-cli", ChatBackend::Codex),
+                entry("pi-terminal", ChatBackend::Pi),
+            ],
+            &std::collections::HashSet::from([
+                "native".into(),
+                "codex-cli".into(),
+                "pi-terminal".into(),
+            ]),
+        );
+        let (running, recent) = host.list_chats().unwrap();
+        assert!(running.is_empty());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["session_id"], "native");
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        host.register(
+            "native-runtime",
+            Path::new("/fixture/worktree"),
+            Some("native".into()),
+            "claude".into(),
+            commands,
+        );
+        host.publish(
+            "native-runtime",
+            Some("initial prompt".into()),
+            &[],
+            Default::default(),
+            &[],
+            false,
+        );
+        let (running, recent) = host.list_chats().unwrap();
+        assert_eq!(running[0]["title"], "native");
+        assert_eq!(running[0]["repo"], "repo");
+        assert_eq!(recent[0]["running_chat_id"], "native-runtime");
+        for terminal in ["claude-cli", "codex-cli", "pi-terminal"] {
+            assert!(host.history(terminal).unwrap().is_none());
+            assert!(host.attach(terminal, None).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_attach_freezes_history_at_its_replay_boundary() {
+        let host = NativeHost::default();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        host.register(
+            "chat",
+            Path::new("/fixture/repo"),
+            None,
+            "claude".into(),
+            commands,
+        );
+        host.publish(
+            "chat",
+            None,
+            &[AgentEvent::Harness(HarnessEvent::TextDelta("first".into()))],
+            Default::default(),
+            &[HarnessEvent::TextDelta("first".into())],
+            false,
+        );
+        let mut attachment = host.attach("chat", None).unwrap();
+        assert_eq!(attachment.opened.head_seq, 1);
+        host.publish(
+            "chat",
+            None,
+            &[AgentEvent::Harness(HarnessEvent::TextDelta(
+                "firstsecond".into(),
+            ))],
+            Default::default(),
+            &[HarnessEvent::TextDelta("second".into())],
+            false,
+        );
+        assert_eq!(
+            attachment.history.as_ref().unwrap()[0]["event"]["data"],
+            "first"
+        );
+        let live = attachment.live.recv().await.unwrap();
+        assert_eq!(live.seq, 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&live.json).unwrap()["data"],
+            "second"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_native_backends_list_state_replay_standing_and_stream() {
+        let host = NativeHost::default();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let claude = host.register(
+            "native-claude",
+            Path::new("/fixture/repo"),
+            Some("session-claude".into()),
+            "claude".into(),
+            commands.clone(),
+        );
+        let acp = host.register(
+            "native-acp",
+            Path::new("/fixture/repo"),
+            Some("session-acp".into()),
+            "acp".into(),
+            commands,
+        );
+        claude.ingest(&HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        });
+        acp.ingest(&HarnessEvent::RuntimeRequest {
+            request_id: "permission".into(),
+            tool_use_id: "tool".into(),
+            kind: RuntimeRequestKind::Permission {
+                tool_name: "Bash".into(),
+                input: json!({}),
+                suggestions: vec![],
+                decision_reason: None,
+            },
+        });
+        host.publish(
+            "native-acp",
+            Some("ACP title".into()),
+            &[AgentEvent::user_prompt("fixture history")],
+            Default::default(),
+            &[],
+            false,
+        );
+        let (rows, _) = host.list_chats().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r["backend"] == "claude" && r["state"] == "turn_running")
+        );
+        assert!(rows.iter().any(|r| r["backend"] == "acp"
+            && r["state"] == "awaiting_input"
+            && r["title"] == "ACP title"));
+        assert!(host.attach("terminal", None).is_none());
+        assert!(host.history("terminal").unwrap().is_none());
+        let mut attached = host.attach("native-acp", Some(0)).unwrap();
+        assert_eq!(attached.replay.len(), 1);
+        assert_eq!(attached.replay[0].seq, 1);
+        acp.ingest(&HarnessEvent::TextDelta("live".into()));
+        assert_eq!(attached.live.recv().await.unwrap().seq, 2);
+        let standing = host.attach("native-acp", Some(2)).unwrap();
+        assert!(standing.replay.is_empty());
+        assert_eq!(standing.redelivered.len(), 1);
+        assert!(standing.redelivered[0].json.contains("runtime_request"));
+        assert_eq!(
+            host.history("session-acp").unwrap().unwrap()[0]["text"],
+            "fixture history"
+        );
+        claude.ingest(&HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: json!({}),
+            cost_usd: None,
+            rate_limit: None,
+        });
+        assert!(
+            host.list_chats()
+                .unwrap()
+                .0
+                .iter()
+                .any(|r| r["backend"] == "claude" && r["state"] == "idle")
+        );
+        host.remove("native-acp");
+        assert!(host.attach("native-acp", None).is_none());
+    }
+}

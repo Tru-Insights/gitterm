@@ -2236,6 +2236,17 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
     let owner = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()
         .map(|source| source.owner.clone());
+    if let Some(phone) = cx.try_global::<crate::phone_host::PhoneAccess>() {
+        let native_ids = owner
+            .as_ref()
+            .and_then(|owner| owner.upgrade())
+            .and_then(|owner| {
+                let catalog = owner.read(cx).iced_catalog()?;
+                Some(crate::phone_host::native_session_ids(&catalog.workspaces))
+            })
+            .unwrap_or_default();
+        phone.0.read(cx).host.indexed(index, &native_ids);
+    }
     let claims = owner
         .as_ref()
         .and_then(|owner| owner.upgrade())

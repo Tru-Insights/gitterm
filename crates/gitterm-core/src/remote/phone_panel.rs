@@ -57,6 +57,7 @@ pub fn scope_label(scope: &str) -> String {
     match scope {
         "view" => "view only".to_string(),
         "act" => "can send and approve".to_string(),
+        "full" => "full access".to_string(),
         other => other.to_string(),
     }
 }
@@ -168,6 +169,16 @@ impl<Q> PhonePanel<Q> {
         &mut self,
         resolve: impl FnOnce(&str) -> Result<C, String>,
     ) -> Option<PhoneCall<C>> {
+        self.create_with_scope(requested_scope(self.allow_act), resolve)
+    }
+
+    /// A host with explicit scope choices uses the same name/busy/call rules.
+    /// The registry remains the authority for supported scopes.
+    pub fn create_with_scope<C>(
+        &mut self,
+        scope: &'static str,
+        resolve: impl FnOnce(&str) -> Result<C, String>,
+    ) -> Option<PhoneCall<C>> {
         if self.busy {
             return None;
         }
@@ -176,7 +187,6 @@ impl<Q> PhonePanel<Q> {
             self.error = Some(NAME_REQUIRED.to_string());
             return None;
         }
-        let scope = requested_scope(self.allow_act);
         let client = self.start(resolve)?;
         Some(self.call(PhoneRequest::Create { device_name, scope }, client))
     }
