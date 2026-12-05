@@ -3252,10 +3252,7 @@ impl crate::Shell {
         let mut filter = self.find_state.borrow().filter().clone();
         let machine = self.active_machine(cx);
         let workspace = self.active(cx).workspace.id;
-        let saved = self
-            .owner
-            .read(cx)
-            .iced_workspace(workspace);
+        let saved = self.owner.read(cx).iced_workspace(workspace);
         let root = saved
             .as_ref()
             .map(|saved| match &saved.location {
