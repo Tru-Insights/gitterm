@@ -95,6 +95,9 @@ pub struct ChatFacts {
     /// Version of the human-only issue provenance rule; absent means legacy.
     #[serde(default, skip_serializing_if = "issue_keys_unversioned")]
     pub issue_keys_version: u32,
+    /// Version of the shell-script PR-create rule used by a complete transcript scan.
+    #[serde(default, skip_serializing_if = "issue_keys_unversioned")]
+    pub created_prs_version: u32,
     /// Keep fields written by newer clients through read/merge/write cycles.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -140,6 +143,7 @@ fn issue_keys_unversioned(version: &u32) -> bool {
 }
 
 pub const ISSUE_KEYS_VERSION: u32 = 1;
+pub const CREATED_PRS_VERSION: u32 = 1;
 
 /// Whether `path` names a markdown file (`.md` / `.markdown`, any case).
 pub fn is_markdown_path(path: &Path) -> bool {
