@@ -7,7 +7,7 @@
 //! effects asynchronously, returning their exact index/preview stamps. Open
 //! focuses an existing conversation. Live resume, ownership and indexing controls
 //! reach the shared shell paths; Preview emits Unavailable. On
-//! workspace changes update Filter.machine/workspace_root; refresh both entities
+//! workspace changes update Filter.machine/workspace_root/owned chat ids; refresh both entities
 //! after reductions or host-fact changes. Closing returns to the host's overview.
 
 use std::{
@@ -550,6 +550,11 @@ fn widen_suggestions(state: &State, facts: &FindFacts) -> Vec<Control> {
                     filter.workspace_root.as_deref()
                 } else {
                     None
+                },
+                if workspace {
+                    &filter.workspace_chat_ids
+                } else {
+                    &[]
                 },
                 filter.backend,
                 &query,
@@ -3247,10 +3252,9 @@ impl crate::Shell {
         let mut filter = self.find_state.borrow().filter().clone();
         let machine = self.active_machine(cx);
         let workspace = self.active(cx).workspace.id;
-        let root = self
-            .owner
-            .read(cx)
-            .iced_workspace(workspace)
+        let saved = self.owner.read(cx).iced_workspace(workspace);
+        let root = saved
+            .as_ref()
             .map(|saved| match &saved.location {
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
                     root,
@@ -3259,9 +3263,14 @@ impl crate::Shell {
                 _ => PathBuf::from(&saved.dir),
             })
             .or_else(|| self.data.terminal_cwd(workspace, cx));
-        if filter.machine != machine || filter.workspace_root != root {
+        let workspace_chat_ids = saved.map(|saved| saved.chats.clone()).unwrap_or_default();
+        if filter.machine != machine
+            || filter.workspace_root != root
+            || filter.workspace_chat_ids != workspace_chat_ids
+        {
             filter.machine = machine;
             filter.workspace_root = root;
+            filter.workspace_chat_ids = workspace_chat_ids;
             self.reduce_find(Intent::SetFilter(filter), window, cx);
         }
         let regions = &self.active(cx).store.regions;

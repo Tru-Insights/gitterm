@@ -62,6 +62,7 @@ fn find_reducer_preserves_stage45_filter_fixture() {
                 .map(|label| ChatBackend::from_label(label).unwrap()),
             machine: None,
             workspace_root: Some(PathBuf::from("/fixture/alpha")),
+            workspace_chat_ids: Vec::new(),
         }));
         let ids: Vec<_> = state
             .filtered_entries()

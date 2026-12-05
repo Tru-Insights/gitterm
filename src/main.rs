@@ -10531,11 +10531,14 @@ impl App {
         &self,
         entries: &'a [chats::ChatIndexEntry],
         ws_root: Option<&Path>,
+        owned_chat_ids: &[String],
         query: &str,
     ) -> Vec<&'a chats::ChatIndexEntry> {
         entries
             .iter()
-            .filter(|entry| ws_root.is_none_or(|dir| entry.in_workspace(dir)))
+            .filter(|entry| {
+                ws_root.is_none_or(|dir| entry.in_workspace_or_owned(dir, owned_chat_ids))
+            })
             .filter(|entry| {
                 self.chat_backend_filter
                     .is_none_or(|backend| entry.backend == backend)
@@ -10558,13 +10561,13 @@ impl App {
         let query = self.chat_query.to_lowercase();
         let entries = match self.chat_scope {
             chats::ChatScope::Workspace if !remote => {
-                self.filter_chat_entries(&self.chat_index, Some(&root), &query)
+                self.filter_chat_entries(&self.chat_index, Some(&root), &ws.chats, &query)
             }
             chats::ChatScope::Machine if !remote => {
-                self.filter_chat_entries(&self.chat_index, None, &query)
+                self.filter_chat_entries(&self.chat_index, None, &[], &query)
             }
             chats::ChatScope::Everywhere => {
-                self.filter_chat_entries(&self.chat_index, None, &query)
+                self.filter_chat_entries(&self.chat_index, None, &[], &query)
             }
             _ => return None,
         };
@@ -43114,6 +43117,10 @@ impl App {
                 WorkspaceLocation::RemoteAgent { root, .. } => PathBuf::from(root),
                 _ => ws.dir.clone(),
             });
+        let workspace_chat_ids = self
+            .active_workspace()
+            .map(|ws| ws.chats.as_slice())
+            .unwrap_or(&[]);
         let query = self.chat_query.to_lowercase();
 
         // (remote id, entries) per machine section, in render order.
@@ -43124,6 +43131,7 @@ impl App {
                 self.filter_chat_entries(
                     self.chat_entries_for_machine(active_remote_id.as_deref()),
                     workspace_root.as_deref(),
+                    workspace_chat_ids,
                     &query,
                 ),
             )),
@@ -43132,13 +43140,14 @@ impl App {
                 self.filter_chat_entries(
                     self.chat_entries_for_machine(active_remote_id.as_deref()),
                     None,
+                    &[],
                     &query,
                 ),
             )),
             chats::ChatScope::Everywhere => {
                 sections.push((
                     None,
-                    self.filter_chat_entries(&self.chat_index, None, &query),
+                    self.filter_chat_entries(&self.chat_index, None, &[], &query),
                 ));
                 for agent in &self.remote_agent_defs {
                     sections.push((
@@ -43146,6 +43155,7 @@ impl App {
                         self.filter_chat_entries(
                             self.chat_entries_for_machine(Some(&agent.id)),
                             None,
+                            &[],
                             &query,
                         ),
                     ));
@@ -43455,6 +43465,7 @@ impl App {
                 .filter_chat_entries(
                     self.chat_entries_for_machine(active_remote_id.as_deref()),
                     None,
+                    &[],
                     &query,
                 )
                 .len();
@@ -43462,7 +43473,7 @@ impl App {
                 let mut n = 0;
                 if active_remote_id.is_some() {
                     n += self
-                        .filter_chat_entries(&self.chat_index, None, &query)
+                        .filter_chat_entries(&self.chat_index, None, &[], &query)
                         .len();
                 }
                 for agent in &self.remote_agent_defs {
@@ -43471,6 +43482,7 @@ impl App {
                             .filter_chat_entries(
                                 self.chat_entries_for_machine(Some(&agent.id)),
                                 None,
+                                &[],
                                 &query,
                             )
                             .len();
