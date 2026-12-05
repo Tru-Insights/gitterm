@@ -465,6 +465,40 @@ pub(crate) struct Service {
     server: Option<gitterm_core::remote::phone::phone_http::Server>,
     generation: u64,
     valid: bool,
+    /// Keeps the Mac from idle-sleeping on the power adapter while the server runs.
+    awake: Option<KeepAwake>,
+}
+
+/// `caffeinate -s` holds macOS's "prevent system sleep" assertion, which macOS
+/// honours only on AC power (owner decision 2026-12-05: plugged in only), so on
+/// battery or with the lid closed the Mac sleeps as usual. `-w` ends it if GPUI
+/// exits without dropping it.
+struct KeepAwake(std::process::Child);
+impl KeepAwake {
+    fn start() -> Option<Self> {
+        if cfg!(test) || !cfg!(target_os = "macos") {
+            return None;
+        }
+        match std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-s", "-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => Some(Self(child)),
+            Err(error) => {
+                eprintln!("[phone] could not keep this Mac awake on power: {error}");
+                None
+            }
+        }
+    }
+}
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        _ = self.0.kill();
+        _ = self.0.wait();
+    }
 }
 impl Service {
     #[cfg(test)]
@@ -498,6 +532,7 @@ impl Service {
             server: None,
             generation: 0,
             valid,
+            awake: None,
         });
         cx.set_global(PhoneAccess(service.clone()));
         service.update(cx, |s, cx| {
@@ -527,6 +562,7 @@ impl Service {
         self.generation += 1;
         self.server = None;
         self.address = None;
+        self.awake = None;
         if !self.config.enabled {
             self.status = "Phone access is off".into();
             cx.notify();
@@ -571,7 +607,10 @@ impl Service {
                 self.address = Some(address);
                 self.phones = Some(phones);
                 self.server = Some(server);
-                self.status = "Phone access is on · native chats only".into();
+                self.awake = KeepAwake::start();
+                self.status =
+                    "Phone access is on · native chats only · Mac stays awake while plugged in"
+                        .into();
             }
             Err(error) => self.status = error,
         }
