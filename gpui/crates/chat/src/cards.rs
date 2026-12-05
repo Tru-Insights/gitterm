@@ -402,6 +402,7 @@ impl CardView {
                         head = head.child(
                             div()
                                 .debug_selector(move || format!("question-chip-{index}"))
+                                .flex_none()
                                 .text_size(px(appearance.size(10.)))
                                 .text_color(rgb(palette.base))
                                 .bg(rgb(palette.accent))
@@ -411,7 +412,15 @@ impl CardView {
                                 .child(question.header.to_uppercase()),
                         );
                     }
-                    head = head.child(question.question.clone());
+                    // Iced's .rq-qhead span shrinks and wraps; a bare GPUI text
+                    // child keeps its one-line width and is clipped by the card.
+                    head = head.child(
+                        div()
+                            .debug_selector(move || format!("question-text-{index}"))
+                            .flex_1()
+                            .min_w_0()
+                            .child(question.question.clone()),
+                    );
                     if question.multi_select {
                         head = head.child(
                             div()

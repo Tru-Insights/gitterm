@@ -547,6 +547,29 @@ fn single_question_has_inline_chip_options_actions_and_sending_state(cx: &mut Te
 }
 
 #[gpui::test]
+fn long_question_text_wraps_inside_the_card_like_iced(cx: &mut TestAppContext) {
+    let intents = Rc::new(RefCell::new(vec![]));
+    let long = "Placeholder question that is much longer than one line of the card, so it has to wrap onto further lines instead of running past the right edge where it would be clipped";
+    let (_, cx) = question_fixture(
+        json!([{"header":"Scope", "question": long, "options":[{"label":"Yes"}, {"label":"No"}]}]),
+        intents,
+        cx,
+    );
+    let chip = cx.debug_bounds("question-chip-0").unwrap();
+    let heading = cx.debug_bounds("question-heading-0").unwrap();
+    let options = cx.debug_bounds("question-options-0").unwrap();
+    assert!(
+        heading.size.height > chip.size.height * 2.,
+        "{heading:?} did not wrap"
+    );
+    let text = cx.debug_bounds("question-text-0").unwrap();
+    assert!(
+        text.right() <= options.right(),
+        "{text:?} runs past {options:?}"
+    );
+}
+
+#[gpui::test]
 fn multi_question_wraps_and_sends_options_in_payload_order_plus_other(cx: &mut TestAppContext) {
     let intents = Rc::new(RefCell::new(vec![]));
     let (_, cx) = question_fixture(
