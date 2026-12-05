@@ -4709,6 +4709,7 @@ impl Shell {
             menu_context.push_str(" IcedTerminalSearch");
         }
         div()
+            .capture_any_mouse_down(|_, window, _| content::focus::mouse_down(window))
             .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                 if event.button == gpui::MouseButton::Left {
                     this.finish_preference_resize(cx);

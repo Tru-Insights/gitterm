@@ -6,6 +6,7 @@
 //! A local message can only request viewer dismissal. Document links follow the
 //! Iced Viewer network/navigation policy; a remote Page has its own login store and policy.
 pub(crate) mod actions;
+pub(crate) mod focus;
 pub mod host;
 pub mod overlay;
 mod session;

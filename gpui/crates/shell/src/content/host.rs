@@ -473,18 +473,7 @@ impl SurfaceHost for LocalWebKitHost {
 
     fn hide(&mut self) {
         self.view.setHidden(true);
-        // Hidden WebKit must not keep receiving keyboard input. Do not disturb
-        // a native dialog's responder when another cover calls hide again.
-        if let Some(window) = self.view.window()
-            && window.firstResponder().is_some_and(|responder| {
-                responder
-                    .downcast_ref::<NSView>()
-                    .is_some_and(|view| view.isDescendantOf(&self.view))
-            })
-            && !window.makeFirstResponder(Some(&self.parent))
-        {
-            window.makeFirstResponder(None);
-        }
+        super::focus::reclaim_from(&self.parent, &self.view);
     }
 
     fn clear(&mut self) {

@@ -11,11 +11,15 @@ struct Fake {
     placed: Vec<VisualPlacement>,
     inbox: VecDeque<VisualMessage>,
     themes: Vec<bool>,
+    reclaimed: usize,
 }
 struct FakeSurface(Rc<RefCell<Fake>>);
 impl VisualSurface for FakeSurface {
     fn place(&mut self, placement: VisualPlacement) {
         self.0.borrow_mut().placed.push(placement);
+    }
+    fn reclaim_focus(&mut self) {
+        self.0.borrow_mut().reclaimed += 1;
     }
     fn drain(&mut self) -> Vec<VisualMessage> {
         self.0.borrow_mut().inbox.drain(..).collect()
@@ -122,11 +126,15 @@ fn html_reply_expands_closes_and_esc_collapses_as_iced(cx: &mut TestAppContext) 
     let back = fake.borrow().placed.last().copied().unwrap();
     assert_eq!(back.bounds.size.height, px(240.));
 
+    assert_eq!(fake.borrow().reclaimed, 1);
+
     // Esc in the app collapses.
     click(format!("visual-{id}-Expand"), cx);
     cx.simulate_keystrokes("escape");
     assert!(shown(format!("visual-{id}-Expand"), cx));
     cx.read(|cx| assert!(chat.read(cx).expanded_visual.is_none()));
+
+    assert_eq!(fake.borrow().reclaimed, 2);
 
     // Esc inside the frame comes back as a bridge message.
     click(format!("visual-{id}-Expand"), cx);
@@ -134,6 +142,7 @@ fn html_reply_expands_closes_and_esc_collapses_as_iced(cx: &mut TestAppContext) 
     cx.update(|_, cx| reply.update(cx, |reply, cx| reply.pump(cx)));
     assert!(shown(format!("visual-{id}-Expand"), cx));
     cx.read(|cx| assert!(chat.read(cx).expanded_visual.is_none()));
+    assert_eq!(fake.borrow().reclaimed, 3);
 }
 
 #[gpui::test]
@@ -287,4 +296,104 @@ fn only_valid_html_render_results_become_visual_replies() {
     assert!(visual_link("HTTPS://example.com/path?q#f"));
     assert!(!visual_link("https://a@b.com"));
     assert!(!visual_link("ftp://example.com"));
+}
+
+#[gpui::test]
+fn composer_only_redraw_places_visual_in_every_cached_frame(cx: &mut TestAppContext) {
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    let (chat, cx) = setup(Some(fake.clone()), "html_render", cx);
+    chat.update_in(cx, |view, window, cx| {
+        view.set_read_only(None, cx);
+        view.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+    });
+    cx.simulate_keystrokes("left");
+    draw(cx);
+    let renders = super::super::perf::TRANSCRIPTS.get();
+    let placement = *fake.borrow().placed.last().unwrap();
+    for _ in 0..5 {
+        fake.borrow_mut().placed.clear();
+        cx.simulate_input("x");
+        chat.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        assert_eq!(fake.borrow().placed.last(), Some(&placement));
+    }
+    assert_eq!(
+        super::super::perf::TRANSCRIPTS.get(),
+        renders,
+        "composer redraws must keep reusing transcript paint"
+    );
+}
+
+#[gpui::test]
+fn cached_visual_placements_stop_when_chat_is_not_drawn(cx: &mut TestAppContext) {
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    let (chat, cx) = setup(Some(fake.clone()), "html_render", cx);
+    fake.borrow_mut().placed.clear();
+    cx.update(|window, cx| {
+        window.replace_root(cx, |window, cx| {
+            let empty = cx.new(|_| gpui::EmptyView);
+            Root::new(empty, window, cx)
+        });
+    });
+    draw(cx);
+    assert!(
+        fake.borrow().placed.is_empty(),
+        "hidden chat placed a frame"
+    );
+    cx.update(|window, cx| {
+        window.replace_root(cx, |window, cx| Root::new(chat, window, cx));
+    });
+    draw(cx);
+    assert!(
+        !fake.borrow().placed.is_empty(),
+        "chat did not restore its frame"
+    );
+}
+
+#[gpui::test]
+fn full_transcript_prepaint_discards_scrolled_out_visual_placements(cx: &mut TestAppContext) {
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    let (chat, cx) = setup(Some(fake.clone()), "html_render", cx);
+    fake.borrow_mut().placed.clear();
+    chat.update(cx, |chat, cx| {
+        for index in 0..40 {
+            chat.append_record(
+                &Record {
+                    at_ms: None,
+                    entry: Entry::UserPrompt(format!("Synthetic prompt {index}")),
+                },
+                cx,
+            );
+        }
+    });
+    draw(cx);
+    assert!(
+        fake.borrow()
+            .placed
+            .iter()
+            .all(|placement| placement.visible.size.width <= px(0.)
+                || placement.visible.size.height <= px(0.)),
+        "scrolled-out reply kept its old visible placement"
+    );
+    fake.borrow_mut().placed.clear();
+    chat.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    assert!(
+        fake.borrow().placed.is_empty(),
+        "cache replay restored stale geometry"
+    );
+    chat.update(cx, |chat, cx| {
+        chat.scroller
+            .update(cx, |state, cx| _ = state.scroll_to_item(0, cx));
+    });
+    draw(cx);
+    assert!(
+        fake.borrow()
+            .placed
+            .iter()
+            .any(|placement| placement.visible.size.width > px(0.)
+                && placement.visible.size.height > px(0.)),
+        "scrolling back did not restore the reply"
+    );
 }
