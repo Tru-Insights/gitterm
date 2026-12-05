@@ -44,6 +44,9 @@ pub struct ChatIndexEntry {
     pub root_id: Option<String>,
 }
 
+/// Shortest search that may match a chat's session ID.
+const MIN_ID_QUERY_CHARS: usize = 6;
+
 /// Which field of a chat a search matched (TRU-166). The row names the
 /// field when it is not one already on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,9 @@ pub enum QueryMatch {
     IssueKey(String),
     Repo(String),
     Child(String),
+    /// The start of the chat's own session ID, as shown in tab tooltips,
+    /// delegation records and transcript file names.
+    Id,
 }
 
 impl QueryMatch {
@@ -64,6 +70,7 @@ impl QueryMatch {
             QueryMatch::IssueKey(key) => Some(format!("matched key {key}")),
             QueryMatch::Repo(name) => Some(format!("matched repo {name}")),
             QueryMatch::Child(title) => Some(format!("matched child · {title}")),
+            QueryMatch::Id => Some("matched chat ID".into()),
         }
     }
 }
@@ -213,6 +220,13 @@ impl ChatIndexEntry {
         }
         if self.branch.as_deref().is_some_and(hit) {
             return Some(QueryMatch::Branch);
+        }
+        // Prefix only, and long enough that short words ("add", "cafe") do
+        // not match hex IDs by accident.
+        if query_lower.chars().count() >= MIN_ID_QUERY_CHARS
+            && self.id.to_lowercase().starts_with(query_lower)
+        {
+            return Some(QueryMatch::Id);
         }
         let facts = self.facts.as_ref()?;
         if let Some(key) = facts.issue_keys.iter().find(|key| hit(key)) {
@@ -528,6 +542,14 @@ mod tests {
         assert_eq!(entry.query_match("main"), Some(QueryMatch::Branch));
         assert!(!entry.matches_query("blobfs"));
         assert!(entry.matches_query(""));
+        entry.id = "8a772b71-0000-4000-8000-000000000000".into();
+        assert_eq!(entry.query_match("8a772b71"), Some(QueryMatch::Id));
+        assert_eq!(entry.query_match("8a772b"), Some(QueryMatch::Id));
+        assert_eq!(QueryMatch::Id.label().as_deref(), Some("matched chat ID"));
+        // Too short, or not the start of the ID.
+        assert!(!entry.matches_query("8a77"));
+        assert!(!entry.matches_query("772b71"));
+        entry.id = "c".into();
         entry.facts = Some(ChatFacts {
             issue_keys: vec!["PRJ-101".into(), "PRJ-102".into()],
             repos_touched: vec![RepoTouch {
