@@ -1,3 +1,4 @@
+use crate::composer::ComposerRender as _;
 mod derived;
 mod external;
 /// The host validates the current chat checkout before opening its editor.
