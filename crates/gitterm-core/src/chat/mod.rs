@@ -12,6 +12,8 @@ pub mod tool_input;
 
 pub mod context;
 
+pub mod voice;
+
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
