@@ -38,10 +38,12 @@ pub struct VisualPlacement {
     pub visible: Bounds<Pixels>,
 }
 
-/// One native frame. `place` is called in prepaint each frame it is painted;
+/// One native frame. `place` is called in prepaint, including cached frames;
 /// the host hides a frame that was not placed in the frame just drawn.
 pub trait VisualSurface {
     fn place(&mut self, placement: VisualPlacement);
+    /// Return keyboard input to GPUI even while the inline frame stays visible.
+    fn reclaim_focus(&mut self);
     fn drain(&mut self) -> Vec<VisualMessage>;
     /// Iced's `render.setTheme`: restyle the loaded frame in place.
     fn set_theme(&mut self, light: bool);
@@ -55,6 +57,46 @@ pub type VisualFactory =
 pub struct VisualHost(pub VisualFactory);
 impl gpui::Global for VisualHost {}
 
+type PlacedVisual = (gpui::WeakEntity<VisualReply>, VisualPlacement);
+
+/// The native host needs placement every frame, while GPUI can reuse the
+/// transcript's prepaint. Replace this list on full prepaint and replay it
+/// outside that cache boundary. It holds only drawn replies, never whole rows.
+#[derive(Clone, Default)]
+pub(super) struct VisualPlacements(Rc<RefCell<Vec<PlacedVisual>>>);
+
+impl VisualPlacements {
+    pub(super) fn begin(&self) -> impl IntoElement {
+        let placements = self.clone();
+        canvas(
+            move |_, _, _| placements.0.borrow_mut().clear(),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+
+    pub(super) fn replay(&self) -> impl IntoElement {
+        let placements = self.clone();
+        canvas(
+            move |_, _, cx| {
+                for (reply, placement) in placements.0.borrow().iter() {
+                    _ = reply.update(cx, |reply, _| {
+                        if !reply.expanded
+                            && let Some(surface) = &mut reply.surface
+                        {
+                            surface.place(*placement);
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
 pub(super) type VisualExpand = Rc<dyn Fn(Option<Entity<VisualReply>>, &mut App)>;
 
 pub(super) struct VisualReply {
@@ -67,6 +109,7 @@ pub(super) struct VisualReply {
     pub(super) expanded: bool,
     focus: FocusHandle,
     on_expand: VisualExpand,
+    placements: VisualPlacements,
     pump: Option<Task<()>>,
 }
 
@@ -76,6 +119,7 @@ impl VisualReply {
         (html, height): (String, u32),
         light: bool,
         on_expand: VisualExpand,
+        placements: VisualPlacements,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -88,6 +132,7 @@ impl VisualReply {
             expanded: false,
             focus: cx.focus_handle(),
             on_expand,
+            placements,
             pump: None,
         }
     }
@@ -104,15 +149,20 @@ impl VisualReply {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.expanded = !self.expanded;
         if self.expanded {
+            self.collapse(cx);
+        } else {
+            self.expanded = true;
             self.focus.focus(window, cx);
+            (self.on_expand)(Some(cx.entity()), cx);
+            cx.notify();
         }
-        (self.on_expand)(self.expanded.then(|| cx.entity()), cx);
-        cx.notify();
     }
 
     pub(super) fn collapse(&mut self, cx: &mut Context<Self>) {
+        if let Some(surface) = &mut self.surface {
+            surface.reclaim_focus();
+        }
         if self.expanded {
             self.expanded = false;
             (self.on_expand)(None, cx);
@@ -218,9 +268,17 @@ impl Render for VisualReply {
                 canvas(
                     move |bounds, window, cx| {
                         let visible = bounds.intersect(&window.content_mask().bounds);
+                        let placement = VisualPlacement { bounds, visible };
                         entity.update(cx, |this, _| {
-                            if let Some(surface) = &mut this.surface {
-                                surface.place(VisualPlacement { bounds, visible });
+                            if this.expanded {
+                                if let Some(surface) = &mut this.surface {
+                                    surface.place(placement);
+                                }
+                            } else {
+                                this.placements
+                                    .0
+                                    .borrow_mut()
+                                    .push((entity.downgrade(), placement));
                             }
                         });
                     },

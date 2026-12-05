@@ -184,6 +184,7 @@ pub struct ChatView {
     roster: Vec<roster::RosterEntry>,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     transcript_surface: Entity<TranscriptSurface>,
+    visual_placements: visual::VisualPlacements,
     external_runs: std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
     roster_hidden: HashSet<String>,
     activity_tick: Option<Task<()>>,
@@ -368,6 +369,7 @@ impl ChatView {
             roster: vec![],
             roster_clocks: HashMap::new(),
             transcript_surface,
+            visual_placements: Default::default(),
             external_runs: Default::default(),
             roster_hidden: HashSet::new(),
             activity_tick: None,
@@ -1561,6 +1563,7 @@ impl ChatView {
             view.hidden_by_turn =
                 turn_collapsed && turn.as_ref().is_some_and(|turn| turn.contains(index));
             view.visual_expand = visual_expand;
+            view.visual_placements = self.visual_placements.clone();
             view.queued = queued;
             view.top_gap = block_gap;
             view.sync_visual(cx);
@@ -2174,7 +2177,8 @@ impl Render for ChatView {
                         // Running card headers contain a second elapsed display.
                         // Preserve its paints until it has its own row boundary.
                         self.transcript_surface.clone().into_any_element()
-                    }),
+                    })
+                    .child(self.visual_placements.replay()),
             )
             .child(
                 div()
@@ -2332,6 +2336,7 @@ struct RowView {
     top_gap: f32,
     visual: Option<Entity<visual::VisualReply>>,
     visual_expand: visual::VisualExpand,
+    visual_placements: visual::VisualPlacements,
     visual_subscription: Option<Subscription>,
     /// Iced's queued tag on this prompt's bubble (C04).
     queued: Option<crate::composer::QueuedTag>,
@@ -2414,6 +2419,7 @@ impl RowView {
             top_gap: 0.,
             visual: None,
             visual_expand: Rc::new(|_, _| {}),
+            visual_placements: Default::default(),
             visual_subscription: None,
             queued: None,
             cwd: None,
@@ -2509,7 +2515,9 @@ impl RowView {
         };
         let (id, light) = (self.row.id, self.appearance.light);
         let expand = self.visual_expand.clone();
-        let reply = cx.new(|cx| visual::VisualReply::new(id, request, light, expand, cx));
+        let placements = self.visual_placements.clone();
+        let reply =
+            cx.new(|cx| visual::VisualReply::new(id, request, light, expand, placements, cx));
         // Expanding moves the reply over the chat; the row gives up its space.
         self.visual_subscription = Some(cx.observe(&reply, |this, _, cx| {
             this.scroller.update(cx, |state, cx| {
@@ -3240,6 +3248,7 @@ impl ChatView {
             .size_full()
             .bg(rgb(palette.alt))
             .rounded(px(8.))
+            .child(self.visual_placements.begin())
             .child(self.messages(cx))
             .context_menu(move |menu, window, cx| {
                 Self::selection_menu(copy_owner.clone(), menu, window, cx)

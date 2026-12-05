@@ -282,18 +282,8 @@ impl NativeFrame {
         if self.clip.isHidden() {
             return;
         }
+        super::focus::reclaim_from(&self.parent, &self.clip);
         self.clip.setHidden(true);
-        // Hidden WebKit must not keep receiving keyboard input.
-        if let Some(window) = self.view.window()
-            && window.firstResponder().is_some_and(|responder| {
-                responder
-                    .downcast_ref::<NSView>()
-                    .is_some_and(|view| view.isDescendantOf(&self.clip))
-            })
-            && !window.makeFirstResponder(Some(&self.parent))
-        {
-            window.makeFirstResponder(None);
-        }
     }
 }
 
@@ -318,6 +308,9 @@ impl VisualSurface for NativeSurface {
     fn place(&mut self, placement: VisualPlacement) {
         let generation = self.0.frames.generation.get();
         self.0.placed.set(Some((generation, placement)));
+    }
+    fn reclaim_focus(&mut self) {
+        super::focus::reclaim_from(&self.0.parent, &self.0.clip);
     }
     fn drain(&mut self) -> Vec<VisualMessage> {
         self.0.state.inbox.borrow_mut().drain(..).collect()
@@ -354,6 +347,16 @@ pub(crate) fn install(cx: &mut App) {
     })));
 }
 
+fn current_placement(
+    placed: Option<(u64, VisualPlacement)>,
+    generation: u64,
+    covered: bool,
+) -> Option<VisualPlacement> {
+    placed
+        .filter(|(placed, _)| *placed == generation && !covered)
+        .map(|(_, placement)| placement)
+}
+
 /// Last in the shell's prepaint: show frames placed in this frame, hide the
 /// rest (scrolled away, another pane, or covered by a menu, dialog or drag).
 pub(crate) fn reconciler(content: Entity<super::window::ContentWindow>) -> impl IntoElement {
@@ -368,11 +371,9 @@ pub(crate) fn reconciler(content: Entity<super::window::ContentWindow>) -> impl 
                 let Some(frame) = frame.upgrade() else {
                     return false;
                 };
-                match frame.placed.get() {
-                    Some((placed, placement)) if placed == generation && !covered => {
-                        frame.show(placement)
-                    }
-                    _ => frame.hide(),
+                match current_placement(frame.placed.get(), generation, covered) {
+                    Some(placement) => frame.show(placement),
+                    None => frame.hide(),
                 }
                 true
             });
@@ -387,6 +388,21 @@ pub(crate) fn reconciler(content: Entity<super::window::ContentWindow>) -> impl 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconciliation_requires_current_placement_and_an_uncovered_window() {
+        let placement = VisualPlacement {
+            bounds: gpui::Bounds::default(),
+            visible: gpui::Bounds::default(),
+        };
+        assert_eq!(
+            current_placement(Some((4, placement)), 4, false),
+            Some(placement)
+        );
+        assert_eq!(current_placement(Some((4, placement)), 4, true), None);
+        assert_eq!(current_placement(Some((4, placement)), 5, false), None);
+        assert_eq!(current_placement(None, 5, false), None);
+    }
 
     #[test]
     fn bridge_accepts_only_link_and_escape() {
