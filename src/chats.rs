@@ -2,7 +2,7 @@
 //! Resume commands are shared with GPUI; task startup discovery stays here.
 
 pub use gitterm_core::chats::*;
-pub(crate) use gitterm_core::find::{codex_message, codex_meta_is_subagent, resolve_repo_root};
+pub(crate) use gitterm_core::find::{codex_message, codex_meta_is_subagent};
 pub use gitterm_core::find::{load_preview, load_snippet_preview, SNIPPET_TAIL_BYTES};
 pub(crate) use gitterm_core::plan_limits::jsonl_files_under;
 

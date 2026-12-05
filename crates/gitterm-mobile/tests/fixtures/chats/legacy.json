@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "phone": {"scope": "act"},
+  "running": [
+    {"chat_id": "legacy-running", "title": "Legacy open", "repo": "repo", "state": "awaiting_input", "last_activity_unix_secs": 3}
+  ],
+  "recent": [
+    {"session_id": "legacy-recent", "title": "Legacy old", "repo": "repo", "mtime_unix_secs": 2}
+  ]
+}

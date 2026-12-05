@@ -594,6 +594,11 @@ impl GitTermAgent for GitTermAgentService {
         let phone = self.phone_access()?;
         let request = request.into_inner();
         let requested = PhoneScope::parse(&request.scope).map_err(Status::invalid_argument)?;
+        if requested == PhoneScope::Full {
+            return Err(Status::invalid_argument(
+                "agent pairing supports view or act",
+            ));
+        }
         let pairing = phone
             .phones
             .create_pairing(&request.device_name, requested)
@@ -1228,7 +1233,11 @@ fn start_phone_server(
     claude_chats: Arc<ClaudeChatRegistry>,
 ) -> Result<PhoneAccess, String> {
     let phones = PhoneRegistry::load(&config.store_dir)?;
-    let state = PhoneState::new(agent_name.to_string(), phones.clone(), claude_chats.clone())?;
+    let state = PhoneState::new(
+        agent_name.to_string(),
+        phones.clone(),
+        Arc::new(super::phone_http::AgentPhoneHost(claude_chats.clone())),
+    )?;
     let sender = config
         .apns
         .clone()
@@ -2076,10 +2085,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
+        let status = service
+            .create_phone_pairing(Request::new(CreatePhonePairingRequest {
+                device_name: "phone".into(),
+                scope: "full".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
         // A pairing grants the scope asked for.
         let pairing = service
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
-                device_name: "Tracey's iPhone".into(),
+                device_name: "Fixture phone".into(),
                 scope: "act".into(),
             }))
             .await
@@ -2101,7 +2119,7 @@ mod tests {
             .into_inner()
             .phones;
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "Tracey's iPhone");
+        assert_eq!(listed[0].name, "Fixture phone");
         assert_eq!(listed[0].scope, "act");
 
         let revoked = service

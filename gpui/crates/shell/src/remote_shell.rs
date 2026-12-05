@@ -931,6 +931,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.bar_menu = None;
+        if key == gitterm_core::workspace::LOCAL_GROUP {
+            self.open_local_phone_panel(window, cx);
+            return;
+        }
         let remote_id = key.strip_prefix("agent:").unwrap_or(key);
         // Iced names the machine from its config, else by its id.
         let machine_name = self

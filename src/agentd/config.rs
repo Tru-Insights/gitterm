@@ -16,14 +16,7 @@ pub struct AgentConfigFile {
     pub apns: Option<ApnsConfig>,
 }
 
-/// APNs credentials are local agent configuration, never device input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApnsConfig {
-    pub p8_path: PathBuf,
-    pub key_id: String,
-    pub team_id: String,
-    pub bundle_id: String,
-}
+pub use gitterm_core::remote::phone::ApnsConfig;
 
 impl AgentConfigFile {
     pub fn file_path() -> PathBuf {

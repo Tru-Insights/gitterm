@@ -430,20 +430,7 @@ impl RowView {
         };
         let edits = self.row.edits();
         let path = edits.first().map(|edit| edit.path.clone());
-        // Iced's `displayPath`: relative to the chat's checkout.
-        let brief = match &path {
-            Some(path) => self
-                .cwd
-                .as_deref()
-                .map(|cwd| cwd.trim_end_matches('/'))
-                .filter(|cwd| !cwd.is_empty())
-                .and_then(|cwd| path.strip_prefix(&format!("{cwd}/")))
-                .unwrap_or(path)
-                .to_string(),
-            None => super::tool_runs::salient(&tool)
-                .unwrap_or_default()
-                .to_string(),
-        };
+        let brief = super::tool_runs::tool_brief(&self.row, self.cwd.as_deref());
         let (added, removed) = edits.iter().fold((0, 0), |(added, removed), edit| {
             let rows = crate::interactions::edit_lines(edit).rows;
             (

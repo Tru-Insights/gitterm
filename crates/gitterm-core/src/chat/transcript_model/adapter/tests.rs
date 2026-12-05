@@ -1,5 +1,5 @@
 use super::*;
-use crate::{events::*, model::ChatModel};
+use crate::chat::transcript_model::{events::*, model::ChatModel};
 use serde_json::json;
 
 fn target() -> session::Target {
@@ -38,16 +38,17 @@ fn prompt() -> ChatIntent {
     }
 }
 fn bound(adapter: &ChatAdapter, intent: ChatIntent) -> ChatIntent {
-    if let Some(id) = intent.request_id()
-        && let Some(identity) =
+    if let Some(id) = intent.request_id() {
+        if let Some(identity) =
             adapter
                 .state()
                 .request_identity(&adapter.state().runtime_stamp(target()), &[], id)
-    {
-        return ChatIntent::Answer {
-            identity,
-            answer: Box::new(intent),
-        };
+        {
+            return ChatIntent::Answer {
+                identity,
+                answer: Box::new(intent),
+            };
+        }
     }
     intent
 }
@@ -85,37 +86,33 @@ fn stale_stream_dropped_before_every_observer_and_effect() {
     let mut adapter = ChatAdapter::default();
     let stale = adapter.begin_runtime(target());
     let current = adapter.begin_runtime(target());
-    assert!(
-        adapter
-            .receive(
-                &stale,
-                &target(),
-                AgentEvent::Harness(HarnessEvent::TurnStarted {
-                    session_id: Some("stale-session".into()),
-                    model: None
-                }),
-                Some(1),
-                |_, _| panic!("stale observer")
-            )
-            .is_none()
-    );
+    assert!(adapter
+        .receive(
+            &stale,
+            &target(),
+            AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: Some("stale-session".into()),
+                model: None
+            }),
+            Some(1),
+            |_, _| panic!("stale observer")
+        )
+        .is_none());
     assert!(adapter.state().conversation.is_empty());
     assert_eq!(adapter.state().revision, 0);
     assert!(adapter.state().session_id.is_none());
     assert!(matches!(adapter.state().state, AgentSessionState::Idle));
     let mut rebound = target();
     rebound.task_id = Some("synthetic-task".into());
-    assert!(
-        adapter
-            .receive(
-                &current,
-                &rebound,
-                AgentEvent::Harness(HarnessEvent::TextDelta("current".into())),
-                Some(1),
-                |_, _| {}
-            )
-            .is_some()
-    );
+    assert!(adapter
+        .receive(
+            &current,
+            &rebound,
+            AgentEvent::Harness(HarnessEvent::TextDelta("current".into())),
+            Some(1),
+            |_, _| {}
+        )
+        .is_some());
 }
 #[test]
 fn prepared_prompt_is_sent_and_echo_recorded_once_with_host_clock() {
@@ -140,16 +137,12 @@ fn prepared_prompt_is_sent_and_echo_recorded_once_with_host_clock() {
     assert!(
         matches!(&adapter.state().conversation[1], AgentEvent::Other(v) if v["start_ms"] == 1234)
     );
-    assert!(
-        adapter
-            .delivery(receipt.id, &target(), DeliveryOutcome::Written)
-            .is_some()
-    );
-    assert!(
-        adapter
-            .delivery(receipt.id, &target(), DeliveryOutcome::Written)
-            .is_none()
-    );
+    assert!(adapter
+        .delivery(receipt.id, &target(), DeliveryOutcome::Written)
+        .is_some());
+    assert!(adapter
+        .delivery(receipt.id, &target(), DeliveryOutcome::Written)
+        .is_none());
     assert_eq!(adapter.state().revision, 1);
 }
 #[test]
@@ -176,17 +169,15 @@ fn definitive_rejection_retries_but_uncertainty_and_resolution_never_do() {
         .admit(bound(&adapter, permission()), facts())
         .unwrap_or_else(|r| panic!("{r:?}"));
     let first = accepted(&mut adapter, first);
-    assert!(
-        adapter
-            .delivery(
-                first.id,
-                &target(),
-                DeliveryOutcome::Rejected("zero bytes written".into())
-            )
-            .unwrap()
-            .state
-            .retryable()
-    );
+    assert!(adapter
+        .delivery(
+            first.id,
+            &target(),
+            DeliveryOutcome::Rejected("zero bytes written".into())
+        )
+        .unwrap()
+        .state
+        .retryable());
     let retry = adapter
         .admit(bound(&adapter, permission()), facts())
         .unwrap_or_else(|r| panic!("{r:?}"));
@@ -200,20 +191,16 @@ fn definitive_rejection_retries_but_uncertainty_and_resolution_never_do() {
         .unwrap();
     assert!(!uncertain.state.retryable());
     assert!(uncertain.state.label().contains("Uncertain"));
-    assert!(
-        adapter
-            .admit(bound(&adapter, permission()), facts())
-            .is_err()
-    );
-    assert!(
-        adapter
-            .delivery(
-                retry.id,
-                &target(),
-                DeliveryOutcome::Rejected("late".into())
-            )
-            .is_none()
-    );
+    assert!(adapter
+        .admit(bound(&adapter, permission()), facts())
+        .is_err());
+    assert!(adapter
+        .delivery(
+            retry.id,
+            &target(),
+            DeliveryOutcome::Rejected("late".into())
+        )
+        .is_none());
     adapter
         .receive(
             &stamp,
@@ -229,20 +216,16 @@ fn definitive_rejection_retries_but_uncertainty_and_resolution_never_do() {
         adapter.receipt(retry.id).unwrap().state,
         ReceiptState::Resolved
     );
-    assert!(
-        adapter
-            .delivery(
-                retry.id,
-                &target(),
-                DeliveryOutcome::Rejected("late".into())
-            )
-            .is_none()
-    );
-    assert!(
-        adapter
-            .admit(bound(&adapter, permission()), facts())
-            .is_err()
-    );
+    assert!(adapter
+        .delivery(
+            retry.id,
+            &target(),
+            DeliveryOutcome::Rejected("late".into())
+        )
+        .is_none());
+    assert!(adapter
+        .admit(bound(&adapter, permission()), facts())
+        .is_err());
     assert!(
         ChatModel::from_conversation(&adapter.state().conversation).rows[0]
             .title
@@ -270,11 +253,9 @@ fn uncertain_answer_stays_blocked_across_task_rebindings() {
         let mut rebound_facts = facts();
         rebound_facts.authority.target.task_id = Some("synthetic-task".into());
         rebound_facts.authority.target.task_session_id = Some("synthetic-task-session".into());
-        assert!(
-            adapter
-                .state()
-                .accepts_stream(&stamp, &rebound_facts.authority.target)
-        );
+        assert!(adapter
+            .state()
+            .accepts_stream(&stamp, &rebound_facts.authority.target));
         let result = adapter.admit(bound(&adapter, permission()), rebound_facts);
         if receipt.state.retryable() {
             assert!(result.is_ok(), "known non-delivery must permit retry");
@@ -396,28 +377,24 @@ fn history_source_validates_both_results_and_replay_ignores_revision() {
     let (stale, _) = adapter.begin_history(target(), config()).unwrap();
     adapter.bind_session(Some("history-b".into()));
     let (ticket, _) = adapter.begin_history(target(), config()).unwrap();
-    assert!(
-        adapter
-            .complete_history(
-                &stale,
-                &target(),
-                AgentBackend::Claude,
-                Err("stale failure".into())
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        adapter
-            .complete_history(
-                &stale,
-                &target(),
-                AgentBackend::Claude,
-                Ok(vec![AgentEvent::user_prompt("wrong history")])
-            )
-            .unwrap()
-            .is_none()
-    );
+    assert!(adapter
+        .complete_history(
+            &stale,
+            &target(),
+            AgentBackend::Claude,
+            Err("stale failure".into())
+        )
+        .unwrap()
+        .is_none());
+    assert!(adapter
+        .complete_history(
+            &stale,
+            &target(),
+            AgentBackend::Claude,
+            Ok(vec![AgentEvent::user_prompt("wrong history")])
+        )
+        .unwrap()
+        .is_none());
     let revision = adapter.state().revision;
     let update = adapter
         .complete_history(
@@ -436,17 +413,15 @@ fn history_source_validates_both_results_and_replay_ignores_revision() {
             .len(),
         1
     );
-    assert!(
-        adapter
-            .complete_history(
-                &ticket,
-                &target(),
-                AgentBackend::Claude,
-                Ok(vec![AgentEvent::user_prompt("duplicate")])
-            )
-            .unwrap()
-            .is_none()
-    );
+    assert!(adapter
+        .complete_history(
+            &ticket,
+            &target(),
+            AgentBackend::Claude,
+            Ok(vec![AgentEvent::user_prompt("duplicate")])
+        )
+        .unwrap()
+        .is_none());
     let mut adapter = ChatAdapter::default();
     adapter.bind_session(Some("history".into()));
     let (ticket, _) = adapter.begin_history(target(), config()).unwrap();
@@ -465,8 +440,8 @@ fn history_source_validates_both_results_and_replay_ignores_revision() {
 }
 #[test]
 fn c0_canonical_envelopes_replay_without_losing_events() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../tests/fixtures/native-chat");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/native-chat");
     for fixture in ["claude/parser.json", "acp/parser.json"] {
         let values: Vec<serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(root.join(fixture)).unwrap()).unwrap();
@@ -556,21 +531,17 @@ fn reset_cannot_retarget_a_previous_request_and_old_receipts_do_nothing() {
             |_, _| {},
         )
         .unwrap();
-    assert!(
-        adapter
-            .admit(bound(&adapter, permission()), facts())
-            .is_err()
-    );
+    assert!(adapter
+        .admit(bound(&adapter, permission()), facts())
+        .is_err());
     adapter.begin_runtime(target());
-    assert!(
-        adapter
-            .delivery(
-                receipt.id,
-                &target(),
-                DeliveryOutcome::Rejected("stale".into())
-            )
-            .is_none()
-    );
+    assert!(adapter
+        .delivery(
+            receipt.id,
+            &target(),
+            DeliveryOutcome::Rejected("stale".into())
+        )
+        .is_none());
 }
 
 #[test]
@@ -767,7 +738,7 @@ fn withdrawal_start_race_is_refused_before_send_and_visible_after_send() {
         } else {
             accepted(&mut adapter, prepared);
             let update = lifecycle(&mut adapter, &source, MessageState::Started);
-            let mut composer = crate::composer::ComposerState::default();
+            let mut composer = crate::chat::transcript_model::composer::ComposerState::default();
             composer.project(adapter.state(), update.event.as_ref());
             assert!(composer.notice.unwrap().contains("already started"));
             assert!(!composer.queue[0].withdrawable());
@@ -798,7 +769,7 @@ fn exit_projects_core_unsent_versus_uncertain_without_resend() {
                 |_, _| {},
             )
             .unwrap();
-        let mut composer = crate::composer::ComposerState::default();
+        let mut composer = crate::chat::transcript_model::composer::ComposerState::default();
         composer.project(adapter.state(), update.event.as_ref());
         assert_eq!(
             composer.queue[0].status,
@@ -822,7 +793,7 @@ fn exit_projects_core_unsent_versus_uncertain_without_resend() {
 
 #[test]
 fn setting_selection_uses_core_commands_and_waits_for_ack_or_typed_rejection() {
-    use crate::{composer::ComposerState, pickers::Picker};
+    use crate::chat::transcript_model::{composer::ComposerState, pickers::Picker};
     let mut adapter = ChatAdapter::default();
     let stamp = adapter.begin_runtime(target());
     for event in [
@@ -919,11 +890,9 @@ fn setting_selection_uses_core_commands_and_waits_for_ack_or_typed_rejection() {
         view.project(adapter.state(), rejected.event.as_ref());
         assert_eq!(adapter.state().acknowledged, before);
         assert!(view.pending_setting.is_none());
-        assert!(
-            ![&view.model, &view.effort, &view.mode]
-                .iter()
-                .any(|chip| chip.contains('→'))
-        );
+        assert!(![&view.model, &view.effort, &view.mode]
+            .iter()
+            .any(|chip| chip.contains('→')));
         assert!(view.picker.is_none());
         let error = adapter
             .receive(
@@ -974,26 +943,22 @@ fn setting_selection_uses_core_commands_and_waits_for_ack_or_typed_rejection() {
     assert_eq!(view.effort, "High · 200k");
     let mut stopped = facts();
     stopped.process_running = false;
-    assert!(
-        adapter
-            .admit(
-                ChatIntent::ChangeSetting {
-                    change: SettingChange::Mode("auto".into())
-                },
-                stopped
-            )
-            .is_err()
-    );
-    assert!(
-        adapter
-            .admit(
-                ChatIntent::ChangeSetting {
-                    change: SettingChange::Model("not-offered".into())
-                },
-                facts()
-            )
-            .is_err()
-    );
+    assert!(adapter
+        .admit(
+            ChatIntent::ChangeSetting {
+                change: SettingChange::Mode("auto".into())
+            },
+            stopped
+        )
+        .is_err());
+    assert!(adapter
+        .admit(
+            ChatIntent::ChangeSetting {
+                change: SettingChange::Model("not-offered".into())
+            },
+            facts()
+        )
+        .is_err());
 }
 
 #[test]
@@ -1073,7 +1038,7 @@ fn provider_withdraw_refusal_settles_visible_control_receipt_after_write() {
         matches!(&refused.state, ReceiptState::Rejected(reason) if reason.contains("already picked up"))
     );
     assert!(!adapter.state().queued_prompts["synthetic-message"].withdraw_pending);
-    let mut composer = crate::composer::ComposerState::default();
+    let mut composer = crate::chat::transcript_model::composer::ComposerState::default();
     composer.project(adapter.state(), update.event.as_ref());
     assert!(composer.notice.unwrap().contains("already picked up"));
 }
@@ -1234,18 +1199,16 @@ fn deny_and_dismiss_match_iced_wire_messages_and_remember_preserves_offer() {
             remember: Some(offered)
         }
     );
-    assert!(
-        decision(
-            &ChatIntent::Permission {
-                request_id: "r".into(),
-                decision: PermissionDecision::AllowAlways {
-                    suggestion: json!({"destination":"userSettings"})
-                }
-            },
-            &kind
-        )
-        .is_err()
-    );
+    assert!(decision(
+        &ChatIntent::Permission {
+            request_id: "r".into(),
+            decision: PermissionDecision::AllowAlways {
+                suggestion: json!({"destination":"userSettings"})
+            }
+        },
+        &kind
+    )
+    .is_err());
 }
 
 fn permission_event(id: &str, command: &str) -> HarnessEvent {
@@ -1302,17 +1265,15 @@ fn parent_worker_same_id_never_collide_and_worker_answers_stay_gated() {
     assert_ne!(parent, child);
     let model = ChatModel::from_conversation(&adapter.state().conversation);
     assert_eq!(model.pending_rows(), vec![0, 1]);
-    assert!(
-        adapter
-            .admit(
-                ChatIntent::Answer {
-                    identity: child,
-                    answer: Box::new(permission())
-                },
-                facts()
-            )
-            .is_err()
-    );
+    assert!(adapter
+        .admit(
+            ChatIntent::Answer {
+                identity: child,
+                answer: Box::new(permission())
+            },
+            facts()
+        )
+        .is_err());
     let update = ingress(
         &mut adapter,
         &stamp,
@@ -1362,13 +1323,11 @@ fn replacement_between_display_admit_and_execute_rejects_old_instance() {
             ),
         );
         assert!(adapter.admit(old, facts()).is_err());
-        assert!(
-            adapter
-                .execute(prepared, &target(), 1, |_| panic!("old request sent"))
-                .0
-                .state
-                .retryable()
-        );
+        assert!(adapter
+            .execute(prepared, &target(), 1, |_| panic!("old request sent"))
+            .0
+            .state
+            .retryable());
         let model = ChatModel::from_conversation(&adapter.state().conversation);
         assert_eq!(model.pending_rows(), vec![2, 1]);
         let fresh = adapter
@@ -1605,10 +1564,10 @@ fn golive20b_link_notices_are_transient_and_gap_replaces_history() {
     assert!(adapter.state().conversation.iter().any(
         |event| matches!(event, AgentEvent::Other(value) if value["text"] == "repaired history")
     ));
-    assert!(
-        !adapter.state().conversation.iter().any(
-            |event| matches!(event, AgentEvent::Other(value) if value["text"] == "old history")
-        )
-    );
+    assert!(!adapter
+        .state()
+        .conversation
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Other(value) if value["text"] == "old history")));
     assert!(adapter.state().conversation.iter().any(|event| matches!(event, AgentEvent::Harness(HarnessEvent::TextDelta(text)) if text == "live after gap")));
 }

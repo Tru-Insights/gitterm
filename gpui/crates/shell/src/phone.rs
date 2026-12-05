@@ -34,7 +34,8 @@ pub const EXPLANATION: &str = "Scan the code with the phone's camera; the phone 
      same tailnet. It can view this machine's chats; allowed to send, \
      it can also message them, answer their prompts and stop a turn. \
      To change what a phone may do, revoke it and pair it again.";
-pub const SHORT_CODE_HINT: &str = "Using the home-screen app? Open it and type this code.";
+pub const SHORT_CODE_HINT: &str =
+    "Scan with your iPhone camera to open the GitTerm app, or type this code in the app.";
 /// Iced's texts while the list loads and when it is empty.
 pub const LOADING: &str = "Loading…";
 pub const NO_PHONES: &str = "None yet.";
@@ -74,6 +75,8 @@ pub struct PhonePanel {
     /// copied over when a pairing is asked for.
     pub panel: phone_panel::PhonePanel<PairingImage>,
     name: Entity<InputState>,
+    pub(crate) local: bool,
+    pub(crate) full: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,9 +107,20 @@ impl PhonePanel {
         Self {
             panel: phone_panel::PhonePanel::open(remote_id, machine_name),
             list_generation: 0,
+            local: false,
+            full: false,
             name,
             _subscriptions: vec![subscription],
         }
+    }
+
+    pub(crate) fn observe_access(
+        &mut self,
+        service: &Entity<crate::phone_host::Service>,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions
+            .push(cx.observe(service, |_, _, cx| cx.notify()));
     }
 
     pub fn device_name(&self, cx: &App) -> String {
@@ -156,7 +170,7 @@ impl PhonePanel {
         cx: &mut Context<Self>,
     ) {
         self.panel.pairing_created(remote_id, result, |url| {
-            let qr = phone_panel::pairing_qr(url)?;
+            let qr = phone_panel::pairing_qr(&phone_panel::app_pairing_link(url))?;
             let image = image::RgbaImage::from_raw(qr.side, qr.side, qr.pixels)
                 .ok_or("Invalid pairing QR pixels")?;
             Ok(Arc::new(gpui::RenderImage::new([image::Frame::new(image)])))
@@ -245,7 +259,7 @@ impl Render for PhonePanel {
                     ),
             )
             .child(create);
-        let allow = div().debug_selector(|| "phone-allow-act".into()).child(
+        let mut allow = div().debug_selector(|| "phone-allow-act".into()).child(
             Checkbox::new("phone-allow-act-box")
                 .label(ALLOW_ACT_LABEL)
                 .checked(self.panel.allow_act)
@@ -256,6 +270,37 @@ impl Render for PhonePanel {
                 })),
         );
 
+        if self.local {
+            let mut scopes = div().flex().gap(px(8.));
+            for (label, act, full) in [
+                ("view", false, false),
+                ("act", true, false),
+                ("full", true, true),
+            ] {
+                let selected = self.panel.allow_act == act && self.full == full;
+                scopes = scopes.child(
+                    Button::new(format!("phone-scope-{label}"))
+                        .small()
+                        .label(if selected {
+                            format!("✓ {label}")
+                        } else {
+                            label.into()
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.panel.set_allow_act(act);
+                            this.full = full;
+                            cx.notify();
+                        })),
+                );
+            }
+            allow = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(text("Access for this phone".into(), 11., p.subtext0))
+                .child(scopes);
+        }
         let mut card = div()
             .id("phone-panel-card")
             .debug_selector(|| "phone-panel-card".into())
@@ -279,10 +324,36 @@ impl Render for PhonePanel {
                 )
                 .debug_selector(|| "phone-title".into()),
             )
-            .child(text(EXPLANATION.into(), 11., p.muted))
+            .child(text(if self.local { "Pair over Tailscale to view this Mac's native chats, send messages, answer prompts and stop turns. Full currently allows the same chat actions as act." } else { EXPLANATION }.into(), 11., p.muted))
             .child(name_row)
             .child(allow);
 
+        if self.local {
+            if let Some(service) = cx
+                .try_global::<crate::phone_host::PhoneAccess>()
+                .map(|s| s.0.clone())
+            {
+                let state = service.read(cx);
+                let enabled = state.config.enabled;
+                let status = state.status.clone();
+                card = card
+                    .child(
+                        Checkbox::new("phone-access-enabled")
+                            .label("Phone access")
+                            .checked(enabled)
+                            .on_click(move |checked, _, cx| {
+                                service.update(cx, |service, cx| service.set_enabled(*checked, cx));
+                            }),
+                    )
+                    .child(text(status.into(), 11., p.subtext0));
+            } else {
+                card = card.child(text(
+                    "Phone access is available in Live mode.".into(),
+                    11.,
+                    p.muted,
+                ));
+            }
+        }
         if let Some(pairing) = &self.panel.pairing {
             let mut block = div().flex().flex_col().items_center().gap(px(6.)).child(
                 div()
@@ -298,11 +369,19 @@ impl Render for PhonePanel {
                     )
                     .child(text(SHORT_CODE_HINT.into(), 11., p.subtext0));
             }
+            let link = pairing.url.clone();
             card = card.child(
                 block
                     .child(
                         mono(pairing.url.clone().into(), 11., p.subtext0)
                             .debug_selector(|| "phone-pairing-url".into()),
+                    )
+                    .child(
+                        outline("phone-copy-link".into(), "Copy link", p.blue)
+                            .debug_selector(|| "phone-copy-link".into())
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))
+                            }),
                     )
                     .child(text(
                         format!(

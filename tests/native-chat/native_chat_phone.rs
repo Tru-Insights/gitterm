@@ -1,7 +1,7 @@
-use super::super::claude_chats::{ChatLimits, ChatProcess};
+use super::super::claude_chats::{ChatLimits, ChatProcess, ClaudeChatRegistry};
 use super::super::phones::PhoneScope;
 use super::*;
-use crate::harness::{HarnessEvent, RuntimeRequestKind};
+use crate::chat::types::{HarnessEvent, RuntimeRequestKind};
 use tokio::sync::mpsc;
 #[path = "native_chat_support.rs"]
 mod support;
@@ -11,7 +11,7 @@ impl ChatProcess for Fake {
     fn send_answer(
         &self,
         command: HarnessCommand,
-        _: gitterm_core::chat::runtime::CommandCorrelation,
+        _: crate::chat::runtime::CommandCorrelation,
     ) -> Result<(), String> {
         self.send(command)
     }
@@ -117,9 +117,16 @@ async fn native_chat_phone_payload_reconnect_and_command_goldens() {
         json!({"type":"answer","request_id":"gone","decision":{"kind":"allow"}}),
         json!({"text":"missing type"}),
     ];
+    let host = super::tests::TestHost(chats.clone());
     let mut results = Vec::new();
     for input in commands {
-        let result = act(&phone, &desktop.chat, &Message::text(input.to_string()));
+        let result = act(
+            &phone,
+            &desktop.chat,
+            &Message::text(input.to_string()),
+            &host,
+        )
+        .await;
         let forwarded = command_rx
             .try_recv()
             .ok()
@@ -127,7 +134,7 @@ async fn native_chat_phone_payload_reconnect_and_command_goldens() {
         results.push(json!({"input":input,"reply":result,"forwarded":forwarded}));
     }
     phone.scope = PhoneScope::View;
-    results.push(json!({"view_interrupt":act(&phone, &desktop.chat, &Message::text("{\"type\":\"interrupt\"}"))}));
+    results.push(json!({"view_interrupt":act(&phone, &desktop.chat, &Message::text("{\"type\":\"interrupt\"}"), &host).await}));
     assert!(command_rx.try_recv().is_err());
     support::golden("phone/commands.json", json!(results));
     // A desktop/phone detach does not send Shutdown to the registry-owned process.
@@ -161,10 +168,10 @@ fn native_chat_phone_hello_and_optional_payload_compatibility() {
             delivery: None,
         },
         HarnessEvent::TurnCompleted {
-            status: crate::harness::TurnStatus::Completed,
+            status: crate::chat::types::TurnStatus::Completed,
             usage: json!({"output_tokens":2}),
             cost_usd: Some(0.01),
-            rate_limit: Some(crate::harness::RateLimitReading {
+            rate_limit: Some(crate::chat::types::RateLimitReading {
                 observed_at: 0,
                 info: json!({"status":"allowed","resetsAt":0}),
             }),

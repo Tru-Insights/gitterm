@@ -6,12 +6,51 @@ the agent port plus one: 8798). `--phone-addr HOST:PORT` overrides it and
 `POST /api/pair`, then send `Authorization: Bearer <device token>` on API calls.
 The WebSocket at `/api/ws` receives the token in its first `hello` frame.
 Never put a device token in a URL. View pairings may read; act pairings may also
-send, answer, and interrupt a turn.
+send, answer, and interrupt a turn. A `full` pairing currently grants the same
+chat actions as `act`; future host-management routes will require `full`. Agent
+pairing continues to offer only `view` and `act`.
 
 `GET /api/chats` includes `"protocol": 1` alongside the existing `agent`, `phone`,
 `running`, and `recent` fields. The socket `opened` frame also includes
 `"protocol": 1`. These version the existing history payloads and native actions.
 The browser continues to use its existing pages and socket commands.
+
+## GPUI host
+
+Core owns the server, registry, replay buffer and optional push watcher under
+`remote::phone` (`runtime` feature). Hosts implement `PhoneHost` for discovery,
+history, attachment and command admission. Running and recent entries add a
+`backend` field without changing protocol 1 (`claude`, `acp`, or native `pi`).
+Existing state labels remain `idle`, `turn_running` and `awaiting_input`.
+
+GPUI's `GET /api/chats` also includes `"workspaces":[{"id":1,"name":"Example"}]`
+in the current workspace-bar order. Each running/recent entry includes
+`"workspace":{"id":1,"name":"Example"}` from its native tab's owning workspace
+in the core catalog (not inferred from its working directory). IDs are GPUI's
+runtime workspace IDs and names follow renames; clients must refresh after a
+host restart. A recent chat may belong to a workspace currently off the bar.
+The agent (mini) omits both `workspaces` and per-entry `workspace` fields.
+
+In GPUI Live mode, use **This Mac → Pair a phone… → Phone access**. Access is
+off by default. GPUI stores the flag and port in `phone-host.json`, and paired
+phones in `phones.json`, in its V6 configuration root. It never stores these
+options in `settings.json`. When enabled it binds only an assigned Tailscale
+IPv4 address in `100.64.0.0/10`, on port 17778 by default. Without that address
+it stays stopped and the panel explains why. Toggle access to retry after
+connecting Tailscale. Disabling access closes the listener and attached sockets.
+
+The panel offers `view`, `act` and `full`, the same URL/QR and short code as the
+agent panel, and device listing/revocation. GPUI serves only its local native
+chat runtimes. Terminal-backed sessions, including Codex CLI, CLI presets and
+pi resumed in a terminal, are absent from listings, history and input targets.
+Recent indexed history requires a saved native tab identity. ACP's active
+history comes from the same native transcript used by GPUI.
+
+Phone send, answer and interrupt use GPUI's composer and identity-bound
+Allow/Deny admission, including their validation and delivery outcomes. Edited
+tool inputs are refused because the native Allow path does not offer input
+editing. GPUI sends no APNs requests; the shared ingestion watcher remains
+available for a later configured sender.
 
 ## History schema
 
@@ -42,7 +81,7 @@ sequence and gap behavior. Neither history nor redelivery triggers a push.
 
 ## Native actions
 
-Both routes require an act pairing and accept JSON with the same validation and
+Both routes require an act or full pairing and accept JSON with the same validation and
 `RuntimeDecision` schema as the socket:
 
 - `POST /api/chats/{chat_id}/send` with `{"text":"…"}`. The server creates the
