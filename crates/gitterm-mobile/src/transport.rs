@@ -178,7 +178,7 @@ fn parse_catalog(value: &Value) -> Result<Catalog> {
             .iter()
             .map(|item| {
                 Ok(WorkspaceDescriptor {
-                    id: string(item, "id")?,
+                    id: workspace_id(item)?,
                     name: string(item, "name")?,
                 })
             })
@@ -244,7 +244,17 @@ fn parse_workspace(row: &Value) -> Result<Option<(String, String)>> {
         return Ok(None);
     }
     let workspace = &row["workspace"];
-    Ok(Some((string(workspace, "id")?, string(workspace, "name")?)))
+    Ok(Some((workspace_id(workspace)?, string(workspace, "name")?)))
+}
+
+/// GPUI sends workspace ids as numbers (docs/PHONE_PROTOCOL.md); accept a
+/// string too so fixtures and other hosts keep working.
+fn workspace_id(workspace: &Value) -> Result<String> {
+    match &workspace["id"] {
+        Value::String(id) => Ok(id.clone()),
+        Value::Number(id) if id.is_u64() => Ok(id.to_string()),
+        _ => Err(protocol("missing workspace id")),
+    }
 }
 
 impl Transport {

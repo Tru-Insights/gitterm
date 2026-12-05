@@ -368,6 +368,29 @@ mod workspace_tests {
     }
 
     #[test]
+    fn gpui_numeric_workspace_ids_are_accepted() {
+        // The exact shape GPUI's phone server sends (numeric ids).
+        let value = serde_json::json!({
+            "protocol": 1, "phone": {"scope": "full"},
+            "workspaces": [{"id": 2, "name": "Example"}, {"id": 5, "name": "Empty"}],
+            "running": [{"chat_id": "c1", "title": "Chat", "repo": "repo", "state": "idle",
+                         "last_activity_unix_secs": 1, "workspace": {"id": 2, "name": "Example"}}],
+            "recent": [{"session_id": "s1", "title": "Old", "repo": "repo", "mtime_unix_secs": 1,
+                        "running_chat_id": null, "workspace": {"id": 2, "name": "Example"}}],
+        });
+        let groups = workspace_groups(transport::catalog_from_json(&value).unwrap(), "Agent");
+        assert_eq!(
+            groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            ["2", "5"]
+        );
+        assert_eq!(groups[0].open[0].id, "c1");
+        assert_eq!(groups[0].recent[0].id, "s1");
+        let bad = serde_json::json!({"protocol": 1, "phone": {"scope": "full"},
+            "workspaces": [{"id": true, "name": "X"}], "running": [], "recent": []});
+        assert!(transport::catalog_from_json(&bad).is_err());
+    }
+
+    #[test]
     fn mini_without_workspace_fields_uses_the_paired_agent_name() {
         let groups = workspace_groups(
             catalog(include_str!("../tests/fixtures/chats/mini.json")),
