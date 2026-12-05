@@ -665,6 +665,111 @@ mod tests {
     pub(super) fn workspace(dir: &Path) -> WorkspaceConfig {
         serde_json::from_value(serde_json::json!({"name":"Synthetic", "dir":dir, "abbrev":"S", "color":"blue", "tabs":[]})).unwrap()
     }
+    #[gpui::test]
+    fn streamed_pr_capture_matches_fresh_and_restored_chats(cx: &mut gpui::TestAppContext) {
+        use gitterm_core::{
+            chat_facts::{self, runtime as facts},
+            chats::ChatBackend,
+            harness::claude_parser::{ClaudeFrameParser, ParsedFrame},
+        };
+
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        let services =
+            ServiceContext::production(&dir.path().join("live"), "streamed-pr-test").unwrap();
+        cx.update(|cx| policy::install_live(services.clone(), cx).unwrap());
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("placeholder")).unwrap();
+        std::fs::write(
+            projects.join("placeholder/restored.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"placeholder prompt\"}}\n",
+        )
+        .unwrap();
+        let workspace = workspace(dir.path());
+        for restored in [false, true] {
+            let id = if restored { "restored" } else { "fresh" };
+            let shutdown = RuntimeShutdown::new();
+            let (pane, cx) = cx.add_window_view(|window, cx| {
+                let mut pane = if restored {
+                    ChatPane::resume_from(
+                        shutdown.clone(),
+                        preview.clone(),
+                        workspace.clone(),
+                        tab(dir.path(), "placeholder-restored".into(), Some(id.into())),
+                        Some(projects.clone()),
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                } else {
+                    let mut pane = ChatPane::new(
+                        shutdown.clone(),
+                        preview.clone(),
+                        dir.path().into(),
+                        window,
+                        cx,
+                    );
+                    pane.saved.session_id = Some(id.into());
+                    pane.live_tab = Some(LiveTab::new(
+                        services.clone(),
+                        &workspace,
+                        tab(dir.path(), pane.saved.uid.clone(), Some(id.into())),
+                    ));
+                    pane
+                };
+                pane.facts_home = Some(dir.path().into());
+                pane
+            });
+            cx.run_until_parked();
+            pane.read_with(cx, |pane, _| {
+                assert!(pane.controller.live);
+                assert!(!pane.history_loading);
+                assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
+                assert!(pane.controller.runtime.is_none());
+                if restored {
+                    assert_eq!(pane.user_prompts(), ["placeholder prompt"]);
+                }
+            });
+            let mut parser = ClaudeFrameParser::new();
+            for line in include_str!(
+                "../../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+            )
+            .lines()
+            {
+                for frame in parser.parse_line(line) {
+                    if let ParsedFrame::Event(event) = frame {
+                        pane.update(cx, |pane, cx| {
+                            pane.receive_runtime_event(
+                                &pane.runtime_source(),
+                                RuntimeEvent::Harness(event),
+                                cx,
+                            )
+                        });
+                        cx.run_until_parked();
+                    }
+                }
+            }
+            pane.update(cx, |pane, cx| pane.quit_runtime(cx));
+            shutdown.drain().unwrap();
+            let saved = chat_facts::load_facts(
+                &facts::facts_path(
+                    &facts::facts_dir(services.state_root()),
+                    ChatBackend::Claude,
+                    id,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                saved.live_created_prs,
+                ["fake/repo#1"],
+                "restored={restored}"
+            );
+        }
+    }
+
     #[test]
     fn confirmed_identity_preserves_document_and_refuses_invalid_or_conflicting_state() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();

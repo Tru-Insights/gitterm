@@ -3694,6 +3694,105 @@ branch refs/heads/tracey/tru-12-thing
     }
 
     #[test]
+    fn claude_pr_create_assistant_before_stop() {
+        check_claude_pr_create_order(false, false);
+    }
+
+    #[test]
+    fn claude_pr_create_assistant_after_stop() {
+        check_claude_pr_create_order(true, false);
+    }
+
+    #[test]
+    fn claude_pr_create_assistant_after_first_partial() {
+        check_claude_pr_create_order(false, true);
+    }
+
+    fn check_claude_pr_create_order(after_stop: bool, early: bool) {
+        use crate::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        // Keep every fragment: assistant ordering alone must not affect
+        // collection. The fixture uses only placeholder paths and URLs.
+        let fixture = if early {
+            include_str!("../../../../tests/fixtures/claude/turn_pr_create_assistant_early.jsonl")
+        } else {
+            include_str!(
+                "../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+            )
+        };
+        let mut lines: Vec<Value> = fixture
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if after_stop {
+            let assistant =
+                lines.remove(lines.iter().position(|v| v["type"] == "assistant").unwrap());
+            let stop = lines
+                .iter()
+                .position(|v| v["event"]["type"] == "content_block_stop")
+                .unwrap();
+            lines.insert(stop + 1, assistant);
+        }
+        let mut parser = ClaudeFrameParser::default();
+        let mut live = LiveFacts::default();
+        let mut follow = ToolInputTracker::default();
+        let mut paths = Vec::new();
+        for line in lines {
+            for frame in parser.parse_line(&line.to_string()) {
+                if let ParsedFrame::Event(event) = frame {
+                    live.observe(&event, None);
+                    paths.extend(follow.observe(&event, None));
+                }
+            }
+        }
+        assert_eq!(
+            live.pending.live_created_prs,
+            vec!["fake/repo#1"],
+            "after_stop={after_stop}, early={early}"
+        );
+        assert_eq!(live.pending.prs.len(), 1);
+        assert_eq!(paths, vec![PathBuf::from("/repos/api-worktrees/feature")]);
+    }
+
+    #[test]
+    fn claude_pr_create_ignores_interleaved_subagent_stream_indexes() {
+        use crate::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        let fixture = include_str!(
+            "../../../../tests/fixtures/claude/turn_pr_create_assistant_before_stop.jsonl"
+        );
+        let mut parser = ClaudeFrameParser::new();
+        let mut live = LiveFacts::default();
+        let mut follow = ToolInputTracker::default();
+        let mut paths = Vec::new();
+        for line in fixture.lines() {
+            // The child's message_start and index 0 must never touch the
+            // parent's current tool mapping, including after its first delta.
+            for child in [
+                json!({"type":"message_start"}),
+                json!({"type":"content_block_start", "index":0, "content_block":{
+                    "type":"tool_use", "id":"placeholder-child", "name":"Bash", "input":{}
+                }}),
+                json!({"type":"content_block_delta", "index":0, "delta":{
+                    "type":"input_json_delta", "partial_json":"child fragment"
+                }}),
+            ] {
+                assert!(parser.parse_line(&json!({
+                    "type":"stream_event", "parent_tool_use_id":"placeholder-agent", "event":child
+                }).to_string()).is_empty());
+            }
+            for frame in parser.parse_line(line) {
+                if let ParsedFrame::Event(event) = frame {
+                    live.observe(&event, None);
+                    paths.extend(follow.observe(&event, None));
+                }
+            }
+        }
+        assert_eq!(live.pending.live_created_prs, ["fake/repo#1"]);
+        assert_eq!(paths, [PathBuf::from("/repos/api-worktrees/feature")]);
+    }
+
+    #[test]
     fn live_frames_record_prs_from_gh_pr_create_results_only() {
         let mut live = LiveFacts::default();
         let bash = |id: &str, command: &str| HarnessEvent::ItemStarted {
