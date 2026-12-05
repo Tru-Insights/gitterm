@@ -193,6 +193,8 @@ pub(super) fn substantial(row: &Row) -> bool {
         return true;
     }
     // Iced keeps text it cannot parse visible rather than hide an answer.
+    #[cfg(test)]
+    crate::view::perf::MARKDOWN.set(crate::view::perf::MARKDOWN.get() + 1);
     crate::markdown::Parsed::new(&row.body).substantial()
 }
 

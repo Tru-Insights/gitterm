@@ -16,3 +16,6 @@ pub mod context;
 pub mod runtime;
 
 pub mod state;
+
+/// Shared native chat display model; available without the runtime feature.
+pub mod transcript_model;

@@ -1,0 +1,18 @@
+{
+  "protocol": 1,
+  "phone": {"scope": "act"},
+  "workspaces": [
+    {"id": "w2", "name": "Second"},
+    {"id": "empty", "name": "Empty workspace"},
+    {"id": "w1", "name": "First"}
+  ],
+  "running": [
+    {"chat_id": "running-w1", "title": "One", "repo": "repo", "state": "awaiting_input", "last_activity_unix_secs": 3, "workspace": {"id": "w1", "name": "First"}},
+    {"chat_id": "running-unknown-b", "title": "Unknown B", "repo": "repo", "state": "idle", "last_activity_unix_secs": 2, "workspace": {"id": "unknown-b", "name": "Unknown B"}},
+    {"chat_id": "running-w2", "title": "Two", "repo": "repo", "state": "turn_running", "last_activity_unix_secs": 1, "workspace": {"id": "w2", "name": "Second"}},
+    {"chat_id": "running-unknown-a", "title": "Unknown A", "repo": "repo", "state": "idle", "last_activity_unix_secs": 4, "workspace": {"id": "unknown-a", "name": "Unknown A"}}
+  ],
+  "recent": [
+    {"session_id": "recent-unknown-b", "title": "Old B", "repo": "repo", "mtime_unix_secs": 5, "workspace": {"id": "unknown-b", "name": "Unknown B"}}
+  ]
+}

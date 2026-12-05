@@ -37,10 +37,14 @@ impl Cache {
 
     fn markdown(&self, row: &Row) -> Rc<crate::markdown::Parsed> {
         let mut messages = self.markdown.borrow_mut();
-        let parsed = messages
-            .entry(row.id)
-            .or_insert_with(|| Rc::new(crate::markdown::Parsed::new(&row.body)));
+        let parsed = messages.entry(row.id).or_insert_with(|| {
+            #[cfg(test)]
+            super::perf::MARKDOWN.set(super::perf::MARKDOWN.get() + 1);
+            Rc::new(crate::markdown::Parsed::new(&row.body))
+        });
         if parsed.source != row.body {
+            #[cfg(test)]
+            super::perf::MARKDOWN.set(super::perf::MARKDOWN.get() + 1);
             *parsed = Rc::new(crate::markdown::Parsed::new(&row.body));
         }
         parsed.clone()
