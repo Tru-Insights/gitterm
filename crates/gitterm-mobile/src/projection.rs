@@ -384,6 +384,31 @@ mod tests {
     }
 
     #[test]
+    fn gpui_phone_history_fixture_decodes_prompts_tools_and_other_events() {
+        let history: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gpui/history.json")).unwrap();
+        let mut projection = Projection::default();
+        projection.history(&history).unwrap();
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, RowKind::User);
+        assert_eq!(rows[0].side, RowSide::Incoming);
+        assert_eq!(rows[0].markdown, "Please inspect the fixture\\.");
+        assert_eq!(rows[1].kind, RowKind::Tool);
+        assert!(rows[1].folded);
+        assert!(rows[1]
+            .title
+            .as_deref()
+            .is_some_and(|title| title.contains("Bash")));
+        assert!(rows[1]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("pwd") && detail.contains("/fixture/product")));
+        assert_eq!(rows[2].side, RowSide::Incoming);
+        assert_eq!(rows[2].sender.as_deref(), Some("Worker · Inspect fixture"));
+    }
+
+    #[test]
     fn delivery_card_uses_core_detection_and_has_sender() {
         let mut projection = Projection::default();
         projection

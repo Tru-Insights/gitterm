@@ -736,6 +736,115 @@ impl crate::Shell {
 mod tests {
     use super::*;
     use gitterm_core::chat::types::{RuntimeRequestKind, TurnStatus};
+
+    #[test]
+    fn gpui_phone_replies_match_mobile_bridge_fixtures() {
+        use gitterm_core::{
+            chats::{ChatBackend, ChatIndexEntry},
+            workspace_config::WorkspacesFile,
+        };
+
+        let file: WorkspacesFile = serde_json::from_value(json!({"active_workspace":0,"workspaces":[
+            {"name":"Product","abbrev":"P","color":"blue","dir":"/fixture/product","tabs":[
+                {"dir":"/fixture/product","tab_kind":"agent","agent_config":{"backend":"claude","model":"fixture"},"chat_session_id":"running-session"}
+            ]},
+            {"name":"Archive","abbrev":"A","color":"blue","dir":"/fixture/archive","tabs":[
+                {"dir":"/fixture/archive","tab_kind":"agent","agent_config":{"backend":"claude","model":"fixture"},"chat_session_id":"recent-session"}
+            ]}
+        ]})).unwrap();
+        let catalog =
+            crate::workspace_config::IcedCatalog::from_document(Path::new("/fixture/config"), file);
+        let host = NativeHost::default();
+        host.set_workspaces(&catalog, &[0, 1]);
+        let entry = |id: &str, title: &str, workspace: &str| ChatIndexEntry {
+            id: id.into(),
+            backend: ChatBackend::Claude,
+            path: format!("/fixture/{id}.jsonl").into(),
+            cwd: format!("/fixture/{workspace}").into(),
+            repo_root: None,
+            is_worktree: false,
+            branch: Some("main".into()),
+            title: title.into(),
+            latest: None,
+            mtime: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_123),
+            size: 1,
+            dead_cwd: false,
+            facts: None,
+            root_id: None,
+        };
+        host.indexed(
+            &[
+                entry("running-session", "Running fixture", "product"),
+                entry("recent-session", "Recent fixture", "archive"),
+            ],
+            &native_session_ids(&catalog.workspaces),
+        );
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        host.register(
+            "fixture-chat",
+            Path::new("/fixture/product"),
+            Some("running-session".into()),
+            "claude".into(),
+            commands,
+        );
+        host.set_chat_workspace("fixture-chat", 1);
+        let prompt = AgentEvent::user_prompt("Please inspect the fixture.");
+        let tool_started = AgentEvent::Harness(HarnessEvent::ItemStarted {
+            id: "tool-1".into(),
+            kind: gitterm_core::chat::types::ItemKind::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command":"pwd"}),
+            },
+        });
+        let tool_completed = AgentEvent::Harness(HarnessEvent::ItemCompleted {
+            id: "tool-1".into(),
+            output: "/fixture/product".into(),
+            is_error: false,
+        });
+        let delegation = AgentEvent::Other(json!({
+            "kind":"delegation",
+            "delegation": {
+                "delegation_id":"worker-1", "kind":"implement",
+                "parent":{"session_uid":"parent","workspace":"product","cwd":"/fixture/product"},
+                "child":{"runner":"codex_review","model":"fixture"},
+                "brief":"Inspect fixture", "status":{"state":"completed"},
+                "created_at":"2026-12-05T00:00:00Z", "updated_at":"2026-12-05T00:01:00Z"
+            }
+        }));
+        host.publish(
+            "fixture-chat",
+            Some("Running fixture".into()),
+            &[prompt, tool_started, tool_completed, delegation],
+            Default::default(),
+            &[],
+            false,
+        );
+
+        let mut listing = host.listing().unwrap();
+        // Match the metadata added by core's /api/chats handler.
+        listing["protocol"] = json!(1);
+        listing["agent"] = json!("Fixture Mac");
+        listing["phone"] = json!({"id":"phone-fixture","name":"Fixture phone","scope":"full"});
+        // Chat::external captures wall-clock creation/activity seconds.
+        for row in listing["running"].as_array_mut().unwrap() {
+            row["created_unix_secs"] = json!(0);
+            row["last_activity_unix_secs"] = json!(0);
+        }
+        assert_eq!(
+            listing,
+            serde_json::from_str::<Value>(include_str!(
+                "../../../../crates/gitterm-mobile/tests/fixtures/gpui/chats.json"
+            ))
+            .unwrap()
+        );
+        assert_eq!(
+            host.history("running-session").unwrap().unwrap(),
+            serde_json::from_str::<Vec<Value>>(include_str!(
+                "../../../../crates/gitterm-mobile/tests/fixtures/gpui/history.json"
+            ))
+            .unwrap()
+        );
+    }
     #[test]
     fn workspace_listing_uses_bar_order_and_tab_identity_and_tracks_rename() {
         use gitterm_core::{
