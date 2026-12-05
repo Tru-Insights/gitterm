@@ -472,8 +472,8 @@ impl SurfaceHost for LocalWebKitHost {
     }
 
     fn hide(&mut self) {
-        self.view.setHidden(true);
         super::focus::reclaim_from(&self.parent, &self.view);
+        self.view.setHidden(true);
     }
 
     fn clear(&mut self) {

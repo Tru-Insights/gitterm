@@ -282,8 +282,8 @@ impl NativeFrame {
         if self.clip.isHidden() {
             return;
         }
-        self.clip.setHidden(true);
         super::focus::reclaim_from(&self.parent, &self.clip);
+        self.clip.setHidden(true);
     }
 }
 
