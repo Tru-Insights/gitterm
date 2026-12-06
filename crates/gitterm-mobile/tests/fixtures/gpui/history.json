@@ -1,6 +1,87 @@
 [
-  {"type": "user_prompt", "text": "Please inspect the fixture."},
-  {"kind": "harness", "event": {"type": "item_started", "data": {"id": "tool-1", "kind": {"type": "tool_call", "name": "Bash", "input": {"command": "pwd"}}}}},
-  {"kind": "harness", "event": {"type": "item_completed", "data": {"id": "tool-1", "output": "/fixture/product", "is_error": false}}},
-  {"kind": "delegation", "delegation": {"delegation_id": "worker-1", "kind": "implement", "parent": {"session_uid": "parent", "workspace": "product", "cwd": "/fixture/product"}, "child": {"runner": "codex_review", "model": "fixture"}, "brief": "Inspect fixture", "status": {"state": "completed"}, "created_at": "2026-12-05T00:00:00Z", "updated_at": "2026-12-05T00:01:00Z"}}
+  {
+    "type": "user_prompt",
+    "text": "Please inspect the fixture."
+  },
+  {
+    "kind": "harness",
+    "event": {
+      "type": "item_started",
+      "data": {
+        "id": "tool-1",
+        "kind": {
+          "type": "tool_call",
+          "name": "Bash",
+          "input": {
+            "command": "pwd"
+          }
+        }
+      }
+    }
+  },
+  {
+    "kind": "harness",
+    "event": {
+      "type": "item_completed",
+      "data": {
+        "id": "tool-1",
+        "output": "/fixture/product",
+        "is_error": false
+      }
+    }
+  },
+  {
+    "kind": "delegation",
+    "delegation": {
+      "delegation_id": "worker-1",
+      "kind": "implement",
+      "parent": {
+        "session_uid": "parent",
+        "workspace": "product",
+        "cwd": "/fixture/product"
+      },
+      "child": {
+        "runner": "codex_review",
+        "model": "fixture"
+      },
+      "brief": "Inspect fixture",
+      "status": {
+        "state": "completed"
+      },
+      "created_at": "2026-12-05T00:00:00Z",
+      "updated_at": "2026-12-05T00:01:00Z"
+    }
+  },
+  {
+    "kind": "harness",
+    "event": {
+      "type": "text_delta",
+      "data": "| Feature | Result |\n| - | - |\n| Tables | **Ready** |\n\nhttps://github.com/Tru-Insights/gitterm"
+    }
+  },
+  {
+    "kind": "harness",
+    "event": {
+      "type": "item_started",
+      "data": {
+        "id": "recording-1",
+        "kind": {
+          "type": "tool_call",
+          "name": "mcp__gitterm_browser__browser_record_stop",
+          "input": {}
+        }
+      }
+    }
+  },
+  {
+    "kind": "harness",
+    "event": {
+      "type": "item_completed",
+      "data": {
+        "id": "recording-1",
+        "output": "{\"recording\":{\"id\":\"0123456789abcdef\",\"label\":\"Fixture recording\",\"duration_ms\":2500,\"path\":\"/untrusted/fixture.mp4\"}}",
+        "is_error": false
+      }
+    }
+  }
 ]

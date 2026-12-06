@@ -289,6 +289,7 @@ pub struct Row {
     pub external_run: Option<gitterm_core::chat::external::RunView>,
     pub roster_id: Option<String>,
     pub tool: Option<Tool>,
+    pub recording: Option<super::recording::RecordingRef>,
     pub decision: Option<DecisionState>,
     pub request: Option<Request>,
     /// The prompt's message id, so its bubble can show the queued state (C04).
@@ -884,6 +885,7 @@ impl ChatModel {
             external_run: None,
             roster_id: None,
             tool: None,
+            recording: None,
             decision: None,
             request: None,
             prompt_id: None,
@@ -1153,6 +1155,8 @@ impl ChatModel {
                             sub.finish(at, self.replaying);
                         }
                     }
+                    self.rows[index].recording =
+                        super::recording::from_tool(&tool.name, output, *is_error);
                     self.completions.push(self.rows[index].id);
                     self.refresh_tool(index);
                     changed.push(index);

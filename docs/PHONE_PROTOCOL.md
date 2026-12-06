@@ -180,3 +180,23 @@ Tailscale Funnel and does not publish the phone server to the public internet.
 GitTerm does not install or reconfigure Serve. See the
 [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
 for prerequisites and managing an existing Serve configuration.
+
+### Recording playback (additive, protocol 1)
+
+`GET /api/recordings/{id}` requires the same `Authorization: Bearer <device token>`
+as other data routes. View, act and full scopes can read recordings. IDs must
+match `^[0-9a-f]{16}$`; invalid IDs return 400, unpaired/revoked credentials 401,
+and missing recordings 404. The host resolves only `<config root>/recordings/{id}.mp4`;
+transcript `path` values are never used.
+
+Successful responses use `Content-Type: video/mp4`, `Content-Length`, and
+`Accept-Ranges: bytes`. A single `Range: bytes=start-end`, `bytes=start-`, or
+`bytes=-suffixLength` returns 206 with `Content-Range`. Unsatisfiable, malformed,
+or multipart ranges return 416 with `Content-Range: bytes */<length>`.
+
+A successful tool whose name ends in `browser_record_stop` can expose a recording card from its exact JSON result:
+`{"recording":{"id":"0123456789abcdef","label":"Demo","duration_ms":2500,"path":"/host/recordings/0123456789abcdef.mp4"}}`.
+Core validates and projects only ID, label and duration. The mobile bridge downloads
+through the authenticated route into the app caches directory, reusing complete
+files by immutable ID within an origin-and-credential namespace. Failed downloads
+are never published as complete files; clearing app caches causes a fresh download.

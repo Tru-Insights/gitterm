@@ -1,7 +1,9 @@
 //! UniFFI DTOs and phone protocol wiring. Chat state and rows belong to core.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_tls;
+mod blocks;
 mod projection;
+pub use blocks::*;
 mod transport;
 mod voice;
 pub use voice::*;
@@ -29,6 +31,8 @@ pub enum MobileError {
     Protocol { message: String },
     #[error("Server refused the request (HTTP {status}): {message}")]
     Server { status: u16, message: String },
+    #[error("Recording file error: {message}")]
+    Storage { message: String },
     #[error("This chat is read-only or disconnected")]
     ReadOnly,
     #[error("This chat handle is closed")]
@@ -107,6 +111,8 @@ pub struct RowView {
     pub side: RowSide,
     pub sender: Option<String>,
     pub markdown: String,
+    pub blocks: Vec<MessageBlock>,
+    pub recording: Option<RecordingRef>,
     pub title: Option<String>,
     pub detail: Option<String>,
     pub folded: bool,
@@ -244,6 +250,9 @@ impl Client {
                 agent_name
             },
         }))
+    }
+    pub async fn download_recording(&self, id: String) -> Result<String> {
+        self.transport.download_recording(&id).await
     }
     pub async fn list_chats(&self) -> Result<Vec<ChatSummary>> {
         self.transport
@@ -492,6 +501,12 @@ impl ChatHandle {
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl ChatHandle {
+    pub async fn download_recording(&self, id: String) -> Result<String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MobileError::Closed);
+        }
+        self.transport.download_recording(&id).await
+    }
     pub async fn send(&self, text: String) -> Result<()> {
         self.writable().await?;
         if text.trim().is_empty() || text.len() > 64 * 1024 {

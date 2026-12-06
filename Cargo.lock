@@ -2501,13 +2501,16 @@ dependencies = [
 name = "gitterm-mobile"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures-util",
  "gitterm-core",
  "hyper 0.14.32",
+ "ring",
  "rustls-native-certs",
  "security-framework",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",

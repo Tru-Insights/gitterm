@@ -16,3 +16,6 @@ pub mod model;
 pub mod pickers;
 pub mod tool_runs;
 pub mod turns;
+
+pub mod display;
+pub mod recording;
