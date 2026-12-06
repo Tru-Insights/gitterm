@@ -17,6 +17,8 @@ use std::sync::{Mutex, mpsc};
 use tokio::sync::mpsc as channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+mod r3a;
+
 struct Call {
     open: ClaudeChatOpen,
     commands: channel::UnboundedReceiver<String>,

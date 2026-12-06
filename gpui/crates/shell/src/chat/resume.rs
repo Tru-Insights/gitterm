@@ -20,6 +20,7 @@ pub(super) struct LiveTab {
     pub workspace_dir: String,
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
+    pub previous_uid: Option<String>,
 }
 impl LiveTab {
     pub fn new(
@@ -33,6 +34,7 @@ impl LiveTab {
             workspace_dir: workspace.dir.clone(),
             tab,
             location: workspace.location.clone(),
+            previous_uid: None,
         }
     }
     /// Submit before queuing receipt waits behind process shutdown. Tab removal
@@ -66,6 +68,21 @@ impl LiveTab {
         &self,
         file: &mut gitterm_core::workspace_config::WorkspacesFile,
     ) -> Result<()> {
+        // A start-with-resume gets a fresh MCP caller. Replace only the exact
+        // saved tab it came from, before the ordinary ownership checks.
+        if let Some(previous) = &self.previous_uid {
+            for workspace in &mut file.workspaces {
+                if workspace.name == self.workspace_name && workspace.dir == self.workspace_dir {
+                    for tab in &mut workspace.tabs {
+                        if tab.session_uid.as_ref() == Some(previous)
+                            && tab.chat_session_id == self.tab.chat_session_id
+                        {
+                            tab.session_uid = self.tab.session_uid.clone();
+                        }
+                    }
+                }
+            }
+        }
         let uid = self.tab.session_uid.as_deref();
         let bound = uid.is_some_and(|uid| {
             file.workspaces.iter().any(|workspace| {
@@ -360,10 +377,16 @@ impl ChatPane {
         let mut pane = Self::new(shutdown, preview, cwd, window, cx);
         pane.defaults_loading = false;
         pane.bind_remote(remote, cx);
-        pane.controller.target.session_uid = tab
-            .session_uid
-            .clone()
-            .unwrap_or_else(|| pane.saved.uid.clone());
+        let starting_agent = pane.is_agent_local()
+            && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
+            && id.is_some();
+        pane.controller.target.session_uid = if starting_agent {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            tab.session_uid
+                .clone()
+                .unwrap_or_else(|| pane.saved.uid.clone())
+        };
         pane.controller.target.task_id = tab.task_id.clone();
         pane.controller.target.task_session_id = tab.task_session_id.clone();
         pane.saved.uid = pane.controller.target.session_uid.clone();
@@ -395,16 +418,15 @@ impl ChatPane {
         if let Some(id) = &id {
             match config.backend() {
                 AgentBackend::Acp(agent) => claim.acp_id(agent, id)?,
-                _ => match &pane.remote {
-                    Some(remote) => claim.remote_provider_id(&remote.agent.id, id)?,
-                    None => claim.provider_id(id)?,
-                },
+                _ => pane.claim_provider(&claim, id)?,
             }
         }
         pane.live_claim = Some(claim);
         let mut tab = tab;
+        let previous_uid = starting_agent.then(|| tab.session_uid.clone()).flatten();
         tab.session_uid = Some(pane.saved.uid.clone());
         pane.live_tab = Some(LiveTab::new(services, &workspace, tab));
+        pane.live_tab.as_mut().unwrap().previous_uid = previous_uid;
         pane.refresh_live_checkout_source(cx);
         if matches!(config.backend(), AgentBackend::Acp(_)) {
             let restoring = config.read_only_note().is_none() && id.is_some();

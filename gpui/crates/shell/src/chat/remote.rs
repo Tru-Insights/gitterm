@@ -151,8 +151,8 @@ impl ChatPane {
         id: &str,
     ) -> Result<()> {
         match &self.remote {
-            Some(remote) => claim.remote_provider_id(&remote.agent.id, id),
-            None => match self.controller.config.backend() {
+            Some(remote) if !remote.agent_local => claim.remote_provider_id(&remote.agent.id, id),
+            _ => match self.controller.config.backend() {
                 gitterm_core::chat::types::AgentBackend::Acp(agent) => claim.acp_id(agent, id),
                 _ => claim.provider_id(id),
             },
@@ -232,11 +232,10 @@ impl ChatPane {
         );
         let (session, mut events) = if remote.agent_local {
             let saved_id = self.agent_chat_id();
-            let restoring = self.saved.session_id.is_some() || saved_id.is_some();
             let attach = attach.or(saved_id);
             anyhow::ensure!(
-                !restoring || attach.is_some(),
-                "Saved agent chat has no attach identity; a replacement chat will not be started"
+                attach.is_some() || self.saved.session_id.is_some() || self.live_claim.is_none(),
+                "Saved agent chat has no attach identity"
             );
             remote
                 .client
@@ -274,13 +273,15 @@ impl ChatPane {
             return;
         };
         if remote.agent_local {
-            match self.agent_chat_id() {
-                Some(id) => {
-                    if let Err(error) = self.launch_remote(Some(id), None, cx) {
+            match (self.agent_chat_id(), self.saved.session_id.as_ref()) {
+                (id @ Some(_), _) | (id @ None, Some(_)) => {
+                    if let Err(error) = self.launch_remote(id, None, cx) {
                         self.resume_failed(format!("Attach local agent chat: {error:#}"), cx);
                     }
                 }
-                None => self.resume_failed("Saved agent chat has no attach identity".into(), cx),
+                (None, None) => {
+                    self.resume_failed("Saved agent chat has no attach identity".into(), cx)
+                }
             }
             return;
         }
