@@ -1130,3 +1130,310 @@ fn revoked_caller_is_unknown_until_reissued_and_other_callers_survive() {
         .require_issued_caller(Some("closed"), "task_create")
         .is_ok());
 }
+
+const AGENT_UID: &str = "a4e417ed-43b1-4567-8958-ad26ea33aaf0";
+
+fn agent_chats(streaming: bool) -> Vec<DeliveryChat> {
+    let mut chats = chat(streaming);
+    chats[0].session_uid = AGENT_UID.into();
+    chats
+}
+
+fn agent_recipient() -> crate::tasks::AgentDeliveryRecipient {
+    crate::tasks::AgentDeliveryRecipient {
+        session_uid: AGENT_UID.into(),
+        agent_chat_id: "agent-chat".into(),
+        workspace: "fixture".into(),
+        cwd: "/fixture/repo".into(),
+        claude_session_id: None,
+    }
+}
+
+fn reload_delivery_host(dir: &tempfile::TempDir) -> TaskHost {
+    let (commands, _receiver) = command_channel();
+    TaskHost::new(
+        Some(TaskStore::load(dir.path().join("tasks.json")).unwrap()),
+        production(dir),
+        commands,
+    )
+}
+
+fn agent_delivery_host(dir: &tempfile::TempDir) -> TaskHost {
+    drop(delivery_host(dir, production(dir), &["a", "b"]));
+    let path = dir.path().join("tasks.json");
+    let document = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("chat-uid", AGENT_UID);
+    std::fs::write(path, document).unwrap();
+    reload_delivery_host(dir)
+}
+
+#[test]
+fn task_host_agent_outbox_crash_replays_exact_uuid_prompt_and_excludes_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = agent_delivery_host(&dir);
+    let submission = submissions(host.flush_delivery(&agent_chats(false), 7, true))
+        .pop()
+        .unwrap();
+    let delivery = host
+        .reserve_agent_delivery(&submission, agent_recipient())
+        .unwrap();
+    assert_eq!(delivery.delegation_ids, ["a", "b"]);
+    assert_eq!(delivery.prompt, submission.batch.message);
+    assert!(uuid::Uuid::parse_str(&delivery.id).is_ok());
+    assert!(!host.delivery_pending(7, submission.delivery));
+    assert_eq!(
+        host.delivery_completed(7, submission.delivery, DeliveryCompletion::Accepted),
+        DeliveryReceipt::Stale
+    );
+    drop(host);
+    let mut host = reload_delivery_host(&dir);
+    assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+    // Exclusion is active before any agent registrations/fences are restored.
+    assert!(host.deliver_finished(&[], true).waiting.is_empty());
+    assert!(host
+        .deliver_finished(&agent_chats(false), true)
+        .tabs
+        .is_empty());
+    assert!(submissions(host.flush_delivery(&agent_chats(false), 7, true)).is_empty());
+    assert!(host
+        .send_delegation(&agent_chats(false), 7, "a", &[], true)
+        .is_empty());
+    assert_eq!(
+        host.complete_agent_delivery(&delivery.id, DeliveryCompletion::Accepted),
+        DeliveryReceipt::Saved
+    );
+    drop(host);
+    let mut host = reload_delivery_host(&dir);
+    assert!(host.pending_agent_deliveries().is_empty());
+    assert!(is_delivered(&host, "a") && is_delivered(&host, "b"));
+    assert!(submissions(host.flush_delivery(&agent_chats(false), 7, true)).is_empty());
+    assert_eq!(
+        host.complete_agent_delivery(&delivery.id, DeliveryCompletion::Accepted),
+        DeliveryReceipt::Stale
+    );
+}
+
+#[test]
+fn task_host_agent_manual_busy_restart_with_auto_off_keeps_exact_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = agent_delivery_host(&dir);
+    let delivery = host
+        .durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+        .unwrap();
+    assert!(delivery.prompt.contains("Result a"));
+    assert!(!host.delivery_held(7, "a"));
+    assert_eq!(
+        host.durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+            .unwrap(),
+        delivery
+    );
+    drop(host);
+    let mut host = reload_delivery_host(&dir);
+    assert!(host
+        .deliver_finished(&agent_chats(false), false)
+        .tabs
+        .is_empty());
+    assert!(submissions(host.flush_delivery(&agent_chats(false), 7, false)).is_empty());
+    assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+    assert_eq!(
+        host.complete_agent_delivery(&delivery.id, DeliveryCompletion::Accepted),
+        DeliveryReceipt::Saved
+    );
+    assert!(is_delivered(&host, "a"));
+    assert!(!is_delivered(&host, "b"));
+}
+
+#[test]
+fn task_host_agent_failed_receipt_releases_only_after_persisted_removal() {
+    for completion in [DeliveryCompletion::Rejected, DeliveryCompletion::Accepted] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = agent_delivery_host(&dir);
+        let delivery = host
+            .durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+            .unwrap();
+        let path = dir.path().join("tasks.json");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            host.complete_agent_delivery(&delivery.id, completion),
+            DeliveryReceipt::SaveFailed(_)
+        ));
+        assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+        assert!(!is_delivered(&host, "a"));
+        let submissions = submissions(host.flush_delivery(&agent_chats(false), 7, true));
+        assert!(submissions
+            .iter()
+            .all(|submission| !submission.batch.delegation_ids.contains(&"a".into())));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        // A crash during the failed commit also retains the original row.
+        drop(host);
+        let mut host = reload_delivery_host(&dir);
+        assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+        let expected = if completion == DeliveryCompletion::Accepted {
+            DeliveryReceipt::Saved
+        } else {
+            DeliveryReceipt::NotSubmitted
+        };
+        assert_eq!(
+            host.complete_agent_delivery(&delivery.id, completion),
+            expected
+        );
+        drop(host);
+        let mut host = reload_delivery_host(&dir);
+        assert!(host.pending_agent_deliveries().is_empty());
+        assert_eq!(
+            is_delivered(&host, "a"),
+            completion == DeliveryCompletion::Accepted
+        );
+        let out = submissions_for_agent(&mut host);
+        assert_eq!(
+            out.iter()
+                .any(|submission| submission.batch.delegation_ids.contains(&"a".into())),
+            completion == DeliveryCompletion::Rejected
+        );
+    }
+}
+
+fn submissions_for_agent(host: &mut TaskHost) -> Vec<Submission> {
+    submissions(host.flush_delivery(&agent_chats(false), 7, true))
+}
+
+#[test]
+fn task_host_agent_failed_reservation_never_returns_unpersisted_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = agent_delivery_host(&dir);
+    let submission = submissions_for_agent(&mut host).pop().unwrap();
+    let path = dir.path().join("tasks.json");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(host
+        .reserve_agent_delivery(&submission, agent_recipient())
+        .is_err());
+    assert!(host.pending_agent_deliveries().is_empty());
+    assert!(host.delivery_pending(7, submission.delivery));
+    assert!(submissions_for_agent(&mut host).is_empty());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let delivery = host
+        .reserve_agent_delivery(&submission, agent_recipient())
+        .unwrap();
+    assert_eq!(
+        reload_delivery_host(&dir).pending_agent_deliveries(),
+        [delivery]
+    );
+}
+
+#[test]
+fn task_host_fenced_flush_preserves_manual_held_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = delivery_host(&dir, production(&dir), &["a"]);
+    host.send_delegation(&chat(true), 7, "a", &[], false);
+    assert!(host.delivery_held(7, "a"));
+    let mut fenced = chat(false);
+    fenced[0].remote = true;
+    assert!(host.flush_delivery(&fenced, 7, false).is_empty());
+    assert!(host
+        .flush_delivery_where(&fenced, 7, false, |_| true)
+        .is_empty());
+    assert!(host.delivery_held(7, "a"));
+    let out = submissions(host.flush_delivery(&chat(false), 7, false));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].batch.delegation_ids, ["a"]);
+}
+
+#[test]
+fn task_host_agent_outbox_validates_persisted_identity_prompt_and_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = agent_delivery_host(&dir);
+    host.durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+        .unwrap();
+    let path = dir.path().join("tasks.json");
+    let valid: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let cases = [
+        ("/agent_outbox/0/id", json!("invalid")),
+        ("/agent_outbox/0/prompt", json!(" ")),
+        (
+            "/agent_outbox/0/prompt",
+            json!("x".repeat(crate::delegations::MAX_SEND_BYTES + 1)),
+        ),
+        ("/agent_outbox/0/delegation_ids", json!([])),
+        ("/agent_outbox/0/delegation_ids", json!(["a", "a"])),
+        ("/agent_outbox/0/delegation_ids", json!(["missing"])),
+        ("/agent_outbox/0/recipient/session_uid", json!("not-a-uuid")),
+        (
+            "/agent_outbox/0/recipient/session_uid",
+            json!(uuid::Uuid::new_v4().to_string()),
+        ),
+        ("/agent_outbox/0/recipient/agent_chat_id", json!(" ")),
+        ("/agent_outbox/0/recipient/workspace", json!("other")),
+        ("/agent_outbox/0/recipient/cwd", json!("relative")),
+        ("/agent_outbox/0/recipient/cwd", json!("/other")),
+    ];
+    for (pointer, value) in cases {
+        let mut document = valid.clone();
+        *document.pointer_mut(pointer).unwrap() = value;
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(
+            TaskStore::load(&path).is_err(),
+            "accepted invalid {pointer}"
+        );
+    }
+    let mut document = valid.clone();
+    document["delegations"][0]["delivered"] = json!(true);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(TaskStore::load(&path).is_err());
+    let mut document = valid.clone();
+    document["agent_outbox"][0]["recipient"]["claude_session_id"] = json!("");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(TaskStore::load(&path).is_err());
+    let mut document = valid.clone();
+    document["delegations"][0]["parent"]["chat_session_id"] = json!("expected-session");
+    document["agent_outbox"][0]["recipient"]["claude_session_id"] = json!("other-session");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(TaskStore::load(&path).is_err());
+    let mut document = valid.clone();
+    let duplicate = document["agent_outbox"][0].clone();
+    document["agent_outbox"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(TaskStore::load(&path).is_err());
+    std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+    assert_eq!(
+        TaskStore::load(&path).unwrap().pending_agent_deliveries(),
+        host.pending_agent_deliveries()
+    );
+}
+
+#[test]
+fn task_host_agent_manual_save_failure_preserves_held_intent_and_recipient_is_immutable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = agent_delivery_host(&dir);
+    host.send_delegation(&agent_chats(true), 7, "a", &[], false);
+    let path = dir.path().join("tasks.json");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(host
+        .durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+        .is_err());
+    assert!(host.pending_agent_deliveries().is_empty());
+    assert!(host.delivery_held(7, "a"));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let delivery = host
+        .durable_manual_agent_send(&agent_chats(true), 7, "a", &[], agent_recipient())
+        .unwrap();
+    assert!(!host.delivery_held(7, "a"));
+    let mut different = agent_recipient();
+    different.agent_chat_id = "another-agent-chat".into();
+    assert!(host
+        .durable_manual_agent_send(&agent_chats(false), 7, "a", &[], different)
+        .is_err());
+    assert_eq!(host.pending_agent_deliveries(), [delivery]);
+}

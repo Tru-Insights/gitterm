@@ -1250,6 +1250,72 @@ impl TaskStore {
         })
     }
 
+    pub fn pending_agent_deliveries(&self) -> &[AgentDelivery] {
+        &self.document.agent_outbox
+    }
+
+    pub fn agent_delivery_for(&self, delegation_id: &str) -> Option<&AgentDelivery> {
+        self.document
+            .agent_outbox
+            .iter()
+            .find(|delivery| delivery.delegation_ids.iter().any(|id| id == delegation_id))
+    }
+
+    /// Publish only after the entire reservation is on disk. A failed write
+    /// leaves both the current document and the previous file unchanged.
+    pub fn reserve_agent_delivery(
+        &mut self,
+        delivery: AgentDelivery,
+    ) -> Result<(), TaskStoreError> {
+        let mut candidate = self.document.clone();
+        candidate.agent_outbox.push(delivery);
+        self.commit_candidate(candidate)
+    }
+
+    /// Terminal receipts and reservation removal share one atomic write.
+    /// On failure the original outbox row remains replayable with its old ID.
+    pub fn finish_agent_delivery(
+        &mut self,
+        id: &str,
+        accepted: bool,
+        timestamp: &str,
+    ) -> Result<(), TaskStoreError> {
+        let mut candidate = self.document.clone();
+        let index = candidate
+            .agent_outbox
+            .iter()
+            .position(|delivery| delivery.id == id)
+            .ok_or_else(|| {
+                TaskStoreError::new(
+                    "finish agent delivery in",
+                    &self.path,
+                    "unknown delivery id",
+                )
+            })?;
+        let delivery = candidate.agent_outbox.remove(index);
+        if accepted {
+            for id in delivery.delegation_ids {
+                let delegation = candidate
+                    .delegations
+                    .iter_mut()
+                    .find(|delegation| delegation.delegation_id == id)
+                    .ok_or_else(|| {
+                        TaskStoreError::new(
+                            "finish agent delivery in",
+                            &self.path,
+                            "missing reserved delegation",
+                        )
+                    })?;
+                delegation.delivered = true;
+                if delegation.status.has_result() {
+                    delegation.delivered_at = Some(timestamp.to_string());
+                }
+                delegation.updated_at = timestamp.to_string();
+            }
+        }
+        self.commit_candidate(candidate)
+    }
+
     /// Marks an accepted batch in memory, then persists it atomically. A write
     /// failure leaves the receipt in memory for retry without another prompt.
     pub fn mark_delegations_delivered(
@@ -1697,6 +1763,52 @@ fn validate_document(document: &TaskStoreDocument) -> Result<(), String> {
                 "duplicate delegation id {}",
                 delegation.delegation_id
             ));
+        }
+    }
+    let mut delivery_ids = HashSet::new();
+    let mut reserved_ids = HashSet::new();
+    for delivery in &document.agent_outbox {
+        let recipient = &delivery.recipient;
+        if uuid::Uuid::parse_str(&delivery.id).is_err()
+            || !delivery_ids.insert(&delivery.id)
+            || uuid::Uuid::parse_str(&recipient.session_uid).is_err()
+            || recipient.agent_chat_id.trim().is_empty()
+            || recipient.workspace.trim().is_empty()
+            || !recipient.cwd.is_absolute()
+            || recipient
+                .claude_session_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+            || delivery.prompt.trim().is_empty()
+            || delivery.prompt.len() > crate::delegations::MAX_SEND_BYTES
+            || delivery.delegation_ids.is_empty()
+        {
+            return Err("invalid agent outbox identity, prompt or result IDs".into());
+        }
+        for id in &delivery.delegation_ids {
+            if !reserved_ids.insert(id) {
+                return Err(format!("duplicate agent outbox reservation for {id}"));
+            }
+            let delegation = document
+                .delegations
+                .iter()
+                .find(|delegation| delegation.delegation_id == *id)
+                .ok_or_else(|| format!("agent outbox references missing delegation {id}"))?;
+            let parent = &delegation.parent;
+            if !delegation.status.is_sendable()
+                || delegation.is_delivered()
+                || parent.session_uid != recipient.session_uid
+                || parent.workspace != recipient.workspace
+                || parent.cwd != recipient.cwd
+                || parent
+                    .chat_session_id
+                    .as_ref()
+                    .is_some_and(|id| Some(id) != recipient.claude_session_id.as_ref())
+            {
+                return Err(format!(
+                    "agent outbox recipient or outcome differs for {id}"
+                ));
+            }
         }
     }
     Ok(())

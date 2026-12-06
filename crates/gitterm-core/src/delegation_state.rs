@@ -208,7 +208,27 @@ impl State {
     pub fn submitting(&self, tab_id: usize) -> Option<RequestId> {
         self.submitting.get(&tab_id).map(|(delivery, _)| *delivery)
     }
-    fn reserved_for_delivery(&self, id: &str) -> bool {
+    pub(crate) fn submission_matches(
+        &self,
+        tab_id: usize,
+        delivery: RequestId,
+        ids: &[String],
+    ) -> bool {
+        self.submitting
+            .get(&tab_id)
+            .is_some_and(|(request, reserved)| *request == delivery && reserved == ids)
+    }
+
+    /// Durable ownership replaces process-local reservations and held sends.
+    pub(crate) fn release_agent_results(&mut self, ids: &[String]) {
+        self.submitting
+            .retain(|_, (_, reserved)| !reserved.iter().any(|id| ids.contains(id)));
+        for held in self.held.values_mut() {
+            held.retain(|send| !ids.contains(&send.delegation_id));
+        }
+    }
+
+    pub(crate) fn reserved_for_delivery(&self, id: &str) -> bool {
         self.submitting
             .values()
             .any(|(_, ids)| ids.iter().any(|reserved| reserved == id))

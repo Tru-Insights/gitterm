@@ -14,11 +14,18 @@
 //! submission's receipt is written here: kept in memory when the save
 //! fails, and saved again by the next [`TaskHost::deliver_finished`]. A
 //! rejected one leaves its results undelivered for the next flush.
+//!
+//! Agent-backed recipients instead use [`TaskHost::reserve_agent_delivery`]
+//! before transport send. Their immutable UUID, prompt, results and identity
+//! survive app restart, and [`TaskHost::complete_agent_delivery`] atomically
+//! records the terminal receipt and removes the outbox reservation.
 use super::TaskHost;
 use crate::delegation_state::{Effect, Intent, RequestId};
 use crate::delegations::{self, SendBatch};
 use crate::preview::service::RunnerEffect;
-use crate::tasks::{Delegation, DelegationChild, DelegationParent};
+use crate::tasks::{
+    AgentDelivery, AgentDeliveryRecipient, Delegation, DelegationChild, DelegationParent,
+};
 
 const STORE_UNAVAILABLE: &str = "GitTerm's task store is unavailable";
 
@@ -58,8 +65,8 @@ pub enum DeliveryCompletion {
 pub enum DeliveryReceipt {
     /// The receipt is saved.
     Saved,
-    /// Accepted, and the receipt is kept in memory, but saving it failed;
-    /// the next [`TaskHost::deliver_finished`] saves it again.
+    /// Saving failed. App-owned receipts remain in memory for the next
+    /// tick; agent deliveries retain their durable outbox row for retry.
     SaveFailed(String),
     /// Rejected: the results stay undelivered for the next flush.
     NotSubmitted,
@@ -146,6 +153,118 @@ pub(super) fn chat_for(chats: &[DeliveryChat], parent: &DelegationParent) -> Opt
 }
 
 impl TaskHost {
+    /// Persist before handing the returned delivery to the transport. The
+    /// caller retries an unknown/held outcome using this same row and ID.
+    pub fn reserve_agent_delivery(
+        &mut self,
+        submission: &Submission,
+        recipient: AgentDeliveryRecipient,
+    ) -> Result<AgentDelivery, String> {
+        if !self.delegations.submission_matches(
+            submission.tab_id,
+            submission.delivery,
+            &submission.batch.delegation_ids,
+        ) {
+            return Err("agent delivery submission is stale".into());
+        }
+        let delivery = self.persist_agent_batch(&submission.batch, recipient)?;
+        self.delegations
+            .release_agent_results(&delivery.delegation_ids);
+        Ok(delivery)
+    }
+
+    fn persist_agent_batch(
+        &mut self,
+        batch: &SendBatch,
+        recipient: AgentDeliveryRecipient,
+    ) -> Result<AgentDelivery, String> {
+        let delivery = AgentDelivery {
+            id: uuid::Uuid::new_v4().to_string(),
+            prompt: batch.message.clone(),
+            delegation_ids: batch.delegation_ids.clone(),
+            recipient,
+        };
+        self.store_mut()
+            .as_mut()
+            .ok_or_else(|| STORE_UNAVAILABLE.to_string())?
+            .reserve_agent_delivery(delivery.clone())
+            .map_err(|error| error.to_string())?;
+        Ok(delivery)
+    }
+
+    /// Includes disconnected/fenced recipients, so the frontend can restore
+    /// their identity fences before it runs ordinary delivery selection.
+    pub fn pending_agent_deliveries(&self) -> Vec<AgentDelivery> {
+        self.store()
+            .as_ref()
+            .map(|store| store.pending_agent_deliveries().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Direct durable-ID completion also works after all RequestIds are lost.
+    /// Failed saves retain the outbox and exclusion; retry the same receipt
+    /// or replay the same delivery to obtain the agent's terminal result.
+    pub fn complete_agent_delivery(
+        &mut self,
+        id: &str,
+        completion: DeliveryCompletion,
+    ) -> DeliveryReceipt {
+        let Some(store) = self.store_mut().as_mut() else {
+            return DeliveryReceipt::SaveFailed(STORE_UNAVAILABLE.into());
+        };
+        if !store
+            .pending_agent_deliveries()
+            .iter()
+            .any(|delivery| delivery.id == id)
+        {
+            return DeliveryReceipt::Stale;
+        }
+        let accepted = completion == DeliveryCompletion::Accepted;
+        match store.finish_agent_delivery(id, accepted, &chrono::Utc::now().to_rfc3339()) {
+            Ok(()) if accepted => DeliveryReceipt::Saved,
+            Ok(()) => DeliveryReceipt::NotSubmitted,
+            Err(error) => DeliveryReceipt::SaveFailed(error.to_string()),
+        }
+    }
+
+    /// A manual agent send is durable immediately even while busy or with
+    /// automatic delivery off. The agent, rather than the reducer, holds it.
+    pub fn durable_manual_agent_send(
+        &mut self,
+        chats: &[DeliveryChat],
+        tab_id: usize,
+        delegation_id: &str,
+        finding_ids: &[String],
+        recipient: AgentDeliveryRecipient,
+    ) -> Result<AgentDelivery, String> {
+        let delegation = self.chat_delegation(chats, tab_id, delegation_id)?;
+        if let Some(pending) = self
+            .store()
+            .as_ref()
+            .and_then(|store| store.agent_delivery_for(delegation_id))
+        {
+            return if pending.recipient == recipient {
+                Ok(pending.clone())
+            } else {
+                Err("agent delivery recipient changed".into())
+            };
+        }
+        if self.delegations.reserved_for_delivery(delegation_id) {
+            return Err("result already has an in-flight submission".into());
+        }
+        if delegation.is_delivered() {
+            return Err("result was already delivered".into());
+        }
+        let batch = SendBatch {
+            delegation_ids: vec![delegation_id.to_string()],
+            message: delegations::compose_send_message(delegation, finding_ids)?,
+        };
+        let delivery = self.persist_agent_batch(&batch, recipient)?;
+        self.delegations
+            .release_agent_results(&delivery.delegation_ids);
+        Ok(delivery)
+    }
+
     fn automatic_delivery(&self, auto_tell: bool) -> bool {
         auto_tell
             && self
@@ -241,6 +360,9 @@ impl TaskHost {
             for delegation in store.delegations() {
                 if !(delegation.status.is_sendable()
                     && !delegation.is_delivered()
+                    && store
+                        .agent_delivery_for(&delegation.delegation_id)
+                        .is_none()
                     && automatic(self, delegation))
                 {
                     continue;
@@ -293,6 +415,11 @@ impl TaskHost {
         include: impl Fn(&Self, &Delegation) -> bool,
     ) -> Vec<DeliveryEffect> {
         let chat = chats.iter().find(|chat| chat.tab_id == tab_id);
+        // A fenced agent still exists: leave manual held selections intact
+        // until it registers again instead of pruning them as orphaned.
+        if chat.is_some_and(|chat| chat.remote) {
+            return Vec::new();
+        }
         // Oldest first, including results requested before Resume as Chat.
         let records: Vec<&Delegation> = self
             .authority
@@ -302,7 +429,11 @@ impl TaskHost {
                 store
                     .delegations()
                     .iter()
-                    .filter(|d| include(self, d) && chat_for(chats, &d.parent) == Some(tab_id))
+                    .filter(|d| {
+                        store.agent_delivery_for(&d.delegation_id).is_none()
+                            && include(self, d)
+                            && chat_for(chats, &d.parent) == Some(tab_id)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -342,6 +473,13 @@ impl TaskHost {
         finding_ids: &[String],
         auto_tell: bool,
     ) -> Vec<DeliveryEffect> {
+        if self
+            .store()
+            .as_ref()
+            .is_some_and(|store| store.agent_delivery_for(delegation_id).is_some())
+        {
+            return Vec::new();
+        }
         let streaming = chats
             .iter()
             .any(|chat| chat.tab_id == tab_id && chat.streaming);
