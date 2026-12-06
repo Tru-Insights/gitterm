@@ -214,6 +214,18 @@ impl BrowserEngine {
             .await
     }
 
+    pub async fn record_start(&self, owner: &str, target: Option<&str>, label: &str) -> Result<()> {
+        engine_call!(self, browser => browser.record_start(owner, target, label).await, engine => engine.record_start(owner, target, label).await)
+    }
+
+    pub async fn record_stop(
+        &self,
+        owner: &str,
+        target: Option<&str>,
+    ) -> Result<crate::browser_recording::Recording> {
+        engine_call!(self, browser => browser.record_stop(owner, target).await, engine => engine.record_stop(owner, target).await)
+    }
+
     pub async fn capture(
         &self,
         owner: &str,
@@ -315,10 +327,21 @@ impl BrowserEngine {
     }
 
     pub(crate) async fn shutdown_sessions(&self) -> Result<()> {
-        if let Self::AgentBrowser(engine) = self {
-            engine.shutdown_sessions().await?;
+        let recording_result = self.service().finish_recordings(None).await;
+        let session_result = if let Self::AgentBrowser(engine) = self {
+            engine.shutdown_sessions().await
+        } else {
+            Ok(())
+        };
+        let failures: Vec<_> = [recording_result, session_result]
+            .into_iter()
+            .filter_map(|result| result.err().map(|error| error.to_string()))
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(BrowserControlError::new(failures.join("; ")))
         }
-        Ok(())
     }
 
     /// The chats that closed give up their targets (TRU-176): the tabs stay

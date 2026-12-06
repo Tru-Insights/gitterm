@@ -28,7 +28,17 @@ pub enum SpeechPrompt<'a> {
 pub fn prompt_speech(prompt: SpeechPrompt<'_>) -> String {
     match prompt {
         SpeechPrompt::Permission { tool_name, summary } => {
-            format!("Claude wants to {tool_name}: {summary}. Allow or deny?")
+            let subject = match tool_name {
+                "Bash" | "shell" => format!("run {}", short_command(summary)),
+                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                    format!("edit {}", basename(summary))
+                }
+                "Read" => format!("read {}", basename(summary)),
+                "WebFetch" => format!("look up {}", web_target(summary)),
+                "WebSearch" => format!("look up {}", summary),
+                _ => format!("use {tool_name}"),
+            };
+            format!("Claude wants to {subject}. Allow or deny?")
         }
         SpeechPrompt::Question { question, options } => {
             let mut text = plain_speech(question);
@@ -62,7 +72,7 @@ pub fn reply_speech(model: &ChatModel) -> Option<Speech> {
         .rev()
         .find(|row| row.scope.is_empty() && row.kind == RowKind::Assistant && !row.hidden())
     {
-        let text = plain_speech(&answer.body);
+        let text = reply_text(&answer.body);
         if !text.is_empty() {
             parts.push(text);
         }
@@ -81,34 +91,211 @@ fn plain_speech(source: &str) -> String {
     fn walk(node: &markdown::mdast::Node, out: &mut String) {
         use markdown::mdast::Node;
         match node {
+            Node::Text(text) => {
+                out.push_str(&speech_tokens(&text.value));
+                return;
+            }
             Node::Code(_) => {
                 out.push_str(" Code omitted. ");
                 return;
             }
             Node::Html(_) => return,
+            Node::InlineCode(code) => {
+                out.push_str(&speech_tokens(&code.value));
+                return;
+            }
+            Node::Link(link) => {
+                let text = link
+                    .children
+                    .iter()
+                    .map(Node::to_string)
+                    .collect::<String>();
+                if text.trim().is_empty() {
+                    out.push_str(" a link ");
+                } else {
+                    walk_children(&link.children, out);
+                }
+                return;
+            }
+            Node::LinkReference(link) => {
+                walk_children(&link.children, out);
+                return;
+            }
             _ => {}
         }
         if let Some(children) = node.children() {
-            for child in children {
-                walk(child, out);
-            }
+            walk_children(children, out);
         } else {
-            out.push_str(&node.to_string());
+            out.push_str(&speech_tokens(&node.to_string()));
         }
         match node {
-            Node::Paragraph(_)
-            | Node::Heading(_)
-            | Node::ListItem(_)
-            | Node::TableRow(_)
-            | Node::TableCell(_)
-            | Node::Break(_) => out.push(' '),
+            Node::Heading(_) | Node::ListItem(_) => {
+                while out.chars().last().is_some_and(char::is_whitespace) {
+                    out.pop();
+                }
+                if !out
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| matches!(ch, '.' | '!' | '?'))
+                {
+                    out.push('.');
+                }
+                out.push(' ');
+            }
+            Node::Paragraph(_) | Node::TableRow(_) | Node::TableCell(_) | Node::Break(_) => {
+                out.push(' ')
+            }
             _ => {}
+        }
+    }
+    fn walk_children(children: &[markdown::mdast::Node], out: &mut String) {
+        for child in children {
+            walk(child, out);
         }
     }
     let ast = markdown::to_mdast(source, &markdown::ParseOptions::gfm()).expect("GFM parse");
     let mut text = String::new();
     walk(&ast, &mut text);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn reply_text(source: &str) -> String {
+    let full = plain_speech(source);
+    if full.split_whitespace().count() <= 120 {
+        return full;
+    }
+    let ast = markdown::to_mdast(source, &markdown::ParseOptions::gfm()).expect("GFM parse");
+    let first = ast
+        .children()
+        .and_then(|children| children.first())
+        .map(|paragraph| plain_speech(&paragraph.to_string()))
+        .unwrap_or_default();
+    let excerpt = sentence_excerpt(&first, 60);
+    format!("{excerpt} The rest is on screen.")
+}
+
+fn sentence_excerpt(text: &str, target_words: usize) -> String {
+    let words = text.split_whitespace().count();
+    if words <= target_words {
+        return text.to_owned();
+    }
+    let mut end = 0;
+    let mut count = 0;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            count += 1;
+        }
+        if count >= target_words && matches!(ch, '.' | '!' | '?') {
+            end = index + ch.len_utf8();
+            break;
+        }
+    }
+    if end == 0 {
+        if let Some((index, ch)) = text.char_indices().find(|(index, ch)| {
+            *index > 0
+                && count_words(&text[..*index]) >= target_words
+                && matches!(ch, '.' | '!' | '?')
+        }) {
+            end = index + ch.len_utf8();
+        }
+    }
+    if end == 0 {
+        text.to_owned()
+    } else {
+        text[..end].trim().to_owned()
+    }
+}
+
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+fn speech_tokens(text: &str) -> String {
+    let leading = text.chars().take_while(|c| c.is_whitespace()).count();
+    let trailing = text.chars().rev().take_while(|c| c.is_whitespace()).count();
+    let normalized = text
+        .split_whitespace()
+        .map(|token| {
+            let leading = token
+                .chars()
+                .take_while(|c| matches!(c, '(' | '[' | '{' | '"' | '\''))
+                .collect::<String>();
+            let body = &token[leading.len()..];
+            let trailing = body
+                .chars()
+                .rev()
+                .take_while(|c| {
+                    matches!(
+                        c,
+                        ')' | ']' | '}' | ',' | ';' | ':' | '"' | '\'' | '.' | '!' | '?'
+                    )
+                })
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>();
+            let core = &body[..body.len() - trailing.len()];
+            let spoken = if core.contains("://") {
+                "a link".to_owned()
+            } else if core.contains('/') {
+                basename(core).to_owned()
+            } else {
+                core.to_owned()
+            };
+            format!("{leading}{spoken}{trailing}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{}{}{}",
+        " ".repeat(leading.min(1)),
+        normalized,
+        " ".repeat(trailing.min(1))
+    )
+}
+
+fn basename(path: &str) -> &str {
+    path.trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_matches('`')
+}
+
+fn web_target(value: &str) -> String {
+    value
+        .split_whitespace()
+        .find(|part| part.contains("://"))
+        .map(|url| {
+            url.split_once("://")
+                .map(|(_, host)| host.split('/').next().unwrap_or(host))
+                .unwrap_or(url)
+                .to_owned()
+        })
+        .unwrap_or_else(|| value.to_owned())
+}
+
+fn short_command(command: &str) -> String {
+    let first_line = command.lines().next().unwrap_or(command).trim();
+    let tokens: Vec<_> = first_line.split_whitespace().collect();
+    let operators = ["&&", "||", "|", ";"];
+    let mut count = 0;
+    let mut end = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        if !operators.contains(token) {
+            count += 1;
+        }
+        end = index + 1;
+        if count == 12 {
+            break;
+        }
+    }
+    if end == tokens.len() {
+        tokens.join(" ")
+    } else {
+        format!("{} and more", tokens[..end].join(" "))
+    }
 }
 
 /// Silence duration required before a hands-free utterance is sent.
@@ -482,7 +669,7 @@ mod tests {
         let speech = reply_speech(&model).unwrap();
         assert_eq!(
             speech.text,
-            "Ran 3 commands and read 2 files. Done Updated main.rs. See details. Code omitted."
+            "Ran 3 commands and read 2 files. Done. Updated main.rs. See details. Code omitted."
         );
         assert_eq!(
             reply_speech(&ChatModel::from_records(&records)),
@@ -512,7 +699,7 @@ mod tests {
                 tool_name: "Bash",
                 summary: "cargo test"
             }),
-            "Claude wants to Bash: cargo test. Allow or deny?"
+            "Claude wants to run cargo test. Allow or deny?"
         );
         assert_eq!(
             prompt_speech(SpeechPrompt::Question {
@@ -535,6 +722,89 @@ mod tests {
         assert!(session
             .handle(HandsFreeInput::Tick { now_ms: 3000 })
             .is_empty());
+    }
+
+    #[test]
+    fn permission_speech_uses_natural_tool_specific_summaries() {
+        for (tool, summary, expected) in [
+            (
+                "Edit",
+                "/Users/sam/project/src/main.rs",
+                "Claude wants to edit main.rs. Allow or deny?",
+            ),
+            (
+                "Write",
+                "/tmp/report.md",
+                "Claude wants to edit report.md. Allow or deny?",
+            ),
+            (
+                "Read",
+                "/Users/sam/project/README.md",
+                "Claude wants to read README.md. Allow or deny?",
+            ),
+            (
+                "WebFetch",
+                "https://example.com/docs/page",
+                "Claude wants to look up example.com. Allow or deny?",
+            ),
+            (
+                "WebSearch",
+                "best rust async runtime",
+                "Claude wants to look up best rust async runtime. Allow or deny?",
+            ),
+            (
+                "Grep",
+                "src/**/*.rs",
+                "Claude wants to use Grep. Allow or deny?",
+            ),
+        ] {
+            assert_eq!(
+                prompt_speech(SpeechPrompt::Permission {
+                    tool_name: tool,
+                    summary
+                }),
+                expected
+            );
+        }
+        assert_eq!(
+            prompt_speech(SpeechPrompt::Permission {
+                tool_name: "Bash",
+                summary: "git status --short && cargo build --release && cargo test --workspace && cargo clippy --all-targets -j 4\nsecond line",
+            }),
+            "Claude wants to run git status --short && cargo build --release && cargo test --workspace && cargo clippy --all-targets and more. Allow or deny?"
+        );
+    }
+
+    #[test]
+    fn reply_speech_naturalizes_markdown_and_folds_long_answers() {
+        let short = [
+            record(HarnessEvent::TextDelta("# Ready\n\n- Open `/Users/sam/project/main.rs`.\n- Visit https://example.com/docs.\n- Keep `cargo test` handy.".into())),
+            completed(TurnStatus::Completed),
+        ];
+        let text = reply_speech(&ChatModel::from_records(&short)).unwrap().text;
+        assert_eq!(
+            text,
+            "Ready. Open main.rs. Visit a link. Keep cargo test handy."
+        );
+
+        let opening = (1..=60)
+            .map(|n| format!("word{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + ".";
+        let rest = (61..=125)
+            .map(|n| format!("word{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + ".";
+        let long = [
+            record(HarnessEvent::TextDelta(format!("{opening}\n\n{rest}"))),
+            completed(TurnStatus::Completed),
+        ];
+        assert_eq!(
+            reply_speech(&ChatModel::from_records(&long)).unwrap().text,
+            format!("{opening} The rest is on screen.")
+        );
     }
 
     fn permission() -> PendingPrompt {

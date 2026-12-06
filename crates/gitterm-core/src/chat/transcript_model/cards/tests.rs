@@ -37,6 +37,6 @@ fn permission_presentation_matches_iced_offered_order_and_salient_text() {
     );
     assert_eq!(
         permission_salient("WebFetch", &json!({"url":"https://example.invalid"})),
-        "{\n  \"url\": \"https://example.invalid\"\n}"
+        "https://example.invalid"
     );
 }
