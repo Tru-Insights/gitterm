@@ -137,6 +137,7 @@ impl EventBuffer {
 /// tests.
 pub trait ChatProcess: Send + Sync {
     fn start(&self) {}
+    fn set_launch_allowed(&self, _allowed: bool, _without_tools: bool) {}
     fn send(&self, command: HarnessCommand) -> Result<(), String>;
     fn send_answer(
         &self,
@@ -166,6 +167,11 @@ pub struct ChatMetadata {
 }
 
 struct LazyProcess {
+    allowed: std::sync::atomic::AtomicBool,
+    requested: std::sync::atomic::AtomicBool,
+    draining: std::sync::atomic::AtomicBool,
+    queued: Mutex<VecDeque<(HarnessCommand, Option<CommandCorrelation>)>>,
+    output: mpsc::UnboundedSender<RuntimeEvent>,
     inner: Mutex<Option<Box<dyn ChatProcess>>>,
     launch: Mutex<
         Option<(
@@ -177,11 +183,30 @@ struct LazyProcess {
 }
 impl ChatProcess for LazyProcess {
     fn start(&self) {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut inner = self.inner.lock().expect("lazy process poisoned");
-        if inner.is_none() {
-            if let Some((config, spawn, output)) =
+        if inner.is_none() && self.allowed.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some((mut config, spawn, output)) =
                 self.launch.lock().expect("lazy launch poisoned").take()
             {
+                match std::fs::canonicalize(&config.cwd) {
+                    Ok(cwd) if cwd.is_dir() => config.cwd = cwd,
+                    result => {
+                        let detail = match result {
+                            Ok(_) => "not a directory".to_owned(),
+                            Err(error) => error.to_string(),
+                        };
+                        let _ = output.send(RuntimeEvent::Harness(HarnessEvent::Error(format!(
+                            "resume chat in {}: {detail}",
+                            config.cwd.display()
+                        ))));
+                        let _ = output.send(RuntimeEvent::Harness(HarnessEvent::ProcessExited {
+                            code: None,
+                        }));
+                        return;
+                    }
+                }
                 let (process, mut events) = spawn(config);
                 *inner = Some(process);
                 tokio::spawn(async move {
@@ -195,26 +220,103 @@ impl ChatProcess for LazyProcess {
         }
     }
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
-        self.start();
-        self.inner
-            .lock()
-            .expect("lazy process poisoned")
-            .as_ref()
-            .ok_or("chat has no process")?
-            .send(command)
+        self.send_queued(command, None)
     }
     fn send_answer(
         &self,
         command: HarnessCommand,
         correlation: CommandCorrelation,
     ) -> Result<(), String> {
+        self.send_queued(command, Some(correlation))
+    }
+    fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
+        {
+            let inner = self.inner.lock().expect("lazy process poisoned");
+            if inner.is_some() {
+                return;
+            } // A running chat is fenced by the MCP proxy.
+            if without_tools {
+                if let Some((config, _, _)) =
+                    self.launch.lock().expect("lazy launch poisoned").as_mut()
+                {
+                    config.mcp_servers.clear();
+                }
+            }
+            self.allowed
+                .store(allowed, std::sync::atomic::Ordering::SeqCst);
+            self.draining
+                .store(allowed, std::sync::atomic::Ordering::SeqCst);
+        }
+        if allowed {
+            if self.requested.load(std::sync::atomic::Ordering::SeqCst) {
+                self.start();
+            }
+            let inner = self.inner.lock().expect("lazy process poisoned");
+            let queued: Vec<_> = self
+                .queued
+                .lock()
+                .expect("lazy commands poisoned")
+                .drain(..)
+                .collect();
+            for (command, correlation) in queued {
+                let result = match inner.as_ref() {
+                    Some(process) => match correlation {
+                        Some(id) => process.send_answer(command, id),
+                        None => process.send(command),
+                    },
+                    None => Err("chat has no process".into()),
+                };
+                if let Err(error) = result {
+                    let event = match correlation {
+                        Some(correlation) => RuntimeEvent::CommandOutcome {
+                            correlation,
+                            outcome: DeliveryOutcome::Rejected(error),
+                        },
+                        None => RuntimeEvent::Harness(HarnessEvent::Error(error)),
+                    };
+                    let _ = self.output.send(event);
+                }
+            }
+            self.draining
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+impl LazyProcess {
+    fn send_queued(
+        &self,
+        command: HarnessCommand,
+        correlation: Option<CommandCorrelation>,
+    ) -> Result<(), String> {
+        if matches!(command, HarnessCommand::Shutdown) {
+            let inner = self.inner.lock().expect("lazy process poisoned");
+            if inner.is_none() {
+                self.launch.lock().expect("lazy launch poisoned").take();
+                self.queued.lock().expect("lazy commands poisoned").clear();
+                let _ = self
+                    .output
+                    .send(RuntimeEvent::Harness(HarnessEvent::ProcessExited {
+                        code: None,
+                    }));
+                return Ok(());
+            }
+        }
         self.start();
-        self.inner
-            .lock()
-            .expect("lazy process poisoned")
-            .as_ref()
-            .ok_or("chat has no process")?
-            .send_answer(command, correlation)
+        let inner = self.inner.lock().expect("lazy process poisoned");
+        if !self.allowed.load(std::sync::atomic::Ordering::SeqCst)
+            || self.draining.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.queued
+                .lock()
+                .expect("lazy commands poisoned")
+                .push_back((command, correlation));
+            return Ok(());
+        }
+        let process = inner.as_ref().ok_or("chat has no process")?;
+        match correlation {
+            Some(correlation) => process.send_answer(command, correlation),
+            None => process.send(command),
+        }
     }
 }
 
@@ -455,6 +557,10 @@ impl Chat {
         &self.chat_id
     }
 
+    pub fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
+        self.process.set_launch_allowed(allowed, without_tools);
+    }
+
     /// Pass a client's command to the process. Any client may send any
     /// command; `Shutdown` stops the chat for everyone.
     ///
@@ -677,7 +783,6 @@ impl Chat {
         after_seq: Option<u64>,
         attached: bool,
     ) -> Option<ChatAttachment> {
-        self.process.start();
         let mut state = self.lock();
         if state.exited {
             return None;
@@ -715,6 +820,7 @@ impl Chat {
             gap,
         };
         drop(state);
+        self.process.start();
         Some(ChatAttachment {
             chat: self.clone(),
             opened,
@@ -852,7 +958,7 @@ impl ClaudeChatRegistry {
             uuid::Uuid::new_v4().to_string(),
             config,
             ChatMetadata::default(),
-            false,
+            None,
         );
         chat.attach(after_seq, false).expect("new chat")
     }
@@ -862,6 +968,7 @@ impl ClaudeChatRegistry {
         config: ClaudeSessionConfig,
         metadata: ChatMetadata,
         after_seq: Option<u64>,
+        allowed: bool,
     ) -> Result<ChatAttachment, String> {
         let mut chats = self.lock();
         if let Some(existing) = chats
@@ -890,7 +997,7 @@ impl ClaudeChatRegistry {
             uuid::Uuid::new_v4().to_string(),
             config,
             metadata,
-            false,
+            Some(allowed),
         );
         Ok(chat.attach(after_seq, false).expect("new chat"))
     }
@@ -901,6 +1008,7 @@ impl ClaudeChatRegistry {
         chat_id: String,
         config: ClaudeSessionConfig,
         metadata: ChatMetadata,
+        allowed: bool,
     ) -> Result<(), String> {
         let mut chats = self.lock();
         if chats.contains_key(&chat_id)
@@ -911,7 +1019,7 @@ impl ClaudeChatRegistry {
         {
             return Err("duplicate persisted chat identity".into());
         }
-        self.insert_chat(&mut chats, chat_id, config, metadata, true);
+        self.insert_chat(&mut chats, chat_id, config, metadata, Some(allowed));
         Ok(())
     }
 
@@ -921,7 +1029,7 @@ impl ClaudeChatRegistry {
         chat_id: String,
         config: ClaudeSessionConfig,
         metadata: ChatMetadata,
-        lazy: bool,
+        lazy: Option<bool>,
     ) -> Arc<Chat> {
         eprintln!(
             "[agent] claude_chat {chat_id}: starting claude in {} (model {:?}, mode {}, resume {:?})",
@@ -934,10 +1042,15 @@ impl ClaudeChatRegistry {
         // A resumed session keeps its id, so it is known from the start
         // and a second start for it attaches even before Claude answers.
         let claude_session_id = config.resume.clone();
-        let (process, events) = if lazy {
+        let (process, events) = if let Some(allowed) = lazy {
             let (tx, rx) = mpsc::unbounded_channel();
             (
                 Box::new(LazyProcess {
+                    allowed: std::sync::atomic::AtomicBool::new(allowed),
+                    requested: std::sync::atomic::AtomicBool::new(false),
+                    draining: std::sync::atomic::AtomicBool::new(false),
+                    queued: Mutex::default(),
+                    output: tx.clone(),
                     inner: Mutex::new(None),
                     launch: Mutex::new(Some((config, self.spawner.clone(), tx))),
                 }) as Box<dyn ChatProcess>,

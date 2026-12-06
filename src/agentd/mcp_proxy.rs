@@ -1,4 +1,5 @@
 //! Stable authenticated loopback front for the app-owned MCP servers.
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::protocol::v6::TaskHostHello;
@@ -7,7 +8,13 @@ use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
 
 #[derive(Default)]
 pub struct AppLink {
-    pub hello: Mutex<Option<TaskHostHello>>,
+    pub state: Mutex<AppConnection>,
+}
+#[derive(Default)]
+pub struct AppConnection {
+    pub hello: Option<TaskHostHello>,
+    pub ready: bool,
+    pub accepted: HashSet<String>,
 }
 
 pub struct McpProxy {
@@ -129,8 +136,25 @@ async fn forward(
         ));
     }
     let backend = {
-        let link = app.hello.lock().expect("app link poisoned");
-        link.as_ref().map(|hello| match request.uri().path() {
+        let link = app.state.lock().expect("app link poisoned");
+        if link.hello.is_some() {
+            let caller = request.uri().query().and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == "caller")
+                    .map(|(_, value)| value.into_owned())
+            });
+            if !link.ready
+                || caller
+                    .as_ref()
+                    .is_none_or(|caller| !link.accepted.contains(caller))
+            {
+                return Ok(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "agent link starting; caller is not acknowledged",
+                ));
+            }
+        }
+        link.hello.as_ref().map(|hello| match request.uri().path() {
             "/tasks/mcp" => Some((hello.task_mcp_url.clone(), hello.task_mcp_token.clone())),
             "/browser/mcp" => Some((
                 hello.browser_mcp_url.clone(),
@@ -221,7 +245,12 @@ mod tests {
             },
         )));
         let app = Arc::new(AppLink::default());
-        *app.hello.lock().unwrap() = Some(hello(&url));
+        {
+            let mut link = app.state.lock().unwrap();
+            link.hello = Some(hello(&url));
+            link.ready = true;
+            link.accepted.insert("chat/uid".into());
+        }
         let proxy = McpProxy::start("fixture-mac".into(), app.clone()).unwrap();
         let client = Client::new();
         for method in [Method::POST, Method::GET, Method::DELETE] {
@@ -243,7 +272,7 @@ mod tests {
                 method.as_str()
             );
         }
-        *app.hello.lock().unwrap() = None;
+        *app.state.lock().unwrap() = AppConnection::default();
         let response = client
             .request(
                 Request::builder()
@@ -262,6 +291,38 @@ mod tests {
                 .contains("GitTerm app is closed on fixture-mac")
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_fences_unready_and_unacknowledged_callers() {
+        let app = Arc::new(AppLink::default());
+        app.state.lock().unwrap().hello = Some(hello("http://127.0.0.1:1/mcp"));
+        let proxy = McpProxy::start("fixture".into(), app.clone()).unwrap();
+        let request = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/tasks/mcp?caller=uid", proxy.endpoint))
+                .header("authorization", format!("Bearer {}", proxy.token))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let client = Client::new();
+        for ready in [false, true] {
+            app.state.lock().unwrap().ready = ready;
+            let response = client.request(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                String::from_utf8(hyper::body::to_bytes(response).await.unwrap().to_vec())
+                    .unwrap()
+                    .contains("agent link starting")
+            );
+        }
+        app.state.lock().unwrap().accepted.insert("uid".into());
+        // Now the same call reaches the intentionally unavailable backend.
+        assert_eq!(
+            client.request(request()).await.unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
     }
 
     #[test]
@@ -309,7 +370,12 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let app = Arc::new(AppLink::default());
         let (connection, server, bridge) = task_backend();
-        *app.hello.lock().unwrap() = Some(hello(connection.endpoint()));
+        {
+            let mut link = app.state.lock().unwrap();
+            link.hello = Some(hello(connection.endpoint()));
+            link.ready = true;
+            link.accepted.insert("spike".into());
+        }
         let proxy = McpProxy::start("spike".into(), app.clone()).unwrap();
         let config = json!({"mcpServers":{"gitterm_tasks":{"type":"http","url":format!("{}/tasks/mcp?caller=spike",proxy.endpoint),"headers":{"Authorization":"Bearer ${GITTERM_V6_AGENT_MCP_TOKEN}"}}}});
         let mut child = tokio::process::Command::new(
@@ -377,7 +443,12 @@ mod tests {
         server.abort();
         bridge.abort();
         let (connection, server, bridge) = task_backend();
-        *app.hello.lock().unwrap() = Some(hello(connection.endpoint()));
+        {
+            let mut link = app.state.lock().unwrap();
+            link.hello = Some(hello(connection.endpoint()));
+            link.ready = true;
+            link.accepted.insert("spike".into());
+        }
         let second = turn(&mut input, &mut lines).await;
         let recovered = second
             .iter()

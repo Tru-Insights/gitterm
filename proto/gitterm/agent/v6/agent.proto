@@ -422,6 +422,9 @@ message TaskHostRequest {
   oneof message {
     TaskHostHello hello = 1;
     TaskHostDeliver deliver = 2;
+    TaskHostReady ready = 3;
+    TaskHostAck ack = 4;
+    TaskHostReject reject = 5;
   }
 }
 message TaskHostHello {
@@ -443,19 +446,23 @@ message TaskHostEvent {
     ChatUnregistered chat_unregistered = 2;
     ChatState chat_state = 3;
     DeliveryResult delivery_result = 4;
+    ReplayDone replay_done = 5;
   }
 }
 message ChatRegistered {
   string session_uid = 1;
-  string chat_session_id = 2;
+  string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
   string workspace = 3;
   string cwd = 4;
+  string agent_chat_id = 5;
+  optional string claude_session_id = 6;
 }
 message ChatUnregistered { string session_uid = 1; }
 message ChatState {
   string session_uid = 1;
   bool busy = 2;
   bool turn_ended = 3;
+  optional string rate_limit_json = 4;
 }
 message DeliveryResult {
   string id = 1;
@@ -463,3 +470,8 @@ message DeliveryResult {
   string status = 2;
   string detail = 3;
 }
+
+message ReplayDone {}
+message TaskHostReady {}
+message TaskHostAck { string session_uid = 1; }
+message TaskHostReject { string session_uid = 1; string reason = 2; }

@@ -1,10 +1,10 @@
 //! Local app link, persisted launch policy and delivery receipts.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::claude_chats::{ChatActivity, ChatAttachment, ClaudeChatRegistry};
-use super::mcp_proxy::{validate_hello, AppLink, McpProxy};
+use super::mcp_proxy::{validate_hello, AppConnection, AppLink, McpProxy};
 use super::protocol::v6::{
     task_host_event, ChatRegistered, ChatState, ChatUnregistered, DeliveryResult, TaskHostDeliver,
     TaskHostEvent, TaskHostHello,
@@ -27,8 +27,29 @@ struct Record {
 #[derive(Default)]
 struct LinkState {
     sender: Option<LinkSender>,
-    // IDs are an agent-lifetime delivery ledger. Never retry an uncertain write.
-    deliveries: HashMap<String, (TaskHostDeliver, DeliveryResult)>,
+    // Persisted IDs fence retries across both link loss and agent restarts.
+    deliveries: HashMap<String, LoggedDelivery>,
+    replayed: HashSet<String>,
+    announced: HashSet<String>,
+    replay_done: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LoggedDelivery {
+    id: String,
+    session_uid: String,
+    prompt: String,
+    status: String,
+    detail: String,
+}
+impl LoggedDelivery {
+    fn result(&self) -> DeliveryResult {
+        DeliveryResult {
+            id: self.id.clone(),
+            status: self.status.clone(),
+            detail: self.detail.clone(),
+        }
+    }
 }
 
 pub struct LocalHost {
@@ -38,13 +59,35 @@ pub struct LocalHost {
     link: Mutex<LinkState>,
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
+    delivery_path: PathBuf,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
 impl Drop for LinkGuard {
     fn drop(&mut self) {
-        self.0.link.lock().expect("task link poisoned").sender = None;
-        *self.0.app.hello.lock().expect("app link poisoned") = None;
+        let mut link = self.0.link.lock().expect("task link poisoned");
+        *self.0.app.state.lock().expect("app link poisoned") = AppConnection::default();
+        link.sender = None;
+        link.replayed.clear();
+        link.announced.clear();
+        link.replay_done = false;
+        // Release unstarted chats when the window goes away: tools fail closed
+        // at the proxy, while chats and already queued user messages continue.
+        let ids: Vec<_> = self
+            .0
+            .records
+            .lock()
+            .expect("registry poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        if let Some(chats) = self.0.chats.upgrade() {
+            for id in ids {
+                if let Some(chat) = chats.get(&id) {
+                    chat.set_launch_allowed(true, false);
+                }
+            }
+        }
     }
 }
 
@@ -67,15 +110,45 @@ impl LocalHost {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("read registry {}: {e}", path.display())),
         };
+        let delivery_path = root.join("deliveries.json");
+        let deliveries: Vec<LoggedDelivery> = match std::fs::read(&delivery_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| "invalid persisted delivery log".to_owned())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(format!(
+                    "read delivery log {}: {e}",
+                    delivery_path.display()
+                ))
+            }
+        };
+        let mut loaded = HashMap::new();
+        for mut delivery in deliveries {
+            if uuid::Uuid::parse_str(&delivery.id).is_err()
+                || !["delivered", "failed", "held"].contains(&delivery.status.as_str())
+                || loaded.contains_key(&delivery.id)
+            {
+                return Err("invalid delivery log identity or outcome".into());
+            }
+            if delivery.status == "held" {
+                delivery.detail =
+                    "outcome unknown after agent restart; never retried automatically".into();
+            }
+            loaded.insert(delivery.id.clone(), delivery);
+        }
         let app = Arc::new(AppLink::default());
         let proxy = McpProxy::start(machine, app.clone())?;
         let host = Arc::new(Self {
             chats: Arc::downgrade(chats),
             proxy,
             app,
-            link: Mutex::default(),
+            link: Mutex::new(LinkState {
+                deliveries: loaded,
+                ..Default::default()
+            }),
             records: Mutex::default(),
             path,
+            delivery_path,
         });
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
@@ -84,16 +157,20 @@ impl LocalHost {
             if !record.start.persist || record.start.resume.is_none() {
                 return Err("registry contains a non-resumable chat".into());
             }
-            let config = host
-                .config(&record.start)
-                .map_err(|e| e.message().to_owned())?;
-            chats.restore_lazy(record.chat_id.clone(), config, metadata(&record.start))?;
+            let config = host.config_at(&record.start, PathBuf::from(&record.start.cwd));
+            chats.restore_lazy(
+                record.chat_id.clone(),
+                config,
+                metadata(&record.start),
+                true,
+            )?;
             host.records
                 .lock()
                 .expect("registry poisoned")
                 .insert(record.chat_id.clone(), record);
         }
         host.save()?;
+        host.save_deliveries(&host.link.lock().expect("task link poisoned"))?;
         Ok(host)
     }
 
@@ -101,6 +178,9 @@ impl LocalHost {
     #[allow(clippy::result_large_err)]
     pub fn config(&self, start: &RemoteClaudeChatStart) -> Result<ClaudeSessionConfig, Status> {
         let cwd = super::server::canonical_dir(&start.cwd, "cwd")?;
+        Ok(self.config_at(start, cwd))
+    }
+    fn config_at(&self, start: &RemoteClaudeChatStart, cwd: PathBuf) -> ClaudeSessionConfig {
         let mut config = start.clone().into_config(cwd);
         if start.gitterm_tools {
             let caller: String =
@@ -115,7 +195,7 @@ impl LocalHost {
                 public_env: Vec::new(),
             });
         }
-        Ok(config)
+        config
     }
 
     // Preserve the gRPC status code for the RPC boundary.
@@ -132,9 +212,11 @@ impl LocalHost {
         self.restore_by_resume(start.resume.as_deref())?;
         // A fast resumed process may report Ready on another runtime thread.
         // Reserve its record before the event watcher can observe that report.
+        let link = self.link.lock().expect("task link poisoned");
+        let allowed = !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
         let attachment = chats
-            .start_local(self.config(&start)?, metadata(&start), after)
+            .start_local(self.config(&start)?, metadata(&start), after, allowed)
             .map_err(Status::already_exists)?;
         let chat_id = attachment.opened.chat_id.clone();
         records.entry(chat_id.clone()).or_insert(Record {
@@ -143,6 +225,7 @@ impl LocalHost {
             confirmed: false,
         });
         drop(records);
+        drop(link);
         self.registered(&chat_id);
         Ok(attachment)
     }
@@ -165,13 +248,26 @@ impl LocalHost {
             .cloned();
         if let Some(record) = record {
             if record.start.persist && record.start.resume.is_some() {
+                let link = self.link.lock().expect("task link poisoned");
+                let allowed = !record.start.gitterm_tools
+                    || link.sender.is_none()
+                    || self
+                        .app
+                        .state
+                        .lock()
+                        .expect("app link poisoned")
+                        .accepted
+                        .contains(&record.start.session_uid);
                 chats
                     .restore_lazy(
                         record.chat_id,
-                        self.config(&record.start)?,
+                        self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
                         metadata(&record.start),
+                        allowed,
                     )
                     .map_err(Status::internal)?;
+                drop(link);
+                self.registered(chat_id);
             }
         }
         Ok(())
@@ -207,7 +303,28 @@ impl LocalHost {
         if link.sender.is_some() {
             return Err(Status::already_exists("another GitTerm app is linked"));
         }
-        *self.app.hello.lock().expect("app link poisoned") = Some(hello);
+        *self.app.state.lock().expect("app link poisoned") = AppConnection {
+            hello: Some(hello),
+            ..Default::default()
+        };
+        let ids: Vec<_> = self
+            .records
+            .lock()
+            .expect("registry poisoned")
+            .values()
+            .filter(|r| r.start.gitterm_tools)
+            .map(|r| r.chat_id.clone())
+            .collect();
+        if let Some(chats) = self.chats.upgrade() {
+            for id in ids {
+                if let Some(chat) = chats.get(&id) {
+                    chat.set_launch_allowed(false, false);
+                }
+            }
+        }
+        link.replayed.clear();
+        link.announced.clear();
+        link.replay_done = false;
         link.sender = Some(sender);
         drop(link);
         Ok(LinkGuard(self.clone()))
@@ -223,18 +340,99 @@ impl LocalHost {
         for id in ids {
             self.registered(&id);
         }
-        let results: Vec<_> = self
+        let mut link = self.link.lock().expect("task link poisoned");
+        link.replay_done = true;
+        if let Some(sender) = &link.sender {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::ReplayDone(
+                    super::protocol::v6::ReplayDone {},
+                )),
+            }));
+        }
+    }
+    #[allow(clippy::result_large_err)]
+    pub fn ready(&self) -> Result<(), Status> {
+        let link = self.link.lock().expect("task link poisoned");
+        if !link.replay_done {
+            return Err(Status::failed_precondition(
+                "wait for ReplayDone before Ready",
+            ));
+        }
+        let uids: Vec<_> = link.replayed.iter().cloned().collect();
+        {
+            let mut app = self.app.state.lock().expect("app link poisoned");
+            app.ready = true;
+            app.accepted.extend(uids.iter().cloned());
+        }
+        drop(link);
+        for uid in uids {
+            self.release(&uid, false)?;
+        }
+        Ok(())
+    }
+    #[allow(clippy::result_large_err)]
+    pub fn ack(&self, uid: &str) -> Result<(), Status> {
+        if !self
             .link
             .lock()
             .expect("task link poisoned")
-            .deliveries
-            .values()
-            .map(|(_, result)| result.clone())
-            .collect();
-        for result in results {
-            self.emit(task_host_event::Message::DeliveryResult(result));
+            .announced
+            .contains(uid)
+        {
+            return Err(Status::not_found("caller was not registered on this link"));
         }
+        self.app
+            .state
+            .lock()
+            .expect("app link poisoned")
+            .accepted
+            .insert(uid.into());
+        if let Err(error) = self.release(uid, false) {
+            self.app
+                .state
+                .lock()
+                .expect("app link poisoned")
+                .accepted
+                .remove(uid);
+            return Err(error);
+        }
+        Ok(())
     }
+    #[allow(clippy::result_large_err)]
+    pub fn reject(&self, uid: &str, reason: &str) -> Result<(), Status> {
+        {
+            let mut link = self.link.lock().expect("task link poisoned");
+            link.replayed.remove(uid);
+            self.app
+                .state
+                .lock()
+                .expect("app link poisoned")
+                .accepted
+                .remove(uid);
+        }
+        self.release(uid, true)?;
+        eprintln!("[agent] GitTerm tools disabled for rejected caller {uid}: {reason}");
+        Ok(())
+    }
+    #[allow(clippy::result_large_err)]
+    fn release(&self, uid: &str, without_tools: bool) -> Result<(), Status> {
+        let mut records = self.records.lock().expect("registry poisoned");
+        let record = records
+            .values_mut()
+            .find(|r| r.start.session_uid == uid && r.start.gitterm_tools)
+            .ok_or_else(|| Status::not_found("unknown GitTerm tools caller"))?;
+        let id = record.chat_id.clone();
+        if without_tools {
+            record.start.gitterm_tools = false;
+            self.write_records(&records).map_err(Status::internal)?;
+        }
+        drop(records);
+        if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
+            chat.set_launch_allowed(true, without_tools);
+        }
+        Ok(())
+    }
+
     fn emit(&self, message: task_host_event::Message) {
         let sender = self.link.lock().expect("task link poisoned").sender.clone();
         if let Some(sender) = sender {
@@ -243,7 +441,34 @@ impl LocalHost {
             }));
         }
     }
+    fn unregistered(&self, uid: String) {
+        let mut link = self.link.lock().expect("task link poisoned");
+        link.replayed.remove(&uid);
+        link.announced.remove(&uid);
+        self.app
+            .state
+            .lock()
+            .expect("app link poisoned")
+            .accepted
+            .remove(&uid);
+        if let Some(sender) = &link.sender {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::ChatUnregistered(
+                    ChatUnregistered { session_uid: uid },
+                )),
+            }));
+        }
+    }
     fn registered(&self, chat_id: &str) {
+        if !self
+            .records
+            .lock()
+            .expect("registry poisoned")
+            .get(chat_id)
+            .is_some_and(|record| record.start.gitterm_tools)
+        {
+            return;
+        }
         let Some(info) = self
             .chats
             .upgrade()
@@ -252,68 +477,104 @@ impl LocalHost {
         else {
             return;
         };
-        if info.session_uid.is_empty() {
+        let mut link = self.link.lock().expect("task link poisoned");
+        if link.sender.is_none() {
             return;
         }
-        self.emit(task_host_event::Message::ChatRegistered(ChatRegistered {
-            session_uid: info.session_uid.clone(),
-            chat_session_id: info.claude_session_id.unwrap_or_default(),
-            workspace: info.workspace,
-            cwd: info.cwd,
+        if !link.replay_done {
+            link.replayed.insert(info.session_uid.clone());
+        }
+        link.announced.insert(info.session_uid.clone());
+        let sender = link.sender.as_ref().expect("linked sender");
+        let _ = sender.send(Ok(TaskHostEvent {
+            message: Some(task_host_event::Message::ChatRegistered(ChatRegistered {
+                session_uid: info.session_uid.clone(),
+                chat_session_id: info.claude_session_id.clone().unwrap_or_default(),
+                agent_chat_id: info.chat_id,
+                claude_session_id: info.claude_session_id,
+                workspace: info.workspace,
+                cwd: info.cwd,
+            })),
         }));
-        self.emit(task_host_event::Message::ChatState(ChatState {
-            session_uid: info.session_uid,
-            busy: info.activity != ChatActivity::Idle,
-            turn_ended: false,
+        let _ = sender.send(Ok(TaskHostEvent {
+            message: Some(task_host_event::Message::ChatState(ChatState {
+                session_uid: info.session_uid,
+                busy: info.activity != ChatActivity::Idle,
+                turn_ended: false,
+                rate_limit_json: None,
+            })),
         }));
     }
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
-        if request.id.is_empty() || request.session_uid.is_empty() || request.prompt.is_empty() {
+        if uuid::Uuid::parse_str(&request.id).is_err()
+            || uuid::Uuid::parse_str(&request.session_uid).is_err()
+            || request.prompt.is_empty()
+        {
             return Err(Status::invalid_argument(
-                "Deliver requires id, session_uid and prompt",
+                "Deliver requires UUID id, UUID session_uid and prompt",
             ));
         }
         let mut link = self.link.lock().expect("task link poisoned");
-        if let Some((original, result)) = link.deliveries.get(&request.id) {
-            if original != &request {
+        if let Some(previous) = link.deliveries.get(&request.id) {
+            if previous.session_uid != request.session_uid || previous.prompt != request.prompt {
                 return Err(Status::invalid_argument(
                     "delivery id was reused with different contents",
                 ));
             }
-            let result = result.clone();
+            let result = previous.result();
             drop(link);
             self.emit(task_host_event::Message::DeliveryResult(result));
             return Ok(());
         }
-        // Fail closed if an app exhausts the ledger; dropping old IDs permits duplicate writes.
-        if link.deliveries.len() >= 4096 {
-            return Err(Status::resource_exhausted(
-                "agent delivery ledger is full; reconnecting will not retry writes",
-            ));
+        link.deliveries.insert(
+            request.id.clone(),
+            LoggedDelivery {
+                id: request.id.clone(),
+                session_uid: request.session_uid.clone(),
+                prompt: request.prompt.clone(),
+                status: "held".into(),
+                detail: "awaiting chat admission or write receipt".into(),
+            },
+        );
+        if let Err(error) = self.save_deliveries(&link) {
+            link.deliveries.remove(&request.id);
+            return Err(Status::internal(error));
         }
-        let held = DeliveryResult {
-            id: request.id.clone(),
-            status: "held".into(),
-            detail: "awaiting chat admission or write receipt".into(),
-        };
-        link.deliveries
-            .insert(request.id.clone(), (request.clone(), held));
         drop(link);
         let host = self.clone();
         tokio::spawn(async move {
-            let result = host.deliver_inner(&request).await;
-            host.link
-                .lock()
-                .expect("task link poisoned")
+            let mut result = host.deliver_inner(&request).await;
+            let mut link = host.link.lock().expect("task link poisoned");
+            let row = link
                 .deliveries
                 .get_mut(&request.id)
-                .expect("delivery ledger entry")
-                .1 = result.clone();
+                .expect("delivery ledger entry");
+            row.status = result.status.clone();
+            row.detail = result.detail.clone();
+            if let Err(error) = host.save_deliveries(&link) {
+                let row = link
+                    .deliveries
+                    .get_mut(&request.id)
+                    .expect("delivery ledger entry");
+                row.status = "held".into();
+                row.detail = format!("outcome durability unknown; never retry: {error}");
+                result = row.result();
+            }
+            drop(link);
             host.emit(task_host_event::Message::DeliveryResult(result));
         });
         Ok(())
+    }
+    fn save_deliveries(&self, link: &LinkState) -> Result<(), String> {
+        // Retain IDs indefinitely (at least the contract's seven days), including
+        // unknown crash outcomes. Eviction would authorize duplicate submissions.
+        let rows: Vec<_> = link.deliveries.values().collect();
+        atomic_write(
+            &self.delivery_path,
+            &serde_json::to_vec(&rows).map_err(|e| format!("encode delivery log: {e}"))?,
+        )
     }
     async fn deliver_inner(&self, request: &TaskHostDeliver) -> DeliveryResult {
         let failure = |detail: String| DeliveryResult {
@@ -329,7 +590,7 @@ impl LocalHost {
             .lock()
             .expect("registry poisoned")
             .values()
-            .find(|r| r.start.session_uid == request.session_uid)
+            .find(|r| r.start.session_uid == request.session_uid && r.start.gitterm_tools)
             .map(|r| r.chat_id.clone());
         let Some(id) = id else {
             return failure("unknown agent chat session_uid".into());
@@ -359,10 +620,16 @@ impl LocalHost {
                 detail: String::new(),
             },
             Ok(DeliveryOutcome::Rejected(error)) => failure(error),
-            Ok(DeliveryOutcome::Uncertain(error)) => failure(format!(
-                "write uncertain; do not retry automatically: {error}"
-            )),
-            Err(_) => failure("write receipt lost; do not retry automatically".into()),
+            Ok(DeliveryOutcome::Uncertain(error)) => DeliveryResult {
+                id: request.id.clone(),
+                status: "held".into(),
+                detail: format!("write uncertain; do not retry automatically: {error}"),
+            },
+            Err(_) => DeliveryResult {
+                id: request.id.clone(),
+                status: "held".into(),
+                detail: "write receipt lost; do not retry automatically".into(),
+            },
         }
     }
     fn save(&self) -> Result<(), String> {
@@ -421,6 +688,7 @@ impl ChatEventWatcher for LocalHost {
             _ => {}
         }
         let uid = record.start.session_uid.clone();
+        let tools = record.start.gitterm_tools;
         if matches!(event, HarnessEvent::ProcessExited { .. }) && !record.start.persist {
             rows.remove(chat_id);
         }
@@ -436,20 +704,24 @@ impl ChatEventWatcher for LocalHost {
                 chat.ingest(&HarnessEvent::Error(error));
             }
         }
-        if matches!(
-            event,
-            HarnessEvent::Ready { .. } | HarnessEvent::TurnStarted { .. }
-        ) {
+        if tools
+            && matches!(
+                event,
+                HarnessEvent::Ready { .. } | HarnessEvent::TurnStarted { .. }
+            )
+        {
             self.registered(chat_id);
         }
-        if matches!(
-            event,
-            HarnessEvent::TurnStarted { .. }
-                | HarnessEvent::UserMessageEcho { .. }
-                | HarnessEvent::TurnCompleted { .. }
-                | HarnessEvent::RuntimeRequest { .. }
-                | HarnessEvent::RuntimeRequestResolved { .. }
-        ) {
+        if tools
+            && matches!(
+                event,
+                HarnessEvent::TurnStarted { .. }
+                    | HarnessEvent::UserMessageEcho { .. }
+                    | HarnessEvent::TurnCompleted { .. }
+                    | HarnessEvent::RuntimeRequest { .. }
+                    | HarnessEvent::RuntimeRequestResolved { .. }
+            )
+        {
             let busy = self
                 .chats
                 .upgrade()
@@ -460,12 +732,17 @@ impl ChatEventWatcher for LocalHost {
                 session_uid: uid.clone(),
                 busy,
                 turn_ended: matches!(event, HarnessEvent::TurnCompleted { .. }),
+                rate_limit_json: match event {
+                    HarnessEvent::TurnCompleted {
+                        rate_limit: Some(reading),
+                        ..
+                    } => serde_json::to_string(reading).ok(),
+                    _ => None,
+                },
             }));
         }
-        if matches!(event, HarnessEvent::ProcessExited { .. }) {
-            self.emit(task_host_event::Message::ChatUnregistered(
-                ChatUnregistered { session_uid: uid },
-            ));
+        if tools && matches!(event, HarnessEvent::ProcessExited { .. }) {
+            self.unregistered(uid);
         }
     }
     fn stopping(&self, chat_id: &str) -> Result<(), String> {
@@ -478,11 +755,7 @@ impl ChatEventWatcher for LocalHost {
             return Err(error);
         }
         drop(rows);
-        self.emit(task_host_event::Message::ChatUnregistered(
-            ChatUnregistered {
-                session_uid: record.start.session_uid,
-            },
-        ));
+        self.unregistered(record.start.session_uid);
         Ok(())
     }
 }
@@ -500,6 +773,13 @@ pub fn validate_start(start: &RemoteClaudeChatStart, local: bool) -> Result<(), 
         return Err(Status::invalid_argument(
             "local host chat requires workspace and session_uid",
         ));
+    }
+    if (start.gitterm_tools || start.persist) && uuid::Uuid::parse_str(&start.session_uid).is_err()
+    {
+        return Err(Status::invalid_argument("session_uid must be a UUID"));
+    }
+    if !Path::new(&start.cwd).is_absolute() {
+        return Err(Status::invalid_argument("cwd must be absolute"));
     }
     if start.session_uid.len() > 256 {
         return Err(Status::invalid_argument("session_uid is too long"));
@@ -661,7 +941,7 @@ mod tests {
         )
     }
     fn start(root: &Path) -> RemoteClaudeChatStart {
-        serde_json::from_value(json!({"cwd":root,"workspace":"fixture","session_uid":"session/uid","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__task_get"],"permission_mode":"default","chrome":false})).unwrap()
+        serde_json::from_value(json!({"cwd":root,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__task_get"],"permission_mode":"default","chrome":false})).unwrap()
     }
     fn hello() -> TaskHostHello {
         TaskHostHello {
@@ -711,7 +991,7 @@ mod tests {
         let config = host.config(&start).unwrap();
         let args = config.args().join(" ");
         assert!(args.contains(&host.proxy.endpoint));
-        assert!(args.contains("caller=session%2Fuid"));
+        assert!(args.contains("caller=10000000-0000-4000-8000-000000000001"));
         assert!(args.contains("--allowedTools=mcp__gitterm_tasks__task_get"));
         assert!(args.contains("${GITTERM_V6_AGENT_MCP_TOKEN}"));
         assert!(!args.contains(&host.proxy.token));
@@ -736,11 +1016,14 @@ mod tests {
         chats.add_watcher(host.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let guard = host.register(hello(), tx.clone()).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
         assert_eq!(
             host.register(hello(), tx).err().unwrap().message(),
             "another GitTerm app is linked"
         );
         let attachment = host.start(start(root.path()), None).unwrap();
+        host.ack("10000000-0000-4000-8000-000000000001").unwrap();
         event(
             &state,
             HarnessEvent::TurnStarted {
@@ -750,8 +1033,8 @@ mod tests {
         );
         settle().await;
         let request = TaskHostDeliver {
-            id: "delivery-one".into(),
-            session_uid: "session/uid".into(),
+            id: "20000000-0000-4000-8000-000000000001".into(),
+            session_uid: "10000000-0000-4000-8000-000000000001".into(),
             prompt: "worker result".into(),
         };
         host.deliver(request.clone()).unwrap();
@@ -845,7 +1128,10 @@ mod tests {
         chats.add_watcher(host.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
         let attachment = host.start(start(root.path()), None).unwrap();
+        host.ack("10000000-0000-4000-8000-000000000001").unwrap();
         attachment
             .chat
             .send(HarnessCommand::SendUserMessage("first prompt".into()))
@@ -853,8 +1139,8 @@ mod tests {
         state.lock().unwrap().outcome =
             Some(DeliveryOutcome::Uncertain("partial stdin write".into()));
         let request = TaskHostDeliver {
-            id: "uncertain-id".into(),
-            session_uid: "session/uid".into(),
+            id: "20000000-0000-4000-8000-000000000002".into(),
+            session_uid: "10000000-0000-4000-8000-000000000001".into(),
             prompt: "result".into(),
         };
         host.deliver(request.clone()).unwrap();
@@ -870,7 +1156,7 @@ mod tests {
                 if let Some(task_host_event::Message::DeliveryResult(result)) =
                     rx.recv().await.unwrap().unwrap().message
                 {
-                    if result.status == "failed" {
+                    if result.status == "held" && result.detail.contains("uncertain") {
                         break result;
                     }
                 }
@@ -908,6 +1194,236 @@ mod tests {
         let second = host.start(options, None).unwrap();
         assert_ne!(first.opened.chat_id, second.opened.chat_id);
         assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_ready_and_dynamic_ack_gate_launch_and_reject_strips_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        assert!(host.ready().is_err());
+        host.snapshot();
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap().message,
+            Some(task_host_event::Message::ReplayDone(_))
+        ));
+        host.ready().unwrap();
+        let attachment = host.start(start(root.path()), None).unwrap();
+        assert!(
+            state.lock().unwrap().configs.is_empty(),
+            "Claude waits for caller acknowledgement"
+        );
+        let registered = rx.recv().await.unwrap().unwrap().message.unwrap();
+        assert!(
+            matches!(registered, task_host_event::Message::ChatRegistered(info) if info.agent_chat_id == attachment.opened.chat_id && info.claude_session_id.is_none())
+        );
+        host.reject("10000000-0000-4000-8000-000000000001", "pane collision")
+            .unwrap();
+        assert!(state.lock().unwrap().configs[0].mcp_servers.is_empty());
+        assert!(!host
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .accepted
+            .contains("10000000-0000-4000-8000-000000000001"));
+        let (tx, mut replay) = mpsc::unbounded_channel();
+        drop(_guard);
+        let _next = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        assert!(
+            matches!(
+                replay.recv().await.unwrap().unwrap().message,
+                Some(task_host_event::Message::ReplayDone(_))
+            ),
+            "rejected/non-tools chats are not registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivered_ids_survive_restart_and_unknown_ids_are_never_resubmitted() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let _chat = host.start(start(root.path()), None).unwrap();
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: Some("resume-id".into()),
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
+        );
+        settle().await;
+        let request = TaskHostDeliver {
+            id: "30000000-0000-4000-8000-000000000001".into(),
+            session_uid: "10000000-0000-4000-8000-000000000001".into(),
+            prompt: "result".into(),
+        };
+        host.deliver(request.clone()).unwrap();
+        settle().await;
+        assert_eq!(
+            host.link.lock().unwrap().deliveries[&request.id].status,
+            "delivered"
+        );
+        let unknown = TaskHostDeliver {
+            id: "30000000-0000-4000-8000-000000000002".into(),
+            ..request.clone()
+        };
+        // Model a crash after the durable intent, before a terminal receipt.
+        {
+            let mut link = host.link.lock().unwrap();
+            link.deliveries.insert(
+                unknown.id.clone(),
+                LoggedDelivery {
+                    id: unknown.id.clone(),
+                    session_uid: unknown.session_uid.clone(),
+                    prompt: unknown.prompt.clone(),
+                    status: "held".into(),
+                    detail: "intent".into(),
+                },
+            );
+            host.save_deliveries(&link).unwrap();
+        }
+        let restarted_state = Arc::new(Mutex::new(Spawned::default()));
+        let restarted = registry(&restarted_state);
+        let restored = LocalHost::new(&restarted, root.path(), "fixture".into()).unwrap();
+        restarted.add_watcher(restored.clone());
+        restored.deliver(request.clone()).unwrap();
+        restored.deliver(unknown.clone()).unwrap();
+        settle().await;
+        assert!(
+            restarted_state.lock().unwrap().configs.is_empty(),
+            "duplicate IDs never launch or submit"
+        );
+        let log = restored.link.lock().unwrap();
+        assert_eq!(log.deliveries[&request.id].status, "delivered");
+        assert_eq!(log.deliveries[&unknown.id].status, "held");
+        assert!(log.deliveries[&unknown.id].detail.contains("unknown"));
+    }
+
+    #[tokio::test]
+    async fn restoring_non_tools_chat_never_waits_for_app_ack() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let mut options = start(root.path());
+        options.gitterm_tools = false;
+        let first = host.start(options, None).unwrap();
+        let id = first.opened.chat_id.clone();
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: Some("no-tools".into()),
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
+        );
+        settle().await;
+        event(&state, HarnessEvent::ProcessExited { code: Some(0) });
+        settle().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        host.restore_missing(&id).unwrap();
+        let _second = chats.attach(&id, None).unwrap();
+        assert_eq!(state.lock().unwrap().configs.len(), 2);
+        assert!(state.lock().unwrap().configs[1].mcp_servers.is_empty());
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
+                event.unwrap().message,
+                Some(task_host_event::Message::ChatRegistered(_))
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_state_passes_rate_limit_json_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let attachment = host.start(start(root.path()), None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        while rx.try_recv().is_ok() {}
+        let reading = gitterm_core::chat::types::RateLimitReading {
+            observed_at: 1234,
+            info: json!({"status":"allowed","future_field":42}),
+        };
+        host.observe(
+            &attachment.opened.chat_id,
+            &HarnessEvent::TurnCompleted {
+                status: gitterm_core::chat::types::TurnStatus::Completed,
+                usage: json!({}),
+                cost_usd: None,
+                rate_limit: Some(reading.clone()),
+            },
+        );
+        let Some(task_host_event::Message::ChatState(message)) =
+            rx.recv().await.unwrap().unwrap().message
+        else {
+            panic!("expected chat state");
+        };
+        assert!(message.turn_ended);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&message.rate_limit_json.unwrap()).unwrap(),
+            serde_json::to_value(reading).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_saved_cwd_does_not_block_agent_or_other_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("unmounted");
+        let mut options = start(&missing);
+        options.resume = Some("resume-id".into());
+        std::fs::write(
+            root.path().join("chats.json"),
+            serde_json::to_vec(&vec![Record {
+                chat_id: uuid::Uuid::new_v4().to_string(),
+                start: options,
+                confirmed: true,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        assert_eq!(chats.list().len(), 1);
+        assert!(state.lock().unwrap().configs.is_empty());
+        let id = chats.list()[0].chat_id.clone();
+        let attachment = chats.attach(&id, None).unwrap();
+        settle().await;
+        assert!(state.lock().unwrap().configs.is_empty());
+        assert!(attachment
+            .chat
+            .events_after(0)
+            .unwrap()
+            .iter()
+            .any(|event| event.json.contains("resume chat in")));
+        assert!(
+            host.records.lock().unwrap().contains_key(&id),
+            "unavailable entries remain resumable"
+        );
     }
 
     #[tokio::test]

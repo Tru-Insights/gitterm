@@ -171,6 +171,9 @@ impl GitTermAgent for GitTermAgentService {
                         let result = match message {
                             Ok(Some(message)) => match message.message {
                                 Some(Message::Deliver(delivery)) => host.deliver(delivery),
+                                Some(Message::Ready(_)) => host.ready(),
+                                Some(Message::Ack(ack)) => host.ack(&ack.session_uid),
+                                Some(Message::Reject(reject)) => host.reject(&reject.session_uid, &reject.reason),
                                 _ => Err(Status::invalid_argument("Hello is only valid as the first message")),
                             },
                             Ok(None) => break,
