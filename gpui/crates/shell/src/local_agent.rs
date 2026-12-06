@@ -279,12 +279,7 @@ mod link_boundary_tests {
             .unwrap();
             assert!(agent_under(home.path()).is_err(), "{addr}");
         }
-        for bind in [
-            "100.64.0.1:8797",
-            "192.168.1.2:8797",
-            "0.0.0.0:8797",
-            "[::]:8797",
-        ] {
+        for bind in ["100.64.0.1:8797", "192.168.1.2:8797", "0.0.0.0:8797"] {
             std::fs::write(
                 root.join("config.json"),
                 serde_json::json!({"bind_addr":bind}).to_string(),
@@ -296,6 +291,11 @@ mod link_boundary_tests {
                 agent.auth;
             assert_eq!(token_ref, format!("file:{}", root.join("token").display()));
         }
+        std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::]:8797"}"#).unwrap();
+        assert_eq!(
+            agent_under(home.path()).unwrap().endpoint,
+            "http://[::1]:8797"
+        );
         std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::1]:9000"}"#).unwrap();
         let agent = agent_under(home.path()).unwrap();
         assert_eq!(agent.endpoint, "http://[::1]:9000");

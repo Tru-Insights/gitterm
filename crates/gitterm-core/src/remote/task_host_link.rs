@@ -11,6 +11,9 @@ use tokio::sync::mpsc;
 pub fn local_address(bind: std::net::SocketAddr) -> std::net::SocketAddr {
     if bind.ip().is_loopback() {
         bind
+    } else if bind.is_ipv6() && bind.ip().is_unspecified() {
+        // The wildcard listener need not accept IPv4-mapped connections.
+        (std::net::Ipv6Addr::LOCALHOST, bind.port()).into()
     } else {
         ([127, 0, 0, 1], bind.port()).into()
     }
