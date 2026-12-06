@@ -404,7 +404,10 @@ for line in sys.stdin:
         services.clone(),
         sender,
     );
-    assert_eq!(app.pending_agent_deliveries(), [reserved.clone()]);
+    assert_eq!(
+        app.pending_agent_deliveries(),
+        std::slice::from_ref(&reserved)
+    );
     assert!(
         app.flush_delivery(&chats, 7, true)
             .into_iter()

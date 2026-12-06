@@ -1188,7 +1188,10 @@ fn task_host_agent_outbox_crash_replays_exact_uuid_prompt_and_excludes_results()
     );
     drop(host);
     let mut host = reload_delivery_host(&dir);
-    assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+    assert_eq!(
+        host.pending_agent_deliveries(),
+        std::slice::from_ref(&delivery)
+    );
     // Exclusion is active before any agent registrations/fences are restored.
     assert!(host.deliver_finished(&[], true).waiting.is_empty());
     assert!(host
@@ -1235,7 +1238,10 @@ fn task_host_agent_manual_busy_restart_with_auto_off_keeps_exact_intent() {
         .tabs
         .is_empty());
     assert!(submissions(host.flush_delivery(&agent_chats(false), 7, false)).is_empty());
-    assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+    assert_eq!(
+        host.pending_agent_deliveries(),
+        std::slice::from_ref(&delivery)
+    );
     assert_eq!(
         host.complete_agent_delivery(&delivery.id, DeliveryCompletion::Accepted),
         DeliveryReceipt::Saved
@@ -1260,7 +1266,10 @@ fn task_host_agent_failed_receipt_releases_only_after_persisted_removal() {
             host.complete_agent_delivery(&delivery.id, completion),
             DeliveryReceipt::SaveFailed(_)
         ));
-        assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+        assert_eq!(
+            host.pending_agent_deliveries(),
+            std::slice::from_ref(&delivery)
+        );
         assert!(!is_delivered(&host, "a"));
         let submissions = submissions(host.flush_delivery(&agent_chats(false), 7, true));
         assert!(submissions
@@ -1271,7 +1280,10 @@ fn task_host_agent_failed_receipt_releases_only_after_persisted_removal() {
         // A crash during the failed commit also retains the original row.
         drop(host);
         let mut host = reload_delivery_host(&dir);
-        assert_eq!(host.pending_agent_deliveries(), [delivery.clone()]);
+        assert_eq!(
+            host.pending_agent_deliveries(),
+            std::slice::from_ref(&delivery)
+        );
         let expected = if completion == DeliveryCompletion::Accepted {
             DeliveryReceipt::Saved
         } else {
