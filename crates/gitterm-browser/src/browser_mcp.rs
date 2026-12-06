@@ -52,6 +52,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -468,6 +469,20 @@ impl Drop for BrowserMcpConnection {
     }
 }
 
+/// Host-owned caller provenance check. `None` requests a generation grant;
+/// `Some(generation)` must validate that same grant, refusing dropped or
+/// replaced links even if the caller has since registered again. The host
+/// also decides which local panes/terminals and no-link callers are allowed.
+/// Errors are returned to the caller and must not contain credentials.
+pub type BrowserCallerAdmission = Arc<
+    dyn Fn(String, Option<u64>) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+struct BrowserCallerGrant(u64);
+
 pub struct BrowserMcpServer {
     listener: std::net::TcpListener,
     requests: Arc<Requests>,
@@ -477,6 +492,7 @@ pub struct BrowserMcpServer {
     /// The gate every tool call passes in dispatch; `None` (Iced) allows
     /// every call, as before the gate existed.
     services: Option<Arc<ServiceContext>>,
+    caller_admission: Option<BrowserCallerAdmission>,
     /// The host app's version, reported as the MCP server version.
     version: &'static str,
 }
@@ -584,6 +600,7 @@ fn serve_on(
             cancellation,
             engine,
             services,
+            caller_admission: None,
             version,
         },
     ))
@@ -612,12 +629,20 @@ fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListe
 }
 
 impl BrowserMcpServer {
+    /// Install the host's provenance authority for every browser tool call.
+    /// Without a hook, existing caller and service-context behavior is kept.
+    pub fn with_caller_admission(mut self, admission: BrowserCallerAdmission) -> Self {
+        self.caller_admission = Some(admission);
+        self
+    }
+
     pub async fn run(self) -> Result<(), String> {
         let listener = tokio::net::TcpListener::from_std(self.listener).map_err(|error| {
             format!("failed to activate the GitTerm V6 browser MCP listener: {error}")
         })?;
         let mut tools = BrowserMcpTools::new(self.engine, self.version);
         tools.services = self.services;
+        tools.caller_admission = self.caller_admission;
         tools.requests = self.requests;
         let mcp_service: StreamableHttpService<BrowserMcpTools, LocalSessionManager> =
             StreamableHttpService::new(
@@ -674,6 +699,7 @@ struct BrowserMcpTools {
     agent_operation_lock: Arc<Mutex<()>>,
     /// Checked in [`ServerHandler::call_tool`] before any tool runs.
     services: Option<Arc<ServiceContext>>,
+    caller_admission: Option<BrowserCallerAdmission>,
     /// The tools this engine offers: the common set, plus the
     /// agent-browser-only tools when that engine runs (TRU-177).
     tool_router: ToolRouter<Self>,
@@ -693,6 +719,7 @@ impl BrowserMcpTools {
             agent_operation_lock: Arc::new(Mutex::new(())),
             requests: Arc::new(Requests::default()),
             services: None,
+            caller_admission: None,
             tool_router,
         }
     }
@@ -704,6 +731,16 @@ impl BrowserMcpTools {
             Some(services) => services.browser(tool, browser_tool_access(tool)),
             None => Ok(()),
         }
+    }
+
+    async fn admit_caller(&self, parts: &mut Parts) -> Result<(), String> {
+        if let Some(admission) = &self.caller_admission {
+            let caller =
+                caller_from_query(parts.uri.query()).ok_or_else(missing_browser_caller_error)?;
+            let generation = admission(caller, None).await?;
+            parts.extensions.insert(BrowserCallerGrant(generation));
+        }
+        Ok(())
     }
 
     /// Run one browser operation for the chat named on the HTTP request's
@@ -724,6 +761,22 @@ impl BrowserMcpTools {
             return Err(BrowserControlError::new(missing_browser_caller_error()));
         };
         let _serial_operation = self.agent_operation_lock.lock().await;
+        if let Some(admission) = &self.caller_admission {
+            let grant = parts
+                .extensions
+                .get::<BrowserCallerGrant>()
+                .ok_or_else(|| {
+                    BrowserControlError::new("browser caller has no provenance grant")
+                })?;
+            let generation = admission(caller.clone(), Some(grant.0))
+                .await
+                .map_err(BrowserControlError::new)?;
+            if generation != grant.0 {
+                return Err(BrowserControlError::new(
+                    "browser caller generation changed",
+                ));
+            }
+        }
         let service = self.engine.service();
         let activity_id = service.begin_agent_operation(operation).await;
         let result = run(self.engine.clone(), caller).await;
@@ -1706,13 +1759,21 @@ impl ServerHandler for BrowserMcpTools {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let Some(_request) = self.requests.enter() else {
             return Ok(tool_error("browser MCP is shutting down"));
         };
         if let Err(denied) = self.gate(&request.name) {
             return Ok(tool_error(denied));
+        }
+        if self.caller_admission.is_some() {
+            let Some(parts) = context.extensions.get_mut::<Parts>() else {
+                return Ok(tool_error(missing_browser_caller_error()));
+            };
+            if let Err(error) = self.admit_caller(parts).await {
+                return Ok(tool_error(error));
+            }
         }
         self.tool_router
             .call(ToolCallContext::new(self, request, context))
@@ -2143,6 +2204,123 @@ mod tests {
             .filter_map(|content| content.as_text().map(|text| text.text.clone()))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn provenance_hook(generation: Arc<std::sync::atomic::AtomicU64>) -> BrowserCallerAdmission {
+        Arc::new(move |caller, expected| {
+            let current = generation.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if caller != "chat-a" || current == 0 || expected.is_some_and(|g| g != current) {
+                    Err("browser caller fenced".into())
+                } else {
+                    Ok(current)
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn provenance_missing_caller_and_missing_grant_fail_closed() {
+        let temp = tempdir().unwrap();
+        let browser = BrowserControlService::new(temp.path());
+        let mut tools = BrowserMcpTools::new(BrowserEngine::GitTerm(browser.clone()), TEST_VERSION);
+        tools.caller_admission = Some(provenance_hook(Arc::new(
+            std::sync::atomic::AtomicU64::new(1),
+        )));
+        for uri in ["/mcp", "/mcp?caller=", "/mcp?other=1"] {
+            assert_eq!(
+                tools.admit_caller(&mut request_parts(uri)).await,
+                Err(missing_browser_caller_error())
+            );
+        }
+        let result = tools
+            .browser_status(Extension(request_parts("/mcp?caller=chat-a")))
+            .await;
+        assert_eq!(
+            error_text(&result),
+            "browser caller has no provenance grant"
+        );
+        assert!(browser.telemetry().await.last_agent_operation.is_none());
+    }
+
+    #[tokio::test]
+    async fn provenance_queued_operation_refuses_dropped_or_replaced_generation() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        for replacement in [0, 2] {
+            let temp = tempdir().unwrap();
+            let browser = BrowserControlService::new(temp.path());
+            let mut tools =
+                BrowserMcpTools::new(BrowserEngine::GitTerm(browser.clone()), TEST_VERSION);
+            let generation = Arc::new(AtomicU64::new(1));
+            tools.caller_admission = Some(provenance_hook(generation.clone()));
+            let mut parts = request_parts("/mcp?caller=chat-a");
+            tools.admit_caller(&mut parts).await.unwrap();
+            let lock = tools.agent_operation_lock.lock().await;
+            let ran = AtomicBool::new(false);
+            let operation =
+                tools.run_agent_operation(BrowserOperation::Status, &parts, |_, _| async {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            tokio::pin!(operation);
+            // Poll while the lock is held: the already admitted call queues.
+            tokio::select! {
+                biased;
+                _ = &mut operation => panic!("operation bypassed serialization"),
+                _ = std::future::ready(()) => {}
+            }
+            generation.store(replacement, Ordering::SeqCst);
+            drop(lock);
+            assert_eq!(
+                operation.await.unwrap_err().to_string(),
+                "browser caller fenced"
+            );
+            assert!(!ran.load(Ordering::SeqCst));
+            assert!(browser.telemetry().await.last_agent_operation.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn provenance_every_tool_and_existing_mcp_session_are_guarded() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let temp = tempdir().unwrap();
+        let browser = BrowserControlService::new(temp.path());
+        let (connection, server) = serve_on(
+            ListenerBind::LoopbackEphemeral.bind().unwrap(),
+            browser.clone(),
+            BrowserEngine::GitTerm(browser),
+            None,
+            TEST_VERSION,
+        )
+        .unwrap();
+        let generation = Arc::new(AtomicU64::new(0));
+        let server = server.with_caller_admission(provenance_hook(generation.clone()));
+        let (client, server_task) = serve_and_connect(&connection, server, "chat-a").await;
+        // Refusal precedes routing and argument parsing, including engine-only
+        // tools and tools such as status/open/disconnect.
+        for (tool, _) in BROWSER_TOOL_ACCESS {
+            let result = call(&client, tool, serde_json::json!({})).await;
+            assert_eq!(error_text(&result), "browser caller fenced", "{tool}");
+        }
+        assert!(connection
+            .browser()
+            .telemetry()
+            .await
+            .last_agent_operation
+            .is_none());
+        generation.store(1, Ordering::SeqCst);
+        let status = call(&client, "browser_status", serde_json::json!({})).await;
+        assert_eq!(status.is_error, Some(false), "{status:?}");
+        generation.store(0, Ordering::SeqCst);
+        let status = call(&client, "browser_status", serde_json::json!({})).await;
+        assert_eq!(error_text(&status), "browser caller fenced");
+        // A new link can admit new calls on the same MCP session.
+        generation.store(2, Ordering::SeqCst);
+        let status = call(&client, "browser_status", serde_json::json!({})).await;
+        assert_eq!(status.is_error, Some(false), "{status:?}");
+        client.cancel().await.unwrap();
+        drop(connection);
+        server_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
