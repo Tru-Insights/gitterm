@@ -69,7 +69,7 @@ const MAX_WAIT_TIMEOUT_MS: u64 = 60_000;
 /// tool either engine routes is listed (`every_routed_tool_has_one_access`);
 /// the Read rows are exactly the tools annotated read-only, which are also
 /// the ones Claude pre-approves.
-pub const BROWSER_TOOL_ACCESS: [(&str, BrowserAccess); 26] = [
+pub const BROWSER_TOOL_ACCESS: [(&str, BrowserAccess); 28] = [
     ("browser_status", BrowserAccess::Read),
     ("browser_targets", BrowserAccess::Read),
     ("browser_snapshot", BrowserAccess::Read),
@@ -86,6 +86,8 @@ pub const BROWSER_TOOL_ACCESS: [(&str, BrowserAccess); 26] = [
     ("browser_target_open", BrowserAccess::Launch),
     ("browser_target_focus", BrowserAccess::Interact),
     ("browser_target_close", BrowserAccess::Interact),
+    ("browser_record_start", BrowserAccess::Interact),
+    ("browser_record_stop", BrowserAccess::Interact),
     ("browser_navigate", BrowserAccess::Interact),
     ("browser_click", BrowserAccess::Interact),
     ("browser_type", BrowserAccess::Interact),
@@ -831,6 +833,20 @@ struct CaptureRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct RecordStartRequest {
+    /// One of this chat's named browser targets. Omit to use its active target.
+    target: Option<String>,
+    /// Short purpose of the recording (1 to 80 characters).
+    label: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RecordStopRequest {
+    /// One of this chat's named browser targets. Omit to use its active target.
+    target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct DomOutlineRequest {
     /// One of this chat's named browser targets. Omit to use its active target.
     target: Option<String>,
@@ -1069,6 +1085,70 @@ impl BrowserMcpTools {
             .await
         {
             Ok(snapshot) => snapshot_result(snapshot),
+            Err(error) => tool_error(error),
+        }
+    }
+
+    #[tool(
+        description = "Start recording this chat's target as a video labeled with its test purpose. One recording per target; starting twice is an error. Automatically stops and saves after 10 minutes, when the target closes, or when this chat's browser session ends.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn browser_record_start(
+        &self,
+        Parameters(request): Parameters<RecordStartRequest>,
+        Extension(parts): Extension<Parts>,
+    ) -> CallToolResult {
+        match self
+            .run_agent_operation(
+                BrowserOperation::RecordStart,
+                &parts,
+                |browser, caller| async move {
+                    browser
+                        .record_start(&caller, request.target.as_deref(), &request.label)
+                        .await
+                },
+            )
+            .await
+        {
+            Ok(()) => {
+                CallToolResult::success(vec![ContentBlock::text("{\"recording_started\":true}")])
+            }
+            Err(error) => tool_error(error),
+        }
+    }
+
+    #[tool(
+        description = "Stop this chat's target recording and save an iPhone-compatible H.264 MP4. Returns exactly {recording:{id,label,duration_ms,path}} as JSON text. Errors if nothing is recording; if ffmpeg is missing, keeps the frames directory and reports its path. Recordings also auto-stop and save after 10 minutes, on target close, or when this chat's browser session ends.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn browser_record_stop(
+        &self,
+        Parameters(request): Parameters<RecordStopRequest>,
+        Extension(parts): Extension<Parts>,
+    ) -> CallToolResult {
+        match self
+            .run_agent_operation(
+                BrowserOperation::RecordStop,
+                &parts,
+                |browser, caller| async move {
+                    browser
+                        .record_stop(&caller, request.target.as_deref())
+                        .await
+                },
+            )
+            .await
+        {
+            Ok(recording) => recording_result(recording),
             Err(error) => tool_error(error),
         }
     }
@@ -1616,7 +1696,7 @@ impl BrowserMcpTools {
 
 /// What every agent attached to the browser server is told (TRU-181:
 /// these tools, not Claude in Chrome, open and test pages).
-const SERVER_INSTRUCTIONS: &str = "These are the GitTerm browser tools, the browser for opening and testing pages. Use them whenever you open, test or inspect a web page, even when Claude in Chrome or another browser tool is also available; use another browser only when the user asks for it by name. When the user asks for the GitTerm or managed browser, use this server instead of Codex's bundled iab browser. Control only the visible Chrome window owned by GitTerm V6. Call browser_open before page operations. Page targets belong to the chat that opened them: names are private to this chat, a call that omits target uses this chat's active target (opening its default target on first use), and other chats' targets and the user's own tabs are out of reach. Use arbitrary named targets for source/target or before/after comparisons and pass target explicitly when more than one is open. Use the same evidence label across captures that should be compared. Use browser_dom_outline for bounded page structure, then browser_node_inspect with its document-scoped node_ref for layout and computed styles; node references become stale after navigation. Prefer semantic role or text locators; CSS is an explicit fallback. Browser actions are serialized. Evidence is bounded and memory-only. Never use these tools for passwords, cookies, authentication secrets, or unrestricted browser storage.";
+const SERVER_INSTRUCTIONS: &str = "These are the GitTerm browser tools, the browser for opening and testing pages. Use them whenever you open, test or inspect a web page, even when Claude in Chrome or another browser tool is also available; use another browser only when the user asks for it by name. When the user asks for the GitTerm or managed browser, use this server instead of Codex's bundled iab browser. Control only the visible Chrome window owned by GitTerm V6. Call browser_open before page operations. Page targets belong to the chat that opened them: names are private to this chat, a call that omits target uses this chat's active target (opening its default target on first use), and other chats' targets and the user's own tabs are out of reach. Use arbitrary named targets for source/target or before/after comparisons and pass target explicitly when more than one is open. Use the same evidence label across captures that should be compared. Use browser_dom_outline for bounded page structure, then browser_node_inspect with its document-scoped node_ref for layout and computed styles; node references become stale after navigation. Prefer semantic role or text locators; CSS is an explicit fallback. Browser actions are serialized. Screenshot evidence is bounded and memory-only; video recordings are saved under the shared config recordings directory. Never use these tools for passwords, cookies, authentication secrets, or unrestricted browser storage.";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrowserMcpTools {
@@ -1644,6 +1724,12 @@ impl ServerHandler for BrowserMcpTools {
             .with_server_info(Implementation::new("gitterm-v6-browser", self.version))
             .with_instructions(SERVER_INSTRUCTIONS)
     }
+}
+
+fn recording_result(recording: crate::browser_recording::Recording) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(
+        recording.result_json().to_string(),
+    )])
 }
 
 fn structured_browser_result<T: Serialize>(
@@ -2067,6 +2153,23 @@ mod tests {
         for uri in ["/mcp", "/mcp?caller=", "/mcp?other=1"] {
             let result = tools.browser_targets(Extension(request_parts(uri))).await;
             assert_eq!(error_text(&result), missing_browser_caller_error(), "{uri}");
+            let start = tools
+                .browser_record_start(
+                    Parameters(RecordStartRequest {
+                        label: "test".into(),
+                        target: None,
+                    }),
+                    Extension(request_parts(uri)),
+                )
+                .await;
+            let stop = tools
+                .browser_record_stop(
+                    Parameters(RecordStopRequest { target: None }),
+                    Extension(request_parts(uri)),
+                )
+                .await;
+            assert_eq!(error_text(&start), missing_browser_caller_error());
+            assert_eq!(error_text(&stop), missing_browser_caller_error());
         }
         // Refused before it began: no agent activity was recorded.
         let telemetry = browser.telemetry().await;
@@ -2134,6 +2237,26 @@ mod tests {
         };
         let not_found = "browser target 'design' does not exist";
 
+        let start = tools
+            .browser_record_start(
+                Parameters(RecordStartRequest {
+                    label: "test".into(),
+                    target: Some("design".into()),
+                }),
+                chat_b(),
+            )
+            .await;
+        assert!(error_text(&start).starts_with(not_found));
+        let stop = tools
+            .browser_record_stop(
+                Parameters(RecordStopRequest {
+                    target: Some("design".into()),
+                }),
+                chat_b(),
+            )
+            .await;
+        assert!(error_text(&stop).contains("no recording"));
+
         // chat-b names chat-a's target: not found, as if it did not exist.
         for result in [
             tools.browser_target_close(design(), chat_b()).await,
@@ -2167,6 +2290,41 @@ mod tests {
     }
 
     #[test]
+    fn recording_tools_pin_schemas_descriptions_and_single_json_text_result() {
+        let routes = BrowserMcpTools::tool_router();
+        let start = routes.get("browser_record_start").unwrap();
+        let stop = routes.get("browser_record_stop").unwrap();
+        assert_eq!(start.input_schema["required"], serde_json::json!(["label"]));
+        assert!(stop
+            .input_schema
+            .get("required")
+            .is_none_or(|required| required.as_array().is_some_and(|r| r.is_empty())));
+        for tool in [start, stop] {
+            let properties = tool.input_schema["properties"].as_object().unwrap();
+            assert!(properties.contains_key("target"));
+            let description = tool.description.as_ref().unwrap();
+            assert!(description.contains("10 minutes"));
+            assert!(description.contains("session ends"));
+        }
+        let recording = crate::browser_recording::Recording {
+            id: "0123456789abcdef".into(),
+            label: "checkout".into(),
+            duration_ms: 1234,
+            path: std::path::PathBuf::from("/isolated/recordings/0123456789abcdef.mp4"),
+        };
+        let result = recording_result(recording);
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.is_error, Some(false));
+        assert!(result.structured_content.is_none());
+        let text = &result.content[0].as_text().unwrap().text;
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"recording":{"id":"0123456789abcdef","label":"checkout","duration_ms":1234,"path":"/isolated/recordings/0123456789abcdef.mp4"}})
+        );
+    }
+
+    #[test]
     fn tool_surface_marks_inspection_tools_read_only() {
         let temp = tempdir().unwrap();
         let _tools = BrowserMcpTools::new(
@@ -2176,7 +2334,7 @@ mod tests {
         let routes = BrowserMcpTools::tool_router();
         let listed = routes.list_all();
         let find = |name: &str| routes.get(name).unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(listed.len(), 22);
+        assert_eq!(listed.len(), 24);
         for name in [
             "browser_status",
             "browser_targets",
@@ -2211,6 +2369,8 @@ mod tests {
             "browser_resize",
             "browser_reload",
             "browser_disconnect",
+            "browser_record_start",
+            "browser_record_stop",
         ] {
             assert_eq!(
                 find(name)
@@ -2250,8 +2410,8 @@ mod tests {
             "browser_network_capture",
             "browser_viewport",
         ];
-        assert_eq!(gitterm.len(), 22);
-        assert_eq!(agent_browser.len(), 26);
+        assert_eq!(gitterm.len(), 24);
+        assert_eq!(agent_browser.len(), 28);
         assert!(!gitterm
             .iter()
             .any(|tool| extras.contains(&tool.name.as_ref())));
@@ -2421,7 +2581,7 @@ mod tests {
             .expect("authorized MCP initialization timed out")
             .expect("authorized MCP initialization failed");
         let tools = client.list_tools(Default::default()).await.unwrap();
-        assert_eq!(tools.tools.len(), 22);
+        assert_eq!(tools.tools.len(), 24);
         assert!(tools
             .tools
             .iter()
@@ -2896,6 +3056,7 @@ mod tests {
                     "width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": false,
                 }})
             }
+            "browser_record_start" => serde_json::json!({"label": "test"}),
             "browser_network_capture" => serde_json::json!({"action": "start"}),
             "browser_viewport" => serde_json::json!({"width": 800, "height": 600}),
             _ => serde_json::json!({}),
@@ -2911,7 +3072,7 @@ mod tests {
             }
             refused += 1;
         }
-        assert_eq!(refused, 14);
+        assert_eq!(refused, 16);
         assert!(devtools.calls.lock().unwrap().is_empty());
         assert_eq!(*devtools.pages.lock().unwrap(), ["tab-user"]);
         // No operation began, and nothing but the fake's port file is in the

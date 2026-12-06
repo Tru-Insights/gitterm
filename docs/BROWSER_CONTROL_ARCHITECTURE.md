@@ -98,6 +98,8 @@ The source-to-destination slice extends that backward-compatible surface with:
 - `browser_target_focus`
 - `browser_target_close`
 - `browser_capture`
+- `browser_record_start`
+- `browser_record_stop`
 - `browser_target_diagnostics`
 - `browser_dom_outline`
 - `browser_node_inspect`
@@ -186,8 +188,30 @@ and viewport replaces that entry without discarding evidence for other targets.
 The in-app evidence workbench pairs the best matching captures from two targets
 and shows target identity, label, page title, sanitized URL, viewport, capture
 mode, and diagnostic counts. Evidence is not written to disk or restored across
-app launches; recording, replay, and a persistent evidence history remain out
+app launches; replay and a persistent screenshot evidence history remain out
 of scope.
+
+`browser_record_start {label, target?}` records only a calling chat's target
+using a dedicated CDP `Page.startScreencast` connection (JPEG, at most 1280px
+wide). Frames are acknowledged and written immediately to a private disk
+directory with their CDP timestamps. One recording may run per target; it
+automatically stops and saves at ten minutes, on target closure, or when its
+chat browser session ends. `browser_record_stop {target?}` stops it explicitly.
+
+The recorder finds ffmpeg on PATH or in `/opt/homebrew/bin` or `/usr/local/bin`,
+then encodes real frame durations into H.264/yuv420p MP4 with even dimensions
+and `+faststart` for iOS AVPlayer. Files are atomically renamed into the supplied
+GitTerm config root: `recordings/<id>.mp4` and `<id>.json`, where the random id
+is 16 lowercase hex characters. Directories are mode 0700 and files 0600 on
+Unix. Successful encoding removes the temporary frames; errors (including
+missing ffmpeg) name and retain the directory, JPEGs, timestamp journal and
+metadata for recovery. No Rust video encoder is used.
+
+The metadata contract is exactly
+`{"id","label","page_url","started_unix_ms","duration_ms","width","height","frames"}`
+(the final four values are numeric). The successful stop result contains one
+text JSON object, consumed by the separate phone playback task:
+`{"recording":{"id":"<id>","label":"<label>","duration_ms":0,"path":"<absolute mp4 path>"}}`.
 
 ## Phase 6 Structural Inspection
 

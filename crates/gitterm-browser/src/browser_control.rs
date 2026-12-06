@@ -4,6 +4,7 @@
 //! webview. Callers provide the V6 global config directory so browser state is
 //! always rooted in the same isolated configuration tree.
 
+use crate::browser_recording::{Recording, Recordings};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use hyper::{body::to_bytes, Client, Uri};
@@ -144,6 +145,8 @@ pub enum BrowserOperation {
     TargetClose,
     Navigate,
     Snapshot,
+    RecordStart,
+    RecordStop,
     Click,
     Type,
     Press,
@@ -169,6 +172,8 @@ impl BrowserOperation {
             Self::TargetClose => "Closing browser target",
             Self::Navigate => "Navigating",
             Self::Snapshot => "Capturing evidence",
+            Self::RecordStart => "Starting recording",
+            Self::RecordStop => "Saving recording",
             Self::Click => "Clicking",
             Self::Type => "Typing",
             Self::Press => "Pressing key",
@@ -194,6 +199,8 @@ impl BrowserOperation {
             Self::TargetClose => "Browser target closed",
             Self::Navigate => "Navigation complete",
             Self::Snapshot => "Evidence captured",
+            Self::RecordStart => "Recording started",
+            Self::RecordStop => "Recording saved",
             Self::Click => "Click complete",
             Self::Type => "Typing complete",
             Self::Press => "Key pressed",
@@ -965,6 +972,7 @@ pub enum DefaultTarget {
 /// operation takes the calling chat as `owner` and resolves names in that
 /// chat's namespace only.
 pub struct BrowserController {
+    recordings: Arc<Recordings>,
     profile_dir: PathBuf,
     child: Option<Child>,
     endpoint: Option<DevToolsEndpoint>,
@@ -989,7 +997,11 @@ impl BrowserController {
     /// A controller on a profile the host chose (a preview context's
     /// `browser_profile_dir`), not `<config dir>/browser-profile`.
     pub fn with_profile_dir(profile_dir: PathBuf, default_target: DefaultTarget) -> Self {
+        let recordings = Arc::new(Recordings::new(
+            profile_dir.parent().unwrap_or(&profile_dir),
+        ));
         Self {
+            recordings,
             profile_dir,
             default_target,
             child: None,
@@ -1738,8 +1750,46 @@ impl BrowserController {
         Ok(())
     }
 
+    pub async fn record_start(
+        &mut self,
+        owner: &str,
+        target: Option<&str>,
+        label: &str,
+    ) -> Result<()> {
+        let key = self.registry.key(owner, target)?;
+        self.page_session_for(&key).await?;
+        let target_id = self
+            .registry
+            .get(&key)
+            .ok_or_else(|| browser_target_not_found(&key.name))?
+            .target_id
+            .clone();
+        self.record_target(key, &target_id, label).await
+    }
+
+    pub async fn record_stop(&self, owner: &str, target: Option<&str>) -> Result<Recording> {
+        let key = self.registry.key(owner, target)?;
+        self.recordings.stop(&key).await
+    }
+
+    async fn record_target(&mut self, key: TargetKey, target_id: &str, label: &str) -> Result<()> {
+        let targets = list_page_targets(self.running_endpoint()?.port).await?;
+        let target = targets
+            .iter()
+            .find(|target| target.id == target_id && target.kind == "page")
+            .ok_or_else(|| browser_target_not_found(&key.name))?;
+        let websocket = target
+            .web_socket_debugger_url
+            .as_deref()
+            .ok_or_else(|| BrowserControlError::new("recording target omitted CDP websocket"))?;
+        self.recordings
+            .start(key, websocket, &target.url, label)
+            .await
+    }
+
     pub async fn close_target(&mut self, owner: &str, name: &str) -> Result<()> {
         let key = self.registry.key(owner, Some(name))?;
+        self.recordings.finish_target(&key).await?;
         let target_id = self
             .registry
             .get(&key)
@@ -1767,6 +1817,9 @@ impl BrowserController {
     /// running there is nothing to close, and the targets are forgotten.
     pub async fn disconnect_owner(&mut self, owner: &str) -> Result<BrowserOwnerDisconnect> {
         self.registry.key(owner, None)?;
+        self.recordings
+            .finish_owners(Some(&HashSet::from([owner.to_string()])))
+            .await?;
         let browser_running = self.status_snapshot()?.state == BrowserState::Running;
         let session = if browser_running {
             let endpoint = self.running_endpoint()?;
@@ -1820,6 +1873,9 @@ impl BrowserController {
     /// like any tab GitTerm did not open for a chat.
     pub async fn release_owners(&mut self, owners: &HashSet<String>) -> Result<()> {
         let mut failures = Vec::new();
+        if let Err(error) = self.recordings.finish_owners(Some(owners)).await {
+            failures.push(error.to_string());
+        }
         for (key, managed) in self.registry.release(owners) {
             let Some(session) = managed
                 .session
@@ -1890,6 +1946,7 @@ impl BrowserController {
 
     /// Application shutdown uses CDP's graceful close, never a process signal.
     pub async fn disconnect_gracefully(&mut self) -> Result<()> {
+        self.recordings.finish_owners(None).await?;
         // Quit can cancel Open after spawning our child but before it publishes
         // DevToolsActivePort. Retain ownership and finish endpoint verification
         // so cancellation cannot turn graceful cleanup into an early refusal.
@@ -1981,6 +2038,7 @@ impl BrowserController {
     }
 
     pub async fn disconnect(&mut self) -> Result<()> {
+        self.recordings.finish_owners(None).await?;
         if let Some(mut child) = self.child.take() {
             child.start_kill().map_err(|error| {
                 BrowserControlError::new(format!(
@@ -2338,6 +2396,57 @@ impl BrowserControlService {
 
     pub async fn telemetry(&self) -> BrowserTelemetrySnapshot {
         self.telemetry.lock().await.snapshot.clone()
+    }
+
+    pub async fn record_start(&self, owner: &str, target: Option<&str>, label: &str) -> Result<()> {
+        self.controller
+            .lock()
+            .await
+            .record_start(owner, target, label)
+            .await
+    }
+
+    pub async fn record_stop(&self, owner: &str, target: Option<&str>) -> Result<Recording> {
+        self.controller
+            .lock()
+            .await
+            .record_stop(owner, target)
+            .await
+    }
+
+    pub(crate) async fn record_target(
+        &self,
+        key: TargetKey,
+        target_id: &str,
+        label: &str,
+    ) -> Result<()> {
+        self.controller
+            .lock()
+            .await
+            .record_target(key, target_id, label)
+            .await
+    }
+
+    pub(crate) async fn stop_recording_key(&self, key: &TargetKey) -> Result<Recording> {
+        self.controller.lock().await.recordings.stop(key).await
+    }
+
+    pub(crate) async fn finish_recording_target(&self, key: &TargetKey) -> Result<()> {
+        self.controller
+            .lock()
+            .await
+            .recordings
+            .finish_target(key)
+            .await
+    }
+
+    pub(crate) async fn finish_recordings(&self, owners: Option<&HashSet<String>>) -> Result<()> {
+        self.controller
+            .lock()
+            .await
+            .recordings
+            .finish_owners(owners)
+            .await
     }
 
     pub async fn profile_dir(&self) -> PathBuf {
