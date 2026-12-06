@@ -245,7 +245,17 @@ impl McpClient {
         std::thread::spawn(move || {
             let _ = sender.send(client.call(&tool, arguments));
         });
-        pump_until(cx, &received)
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            if let Ok(value) = received.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "browser did not answer");
+            std::thread::sleep(Duration::from_millis(10));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(10));
+        }
     }
     fn post(&self, body: serde_json::Value) -> (String, String) {
         let body = body.to_string();
@@ -479,6 +489,27 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
         assert!(Instant::now() < deadline, "log server did not bind");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[gpui::test]
+fn tru150_browser_server_drop_cannot_retain_a_foreground_waker(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let fixture = Fixture::new();
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    let (config, _sender) = fixture.config();
+    let owner = cx
+        .update(|cx| {
+            cx.set_global(lifetime.barrier.clone());
+            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+        })
+        .unwrap();
+    // Park admission before the server drops its last hook on a Tokio worker.
+    // Keep the owner and its foreground receiver alive throughout shutdown.
+    cx.run_until_parked();
+    owner.update(cx, |owner, _| owner.shutdown());
+    lifetime
+        .finish()
+        .expect("server teardown panicked on a GPUI waker");
 }
 
 #[gpui::test]

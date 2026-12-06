@@ -922,15 +922,23 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
         cwd: d.git.repo.clone(),
     };
     events[0].send(registration.clone()).unwrap();
-    wait_until(cx, |_| {
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
         matches!(outputs[0].try_recv(), Ok(Command::Ack { .. }))
     });
     assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
     events[0].send(Event::ReplayDone).unwrap();
-    wait_until(cx, |_| matches!(outputs[0].try_recv(), Ok(Command::Ready)));
-    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
-    events.remove(0); // Agent stream drops; all registry authority is fenced.
     wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        matches!(outputs[0].try_recv(), Ok(Command::Ready))
+    });
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
+    // A remote stream closes on its runtime thread, while the foreground
+    // receiver is parked. Its sender must not retain a GPUI task waker.
+    let disconnected = events.remove(0);
+    std::thread::spawn(move || drop(disconnected)).join().unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
         dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err()
     });
     wait_until(cx, |cx| {
@@ -939,7 +947,10 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
     });
     events[0].send(registration).unwrap();
     events[0].send(Event::ReplayDone).unwrap();
-    wait_until(cx, |_| matches!(outputs[1].try_recv(), Ok(Command::Ready)));
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        matches!(outputs[1].try_recv(), Ok(Command::Ready))
+    });
     assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
     events[0]
         .send(Event::Unregistered {
@@ -947,6 +958,7 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
         })
         .unwrap();
     wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
         dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err()
     });
     d.stop(cx);

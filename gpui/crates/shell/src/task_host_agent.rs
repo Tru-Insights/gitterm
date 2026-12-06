@@ -121,11 +121,26 @@ impl TaskHostOwner {
                     let mut deadline =
                         std::pin::pin!(cx.background_executor().timer(Duration::from_secs(15)));
                     loop {
+                        // Awaiting this Tokio receiver would let its sender retain
+                        // and drop the foreground task's waker on a Tokio thread.
+                        let receive = async {
+                            loop {
+                                match events.try_recv() {
+                                    Ok(event) => return Some(event),
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                        return None;
+                                    }
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                        cx.background_executor().timer(INGRESS_POLL).await;
+                                    }
+                                }
+                            }
+                        };
                         let event = if ready {
-                            events.recv().await
+                            receive.await
                         } else {
                             use std::{future::Future, task::Poll};
-                            let mut receive = std::pin::pin!(events.recv());
+                            let mut receive = std::pin::pin!(receive);
                             std::future::poll_fn(|cx| {
                                 if let Poll::Ready(event) = receive.as_mut().poll(cx) {
                                     return Poll::Ready(event);

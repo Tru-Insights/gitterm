@@ -135,6 +135,9 @@ const RESEED_POLL: Duration = Duration::from_secs(2);
 /// Bounds quit: the servers were cancelled already; this only lets their
 /// graceful shutdown finish before the runtime is dropped.
 const SERVER_DRAIN: Duration = Duration::from_millis(500);
+// Keep GPUI wakers out of channels shared with Tokio. Foreground ingress is
+// polled so sending or dropping a server-side handle cannot own a UI task.
+const INGRESS_POLL: Duration = Duration::from_millis(10);
 /// Bounds quit: a stopped fixture run kills its Codex process tree and
 /// reaps it; this only waits for that.
 const RUN_STOP: Duration = Duration::from_secs(3);
@@ -579,7 +582,7 @@ impl TaskHostOwner {
             )
         }
         .context("bind GPUI task MCP")?;
-        let (browser_admission, mut browser_requests) = tokio::sync::mpsc::unbounded_channel::<(
+        let (browser_admission, browser_requests) = std::sync::mpsc::channel::<(
             String,
             Option<u64>,
             tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
@@ -707,11 +710,19 @@ impl TaskHostOwner {
                 }));
             }
             let browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                while let Some((uid, expected, reply)) = browser_requests.recv().await {
-                    let result = owner
-                        .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
-                        .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
-                    let _ = reply.send(result);
+                loop {
+                    match browser_requests.try_recv() {
+                        Ok((uid, expected, reply)) => {
+                            let result = owner
+                                .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
+                                .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
+                            let _ = reply.send(result);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor().timer(INGRESS_POLL).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
                 }
             });
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
