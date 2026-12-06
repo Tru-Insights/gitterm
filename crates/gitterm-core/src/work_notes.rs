@@ -5,9 +5,10 @@
 //! about [`QUIET_PERIOD`] after the last change (a `git status` poll every
 //! [`POLL_INTERVAL`]), and at once when a work workspace is parked or
 //! closed, then pushes. Files over [`MAX_FILE_BYTES`] are never committed.
-//! A push that fails keeps the local commit and is retried with the next
-//! commit or every [`PUSH_RETRY`]; it never force-pushes, rebases or
-//! pulls. Git runs off the UI thread, one command at a time.
+//! A rejected push fetches `origin`, rebases local notes onto the upstream
+//! branch, and retries once; conflicts are aborted and reported. While idle,
+//! it fetches and fast-forwards on the [`PUSH_RETRY`] cadence. It never
+//! force-pushes. Git runs off the UI thread, one command at a time.
 //!
 //! [`WorkNotes`] is the pure schedule; the runtime runner does one job's git work and
 //! blocks.
@@ -51,6 +52,8 @@ pub enum Job {
     Commit { push_pending: bool },
     /// Retry a failed push.
     Push,
+    /// Fetch and fast-forward when there are no local changes to commit.
+    Sync,
 }
 
 /// What a commit job did.
@@ -75,6 +78,8 @@ pub enum JobResult {
     Status(Result<Option<Fingerprint>, String>),
     Commit(Result<CommitReport, String>),
     Push(Result<(), String>),
+    /// Fetch and fast-forward while idle.
+    Sync(Result<(), String>),
     /// The job did not run to an end (the blocking task failed).
     Failed(String),
 }
@@ -96,6 +101,7 @@ pub struct WorkNotes {
     /// A commit is not on `origin` yet.
     unpushed: bool,
     push_failed_at: Option<Instant>,
+    sync_at: Option<Instant>,
     note: Option<String>,
 }
 
@@ -113,6 +119,7 @@ impl WorkNotes {
             commit_requested: false,
             unpushed: false,
             push_failed_at: None,
+            sync_at: None,
             note: None,
         }
     }
@@ -155,6 +162,7 @@ impl WorkNotes {
                 }
             }
             Some(true) if self.push_retry_due(now) => Job::Push,
+            Some(true) if self.sync_due(now) => Job::Sync,
             Some(true)
                 if self
                     .last_poll
@@ -185,6 +193,14 @@ impl WorkNotes {
                 .is_none_or(|at| now.saturating_duration_since(at) >= PUSH_RETRY)
     }
 
+    fn sync_due(&self, now: Instant) -> bool {
+        !self.unpushed
+            && self.seen.is_none()
+            && self
+                .sync_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= PUSH_RETRY)
+    }
+
     /// Takes in a job's result.
     pub fn finish(&mut self, result: JobResult, now: Instant) {
         self.running = false;
@@ -195,6 +211,7 @@ impl WorkNotes {
                     self.root.display()
                 );
                 self.usable = Some(true);
+                self.sync_at = Some(now);
             }
             JobResult::Probe(Err(reason)) => {
                 eprintln!(
@@ -235,6 +252,12 @@ impl WorkNotes {
                 self.note = Some(format!("notes not committed: {}", short(&error)));
             }
             JobResult::Push(push) => self.pushed(push, now),
+            JobResult::Sync(result) => {
+                self.sync_at = Some(now);
+                if let Err(error) = result {
+                    eprintln!("[work-notes] idle sync failed: {error}");
+                }
+            }
             JobResult::Failed(error) => eprintln!("[work-notes] {error}"),
         }
     }
@@ -253,6 +276,7 @@ impl WorkNotes {
                 self.unpushed = false;
                 self.push_failed_at = None;
                 self.note = None;
+                self.sync_at = Some(now);
             }
             Err(reason) => {
                 eprintln!("[work-notes] push failed: {reason}");
@@ -430,6 +454,9 @@ impl NotesWriter {
     pub fn push(&self) -> Result<(), String> {
         push(&self.root)
     }
+    pub fn sync(&self) -> Result<(), String> {
+        sync_idle(&self.root)
+    }
 }
 
 /// Does a scheduled job. Read jobs need no writer. Mutations derive their root
@@ -450,6 +477,12 @@ pub fn run(root: &Path, job: Job, writer: Option<&NotesWriter>) -> JobResult {
                 .filter(|w| w.root() == root)
                 .ok_or_else(|| "notes push requires authority for this root".to_string())
                 .and_then(NotesWriter::push),
+        ),
+        Job::Sync => JobResult::Sync(
+            writer
+                .filter(|w| w.root() == root)
+                .ok_or_else(|| "notes sync requires authority for this root".to_string())
+                .and_then(NotesWriter::sync),
         ),
     }
 }
@@ -525,14 +558,14 @@ fn staged_paths(root: &Path) -> Result<Vec<String>, String> {
 /// `push_pending`).
 #[cfg(feature = "runtime")]
 fn commit(root: &Path, push_pending: bool) -> Result<CommitReport, String> {
+    if let Some(operation) = operation_in_progress(root)? {
+        return Err(format!("a {operation} is in progress"));
+    }
     let listing = porcelain(root)?;
     let mut report = CommitReport::default();
     if !listing.is_empty() {
         // Staging everything mid-merge would commit conflict markers and
         // end the user's merge for them.
-        if let Some(operation) = operation_in_progress(root)? {
-            return Err(format!("a {operation} is in progress"));
-        }
         let changed = porcelain_paths(&listing);
         report.too_large = too_large(root, &changed, MAX_FILE_BYTES);
         let excludes: Vec<String> = report
@@ -597,17 +630,54 @@ fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
         .map(|(_, operation)| *operation))
 }
 
-/// `git push origin HEAD`, stopped after [`PUSH_TIMEOUT`]. Uses the
-/// remote's own credentials (the user's SSH key); never forces.
+/// Finds a usable tracking ref. Some existing repos have an upstream without
+/// the short branch config Git prints for `@{upstream}`, so try the matching
+/// `origin/<branch>` ref as the specified fallback.
 #[cfg(feature = "runtime")]
-fn push(root: &Path) -> Result<(), String> {
+fn upstream_ref(root: &Path) -> Result<Option<String>, String> {
+    if git_output(root, &["remote", "get-url", "origin"]).is_err() {
+        return Ok(None);
+    }
+    if let Ok(upstream) = git_output(
+        root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    ) {
+        return Ok(Some(upstream.trim().to_string()));
+    }
+    let branch = match git_output(root, &["branch", "--show-current"]) {
+        Ok(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
+        _ => return Ok(None),
+    };
+    let fallback = format!("refs/remotes/origin/{branch}");
+    Ok(
+        git_output(root, &["show-ref", "--verify", "--quiet", &fallback])
+            .is_ok()
+            .then_some(format!("origin/{branch}")),
+    )
+}
+
+#[cfg(feature = "runtime")]
+fn is_push_rejection(stderr: &str) -> bool {
+    ["[rejected]", "non-fast-forward", "fetch first"]
+        .iter()
+        .any(|marker| stderr.contains(marker))
+}
+
+/// Run a network command with the push timeout and noninteractive credentials.
+#[cfg(feature = "runtime")]
+fn network_command(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut child = git(root)
-        .args(["push", "origin", "HEAD"])
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot run git push: {error}"))?;
+        .map_err(|error| format!("cannot run git {}: {error}", args.join(" ")))?;
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -622,21 +692,111 @@ fn push(root: &Path) -> Result<(), String> {
             Ok(Some(exit)) => break exit,
             Ok(None) if Instant::now() >= deadline => {
                 if let Err(error) = child.kill() {
-                    eprintln!("[work-notes] cannot stop a stuck git push: {error}");
+                    eprintln!("[work-notes] cannot stop stuck git {}: {error}", args[0]);
                 }
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err("timed out".to_string());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(error) => return Err(format!("cannot wait for git push: {error}")),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("cannot wait for git {}: {error}", args[0]));
+            }
         }
     };
     let stderr = reader.join().unwrap_or_default();
     if exit.success() {
-        Ok(())
+        Ok(stderr)
     } else {
-        Err(push_failure_reason(&stderr))
+        Err(stderr)
     }
+}
+
+#[cfg(feature = "runtime")]
+fn push_once(root: &Path) -> Result<(), String> {
+    match network_command(root, &["push", "origin", "HEAD"]) {
+        Ok(_) => Ok(()),
+        Err(stderr) if is_push_rejection(&stderr) => Err(format!("rejected: {stderr}")),
+        Err(stderr) => Err(push_failure_reason(&stderr)),
+    }
+}
+
+/// `git push origin HEAD`, stopped after [`PUSH_TIMEOUT`]. A rejected push
+/// fetches and rebases onto its upstream before one ordinary retry.
+#[cfg(feature = "runtime")]
+fn push(root: &Path) -> Result<(), String> {
+    if let Some(operation) = operation_in_progress(root)? {
+        return Err(format!("a {operation} is in progress"));
+    }
+    match push_once(root) {
+        Ok(()) => Ok(()),
+        Err(rejected) if rejected.starts_with("rejected:") => {
+            let Some(upstream) = upstream_ref(root)? else {
+                return Err(push_failure_reason(
+                    rejected.trim_start_matches("rejected:"),
+                ));
+            };
+            network_command(root, &["fetch", "origin"])
+                .map_err(|stderr| format!("git fetch origin failed: {}", short(&stderr)))?;
+            let rebase = git_output(root, &["rebase", "--autostash", &upstream]);
+            if let Err(error) = rebase {
+                let conflict = error.contains("CONFLICT")
+                    || error.contains("could not apply")
+                    || error.contains("Resolve all conflicts");
+                let aborted = git_output(root, &["rebase", "--abort"]);
+                if let Err(abort_error) = aborted {
+                    return Err(format!(
+                        "rebase failed ({error}); abort failed ({abort_error})"
+                    ));
+                }
+                if conflict {
+                    return Err("notes conflict with another machine; resolve in ~/Work".into());
+                }
+                return Err(format!("could not rebase notes: {}", short(&error)));
+            }
+            push_once(root).map_err(|error| {
+                if error.starts_with("rejected:") {
+                    "remote changed again; notes push will retry later".to_string()
+                } else {
+                    error
+                }
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Fetch and fast-forward only when the work tree and git operation state are
+/// clean. A diverged branch remains untouched for the next commit/push cycle.
+#[cfg(feature = "runtime")]
+fn sync_idle(root: &Path) -> Result<(), String> {
+    if let Some(operation) = operation_in_progress(root)? {
+        return Err(format!("a {operation} is in progress"));
+    }
+    if !porcelain(root)?.is_empty() {
+        return Ok(());
+    }
+    let Some(upstream) = upstream_ref(root)? else {
+        return Ok(());
+    };
+    let ahead = git_output(root, &["rev-list", "--count", &format!("{upstream}..HEAD")])
+        .map_err(|error| format!("cannot check notes ahead of {upstream}: {error}"))?;
+    let ahead = ahead
+        .trim()
+        .parse::<u64>()
+        .map_err(|error| format!("cannot parse notes ahead count: {error}"))?;
+    if ahead > 0 {
+        return Ok(());
+    }
+    network_command(root, &["fetch", "origin"])
+        .map_err(|stderr| format!("git fetch origin failed: {}", short(&stderr)))?;
+    // A diverged branch is intentionally left alone; the next commit cycle
+    // will take the normal rejected-push/rebase path.
+    let _ = git_output(root, &["merge", "--ff-only", &upstream]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -829,6 +989,48 @@ mod tests {
     }
 
     #[cfg(feature = "runtime")]
+    fn git_configure(dir: &Path) {
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_ok(dir, &["config", key, value]);
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    fn two_clones(temp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let seed = temp.join("seed");
+        let remote = temp.join("remote.git");
+        std::fs::create_dir(&seed).unwrap();
+        git_ok(temp, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git_ok(&seed, &["init", "-q", "-b", "main"]);
+        git_configure(&seed);
+        std::fs::write(seed.join("shared.md"), "base\n").unwrap();
+        git_ok(&seed, &["add", "-A"]);
+        git_ok(&seed, &["commit", "-q", "-m", "seed"]);
+        git_ok(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_ok(&seed, &["push", "-q", "-u", "origin", "main"]);
+        let a = temp.join("A");
+        let b = temp.join("B");
+        git_ok(temp, &["clone", "-q", remote.to_str().unwrap(), "A"]);
+        git_ok(temp, &["clone", "-q", remote.to_str().unwrap(), "B"]);
+        git_configure(&a);
+        git_configure(&b);
+        (remote, a, b)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn writer(root: &Path) -> NotesWriter {
+        NotesWriter::authorize(root.to_path_buf(), true).unwrap()
+    }
+
+    #[cfg(feature = "runtime")]
     #[test]
     fn commits_and_pushes_to_a_local_bare_remote() {
         let temp = tempfile::tempdir().unwrap();
@@ -916,6 +1118,9 @@ mod tests {
         );
 
         // The remote moved on: the push fails, the commit stays.
+        // This hand-built repo has no configured or fallback upstream, so it
+        // retains the prior behavior of reporting the rejection for later.
+        git_ok(&root, &["update-ref", "-d", "refs/remotes/origin/main"]);
         let other = temp.path().join("other");
         git_ok(
             temp.path(),
@@ -946,6 +1151,97 @@ mod tests {
         assert_eq!(local.trim(), "notes: update");
         let remote_head = git_out(&remote, &["log", "-1", "--format=%s", "main"]);
         assert_eq!(remote_head.trim(), "elsewhere");
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn rejected_push_rebases_and_pushes_without_a_merge_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (remote, a, b) = two_clones(temp.path());
+        let original_remote = git_out(&remote, &["rev-parse", "refs/heads/main"]);
+        std::fs::write(a.join("from-a.md"), "A\n").unwrap();
+        git_ok(&a, &["add", "-A"]);
+        git_ok(&a, &["commit", "-q", "-m", "notes: A"]);
+        git_ok(&a, &["push", "-q", "origin", "HEAD"]);
+        std::fs::write(b.join("from-b.md"), "B\n").unwrap();
+        let report = commit(&b, false).unwrap();
+        assert_eq!(report.committed.as_deref(), Some("notes: update"));
+        assert_eq!(report.push, Some(Ok(())));
+        let new_remote = git_out(&remote, &["rev-parse", "refs/heads/main"]);
+        git_ok(
+            &remote,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                original_remote.trim(),
+                new_remote.trim(),
+            ],
+        );
+        assert_eq!(
+            git_out(&remote, &["rev-list", "--count", "main"]).trim(),
+            "3"
+        );
+        assert!(git_out(&remote, &["rev-list", "--merges", "main"])
+            .trim()
+            .is_empty());
+        assert!(git_out(&remote, &["show", "main:from-a.md"]).contains('A'));
+        assert!(git_out(&remote, &["show", "main:from-b.md"]).contains('B'));
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn conflicting_rebase_aborts_and_keeps_local_commit_and_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (remote, a, b) = two_clones(temp.path());
+        std::fs::write(a.join("shared.md"), "from A\n").unwrap();
+        git_ok(&a, &["add", "-A"]);
+        git_ok(&a, &["commit", "-q", "-m", "notes: A"]);
+        git_ok(&a, &["push", "-q", "origin", "HEAD"]);
+        std::fs::write(b.join("shared.md"), "from B\n").unwrap();
+        let report = commit(&b, false).unwrap();
+        let local_commit = git_out(&b, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            report.push,
+            Some(Err(
+                "notes conflict with another machine; resolve in ~/Work".into()
+            ))
+        );
+        assert_eq!(git_out(&b, &["rev-parse", "HEAD"]), local_commit);
+        assert_eq!(
+            std::fs::read_to_string(b.join("shared.md")).unwrap(),
+            "from B\n"
+        );
+        assert!(status(&b).unwrap().is_none());
+        assert_eq!(operation_in_progress(&b).unwrap(), None);
+        let remote_commit = git_out(&remote, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(
+            remote_commit.trim(),
+            git_out(&a, &["rev-parse", "HEAD"]).trim()
+        );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn idle_sync_fast_forwards_from_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let (remote, a, b) = two_clones(temp.path());
+        std::fs::write(a.join("new-notes.md"), "remote notes\n").unwrap();
+        git_ok(&a, &["add", "-A"]);
+        git_ok(&a, &["commit", "-q", "-m", "notes: remote"]);
+        git_ok(&a, &["push", "-q", "origin", "HEAD"]);
+        let expected = git_out(&remote, &["rev-parse", "refs/heads/main"]);
+        let now = Instant::now();
+        let mut scheduler = WorkNotes::new(b.clone(), true);
+        assert_eq!(scheduler.next_job(now), Some(Job::Probe));
+        scheduler.finish(JobResult::Probe(Ok(())), now);
+        assert_eq!(scheduler.next_job(now + PUSH_RETRY), Some(Job::Sync));
+        let result = run(&b, Job::Sync, Some(&writer(&b)));
+        scheduler.finish(result, now + PUSH_RETRY);
+        assert_eq!(git_out(&b, &["rev-parse", "HEAD"]).trim(), expected.trim());
+        assert_eq!(
+            git_out(&b, &["show", "HEAD:new-notes.md"]).trim(),
+            "remote notes"
+        );
     }
 }
 
