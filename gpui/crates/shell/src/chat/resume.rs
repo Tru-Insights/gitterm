@@ -325,6 +325,11 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            !crate::local_agent::is_agent_tab(&tab)
+                || remote.as_ref().is_some_and(|binding| binding.agent_local),
+            "Saved agent chat requires this Mac's agent; local launch is forbidden"
+        );
         let config = tab
             .agent_config
             .clone()
@@ -486,6 +491,12 @@ impl ChatPane {
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         let Some((projects, config)) = self.deferred_history.take() else {
+            if self.is_agent_local()
+                && self.agent_chat_id().is_some()
+                && self.controller.runtime.is_none()
+            {
+                self.attach_running_remote(cx);
+            }
             return;
         };
         // Delivery can record live messages while this restored tab is hidden.
@@ -593,6 +604,9 @@ impl ChatPane {
         self.live_claim = None;
         let old_target = self.controller.target.clone();
         let config = self.controller.config.clone();
+        if let Some(tab) = &mut self.live_tab {
+            tab.tab.extra.remove(crate::local_agent::CHAT_ID);
+        }
         self.controller = Controller::new();
         self.controller.config = config;
         self.controller.live = true;

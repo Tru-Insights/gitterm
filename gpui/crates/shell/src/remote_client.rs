@@ -81,6 +81,21 @@ pub trait RemoteClient: Send + Sync {
     > {
         Err("Remote chat unavailable".into())
     }
+    fn local_chat_runtime(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _config: gitterm_core::harness::claude::ClaudeSessionConfig,
+        _start: crate::local_agent::Start,
+        _attach: Option<String>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        Err("Local agent chat unavailable".into())
+    }
     fn chat_history(
         &self,
         _remote: &RemoteAgentConfig,
@@ -187,6 +202,12 @@ pub struct AgentClient;
 #[derive(Debug, Clone)]
 pub struct PreviewSourceHost;
 
+impl PreviewSourceHost {
+    pub(crate) fn backend_local(agent: RemoteAgentConfig) -> RemoteAgentBackend {
+        <Self as SourceHost>::backend(agent.into())
+    }
+}
+
 impl SourceHost for PreviewSourceHost {
     type ClientConfig = RemoteAgentClientConfig;
     fn backend(config: Self::ClientConfig) -> RemoteAgentBackend {
@@ -287,6 +308,31 @@ impl RemoteClient for AgentClient {
             Some(id) => gitterm_core::harness::remote_chat::attach_remote(backend, config, id),
             None => gitterm_core::harness::remote_chat::spawn_remote(backend, config),
         })
+    }
+    fn local_chat_runtime(
+        &self,
+        remote: &RemoteAgentConfig,
+        config: gitterm_core::harness::claude::ClaudeSessionConfig,
+        start: crate::local_agent::Start,
+        attach: Option<String>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        let backend = PreviewSourceHost::backend_local(remote.clone());
+        let start = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+            &config,
+            start.workspace,
+            start.session_uid,
+            start.persist,
+            start.allowed_tools,
+        )?;
+        Ok(gitterm_core::harness::remote_chat::spawn_local(
+            backend, config, start, attach,
+        ))
     }
     fn chat_history(
         &self,

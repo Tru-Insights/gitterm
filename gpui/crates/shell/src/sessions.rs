@@ -1536,7 +1536,12 @@ impl crate::Shell {
             session_id: tab.chat_session_id.clone(),
             records: vec![],
         };
-        let remote = self.remote_chat_binding(workspace, cx)?;
+        let remote = if crate::local_agent::is_agent_tab(&tab) {
+            anyhow::ensure!(self.live_chat_enabled(cx), "Agent chats require Live");
+            Some(crate::local_agent::saved_binding().map_err(anyhow::Error::msg)?)
+        } else {
+            self.remote_chat_binding(workspace, cx)?
+        };
         let mut error = None;
         let view = cx.new(|cx| {
             match crate::chat::ChatPane::resume(

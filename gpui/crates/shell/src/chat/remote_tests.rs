@@ -49,6 +49,7 @@ impl RemoteChatTransport for Transport {
             agent_version: "fixture".into(),
             protocol_version: 1,
             capabilities: vec![
+                "local_host".into(),
                 if self.persistent {
                     "claude_chat_persistent"
                 } else {
@@ -107,6 +108,27 @@ impl crate::remote_client::RemoteClient for Client {
             Some(id) => remote_chat::attach_remote(Transport(self.0.clone()), config, id),
             None => remote_chat::spawn_remote(Transport(self.0.clone()), config),
         })
+    }
+    fn local_chat_runtime(
+        &self,
+        _: &RemoteAgentConfig,
+        config: ClaudeSessionConfig,
+        start: crate::local_agent::Start,
+        attach: Option<String>,
+    ) -> std::result::Result<(Session, channel::UnboundedReceiver<HarnessEvent>), String> {
+        let start = remote_chat::RemoteClaudeChatStart::from_local_config(
+            &config,
+            start.workspace,
+            start.session_uid,
+            start.persist,
+            start.allowed_tools,
+        )?;
+        Ok(remote_chat::spawn_local(
+            Transport(self.0.clone()),
+            config,
+            start,
+            attach,
+        ))
     }
     fn chat_history(
         &self,
@@ -243,12 +265,14 @@ impl Fixture {
         window: &mut Window,
         cx: &mut Context<ChatPane>,
     ) -> ChatPane {
+        let agent_local = crate::local_agent::is_agent_tab(&tab);
         let mut pane = ChatPane::resume(
             self.shutdown.clone(),
             self.preview.clone(),
             self.workspace.clone(),
             tab,
             Some(remote::Binding {
+                agent_local,
                 agent: self.agent.clone(),
                 client: Arc::new(Client(self.fake.clone())),
                 running_chats: Default::default(),
@@ -1008,6 +1032,7 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
                 Some("placeholder-session".into()),
             ),
             Some(remote::Binding {
+                agent_local: false,
                 agent: f.agent.clone(),
                 client: Arc::new(Client(f.fake.clone())),
                 running_chats: Default::default(),
@@ -1031,6 +1056,37 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
         receive_command(&mut stream, cx),
         serde_json::to_value(HarnessCommand::Shutdown).unwrap()
     );
+    drop(stream);
+    f.shutdown.drain().unwrap();
+}
+
+#[gpui::test]
+fn tru150_agent_local_restore_only_attaches_and_close_detaches(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let mut tab = resume::tab(
+        PathBuf::from(&f.workspace.dir).as_path(),
+        "placeholder-caller".into(),
+        Some("placeholder-session".into()),
+    );
+    tab.extra
+        .insert(crate::local_agent::TAB_FLAG.into(), true.into());
+    tab.extra.insert(
+        crate::local_agent::CHAT_ID.into(),
+        "saved-agent-handle".into(),
+    );
+    let (pane, cx) = cx.add_window_view(|window, cx| f.saved_pane(tab, window, cx));
+    let mut stream = call(&f, cx);
+    assert!(
+        matches!(&stream.open, ClaudeChatOpen::Chat { chat_id, .. } if chat_id == "saved-agent-handle")
+    );
+    assert!(pane.read_with(cx, |pane, _| pane.is_agent_local() && !pane.is_remote()));
+    opened(&stream, 0, false);
+    pane.update(cx, |pane, cx| pane.close(cx));
+    wait(cx, |_| match stream.commands.try_recv() {
+        Err(channel::error::TryRecvError::Disconnected) => true,
+        Err(_) => false,
+        Ok(command) => panic!("close sent a command instead of detaching: {command}"),
+    });
     drop(stream);
     f.shutdown.drain().unwrap();
 }

@@ -4151,6 +4151,8 @@ mod background_parity_tests {
         reads.remote.insert(
             remote.id.clone(),
             vec![gitterm_core::remote::client::RunningClaudeChat {
+                workspace: String::new(),
+                session_uid: String::new(),
                 chat_id: "example-agent-chat".into(),
                 claude_session_id: "example-chat".into(),
                 cwd: "/fixture/repo".into(),

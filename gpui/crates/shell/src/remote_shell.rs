@@ -1436,6 +1436,7 @@ impl Shell {
                 )
             })?;
         Ok(Some(crate::chat::remote::Binding {
+            agent_local: false,
             agent,
             client: self.remote.client.clone(),
             running_chats: self.remote.running_chats.clone(),

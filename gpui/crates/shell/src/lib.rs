@@ -66,6 +66,7 @@ pub use startup_failure::show_startup_failure;
 mod chrome_cache;
 #[cfg(test)]
 mod idle_redraw_tests;
+mod local_agent;
 #[cfg(test)]
 mod modal_input_tests;
 mod notifications;
@@ -1426,7 +1427,19 @@ impl Shell {
             return;
         };
         let remote = match self.remote_chat_binding(workspace, cx) {
-            Ok(remote) => remote,
+            Ok(remote) => remote.or_else(|| {
+                history
+                    .is_none()
+                    .then(|| {
+                        self.owner
+                            .read(cx)
+                            .iced_workspace(workspace)
+                            .and_then(|workspace| {
+                                local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
+                            })
+                    })
+                    .flatten()
+            }),
             Err(error) => {
                 self.owner.update(cx, |owner, cx| {
                     owner.error = Some(format!("Start remote chat: {error:#}"));

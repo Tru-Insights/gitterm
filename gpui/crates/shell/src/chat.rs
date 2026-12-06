@@ -1008,7 +1008,7 @@ impl ChatPane {
             return self.launch_acp(host, cx);
         }
         if self.remote.is_some() {
-            return self.launch_remote(None, cx);
+            return self.launch_remote(None, host, cx);
         }
         let launch = self
             .deferred_live
@@ -1216,7 +1216,7 @@ impl ChatPane {
     /// main thread, for the cards' "branch has moved" banner. Read-only git;
     /// nothing runs without cards. A failed read is logged, as Iced does.
     fn refresh_checkout_head(&mut self, cx: &mut Context<Self>) {
-        if self.remote.is_some() {
+        if self.is_remote() {
             return;
         }
         if self.cards.is_empty() {
@@ -1277,7 +1277,14 @@ impl ChatPane {
         &self.controller.config
     }
     pub(crate) fn is_remote(&self) -> bool {
-        self.remote.is_some()
+        self.remote
+            .as_ref()
+            .is_some_and(|binding| !binding.agent_local)
+    }
+    pub(crate) fn is_agent_local(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|binding| binding.agent_local)
     }
     pub(crate) fn cwd(&self) -> &std::path::Path {
         &self.saved.cwd
@@ -1320,6 +1327,10 @@ impl ChatPane {
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.is_agent_local() {
+            self.quit_runtime(cx);
+            return;
+        }
         if let Some(runtime) = &self.controller.runtime {
             runtime.close_turn_snapshots();
         }
@@ -1367,7 +1378,9 @@ impl ChatPane {
         }
     }
     pub(crate) fn shutdown_runtime(&mut self, cx: &gpui::App) {
-        crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
+        if !self.is_agent_local() {
+            crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
+        }
         self.enqueue_shutdown();
     }
     fn enqueue_shutdown(&mut self) {
@@ -2048,6 +2061,15 @@ impl Render for ChatPane {
             .size_full()
             .flex()
             .flex_col()
+            .children(self.is_agent_local().then(|| {
+                div().flex().justify_end().p_1().child(
+                    gpui_component::button::Button::new("stop-agent-chat")
+                        .label("Stop chat")
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            pane.stop_runtime(cx);
+                        })),
+                )
+            }))
             .child(div().flex_1().min_h_0().child(self.view.clone()))
             .children(self.resume_error.as_ref().map(|_| {
                 div()

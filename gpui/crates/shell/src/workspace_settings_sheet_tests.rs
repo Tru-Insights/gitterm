@@ -155,6 +155,7 @@ fn gear_opens_sheet_with_fixture_values_and_esc_closes(cx: &mut TestAppContext) 
     assert!(!model.guidelines_enabled);
     assert!(!model.guidelines_workspace);
     assert!(model.chrome);
+    assert!(!model.agent_chats);
     assert!(model.guidelines_repo.is_some());
     assert!(
         model.decisions.starts_with("other \u{00B7} "),
@@ -209,6 +210,7 @@ fn write_controls_change_nothing_and_show_their_notice(cx: &mut TestAppContext) 
         ),
         ("settings-guidelines-repo", "Guidelines for this repo"),
         ("settings-chrome", "Claude in Chrome"),
+        ("settings-agent-chats", "Run chats in the agent"),
         ("settings-decisions", "Decisions repo"),
     ];
     for (selector, label) in cases {
