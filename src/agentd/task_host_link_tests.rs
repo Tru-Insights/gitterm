@@ -194,11 +194,16 @@ for line in sys.stdin:
     // No HOME, global config or real executable lookup participates in the fixture.
     let token = agent_root.join("token");
     std::fs::write(&token, "fixture-own-token").unwrap();
+    // A remote-facing agent also listens on loopback at the same port.
+    // Exercise the exact address resolver used by SystemLink and server::serve.
+    let remote_bind = format!("100.64.0.1:{}", address.port()).parse().unwrap();
+    let local_address = task_host_link::local_address(remote_bind);
+    assert_eq!(local_address, address);
     let backend = RemoteAgentBackend::new(
         RemoteAgentClientConfig {
             remote_id: "fixture".into(),
             name: "loopback".into(),
-            endpoint: format!("http://{address}"),
+            endpoint: format!("http://{local_address}"),
             token_ref: format!("file:{}", token.display()),
         },
         gitterm_core::remote::token::resolve_token_ref,
@@ -444,4 +449,49 @@ for line in sys.stdin:
     link.completed.await.unwrap();
     server.abort();
     mcp.abort();
+}
+
+#[tokio::test]
+async fn wildcard_agent_bind_accepts_its_own_local_link() {
+    let root = tempfile::tempdir().unwrap();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let config = AgentServerConfig {
+        bind_addr: ([0, 0, 0, 0], port).into(),
+        auth_token: "fixture-remote-token".into(),
+        store_dir: root.path().into(),
+        agent_name: "wildcard-fixture".into(),
+        claude_chat_limits: Default::default(),
+        phone: None,
+    };
+    let server = tokio::spawn(async move {
+        serve(config).await.unwrap();
+    });
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "fixture".into(),
+            name: "fixture".into(),
+            endpoint: format!("http://127.0.0.1:{port}"),
+            token_ref: format!("file:{}", root.path().join("token").display()),
+        },
+        gitterm_core::remote::token::resolve_token_ref,
+        "fixture",
+    );
+    let hello = Hello {
+        task_mcp_url: "http://127.0.0.1:1/mcp".into(),
+        task_mcp_token: "fixture-task".into(),
+        browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
+        browser_mcp_token: "fixture-browser".into(),
+        app_pid: 42,
+        app_version: "fixture".into(),
+    };
+    let mut link = reconnect(&backend, &hello).await;
+    assert_eq!(next(&mut link).await, Event::ReplayDone);
+    link.commands.send(Command::Ready).unwrap();
+    drop(link.events);
+    drop(link.commands);
+    link.completed.await.unwrap();
+    server.abort();
+    let _ = server.await;
 }

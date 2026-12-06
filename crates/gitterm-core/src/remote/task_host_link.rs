@@ -6,6 +6,16 @@ use super::{
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
+/// The agent keeps its remote bind and adds this loopback listener for its app.
+/// Resolve it without ever forwarding the agent's own token to a remote address.
+pub fn local_address(bind: std::net::SocketAddr) -> std::net::SocketAddr {
+    if bind.ip().is_loopback() {
+        bind
+    } else {
+        ([127, 0, 0, 1], bind.port()).into()
+    }
+}
+
 #[derive(Clone)]
 pub struct Hello {
     pub task_mcp_url: String,

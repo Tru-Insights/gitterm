@@ -1334,11 +1334,12 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         Arc::new(own_token.clone()),
         config.bind_addr,
     );
-    let served = if config.bind_addr.ip().is_loopback() {
+    let served = if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
         remote.await
     } else {
-        // Keep the existing remote bind and add the same port on loopback.
-        let local_addr = SocketAddr::from(([127, 0, 0, 1], config.bind_addr.port()));
+        // A specific remote interface needs its own loopback listener; an
+        // unspecified bind above already accepts loopback on that port.
+        let local_addr = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
         let local = serve_address(service, expected_token, Arc::new(own_token), local_addr);
         tokio::select! { result = remote => result, result = local => result }
     };

@@ -158,10 +158,11 @@ pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, S
     };
     let addr: std::net::SocketAddr = addr
         .parse()
-        .map_err(|_| "Local agent bind_addr must be a loopback socket address")?;
-    if !addr.ip().is_loopback() || addr.port() == 0 {
-        return Err("Local agent link requires a nonzero loopback socket address".into());
+        .map_err(|_| "Local agent bind_addr must be a socket address")?;
+    if addr.port() == 0 {
+        return Err("Local agent link requires a nonzero port".into());
     }
+    let addr = gitterm_core::remote::task_host_link::local_address(addr);
     Ok(RemoteAgentConfig {
         id: "gitterm-v6-local-agent".into(),
         name: "This Mac's agent".into(),
@@ -262,7 +263,7 @@ pub(crate) fn new_binding(
 mod link_boundary_tests {
     use super::*;
     #[test]
-    fn tru150_only_loopback_config_may_resolve_agent_token() {
+    fn tru150_agent_token_only_targets_the_local_listener() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join(".config/gitterm-v6-agent");
         std::fs::create_dir_all(&root).unwrap();
@@ -270,18 +271,30 @@ mod link_boundary_tests {
             agent_under(home.path()).unwrap().endpoint,
             "http://127.0.0.1:8797"
         );
-        for addr in [
-            "0.0.0.0:8797",
-            "100.64.0.1:8797",
-            "example.org:8797",
-            "127.0.0.1:0",
-        ] {
+        for addr in ["example.org:8797", "127.0.0.1:0"] {
             std::fs::write(
                 root.join("config.json"),
                 serde_json::json!({"bind_addr": addr}).to_string(),
             )
             .unwrap();
             assert!(agent_under(home.path()).is_err(), "{addr}");
+        }
+        for bind in [
+            "100.64.0.1:8797",
+            "192.168.1.2:8797",
+            "0.0.0.0:8797",
+            "[::]:8797",
+        ] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({"bind_addr":bind}).to_string(),
+            )
+            .unwrap();
+            let agent = agent_under(home.path()).unwrap();
+            assert_eq!(agent.endpoint, "http://127.0.0.1:8797", "{bind}");
+            let gitterm_core::remote::config::RemoteAgentAuthConfig::Token { token_ref } =
+                agent.auth;
+            assert_eq!(token_ref, format!("file:{}", root.join("token").display()));
         }
         std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::1]:9000"}"#).unwrap();
         let agent = agent_under(home.path()).unwrap();
