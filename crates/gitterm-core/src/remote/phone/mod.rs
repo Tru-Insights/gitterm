@@ -13,6 +13,10 @@ pub type CommandFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>
 
 /// Host-owned chat discovery and transcript access. Only native chats belong here.
 pub trait PhoneHost: Send + Sync {
+    /// Host-owned directory; never supplied by transcript or device input.
+    fn recordings_dir(&self) -> Option<PathBuf> {
+        None
+    }
     /// Blocking discovery; the server runs this off the UI and async threads.
     fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String>;
     /// Hosts may add discovery metadata without changing the agent's response.

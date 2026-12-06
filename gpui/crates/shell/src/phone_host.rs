@@ -198,6 +198,7 @@ struct Workspaces {
 }
 #[derive(Default)]
 pub(crate) struct NativeHost {
+    recordings: Option<PathBuf>,
     chats: Mutex<HashMap<String, NativeChat>>,
     recent: Mutex<Vec<Value>>,
     workspaces: Mutex<Workspaces>,
@@ -312,6 +313,9 @@ impl NativeHost {
     }
 }
 impl PhoneHost for NativeHost {
+    fn recordings_dir(&self) -> Option<PathBuf> {
+        self.recordings.clone()
+    }
     fn listing(&self) -> Result<Value, String> {
         let (mut running, mut recent) = self.list_chats()?;
         let chats = self.chats.lock().map_err(|_| "phone chats poisoned")?;
@@ -488,7 +492,10 @@ impl Service {
             .cloned()
             .unwrap_or_else(|| "Phone access is off".into());
         let service = cx.new(|_| Self {
-            host: Arc::default(),
+            host: Arc::new(NativeHost {
+                recordings: Some(root.join("recordings")),
+                ..Default::default()
+            }),
             config: config.unwrap_or_default(),
             status,
             phones: None,
@@ -814,7 +821,18 @@ mod tests {
         host.publish(
             "fixture-chat",
             Some("Running fixture".into()),
-            &[prompt, tool_started, tool_completed, delegation],
+            &[prompt, tool_started, tool_completed, delegation,
+                AgentEvent::Harness(HarnessEvent::TextDelta("| Feature | Result |\n| - | - |\n| Tables | **Ready** |\n\nhttps://github.com/Tru-Insights/gitterm".into())),
+                AgentEvent::Harness(HarnessEvent::ItemStarted {
+                    id: "recording-1".into(),
+                    kind: gitterm_core::chat::types::ItemKind::ToolCall {
+                        name: "mcp__gitterm_browser__browser_record_stop".into(), input: json!({}),
+                    },
+                }),
+                AgentEvent::Harness(HarnessEvent::ItemCompleted {
+                    id: "recording-1".into(), output: r#"{"recording":{"id":"0123456789abcdef","label":"Fixture recording","duration_ms":2500,"path":"/untrusted/fixture.mp4"}}"#.into(), is_error: false,
+                }),
+            ],
             Default::default(),
             &[],
             false,

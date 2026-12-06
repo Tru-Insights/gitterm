@@ -1,5 +1,8 @@
 use crate::*;
-use hyper::{body::to_bytes, Body, Request};
+use hyper::{
+    body::{to_bytes, HttpBody},
+    Body, Request,
+};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls;
@@ -9,6 +12,14 @@ pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 type Stream = Box<dyn Io>;
 struct AbortOnDrop(tokio::task::AbortHandle);
+// Remove incomplete downloads on failure, timeout, or cancellation. Renaming a
+// completed file makes this cleanup a harmless NotFound.
+struct PartialRecording(std::path::PathBuf);
+impl Drop for PartialRecording {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -19,6 +30,7 @@ pub(crate) type Socket = tokio_tungstenite::WebSocketStream<Stream>;
 pub(crate) struct Transport {
     base: Url,
     token: String,
+    download_lock: Mutex<()>,
 }
 pub(crate) struct Catalog {
     pub entries: Vec<CatalogEntry>,
@@ -54,7 +66,11 @@ impl Transport {
         {
             return Err(MobileError::InvalidInput { message: "address must be an HTTP or HTTPS origin without credentials, path, query or fragment".into() });
         }
-        Ok(Self { base, token })
+        Ok(Self {
+            base,
+            token,
+            download_lock: Mutex::new(()),
+        })
     }
     pub fn url(&self, path: &str) -> Result<Url> {
         self.base
@@ -155,6 +171,110 @@ impl Transport {
         })
         .await
         .map_err(|_| connection("request timed out"))?
+    }
+    pub async fn download_recording(&self, id: &str) -> Result<String> {
+        let cache = dirs::cache_dir().ok_or_else(|| MobileError::Storage {
+            message: "app caches directory unavailable".into(),
+        })?;
+        self.download_recording_to(id, &cache).await
+    }
+    async fn download_recording_to(&self, id: &str, cache: &std::path::Path) -> Result<String> {
+        use tokio::io::AsyncWriteExt;
+        if !gitterm_core::chat::transcript_model::recording::valid_id(id) {
+            return Err(MobileError::InvalidInput {
+                message: "invalid recording id".into(),
+            });
+        }
+        // Recordings are immutable. Isolate cached bytes by origin AND credential,
+        // so repairing with another host/device never exposes an earlier session.
+        let digest = ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("{}\n{}", self.base, self.token).as_bytes(),
+        );
+        let namespace: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let dir = cache.join("gitterm-recordings").join(namespace);
+        let path = dir.join(format!("{id}.mp4"));
+        let _lock = self.download_lock.lock().await;
+        let storage = |e: std::io::Error| MobileError::Storage {
+            message: format!("{}: {e}", path.display()),
+        };
+        match tokio::fs::metadata(&path).await {
+            Ok(m) if m.is_file() && m.len() > 0 => return Ok(path.to_string_lossy().into_owned()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage(e)),
+        }
+        tokio::fs::create_dir_all(&dir).await.map_err(storage)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let partial = dir.join(format!(
+            "{id}.{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _cleanup = PartialRecording(partial.clone());
+        tokio::time::timeout(Duration::from_secs(180), async {
+            let (mut sender, connection_task) =
+                hyper::client::conn::handshake(self.stream().await?)
+                    .await
+                    .map_err(connection)?;
+            let task = tokio::spawn(async move {
+                let _ = connection_task.await;
+            });
+            let _connection = AbortOnDrop(task.abort_handle());
+            let url = self.url(&format!("api/recordings/{id}"))?;
+            let mut auth = hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.token))
+                .map_err(|_| MobileError::InvalidInput {
+                    message: "invalid token".into(),
+                })?;
+            auth.set_sensitive(true);
+            let request = Request::builder()
+                .method("GET")
+                .uri(&url[url::Position::BeforePath..])
+                .header(
+                    "host",
+                    &url[url::Position::BeforeHost..url::Position::AfterPort],
+                )
+                .header("authorization", auth)
+                .body(Body::empty())
+                .map_err(|_| protocol("invalid recording request"))?;
+            let response = sender.send_request(request).await.map_err(connection)?;
+            if response.status() != hyper::StatusCode::OK {
+                return Err(MobileError::Server {
+                    status: response.status().as_u16(),
+                    message: "recording download failed".into(),
+                });
+            }
+            if response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                != Some("video/mp4")
+            {
+                return Err(protocol("recording response is not video/mp4"));
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+                .await
+                .map_err(storage)?;
+            let mut body = response.into_body();
+            let mut size = 0u64;
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.map_err(connection)?;
+                size += chunk.len() as u64;
+                file.write_all(&chunk).await.map_err(storage)?;
+            }
+            if size == 0 {
+                return Err(protocol("empty recording"));
+            }
+            file.flush().await.map_err(storage)?;
+            drop(file);
+            tokio::fs::rename(&partial, &path).await.map_err(storage)?;
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .await
+        .map_err(|_| connection("recording download timed out"))?
     }
     pub async fn catalog(&self) -> Result<Catalog> {
         let value = self.request("GET", "api/chats", None).await?;
@@ -285,5 +405,87 @@ impl Transport {
             if value["chat_id"] != id { return Err(protocol("server opened a different chat")); }
             Ok((socket, value))
         }).await.map_err(|_| connection("socket timed out"))?
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use warp::Filter;
+
+    #[tokio::test]
+    async fn downloads_authenticated_recordings_atomically_and_reuses_only_own_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let route = warp::path!("api" / "recordings" / String)
+            .and(warp::header::<String>("authorization"))
+            .map(move |id: String, auth: String| {
+                count.fetch_add(1, Ordering::Relaxed);
+                assert!(auth == "Bearer phone-a" || auth == "Bearer phone-b");
+                let (status, mime, body) = match id.as_str() {
+                    "0123456789abcdef" => (200, "video/mp4", "movie bytes"),
+                    "1111111111111111" => (200, "text/html", "invalid"),
+                    "2222222222222222" => (200, "video/mp4", ""),
+                    _ => (404, "application/json", "{}"),
+                };
+                hyper::Response::builder()
+                    .status(status)
+                    .header("content-type", mime)
+                    .body(body)
+                    .unwrap()
+            });
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (address, server) =
+            warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+                let _ = stopped.await;
+            });
+        let task = tokio::spawn(server);
+        let origin = format!("http://{address}");
+        let a = Transport::new(&origin, "phone-a".into()).unwrap();
+        let first = a
+            .download_recording_to("0123456789abcdef", cache.path())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&first).await.unwrap(), b"movie bytes");
+        assert_eq!(
+            a.download_recording_to("0123456789abcdef", cache.path())
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        let b = Transport::new(&origin, "phone-b".into()).unwrap();
+        let other = b
+            .download_recording_to("0123456789abcdef", cache.path())
+            .await
+            .unwrap();
+        assert_ne!(first, other);
+        for id in [
+            "1111111111111111",
+            "2222222222222222",
+            "ffffffffffffffff",
+            "../etc/passwd",
+        ] {
+            assert!(a.download_recording_to(id, cache.path()).await.is_err());
+        }
+        let files: Vec<_> = std::fs::read_dir(std::path::Path::new(&first).parent().unwrap())
+            .unwrap()
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "failed downloads must not leave complete or partial files"
+        );
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        // Cached playback remains available when the server is offline.
+        assert_eq!(
+            a.download_recording_to("0123456789abcdef", cache.path())
+                .await
+                .unwrap(),
+            first
+        );
     }
 }

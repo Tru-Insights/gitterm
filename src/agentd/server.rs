@@ -1236,7 +1236,10 @@ fn start_phone_server(
     let state = PhoneState::new(
         agent_name.to_string(),
         phones.clone(),
-        Arc::new(super::phone_http::AgentPhoneHost(claude_chats.clone())),
+        Arc::new(super::phone_http::AgentPhoneHost(
+            claude_chats.clone(),
+            config.store_dir.join("recordings"),
+        )),
     )?;
     let sender = config
         .apns

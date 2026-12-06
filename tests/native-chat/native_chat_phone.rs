@@ -117,7 +117,7 @@ async fn native_chat_phone_payload_reconnect_and_command_goldens() {
         json!({"type":"answer","request_id":"gone","decision":{"kind":"allow"}}),
         json!({"text":"missing type"}),
     ];
-    let host = super::tests::TestHost(chats.clone());
+    let host = super::tests::TestHost(chats.clone(), dir.path().into());
     let mut results = Vec::new();
     for input in commands {
         let result = act(

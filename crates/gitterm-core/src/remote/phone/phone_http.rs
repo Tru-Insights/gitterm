@@ -387,6 +387,13 @@ pub fn routes(
         .and(remote)
         .and(with_state.clone())
         .and_then(handle_history);
+    let recording = warp::get()
+        .and(warp::path!("api" / "recordings" / String))
+        .and(warp::header::optional::<String>("range"))
+        .and(auth)
+        .and(remote)
+        .and(with_state.clone())
+        .and_then(handle_recording);
     let push = warp::post()
         .and(warp::path!("api" / "devices" / "push"))
         .and(warp::body::content_length_limit(MAX_PAIR_BODY_BYTES))
@@ -433,6 +440,8 @@ pub fn routes(
         .or(chats)
         .unify()
         .or(history)
+        .unify()
+        .or(recording)
         .unify()
         .or(push)
         .unify()
@@ -748,6 +757,109 @@ fn valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A single byte range, including open-ended and suffix ranges. Invalid or
+/// multipart ranges are refused rather than sending an ambiguous partial file.
+fn recording_range(range: &str, len: u64) -> Option<(u64, u64)> {
+    let (start, end) = range.strip_prefix("bytes=")?.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        return (suffix > 0).then(|| (len.saturating_sub(suffix), len - 1));
+    }
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = if end.is_empty() {
+        len - 1
+    } else {
+        end.parse().ok()?
+    };
+    (start < len && start <= end).then(|| (start, end.min(len - 1)))
+}
+async fn handle_recording(
+    id: String,
+    range: Option<String>,
+    authorization: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    if let Err(err) = state.authorize(authorization.as_deref(), client_ip(remote)) {
+        return Ok(err.into_response());
+    }
+    if !crate::chat::transcript_model::recording::valid_id(&id) {
+        return Ok(ApiError::BadRequest("invalid recording id".into()).into_response());
+    }
+    let Some(dir) = state.host.recordings_dir() else {
+        return Ok(ApiError::NotFound("recording not found".into()).into_response());
+    };
+    let result = async {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let root = tokio::fs::canonicalize(&dir).await?;
+        let path = tokio::fs::canonicalize(dir.join(format!("{id}.mp4"))).await?;
+        if path.parent() != Some(root.as_path()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "recording outside host directory",
+            ));
+        }
+        let mut file = tokio::fs::File::open(path).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let len = metadata.len();
+        let selected = range.as_deref().map(|range| recording_range(range, len));
+        if selected == Some(None) {
+            return Ok(Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::empty())
+                .unwrap());
+        }
+        let (start, count) = selected
+            .flatten()
+            .map_or((0, len), |(start, end)| (start, end - start + 1));
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let stream = futures_util::stream::try_unfold(file.take(count), |mut reader| async move {
+            let mut buffer = vec![0; 64 * 1024];
+            let n = reader.read(&mut buffer).await?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            buffer.truncate(n);
+            Ok(Some((buffer, reader)))
+        });
+        let mut response = Response::builder()
+            .status(if range.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            })
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CONTENT_LENGTH, count)
+            .header(header::ACCEPT_RANGES, "bytes");
+        if range.is_some() {
+            response = response.header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{}/{len}", start + count - 1),
+            );
+        }
+        Ok(response.body(Body::wrap_stream(stream)).unwrap())
+    }
+    .await;
+    Ok(secure(match result {
+        Ok(response) => response,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ApiError::NotFound("recording not found".into()).into_response()
+        }
+        Err(err) => {
+            eprintln!("[phone] read recording {id}: {err}");
+            ApiError::Internal("could not read recording".into()).into_response()
+        }
+    }))
 }
 
 async fn handle_history(
@@ -1340,8 +1452,11 @@ mod tests {
     }
 
     use super::super::claude_chats::ClaudeChatRegistry;
-    pub(super) struct TestHost(pub(super) Arc<ClaudeChatRegistry>);
+    pub(super) struct TestHost(pub(super) Arc<ClaudeChatRegistry>, pub(super) PathBuf);
     impl super::super::PhoneHost for TestHost {
+        fn recordings_dir(&self) -> Option<PathBuf> {
+            Some(self.1.join("recordings"))
+        }
         fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
             Ok(chats_listing(self.0.list()))
         }
@@ -1416,7 +1531,7 @@ mod tests {
         let state = PhoneState::new(
             "test-agent".into(),
             phones.clone(),
-            Arc::new(TestHost(chats.clone())),
+            Arc::new(TestHost(chats.clone(), dir.path().into())),
         )
         .unwrap();
         Fixture {
@@ -1792,6 +1907,79 @@ mod tests {
             assert_eq!(response.status(), 200);
             assert_eq!(response.body().as_ref(), expected.to_string().as_bytes());
         });
+    }
+
+    #[tokio::test]
+    async fn recording_auth_validation_and_byte_ranges() {
+        let fx = fixture();
+        let dir = fx._dir.path().join("recordings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0123456789abcdef.mp4"), b"0123456789").unwrap();
+        let routes = routes(fx.state.clone());
+        let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+        let request = |id: &str| warp::test::request().path(&format!("/api/recordings/{id}"));
+        assert_eq!(
+            request("0123456789abcdef").reply(&routes).await.status(),
+            401
+        );
+        for id in ["0123456789ABCDEF", "short", "..%2Fetc%2Fpasswd"] {
+            assert_eq!(
+                request(id)
+                    .header("authorization", format!("Bearer {token}"))
+                    .reply(&routes)
+                    .await
+                    .status(),
+                400
+            );
+        }
+        assert_eq!(
+            request("ffffffffffffffff")
+                .header("authorization", format!("Bearer {token}"))
+                .reply(&routes)
+                .await
+                .status(),
+            404
+        );
+        for (range, expected, content_range) in [
+            ("bytes=2-5", "2345", "bytes 2-5/10"),
+            ("bytes=7-", "789", "bytes 7-9/10"),
+            ("bytes=-3", "789", "bytes 7-9/10"),
+            ("bytes=7-99", "789", "bytes 7-9/10"),
+        ] {
+            let response = request("0123456789abcdef")
+                .header("authorization", format!("Bearer {token}"))
+                .header("range", range)
+                .reply(&routes)
+                .await;
+            assert_eq!(response.status(), 206);
+            assert_eq!(response.headers()["content-type"], "video/mp4");
+            assert_eq!(response.headers()["content-range"], content_range);
+            assert_eq!(response.body(), expected);
+        }
+        for range in [
+            "bytes=10-",
+            "bytes=4-2",
+            "bytes=-0",
+            "bytes=0-1,3-4",
+            "invalid",
+        ] {
+            let response = request("0123456789abcdef")
+                .header("authorization", format!("Bearer {token}"))
+                .header("range", range)
+                .reply(&routes)
+                .await;
+            assert_eq!(response.status(), 416);
+            assert_eq!(response.headers()["content-range"], "bytes */10");
+        }
+        for scope in [PhoneScope::View, PhoneScope::Act, PhoneScope::Full] {
+            let (token, _) = paired_token(&fx.phones, scope);
+            let response = request("0123456789abcdef")
+                .header("authorization", format!("Bearer {token}"))
+                .reply(&routes)
+                .await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.body(), "0123456789");
+        }
     }
 
     #[test]

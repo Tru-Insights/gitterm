@@ -238,6 +238,15 @@ impl Projection {
                     } else {
                         row.body.clone()
                     },
+                    blocks: if tool.is_some() {
+                        vec![]
+                    } else {
+                        gitterm_core::chat::transcript_model::display::message_blocks(&row.body)
+                            .into_iter()
+                            .map(Into::into)
+                            .collect()
+                    },
+                    recording: row.recording.clone().map(Into::into),
                     title,
                     detail: detail.or_else(|| row.tooltip.clone()),
                     // GPUI shows thinking open (italic text); only tool work folds.
@@ -670,7 +679,7 @@ mod tests {
         let mut projection = Projection::default();
         projection.history(&history).unwrap();
         let rows = projection.snapshot().rows;
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].kind, RowKind::User);
         assert_eq!(rows[0].side, RowSide::Incoming);
         assert_eq!(rows[0].markdown, "Please inspect the fixture\\.");
@@ -686,6 +695,16 @@ mod tests {
             .is_some_and(|detail| detail.contains("pwd") && detail.contains("/fixture/product")));
         assert_eq!(rows[2].side, RowSide::Incoming);
         assert_eq!(rows[2].sender.as_deref(), Some("Worker · Inspect fixture"));
+        assert!(
+            matches!(&rows[3].blocks[0], MessageBlock::Table { header, rows } if header.len() == 2 && rows.len() == 1)
+        );
+        assert!(
+            matches!(&rows[3].blocks[1], MessageBlock::Paragraph { spans } if spans[0].link.as_deref() == Some("https://github.com/Tru-Insights/gitterm"))
+        );
+        let recording = rows[4].recording.as_ref().expect("recording row");
+        assert_eq!(recording.id, "0123456789abcdef");
+        assert_eq!(recording.label, "Fixture recording");
+        assert_eq!(recording.duration_ms, 2500);
     }
 
     #[test]

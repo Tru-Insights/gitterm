@@ -5,7 +5,8 @@ its default (empty) features: no desktop runtime, process host, git or UI toolki
 HTTP and WebSocket use the existing Hyper/Tungstenite clients with verified
 rustls/ring TLS and the platform certificate store. Tokens are sent in the HTTP
 Authorization header or first WebSocket hello, never URLs or logs. The bridge
-has no persistence; the native app owns secure token storage.
+keeps only downloaded immutable recordings in the app caches directory; the native
+app owns secure token storage.
 
 ## Swift API
 
@@ -28,6 +29,11 @@ Swift async throws. `Client(address:token:)` is a throwing constructor.
 - `Client.openChat(id:listener:) -> ChatHandle`: opens a running socket or reads
   a stopped session via `GET /api/history`. The listener receives complete
   `ChatSnapshot(rows, prompt, state, canReply)` values, starting with history.
+- `Client.downloadRecording(id:)` and `ChatHandle.downloadRecording(id:)` return a
+  local MP4 path, downloading through the authenticated phone route. Complete
+  files are reused within an origin-and-credential cache namespace; partial
+  downloads are removed on errors, cancellation and timeouts. Storage failures
+  surface as `MobileError.Storage`.
 - `ChatHandle.send(text:)`, `answer(requestId:decision:)`, `close()`.
   Decisions are `allow`, `deny`, `choose(String)`. A structured question request
   is presented one question at a time, using core's `QuestionSequence`; each
@@ -46,7 +52,8 @@ The listener must not retain its handle strongly (that would create a cycle).
 `close()` is idempotent; a callback already executing may finish. On disconnect,
 `canReply` becomes false. Reconnect uses the last applied `after_seq`, skips
 already applied standing frames, and replaces history on a server-reported gap.
-Network actions have a 20-second timeout and are never retried automatically.
+Network actions have a 20-second timeout (recording downloads: 180 seconds) and
+are never retried automatically.
 Socket failures retry with bounded backoff; protocol errors stop with a notice.
 Every Swift error variant carries the readable Rust Display message (including
 HTTP status), using UniFFI flat-error lowering.
@@ -76,6 +83,13 @@ subagents) and notices are `Agent`. `sender` is absent for owner prompts and
 agent output, `GitTerm delivery` for delivery cards, and a core-derived worker
 or delegation label otherwise. Core's relayed owner prompt type carries no
 agent identity; the bridge does not infer one from prompt text.
+
+`blocks` carries core-parsed GFM paragraphs, headings, nested lists, quotes, code,
+tables and rules. Spans carry bold/italic/code/strike flags and HTTP(S)-only links,
+including bare URLs. Images use the desktop link-text policy. `markdown` remains
+for compatibility. `recording` carries strictly validated ID, label and duration
+from browser recording results; transcript paths are discarded. Swift draws
+these values without parsing Markdown or detecting tool results.
 
 `id` is the core row ID (stable during live append; history replacement can
 reassign IDs). `markdown` is the non-tool row body, `title` its optional title,
