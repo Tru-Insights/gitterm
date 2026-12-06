@@ -1,6 +1,8 @@
 //! H5b B4: the GPUI task host on temp preview roots, with a sentinel Iced
 //! root that is protected, read-only and snapshotted.
-use crate::task_host::{HostConfig, HostLock, Ingress, Reseed, TaskHostOwner, owns_in_flight_work};
+use crate::task_host::{
+    HostConfig, HostLock, Ingress, IngressPoll, Reseed, TaskHostOwner, owns_in_flight_work,
+};
 use gitterm_core::{
     preview::{Preview, ProtectedRoots},
     task_commands::{TaskLaunchOrigin, runtime::command_channel},
@@ -19,6 +21,21 @@ use std::{
 };
 
 const LOCK_CHILD_ENV: &str = "GITTERM_B4_LOCK_CHILD_ROOT";
+
+#[test]
+fn ingress_poll_backs_off_while_idle_and_resets_on_activity() {
+    let mut poll = IngressPoll::default();
+    let delays = (0..7).map(|_| poll.empty_poll(false)).collect::<Vec<_>>();
+    assert_eq!(
+        delays,
+        [10, 20, 40, 80, 160, 250, 250].map(Duration::from_millis)
+    );
+
+    poll.activity();
+    assert_eq!(poll.empty_poll(false), Duration::from_millis(10));
+    assert_eq!(poll.empty_poll(true), Duration::from_millis(10));
+    assert_eq!(poll.empty_poll(false), Duration::from_millis(10));
+}
 
 struct Fixture {
     _dir: tempfile::TempDir,

@@ -118,6 +118,7 @@ impl TaskHostOwner {
                         break;
                     };
                     let mut ready = false;
+                    let mut poll = IngressPoll::default();
                     let mut deadline =
                         std::pin::pin!(cx.background_executor().timer(Duration::from_secs(15)));
                     loop {
@@ -126,12 +127,21 @@ impl TaskHostOwner {
                         let receive = async {
                             loop {
                                 match events.try_recv() {
-                                    Ok(event) => return Some(event),
+                                    Ok(event) => {
+                                        poll.activity();
+                                        return Some(event);
+                                    }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                         return None;
                                     }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        cx.background_executor().timer(INGRESS_POLL).await;
+                                        let delivery_in_flight = owner
+                                            .update(cx, |owner, _| {
+                                                !owner.host.pending_agent_deliveries().is_empty()
+                                            })
+                                            .unwrap_or(false);
+                                        let delay = poll.empty_poll(!ready || delivery_in_flight);
+                                        cx.background_executor().timer(delay).await;
                                     }
                                 }
                             }

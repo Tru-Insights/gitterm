@@ -137,7 +137,37 @@ const RESEED_POLL: Duration = Duration::from_secs(2);
 const SERVER_DRAIN: Duration = Duration::from_millis(500);
 // Keep GPUI wakers out of channels shared with Tokio. Foreground ingress is
 // polled so sending or dropping a server-side handle cannot own a UI task.
-const INGRESS_POLL: Duration = Duration::from_millis(10);
+const INGRESS_POLL_MIN: Duration = Duration::from_millis(10);
+const INGRESS_POLL_MAX: Duration = Duration::from_millis(250);
+const INGRESS_ACTIVITY_WINDOW: Duration = Duration::from_secs(1);
+#[derive(Default)]
+pub(crate) struct IngressPoll {
+    next: Option<Duration>,
+    last_activity: Option<std::time::Instant>,
+}
+impl IngressPoll {
+    pub(crate) fn activity(&mut self) {
+        self.next = Some(INGRESS_POLL_MIN);
+        self.last_activity = Some(std::time::Instant::now());
+    }
+
+    /// Return the next delay, doubling after empty polls. Known agent work
+    /// stays at the minimum; unknown browser ingress backs off while idle.
+    pub(crate) fn empty_poll(&mut self, keep_fast: bool) -> Duration {
+        let now = std::time::Instant::now();
+        if keep_fast
+            || self
+                .last_activity
+                .is_some_and(|activity| now.duration_since(activity) < INGRESS_ACTIVITY_WINDOW)
+        {
+            self.next = Some(INGRESS_POLL_MIN);
+            return INGRESS_POLL_MIN;
+        }
+        let delay = self.next.unwrap_or(INGRESS_POLL_MIN);
+        self.next = Some((delay * 2).min(INGRESS_POLL_MAX));
+        delay
+    }
+}
 /// Bounds quit: a stopped fixture run kills its Codex process tree and
 /// reaps it; this only waits for that.
 const RUN_STOP: Duration = Duration::from_secs(3);
@@ -710,16 +740,18 @@ impl TaskHostOwner {
                 }));
             }
             let browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let mut poll = IngressPoll::default();
                 loop {
                     match browser_requests.try_recv() {
                         Ok((uid, expected, reply)) => {
+                            poll.activity();
                             let result = owner
                                 .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
                                 .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
                             let _ = reply.send(result);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            cx.background_executor().timer(INGRESS_POLL).await;
+                            cx.background_executor().timer(poll.empty_poll(false)).await;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     }
