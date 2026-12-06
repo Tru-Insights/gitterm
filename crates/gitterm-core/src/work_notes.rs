@@ -193,9 +193,10 @@ impl WorkNotes {
                 .is_none_or(|at| now.saturating_duration_since(at) >= PUSH_RETRY)
     }
 
+    // Not gated on `seen`: files left over the size limit stay untracked
+    // for good, and `sync_idle` itself skips when tracked files changed.
     fn sync_due(&self, now: Instant) -> bool {
         !self.unpushed
-            && self.seen.is_none()
             && self
                 .sync_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= PUSH_RETRY)
@@ -746,11 +747,14 @@ fn push(root: &Path) -> Result<(), String> {
                 let conflict = error.contains("CONFLICT")
                     || error.contains("could not apply")
                     || error.contains("Resolve all conflicts");
-                let aborted = git_output(root, &["rebase", "--abort"]);
-                if let Err(abort_error) = aborted {
-                    return Err(format!(
-                        "rebase failed ({error}); abort failed ({abort_error})"
-                    ));
+                // A rebase that refused to start (e.g. an untracked file in
+                // the way) leaves nothing to abort.
+                if operation_in_progress(root)?.is_some() {
+                    if let Err(abort_error) = git_output(root, &["rebase", "--abort"]) {
+                        return Err(format!(
+                            "rebase failed ({error}); abort failed ({abort_error})"
+                        ));
+                    }
                 }
                 if conflict {
                     return Err("notes conflict with another machine; resolve in ~/Work".into());
@@ -776,7 +780,11 @@ fn sync_idle(root: &Path) -> Result<(), String> {
     if let Some(operation) = operation_in_progress(root)? {
         return Err(format!("a {operation} is in progress"));
     }
-    if !porcelain(root)?.is_empty() {
+    // Untracked files (e.g. ones over the size limit) do not block a
+    // fast-forward; `merge --ff-only` refuses by itself if one would be
+    // overwritten.
+    let tracked = git_output(root, &["status", "--porcelain=v1", "--untracked-files=no"])?;
+    if !tracked.trim().is_empty() {
         return Ok(());
     }
     let Some(upstream) = upstream_ref(root)? else {
@@ -1242,6 +1250,31 @@ mod tests {
             git_out(&b, &["show", "HEAD:new-notes.md"]).trim(),
             "remote notes"
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn idle_sync_fast_forwards_past_untracked_files_left_over_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (remote, a, b) = two_clones(temp.path());
+        std::fs::write(a.join("new-notes.md"), "remote notes\n").unwrap();
+        git_ok(&a, &["add", "-A"]);
+        git_ok(&a, &["commit", "-q", "-m", "notes: remote"]);
+        git_ok(&a, &["push", "-q", "origin", "HEAD"]);
+        let expected = git_out(&remote, &["rev-parse", "refs/heads/main"]);
+        // Like ~/Work: a large screenshot stays untracked after every commit.
+        std::fs::write(b.join("big-shot.png"), b"png").unwrap();
+        let now = Instant::now();
+        let mut scheduler = WorkNotes::new(b.clone(), true);
+        assert_eq!(scheduler.next_job(now), Some(Job::Probe));
+        scheduler.finish(JobResult::Probe(Ok(())), now);
+        scheduler.seen = status(&b).unwrap();
+        assert!(scheduler.seen.is_some());
+        assert_eq!(scheduler.next_job(now + PUSH_RETRY), Some(Job::Sync));
+        let result = run(&b, Job::Sync, Some(&writer(&b)));
+        scheduler.finish(result, now + PUSH_RETRY);
+        assert_eq!(git_out(&b, &["rev-parse", "HEAD"]).trim(), expected.trim());
+        assert!(b.join("big-shot.png").exists());
     }
 }
 
