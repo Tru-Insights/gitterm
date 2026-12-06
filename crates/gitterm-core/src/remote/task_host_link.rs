@@ -1,0 +1,262 @@
+//! The local app's round-2 task-host stream, shared by desktop and loopback tests.
+use super::{
+    client::{RemoteAgentBackend, RemoteAgentClientError},
+    protocol::v6 as wire,
+};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub struct Hello {
+    pub task_mcp_url: String,
+    pub task_mcp_token: String,
+    pub browser_mcp_url: String,
+    pub browser_mcp_token: String,
+    pub app_pid: u32,
+    pub app_version: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deliver {
+    pub id: String,
+    pub session_uid: String,
+    pub prompt: String,
+}
+/// Round-2 app-to-agent messages. Hello is supplied to `connect`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Ready,
+    Ack { session_uid: String },
+    Reject { session_uid: String, reason: String },
+    Deliver(Deliver),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    ReplayDone,
+    Registered {
+        session_uid: String,
+        agent_chat_id: String,
+        claude_session_id: Option<String>,
+        workspace: String,
+        cwd: PathBuf,
+    },
+    Unregistered {
+        session_uid: String,
+    },
+    State {
+        session_uid: String,
+        busy: bool,
+        turn_ended: bool,
+        rate_limit_json: Option<String>,
+    },
+    DeliveryResult {
+        id: String,
+        status: String,
+        detail: String,
+    },
+}
+
+/// The pump belongs to the caller's runtime until either public half closes.
+pub struct Connection {
+    pub commands: mpsc::UnboundedSender<Command>,
+    pub events: mpsc::UnboundedReceiver<Event>,
+    pub completed: tokio::task::JoinHandle<()>,
+}
+
+pub async fn connect(
+    backend: &RemoteAgentBackend,
+    hello: Hello,
+) -> Result<Connection, RemoteAgentClientError> {
+    // Validate before credential resolution or forwarding the app's MCP tokens.
+    let endpoint = url::Url::parse(&backend.config().endpoint)
+        .map_err(|_| RemoteAgentClientError::new("invalid local agent endpoint"))?;
+    let local = endpoint
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
+    if endpoint.scheme() != "http"
+        || !local
+        || endpoint
+            .port_or_known_default()
+            .is_none_or(|port| port == 0)
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.path() != "/"
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(RemoteAgentClientError::new(
+            "task-host link requires a loopback HTTP socket",
+        ));
+    }
+    let handshake = backend.handshake().await?;
+    if handshake.protocol_version != super::client::PROTOCOL_VERSION
+        || !handshake.capabilities.iter().any(|cap| cap == "local_host")
+    {
+        return Err(RemoteAgentClientError::new(
+            "local agent does not support task hosting",
+        ));
+    }
+    let (outbound, input) = mpsc::unbounded_channel();
+    outbound
+        .send(wire::TaskHostRequest {
+            message: Some(wire::task_host_request::Message::Hello(
+                wire::TaskHostHello {
+                    task_mcp_url: hello.task_mcp_url,
+                    task_mcp_token: hello.task_mcp_token,
+                    browser_mcp_url: hello.browser_mcp_url,
+                    browser_mcp_token: hello.browser_mcp_token,
+                    app_pid: hello.app_pid,
+                    app_version: hello.app_version,
+                },
+            )),
+        })
+        .expect("new stream");
+    let mut stream = backend.task_host_link(input).await?;
+    let (commands, mut command_rx) = mpsc::unbounded_channel();
+    let (events, event_rx) = mpsc::unbounded_channel();
+    let completed = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = events.closed() => break,
+                command = command_rx.recv() => {
+                    let Some(command) = command else { break; };
+                    if outbound.send(encode(command)).is_err() { break; }
+                }
+                event = stream.message() => {
+                    match event {
+                        Ok(Some(event)) => {
+                            let Some(event) = decode(event) else { break; };
+                            if events.send(event).is_err() { break; }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        // Dropping the input stream and command receiver fences the app and
+        // unregisters its endpoints, even when no messages are in flight.
+    });
+    Ok(Connection {
+        commands,
+        events: event_rx,
+        completed,
+    })
+}
+fn encode(command: Command) -> wire::TaskHostRequest {
+    use wire::task_host_request::Message;
+    let message = match command {
+        Command::Ready => Message::Ready(wire::TaskHostReady {}),
+        Command::Ack { session_uid } => Message::Ack(wire::TaskHostAck { session_uid }),
+        Command::Reject {
+            session_uid,
+            reason,
+        } => Message::Reject(wire::TaskHostReject {
+            session_uid,
+            reason,
+        }),
+        Command::Deliver(d) => Message::Deliver(wire::TaskHostDeliver {
+            id: d.id,
+            session_uid: d.session_uid,
+            prompt: d.prompt,
+        }),
+    };
+    wire::TaskHostRequest {
+        message: Some(message),
+    }
+}
+fn decode(event: wire::TaskHostEvent) -> Option<Event> {
+    use wire::task_host_event::Message;
+    Some(match event.message? {
+        Message::ReplayDone(_) => Event::ReplayDone,
+        Message::ChatRegistered(r) => Event::Registered {
+            session_uid: r.session_uid,
+            agent_chat_id: r.agent_chat_id,
+            claude_session_id: r.claude_session_id,
+            workspace: r.workspace,
+            cwd: r.cwd.into(),
+        },
+        Message::ChatUnregistered(r) => Event::Unregistered {
+            session_uid: r.session_uid,
+        },
+        Message::ChatState(s) => Event::State {
+            session_uid: s.session_uid,
+            busy: s.busy,
+            turn_ended: s.turn_ended,
+            rate_limit_json: s.rate_limit_json,
+        },
+        Message::DeliveryResult(r) => Event::DeliveryResult {
+            id: r.id,
+            status: r.status,
+            detail: r.detail,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn task_host_link_validates_endpoint_before_resolving_credentials() {
+        fn credentials(_: &str) -> Result<String, RemoteAgentClientError> {
+            panic!("invalid endpoint resolved credentials");
+        }
+        for endpoint in [
+            "http://0.0.0.0:8797",
+            "http://example.org:8797",
+            "http://127.0.0.1:0",
+            "https://127.0.0.1:8797",
+            "http://127.0.0.1:8797/other",
+        ] {
+            let backend = RemoteAgentBackend::new(
+                super::super::client::RemoteAgentClientConfig {
+                    remote_id: "fixture".into(),
+                    name: "fixture".into(),
+                    endpoint: endpoint.into(),
+                    token_ref: "unused".into(),
+                },
+                credentials,
+                "fixture",
+            );
+            assert!(
+                connect(
+                    &backend,
+                    Hello {
+                        task_mcp_url: String::new(),
+                        task_mcp_token: String::new(),
+                        browser_mcp_url: String::new(),
+                        browser_mcp_token: String::new(),
+                        app_pid: 1,
+                        app_version: "fixture".into()
+                    }
+                )
+                .await
+                .is_err(),
+                "{endpoint}"
+            );
+        }
+    }
+    #[test]
+    fn task_host_rate_limit_json_is_not_reinterpreted() {
+        let json = r#"{"observed_at":123,"info":{"utilization":0.5}}"#;
+        assert_eq!(
+            decode(wire::TaskHostEvent {
+                message: Some(wire::task_host_event::Message::ChatState(wire::ChatState {
+                    session_uid: "uid".into(),
+                    busy: false,
+                    turn_ended: true,
+                    rate_limit_json: Some(json.into()),
+                }))
+            }),
+            Some(Event::State {
+                session_uid: "uid".into(),
+                busy: false,
+                turn_ended: true,
+                rate_limit_json: Some(json.into())
+            })
+        );
+    }
+}

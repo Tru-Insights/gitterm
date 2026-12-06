@@ -45,6 +45,7 @@ impl TaskHostOwner {
         if !self.delivers() {
             return;
         }
+        self.retry_agent_receipts();
         let auto_tell = self.auto_tell();
         let chats = self.delivery_chats(cx);
         let tick = if self.is_live() && !crate::safe_mode::active(cx) {
@@ -245,6 +246,22 @@ impl TaskHostOwner {
         let chats = self.delivery_chats(cx);
         match action {
             A::SendDelegation { id, finding_ids } => {
+                if let Some(recipient) = self.agent_recipient(tab_id) {
+                    match self.host.durable_manual_agent_send(
+                        &chats,
+                        tab_id,
+                        &id,
+                        &finding_ids,
+                        recipient,
+                    ) {
+                        Ok(delivery) => {
+                            self.send_agent_delivery(&delivery, cx);
+                            cx.notify();
+                        }
+                        Err(error) => self.card_notice(tab_id, format!("Not sent: {error}"), cx),
+                    }
+                    return;
+                }
                 let effects =
                     self.host
                         .send_delegation(&chats, tab_id, &id, &finding_ids, self.auto_tell());

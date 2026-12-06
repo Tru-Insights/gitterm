@@ -4,8 +4,10 @@ use gitterm_core::{
     remote::config::RemoteAgentConfig,
     workspace_config::{WorkspaceConfig, WorkspaceTarget, WorkspacesFile},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::mpsc;
+
+pub(crate) use gitterm_core::remote::task_host_link::{Command, Deliver, Event, Hello};
 
 pub(crate) const WORKSPACE_OPT_IN: &str = "run_chats_in_agent";
 pub(crate) const TAB_FLAG: &str = "agent_local";
@@ -52,15 +54,6 @@ pub(crate) fn is_agent_tab(tab: &gitterm_core::workspace_config::WorkspaceTabCon
     tab.extra.get(TAB_FLAG).and_then(|v| v.as_bool()) == Some(true)
 }
 
-#[derive(Clone)]
-pub(crate) struct Hello {
-    pub task_mcp_url: String,
-    pub task_mcp_token: String,
-    pub browser_mcp_url: String,
-    pub browser_mcp_token: String,
-    pub app_pid: u32,
-    pub app_version: String,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Start {
     pub workspace: String,
@@ -87,45 +80,6 @@ impl Start {
                 .collect(),
         }
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Deliver {
-    pub id: String,
-    pub session_uid: String,
-    pub prompt: String,
-}
-/// Round-2 app-to-agent messages. Hello is supplied to `connect`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Command {
-    Ready,
-    Ack { session_uid: String },
-    Reject { session_uid: String, reason: String },
-    Deliver(Deliver),
-}
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Event {
-    ReplayDone,
-    Registered {
-        session_uid: String,
-        agent_chat_id: String,
-        claude_session_id: Option<String>,
-        workspace: String,
-        cwd: PathBuf,
-    },
-    Unregistered {
-        session_uid: String,
-    },
-    State {
-        session_uid: String,
-        busy: bool,
-        turn_ended: bool,
-        rate_limit_json: Option<String>,
-    },
-    DeliveryResult {
-        id: String,
-        status: String,
-        detail: String,
-    },
 }
 pub(crate) struct Connection {
     pub agent: RemoteAgentConfig,
@@ -230,11 +184,61 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
 }
 pub(crate) struct SystemLink;
 impl LocalAgentLink for SystemLink {
-    fn connect(&self, _hello: Hello) -> Result<Connection, String> {
-        // Lane A owns the real protocol. Do not disclose MCP tokens to an
-        // older agent whose proxy cannot enforce Ready/Ack/Reject.
-        Err("Local agent link unavailable: round-2 task-host protocol is not wired".into())
+    fn connect(&self, hello: Hello) -> Result<Connection, String> {
+        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+        connect_system(agent_under(&home)?, hello)
     }
+}
+fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, String> {
+    let (started, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("gitterm-local-agent-link".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = started.send(Err(format!("Start local agent runtime: {error}")));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.clone());
+                let connected = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    gitterm_core::remote::task_host_link::connect(&backend, hello),
+                )
+                .await;
+                match connected {
+                    Ok(Ok(link)) => {
+                        let completed = link.completed;
+                        if started
+                            .send(Ok(Connection {
+                                agent,
+                                client: Arc::new(crate::remote_client::AgentClient),
+                                commands: link.commands,
+                                events: link.events,
+                            }))
+                            .is_ok()
+                        {
+                            let _ = completed.await;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let _ = started.send(Err(error.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = started.send(Err("Local agent link timed out".into()));
+                    }
+                }
+            });
+        })
+        .map_err(|error| format!("Start local agent thread: {error}"))?;
+    result
+        .recv()
+        .map_err(|_| "Local agent link stopped during startup".to_string())?
 }
 
 pub(crate) fn new_binding(

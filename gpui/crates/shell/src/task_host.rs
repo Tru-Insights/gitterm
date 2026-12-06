@@ -410,6 +410,7 @@ pub(crate) struct TaskHostOwner {
     #[cfg(test)]
     pub(crate) delivery_probe_result: Option<gitterm_core::task_worktree::DeliveryDiscovery>,
     _pump: Task<()>,
+    _browser_admission: Task<()>,
     server_events: Vec<Task<()>>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
@@ -578,6 +579,11 @@ impl TaskHostOwner {
             )
         }
         .context("bind GPUI task MCP")?;
+        let (browser_admission, mut browser_requests) = tokio::sync::mpsc::unbounded_channel::<(
+            String,
+            Option<u64>,
+            tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
+        )>();
         let (browser, browser_server) = {
             let _entered = runtime.enter();
             if live && !ephemeral_listeners {
@@ -594,6 +600,19 @@ impl TaskHostOwner {
             }
             .context("bind GPUI browser MCP")?
         };
+        let browser_server =
+            browser_server.with_caller_admission(Arc::new(move |uid, generation| {
+                let sender = browser_admission.clone();
+                Box::pin(async move {
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    sender
+                        .send((uid, generation, reply))
+                        .map_err(|_| "Browser caller admission is closed".to_string())?;
+                    result
+                        .await
+                        .map_err(|_| "Browser caller admission stopped".to_string())?
+                })
+            }));
         let log = gitterm_core::log_server::ServerState::new();
         // Establish the log listener before publishing the host or starting MCP
         // dispatch. Production retains its existing V6 port selection.
@@ -676,6 +695,7 @@ impl TaskHostOwner {
         if live && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
+        let agent = agent::AgentHost::recover(&host)?;
         Ok(cx.new(|cx| {
             let mut server_events = Vec::new();
             for (browser, result) in [(false, task_result), (true, browser_result)] {
@@ -686,6 +706,14 @@ impl TaskHostOwner {
                     _ = owner.update(cx, |owner, cx| owner.server_stopped(browser, result, cx));
                 }));
             }
+            let browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                while let Some((uid, expected, reply)) = browser_requests.recv().await {
+                    let result = owner
+                        .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
+                        .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
+                    let _ = reply.send(result);
+                }
+            });
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let mut commands = commands;
                 while let Some(envelope) = commands.next().await {
@@ -758,7 +786,7 @@ impl TaskHostOwner {
             });
             let mut owner = Self {
                 host,
-                agent: Default::default(),
+                agent,
                 _agent_link: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
@@ -815,6 +843,7 @@ impl TaskHostOwner {
                 #[cfg(test)]
                 delivery_probe_result: None,
                 _pump: pump,
+                _browser_admission: browser_admission,
                 server_events,
                 _reseed: reseed,
                 _deliver: deliver,
@@ -1000,13 +1029,9 @@ impl TaskHostOwner {
                 .find(|chat| chat.session_uid == uid)
         });
         if let Some(uid) = envelope.caller.as_deref()
-            && self.agent_provenance_required(uid, cx)
-            && caller.is_none()
-            && self.live_terminal_caller(uid, cx).is_none()
+            && let Err(error) = self.caller_admission(uid, None, cx)
         {
-            envelope.reply.send(Err(format!(
-                "{label}: caller is not an open pane or a ready registered agent chat"
-            )));
+            envelope.reply.send(Err(format!("{label}: {error}")));
             return;
         }
         let effect = self.host.dispatch_with_caller(

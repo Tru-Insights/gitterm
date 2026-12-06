@@ -244,6 +244,9 @@ fn tru150_lost_ack_replays_same_uuid_once_and_held_stays_pending(cx: &mut TestAp
     let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
     peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
     peer.ready(&runs.owner, cx);
+    let grant = runs.owner.read_with(cx, |owner, cx| {
+        owner.test_caller_admission(&runs.caller, None, cx).unwrap()
+    });
     let id = completed_consult(&runs, cx);
     runs.owner.update(cx, |owner, cx| owner.deliver_results(cx));
     let first = peer.delivery();
@@ -281,6 +284,16 @@ fn tru150_lost_ack_replays_same_uuid_once_and_held_stays_pending(cx: &mut TestAp
         "omitted replay recipient is not sent"
     );
     replacement.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    assert!(
+        runs.owner
+            .read_with(cx, |owner, cx| owner.test_caller_admission(
+                &runs.caller,
+                Some(grant),
+                cx
+            ))
+            .is_err(),
+        "browser calls queued on the dropped generation stay fenced after replay"
+    );
     let retry = replacement.delivery();
     assert_eq!(retry, first);
     if terminal_log
@@ -561,6 +574,198 @@ fn tru150_registration_adds_provider_id_and_rejects_identity_replacement(cx: &mu
             Some(&runs.caller)
         )
         .is_err()
+    );
+    runs.owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_recipient_identity_survives_reject_and_disconnect(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let mut runs = Runs::start(2, cx);
+    close_parent(&mut runs, cx);
+    let link = FakeLink::default();
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    let id = completed_consult(&runs, cx);
+    runs.owner.update(cx, |owner, cx| owner.deliver_results(cx));
+    let original = peer.delivery();
+    for disconnected in [false, true] {
+        if disconnected {
+            runs.owner
+                .update(cx, |owner, cx| owner.agent_disconnected(cx));
+            peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+            peer.ready(&runs.owner, cx);
+        }
+        for _ in 0..2 {
+            peer.event(
+                Event::Registered {
+                    session_uid: runs.caller.clone(),
+                    agent_chat_id: "replacement".into(),
+                    claude_session_id: Some("root-chat".into()),
+                    workspace: "FX".into(),
+                    cwd: runs.git.repo.clone(),
+                },
+                &runs.owner,
+                cx,
+            );
+            assert!(matches!(
+                peer.commands.try_recv().unwrap(),
+                Command::Reject { .. }
+            ));
+            assert!(
+                peer.commands.try_recv().is_err(),
+                "never send to a replacement identity"
+            );
+        }
+    }
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    assert_eq!(peer.delivery(), original);
+    peer.result(&original.id, "delivered", &runs.owner, cx);
+    assert!(delivered(&runs, &id, cx));
+    runs.owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_fenced_manual_send_survives_flush(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let mut runs = Runs::start(2, cx);
+    close_parent(&mut runs, cx);
+    let link = FakeLink::default();
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    peer.event(
+        Event::State {
+            session_uid: runs.caller.clone(),
+            busy: true,
+            turn_ended: false,
+            rate_limit_json: None,
+        },
+        &runs.owner,
+        cx,
+    );
+    let id = completed_consult(&runs, cx);
+    let tab = runs.owner.update(cx, |owner, _cx| {
+        let tab = usize::MAX;
+        let chats = vec![gitterm_core::task_host::DeliveryChat {
+            tab_id: tab,
+            session_uid: runs.caller.clone(),
+            chat_session_id: Some("root-chat".into()),
+            remote: false,
+            streaming: true,
+        }];
+        let effects = owner
+            .host_mut()
+            .send_delegation(&chats, tab, &id, &[], false);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, gitterm_core::task_host::DeliveryEffect::Submit(_)))
+        );
+        assert!(owner.host().delivery_held(tab, &id));
+        tab
+    });
+    runs.owner.update(cx, |owner, cx| {
+        owner.agent_disconnected(cx);
+        owner.deliver_results(cx);
+        assert!(
+            owner.host().delivery_held(tab, &id),
+            "fencing must retain held manual intent"
+        );
+    });
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    runs.owner
+        .update(cx, |owner, cx| owner.chat_turn_ended(tab, cx));
+    let delivery = peer.delivery();
+    peer.result(&delivery.id, "delivered", &runs.owner, cx);
+    assert!(delivered(&runs, &id, cx));
+    runs.owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_restart_restores_uuid_identity_and_exclusion_before_replay(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let mut runs = Runs::start(2, cx);
+    close_parent(&mut runs, cx);
+    let link = FakeLink::default();
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    let id = completed_consult(&runs, cx);
+    runs.owner.update(cx, |owner, cx| owner.deliver_results(cx));
+    let first = peer.delivery();
+    runs.owner.update(cx, |owner, cx| {
+        owner.test_restart_agent_delivery(runs.sender.clone(), cx)
+    });
+    assert!(
+        runs.consult_in(&runs.git.repo, cx).is_err(),
+        "fenced before replay"
+    );
+    runs._chats
+        .open_in(&runs.fixture, Some("root-chat"), &runs.git.repo, cx);
+    runs.owner.update(cx, |owner, cx| owner.deliver_results(cx));
+    assert!(!delivered(&runs, &id, cx));
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    peer.ready(&runs.owner, cx);
+    assert_eq!(peer.delivery(), first);
+    peer.result(&first.id, "delivered", &runs.owner, cx);
+    assert!(delivered(&runs, &id, cx));
+    runs.owner.update(cx, |owner, cx| {
+        owner.test_restart_agent_delivery(runs.sender.clone(), cx)
+    });
+    assert!(runs.owner.read_with(cx, |owner, _| {
+        owner.host().pending_agent_deliveries().is_empty()
+    }));
+    runs.owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_browser_mcp_uses_registry_and_fences_existing_session(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let mut runs = Runs::start(2, cx);
+    close_parent(&mut runs, cx);
+    let link = FakeLink::default();
+    let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
+    peer.register(&runs.caller, &runs.git.repo, &runs.owner, cx);
+    let descriptor = runs.owner.read_with(cx, |owner, _| {
+        owner.claude_mcp_servers(&runs.caller).pop().unwrap()
+    });
+    let url = descriptor
+        .env
+        .iter()
+        .find(|(name, _)| name == "GITTERM_V6_BROWSER_MCP_URL")
+        .unwrap()
+        .1
+        .clone();
+    let token = descriptor
+        .env
+        .iter()
+        .find(|(name, _)| name == "GITTERM_V6_BROWSER_MCP_TOKEN")
+        .unwrap()
+        .1
+        .clone();
+    let client = McpClient::connect(&url, &token);
+    let before = client.call_pumping(cx, "browser_status", serde_json::json!({}));
+    assert_eq!(before["isError"], true, "{before}");
+    assert!(
+        before["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ready registered")
+    );
+    peer.ready(&runs.owner, cx);
+    let ready = client.call_pumping(cx, "browser_status", serde_json::json!({}));
+    assert_ne!(ready["isError"], true, "{ready}");
+    runs.owner
+        .update(cx, |owner, cx| owner.agent_disconnected(cx));
+    let dropped = client.call_pumping(cx, "browser_status", serde_json::json!({}));
+    assert_eq!(
+        dropped["isError"], true,
+        "an existing MCP session confers no authority: {dropped}"
     );
     runs.owner.update(cx, |owner, _| owner.shutdown());
 }

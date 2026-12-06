@@ -2,12 +2,12 @@
 use super::*;
 use crate::local_agent::{Command, Connection, Deliver, Event, Hello, LocalAgentLink};
 use gitterm_core::task_host::{DeliveryChat, DeliveryCompletion, DeliveryReceipt, Submission};
+use gitterm_core::tasks::{AgentDelivery, AgentDeliveryRecipient};
 use std::collections::HashMap;
 
 pub(super) struct Registered {
     chat: OpenChat,
     workspace: String,
-    agent_chat_id: String,
     busy: bool,
 }
 
@@ -20,9 +20,34 @@ pub(super) struct AgentHost {
     pub(super) registrations: HashMap<String, Registered>,
     // Retain target identity across replays, including temporarily absent chats.
     targets: HashMap<String, usize>,
-    pending: HashMap<String, (Deliver, Submission)>,
+    identities: HashMap<String, AgentDeliveryRecipient>,
+    receipts: HashMap<String, DeliveryCompletion>,
 }
 impl AgentHost {
+    pub(super) fn recover(host: &TaskHost) -> Result<Self> {
+        let mut state = Self::default();
+        for delivery in host.pending_agent_deliveries() {
+            let uid = delivery.recipient.session_uid.clone();
+            let mut recipient = delivery.recipient;
+            if let Some(old) = state.identities.get(&uid) {
+                anyhow::ensure!(
+                    old.agent_chat_id == recipient.agent_chat_id
+                        && old.workspace == recipient.workspace
+                        && old.cwd == recipient.cwd
+                        && !matches!((&old.claude_session_id, &recipient.claude_session_id), (Some(old), Some(new)) if old != new),
+                    "Conflicting stored agent delivery recipients"
+                );
+                recipient.claude_session_id = recipient
+                    .claude_session_id
+                    .or_else(|| old.claude_session_id.clone());
+            }
+            let next = usize::MAX - state.targets.len();
+            state.targets.entry(uid.clone()).or_insert(next);
+            state.identities.insert(uid, recipient);
+        }
+        Ok(state)
+    }
+
     fn linked(&self) -> bool {
         self.ready
             && self
@@ -193,18 +218,15 @@ impl TaskHostOwner {
                 workspace,
                 cwd,
             } => {
-                let error = if open_chats(cx)
-                    .iter()
-                    .any(|chat| chat.session_uid == session_uid)
-                {
-                    Some("session_uid conflicts with an open app pane".to_string())
+                let error = if self.app_caller_conflicts(&session_uid, cx) {
+                    Some("session_uid conflicts with an open app pane or terminal".to_string())
                 } else if uuid::Uuid::parse_str(&session_uid).is_err() || agent_chat_id.is_empty() {
                     Some("Invalid agent chat identity".to_string())
-                } else if self.agent.registrations.get(&session_uid).is_some_and(|r| {
+                } else if self.agent.identities.get(&session_uid).is_some_and(|r| {
                     r.agent_chat_id != agent_chat_id
                         || r.workspace != workspace
-                        || r.chat.cwd != cwd
-                        || matches!((&r.chat.conversation, &claude_session_id), (Some(old), Some(new)) if old != new)
+                        || r.cwd != cwd
+                        || matches!((&r.claude_session_id, &claude_session_id), (Some(old), Some(new)) if old != new)
                 }) {
                     Some("session_uid conflicts with an existing registration".to_string())
                 } else {
@@ -228,15 +250,25 @@ impl TaskHostOwner {
                     .or_insert(next);
                 let claude_session_id = claude_session_id.or_else(|| {
                     self.agent
-                        .registrations
+                        .identities
                         .get(&session_uid)
-                        .and_then(|r| r.chat.conversation.clone())
+                        .and_then(|r| r.claude_session_id.clone())
                 });
                 let busy = self
                     .agent
                     .registrations
                     .get(&session_uid)
                     .is_some_and(|r| r.busy);
+                self.agent.identities.insert(
+                    session_uid.clone(),
+                    AgentDeliveryRecipient {
+                        session_uid: session_uid.clone(),
+                        agent_chat_id: agent_chat_id.clone(),
+                        workspace: workspace.clone(),
+                        cwd: cwd.clone(),
+                        claude_session_id: claude_session_id.clone(),
+                    },
+                );
                 self.agent.registrations.insert(
                     session_uid.clone(),
                     Registered {
@@ -249,7 +281,6 @@ impl TaskHostOwner {
                             cwd,
                         },
                         workspace,
-                        agent_chat_id: agent_chat_id.clone(),
                         busy,
                     },
                 );
@@ -328,18 +359,11 @@ impl TaskHostOwner {
                         return;
                     }
                 };
-                if let Some((_, submission)) = self.agent.pending.remove(&id) {
-                    if completion == DeliveryCompletion::Rejected {
-                        eprintln!("[local-agent] delivery failed: {detail}");
-                    }
-                    if let DeliveryReceipt::SaveFailed(error) = self.host.delivery_completed(
-                        submission.tab_id,
-                        submission.delivery,
-                        completion,
-                    ) {
-                        eprintln!("[local-agent] save delivery receipt: {error}");
-                    }
+                if completion == DeliveryCompletion::Rejected {
+                    eprintln!("[local-agent] delivery failed: {detail}");
                 }
+                self.agent.receipts.insert(id, completion);
+                self.retry_agent_receipts();
             }
         }
         cx.notify();
@@ -391,6 +415,34 @@ impl TaskHostOwner {
                     .is_err())
     }
 
+    pub(super) fn caller_admission(
+        &self,
+        uid: &str,
+        expected: Option<u64>,
+        cx: &App,
+    ) -> std::result::Result<u64, String> {
+        if self.is_shut_down() {
+            return Err("GitTerm task host is shutting down".into());
+        }
+        let app_caller = open_chats(cx).iter().any(|chat| chat.session_uid == uid)
+            || self.live_terminal_caller(uid, cx).is_some();
+        if self.agent_provenance_required(uid, cx)
+            && !app_caller
+            && self.agent_caller(uid, cx).is_none()
+        {
+            return Err("caller is not an open pane or a ready registered agent chat".into());
+        }
+        let generation = if !app_caller && self.agent.targets.contains_key(uid) {
+            self.agent.generation
+        } else {
+            0
+        };
+        if expected.is_some_and(|expected| expected != generation) {
+            return Err("caller authorization changed while the browser request was queued".into());
+        }
+        Ok(generation)
+    }
+
     /// Both pane and registry callers use the same admission snapshots.
     pub(super) fn caller_chats(&self, cx: &App) -> Vec<OpenChat> {
         let mut chats = open_chats(cx);
@@ -401,7 +453,7 @@ impl TaskHostOwner {
                     .values()
                     .filter(|r| {
                         self.agent_workspace(&r.workspace, &r.chat.cwd, cx).is_ok()
-                            && !chats_conflict(&r.chat.session_uid, cx)
+                            && !self.app_caller_conflicts(&r.chat.session_uid, cx)
                     })
                     .map(|r| r.chat.clone()),
             );
@@ -418,7 +470,7 @@ impl TaskHostOwner {
             return None;
         }
         let r = self.agent.registrations.get(uid)?;
-        if chats_conflict(uid, cx) {
+        if self.app_caller_conflicts(uid, cx) {
             return None;
         }
         let workspace = self.agent_workspace(&r.workspace, &r.chat.cwd, cx).ok()?;
@@ -458,52 +510,106 @@ impl TaskHostOwner {
         chats
     }
 
+    fn app_caller_conflicts(&self, uid: &str, cx: &App) -> bool {
+        open_chats(cx).iter().any(|chat| chat.session_uid == uid)
+            || self.live_terminal_caller(uid, cx).is_some()
+    }
+
     pub(super) fn agent_delivery_target(&self, uid: &str) -> Option<usize> {
         self.agent.targets.get(uid).copied()
     }
 
-    pub(super) fn submit_to_agent(&mut self, submission: &Submission, cx: &App) -> bool {
-        let Some((uid, _)) = self
+    pub(super) fn agent_recipient(&self, tab_id: usize) -> Option<AgentDeliveryRecipient> {
+        let (uid, _) = self
             .agent
             .targets
             .iter()
-            .find(|(_, tab_id)| **tab_id == submission.tab_id)
-        else {
+            .find(|(_, target)| **target == tab_id)?;
+        self.agent.identities.get(uid).cloned()
+    }
+
+    pub(super) fn submit_to_agent(&mut self, submission: &Submission, cx: &App) -> bool {
+        let Some(recipient) = self.agent_recipient(submission.tab_id) else {
             return false;
         };
-        let authorized = self.agent_caller(uid, cx).is_some();
-        let deliver = Deliver {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_uid: uid.clone(),
-            prompt: submission.batch.message.clone(),
-        };
-        self.agent
-            .pending
-            .insert(deliver.id.clone(), (deliver.clone(), submission.clone()));
-        if authorized {
-            self.agent.send(Command::Deliver(deliver));
+        match self.host.reserve_agent_delivery(submission, recipient) {
+            Ok(delivery) => self.send_agent_delivery(&delivery, cx),
+            Err(error) => {
+                eprintln!("[local-agent] reserve delivery before send: {error}");
+                self.host.delivery_completed(
+                    submission.tab_id,
+                    submission.delivery,
+                    DeliveryCompletion::Rejected,
+                );
+            }
         }
         true
+    }
+
+    pub(super) fn send_agent_delivery(&self, delivery: &AgentDelivery, cx: &App) {
+        let uid = &delivery.recipient.session_uid;
+        if self.agent_caller(uid, cx).is_some()
+            && self.agent.identities.get(uid).is_some_and(|identity| {
+                identity.agent_chat_id == delivery.recipient.agent_chat_id
+                    && identity.workspace == delivery.recipient.workspace
+                    && identity.cwd == delivery.recipient.cwd
+                    && !matches!((&identity.claude_session_id, &delivery.recipient.claude_session_id),
+                        (Some(current), Some(reserved)) if current != reserved)
+            })
+        {
+            self.agent.send(Command::Deliver(Deliver { id: delivery.id.clone(),
+                session_uid: uid.clone(), prompt: delivery.prompt.clone() }));
+        }
+    }
+
+    pub(super) fn retry_agent_receipts(&mut self) {
+        for (id, completion) in self.agent.receipts.clone() {
+            match self.host.complete_agent_delivery(&id, completion) {
+                DeliveryReceipt::SaveFailed(error) => {
+                    eprintln!("[local-agent] save delivery receipt: {error}")
+                }
+                _ => {
+                    self.agent.receipts.remove(&id);
+                }
+            }
+        }
     }
 
     fn resend_agent_deliveries(&self, cx: &App) {
         if !self.agent.linked() {
             return;
         }
-        for (deliver, _) in self.agent.pending.values() {
-            if self.agent_caller(&deliver.session_uid, cx).is_some() {
-                self.agent.send(Command::Deliver(deliver.clone()));
+        for delivery in self.host.pending_agent_deliveries() {
+            if !self.agent.receipts.contains_key(&delivery.id) {
+                self.send_agent_delivery(&delivery, cx);
             }
         }
     }
 }
 
-fn chats_conflict(uid: &str, cx: &App) -> bool {
-    open_chats(cx).iter().any(|chat| chat.session_uid == uid)
-}
-
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_restart_agent_delivery(
+        &mut self,
+        sender: TaskControlSender,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_disconnected(cx);
+        let services = self.host.services().clone();
+        let store = TaskStore::load(self.host.store().as_ref().unwrap().path()).unwrap();
+        self.host = TaskHost::new(Some(store), services, sender);
+        self.agent = AgentHost::recover(&self.host).unwrap();
+    }
+
+    pub(crate) fn test_caller_admission(
+        &self,
+        uid: &str,
+        expected: Option<u64>,
+        cx: &App,
+    ) -> std::result::Result<u64, String> {
+        self.caller_admission(uid, expected, cx)
+    }
+
     pub(crate) fn test_agent_limits(&mut self, root: &Path) {
         // Observer persistence must stay in the synthetic writable test root.
         self.iced_config = root.to_path_buf();

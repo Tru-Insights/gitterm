@@ -1090,3 +1090,47 @@ fn tru150_agent_local_restore_only_attaches_and_close_detaches(cx: &mut gpui::Te
     drop(stream);
     f.shutdown.drain().unwrap();
 }
+
+#[gpui::test]
+fn tru150_new_live_agent_identity_updates_every_binding(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        let mut pane = ChatPane::new(
+            f.shutdown.clone(),
+            f.preview.clone(),
+            PathBuf::from(&f.workspace.dir),
+            window,
+            cx,
+        );
+        // init_live_tab runs before bind_remote on the normal Live creation path.
+        let services = pane.deferred_live.as_ref().unwrap().services.clone();
+        pane.live_tab = Some(resume::LiveTab::new(
+            services,
+            &f.workspace,
+            resume::tab(&pane.saved.cwd, pane.saved.uid.clone(), None),
+        ));
+        pane.bind_remote(
+            Some(remote::Binding {
+                agent_local: true,
+                agent: f.agent.clone(),
+                client: Arc::new(Client(f.fake.clone())),
+                running_chats: Default::default(),
+            }),
+            cx,
+        );
+        pane
+    });
+    pane.read_with(cx, |pane, _| {
+        let uid = &pane.controller.target.session_uid;
+        uuid::Uuid::parse_str(uid).expect("a new Live agent caller must be a UUID");
+        assert_eq!(&pane.saved.uid, uid);
+        assert_eq!(&pane.deferred_live.as_ref().unwrap().caller, uid);
+        assert_eq!(
+            pane.live_tab.as_ref().unwrap().tab.session_uid.as_ref(),
+            Some(uid)
+        );
+        assert_eq!(pane.controller.source.target, pane.controller.target);
+    });
+    pane.update(cx, |pane, cx| pane.close(cx));
+    f.shutdown.drain().unwrap();
+}

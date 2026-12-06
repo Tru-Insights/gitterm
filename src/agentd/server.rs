@@ -2528,3 +2528,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "task_host_link_tests.rs"]
+mod task_host_link_tests;
