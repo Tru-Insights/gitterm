@@ -115,6 +115,18 @@ impl GitTermAgentService {
 
 #[tonic::async_trait]
 impl GitTermAgent for GitTermAgentService {
+    type TaskHostLinkStream =
+        tokio_stream::wrappers::ReceiverStream<Result<super::protocol::v6::TaskHostEvent, Status>>;
+
+    async fn task_host_link(
+        &self,
+        _request: Request<tonic::Streaming<super::protocol::v6::TaskHostRequest>>,
+    ) -> Result<Response<Self::TaskHostLinkStream>, Status> {
+        Err(Status::failed_precondition(
+            "local task host is not configured",
+        ))
+    }
+
     async fn handshake(
         &self,
         request: Request<HandshakeRequest>,
@@ -147,6 +159,7 @@ impl GitTermAgent for GitTermAgentService {
             "chats".to_string(),
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
+            gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
         ];
         if self.phone.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());
@@ -971,6 +984,8 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
         created_unix_secs: info.created_unix_secs,
         last_activity_unix_secs: info.last_activity_unix_secs,
         attached_clients: info.attached_clients,
+        workspace: String::new(),
+        session_uid: String::new(),
     }
 }
 
@@ -1344,6 +1359,7 @@ mod tests {
         assert_eq!(response.agent_name, "test-agent");
         assert_eq!(response.protocol_version, PROTOCOL_VERSION);
         assert!(response.capabilities.contains(&"handshake".to_string()));
+        assert!(response.capabilities.contains(&"local_host".to_string()));
         assert_eq!(
             response.home_dir,
             dirs::home_dir().unwrap().to_string_lossy().to_string()

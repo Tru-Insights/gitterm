@@ -3,6 +3,8 @@ syntax = "proto3";
 package gitterm.agent.v6;
 
 service GitTermAgent {
+  // Local app registration and delivery, capability "local_host".
+  rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
@@ -356,6 +358,8 @@ message ClaudeChatInfo {
   uint64 created_unix_secs = 5;
   uint64 last_activity_unix_secs = 6;
   uint32 attached_clients = 7;
+  string workspace = 8;
+  string session_uid = 9;
 }
 
 message ClaudeChatHistoryResponse {
@@ -411,4 +415,51 @@ message RevokePhoneRequest {
 message RevokePhoneResponse {
   // False when no phone had the id.
   bool revoked = 1;
+}
+
+// Only loopback callers authenticated with the agent's own token file.
+message TaskHostRequest {
+  oneof message {
+    TaskHostHello hello = 1;
+    TaskHostDeliver deliver = 2;
+  }
+}
+message TaskHostHello {
+  string task_mcp_url = 1;
+  string task_mcp_token = 2;
+  string browser_mcp_url = 3;
+  string browser_mcp_token = 4;
+  uint32 app_pid = 5;
+  string app_version = 6;
+}
+message TaskHostDeliver {
+  string id = 1;
+  string session_uid = 2;
+  string prompt = 3;
+}
+message TaskHostEvent {
+  oneof message {
+    ChatRegistered chat_registered = 1;
+    ChatUnregistered chat_unregistered = 2;
+    ChatState chat_state = 3;
+    DeliveryResult delivery_result = 4;
+  }
+}
+message ChatRegistered {
+  string session_uid = 1;
+  string chat_session_id = 2;
+  string workspace = 3;
+  string cwd = 4;
+}
+message ChatUnregistered { string session_uid = 1; }
+message ChatState {
+  string session_uid = 1;
+  bool busy = 2;
+  bool turn_ended = 3;
+}
+message DeliveryResult {
+  string id = 1;
+  // delivered | held | failed
+  string status = 2;
+  string detail = 3;
 }

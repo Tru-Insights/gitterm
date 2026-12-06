@@ -95,6 +95,8 @@ pub struct RunningClaudeChat {
     pub created_unix_secs: u64,
     pub last_activity_unix_secs: u64,
     pub attached_clients: u32,
+    pub workspace: String,
+    pub session_uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +715,24 @@ impl RemoteAgentBackend {
         Ok((input_tx, Box::pin(output)))
     }
 
+    /// Local app link; send Hello first, then Deliver messages. Dropping either
+    /// half closes the registration. Requires the `local_host` capability.
+    pub async fn task_host_link(
+        &self,
+        messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
+    ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
+        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            messages,
+        ));
+        self.authorize(&mut request)?;
+        GitTermAgentClient::new(channel)
+            .task_host_link(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|err| rpc_failed("task_host_link", err))
+    }
+
     /// Open a native Claude chat on the agent (TRU-152): `start_json` is
     /// the first message, each string from `commands_json` one command
     /// after it. Returns the agent's events as JSON, in order. Closing
@@ -853,6 +873,8 @@ impl RemoteAgentBackend {
                     created_unix_secs: chat.created_unix_secs,
                     last_activity_unix_secs: chat.last_activity_unix_secs,
                     attached_clients: chat.attached_clients,
+                    workspace: chat.workspace,
+                    session_uid: chat.session_uid,
                 })
             })
             .collect()
