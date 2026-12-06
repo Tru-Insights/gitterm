@@ -49,6 +49,8 @@ pub fn permission_salient(tool: &str, input: &serde_json::Value) -> String {
         "Bash" => Some("command"),
         "Read" | "Write" | "Edit" | "MultiEdit" => Some("file_path"),
         "NotebookEdit" => Some("notebook_path"),
+        "WebFetch" => Some("url"),
+        "WebSearch" => Some("query"),
         _ => None,
     };
     key.and_then(|key| input[key].as_str())
