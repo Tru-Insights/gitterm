@@ -194,7 +194,7 @@ mod tests {
         );
         assert_eq!(
             prompt_text(&permission()),
-            "Claude wants to Bash: cargo test. Allow or deny?"
+            "Claude wants to run cargo test. Allow or deny?"
         );
         let question = PromptView {
             request_id: "q".into(),
