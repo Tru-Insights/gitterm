@@ -5,3 +5,5 @@ pub mod agent_browser;
 pub mod browser_control;
 pub mod browser_engine;
 pub mod browser_mcp;
+
+mod browser_recording;

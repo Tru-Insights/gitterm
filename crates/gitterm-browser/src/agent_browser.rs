@@ -1370,9 +1370,29 @@ impl AgentBrowserEngine {
         Ok(())
     }
 
+    pub async fn record_start(&self, owner: &str, target: Option<&str>, label: &str) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let key = state.registry.key(owner, target)?;
+        let page = self.page(&mut state, &key).await?;
+        self.browser
+            .record_target(key, &page.target_id, label)
+            .await
+    }
+
+    pub async fn record_stop(
+        &self,
+        owner: &str,
+        target: Option<&str>,
+    ) -> Result<crate::browser_recording::Recording> {
+        let state = self.state.lock().await;
+        let key = state.registry.key(owner, target)?;
+        self.browser.stop_recording_key(&key).await
+    }
+
     pub async fn close_target(&self, owner: &str, name: &str) -> Result<()> {
         let mut state = self.state.lock().await;
         let key = state.registry.key(owner, Some(name))?;
+        self.browser.finish_recording_target(&key).await?;
         let target = state
             .registry
             .get(&key)
@@ -1398,6 +1418,9 @@ impl AgentBrowserEngine {
     pub async fn disconnect_owner(&self, owner: &str) -> Result<BrowserOwnerDisconnect> {
         let mut state = self.state.lock().await;
         state.registry.key(owner, None)?;
+        self.browser
+            .finish_recordings(Some(&HashSet::from([owner.to_string()])))
+            .await?;
         let browser_running = self.browser.status().await?.state == BrowserState::Running;
         let port = if browser_running && state.started {
             Some(self.prepare(&mut state).await?.0)
@@ -1461,6 +1484,7 @@ impl AgentBrowserEngine {
     /// Chats that closed give up their targets (TRU-176). Their tabs stay
     /// open as the user's; their sessions stop.
     pub async fn release_owners(&self, owners: &HashSet<String>) -> Result<()> {
+        let recording_result = self.browser.finish_recordings(Some(owners)).await;
         let released = self.state.lock().await.registry.release(owners);
         let port = if released.is_empty() {
             None
@@ -1468,6 +1492,9 @@ impl AgentBrowserEngine {
             self.browser.running_devtools_port().await.ok()
         };
         let mut failures = Vec::new();
+        if let Err(error) = recording_result {
+            failures.push(error.to_string());
+        }
         for (key, target) in released {
             if let Err(failure) = self.run(port, &target.session, &[AbCommand::Close]).await {
                 failures.push(format!("'{}': {}", key.name, failure.message));
@@ -3149,7 +3176,17 @@ mod tests {
         let engine = engine_with_binary(temp.path(), temp.path().join("absent"));
         engine.insert_test_target("chat-a", "design", "tab-1").await;
         let not_found = "browser target 'design' does not exist";
+        assert!(engine
+            .record_stop("chat-b", Some("design"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no recording"));
         for error in [
+            engine
+                .record_start("chat-b", Some("design"), "test")
+                .await
+                .unwrap_err(),
             engine.close_target("chat-b", "design").await.unwrap_err(),
             engine.focus_target("chat-b", "design").await.unwrap_err(),
             engine

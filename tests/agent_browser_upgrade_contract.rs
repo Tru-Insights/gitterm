@@ -379,6 +379,39 @@ fn outline_shape(outline: &Value) -> Value {
     nodes
 }
 
+/// Listing and validating both tool surfaces requires no browser process.
+#[tokio::test]
+async fn both_engines_declare_recording_tools_without_launching_a_browser() {
+    for (engine, count) in [("gitterm", 24), ("agent-browser", 28)] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("browser.json"),
+            json!({"engine":engine}).to_string(),
+        )
+        .unwrap();
+        let (connection, server) =
+            browser_mcp::prepare(temp.path(), "recording-contract", env!("CARGO_PKG_VERSION"))
+                .unwrap();
+        let server = tokio::spawn(server.run());
+        let client = client_for(&connection, "chat-recording-contract").await;
+        let tools = client.list_tools(Default::default()).await.unwrap().tools;
+        assert_eq!(tools.len(), count);
+        for name in ["browser_record_start", "browser_record_stop"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(false)
+            );
+            assert!(tool.description.as_ref().unwrap().contains("10 minutes"));
+            assert!(tool.input_schema["properties"].get("target").is_some());
+        }
+        assert!(!temp.path().join("browser-profile").exists());
+        client.cancel().await.unwrap();
+        drop(connection);
+        server.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "launches Chrome and the pinned agent-browser; run on every agent-browser upgrade"]
 async fn agent_browser_engine_honours_the_front_door_contract() {
@@ -425,7 +458,7 @@ async fn agent_browser_engine_honours_the_front_door_contract() {
     // and nothing that runs script or reaches cookies or storage.
     let tools = a.list_tools(Default::default()).await.unwrap().tools;
     let names: HashSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-    assert_eq!(tools.len(), 26, "{names:?}");
+    assert_eq!(tools.len(), 28, "{names:?}");
     for extra in [
         "browser_snapshot_refs",
         "browser_diff",
@@ -555,7 +588,7 @@ async fn agent_browser_engine_honours_the_front_door_contract() {
     let g = client_for(&gitterm_connection, "chat-g").await;
     assert_eq!(
         g.list_tools(Default::default()).await.unwrap().tools.len(),
-        22
+        24
     );
     ok(&g, "browser_open", json!({})).await;
     let desktop = json!({ "viewport": { "width": 1000, "height": 700, "deviceScaleFactor": 1.0, "mobile": false } });
