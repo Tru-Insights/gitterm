@@ -1743,7 +1743,7 @@ impl ChatPane {
     }
 }
 
-fn saved_history_config<'a>(
+pub(crate) fn saved_history_config<'a>(
     workspaces: &'a [gitterm_core::workspace_config::WorkspaceConfig],
     session_id: Option<&str>,
 ) -> Option<&'a gitterm_core::chat::types::AgentBackendConfig> {

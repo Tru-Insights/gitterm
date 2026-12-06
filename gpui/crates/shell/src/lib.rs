@@ -652,6 +652,18 @@ impl Shell {
             shell.chrome.invalidate(cx);
         }));
         subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
+        subscriptions.push(cx.observe_global_in::<local_agent::Access>(
+            window,
+            |shell, window, cx| {
+                if shell.live_chat_enabled(cx)
+                    && cx
+                        .try_global::<local_agent::Access>()
+                        .is_some_and(|access| access.0.is_some())
+                {
+                    shell.load_active_iced_history(window, cx);
+                }
+            },
+        ));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
             chrome,
@@ -1428,17 +1440,12 @@ impl Shell {
         };
         let remote = match self.remote_chat_binding(workspace, cx) {
             Ok(remote) => remote.or_else(|| {
-                history
-                    .is_none()
-                    .then(|| {
-                        self.owner
-                            .read(cx)
-                            .iced_workspace(workspace)
-                            .and_then(|workspace| {
-                                local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
-                            })
+                self.owner
+                    .read(cx)
+                    .iced_workspace(workspace)
+                    .and_then(|workspace| {
+                        local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
                     })
-                    .flatten()
             }),
             Err(error) => {
                 self.owner.update(cx, |owner, cx| {
@@ -1448,6 +1455,37 @@ impl Shell {
                 return;
             }
         };
+        if remote.as_ref().is_some_and(|binding| binding.agent_local)
+            && let Some(saved) = &history
+            && let Some(id) = &saved.session_id
+        {
+            let mut tab = self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(|workspace| {
+                    workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.chat_session_id.as_ref() == Some(id))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    chat::resume::tab(&saved.cwd, saved.uid.clone(), Some(id.clone()))
+                });
+            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
+                chat::saved_history_config(&catalog.workspaces, Some(id)).cloned()
+            }) {
+                tab.agent_config = Some(config);
+            }
+            if let Err(error) = self.mount_opened_live_chat(workspace, tab, None, window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Open agent chat: {error:#}"));
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let cwd = remote
             .as_ref()
             .and_then(|_| {
