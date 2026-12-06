@@ -1016,7 +1016,7 @@ impl ChatPane {
             .context("Live chat already launched")?;
         // Resolve descriptors while the caller and matching host are still on
         // the UI thread, before the runtime does any asynchronous preparation.
-        let servers = live_mcp_servers(&launch.services, &launch.caller, host, cx)?;
+        let servers = live_mcp_servers(&launch.services, &launch.caller, host, true, cx)?;
         let settings = launch.settings.borrow().clone();
         let workspace = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
@@ -2174,6 +2174,7 @@ fn live_mcp_servers(
     services: &gitterm_core::preview::service::ServiceContext,
     caller: &str,
     host: Option<&crate::task_host::TaskHostOwner>,
+    issue_authority: bool,
     cx: &gpui::App,
 ) -> Result<Vec<gitterm_core::harness::claude::ClaudeMcpServer>> {
     let host = match host {
@@ -2185,7 +2186,11 @@ fn live_mcp_servers(
             .read(cx),
     };
     validate_live_host(services, host.host().services())?;
-    let servers = host.claude_mcp_servers(caller);
+    let servers = if issue_authority {
+        host.claude_mcp_servers(caller)
+    } else {
+        host.claude_mcp_tools(caller)
+    };
     anyhow::ensure!(
         servers.len() == 2,
         "Live Claude task/browser host has shut down"

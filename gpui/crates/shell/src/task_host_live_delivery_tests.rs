@@ -766,3 +766,72 @@ fn safe_mode_leaves_old_codex_requests_queued_while_new_requests_run(cx: &mut Te
     assert_eq!(d.record("old-queued", cx).status, DelegationStatus::Requested);
     d.stop(cx);
 }
+
+#[gpui::test]
+fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru150_live_link_hello_readiness_drop_and_reconnect") { return; }
+    use crate::local_agent::{Command, Connection, Event, Hello, LocalAgentLink};
+    use std::{collections::VecDeque, sync::Mutex};
+    use tokio::sync::mpsc;
+    #[derive(Default)]
+    struct Link { hellos: Mutex<Vec<Hello>>, connections: Mutex<VecDeque<Connection>> }
+    impl LocalAgentLink for Link {
+        fn connect(&self, hello: Hello) -> Result<Connection, String> {
+            self.hellos.lock().unwrap().push(hello);
+            self.connections.lock().unwrap().pop_front().ok_or("offline".into())
+        }
+    }
+    let d = LiveDelivery::new(cx);
+    let link = Arc::new(Link::default());
+    let mut events = Vec::new();
+    let mut outputs = Vec::new();
+    for _ in 0..2 {
+        let (commands, output) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        link.connections.lock().unwrap().push_back(Connection {
+            agent: crate::local_agent::agent_under(&d.fixture.iced).unwrap(),
+            client: Arc::new(crate::remote_client::Offline), commands, events: receiver,
+        });
+        events.push(sender);
+        outputs.push(output);
+    }
+    d.owner.update(cx, |owner, cx| owner.test_replace_agent_link(link.clone(), cx));
+    wait_until(cx, |_| !link.hellos.lock().unwrap().is_empty());
+    let expected = d.owner.read_with(cx, |owner, _| {
+        (owner.task_endpoint().unwrap(), owner.browser_endpoint().unwrap(),
+         owner.host().services().task_mcp().token().to_owned())
+    });
+    {
+        let hellos = link.hellos.lock().unwrap();
+        let hello = &hellos[0];
+        assert_eq!(hello.task_mcp_url, expected.0);
+        assert_eq!(hello.browser_mcp_url, expected.1);
+        assert_eq!(hello.task_mcp_token, expected.2);
+        assert!(!hello.browser_mcp_token.is_empty());
+        assert_eq!(hello.app_pid, std::process::id());
+        assert!(!hello.app_version.is_empty());
+    }
+    let uid = uuid::Uuid::new_v4().to_string();
+    let registration = Event::Registered { session_uid: uid.clone(), agent_chat_id: "agent-handle".into(),
+        claude_session_id: None, workspace: "FX".into(), cwd: d.git.repo.clone() };
+    events[0].send(registration.clone()).unwrap();
+    wait_until(cx, |_| matches!(outputs[0].try_recv(), Ok(Command::Ack { .. })));
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
+    events[0].send(Event::ReplayDone).unwrap();
+    wait_until(cx, |_| matches!(outputs[0].try_recv(), Ok(Command::Ready)));
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
+    events.remove(0); // Agent stream drops; all registry authority is fenced.
+    wait_until(cx, |cx| dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        link.hellos.lock().unwrap().len() >= 2
+    });
+    events[0].send(registration).unwrap();
+    events[0].send(Event::ReplayDone).unwrap();
+    wait_until(cx, |_| matches!(outputs[1].try_recv(), Ok(Command::Ready)));
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
+    events[0].send(Event::Unregistered { session_uid: uid.clone() }).unwrap();
+    wait_until(cx, |cx| dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
+    d.stop(cx);
+}

@@ -124,6 +124,14 @@ pub struct Dismissal {
 }
 
 pub(super) fn chat_for(chats: &[DeliveryChat], parent: &DelegationParent) -> Option<usize> {
+    // A frontend may retain a fenced UID target while its agent link is
+    // down. Its presence forbids provider-id fallback to a different pane.
+    if let Some(chat) = chats
+        .iter()
+        .find(|chat| chat.session_uid == parent.session_uid)
+    {
+        return (!chat.remote).then_some(chat.tab_id);
+    }
     delegations::parent_tab_id(
         parent,
         chats.iter().map(|chat| {
@@ -434,5 +442,44 @@ impl TaskHost {
             None => Err(STORE_UNAVAILABLE.to_string()),
         };
         Ok(Dismissal { abort, saved })
+    }
+}
+
+#[cfg(test)]
+mod uid_delivery_tests {
+    use super::*;
+    #[test]
+    fn fenced_uid_prevents_conversation_fallback() {
+        let parent = DelegationParent {
+            session_uid: "agent".into(),
+            chat_session_id: Some("claude".into()),
+            workspace: "work".into(),
+            cwd: "/work".into(),
+        };
+        let mut chats = vec![
+            DeliveryChat {
+                tab_id: 1,
+                session_uid: "pane".into(),
+                chat_session_id: Some("claude".into()),
+                remote: false,
+                streaming: false,
+            },
+            DeliveryChat {
+                tab_id: 2,
+                session_uid: "agent".into(),
+                chat_session_id: None,
+                remote: true,
+                streaming: true,
+            },
+        ];
+        assert_eq!(chat_for(&chats, &parent), None);
+        chats[1].remote = false;
+        assert_eq!(chat_for(&chats, &parent), Some(2));
+        chats.pop();
+        assert_eq!(
+            chat_for(&chats, &parent),
+            Some(1),
+            "pane fallback remains supported"
+        );
     }
 }

@@ -93,6 +93,9 @@ pub(crate) type PublishHook = Box<dyn FnOnce(&mut TaskHostOwner)>;
 pub(crate) type TerminalSpecHook =
     Box<dyn Fn(&mut gitterm_core::task_host::command::TerminalCommand)>;
 
+#[path = "task_host_agent.rs"]
+mod agent;
+
 #[path = "task_host_delegate.rs"]
 mod delegate;
 #[path = "task_host_delivery.rs"]
@@ -147,7 +150,10 @@ impl Global for GpuiTaskHost {}
 /// Session teardown must precede accepting another task write from this caller.
 pub(crate) fn revoke_caller(caller: &str, cx: &gpui::App) {
     if let Some(host) = cx.try_global::<GpuiTaskHost>() {
-        host.0.read(cx).host.revoke_caller(caller);
+        let host = host.0.read(cx);
+        if host.agent_caller(caller, cx).is_none() {
+            host.host.revoke_caller(caller);
+        }
     }
 }
 
@@ -329,6 +335,8 @@ pub(crate) struct TaskPane {
 
 pub(crate) struct TaskHostOwner {
     host: TaskHost,
+    agent: agent::AgentHost,
+    _agent_link: Option<Task<()>>,
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
@@ -748,8 +756,10 @@ impl TaskHostOwner {
                 owner.quit(cx);
                 std::future::ready(())
             });
-            Self {
+            let mut owner = Self {
                 host,
+                agent: Default::default(),
+                _agent_link: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
                 folder_labels: std::collections::HashMap::new(),
@@ -811,7 +821,10 @@ impl TaskHostOwner {
                 _workers: workers,
                 unpublished_stops: Vec::new(),
                 _quit: quit,
-            }
+            };
+            owner._agent_link =
+                owner.start_agent_link(Arc::new(crate::local_agent::SystemLink), cx);
+            owner
         }))
     }
 
@@ -822,8 +835,16 @@ impl TaskHostOwner {
         &self,
         caller: &str,
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
+        self.host.issue_caller(caller);
+        self.claude_mcp_tools(caller)
+    }
+
+    /// Construct allowed tools without granting authority to an agent pane.
+    pub(crate) fn claude_mcp_tools(
+        &self,
+        caller: &str,
+    ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
-            self.host.issue_caller(caller);
             let mut tools = Vec::new();
             if servers.task_available {
                 tools.push(servers.task_mcp.claude_mcp_server(Some(caller)));
@@ -974,10 +995,20 @@ impl TaskHostOwner {
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
         let label = classify_operation(&envelope.operation).label;
         let caller = envelope.caller.as_deref().and_then(|uid| {
-            open_chats(cx)
+            self.caller_chats(cx)
                 .into_iter()
                 .find(|chat| chat.session_uid == uid)
         });
+        if let Some(uid) = envelope.caller.as_deref()
+            && self.agent_provenance_required(uid, cx)
+            && caller.is_none()
+            && self.live_terminal_caller(uid, cx).is_none()
+        {
+            envelope.reply.send(Err(format!(
+                "{label}: caller is not an open pane or a ready registered agent chat"
+            )));
+            return;
+        }
         let effect = self.host.dispatch_with_caller(
             envelope,
             caller.as_ref().and_then(|chat| chat.task_id.as_deref()),
@@ -1020,7 +1051,11 @@ impl TaskHostOwner {
                 reply,
                 caller,
                 request,
-            } => reply.send(html_render(request, caller.as_deref(), &open_chats(cx))),
+            } => reply.send(html_render(
+                request,
+                caller.as_deref(),
+                &self.caller_chats(cx),
+            )),
             // Iced's settings file is read on the background executor; the
             // panes are read back on the UI thread, which sends the reply.
             HostEffect::Read { reply, effect } => {
@@ -1171,7 +1206,7 @@ impl TaskHostOwner {
         if !self.host.services().is_preview() {
             self.host.require_issued_caller(caller, label)?;
         }
-        let chats = open_chats(cx);
+        let chats = self.caller_chats(cx);
         // A launched terminal's report is its task session's, as Iced's
         // facts list a task tab.
         let facts = TaskMutationFacts {
@@ -1312,7 +1347,7 @@ impl TaskHostOwner {
             self.apply_task_session_signal(task_id, None, cx);
         }
         let hosted = terminal
-            || open_chats(cx).iter().any(|chat| {
+            || self.caller_chats(cx).iter().any(|chat| {
                 chat.task_id.as_deref() == Some(task_id)
                     && chat.task_session_id.as_deref() == Some(session_id)
             });
@@ -1353,7 +1388,7 @@ impl TaskHostOwner {
         const TOOL: &str = "merge_plan_set";
         let target: Vec<PathBuf> = caller
             .and_then(|caller| {
-                open_chats(cx)
+                self.caller_chats(cx)
                     .into_iter()
                     .find(|chat| chat.session_uid == caller)
             })
@@ -1783,7 +1818,7 @@ impl TaskHostOwner {
     ) -> Result<(String, Vec<gitterm_core::chat_facts::ChildLink>), String> {
         let caller =
             caller.ok_or_else(|| gitterm_core::task_mcp::missing_plan_caller_error(tool))?;
-        let chat = open_chats(cx)
+        let chat = self.caller_chats(cx)
             .into_iter()
             .find(|chat| chat.session_uid == caller)
             .ok_or_else(|| {
@@ -1944,6 +1979,8 @@ impl TaskHostOwner {
     /// [`Self::shutdown`] at quit, with the killed terminals' children
     /// reaped on the background thread too.
     pub(crate) fn quit(&mut self, cx: &mut App) {
+        cx.set_global(crate::local_agent::Access(None));
+        self._agent_link = None;
         self.persist_live_worker_identities();
         let children = self.shutdown_children();
         let terminals = self.stop_terminals(cx);
@@ -1976,6 +2013,11 @@ impl TaskHostOwner {
         children: Vec<gitterm_core::shutdown::OwnedChild>,
     ) {
         // Cancel UI receivers before normal server teardown can wake them.
+        self._agent_link = None;
+        for uid in self.agent.registrations.keys() {
+            self.host.revoke_caller(uid);
+        }
+        self.agent = Default::default();
         self.server_events.clear();
         for session in self.launched.keys() {
             self.host.revoke_caller(session);
@@ -2175,6 +2217,7 @@ fn open_chats(cx: &App) -> Vec<OpenChat> {
         .read(cx)
         .chats
         .values()
+        .filter(|pane| !pane.read(cx).is_agent_local())
         .map(|pane| {
             let pane = pane.read(cx);
             let target = pane.target();

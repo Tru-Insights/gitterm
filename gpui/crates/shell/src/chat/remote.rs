@@ -90,6 +90,20 @@ impl ChatPane {
         self.controller.remote = binding.is_some();
         let agent_local = binding.as_ref().is_some_and(|binding| binding.agent_local);
         self.remote = binding;
+        if agent_local && self.saved.session_id.is_none() && self.live_tab.is_none() {
+            // The local-agent contract uses an app-minted UUID as MCP caller.
+            // Restores replace this with their persisted identity below.
+            let uid = uuid::Uuid::new_v4().to_string();
+            self.controller.target.session_uid = uid.clone();
+            self.saved.uid = uid.clone();
+            self.controller.source = self
+                .controller
+                .adapter
+                .begin_runtime(self.controller.target.clone());
+            if let Some(launch) = &mut self.deferred_live {
+                launch.caller = uid;
+            }
+        }
         if agent_local && let Some(tab) = &mut self.live_tab {
             tab.tab
                 .extra
@@ -176,7 +190,7 @@ impl ChatPane {
             self.saved.cwd.clone(),
             &settings,
             if remote.agent_local && attach.is_none() {
-                live_mcp_servers(&launch.services, &launch.caller, host, cx)?
+                live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
             } else {
                 vec![]
             },

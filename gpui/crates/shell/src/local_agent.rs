@@ -88,16 +88,27 @@ impl Start {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Deliver {
     pub id: String,
     pub session_uid: String,
     pub prompt: String,
 }
+/// Round-2 app-to-agent messages. Hello is supplied to `connect`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Ready,
+    Ack { session_uid: String },
+    Reject { session_uid: String, reason: String },
+    Deliver(Deliver),
+}
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
+    ReplayDone,
     Registered {
         session_uid: String,
-        chat_session_id: String,
+        agent_chat_id: String,
+        claude_session_id: Option<String>,
         workspace: String,
         cwd: PathBuf,
     },
@@ -108,6 +119,7 @@ pub(crate) enum Event {
         session_uid: String,
         busy: bool,
         turn_ended: bool,
+        rate_limit_json: Option<String>,
     },
     DeliveryResult {
         id: String,
@@ -118,7 +130,7 @@ pub(crate) enum Event {
 pub(crate) struct Connection {
     pub agent: RemoteAgentConfig,
     pub client: Arc<dyn crate::remote_client::RemoteClient>,
-    pub commands: mpsc::UnboundedSender<Deliver>,
+    pub commands: mpsc::UnboundedSender<Command>,
     pub events: mpsc::UnboundedReceiver<Event>,
 }
 /// A connection owns its event stream; dropping it unregisters the app.
@@ -130,7 +142,20 @@ pub(crate) trait LocalAgentLink: Send + Sync {
 /// Available only while Hello's link is live. Used by NEW chats, never to
 /// decide whether a saved agent tab should turn into a local harness.
 #[derive(Clone, Default)]
-pub(crate) struct Access(pub Option<crate::chat::remote::Binding>);
+pub(crate) struct Access(
+    pub  Option<(
+        crate::chat::remote::Binding,
+        mpsc::WeakUnboundedSender<Command>,
+    )>,
+);
+impl Access {
+    pub(crate) fn linked(
+        binding: crate::chat::remote::Binding,
+        commands: &mpsc::UnboundedSender<Command>,
+    ) -> Self {
+        Self(Some((binding, commands.downgrade())))
+    }
+}
 impl gpui::Global for Access {}
 
 #[cfg(test)]
@@ -205,64 +230,10 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
 }
 pub(crate) struct SystemLink;
 impl LocalAgentLink for SystemLink {
-    fn connect(&self, hello: Hello) -> Result<Connection, String> {
-        let binding = saved_binding()?;
-        let agent = binding.agent.clone();
-        let (done, ready) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new().name("gitterm-local-agent-link".into()).spawn(move || {
-            let result = (|| {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                    .map_err(|error| format!("Local agent runtime: {error}"))?;
-                let connected = done.clone();
-                runtime.block_on(async move {
-                    use gitterm_core::remote::protocol::v6::{self as wire, task_host_request, task_host_event};
-                    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.clone());
-                    let handshake = backend.handshake().await.map_err(|error| error.to_string())?;
-                    if !handshake.capabilities.iter().any(|c| c == "local_host") {
-                        return Err("Local agent predates local_host".into());
-                    }
-                    let (requests, input) = mpsc::unbounded_channel();
-                    requests.send(wire::TaskHostRequest { message: Some(task_host_request::Message::Hello(wire::TaskHostHello {
-                        task_mcp_url: hello.task_mcp_url, task_mcp_token: hello.task_mcp_token,
-                        browser_mcp_url: hello.browser_mcp_url, browser_mcp_token: hello.browser_mcp_token,
-                        app_pid: hello.app_pid, app_version: hello.app_version,
-                    })) }).map_err(|_| "Local agent Hello channel closed")?;
-                    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(5), backend.task_host_link(input)).await
-                        .map_err(|_| "Local agent Hello timed out")?.map_err(|error| error.to_string())?;
-                    let (commands, mut deliveries) = mpsc::unbounded_channel::<Deliver>();
-                    let (events, receiver) = mpsc::unbounded_channel();
-                    if connected.send(Ok(Connection {agent, client: binding.client, commands, events: receiver})).is_err() {
-                        return Ok(());
-                    }
-                    loop {
-                        tokio::select! {
-                            delivery = deliveries.recv() => {
-                                let Some(delivery) = delivery else { break; };
-                                if requests.send(wire::TaskHostRequest {message: Some(task_host_request::Message::Deliver(wire::TaskHostDeliver {
-                                    id: delivery.id, session_uid: delivery.session_uid, prompt: delivery.prompt,
-                                }))}).is_err() { break; }
-                            }
-                            event = stream.message() => {
-                                let Some(event) = event.map_err(|error| error.to_string())? else { break; };
-                                let event = match event.message {
-                                    Some(task_host_event::Message::ChatRegistered(e)) => Event::Registered { session_uid: e.session_uid, chat_session_id: e.chat_session_id, workspace: e.workspace, cwd: e.cwd.into() },
-                                    Some(task_host_event::Message::ChatUnregistered(e)) => Event::Unregistered {session_uid: e.session_uid},
-                                    Some(task_host_event::Message::ChatState(e)) => Event::State {session_uid: e.session_uid, busy: e.busy, turn_ended: e.turn_ended},
-                                    Some(task_host_event::Message::DeliveryResult(e)) => Event::DeliveryResult {id: e.id, status: e.status, detail: e.detail},
-                                    None => continue,
-                                };
-                                if events.send(event).is_err() { break; }
-                            }
-                        }
-                    }
-                    Ok::<_, String>(())
-                })
-            })();
-            if let Err(error) = result { let _ = done.send(Err(error)); }
-        }).map_err(|error| format!("Start local agent link: {error}"))?;
-        ready
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .map_err(|_| "Local agent link timed out")?
+    fn connect(&self, _hello: Hello) -> Result<Connection, String> {
+        // Lane A owns the real protocol. Do not disclose MCP tokens to an
+        // older agent whose proxy cannot enforce Ready/Ack/Reject.
+        Err("Local agent link unavailable: round-2 task-host protocol is not wired".into())
     }
 }
 
@@ -278,7 +249,9 @@ pub(crate) fn new_binding(
     {
         return None;
     }
-    cx.try_global::<Access>()?.0.clone()
+    let (binding, commands) = cx.try_global::<Access>()?.0.as_ref()?;
+    let commands = commands.upgrade()?;
+    (!commands.is_closed()).then(|| binding.clone())
 }
 
 #[cfg(test)]
@@ -322,7 +295,8 @@ mod link_boundary_tests {
         };
         cx.update(|cx| {
             assert!(new_binding(&workspace, true, cx).is_none());
-            cx.set_global(Access(Some(binding)));
+            let (commands, _receiver) = mpsc::unbounded_channel();
+            cx.set_global(Access::linked(binding, &commands));
             assert!(
                 new_binding(&workspace, true, cx).is_none(),
                 "switch defaults off"
