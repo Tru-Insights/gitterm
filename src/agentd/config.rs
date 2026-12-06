@@ -41,7 +41,7 @@ impl AgentConfigFile {
         Self::load_from_path(&Self::file_path())
     }
 
-    fn load_from_path(path: &std::path::Path) -> Result<Option<Self>, String> {
+    pub fn load_from_path(path: &std::path::Path) -> Result<Option<Self>, String> {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

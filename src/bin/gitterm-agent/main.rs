@@ -12,7 +12,7 @@ const DEFAULT_ADDR: &str = "127.0.0.1:8797";
 const AGENT_ADDR_ENV: &str = "GITTERM_V6_AGENT_ADDR";
 const AGENT_TOKEN_ENV: &str = "GITTERM_V6_AGENT_TOKEN";
 const AGENT_NAME_ENV: &str = "GITTERM_V6_AGENT_NAME";
-/// Overrides where the agent keeps its paired phones (tests and smoke runs
+/// Overrides where the agent keeps its token, chats and paired phones (tests and smoke runs
 /// that must not touch the real config dir).
 const AGENT_CONFIG_DIR_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
@@ -63,7 +63,8 @@ fn parse_serve_config(
     args: impl IntoIterator<Item = String>,
 ) -> Result<AgentServerConfig, Box<dyn Error + Send + Sync>> {
     let storage = agent_config_dir()?;
-    let file_config = AgentConfigFile::load()?.unwrap_or_default();
+    let file_config =
+        AgentConfigFile::load_from_path(&storage.join("config.json"))?.unwrap_or_default();
     let mut bind_addr = std::env::var(AGENT_ADDR_ENV)
         .ok()
         .or(file_config.bind_addr)
@@ -106,7 +107,7 @@ fn parse_serve_config(
     let phone = phone_bind_addr(bind_addr, phone_addr.as_deref())?.map(|(phone_addr, required)| {
         PhoneServerConfig {
             bind_addr: phone_addr,
-            store_dir: storage,
+            store_dir: storage.clone(),
             required,
             apns: file_config.apns,
         }
@@ -116,6 +117,7 @@ fn parse_serve_config(
         claude_chat_limits: Default::default(),
         bind_addr,
         auth_token,
+        store_dir: storage,
         agent_name,
         phone,
     })
@@ -190,7 +192,7 @@ Environment:
   {AGENT_ADDR_ENV}    default: {DEFAULT_ADDR}
   {AGENT_TOKEN_ENV}   required unless --token is passed
   {AGENT_NAME_ENV}    default: HOSTNAME/COMPUTERNAME/gitterm-v6-agent
-  {AGENT_CONFIG_DIR_ENV}  default: ~/.config/gitterm-v6-agent (paired phones)
+  {AGENT_CONFIG_DIR_ENV}  default: ~/.config/gitterm-v6-agent (token, chats and paired phones)
 
 Phone app:
   Served on the agent's host at the next port up (--addr 100.x.y.z:7777
@@ -199,7 +201,8 @@ Phone app:
 
 Config:
   ~/.config/gitterm-v6-agent/config.json may set bind_addr and agent_name.
-  Tokens are intentionally supplied by env/CLI in this skeleton."
+  Remote tokens are supplied by env/CLI. Local app access uses the private
+  token file in the agent config dir and loopback on the same agent port."
     );
 }
 

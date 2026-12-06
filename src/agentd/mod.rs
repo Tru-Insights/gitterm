@@ -8,3 +8,6 @@ pub mod phones;
 pub mod protocol;
 pub mod server;
 pub mod sessions;
+
+pub mod local_host;
+pub mod mcp_proxy;
