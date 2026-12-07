@@ -233,7 +233,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         {
             Some(status @ (DeliveryStatus::Delivered | DeliveryStatus::Failed { .. })) => status,
             _ => {
-                if !self
+                if self
                     .sink
                     .chat_state(&delivery.recipient.session_uid)
                     .map_err(|error| {
@@ -242,7 +242,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                             delivery.recipient.session_uid
                         )
                     })?
-                    .is_some_and(|state| !state.busy)
+                    .is_none_or(|state| state.busy)
                 {
                     return Ok(());
                 }
