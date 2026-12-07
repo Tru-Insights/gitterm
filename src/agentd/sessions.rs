@@ -57,6 +57,8 @@ struct SessionHandle {
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
     next_id: AtomicU64,
+    #[cfg(all(test, unix))]
+    worker_start_delay: Option<std::time::Duration>,
 }
 
 pub struct AttachHandles {
@@ -66,6 +68,14 @@ pub struct AttachHandles {
 }
 
 impl SessionManager {
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_worker_start_delay(delay: std::time::Duration) -> Self {
+        Self {
+            worker_start_delay: Some(delay),
+            ..Default::default()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start_session(
         &self,
@@ -141,7 +151,7 @@ impl SessionManager {
             let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical)?;
             let killer = portable_pty::ChildKiller::clone_killer(&child);
             (
-                Some(Arc::new(WorkerSession::new(child, cols, rows)?)),
+                Some(Arc::new(WorkerSession::new(child, cols, rows))),
                 None,
                 killer,
             )
@@ -153,7 +163,18 @@ impl SessionManager {
             let killer = child.clone_killer();
             (None, Some(child), killer)
         };
-        drop(pty.slave);
+        #[cfg(all(test, unix))]
+        if worker_launch.is_some() {
+            if let Some(delay) = self.worker_start_delay {
+                std::thread::sleep(delay);
+            }
+        }
+        // Darwin can discard unread output when the last slave descriptor
+        // closes. Keep ours until the child is reaped and the reader is dry.
+        let mut slave_guard = Some(pty.slave);
+        if worker.is_none() {
+            drop(slave_guard.take());
+        }
 
         let id = format!("sess-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let created_unix_secs = SystemTime::now()
@@ -190,14 +211,43 @@ impl SessionManager {
         let screen = worker.as_ref().map(|worker| worker.screen.clone());
         let read_exit = exit.clone();
         let read_output = output_tx.clone();
+        let read_worker = worker.clone();
+        // Pins the master descriptor used by poll until this reader finishes.
+        let read_handle = worker.as_ref().map(|_| handle.clone());
         let read_thread = std::thread::Builder::new()
             .name(format!("pty-read-{id}"))
             .spawn(move || {
+                #[cfg(unix)]
+                let reader_fd = read_handle
+                    .as_ref()
+                    .and_then(|handle| handle.master.lock().expect("master poisoned").as_raw_fd());
+                #[cfg(not(unix))]
+                let reader_fd = None;
                 let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
                 let mut buf = [0u8; 8192];
                 loop {
+                    if slave_guard.is_some() {
+                        match worker_output_ready(reader_fd) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if read_worker.as_ref().expect("worker reader").reaped() {
+                                    drop(slave_guard.take());
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                eprintln!("[worker] poll PTY output: {error}");
+                                break;
+                            }
+                        }
+                    }
                     match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            eprintln!("[agent] read PTY output: {error}");
+                            break;
+                        }
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
                             if let Some(screen) = &screen {
@@ -217,6 +267,7 @@ impl SessionManager {
                         }
                     }
                 }
+                drop(read_handle);
                 if let Some(mut child) = ordinary_child {
                     let code = child
                         .wait()
@@ -236,6 +287,15 @@ impl SessionManager {
             })?;
         if let Some(launch) = worker_launch {
             let worker = worker.as_ref().expect("worker configured").clone();
+            // A short child can be in kernel exit waiting for PTY drainage.
+            // Capture birth only once the reader exists, before publication.
+            if let Err(error) = worker.initialize_identity() {
+                worker.discard_unpublished();
+                if read_thread.join().is_err() {
+                    eprintln!("[worker] unpublished PTY reader panicked");
+                }
+                return Err(error);
+            }
             let reaper = worker.clone();
             let worker_id = id.clone();
             std::thread::Builder::new()
@@ -258,6 +318,7 @@ impl SessionManager {
                 })
                 .map_err(|err| {
                     worker.stop_now();
+                    worker.wait_reap();
                     format!("could not spawn worker reaper: {err}")
                 })?;
         }
@@ -410,6 +471,32 @@ impl SessionManager {
         }
         Ok(())
     }
+}
+
+// Only workers retain a slave guard. Poll avoids a permanently blocking read
+// when that guard is the sole open slave and the child produced no output.
+#[cfg(unix)]
+fn worker_output_ready(fd: Option<i32>) -> std::io::Result<bool> {
+    let fd = fd.ok_or_else(|| std::io::Error::other("worker PTY has no descriptor"))?;
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut poll, 1, 50) };
+        if result >= 0 {
+            return Ok(result > 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+#[cfg(not(unix))]
+fn worker_output_ready(_: Option<i32>) -> std::io::Result<bool> {
+    Err(std::io::Error::other("worker PTYs require Unix"))
 }
 
 #[cfg(test)]

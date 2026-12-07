@@ -363,30 +363,74 @@ struct ChildState {
 }
 
 impl WorkerSession {
-    pub fn new(child: std::process::Child, cols: u16, rows: u16) -> Result<Self, String> {
+    pub(crate) fn reaped(&self) -> bool {
+        self.child
+            .lock()
+            .expect("worker child poisoned")
+            .child
+            .is_none()
+    }
+
+    pub fn new(child: std::process::Child, cols: u16, rows: u16) -> Self {
         let pid = child.id();
-        let mut state = ChildState {
+        let state = ChildState {
             child: Some(child),
             code: None,
             pid,
             identity: None,
             terminating_until: None,
         };
-        match capture_identity(pid) {
-            Ok(identity) => state.identity = Some(identity),
-            // A fast child can already be a zombie, whose birth is unavailable
-            // on macOS. Its unreaped handle still pins the PID for cleanup.
-            Err(_) if child_exited(pid)? => {}
-            Err(error) => return Err(error),
-        }
-        Ok(Self {
+        Self {
             screen: Arc::new(Mutex::new(Term::new(
                 Default::default(),
                 &TermSize::new(cols as usize, rows as usize),
                 VoidListener,
             ))),
             child: Mutex::new(state),
-        })
+        }
+    }
+
+    pub(crate) fn initialize_identity(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let error = {
+                let mut state = self.child.lock().expect("worker child poisoned");
+                match capture_identity(state.pid) {
+                    Ok(identity) => {
+                        state.identity = Some(identity);
+                        return Ok(());
+                    }
+                    // A child in kernel exit may have no BSD info yet still
+                    // wait for PTY drainage. The reader is already running;
+                    // keep the unreaped child private until birth or exit is known.
+                    Err(_) if child_exited(state.pid)? => return Ok(()),
+                    Err(error) => error,
+                }
+            };
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn discard_unpublished(&self) {
+        #[cfg(unix)]
+        {
+            let state = self.child.lock().expect("worker child poisoned");
+            // Only startup uses this, before an id escapes. Our fresh unreaped
+            // child and setsid provenance reserve this group even if birth
+            // capture failed. Published termination still requires its birth.
+            if state.child.is_some()
+                && unsafe { libc::killpg(state.pid as i32, libc::SIGKILL) } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    eprintln!("[worker] stop unpublished group {}: {error}", state.pid);
+                }
+            }
+        }
+        self.wait_reap();
     }
 
     fn terminate(&self, expected: &LaunchIdentity, grace: Duration) -> Result<(), String> {
@@ -936,26 +980,45 @@ mod tests {
 
     #[tokio::test]
     async fn command_environment_is_exact_and_argv_is_not_interpolated() {
-        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        for _ in 0..32 {
+            let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+            let mut exits = workers.take_exit_events().unwrap();
+            let mut cmd = command("");
+            cmd.program = "/usr/bin/env".into();
+            cmd.args.clear();
+            cmd.env = [("ONLY_VARIABLE".into(), "literal $value; untouched".into())].into();
+            let id = workers.spawn(cmd, "env".into()).await.unwrap();
+            assert_eq!(exit(&mut exits).await.code, Some(0));
+            assert_eq!(
+                workers.screen_text(&id).unwrap().trim(),
+                "ONLY_VARIABLE=literal $value; untouched"
+            );
+            let mut cmd = command("");
+            cmd.program = "/usr/bin/printf".into();
+            cmd.args = vec!["%s".into(), "$(exit 99); $SHELL".into()];
+            let id = workers.spawn(cmd, "argv".into()).await.unwrap();
+            assert_eq!(exit(&mut exits).await.code, Some(0));
+            assert_eq!(
+                workers.screen_text(&id).unwrap().trim(),
+                "$(exit 99); $SHELL"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn child_exit_before_reader_start_retains_output() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::with_worker_start_delay(
+            Duration::from_millis(100),
+        )));
         let mut exits = workers.take_exit_events().unwrap();
         let mut cmd = command("");
-        cmd.program = "/usr/bin/env".into();
-        cmd.args.clear();
-        cmd.env = [("ONLY_VARIABLE".into(), "literal $value; untouched".into())].into();
-        let id = workers.spawn(cmd, "env".into()).await.unwrap();
-        assert_eq!(exit(&mut exits).await.code, Some(0));
-        assert_eq!(
-            workers.screen_text(&id).unwrap().trim(),
-            "ONLY_VARIABLE=literal $value; untouched"
-        );
-        let mut cmd = command("");
         cmd.program = "/usr/bin/printf".into();
-        cmd.args = vec!["%s".into(), "$(exit 99); $SHELL".into()];
-        let id = workers.spawn(cmd, "argv".into()).await.unwrap();
+        cmd.args = vec!["%s".into(), "before-reader-output".into()];
+        let id = workers.spawn(cmd, "before-reader".into()).await.unwrap();
         assert_eq!(exit(&mut exits).await.code, Some(0));
         assert_eq!(
             workers.screen_text(&id).unwrap().trim(),
-            "$(exit 99); $SHELL"
+            "before-reader-output"
         );
     }
 

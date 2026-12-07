@@ -61,6 +61,7 @@ pub struct LocalHost {
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
     delivery_path: PathBuf,
+    task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -151,6 +152,7 @@ impl LocalHost {
             records: Mutex::default(),
             path,
             delivery_path,
+            task_events: Mutex::default(),
         });
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
@@ -182,6 +184,16 @@ impl LocalHost {
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
         *self.app.tasks.lock().expect("task MCP poisoned") = tasks;
+    }
+
+    pub(super) fn install_task_events(&self, sender: Option<mpsc::UnboundedSender<ChatState>>) {
+        *self.task_events.lock().expect("task events poisoned") = sender;
+    }
+
+    fn task_chat_state(&self, state: ChatState) {
+        if let Some(sender) = &*self.task_events.lock().expect("task events poisoned") {
+            let _ = sender.send(state);
+        }
     }
 
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
@@ -227,7 +239,28 @@ impl LocalHost {
                 ));
             }
         }
+        let ended: Vec<_> = panes
+            .chats
+            .iter()
+            .filter(|pane| {
+                !pane.busy
+                    && app
+                        .panes
+                        .iter()
+                        .any(|old| old.session_uid == pane.session_uid && old.busy)
+            })
+            .map(|pane| ChatState {
+                session_uid: pane.session_uid.clone(),
+                busy: false,
+                turn_ended: true,
+                rate_limit_json: None,
+            })
+            .collect();
         app.panes = panes.chats;
+        drop(app);
+        for state in ended {
+            self.task_chat_state(state);
+        }
         Ok(())
     }
 
@@ -603,6 +636,9 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
+        if let task_host_event::Message::ChatState(state) = &message {
+            self.task_chat_state(state.clone());
+        }
         let sender = self.link.lock().expect("task link poisoned").sender.clone();
         if let Some(sender) = sender {
             let _ = sender.send(Ok(TaskHostEvent {
@@ -1750,6 +1786,42 @@ mod tests {
             .unwrap()
             .contains("invalid JSON"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "malformed registry");
+    }
+
+    #[tokio::test]
+    async fn pane_busy_to_idle_notifies_task_owner_after_ready_snapshot() {
+        use super::super::protocol::v6::{PaneChat, PaneChats};
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        host.install_task_events(Some(tx));
+        let (tx, _link) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let mut pane = PaneChat {
+            session_uid: uuid::Uuid::new_v4().to_string(),
+            busy: true,
+            ..Default::default()
+        };
+        host.set_pane_chats(PaneChats {
+            chats: vec![pane.clone()],
+        })
+        .unwrap();
+        assert!(events.try_recv().is_err());
+        pane.busy = false;
+        host.set_pane_chats(PaneChats {
+            chats: vec![pane.clone()],
+        })
+        .unwrap();
+        let ended = events.try_recv().unwrap();
+        assert_eq!(ended.session_uid, pane.session_uid);
+        assert!(ended.turn_ended && !ended.busy);
+        assert!(!host.pane_chats()[0].busy);
+        host.set_pane_chats(PaneChats { chats: vec![pane] })
+            .unwrap();
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

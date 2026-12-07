@@ -1,0 +1,483 @@
+//! Agent runtime for the shared executor. All ingress, progress and ticks are
+//! serialized by the owner; headless subprocesses run outside its mutex.
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use gitterm_core::{
+    codex_runner::{CodexRunEvent, CodexStop},
+    preview::service::classify_operation,
+    settings::DesktopSettings,
+    task_commands::{
+        SessionLaunch, TaskLaunchOrigin, TaskMutation, TaskMutationAction, TaskMutationCommand,
+    },
+    task_host::{
+        exec::{
+            effects::{ExecutorEffect, WorkerLaunchResult},
+            launch::{LaunchContext, Started},
+            runs::Outcome,
+        },
+        HostEffect,
+    },
+    task_mcp::{TaskControlEnvelope, TaskMcpConnection},
+    tasks::{HandoffStatus, TaskLifecycle},
+};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+
+use super::{
+    protocol::v6::{ChatState, HostActionRequest},
+    task_host::AgentExecutor,
+};
+
+pub(super) type ActionRequest = (HostActionRequest, oneshot::Sender<Result<Value, String>>);
+pub(super) struct LaunchInputs {
+    root: PathBuf,
+    home: PathBuf,
+    env: Vec<(String, String)>,
+    notify: String,
+}
+impl LaunchInputs {
+    pub fn new(root: &Path, connection: &TaskMcpConnection) -> Result<Self, String> {
+        let home = dirs::home_dir().ok_or("worker launch requires a home directory")?;
+        Ok(Self {
+            root: root.into(),
+            home,
+            env: connection.terminal_environment(None).into(),
+            notify: connection.notify_endpoint(),
+        })
+    }
+    fn settings(&self) -> Result<DesktopSettings, String> {
+        read_settings(&self.root)
+    }
+
+    fn context<'a>(
+        &'a self,
+        settings: &'a DesktopSettings,
+        caller: Option<&'a str>,
+        runs: usize,
+    ) -> LaunchContext<'a> {
+        LaunchContext {
+            settings,
+            env: &self.env,
+            notify_endpoint: &self.notify,
+            home: &self.home,
+            caller,
+            codex_runs: runs,
+            configure_browser: |command, _| command.into(),
+        }
+    }
+}
+
+pub(super) enum RunEvent {
+    Progress(String, CodexRunEvent),
+    Finished(String, Outcome),
+}
+struct Run {
+    stop: Option<CodexStop>,
+    task: tokio::task::JoinHandle<()>,
+}
+pub(super) struct Runs {
+    jobs: HashMap<String, Run>,
+    sender: mpsc::UnboundedSender<RunEvent>,
+    pub events: mpsc::UnboundedReceiver<RunEvent>,
+}
+impl Default for Runs {
+    fn default() -> Self {
+        let (sender, events) = mpsc::unbounded_channel();
+        Self {
+            jobs: HashMap::new(),
+            sender,
+            events,
+        }
+    }
+}
+impl Runs {
+    pub fn is_running(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    async fn drive(
+        &mut self,
+        exec: &mut AgentExecutor,
+        effects: Vec<ExecutorEffect>,
+        inputs: &LaunchInputs,
+        caller: Option<&str>,
+    ) {
+        let mut effects: VecDeque<_> = effects.into();
+        while let Some(effect) = effects.pop_front() {
+            match effect {
+                ExecutorEffect::Forward(HostEffect::LaunchSession { reply, launch }) => {
+                    let result = match inputs.settings() {
+                        Ok(settings) => exec
+                            .launch_worker(
+                                &launch,
+                                &inputs.context(&settings, caller, self.jobs.len()),
+                            )
+                            .await
+                            .map(started_value),
+                        Err(error) => Err(error),
+                    };
+                    reply.send(result);
+                }
+                ExecutorEffect::Forward(HostEffect::TurnEnded {
+                    reply,
+                    task_id,
+                    session_id,
+                }) => {
+                    let result = if exec.workers.terminal_turn_ended(&task_id, &session_id) {
+                        exec.apply_worker_session_signal(&task_id, None)
+                            .map(|()| json!({"task_id":task_id,"session_id":session_id,"waiting_for_input":true}))
+                    } else {
+                        Err("notify does not name an open Live worker session".into())
+                    };
+                    reply.send(result);
+                }
+                ExecutorEffect::Forward(_) => unreachable!("S1 forwards only launch and turn end"),
+                ExecutorEffect::WorkerLaunch {
+                    reply,
+                    launch,
+                    delegation_id,
+                    response,
+                    ..
+                } => {
+                    // S1 captured/rechecked the caller before publishing this launch.
+                    let caller = exec
+                        .host
+                        .store()
+                        .as_ref()
+                        .and_then(|store| store.delegation(&delegation_id))
+                        .map(|delegation| delegation.parent.session_uid.clone());
+                    let result = match inputs.settings() {
+                        Ok(settings) => exec
+                            .launch_worker(
+                                &launch,
+                                &inputs.context(&settings, caller.as_deref(), self.jobs.len()),
+                            )
+                            .await
+                            .and_then(|started| match started {
+                                Started::Queued(position) => {
+                                    Ok(WorkerLaunchResult::Queued(position))
+                                }
+                                Started::Session(value) => value["session_id"]
+                                    .as_str()
+                                    .map(|id| WorkerLaunchResult::Session(id.into()))
+                                    .ok_or("worker launch returned no session id".into()),
+                            }),
+                        Err(error) => Err(error),
+                    };
+                    exec.worker_launch_finished(&delegation_id, reply, response, result);
+                }
+                ExecutorEffect::WorkerHandoff { session_id, status } => {
+                    if status != HandoffStatus::Progress {
+                        exec.workers
+                            .worker_reported_live(&session_id, status == HandoffStatus::Done);
+                    }
+                }
+                ExecutorEffect::Run {
+                    id,
+                    run,
+                    environment,
+                } => {
+                    let sender = self.sender.clone();
+                    let run_id = id.clone();
+                    let stop = environment.stop.clone();
+                    let task = tokio::spawn(async move {
+                        let (progress, mut events) = mpsc::unbounded_channel();
+                        let future = AgentExecutor::run_codex(run, environment, progress);
+                        tokio::pin!(future);
+                        let outcome = loop {
+                            tokio::select! {
+                                biased;
+                                Some(event) = events.recv() => { let _ = sender.send(RunEvent::Progress(run_id.clone(), event)); }
+                                outcome = &mut future => break outcome,
+                            }
+                        };
+                        while let Ok(event) = events.try_recv() {
+                            let _ = sender.send(RunEvent::Progress(run_id.clone(), event));
+                        }
+                        let _ = sender.send(RunEvent::Finished(run_id, outcome));
+                    });
+                    self.jobs.insert(id, Run { stop, task });
+                }
+            }
+            effects.extend(exec.take_effects());
+        }
+    }
+    pub async fn event(
+        &mut self,
+        exec: &mut AgentExecutor,
+        event: RunEvent,
+        inputs: &LaunchInputs,
+    ) {
+        match event {
+            RunEvent::Progress(id, event) => exec.run_progress(&id, event),
+            RunEvent::Finished(id, outcome) => {
+                if let Some(run) = self.jobs.remove(&id) {
+                    report_join(run.task.await);
+                }
+                let effects = exec.finish_run(&id, outcome).await;
+                self.drive(exec, effects, inputs, None).await;
+            }
+        }
+    }
+    pub async fn shutdown(&mut self) {
+        for run in self.jobs.values() {
+            if let Some(stop) = &run.stop {
+                stop.stop();
+            }
+        }
+        for (_, run) in self.jobs.drain() {
+            report_join(run.task.await);
+        }
+    }
+}
+fn report_join(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        eprintln!("[agent] join delegation run: {error}");
+    }
+}
+fn started_value(started: Started) -> Value {
+    match started {
+        Started::Session(value) => value,
+        Started::Queued(position) => json!({"queued":true,"queue_position":position}),
+    }
+}
+fn report(result: Result<(), String>) {
+    if let Err(error) = result {
+        eprintln!("[agent] task executor: {error}");
+    }
+}
+
+pub(super) async fn dispatch(
+    exec: &mut AgentExecutor,
+    envelope: TaskControlEnvelope,
+    inputs: &LaunchInputs,
+    runs: &mut Runs,
+) {
+    let caller_uid = envelope.caller.clone();
+    let label = classify_operation(&envelope.operation).label;
+    let worker = envelope.caller.as_deref().and_then(|uid| {
+        exec.workers
+            .session_states()
+            .into_iter()
+            .find(|state| state.target.session_uid == uid)
+    });
+    let (task, cwd) = if let Some(worker) = worker {
+        let task = worker.target.task_id;
+        let cwd = task
+            .as_deref()
+            .and_then(|id| exec.host.store().as_ref()?.get(id)?.worktree.path.clone());
+        (task, cwd)
+    } else {
+        match envelope
+            .caller
+            .as_deref()
+            .map(|uid| exec.callers.caller(uid))
+            .transpose()
+        {
+            Err(error) => {
+                envelope.reply.send(Err(error));
+                return;
+            }
+            Ok(caller) => {
+                if let Some(uid) = &envelope.caller {
+                    exec.host.issue_caller(uid);
+                }
+                (
+                    caller
+                        .as_ref()
+                        .and_then(|caller| caller.target.task_id.clone()),
+                    caller.map(|caller| caller.tab.cwd),
+                )
+            }
+        }
+    };
+    if let Some(effect) = exec
+        .host
+        .dispatch_with_caller(envelope, task.as_deref(), cwd.as_deref())
+    {
+        let effects = exec.execute_effect(effect, label).await;
+        runs.drive(exec, effects, inputs, caller_uid.as_deref())
+            .await;
+    }
+}
+
+pub(super) async fn chat_state(exec: &mut AgentExecutor, state: ChatState) {
+    if let Some(reading) = state.rate_limit_json.and_then(|json| {
+        serde_json::from_str::<gitterm_core::chat::types::RateLimitReading>(&json).ok()
+    }) {
+        exec.workers.plan_limits.observe_claude_rate_limit(&reading);
+    }
+    if state.turn_ended {
+        let result = read_settings(exec.host.services().state_root())
+            .map(|settings| settings.delegations.auto_tell);
+        match result {
+            Ok(auto_tell) => report(exec.chat_turn_ended(&state.session_uid, auto_tell).await),
+            Err(error) => report(Err(error)),
+        }
+    }
+}
+fn read_settings(root: &Path) -> Result<DesktopSettings, String> {
+    let path = root.join("settings.json");
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("read task settings: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("read task settings: {e}")),
+    }
+}
+pub(super) async fn deliver(exec: &mut AgentExecutor, inputs: &LaunchInputs) {
+    match inputs.settings() {
+        Ok(settings) => {
+            report(exec.deliver_results(settings.delegations.auto_tell).await);
+            close_final(exec, settings.delegations.auto_tell).await;
+        }
+        Err(error) => report(Err(error)),
+    }
+}
+async fn close_final(exec: &mut AgentExecutor, auto_tell: bool) {
+    match exec.final_workers_ready(auto_tell) {
+        Ok(ready) => report(exec.close_final_workers(&ready).await),
+        Err(error) => report(Err(error)),
+    }
+}
+pub(super) async fn tick(exec: &mut AgentExecutor, inputs: &LaunchInputs, runs: &mut Runs) {
+    // Shell order: exits, limits, identities, expiry, watchdogs, closure, queue.
+    if let Err(error) = exec.drain_worker_exits() {
+        report(Err(error));
+        return;
+    }
+    let sessions = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| inputs.home.join(".codex"))
+        .join("sessions");
+    exec.poll_worker_plan_limits(Some(sessions), Instant::now())
+        .await;
+    report(exec.persist_worker_identities());
+    report(exec.expire_worker_limits_at(chrono::Utc::now()));
+    report(
+        exec.poll_task_watchdogs_at(&inputs.home, Instant::now(), chrono::Utc::now())
+            .await,
+    );
+    match inputs.settings() {
+        Ok(settings) => {
+            close_final(exec, settings.delegations.auto_tell).await;
+            report(
+                exec.promote_worker_queue(&inputs.context(&settings, None, runs.jobs.len()))
+                    .await,
+            );
+        }
+        Err(error) => report(Err(error)),
+    }
+    exec.start_queued_runs().await;
+    let effects = exec.take_effects();
+    runs.drive(exec, effects, inputs, None).await;
+}
+
+pub(super) async fn action(
+    exec: &mut AgentExecutor,
+    request: HostActionRequest,
+    inputs: &LaunchInputs,
+    runs: &mut Runs,
+) -> Result<Value, String> {
+    use super::protocol::v6::host_action_request::Action;
+    match request.action.ok_or("HostAction requires an action")? {
+        Action::SendDelegation(action) => {
+            exec.callers.caller(&action.session_uid)?;
+            exec.send_delegation(
+                &action.session_uid,
+                &action.delegation_id,
+                &action.finding_ids,
+            )
+            .await?;
+        }
+        Action::DismissDelegation(action) => {
+            exec.callers.caller(&action.session_uid)?;
+            let chats = exec.delivery_chats()?;
+            let chat = chats
+                .iter()
+                .find(|chat| chat.session_uid == action.session_uid)
+                .ok_or("delegation chat is closed")?;
+            let dismissal = exec.host.dismiss_delegation(
+                &chats,
+                chat.tab_id,
+                &action.delegation_id,
+                &chrono::Utc::now().to_rfc3339(),
+            )?;
+            for id in dismissal.abort {
+                if let Some(run) = runs.jobs.get(&id) {
+                    if let Some(stop) = &run.stop {
+                        stop.stop();
+                    }
+                }
+            }
+            dismissal.saved?;
+        }
+        Action::LaunchFromUi(action) => {
+            let settings = inputs.settings()?;
+            return exec
+                .launch_worker(
+                    &SessionLaunch {
+                        task_id: action.task_id,
+                        preset_name: action.preset_name,
+                        origin: TaskLaunchOrigin::User,
+                        user_model_choice: false,
+                    },
+                    &inputs.context(&settings, None, runs.jobs.len()),
+                )
+                .await
+                .map(started_value);
+        }
+        Action::CloseWorker(action) => {
+            if !exec.workers.session_states().iter().any(|state| {
+                state.target.task_id.as_deref() == Some(&action.task_id)
+                    && state.target.task_session_id.as_deref() == Some(&action.task_session_id)
+            }) {
+                return Err("no owned worker session for this task".into());
+            }
+            exec.stop_worker(&action.task_session_id).await?;
+        }
+        Action::StopTask(action) => {
+            let settings = inputs.settings()?;
+            let facts = exec.worker_launch_facts(&settings);
+            let decision = exec
+                .host
+                .reduce_mutation(
+                    TaskMutationCommand {
+                        reply: None,
+                        mutation: TaskMutation::Stop {
+                            task_id: action.task_id.clone(),
+                        },
+                    },
+                    &facts,
+                )
+                .action?;
+            exec.host
+                .services()
+                .task_action(&decision, None)
+                .map_err(|error| error.notice().to_string())?;
+            let TaskMutationAction::StopTask { targets, .. } = decision else {
+                return Err("task stop did not produce stop targets".into());
+            };
+            if targets.iter().any(|target| {
+                target
+                    .task_session_id
+                    .as_deref()
+                    .is_none_or(|id| exec.workers.worker_id(id).is_none())
+            }) {
+                return Err("task has app-owned sessions; close them in the app before stopping its workers".into());
+            }
+            for target in targets {
+                exec.stop_worker(target.task_session_id.as_deref().unwrap())
+                    .await?;
+            }
+            exec.apply_worker_session_signal(
+                &action.task_id,
+                Some((TaskLifecycle::Stopped, None)),
+            )?;
+        }
+    }
+    Ok(json!({"ok":true}))
+}
