@@ -462,9 +462,18 @@ pub fn repos_touched(work: &[&ChatIndexEntry]) -> Vec<RepoTouched> {
     repos
 }
 
-/// The work's issue keys, most mentioned first. Provenance is established by
-/// chat facts; a typed key does not require a matching checkout name.
-pub fn work_issue_keys(per_chat: &[&[String]], _names: &[&str]) -> Vec<String> {
+/// The work's issue keys, most mentioned first. A key is kept only when
+/// its prefix also appears in one of `names` (the work's owned branch and
+/// worktree folder names): a prefix seen only in chat text never
+/// qualifies. Zero-padded (`ARTIST-00`) numbers are dropped everywhere,
+/// including as the source of a prefix; year-like ones (`ABC-2024`) are kept.
+pub fn work_issue_keys(per_chat: &[&[String]], names: &[&str]) -> Vec<String> {
+    let name_prefixes: HashSet<String> = names
+        .iter()
+        .flat_map(|name| chat_facts::issue_keys_in_name(name))
+        .filter(|key| plausible_key(key))
+        .filter_map(|key| key_prefix(&key).map(str::to_string))
+        .collect();
     let mut key_count: HashMap<&str, usize> = HashMap::new();
     for keys in per_chat {
         for key in keys.iter() {
@@ -473,10 +482,16 @@ pub fn work_issue_keys(per_chat: &[&[String]], _names: &[&str]) -> Vec<String> {
     }
     let mut kept: Vec<(&str, usize)> = key_count
         .into_iter()
-        .filter(|(key, _)| plausible_key(key))
+        .filter(|(key, _)| {
+            plausible_key(key) && key_prefix(key).is_some_and(|p| name_prefixes.contains(p))
+        })
         .collect();
     kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     kept.into_iter().map(|(key, _)| key.to_string()).collect()
+}
+
+fn key_prefix(key: &str) -> Option<&str> {
+    key.split_once('-').map(|(prefix, _)| prefix)
 }
 
 /// Not zero-padded (`-00`, `-05`). Year-like numbers (`ABC-2024`) are real.
@@ -1384,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_issue_keys_do_not_need_a_prefix_on_an_owned_name() {
+    fn issue_keys_need_a_prefix_on_an_owned_name() {
         let a = keys(&[
             "PRJ-101",
             "GPT-5",
@@ -1398,7 +1413,8 @@ mod tests {
         ]);
         let b = keys(&["PRJ-101", "PRJ-102", "OPS-8", "LOCAL-2576"]);
         let per_chat: Vec<&[String]> = vec![&a, &b];
-        // Branch names do not establish or restrict the source keys.
+        // PRJ, OPS and ABC (a year-like number is a real key) name owned
+        // branches or worktree folders; the rest are text only.
         let kept = work_issue_keys(
             &per_chat,
             &[
@@ -1408,21 +1424,8 @@ mod tests {
                 "main",
             ],
         );
-        assert_eq!(
-            kept,
-            [
-                "PRJ-101",
-                "ABC-2024",
-                "BETA-2026",
-                "C8-10014",
-                "LOCAL-2576",
-                "OPS-7",
-                "OPS-8",
-                "PRJ-102",
-                "RELEASE-7"
-            ]
-        );
-        assert_eq!(work_issue_keys(&per_chat, &[]), kept);
+        assert_eq!(kept, ["PRJ-101", "ABC-2024", "OPS-7", "OPS-8", "PRJ-102"]);
+        assert!(work_issue_keys(&per_chat, &[]).is_empty());
         let padded = keys(&["PRJ-05"]);
         assert!(work_issue_keys(&[&padded], &["prj-101-x"]).is_empty());
         // Words after a name's key give no prefixes: chat text naming
