@@ -2524,6 +2524,7 @@ dependencies = [
 name = "gitterm-v6"
 version = "6.0.0"
 dependencies = [
+ "alacritty_terminal",
  "axum 0.8.9",
  "base64 0.22.1",
  "chrono",
