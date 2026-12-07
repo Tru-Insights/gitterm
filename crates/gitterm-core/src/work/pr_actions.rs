@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Which row action the confirmation runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
     Approve,
     Merge,
@@ -24,7 +24,7 @@ pub enum ActionKind {
 }
 
 /// The Approve / Merge / Ready confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrActionConfirm {
     pub key: PrKey,
     pub kind: ActionKind,
@@ -553,7 +553,7 @@ mod tests {
 }
 
 /// Work's two local writes; the shared row reducers above remain Iced's rules.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LocalControl {
     ClearHold { root: String, key: PrKey },
     DismissNews { pr: String, news: String },

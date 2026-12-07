@@ -387,6 +387,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .outbox
                 .push(ExecutorEffect::WorkerHandoff { session_id, status });
         }
+        if status != HandoffStatus::Progress {
+            if let Some(id) = &report_to {
+                self.request_finished_prs(id);
+            }
+        }
         let mut value = self.task_value(&task)?;
         value["handoff_status"] = serde_json::Value::String(status.label().to_string());
         value["delegation_id"] = report_to
@@ -868,6 +873,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .collect::<Vec<_>>();
         self.authorize_write(label, &targets)?;
         let (conversation, links) = self.caller_conversation("merge_plan_set", caller)?;
+        let live_prs = self.effects.prs.clone();
+        let _pr_serial = live_prs
+            .as_ref()
+            .map(|p| p.serial.lock().map_err(|_| "PR watch lock poisoned"))
+            .transpose()?;
         let config = self.host.services().state_root();
         let root = facts_root(&crate::chat_facts::facts_dir(config), &links, &conversation).1;
         let entries = merge_plan::validate_entries(request.entries)?;
@@ -893,14 +903,24 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
         merge_plan::write_plan(&dir, &plan)
             .map_err(|error| format!("the merge plan was not saved: {error}"))?;
-        let mut value = merge_plan_value(config, &links, &conversation);
+        let mut value = live_prs
+            .as_ref()
+            .map(|p| p.merge_plan(&conversation, &links))
+            .unwrap_or_else(|| merge_plan_value(config, &links, &conversation));
         value["kept_holds"] = json!(kept.iter().map(|key| key.label()).collect::<Vec<_>>());
         Ok(value)
     }
-    /// P3 agent ownership uses the shell's saved-file merge-plan path. The
-    /// live PR overlay remains in the app's PR watch, outside this executor.
+    pub(super) fn request_finished_prs(&self, id: &str) {
+        if let (Some(prs), Some(store)) = (&self.effects.prs, self.host.store().as_ref()) {
+            prs.task_finished(store, id);
+        }
+    }
+    /// The agent-owned watcher supplies the same live overlay as the desktop.
     fn merge_plan_get(&self, caller: Option<&str>) -> Result<Value, String> {
         let (conversation, links) = self.caller_conversation("merge_plan_get", caller)?;
+        if let Some(prs) = &self.effects.prs {
+            return Ok(prs.merge_plan(&conversation, &links));
+        }
         Ok(merge_plan_value(
             self.host.services().state_root(),
             &links,

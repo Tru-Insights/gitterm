@@ -13,6 +13,7 @@ use std::{collections::VecDeque as MirrorQueue, sync::Mutex as MirrorMutex};
 #[derive(Default)]
 struct MirrorFake {
     offline: bool,
+    no_pr_watch: bool,
     reject: bool,
     reject_later: std::sync::atomic::AtomicBool,
     hellos: MirrorMutex<Vec<MirrorHello>>,
@@ -37,7 +38,7 @@ impl MirrorLink for MirrorFake {
             agent_name: "fixture".into(),
             agent_version: "fixture".into(),
             protocol_version: gitterm_core::remote::client::PROTOCOL_VERSION,
-            capabilities: vec!["local_host".into(), "task_host".into()],
+            capabilities: if self.no_pr_watch { vec!["local_host".into(), "task_host".into()] } else { vec!["local_host".into(), "task_host".into(), "pr_watch".into()] },
             home_dir: "/fixture".into(),
         })
     }
@@ -253,6 +254,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     });
     peer.workers
         .send(Ok(MirrorSnapshot {
+            pr_watch_json: None,
             revision: 1,
             workers: vec![MirrorWorker {
                 task_id: "worker".into(),
@@ -764,6 +766,7 @@ done
     let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
     peer.workers
         .send(Ok(MirrorSnapshot {
+            pr_watch_json: None,
             revision: 1,
             workers: vec![MirrorWorker {
                 task_id: "worker".into(),
@@ -906,4 +909,63 @@ done
     });
     mirror_wait(vcx, |_| !super::launch_tests::exists(pid2.trim()));
     owner.update(vcx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mut TestAppContext) {
+    if child("tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let _task_lock = HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
+    let (owner, _sender) = start_mirror(&fixture, fake.clone(), true, cx);
+    let services = Arc::new(ServiceContext::production(&fixture.iced, "pr-mirror-fixture").unwrap().for_gpui_live());
+    cx.update(|cx| {
+        let link = owner.read(cx).pr_watch_link();
+        crate::pr_live::LivePrs::install(services, true, link, cx);
+    });
+    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    mirror_until(&mut peer, cx, |c| matches!(c, MirrorCommand::Ready));
+    let mut snapshot = gitterm_core::work::pr_watch::Snapshot::default();
+    let key = gitterm_core::merge_plan::PrKey::new("owner/repo", 53);
+    snapshot.watch.prs.insert(key.id(), gitterm_core::prs::WatchedPr::new(key.clone()));
+    snapshot.groups.insert("workspace".into(), vec![gitterm_core::work::pr_watch::PullRequestGroup { root: "root".into(), title: "Example".into(), prs: vec![snapshot.watch.prs[&key.id()].clone()] }]);
+    peer.workers.send(Ok(MirrorSnapshot { revision: 1, workers: vec![], pr_watch_json: Some(serde_json::to_string(&snapshot).unwrap()) })).unwrap();
+    mirror_wait(cx, |cx| cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().read(|s| s.groups.contains_key("workspace"))));
+    let live = cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().clone());
+    assert!(live.is_mirror());
+    // No default test client exists; a local loop would fail and overwrite the
+    // streamed error state. Calling its scan explicitly must also be read-only.
+    live.poll_worker_jobs().unwrap();
+    assert!(live.read(|s| s.error.is_none()));
+    let control = gitterm_core::work::pr_actions::LocalControl::ClearHold { root: "root".into(), key };
+    let other = tempfile::tempdir().unwrap();
+    let desktop = gitterm_core::desktop_store::DesktopStore::with_lock(Arc::new(HostLock::acquire(other.path()).unwrap())).unwrap();
+    live.local_control(&desktop, control.clone()).unwrap();
+    live.note_live_prs("root", &[]).unwrap();
+    live.facts_job(gitterm_core::work::pr_watch::Command::FlushFacts { chat: "root".into(), pending: Default::default(), children: vec![], transcript: None, home: None, repos: vec![] })().unwrap();
+    assert!(matches!(cx.update(|cx| crate::data::TaskSource::resolve(&fixture.iced, cx)), crate::data::TaskSource::Mirror(_)));
+
+    let actions = fake.actions.lock().unwrap();
+    assert!(actions.iter().any(|action| matches!(action, MirrorAction::PrWatch(action) if matches!(serde_json::from_str::<gitterm_core::work::pr_watch::Command>(&action.command_json), Ok(gitterm_core::work::pr_watch::Command::Control(found)) if found == control))));
+    assert!(!fixture.iced.join("pr-watch.json").exists());
+    assert!(!fixture.iced.join("merge-plans").exists());
+    assert!(!fixture.iced.join("chat-facts").exists());
+    drop(actions);
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_pr_watch_capability_missing_never_claims_local_writer(cx: &mut TestAppContext) {
+    if child("tru150_pr_watch_capability_missing_never_claims_local_writer") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake { no_pr_watch: true, ..Default::default() });
+    let (owner, _sender) = start_mirror(&fixture, fake, true, cx);
+    assert!(owner.read_with(cx, |owner, _| owner.tasks_read_only()));
+    assert!(!fixture.iced.join("pr-watch.json").exists());
+    owner.update(cx, |owner, _| owner.shutdown());
 }

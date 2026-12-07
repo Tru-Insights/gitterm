@@ -445,6 +445,7 @@ impl GitTermAgent for GitTermAgentService {
         let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
+            capabilities.push("pr_watch".into());
         }
         if self.phone.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());

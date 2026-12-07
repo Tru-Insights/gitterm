@@ -59,6 +59,7 @@ impl git_term_agent_server::GitTermAgent for Fixture {
         self.record("watch_tasks", request);
         Ok(Response::new(tokio_stream::iter(vec![Ok(
             WatchTasksEvent {
+                pr_watch_json: None,
                 revision: 1,
                 workers: vec![],
             },

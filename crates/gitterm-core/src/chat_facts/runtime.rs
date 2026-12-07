@@ -129,7 +129,7 @@ fn child_title(text: &str) -> Option<String> {
 }
 
 /// One path a tool call touched, before git resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RawTouch {
     pub kind: TouchKind,
     pub path: PathBuf,
@@ -155,7 +155,7 @@ fn injected_issue_prompt(text: &str) -> bool {
 
 /// Facts as observed, before paths are resolved against git. Live tabs
 /// and transcript scans both produce these.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RawFacts {
     pub touches: Vec<RawTouch>,
     /// Issue keys mentioned by the user, or returned by `linear issue
@@ -1326,7 +1326,7 @@ fn created_linear_issue_keys(command: &str, output: &str) -> Vec<String> {
     keys
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum RepoWorkTarget {
     Directory(PathBuf),
     Github(String),

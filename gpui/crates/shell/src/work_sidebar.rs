@@ -272,12 +272,7 @@ struct Control {
     action: Action,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PullRequestGroup {
-    pub root: String,
-    pub title: String,
-    pub prs: Vec<gitterm_core::prs::WatchedPr>,
-}
+pub(crate) use gitterm_core::work::pr_watch::PullRequestGroup;
 
 #[derive(Clone, Default)]
 struct Row {
@@ -802,10 +797,16 @@ impl WorkSidebar {
                 } else {
                     focus
                 };
-                let plans = gitterm_core::merge_plan::load_plans(
-                    &gitterm_core::merge_plan::plans_dir(&source.config),
-                );
-                let accounts = read_pr_accounts(&source.config);
+                let (plans, accounts) = if matches!(tasks, crate::data::TaskSource::Mirror(_)) {
+                    (Default::default(), Default::default())
+                } else {
+                    (
+                        gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(
+                            &source.config,
+                        )),
+                        read_pr_accounts(&source.config),
+                    )
+                };
                 let result = crate::data::IcedWorkData::read(
                     &source.config,
                     &tasks,
@@ -2458,16 +2459,25 @@ impl WorkSidebar {
             return;
         };
         live.read(|snapshot| {
-            if let Some(saved) = self.source.as_ref().and_then(|source| {
-                source
-                    .workspaces
-                    .get(self.workspace.id.saturating_sub(1) as usize)
-            }) && let Some(groups) = snapshot
-                .groups
-                .get(&crate::workspace_config::iced_layout_key(saved))
-                && self.pull_requests != *groups
-            {
-                self.pull_requests = groups.clone();
+            let groups = self
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    source
+                        .workspaces
+                        .get(self.workspace.id.saturating_sub(1) as usize)
+                })
+                .and_then(|saved| {
+                    snapshot
+                        .groups
+                        .get(&crate::workspace_config::iced_layout_key(saved))
+                });
+            if let Some(groups) = groups {
+                if self.pull_requests != *groups {
+                    self.pull_requests = groups.clone();
+                }
+            } else if live.is_mirror() {
+                self.pull_requests.clear();
             }
             for group in &mut self.pull_requests {
                 for pr in &mut group.prs {

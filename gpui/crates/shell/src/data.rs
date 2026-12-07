@@ -93,6 +93,9 @@ impl RosterFacts {
 pub(crate) enum TaskSource {
     /// Admitted Live root: index loads may persist missed workspace PRs.
     Live(std::path::PathBuf),
+    /// Agent-owned tasks and PRs: catalog reads never catch up PR facts or
+    /// load PR state from disk; LivePrs supplies the stream projection.
+    Mirror(std::path::PathBuf),
     /// The host store's own file under the preview root. B4 seeds it from
     /// Iced's file (re-seeded every 2 s, replaced only by an atomic rename of
     /// a validated copy) and loads the host's store from it, so loading it
@@ -107,7 +110,11 @@ impl TaskSource {
     /// `iced_config` is Iced's config root, used only when the host is down.
     pub(crate) fn resolve(iced_config: &std::path::Path, cx: &App) -> Self {
         if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
-            return Self::Live(live.root.join("tasks.json"));
+            return if live.is_mirror() {
+                Self::Mirror(live.root.join("tasks.json"))
+            } else {
+                Self::Live(live.root.join("tasks.json"))
+            };
         }
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         Self::choose(crate::task_panel::host(cx), iced_config, &LOGGED, |line| {
@@ -141,7 +148,7 @@ impl TaskSource {
         &self,
     ) -> Result<gitterm_core::tasks::TaskStore, gitterm_core::tasks::TaskStoreError> {
         match self {
-            Self::Live(path) | Self::Host(path) | Self::Iced(path) => {
+            Self::Live(path) | Self::Mirror(path) | Self::Host(path) | Self::Iced(path) => {
                 gitterm_core::tasks::TaskStore::load(path)
             }
         }
@@ -1120,10 +1127,14 @@ impl IcedWorkData {
             focus,
             documents: local.then_some(request),
         };
-        let watch =
-            gitterm_core::prs::WatchFile::load(&gitterm_core::prs::WatchFile::path_in(config));
-        let plans =
-            gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(config));
+        let (watch, plans) = if matches!(task_source, TaskSource::Mirror(_)) {
+            (Default::default(), Default::default())
+        } else {
+            (
+                gitterm_core::prs::WatchFile::load(&gitterm_core::prs::WatchFile::path_in(config)),
+                gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(config)),
+            )
+        };
         let roots: Vec<_> = if saved.chats.is_empty() {
             summary
                 .coordinators

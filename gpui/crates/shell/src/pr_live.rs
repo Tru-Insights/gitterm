@@ -66,6 +66,9 @@ impl Snapshot {
 }
 #[derive(Clone)]
 pub(crate) struct LivePrs {
+    mirror: Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>>,
+    mirror_commands:
+        Option<tokio::sync::mpsc::UnboundedSender<gitterm_core::work::pr_watch::Command>>,
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
     pub root: PathBuf,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
@@ -123,10 +126,30 @@ impl LivePrs {
     pub fn install(
         services: Arc<gitterm_core::preview::service::ServiceContext>,
         auto_tell: bool,
+        mirror: Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>>,
         cx: &mut App,
     ) {
         assert!(!services.is_preview());
+        let mirror_commands = mirror
+            .as_ref()
+            .and_then(|link| link.as_ref().ok())
+            .map(|link| {
+                let link = link.clone();
+                let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+                cx.background_executor()
+                    .spawn(async move {
+                        while let Some(command) = commands.recv().await {
+                            if let Err(error) = mirror_command(&link, command) {
+                                eprintln!("[pr-watch] {error}");
+                            }
+                        }
+                    })
+                    .detach();
+                sender
+            });
         let this = Self {
+            mirror,
+            mirror_commands,
             read_cache: Default::default(),
             root: services.state_root().into(),
             services,
@@ -144,6 +167,16 @@ impl LivePrs {
             auto_tell,
             pending_told: Default::default(),
         };
+        if let Some(link) = &this.mirror {
+            this.snapshot.lock().expect("new PR snapshot").error = Some(
+                link.as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or("Waiting for agent PR watch".into()),
+            );
+            cx.set_global(this);
+            return;
+        }
         let drain = this.clone();
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
             barrier.register("pr-watch", move || drain.finish());
@@ -239,6 +272,11 @@ impl LivePrs {
         self.read_cache.scope(|| self.refresh_cached())
     }
     fn refresh_cached(&self) -> Result<(), String> {
+        if self.mirror.is_some() {
+            return self
+                .forward(gitterm_core::work::pr_watch::Command::Refresh)
+                .map(|_| ());
+        }
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
@@ -511,6 +549,16 @@ impl LivePrs {
         guard: &Guard,
         confirm: &mut gitterm_core::work::pr_actions::PrActionConfirm,
     ) -> Result<String, String> {
+        if self.mirror.is_some() {
+            return self
+                .forward(gitterm_core::work::pr_watch::Command::Confirm {
+                    guard: Box::new(guard.clone()),
+                    confirm: confirm.clone(),
+                })?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("Invalid PR confirmation response".into());
+        }
         self.execute(guard, confirm, &mut *(self.client)()?)
     }
     pub fn execute(
@@ -519,6 +567,9 @@ impl LivePrs {
         confirm: &mut gitterm_core::work::pr_actions::PrActionConfirm,
         github: &mut (impl Github + ?Sized),
     ) -> Result<String, String> {
+        if self.mirror.is_some() {
+            return Err("PR execution belongs to the agent".into());
+        }
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
@@ -552,6 +603,11 @@ impl LivePrs {
         store: &gitterm_core::desktop_store::DesktopStore,
         control: gitterm_core::work::pr_actions::LocalControl,
     ) -> Result<(), String> {
+        if self.mirror.is_some() {
+            return self
+                .forward(gitterm_core::work::pr_watch::Command::Control(control))
+                .map(|_| ());
+        }
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
@@ -587,6 +643,12 @@ impl LivePrs {
         &self,
         branch: &gitterm_core::work::pr_discovery::TaskBranch,
     ) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::TaskBranch(
+                branch.clone(),
+            ));
+            return;
+        }
         let Ok(mut snapshot) = crate::lock(&self.snapshot, "Access PR snapshot") else {
             return;
         };
@@ -603,9 +665,17 @@ impl LivePrs {
         self.wake.notify_one();
     }
     pub fn wake(&self) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::Wake);
+            return;
+        }
         self.wake.notify_one();
     }
     pub(crate) fn row_opened(&self, id: String, now: Instant) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::RowOpened(id));
+            return;
+        }
         let Ok(mut focused) = crate::lock(&self.focused, "Request focused PR refresh") else {
             return;
         };
@@ -613,6 +683,10 @@ impl LivePrs {
         self.wake();
     }
     pub fn window_focused(&self, now: Instant) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::WindowFocused);
+            return;
+        }
         let Ok(mut focused) = crate::lock(&self.focused, "Request focused PR refresh") else {
             return;
         };
@@ -620,6 +694,10 @@ impl LivePrs {
         self.wake();
     }
     pub fn request_worker_scan(&self, cx: &App) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::WorkerScan);
+            return;
+        }
         let worker = self.clone();
         cx.background_executor()
             .spawn(async move {
@@ -633,6 +711,9 @@ impl LivePrs {
         self.read_cache.scope(|| self.poll_worker_jobs_cached())
     }
     fn poll_worker_jobs_cached(&self) -> Result<(), String> {
+        if self.mirror.is_some() {
+            return Ok(());
+        }
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -756,10 +837,22 @@ impl LivePrs {
         Ok(())
     }
     pub fn request_refresh(&self) {
+        if self.mirror.is_some() {
+            self.queue(gitterm_core::work::pr_watch::Command::Refresh);
+            return;
+        }
         self.refresh_requested.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
     pub fn note_live_prs(&self, chat: &str, prs: &[PrRef]) -> Result<(), String> {
+        if self.mirror.is_some() {
+            return self
+                .forward(gitterm_core::work::pr_watch::Command::Note {
+                    chat: chat.into(),
+                    prs: prs.to_vec(),
+                })
+                .map(|_| ());
+        }
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
@@ -793,6 +886,11 @@ impl LivePrs {
         Ok(())
     }
     pub fn review(&self, key: &merge_plan::PrKey) -> Result<(), String> {
+        if self.mirror.is_some() {
+            return self
+                .forward(gitterm_core::work::pr_watch::Command::Review(key.clone()))
+                .map(|_| ());
+        }
         let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         let _user = self.user_ops.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
@@ -850,6 +948,8 @@ impl LivePrs {
         client: ClientFactory,
     ) -> Self {
         Self {
+            mirror: None,
+            mirror_commands: None,
             read_cache: Default::default(),
             root: root.into(),
             services: Arc::new(
@@ -877,6 +977,17 @@ impl LivePrs {
         conversation: &str,
         links: &[chat_facts::ChildLink],
     ) -> serde_json::Value {
+        if self.is_mirror() {
+            return self.read(|s| {
+                let root = chat_facts::root_chat_of(&s.index, conversation, || s.links.clone());
+                prs::merge_plan_value(
+                    &root,
+                    s.plans.get(&root),
+                    &s.watch,
+                    s.found.get(&root).cloned().unwrap_or_default(),
+                )
+            });
+        }
         let mut snapshot = self.snapshot();
         snapshot.links = links.to_vec();
         snapshot.index = self.current_tree(links);
@@ -1042,7 +1153,11 @@ fn auto_tells(
 }
 impl crate::Shell {
     pub(crate) fn auto_tell_pr_news(&self, cx: &mut gpui::Context<Self>) {
-        let Some(live) = cx.try_global::<LivePrs>().cloned().filter(|l| l.auto_tell) else {
+        let Some(live) = cx
+            .try_global::<LivePrs>()
+            .cloned()
+            .filter(|l| l.auto_tell && !l.is_mirror())
+        else {
             return;
         };
         let mut chats = HashMap::new();
@@ -2109,4 +2224,66 @@ fn poisoned_pr_snapshot_reports_error_and_stops_refresh() {
         repo: "owner/repo".into(),
         branch: "fixture".into(),
     });
+}
+
+fn mirror_command(
+    link: &Arc<dyn crate::local_agent::LocalAgentLink>,
+    command: gitterm_core::work::pr_watch::Command,
+) -> Result<serde_json::Value, String> {
+    use gitterm_core::remote::client::{HostAction, PrWatchAction};
+    let command_json =
+        serde_json::to_string(&command).map_err(|e| format!("Encode PR command: {e}"))?;
+    link.host_action(HostAction::PrWatch(PrWatchAction { command_json }))
+}
+impl LivePrs {
+    pub(crate) fn is_mirror(&self) -> bool {
+        self.mirror.is_some()
+    }
+    fn forward(
+        &self,
+        command: gitterm_core::work::pr_watch::Command,
+    ) -> Result<serde_json::Value, String> {
+        let link = self
+            .mirror
+            .as_ref()
+            .ok_or("PR mirror unavailable")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        mirror_command(link, command)
+    }
+    fn queue(&self, command: gitterm_core::work::pr_watch::Command) {
+        if let Some(sender) = &self.mirror_commands {
+            let _ = sender.send(command);
+        }
+    }
+    pub(crate) fn mirror_unavailable(&self, error: String) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.error = Some(error);
+        }
+    }
+    pub(crate) fn accept_snapshot(&self, json: &str) -> Result<(), String> {
+        let agent: gitterm_core::work::pr_watch::Snapshot =
+            serde_json::from_str(json).map_err(|e| format!("Read agent PR snapshot: {e}"))?;
+        let mut snapshot = crate::lock(&self.snapshot, "Publish agent PR snapshot")?;
+        *snapshot = Snapshot {
+            watch: agent.watch,
+            plans: agent.plans,
+            accounts: agent.accounts,
+            logins: agent.logins,
+            groups: agent.groups,
+            found: agent.found,
+            index: agent.index,
+            links: agent.links,
+            error: agent.error,
+            ..Default::default()
+        };
+        Ok(())
+    }
+    pub(crate) fn facts_job(
+        &self,
+        command: gitterm_core::work::pr_watch::Command,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let live = self.clone();
+        move || live.forward(command).map(|_| ())
+    }
 }

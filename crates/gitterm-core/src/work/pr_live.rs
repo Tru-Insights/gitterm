@@ -149,7 +149,7 @@ impl Github for Gh {
 }
 
 /// Ephemeral opening facts; never serialized into Iced's files.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Guard {
     key: PrKey,
     snapshot: PrSnapshot,

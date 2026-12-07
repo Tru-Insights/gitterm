@@ -114,6 +114,22 @@ impl AgentTaskHost {
             callers.clone(),
         );
         executor.initialize_workers()?;
+        #[cfg(not(test))]
+        let pr_client: gitterm_core::work::pr_watch::ClientFactory =
+            Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?)));
+        #[cfg(test)]
+        let pr_client: gitterm_core::work::pr_watch::ClientFactory =
+            Arc::new(|| Err("PR client not supplied by test".into()));
+        #[cfg(not(test))]
+        let pr_home = dirs::home_dir();
+        #[cfg(test)]
+        let pr_home = None;
+        let prs = Arc::new(gitterm_core::work::pr_watch::LivePrs::new(
+            Arc::new(services.clone()),
+            pr_home,
+            pr_client,
+        ));
+        executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let (connection, mcp) = gitterm_core::task_mcp::prepare_on(
             gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
@@ -137,6 +153,7 @@ impl AgentTaskHost {
         let (snapshots, _) = watch::channel(WatchTasksEvent {
             revision: 1,
             workers: Vec::new(),
+            pr_watch_json: None,
         });
         let owner = Arc::new(Self {
             executor: executor.clone(),
@@ -223,7 +240,19 @@ impl AgentTaskHost {
                 eprintln!("[agent] task MCP stopped: {error}");
             }
         });
-        owner.runtime.lock().unwrap().extend([driver, mcp]);
+        let pr_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
+        let pr_local = Arc::downgrade(local);
+        let pr_snapshots = owner.snapshots.clone();
+        let pr_stopped = owner.stopped.clone();
+        let pr_watch = tokio::spawn(async move {
+            let _lock = pr_lock;
+            super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+        });
+        owner
+            .runtime
+            .lock()
+            .unwrap()
+            .extend([driver, mcp, pr_watch]);
         let url = owner
             .connection
             .lock()

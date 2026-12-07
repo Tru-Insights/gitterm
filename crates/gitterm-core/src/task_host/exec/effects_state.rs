@@ -7,6 +7,7 @@ use std::{
 };
 #[derive(Default)]
 pub struct EffectsState {
+    pub prs: Option<std::sync::Arc<crate::work::pr_watch::LivePrs>>,
     /// Preview composition supplies the same scoped root as ServiceContext.
     /// Production composition leaves this empty; S5 owns its store lock.
     pub preview: Option<std::sync::Arc<crate::preview::Preview>>,

@@ -136,7 +136,7 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 /// These contracts are available before the agent advertises `task_host`.
 pub use super::protocol::v6::{
     host_action_request::Action as HostAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, LaunchFromUiAction, SendDelegationAction,
+    HostActionRequest, HostActionResponse, LaunchFromUiAction, PrWatchAction, SendDelegationAction,
     StopTaskAction, TaskControlRequest, TaskControlResponse, TaskWorkerRow, WatchTasksEvent,
     WatchTasksRequest,
 };
@@ -668,6 +668,8 @@ impl RemoteAgentBackend {
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         GitTermAgentClient::new(channel)
+            // PR snapshots include the local chat/facts index.
+            .max_decoding_message_size(usize::MAX)
             .watch_tasks(request)
             .await
             .map(|r| r.into_inner())

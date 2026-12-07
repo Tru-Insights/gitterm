@@ -34,7 +34,13 @@ impl Startup {
                 Ok(hello)
                     if hello.owns_tasks && hello.capabilities.iter().any(|c| c == "task_host") =>
                 {
-                    Decision::Mirror(link)
+                    if hello.capabilities.iter().any(|c| c == "pr_watch") {
+                        Decision::Mirror(link)
+                    } else {
+                        Decision::ReadOnly(
+                            "Agent is missing PR watch support; update the agent".into(),
+                        )
+                    }
                 }
                 Ok(_) => Decision::fallback(root, "Agent is not hosting tasks")?,
                 Err(error) => Decision::fallback(root, &format!("Agent unavailable: {error}"))?,
@@ -134,6 +140,16 @@ pub(super) async fn receive<T>(
     }
 }
 impl TaskHostOwner {
+    pub(crate) fn pr_watch_link(&self) -> Option<Result<Arc<dyn LocalAgentLink>, String>> {
+        self.task_read_only.then(|| {
+            self.mirror.as_ref().map(|m| m.link.clone()).ok_or_else(|| {
+                self.notice
+                    .clone()
+                    .unwrap_or("PR watch is read-only".into())
+            })
+        })
+    }
+
     pub(crate) fn tasks_read_only(&self) -> bool {
         self.task_read_only
     }
@@ -439,6 +455,18 @@ impl TaskHostOwner {
         self.task_lock = Some(Arc::new(lock));
         self.resume_browser_host(cx)?;
         self.task_read_only = false;
+        if let Some(prs) = cx
+            .try_global::<crate::pr_live::LivePrs>()
+            .filter(|p| p.is_mirror())
+            .cloned()
+        {
+            crate::pr_live::LivePrs::install(
+                Arc::new(self.host.services().clone()),
+                prs.auto_tell,
+                None,
+                cx,
+            );
+        }
         self.own_tasks = self
             .host
             .store()
@@ -615,9 +643,24 @@ impl TaskHostOwner {
         }
         mirror.revision = Some(snapshot.revision);
         mirror.workers = snapshot.workers;
+        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>()
+            && let Some(json) = snapshot.pr_watch_json
+        {
+            if let Err(error) = live.accept_snapshot(&json) {
+                self.raise(error, cx);
+            }
+            cx.refresh_windows();
+        }
         cx.notify();
     }
-    pub(super) fn mirror_disconnected(&mut self) {
+    pub(super) fn mirror_disconnected(&mut self, cx: &mut Context<Self>) {
+        if let Some(live) = cx
+            .try_global::<crate::pr_live::LivePrs>()
+            .filter(|p| p.is_mirror())
+        {
+            live.mirror_unavailable("Agent disconnected; PR state may be stale".into());
+            cx.refresh_windows();
+        }
         self.clear_worker_snapshot();
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp = None;
