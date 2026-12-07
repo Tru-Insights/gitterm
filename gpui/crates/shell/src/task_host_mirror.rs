@@ -1,4 +1,4 @@
-//! Opt-in task ownership: the desktop owns panes/browser; the agent owns tasks.
+//! Opt-in task ownership: the desktop owns panes; the agent owns tasks and browser MCP.
 use super::*;
 use crate::local_agent::{Connection, Hello, LinkError, LocalAgentLink};
 use gitterm_core::remote::{
@@ -79,6 +79,7 @@ impl Decision {
             Some(Mirror {
                 link,
                 mcp: None,
+                browser: None,
                 workers: vec![],
                 revision: None,
                 panes: None,
@@ -91,8 +92,9 @@ impl Decision {
     }
 }
 pub(super) struct Mirror {
-    link: Arc<dyn LocalAgentLink>,
+    pub(super) link: Arc<dyn LocalAgentLink>,
     pub mcp: Option<TaskMcpConnection>,
+    pub browser: Option<BrowserMcpEndpoint>,
     pub workers: Vec<TaskWorkerRow>,
     revision: Option<u64>,
     panes: Option<PaneChats>,
@@ -100,12 +102,12 @@ pub(super) struct Mirror {
     // Terminal receipts survive reconnects: the agent retries the same UUID.
     receipts: HashMap<String, PaneDeliveryResult>,
 }
-pub(super) fn hello(browser: &BrowserMcpConnection) -> Hello {
+pub(super) fn hello() -> Hello {
     Hello {
         task_mcp_url: String::new(),
         task_mcp_token: String::new(),
-        browser_mcp_url: browser.endpoint().into(),
-        browser_mcp_token: browser.terminal_environment(None)[1].1.clone(),
+        browser_mcp_url: String::new(),
+        browser_mcp_token: String::new(),
         app_pid: std::process::id(),
         app_version: SERVER_VERSION.into(),
     }
@@ -215,7 +217,7 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
         let link = self.mirror.as_ref()?.link.clone();
-        let hello = hello(&self.servers.as_ref()?.browser);
+        let hello = hello();
         Some(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
             let mut first = first;
             let mut backoff = Duration::from_secs(1);
@@ -433,6 +435,7 @@ impl TaskHostOwner {
                 }
             }));
         self.task_lock = Some(Arc::new(lock));
+        self.resume_browser_host(cx)?;
         self.task_read_only = false;
         self.own_tasks = self
             .host
@@ -455,6 +458,88 @@ impl TaskHostOwner {
         cx.notify();
         Ok(())
     }
+    /// Re-enter local browser ownership only after the task lock is acquired.
+    fn resume_browser_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let services = Arc::new(self.host.services().clone());
+        let servers = self.servers.as_mut().context(SHUT_DOWN)?;
+        if servers.browser.is_some() {
+            return Ok(());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let (connection, server) = {
+            let _entered = servers.runtime.enter();
+            if self.ephemeral_listeners {
+                gitterm_browser::browser_mcp::prepare_scoped(
+                    services,
+                    ListenerBind::LoopbackEphemeral,
+                    SERVER_VERSION,
+                )
+            } else {
+                gitterm_browser::browser_mcp::prepare_production_scoped(services, SERVER_VERSION)
+            }
+        }
+        .context("bind browser MCP after ownership changed")?;
+        let server = server.with_caller_admission(Arc::new(move |uid, expected| {
+            let send = send.clone();
+            Box::pin(async move {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                send.send((uid, expected, reply))
+                    .map_err(|_| "Browser caller admission closed".to_string())?;
+                result
+                    .await
+                    .map_err(|_| "Browser caller admission stopped".to_string())?
+            })
+        }));
+        let (stopped, result) = std::sync::mpsc::channel();
+        servers.jobs.push(servers.runtime.spawn(async move {
+            let _ = stopped.send(server.run().await);
+        }));
+        servers.browser = Some(connection);
+        servers.browser_available = true;
+        self._browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+            let mut poll = IngressPoll::default();
+            loop {
+                match receive.try_recv() {
+                    Ok((uid, expected, reply)) => {
+                        poll.activity();
+                        let admission = owner
+                            .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
+                            .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
+                        let _ = reply.send(admission);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(poll.empty_poll(false)).await
+                    }
+                }
+            }
+        });
+        self.server_events
+            .push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let mut poll = IngressPoll::default();
+                loop {
+                    match result.try_recv() {
+                        Ok(result) => {
+                            let _ = owner
+                                .update(cx, |owner, cx| owner.server_stopped(true, result, cx));
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor().timer(poll.empty_poll(false)).await
+                        }
+                    }
+                }
+            }));
+        Ok(())
+    }
+
+    pub(crate) fn chat_mcp_ready(&self) -> bool {
+        self.mirror.as_ref().is_none_or(|mirror| {
+            self.agent.linked() && mirror.mcp.is_some() && mirror.browser.is_some()
+        })
+    }
+
     pub(crate) fn mirrors_tasks(&self) -> bool {
         self.mirror.is_some()
     }
@@ -534,6 +619,7 @@ impl TaskHostOwner {
         self.clear_worker_snapshot();
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp = None;
+            mirror.browser = None;
             mirror.panes = None;
         }
     }

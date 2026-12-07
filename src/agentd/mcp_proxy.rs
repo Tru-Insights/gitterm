@@ -10,6 +10,7 @@ use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
 pub struct AppLink {
     pub state: Mutex<AppConnection>,
     pub tasks: Mutex<Option<OwnedTasks>>,
+    pub browser: Mutex<Option<(String, String)>>,
 }
 pub struct OwnedTasks {
     pub url: String,
@@ -22,6 +23,7 @@ pub struct AppConnection {
     pub ready: bool,
     pub accepted: HashSet<String>,
     pub panes: Vec<super::protocol::v6::PaneChat>,
+    pub browser_callers: HashSet<String>,
 }
 
 pub struct McpProxy {
@@ -91,10 +93,11 @@ pub fn validate_hello(hello: &TaskHostHello, agent_owns_tasks: bool) -> Result<(
         ));
     }
     let task = (!mirror).then_some((&hello.task_mcp_url, &hello.task_mcp_token));
-    for (url, token) in task
-        .into_iter()
-        .chain([(&hello.browser_mcp_url, &hello.browser_mcp_token)])
-    {
+    let browser = (!(agent_owns_tasks
+        && hello.browser_mcp_url.is_empty()
+        && hello.browser_mcp_token.is_empty()))
+    .then_some((&hello.browser_mcp_url, &hello.browser_mcp_token));
+    for (url, token) in task.into_iter().chain(browser) {
         let parsed = url::Url::parse(url)
             .map_err(|_| tonic::Status::invalid_argument("invalid MCP backend URL"))?;
         let loopback = parsed
@@ -170,6 +173,8 @@ async fn forward(
         } else {
             None
         }
+    } else if request.uri().path() == "/browser/mcp" {
+        app.browser.lock().expect("browser MCP poisoned").clone()
     } else {
         None
     };
@@ -293,12 +298,19 @@ mod tests {
         }
         let proxy = McpProxy::start("fixture-mac".into(), app.clone()).unwrap();
         let client = Client::new();
-        for method in [Method::POST, Method::GET, Method::DELETE] {
+        for (route, method) in [
+            ("tasks", Method::POST),
+            ("tasks", Method::GET),
+            ("tasks", Method::DELETE),
+            ("browser", Method::POST),
+            ("browser", Method::GET),
+            ("browser", Method::DELETE),
+        ] {
             let response = client
                 .request(
                     Request::builder()
                         .method(method.clone())
-                        .uri(format!("{}/tasks/mcp?caller=chat%2Fuid", proxy.endpoint))
+                        .uri(format!("{}/{route}/mcp?caller=chat%2Fuid", proxy.endpoint))
                         .header("authorization", format!("Bearer {}", proxy.token))
                         .header("mcp-session-id", "session-one")
                         .body(Body::empty())
@@ -390,6 +402,12 @@ mod tests {
         assert!(validate_hello(&mirror, true).is_ok());
         mirror.browser_mcp_token.clear();
         assert!(validate_hello(&mirror, true).is_err());
+        mirror.browser_mcp_url.clear();
+        assert!(validate_hello(&mirror, true).is_ok());
+        let mut browserless = hello("http://127.0.0.1:123/mcp");
+        browserless.browser_mcp_url.clear();
+        browserless.browser_mcp_token.clear();
+        assert!(validate_hello(&browserless, false).is_err());
         let mut half = hello("http://127.0.0.1:123/mcp");
         half.task_mcp_token.clear();
         assert!(validate_hello(&half, true).is_err());

@@ -46,6 +46,7 @@ pub struct AgentTaskHost {
     runtime: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
+    browser: super::browser_host::BrowserHost,
     stopped: tokio_util::sync::CancellationToken,
 }
 
@@ -107,7 +108,7 @@ impl AgentTaskHost {
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
         let mut executor = Executor::new(
-            TaskHost::new(Some(store), services, commands.clone()),
+            TaskHost::new(Some(store), services.clone(), commands.clone()),
             terminals,
             AgentDeliverySink(Arc::downgrade(local)),
             callers.clone(),
@@ -118,11 +119,18 @@ impl AgentTaskHost {
             gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
             token.clone(),
             commands.clone(),
-            Arc::new(|_| Box::pin(async { Err("HTML preview requires the desktop".into()) })),
+            gitterm_browser::browser_control::html_preview_runner_in(&services),
             super::config::AGENT_VERSION,
         )
         .map_err(|e| format!("start agent task MCP: {e}"))?;
-        let inputs = super::task_executor::LaunchInputs::new(root, &connection)?;
+        let browser = super::browser_host::BrowserHost::start(
+            Arc::new(services),
+            Arc::downgrade(&executor),
+            callers.clone(),
+            Arc::downgrade(local),
+        )?;
+        let inputs =
+            super::task_executor::LaunchInputs::new(root, &connection, &browser.connection)?;
         let (actions, mut action_rx) = mpsc::unbounded_channel();
         let (events, mut event_rx) = mpsc::unbounded_channel();
         local.install_task_events(Some(events));
@@ -141,6 +149,7 @@ impl AgentTaskHost {
             runtime: Mutex::new(Vec::new()),
             connection: Mutex::new(Some(connection)),
             snapshots,
+            browser,
             stopped: tokio_util::sync::CancellationToken::new(),
         });
         owner.publish(&owner.executor.try_lock().expect("new executor"));
@@ -223,12 +232,35 @@ impl AgentTaskHost {
             .unwrap()
             .endpoint()
             .to_owned();
+        local.install_browser(Some((
+            owner.browser.connection.endpoint().into(),
+            owner.browser.connection.terminal_environment(None)[1]
+                .1
+                .clone(),
+        )));
         local.install_tasks(Some(super::mcp_proxy::OwnedTasks {
             url,
             token,
             callers,
         }));
         Ok(Some(owner))
+    }
+
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.browser.recordings.clone()
+    }
+
+    pub async fn browser_ui(
+        &self,
+        request: gitterm_browser::browser_mcp::BrowserUiRequest,
+    ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
+        if let gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot { callers, .. } = &request {
+            self.local
+                .upgrade()
+                .ok_or("browser owner stopped")?
+                .set_browser_callers(callers)?;
+        }
+        self.browser.connection.desktop(request).await
     }
 
     pub fn owns_tasks(&self) -> bool {
@@ -326,6 +358,10 @@ impl AgentTaskHost {
                 .await
                 .map_err(|e| format!("join task host runtime: {e}"))?;
         }
+        self.browser.shutdown().await?;
+        if let Some(local) = self.local.upgrade() {
+            local.install_browser(None);
+        }
         let exec = self.executor.lock().await;
         exec.host.shutdown();
         exec.terminals.shutdown().await?;
@@ -346,6 +382,7 @@ impl Drop for AgentTaskHost {
         self.stopped.cancel();
         if let Some(local) = self.local.upgrade() {
             local.install_tasks(None);
+            local.install_browser(None);
             local.install_task_events(None);
         }
         // Dropping handles detaches the driver: close above makes it drain its

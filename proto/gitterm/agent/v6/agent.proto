@@ -10,6 +10,8 @@ service GitTermAgent {
   // P3 contracts, capability "task_host" (not advertised until implemented).
   rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
   rpc HostAction(HostActionRequest) returns (HostActionResponse);
+  // Local operator browser controls/evidence; never exposed through MCP.
+  rpc BrowserUi(BrowserUiRequest) returns (BrowserUiResponse);
   rpc WatchTasks(WatchTasksRequest) returns (stream WatchTasksEvent);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
@@ -464,9 +466,9 @@ message TaskHostEvent {
   }
 }
 // Agent -> app, before ReplayDone on every link while the agent owns tasks:
-// its loopback task MCP endpoint and bearer, for the app's pane descriptors.
+// its loopback task and browser MCP endpoints and bearers, for pane descriptors.
 // A new link (reconnect or agent restart) always carries the current value.
-message TaskMcp { string url = 1; string token = 2; }
+message TaskMcp { string url = 1; string token = 2; string browser_url = 3; string browser_token = 4; }
 message ChatRegistered {
   string session_uid = 1;
   string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
@@ -576,3 +578,6 @@ message PaneChatTarget {
   optional string task_id = 3;
   optional string task_session_id = 4;
 }
+
+message BrowserUiRequest { string request_json = 1; }
+message BrowserUiResponse { string result_json = 1; }

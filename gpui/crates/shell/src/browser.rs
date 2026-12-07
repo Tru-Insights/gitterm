@@ -28,14 +28,14 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct Host {
+pub(crate) struct LocalHost {
     pub browser: BrowserControlService,
     pub engine: BrowserEngine,
     pub runtime: tokio::runtime::Handle,
     pub services: Arc<ServiceContext>,
     pub admission: gitterm_browser::browser_mcp::BrowserUiAdmission,
 }
-impl Host {
+impl LocalHost {
     async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
         self.admission.run(self.perform_action(action)).await
     }
@@ -82,6 +82,115 @@ impl Host {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum Host {
+    Local(LocalHost),
+    Agent {
+        link: Arc<dyn crate::local_agent::LocalAgentLink>,
+        runtime: tokio::runtime::Handle,
+        callers: Vec<String>,
+        generation: u64,
+    },
+}
+impl Host {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Local(_) => 0,
+            Self::Agent { generation, .. } => *generation,
+        }
+    }
+    fn runtime(&self) -> tokio::runtime::Handle {
+        match self {
+            Self::Local(host) => host.runtime.clone(),
+            Self::Agent { runtime, .. } => runtime.clone(),
+        }
+    }
+    async fn remote(
+        &self,
+        request: gitterm_browser::browser_mcp::BrowserUiRequest,
+    ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
+        let Self::Agent { link, .. } = self else {
+            unreachable!()
+        };
+        let link = link.clone();
+        tokio::task::spawn_blocking(move || link.browser_ui(request))
+            .await
+            .map_err(|e| format!("Browser UI worker: {e}"))?
+    }
+    async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
+        if let Self::Local(host) = self {
+            return host.action(action).await;
+        }
+        use gitterm_browser::browser_mcp::BrowserUiRequest as R;
+        let request = match action {
+            BrowserAction::Open => R::Open,
+            BrowserAction::Focus => R::Focus,
+            BrowserAction::Disconnect => R::Disconnect,
+            BrowserAction::Evidence => return Ok(None),
+        };
+        self.remote(request).await.map(|r| r.status)
+    }
+    async fn refresh(
+        &self,
+        previous: HashMap<String, String>,
+        labels: HashMap<String, String>,
+    ) -> Result<
+        (
+            Result<(), String>,
+            HashMap<String, String>,
+            Result<BrowserStatus, String>,
+            BrowserTelemetrySnapshot,
+        ),
+        String,
+    > {
+        if let Self::Local(host) = self {
+            return host
+                .admission
+                .run(async {
+                    let sync = if previous != labels {
+                        let released: HashSet<_> = previous
+                            .keys()
+                            .filter(|key| !labels.contains_key(*key))
+                            .cloned()
+                            .collect();
+                        async {
+                            host.engine.release_owners(&released).await?;
+                            host.browser.set_owner_labels(labels.clone()).await
+                        }
+                        .await
+                        .map_err(|e| format!("could not sync browser target owners: {e}"))
+                    } else {
+                        Ok(())
+                    };
+                    let status = host
+                        .browser
+                        .status()
+                        .await
+                        .map_err(|e| format!("could not refresh managed browser status: {e}"));
+                    Ok((sync, labels, status, host.browser.telemetry().await))
+                })
+                .await;
+        }
+        let response = self
+            .remote(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+                labels: labels.clone(),
+                callers: match self {
+                    Self::Agent { callers, .. } => callers.clone(),
+                    _ => vec![],
+                },
+            })
+            .await?;
+        Ok((
+            Ok(()),
+            labels,
+            response
+                .status
+                .ok_or_else(|| "Agent browser status missing".into()),
+            response.telemetry,
+        ))
+    }
+}
+
 pub(crate) struct State {
     available: bool,
     status: Option<BrowserStatus>,
@@ -89,6 +198,7 @@ pub(crate) struct State {
     error: Option<String>,
     sticky: bool,
     telemetry: BrowserTelemetrySnapshot,
+    source_generation: u64,
     labels: HashMap<String, String>,
     images: HashMap<u64, Arc<Image>>,
     pub evidence_open: bool,
@@ -113,12 +223,23 @@ impl State {
             error: None,
             sticky: false,
             telemetry: Default::default(),
+            source_generation: 0,
             labels: Default::default(),
             images: Default::default(),
             evidence_open: false,
             focus: cx.focus_handle(),
             return_focus: None,
             _telemetry: None,
+        }
+    }
+    fn source(&mut self, generation: u64) {
+        if self.source_generation != generation {
+            self.source_generation = generation;
+            self.telemetry = Default::default();
+            self.images.clear();
+            self.labels.clear();
+            self.status = None;
+            self.action = None;
         }
     }
     fn running(&self) -> bool {
@@ -266,8 +387,9 @@ pub(crate) fn terminal_environment(
         .extend(env.into_iter().map(|(k, v)| (k, Some(v))));
     // Live's interactive CLI launches also need Iced's shell integration
     // (including the Codex wrapper), not just startup-command rewriting.
-    if let Some(host) = host.0.read(cx).browser_host()
-        && !host.services.is_preview()
+    let owner = host.0.read(cx);
+    if owner.browser_host().is_some()
+        && !owner.host().services().is_preview()
         && let Some(cwd) = launch.cwd.clone()
     {
         let values: Vec<_> = launch
@@ -279,7 +401,7 @@ pub(crate) fn terminal_environment(
             &cwd,
             launch.startup_command.as_deref(),
             &values,
-            host.services.state_root(),
+            owner.host().services().state_root(),
             gitterm_browser::browser_mcp::configure_browser_command,
         );
         launch.program = spec.program;
@@ -341,7 +463,7 @@ impl Shell {
             .collect()
     }
     pub(crate) fn start_browser_poll(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = host(cx) {
+        if let Some(Host::Local(host)) = host(cx) {
             let browser = host.browser;
             let mut changes = browser.telemetry_changes();
             self.browser._telemetry =
@@ -370,6 +492,7 @@ impl Shell {
                         shell.browser.available = false;
                         return None;
                     };
+                    shell.browser.source(host.generation());
                     let was_available = shell.browser.available;
                     shell.browser.available = true;
                     if crate::safe_mode::active(cx) {
@@ -383,44 +506,21 @@ impl Shell {
                     }
                     let labels = shell.browser_labels(cx);
                     let previous = shell.browser.labels.clone();
-                    let runtime = host.runtime.clone();
-                    Some(runtime.spawn(async move {
-                        host.admission
-                            .run(async {
-                                let sync = if previous != labels {
-                                    let released: HashSet<_> = previous
-                                        .keys()
-                                        .filter(|key| !labels.contains_key(*key))
-                                        .cloned()
-                                        .collect();
-                                    async {
-                                        host.engine.release_owners(&released).await?;
-                                        host.browser.set_owner_labels(labels.clone()).await
-                                    }
-                                    .await
-                                    .map_err(|e| {
-                                        format!("could not sync browser target owners: {e}")
-                                    })
-                                } else {
-                                    Ok(())
-                                };
-                                let status = host.browser.status().await.map_err(|e| {
-                                    format!("could not refresh managed browser status: {e}")
-                                });
-                                let telemetry = host.browser.telemetry().await;
-                                Ok((sync, labels, status, telemetry))
-                            })
-                            .await
-                    }))
+                    let runtime = host.runtime();
+                    let generation = host.generation();
+                    Some((
+                        generation,
+                        runtime.spawn(async move { host.refresh(previous, labels).await }),
+                    ))
                 });
                 let Ok(job) = job else {
                     break;
                 };
-                if let Some(job) = job {
+                if let Some((generation, job)) = job {
                     let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
                     if shell
                         .update(cx, |shell, cx| {
-                            if self::host(cx).is_none() {
+                            if self::host(cx).is_none_or(|host| host.generation() != generation) {
                                 return;
                             }
                             match result {
@@ -509,14 +609,15 @@ impl Shell {
         self.browser.action = Some(action);
         self.browser.error = None;
         self.browser.sticky = false;
-        let runtime = host.runtime.clone();
+        let runtime = host.runtime();
+        let generation = host.generation();
         let job = runtime.spawn(async move { host.action(action).await });
         cx.spawn(async move |shell: gpui::WeakEntity<Self>, cx| {
             let result = job
                 .await
                 .unwrap_or_else(|e| Err(format!("managed browser action failed: {e}")));
             let _ = shell.update(cx, |shell, cx| {
-                if self::host(cx).is_none() {
+                if self::host(cx).is_none_or(|host| host.generation() != generation) {
                     return;
                 }
                 shell.browser.action = None;
@@ -800,6 +901,16 @@ mod tests {
             assert_eq!(state.telemetry.revision, 2);
             assert!(state.images.contains_key(&2));
             assert!(!state.images.contains_key(&1));
+            // A replacement agent starts its telemetry revision from zero.
+            state.source(2);
+            state.telemetry(BrowserTelemetrySnapshot {
+                revision: 1,
+                evidence: vec![evidence(3, "chat", "new", "new")],
+                ..Default::default()
+            });
+            assert_eq!(state.telemetry.revision, 1);
+            assert!(state.images.contains_key(&3));
+            assert!(!state.images.contains_key(&2));
         });
     }
     #[gpui::test]

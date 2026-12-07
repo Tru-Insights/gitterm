@@ -125,6 +125,8 @@ pub enum Event {
     TaskMcp {
         url: String,
         token: String,
+        browser_url: String,
+        browser_token: String,
     },
     DeliverToPane(DeliverToPane),
     Registered {
@@ -273,6 +275,8 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         Message::TaskMcp(m) => Event::TaskMcp {
             url: m.url,
             token: m.token,
+            browser_url: m.browser_url,
+            browser_token: m.browser_token,
         },
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,
@@ -301,6 +305,28 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_mcp_browser_endpoint_roundtrips_through_client_codec() {
+        use prost::Message;
+        let event = wire::TaskHostEvent {
+            message: Some(wire::task_host_event::Message::TaskMcp(wire::TaskMcp {
+                url: "http://127.0.0.1:1/mcp".into(),
+                token: "task-fixture".into(),
+                browser_url: "http://127.0.0.1:2/mcp".into(),
+                browser_token: "browser-fixture".into(),
+            })),
+        };
+        assert_eq!(
+            decode(wire::TaskHostEvent::decode(event.encode_to_vec().as_slice()).unwrap()),
+            Some(Event::TaskMcp {
+                url: "http://127.0.0.1:1/mcp".into(),
+                token: "task-fixture".into(),
+                browser_url: "http://127.0.0.1:2/mcp".into(),
+                browser_token: "browser-fixture".into(),
+            })
+        );
+    }
+
     #[test]
     fn pane_link_messages_roundtrip_through_client_codec() {
         use prost::Message;

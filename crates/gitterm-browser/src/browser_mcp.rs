@@ -215,43 +215,29 @@ impl BrowserUiAdmission {
 ///
 /// The token is intentionally never serialized or included in `Debug` output.
 pub struct BrowserMcpConnection {
-    endpoint: String,
-    token: String,
+    descriptor: BrowserMcpEndpoint,
+    services: Option<Arc<ServiceContext>>,
     cancellation: CancellationToken,
     browser: BrowserControlService,
     engine: BrowserEngine,
     requests: Arc<Requests>,
 }
 
-impl BrowserMcpConnection {
-    /// Close admission, drain accepted tools, stop engine sessions, then release
-    /// Chrome and its profile. Only explicit app shutdown uses this path.
-    pub async fn shutdown(&self) -> Result<(), String> {
-        self.requests.close();
-        shutdown_browser(
-            &self.requests,
-            Duration::from_secs(5),
-            async {
-                self.cancellation.cancel();
-                self.engine
-                    .shutdown_sessions()
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-            async {
-                self.browser
-                    .disconnect_gracefully()
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
-        .await
+/// A remote owner's descriptor: no listener, controller, or shutdown authority.
+#[derive(Clone)]
+pub struct BrowserMcpEndpoint {
+    endpoint: String,
+    token: String,
+}
+impl BrowserMcpEndpoint {
+    pub fn from_local_owner(endpoint: String, token: String) -> Result<Self, String> {
+        // Both local MCP owners require the same loopback /mcp URL contract.
+        gitterm_core::task_mcp::TaskMcpConnection::from_local_owner(
+            endpoint.clone(),
+            token.clone(),
+        )?;
+        Ok(Self { endpoint, token })
     }
-
-    pub fn ui_admission(&self) -> BrowserUiAdmission {
-        BrowserUiAdmission(self.requests.clone())
-    }
-
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -269,20 +255,6 @@ impl BrowserMcpConnection {
             ),
             (BROWSER_MCP_TOKEN_ENV.to_string(), self.token.clone()),
         ]
-    }
-
-    /// Shared browser access for GitTerm UI controls.
-    ///
-    /// MCP tools and the UI clone this same service, whose controller mutex
-    /// serializes complete browser operations.
-    pub fn browser(&self) -> BrowserControlService {
-        self.browser.clone()
-    }
-
-    /// The engine behind the browser tools (TRU-177), for the UI's own
-    /// calls that must reach it too, such as releasing closed chats.
-    pub fn engine(&self) -> BrowserEngine {
-        self.engine.clone()
     }
 
     /// Per-run Codex overrides avoid modifying global or project config files.
@@ -316,6 +288,116 @@ impl BrowserMcpConnection {
                 format!("Bearer {}", self.token),
             )],
         }
+    }
+}
+impl std::ops::Deref for BrowserMcpConnection {
+    type Target = BrowserMcpEndpoint;
+    fn deref(&self) -> &Self::Target {
+        &self.descriptor
+    }
+}
+
+/// Operator-only controls carried over the authenticated local agent RPC,
+/// never the MCP bearer shared with chats. Labels do not revoke target owners:
+/// closing a window must leave agent chats and workers alive.
+#[derive(Serialize, Deserialize)]
+pub enum BrowserUiRequest {
+    Snapshot {
+        labels: std::collections::HashMap<String, String>,
+        callers: Vec<String>,
+    },
+    Open,
+    Focus,
+    Disconnect,
+}
+#[derive(Serialize, Deserialize)]
+pub struct BrowserUiResponse {
+    pub status: Option<crate::browser_control::BrowserStatus>,
+    pub telemetry: crate::browser_control::BrowserTelemetrySnapshot,
+}
+
+impl BrowserMcpConnection {
+    pub async fn desktop(&self, request: BrowserUiRequest) -> Result<BrowserUiResponse, String> {
+        self.ui_admission()
+            .run(async {
+                let (tool, access) = match &request {
+                    BrowserUiRequest::Snapshot { .. } => ("browser_status", BrowserAccess::Read),
+                    BrowserUiRequest::Open => ("browser_open", BrowserAccess::Launch),
+                    BrowserUiRequest::Focus => ("browser_target_focus", BrowserAccess::Interact),
+                    BrowserUiRequest::Disconnect => ("browser_disconnect", BrowserAccess::Interact),
+                };
+                if let Some(services) = &self.services {
+                    services
+                        .browser(tool, access)
+                        .map_err(|e| e.notice().to_string())?;
+                }
+                match request {
+                    BrowserUiRequest::Snapshot { labels, .. } => self
+                        .browser
+                        .set_owner_labels(labels)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    BrowserUiRequest::Open => {
+                        self.browser
+                            .launch(BrowserLaunchOptions::default())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    BrowserUiRequest::Focus => {
+                        self.browser.focus().await.map_err(|e| e.to_string())?
+                    }
+                    BrowserUiRequest::Disconnect => {
+                        self.browser.disconnect().await.map_err(|e| e.to_string())?
+                    }
+                }
+                Ok(BrowserUiResponse {
+                    status: Some(self.browser.status().await.map_err(|e| e.to_string())?),
+                    telemetry: self.browser.telemetry().await,
+                })
+            })
+            .await
+    }
+
+    /// Close admission, drain accepted tools, stop engine sessions, then release
+    /// Chrome and its profile. Only explicit app shutdown uses this path.
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.requests.close();
+        shutdown_browser(
+            &self.requests,
+            Duration::from_secs(5),
+            async {
+                self.cancellation.cancel();
+                self.engine
+                    .shutdown_sessions()
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            async {
+                self.browser
+                    .disconnect_gracefully()
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .await
+    }
+
+    pub fn ui_admission(&self) -> BrowserUiAdmission {
+        BrowserUiAdmission(self.requests.clone())
+    }
+
+    /// Shared browser access for GitTerm UI controls.
+    ///
+    /// MCP tools and the UI clone this same service, whose controller mutex
+    /// serializes complete browser operations.
+    pub fn browser(&self) -> BrowserControlService {
+        self.browser.clone()
+    }
+
+    /// The engine behind the browser tools (TRU-177), for the UI's own
+    /// calls that must reach it too, such as releasing closed chats.
+    pub fn engine(&self) -> BrowserEngine {
+        self.engine.clone()
     }
 }
 
@@ -586,8 +668,11 @@ fn serve_on(
     eprintln!("GitTerm V6 browser engine: {}", engine.describe());
     Ok((
         BrowserMcpConnection {
-            endpoint,
-            token: token.clone(),
+            descriptor: BrowserMcpEndpoint {
+                endpoint,
+                token: token.clone(),
+            },
+            services: services.clone(),
             cancellation: cancellation.clone(),
             browser,
             engine: engine.clone(),
@@ -2134,7 +2219,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let (mut browser, _browser_server) =
             prepare(temp.path(), "preview-descriptors", TEST_VERSION).unwrap();
-        browser.token = "fake-browser-token-0123456789abcdef".into();
+        browser.descriptor.token = "fake-browser-token-0123456789abcdef".into();
         let (commands, _requests) = gitterm_core::task_commands::runtime::command_channel();
         let refused: task_mcp::HtmlPreviewRunner =
             std::sync::Arc::new(|_| Box::pin(async { Err("not wired in this test".into()) }));

@@ -258,6 +258,10 @@ fn live_servers(
             .read(cx),
     };
     validate_live_host(services, host.host().services())?;
+    anyhow::ensure!(
+        host.chat_mcp_ready(),
+        "Agent task/browser connection is starting or disconnected; retry when it reconnects"
+    );
     let servers = host.acp_mcp_servers(caller);
     anyhow::ensure!(
         (host.tasks_read_only() && !host.is_shut_down()) || servers.len() == 2,

@@ -48,7 +48,7 @@
 mod usage_limits;
 
 use anyhow::{Context as _, Result};
-use gitterm_browser::browser_mcp::BrowserMcpConnection;
+use gitterm_browser::browser_mcp::{BrowserMcpConnection, BrowserMcpEndpoint};
 use gitterm_core::{
     loopback::ListenerBind,
     preview::{
@@ -349,7 +349,7 @@ pub(crate) enum Reseed {
 struct Servers {
     task_mcp: Option<TaskMcpConnection>,
     task_available: bool,
-    browser: BrowserMcpConnection,
+    browser: Option<BrowserMcpConnection>,
     browser_available: bool,
     log: gitterm_core::log_server::ServerState,
     jobs: Vec<tokio::task::JoinHandle<()>>,
@@ -676,25 +676,9 @@ impl TaskHostOwner {
             Option<u64>,
             tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
         )>();
-        let (browser, browser_server) = {
-            let _entered = runtime.enter();
-            if live && !ephemeral_listeners {
-                gitterm_browser::browser_mcp::prepare_production_scoped(
-                    services.clone(),
-                    SERVER_VERSION,
-                )
-            } else {
-                gitterm_browser::browser_mcp::prepare_scoped(
-                    services.clone(),
-                    ListenerBind::LoopbackEphemeral,
-                    SERVER_VERSION,
-                )
-            }
-            .context("bind GPUI browser MCP")?
-        };
         let mut mirror_connection = None;
         if let mirror::Decision::Mirror(link) = &decision {
-            let hello = mirror::hello(&browser);
+            let hello = mirror::hello();
             match link.connect_mirror(hello) {
                 Ok(connection) => mirror_connection = Some(connection),
                 Err(crate::local_agent::LinkError::OwnershipChanged) => {
@@ -714,6 +698,25 @@ impl TaskHostOwner {
                 stamp = source_stamp(&iced_tasks)?;
             }
         }
+        let (browser, browser_server) = if task_read_only {
+            (None, None)
+        } else {
+            let _entered = runtime.enter();
+            let (connection, server) = if live && !ephemeral_listeners {
+                gitterm_browser::browser_mcp::prepare_production_scoped(
+                    services.clone(),
+                    SERVER_VERSION,
+                )
+            } else {
+                gitterm_browser::browser_mcp::prepare_scoped(
+                    services.clone(),
+                    ListenerBind::LoopbackEphemeral,
+                    SERVER_VERSION,
+                )
+            }
+            .context("bind GPUI browser MCP")?;
+            (Some(connection), Some(server))
+        };
         let (task_mcp, task_server) = if task_read_only {
             (None, None)
         } else {
@@ -736,8 +739,8 @@ impl TaskHostOwner {
             .context("bind GPUI task MCP")?;
             (Some(connection), Some(server))
         };
-        let browser_server =
-            browser_server.with_caller_admission(Arc::new(move |uid, generation| {
+        let browser_server = browser_server.map(|server| {
+            server.with_caller_admission(Arc::new(move |uid, generation| {
                 let sender = browser_admission.clone();
                 Box::pin(async move {
                     let (reply, result) = tokio::sync::oneshot::channel();
@@ -748,7 +751,8 @@ impl TaskHostOwner {
                         .await
                         .map_err(|_| "Browser caller admission stopped".to_string())?
                 })
-            }));
+            }))
+        });
         let log = gitterm_core::log_server::ServerState::new();
         // Establish the log listener before publishing the host or starting MCP
         // dispatch. Production retains its existing V6 port selection.
@@ -799,13 +803,15 @@ impl TaskHostOwner {
                 _ = task_stopped.send(result);
             }));
         }
-        jobs.push(runtime.spawn(async move {
-            let result = browser_server
-                .run()
-                .await
-                .map_err(|error| error.to_string());
-            _ = browser_stopped.send(result);
-        }));
+        if let Some(browser_server) = browser_server {
+            jobs.push(runtime.spawn(async move {
+                let result = browser_server
+                    .run()
+                    .await
+                    .map_err(|error| error.to_string());
+                _ = browser_stopped.send(result);
+            }));
+        }
         let (reap_reply, reaped) = std::sync::mpsc::channel();
         let barrier = cx.try_global::<crate::lifetime::Barrier>().cloned();
         let reaped = if let Some(barrier) = barrier {
@@ -839,7 +845,7 @@ impl TaskHostOwner {
         Ok(cx.new(|cx| {
             let mut server_events = Vec::new();
             for (browser, result) in [(false, task_result), (true, browser_result)] {
-                if !browser && task_read_only {
+                if task_read_only {
                     continue;
                 }
                 server_events.push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
@@ -1055,13 +1061,13 @@ impl TaskHostOwner {
         &self,
         caller: &str,
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
-        self.servers.as_ref().map_or_else(Vec::new, |servers| {
+        self.servers.as_ref().map_or_else(Vec::new, |_| {
             let mut tools = Vec::new();
             if let Some(connection) = self.task_connection() {
                 tools.push(connection.claude_mcp_server(Some(caller)));
             }
-            if servers.browser_available {
-                tools.push(servers.browser.claude_mcp_server(Some(caller)));
+            if let Some(connection) = self.browser_connection() {
+                tools.push(connection.claude_mcp_server(Some(caller)));
             }
             tools
         })
@@ -1071,14 +1077,14 @@ impl TaskHostOwner {
         &self,
         caller: &str,
     ) -> Vec<gitterm_core::harness::acp::AcpMcpServer> {
-        self.servers.as_ref().map_or_else(Vec::new, |servers| {
+        self.servers.as_ref().map_or_else(Vec::new, |_| {
             self.host.issue_caller(caller);
             let mut tools = Vec::new();
             if let Some(connection) = self.task_connection() {
                 tools.push(connection.acp_mcp_server(Some(caller)));
             }
-            if servers.browser_available {
-                tools.push(servers.browser.acp_mcp_server(Some(caller)));
+            if let Some(connection) = self.browser_connection() {
+                tools.push(connection.acp_mcp_server(Some(caller)));
             }
             tools
         })
@@ -1090,22 +1096,48 @@ impl TaskHostOwner {
         if !servers.browser_available {
             return None;
         }
-        Some(crate::browser::Host {
-            admission: servers.browser.ui_admission(),
-            browser: servers.browser.browser(),
-            engine: servers.browser.engine(),
+        if let Some(mirror) = &self.mirror {
+            return self.agent.linked().then(|| crate::browser::Host::Agent {
+                link: mirror.link.clone(),
+                generation: self.agent.generation,
+                runtime: servers.runtime.handle().clone(),
+                callers: self
+                    .terminal_callers
+                    .iter()
+                    .filter(|c| !c.tab.remote)
+                    .map(|c| c.target.session_uid.clone())
+                    .collect(),
+            });
+        }
+        let browser = servers.browser.as_ref()?;
+        Some(crate::browser::Host::Local(crate::browser::LocalHost {
+            admission: browser.ui_admission(),
+            browser: browser.browser(),
+            engine: browser.engine(),
             runtime: servers.runtime.handle().clone(),
             services: Arc::new(self.host.services().clone()),
-        })
+        }))
+    }
+
+    fn browser_connection(&self) -> Option<&BrowserMcpEndpoint> {
+        if let Some(mirror) = &self.mirror {
+            return self
+                .agent
+                .linked()
+                .then_some(mirror.browser.as_ref())
+                .flatten();
+        }
+        self.servers
+            .as_ref()
+            .filter(|s| s.browser_available)?
+            .browser
+            .as_deref()
     }
 
     pub(crate) fn browser_environment(&self, caller: &str) -> Vec<(String, String)> {
-        self.servers
-            .as_ref()
-            .filter(|servers| servers.browser_available)
-            .map_or_else(Vec::new, |servers| {
-                servers.browser.terminal_environment(Some(caller)).into()
-            })
+        self.browser_connection().map_or_else(Vec::new, |browser| {
+            browser.terminal_environment(Some(caller)).into()
+        })
     }
 
     pub(crate) fn host(&self) -> &TaskHost {
@@ -1199,11 +1231,13 @@ impl TaskHostOwner {
         *servers.log.bound_port.lock().unwrap()
     }
     #[cfg(test)]
+    pub(crate) fn has_browser_listener(&self) -> bool {
+        self.servers.as_ref().is_some_and(|s| s.browser.is_some())
+    }
+    #[cfg(test)]
     pub(crate) fn browser_endpoint(&self) -> Option<String> {
-        self.servers
-            .as_ref()
-            .filter(|servers| servers.browser_available)
-            .map(|servers| servers.browser.endpoint().to_string())
+        self.browser_connection()
+            .map(|browser| browser.endpoint().into())
     }
 
     /// The gate resolves targets from the store and the calling pane: its
@@ -2293,10 +2327,11 @@ impl TaskHostOwner {
                         }
                         Ok::<_, anyhow::Error>(())
                     })?;
-                    runtime
-                        .block_on(browser.shutdown())
-                        .map_err(anyhow::Error::msg)?;
-                    drop(browser);
+                    if let Some(browser) = browser {
+                        runtime
+                            .block_on(browser.shutdown())
+                            .map_err(anyhow::Error::msg)?;
+                    }
                     runtime.block_on(async {
                         tokio::time::timeout(SERVER_DRAIN, async {
                             for job in jobs {

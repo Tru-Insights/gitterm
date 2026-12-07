@@ -645,6 +645,20 @@ impl RemoteAgentBackend {
             .map_err(|err| rpc_failed("host_action", err))
     }
 
+    /// Local operator controls, authenticated separately from browser MCP.
+    pub async fn browser_ui(&self, request_json: String) -> Result<String, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::BrowserUiRequest { request_json });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            // Six retained full-page captures can exceed tonic's default 4 MiB.
+            .max_decoding_message_size(usize::MAX)
+            .browser_ui(request)
+            .await
+            .map(|r| r.into_inner().result_json)
+            .map_err(|err| rpc_failed("browser_ui", err))
+    }
+
     /// Full worker snapshots; on reconnect replace all rows and reset revision
     /// tracking. An ended stream invalidates live state. Requires `task_host`.
     pub async fn watch_tasks(

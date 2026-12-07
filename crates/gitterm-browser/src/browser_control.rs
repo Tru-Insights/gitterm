@@ -98,7 +98,7 @@ impl std::error::Error for BrowserControlError {}
 
 pub type Result<T> = std::result::Result<T, BrowserControlError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserState {
     Stopped,
@@ -106,7 +106,7 @@ pub enum BrowserState {
     Exited,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserStatus {
     pub state: BrowserState,
     pub profile_dir: PathBuf,
@@ -135,7 +135,7 @@ pub struct BrowserOwnerDisconnect {
     pub browser_running: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrowserOperation {
     Status,
     Open,
@@ -217,21 +217,21 @@ impl BrowserOperation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserOperationActivity {
     pub id: u64,
     pub operation: BrowserOperation,
     pub started_at: SystemTime,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserOperationOutcome {
     pub operation: BrowserOperation,
     pub finished_at: SystemTime,
     pub error: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BrowserEvidence {
     pub id: u64,
     /// The chat (calling tab's `session_uid`) whose target was captured.
@@ -246,7 +246,28 @@ pub struct BrowserEvidence {
     pub captured_at: SystemTime,
     pub console_error_count: usize,
     pub failed_request_count: usize,
+    #[serde(with = "evidence_png")]
     pub screenshot_png: Arc<Vec<u8>>,
+}
+
+mod evidence_png {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &Arc<Vec<u8>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer
+            .serialize_str(&base64::engine::general_purpose::STANDARD.encode(value.as_slice()))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Arc<Vec<u8>>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map(Arc::new)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl fmt::Debug for BrowserEvidence {
@@ -269,7 +290,7 @@ impl fmt::Debug for BrowserEvidence {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrowserTelemetrySnapshot {
     pub revision: u64,
     pub active_agent_operation: Option<BrowserOperationActivity>,
@@ -5714,6 +5735,11 @@ mod tests {
             failed_request_count: 0,
             screenshot_png: Arc::new(vec![id as u8]),
         };
+        let encoded = serde_json::to_vec(&evidence(42, "roundtrip".into())).unwrap();
+        let decoded: BrowserEvidence = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(*decoded.screenshot_png, vec![42]);
+        assert_eq!(decoded.owner, "chat-a");
+        assert_eq!(decoded.target, "roundtrip");
         for id in 1..=7 {
             retain_browser_evidence(&mut telemetry, evidence(id, format!("target-{id}")));
         }

@@ -202,23 +202,27 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     owner.read_with(cx, |owner, _| {
         assert_eq!(owner.test_mirror_state(), (true, true, false, false));
         assert!(owner.task_endpoint().is_none());
-        assert_eq!(owner.claude_mcp_servers("pane").len(), 1);
+        assert_eq!(owner.claude_mcp_servers("pane").len(), 0);
+        assert!(!owner.chat_mcp_ready());
+        assert!(!owner.has_browser_listener());
     });
     let hello = fake.hellos.lock().unwrap()[0].clone();
     assert!(hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty());
-    assert!(!hello.browser_mcp_url.is_empty() && !hello.browser_mcp_token.is_empty());
+    assert!(hello.browser_mcp_url.is_empty() && hello.browser_mcp_token.is_empty());
+    peer.events
+        .send(MirrorEvent::TaskMcp {
+            browser_url: "http://127.0.0.1:23458/mcp".into(),
+            browser_token: "browser-bearer".into(),
+            url: "http://127.0.0.1:23456/mcp".into(),
+            token: "fixture-agent-bearer".into(),
+        })
+        .unwrap();
     peer.events.send(MirrorEvent::ReplayDone).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     assert_eq!(
         mirror_command(&mut peer, cx),
         MirrorCommand::PaneChats(gitterm_core::remote::task_host_link::PaneChats { chats: vec![] })
     );
-    peer.events
-        .send(MirrorEvent::TaskMcp {
-            url: "http://127.0.0.1:23456/mcp".into(),
-            token: "fixture-agent-bearer".into(),
-        })
-        .unwrap();
     mirror_wait(cx, |cx| {
         owner.read_with(cx, |owner, _| owner.claude_mcp_servers("pane").len() == 2)
     });
@@ -232,6 +236,15 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
             gitterm_core::task_mcp::TASK_MCP_TOKEN_ENV.into(),
             "fixture-agent-bearer".into()
         )));
+        assert!(!owner.has_browser_listener());
+        assert!(owner.chat_mcp_ready());
+        assert!(matches!(owner.browser_host(), Some(crate::browser::Host::Agent { .. })));
+        assert_eq!(owner.browser_environment("pane"), vec![
+            (gitterm_browser::browser_mcp::BROWSER_MCP_URL_ENV.into(), "http://127.0.0.1:23458/mcp?caller=pane".into()),
+            (gitterm_browser::browser_mcp::BROWSER_MCP_TOKEN_ENV.into(), "browser-bearer".into()),
+        ]);
+        assert_eq!(owner.acp_mcp_servers("pane")[1].url, "http://127.0.0.1:23458/mcp?caller=pane");
+        assert_eq!(owner.claude_mcp_servers("pane")[1].config["mcpServers"]["gitterm_browser"]["url"], "http://127.0.0.1:23458/mcp?caller=pane");
         assert_eq!(
             owner.acp_mcp_servers("pane")[0].headers[0].1,
             "Bearer fixture-agent-bearer"
@@ -407,6 +420,7 @@ fn tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock
         owner.read_with(cx, |owner, _| {
             assert_eq!(owner.test_mirror_state(), (false, false, true, true));
             assert!(owner.task_endpoint().is_some());
+            assert!(owner.has_browser_listener());
         });
         assert_eq!(
             fake.handshakes.load(std::sync::atomic::Ordering::Relaxed),
@@ -471,6 +485,8 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
     });
     peer.events
         .send(MirrorEvent::TaskMcp {
+            browser_url: "http://127.0.0.1:23458/mcp".into(),
+            browser_token: "browser-bearer".into(),
             url: "http://127.0.0.1:23456/mcp".into(),
             token: "first-bearer".into(),
         })
@@ -627,6 +643,8 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
     drop(peer.events);
     next.events
         .send(MirrorEvent::TaskMcp {
+            browser_url: "http://127.0.0.1:23459/mcp".into(),
+            browser_token: "browser-bearer-2".into(),
             url: "http://127.0.0.1:23457/mcp".into(),
             token: "second-bearer".into(),
         })

@@ -40,12 +40,18 @@ pub(super) struct LaunchInputs {
     notify: String,
 }
 impl LaunchInputs {
-    pub fn new(root: &Path, connection: &TaskMcpConnection) -> Result<Self, String> {
+    pub fn new(
+        root: &Path,
+        connection: &TaskMcpConnection,
+        browser: &gitterm_browser::browser_mcp::BrowserMcpConnection,
+    ) -> Result<Self, String> {
         let home = dirs::home_dir().ok_or("worker launch requires a home directory")?;
+        let mut env: Vec<_> = connection.terminal_environment(None).into();
+        env.extend(browser.terminal_environment(None));
         Ok(Self {
             root: root.into(),
             home,
-            env: connection.terminal_environment(None).into(),
+            env,
             notify: connection.notify_endpoint(),
         })
     }
@@ -66,7 +72,7 @@ impl LaunchInputs {
             home: &self.home,
             caller,
             codex_runs: runs,
-            configure_browser: |command, _| command.into(),
+            configure_browser: gitterm_browser::browser_mcp::configure_browser_command,
         }
     }
 }

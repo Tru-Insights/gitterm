@@ -148,6 +148,47 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
             .code(),
         tonic::Code::PermissionDenied
     );
+    let browser_request = || BrowserUiRequest {
+        request_json: serde_json::to_string(
+            &gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+                labels: Default::default(),
+                callers: vec![],
+            },
+        )
+        .unwrap(),
+    };
+    // Browser MCP credentials cannot invoke operator controls/evidence.
+    assert_eq!(
+        service
+            .browser_ui(Request::new(browser_request()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let mut mcp_request = request(browser_request());
+    mcp_request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", service.local.as_ref().unwrap().0.proxy.token)
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        service.browser_ui(mcp_request).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let response = service
+        .browser_ui(request(browser_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    let response: gitterm_browser::browser_mcp::BrowserUiResponse =
+        serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(
+        response.status.unwrap().profile_dir,
+        root.path().join("browser-profile")
+    );
+    assert_eq!(owner.recordings_dir(), root.path().join("recordings"));
     let mut watch = service
         .watch_tasks(request(WatchTasksRequest {}))
         .await

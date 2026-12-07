@@ -1,0 +1,128 @@
+//! Browser MCP lifetime follows task ownership, independently of desktop links.
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
+
+use gitterm_browser::browser_mcp::{BrowserCallerAdmission, BrowserMcpConnection};
+use gitterm_core::{preview::service::ServiceContext, task_host::exec::CallerFacts};
+
+use super::{local_host::LocalHost, task_host::AgentExecutor};
+
+pub(super) struct BrowserHost {
+    pub connection: BrowserMcpConnection,
+    server: tokio::task::JoinHandle<()>,
+    pub recordings: PathBuf,
+    cleanup: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stop: tokio_util::sync::CancellationToken,
+}
+impl BrowserHost {
+    pub fn start(
+        services: Arc<ServiceContext>,
+        executor: Weak<tokio::sync::Mutex<AgentExecutor>>,
+        callers: Arc<dyn CallerFacts>,
+        local: Weak<LocalHost>,
+    ) -> Result<Self, String> {
+        let recordings = services.state_root().join("recordings");
+        let active = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let grants = active.clone();
+        let (connection, server) = if cfg!(test) {
+            gitterm_browser::browser_mcp::prepare_scoped(
+                services,
+                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                super::config::AGENT_VERSION,
+            )
+        } else {
+            gitterm_browser::browser_mcp::prepare_production_scoped(
+                services,
+                super::config::AGENT_VERSION,
+            )
+        }
+        .map_err(|e| format!("bind agent browser MCP: {e}"))?;
+        let admission: BrowserCallerAdmission = Arc::new(move |uid, expected| {
+            let grants = grants.clone();
+            let (executor, callers, local) = (executor.clone(), callers.clone(), local.clone());
+            Box::pin(async move {
+                let executor = executor.upgrade().ok_or("browser owner stopped")?;
+                let exec = executor.lock().await;
+                // Worker authority comes from a live launch, never saved task rows.
+                let worker = exec
+                    .workers
+                    .session_states()
+                    .iter()
+                    .any(|s| s.target.session_uid == uid);
+                let generation = if worker {
+                    exec.host.require_issued_caller(Some(&uid), "browser")?;
+                    0
+                } else {
+                    let local = local.upgrade().ok_or("browser owner stopped")?;
+                    if !local.browser_terminal_caller(&uid) {
+                        callers.caller(&uid)?;
+                    }
+                    local.browser_caller_generation(&uid)
+                };
+                if expected.is_some_and(|old| old != generation) {
+                    return Err("browser caller authorization changed while queued".into());
+                }
+                grants.lock().unwrap().insert(uid, generation);
+                Ok(generation)
+            })
+        });
+        let engine = connection.engine();
+        let check = admission.clone();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stopped = stop.clone();
+        let cleanup = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! { _ = stopped.cancelled() => break, _ = tick.tick() => {} }
+                let owners = active.lock().unwrap().clone();
+                for (uid, generation) in owners {
+                    if check(uid.clone(), Some(generation)).await.is_ok() {
+                        continue;
+                    }
+                    let closed = [uid.clone()].into_iter().collect();
+                    match engine.release_owners(&closed).await {
+                        Ok(()) => {
+                            active.lock().unwrap().remove(&uid);
+                        }
+                        Err(error) => eprintln!("[agent] release closed browser caller: {error}"),
+                    }
+                }
+            }
+        });
+        let server = server.with_caller_admission(admission);
+        let server = tokio::spawn(async move {
+            if let Err(error) = server.run().await {
+                eprintln!("[agent] browser MCP stopped: {error}");
+            }
+        });
+        Ok(Self {
+            connection,
+            server,
+            recordings,
+            cleanup: Mutex::new(Some(cleanup)),
+            stop,
+        })
+    }
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.stop.cancel();
+        let cleanup = self.cleanup.lock().unwrap().take();
+        if let Some(cleanup) = cleanup {
+            cleanup
+                .await
+                .map_err(|e| format!("join browser caller cleanup: {e}"))?;
+        }
+        self.connection.shutdown().await
+    }
+}
+impl Drop for BrowserHost {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(cleanup) = self.cleanup.get_mut().unwrap().take() {
+            cleanup.abort();
+        }
+        self.server.abort();
+    }
+}

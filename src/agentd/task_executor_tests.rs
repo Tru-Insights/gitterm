@@ -149,6 +149,15 @@ async fn rehearse(root: &Path) {
     ))
     .unwrap();
     wait(|| repo.join("delegated.json").exists() && root.join("worker-started").exists()).await;
+    let browser = read(root.join("worker-browser"));
+    assert!(browser["url"]
+        .as_str()
+        .unwrap()
+        .starts_with(owner.browser.connection.endpoint()));
+    assert_eq!(
+        browser["status"]["profile_dir"],
+        json!(desktop.join("browser-profile"))
+    );
     let delegated = read(repo.join("delegated.json"));
     let task = delegated["task_id"].as_str().unwrap();
     let session = delegated["task_session_id"].as_str().unwrap();
@@ -492,6 +501,10 @@ if os.path.basename(sys.argv[0])=='codex':
         import re
         task=re.search(r'Continue GitTerm task ([a-f0-9-]+)',brief)[1]
         mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'progress','summary':'worker started fixture','decisions':[],'next_steps':[],'blockers':[]})
+        browser=os.environ['GITTERM_V6_BROWSER_MCP_URL']
+        assert urllib.parse.parse_qs(urllib.parse.urlparse(browser).query)['caller'][0]==uid
+        status=mcp(browser,os.environ['GITTERM_V6_BROWSER_MCP_TOKEN'],'browser_status',{})
+        save('worker-browser',{'url':browser,'status':status})
         save('worker-started',True)
         while not os.path.exists(os.path.join(root,'allow-done')): time.sleep(.01)
         mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'done','summary':'worker finished fixture','decisions':[],'next_steps':[],'blockers':[]})
