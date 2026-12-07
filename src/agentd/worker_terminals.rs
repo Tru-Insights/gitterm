@@ -1,0 +1,925 @@
+//! Headless task workers hosted by the agent's ordinary attachable PTY sessions.
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use alacritty_terminal::{
+    event::VoidListener,
+    grid::Dimensions,
+    index::{Column, Point},
+    term::{test::TermSize, Term},
+};
+#[cfg(unix)]
+use gitterm_core::worker_process::verify_identity;
+use gitterm_core::{
+    task_host::{
+        command::TerminalCommand,
+        exec::{
+            ExecFuture, WorkerExit, WorkerId, WorkerState, WorkerTerminals, WORKER_COLS,
+            WORKER_ROWS,
+        },
+    },
+    tasks::model::LaunchIdentity,
+    worker_process::capture_identity,
+};
+use tokio::sync::mpsc;
+
+use super::sessions::SessionManager;
+
+/// Construct with the same manager the agent's attach service uses. No workers
+/// or runtime tasks start until `spawn`; S5 owns this adapter's lifetime.
+pub struct AgentWorkerTerminals {
+    sessions: Arc<SessionManager>,
+    workers: Arc<Mutex<WorkerRegistry>>,
+    exit_tx: mpsc::UnboundedSender<WorkerExit>,
+    exit_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkerExit>>>,
+}
+
+#[derive(Default)]
+struct WorkerRegistry {
+    ids: HashSet<WorkerId>,
+    stopped: bool,
+}
+
+impl AgentWorkerTerminals {
+    pub fn new(sessions: Arc<SessionManager>) -> Self {
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        Self {
+            sessions,
+            workers: Arc::new(Mutex::new(WorkerRegistry::default())),
+            exit_tx,
+            exit_rx: Mutex::new(Some(exit_rx)),
+        }
+    }
+
+    fn worker(&self, id: &str) -> Result<Arc<WorkerSession>, String> {
+        if !self
+            .workers
+            .lock()
+            .expect("workers poisoned")
+            .ids
+            .contains(id)
+        {
+            return Err(format!("unknown worker {id}"));
+        }
+        self.sessions.worker(id)
+    }
+}
+
+impl WorkerTerminals for AgentWorkerTerminals {
+    fn spawn(&self, command: TerminalCommand, session_id: String) -> ExecFuture<'_, WorkerId> {
+        Box::pin(async move {
+            if self
+                .exit_rx
+                .lock()
+                .expect("exit receiver poisoned")
+                .is_some()
+            {
+                return Err("take worker exit events before spawning".into());
+            }
+            // Group ownership is currently implemented only for Unix PTYs.
+            if !cfg!(unix) {
+                return Err("headless workers require Unix process-group ownership".into());
+            }
+            let sessions = self.sessions.clone();
+            let launch = WorkerLaunch {
+                session_id,
+                exit_tx: self.exit_tx.clone(),
+            };
+            let workers = self.workers.clone();
+            tokio::task::spawn_blocking(move || {
+                // Register inside the blocking job, even if its awaiter is
+                // cancelled. Never hold the registry across spawning/PTY IO.
+                if workers.lock().expect("workers poisoned").stopped {
+                    return Err("worker owner stopped".into());
+                }
+                let mut argv = vec![command.program];
+                argv.extend(command.args);
+                let cwd = command
+                    .cwd
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "worker cwd is not valid UTF-8".to_string())?;
+                let id = sessions
+                    .start_inner(
+                        String::new(),
+                        cwd,
+                        "worker".into(),
+                        argv,
+                        command.env.into_iter().collect(),
+                        WORKER_COLS,
+                        WORKER_ROWS,
+                        Some(launch),
+                    )
+                    .map(|info| info.session_id)?;
+                let mut workers = workers.lock().expect("workers poisoned");
+                workers.ids.insert(id.clone());
+                if workers.stopped {
+                    sessions.worker(&id)?.stop_now();
+                }
+                Ok(id)
+            })
+            .await
+            .map_err(|error| format!("start worker task: {error}"))?
+        })
+    }
+
+    fn screen_text(&self, id: &str) -> Result<String, String> {
+        let worker = self.worker(id)?;
+        let term = worker.screen.lock().expect("worker screen poisoned");
+        // Same export as the app: includes the first history cell and handles
+        // wrapping, wide characters, combining characters and tab spacers.
+        Ok(term.bounds_to_string(
+            Point::new(term.topmost_line(), Column(0)),
+            Point::new(term.bottommost_line(), term.last_column()),
+        ))
+    }
+
+    fn state(&self, id: &str) -> Result<WorkerState, String> {
+        let worker = self.worker(id)?;
+        Ok(match self.sessions.worker_exit(id)? {
+            Some(_) => WorkerState::Exited {
+                code: worker.child.lock().expect("worker child poisoned").code,
+            },
+            None => WorkerState::Running,
+        })
+    }
+
+    fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String> {
+        let worker = self.worker(id)?;
+        let state = worker.child.lock().expect("worker child poisoned");
+        Ok(state.child.as_ref().and(state.identity.clone()))
+    }
+
+    fn paste<'a>(&'a self, id: &'a str, text: &'a str) -> ExecFuture<'a, ()> {
+        Box::pin(async move {
+            let worker = self.worker(id)?;
+            let sessions = self.sessions.clone();
+            let id = id.to_owned();
+            let text = text.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if worker
+                    .child
+                    .lock()
+                    .expect("worker child poisoned")
+                    .child
+                    .is_none()
+                {
+                    return Err(format!("cannot paste to exited worker {id}"));
+                }
+                // Programmatic task input uses the pane's raw input path; the
+                // caller owns Enter and any bracketed-paste framing.
+                sessions.write_input(&id, text.as_bytes())
+            })
+            .await
+            .map_err(|error| format!("paste worker task: {error}"))?
+        })
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        id: &'a str,
+        expected: &'a LaunchIdentity,
+        grace: Duration,
+    ) -> ExecFuture<'a, ()> {
+        Box::pin(async move {
+            let worker = self.worker(id)?;
+            let expected = expected.clone();
+            tokio::task::spawn_blocking(move || worker.terminate(&expected, grace))
+                .await
+                .map_err(|error| format!("terminate worker task: {error}"))??;
+            // The reaper publishes only after the reader drains the final screen.
+            while self.sessions.worker_exit(id)?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn take_exit_events(&self) -> Result<mpsc::UnboundedReceiver<WorkerExit>, String> {
+        self.exit_rx
+            .lock()
+            .expect("exit receiver poisoned")
+            .take()
+            .ok_or_else(|| "worker exit events already taken".into())
+    }
+}
+
+impl Drop for AgentWorkerTerminals {
+    fn drop(&mut self) {
+        let mut workers = self.workers.lock().expect("workers poisoned");
+        workers.stopped = true;
+        for id in &workers.ids {
+            if let Ok(worker) = self.sessions.worker(id) {
+                worker.stop_now();
+            }
+        }
+    }
+}
+
+/// Keep the session manager's portable-pty allocation, IO and attach bridge.
+/// Its CommandBuilder always injects SHELL, even after env_clear(), so only
+/// worker child launch uses std::process::Command to preserve the exact env.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn spawn_worker_child(
+    master: &dyn portable_pty::MasterPty,
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+) -> Result<std::process::Child, String> {
+    use std::{
+        ffi::CStr,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
+    };
+    let fd = master
+        .as_raw_fd()
+        .ok_or("worker PTY has no master descriptor")?;
+    let mut path: [libc::c_char; 1024] = [0; 1024];
+    #[cfg(target_os = "macos")]
+    // TIOCPTYGNAME writes a 128-byte NUL-terminated slave name.
+    let result = unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME as _, path.as_mut_ptr()) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::ptsname_r(fd, path.as_mut_ptr(), path.len()) };
+    if result != 0 {
+        #[cfg(target_os = "macos")]
+        let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "linux")]
+        let error = std::io::Error::from_raw_os_error(result);
+        return Err(format!("resolve worker PTY slave: {error}"));
+    }
+    // SAFETY: the zero-filled buffer contains the OS-provided slave name.
+    let path = unsafe { CStr::from_ptr(path.as_ptr()) };
+    let slave = std::fs::OpenOptions::new()
+        .custom_flags(libc::O_NOCTTY)
+        .read(true)
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        .map_err(|error| format!("open worker PTY slave: {error}"))?;
+    let mut command = std::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().cloned())
+        .stdin(
+            slave
+                .try_clone()
+                .map_err(|error| format!("clone worker stdin: {error}"))?,
+        )
+        .stdout(
+            slave
+                .try_clone()
+                .map_err(|error| format!("clone worker stdout: {error}"))?,
+        )
+        .stderr(slave);
+    // Match portable-pty's launch provenance. All descriptors are CLOEXEC;
+    // only async-signal-safe operations run between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            if libc::setsid() == -1
+                || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("spawn worker {}: {error}", argv[0]))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn spawn_worker_child(
+    _master: &dyn portable_pty::MasterPty,
+    _argv: &[String],
+    _env: &[(String, String)],
+    _cwd: &std::path::Path,
+) -> Result<std::process::Child, String> {
+    Err("worker PTY launch is supported on macOS and Linux".into())
+}
+
+pub(crate) struct WorkerLaunch {
+    pub session_id: String,
+    pub exit_tx: mpsc::UnboundedSender<WorkerExit>,
+}
+
+pub(crate) struct WorkerSession {
+    pub screen: Arc<Mutex<Term<VoidListener>>>,
+    child: Mutex<ChildState>,
+}
+
+struct ChildState {
+    child: Option<std::process::Child>,
+    code: Option<i32>,
+    pid: u32,
+    identity: Option<LaunchIdentity>,
+    terminating_until: Option<Instant>,
+}
+
+impl WorkerSession {
+    pub fn new(child: std::process::Child, cols: u16, rows: u16) -> Result<Self, String> {
+        let pid = child.id();
+        let mut state = ChildState {
+            child: Some(child),
+            code: None,
+            pid,
+            identity: None,
+            terminating_until: None,
+        };
+        match capture_identity(pid) {
+            Ok(identity) => state.identity = Some(identity),
+            // A fast child can already be a zombie, whose birth is unavailable
+            // on macOS. Its unreaped handle still pins the PID for cleanup.
+            Err(_) if child_exited(pid)? => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            screen: Arc::new(Mutex::new(Term::new(
+                Default::default(),
+                &TermSize::new(cols as usize, rows as usize),
+                VoidListener,
+            ))),
+            child: Mutex::new(state),
+        })
+    }
+
+    fn terminate(&self, expected: &LaunchIdentity, grace: Duration) -> Result<(), String> {
+        {
+            let mut state = self.child.lock().expect("worker child poisoned");
+            if state.child.is_none() {
+                return Ok(());
+            }
+            if state.identity.as_ref() != Some(expected) {
+                return Err("refuse worker termination: launch identity mismatch".into());
+            }
+            state.signal(libc_signal_term())?;
+            state.terminating_until = Some(Instant::now() + grace);
+        }
+        loop {
+            {
+                let mut state = self.child.lock().expect("worker child poisoned");
+                if state.child.is_none() {
+                    return Ok(());
+                }
+                if state
+                    .terminating_until
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    state.signal(libc_signal_kill())?;
+                    state.terminating_until = None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn signal_kill(&self) -> Result<(), String> {
+        let mut state = self.child.lock().expect("worker child poisoned");
+        if state.child.is_none() {
+            return Ok(());
+        }
+        state.signal(libc_signal_kill())?;
+        state.terminating_until = None;
+        Ok(())
+    }
+
+    pub fn stop_now(&self) {
+        if let Err(error) = self.signal_kill() {
+            eprintln!("[worker] shutdown: {error}");
+        }
+    }
+
+    pub fn wait_reap(&self) -> Option<i32> {
+        loop {
+            {
+                let mut state = self.child.lock().expect("worker child poisoned");
+                match child_exited(state.pid) {
+                    Ok(true)
+                        if state
+                            .terminating_until
+                            .is_none_or(|deadline| Instant::now() >= deadline) =>
+                    {
+                        // End descendants before releasing the PGID reservation,
+                        // even if they kept the PTY open after the leader exited.
+                        if let Err(error) = state.signal(libc_signal_kill()) {
+                            eprintln!("[worker] clean up group {}: {error}", state.pid);
+                        }
+                        let code = state
+                            .child
+                            .as_mut()
+                            .expect("unreaped child")
+                            .wait()
+                            .map(|status| status.code())
+                            .unwrap_or_else(|error| {
+                                eprintln!("[worker] reap {}: {error}", state.pid);
+                                None
+                            });
+                        state.code = code;
+                        state.child = None;
+                        return code;
+                    }
+                    Err(error) => {
+                        eprintln!("[worker] observe {}: {error}", state.pid);
+                        // Do not publish a fabricated exit while a child lives.
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl ChildState {
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) -> Result<(), String> {
+        if self.child.is_none() {
+            return Ok(());
+        }
+        // waitid(WNOWAIT) and signals are serialized with wait() by this mutex.
+        // An exited, unreaped leader pins its PID/PGID even when the OS cannot
+        // read its birth; no PID-only authority is ever accepted from callers.
+        if !child_exited(self.pid)? {
+            let identity = self
+                .identity
+                .as_ref()
+                .ok_or("missing live worker identity")?;
+            self.verify_live_or_exited(identity)?;
+            if unsafe { libc::getpgid(self.pid as i32) } != self.pid as i32
+                && !child_exited(self.pid)?
+            {
+                return Err("refuse worker signal: child no longer leads its process group".into());
+            }
+            self.verify_live_or_exited(identity)?;
+        }
+        // Our worker launcher calls setsid(), making this child the new group
+        // leader. The owned unreaped child prevents group ID reuse.
+        if unsafe { libc::killpg(self.pid as i32, signal) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(format!("signal worker group {}: {error}", self.pid))
+        }
+    }
+
+    #[cfg(unix)]
+    fn verify_live_or_exited(&self, identity: &LaunchIdentity) -> Result<(), String> {
+        match verify_identity(identity) {
+            Ok(()) => Ok(()),
+            // The leader may exit between waitid and the birth lookup. Keep
+            // using its unreaped reservation rather than misreporting reuse.
+            Err(_) if child_exited(self.pid)? => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn signal(&self, _signal: i32) -> Result<(), String> {
+        Err("worker group signalling is unsupported on this platform".into())
+    }
+}
+
+impl Drop for ChildState {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            if let Err(error) = self.signal(libc_signal_kill()) {
+                eprintln!("[worker] clean up partial launch {}: {error}", self.pid);
+                // Spawn provenance and this unreaped child reserve the group
+                // even when identity capture itself failed during setup.
+                #[cfg(unix)]
+                unsafe {
+                    libc::killpg(self.pid as i32, libc::SIGKILL);
+                }
+            }
+            if let Some(child) = &mut self.child {
+                if let Err(error) = child.wait() {
+                    eprintln!("[worker] reap partial launch {}: {error}", self.pid);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn child_exited(pid: u32) -> Result<bool, String> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("inspect worker {pid} without reaping: {error}"));
+        }
+    }
+}
+#[cfg(not(unix))]
+fn child_exited(_pid: u32) -> Result<bool, String> {
+    Err("worker groups require Unix".into())
+}
+#[cfg(unix)]
+fn libc_signal_term() -> i32 {
+    libc::SIGTERM
+}
+#[cfg(not(unix))]
+fn libc_signal_term() -> i32 {
+    0
+}
+#[cfg(unix)]
+fn libc_signal_kill() -> i32 {
+    libc::SIGKILL
+}
+#[cfg(not(unix))]
+fn libc_signal_kill() -> i32 {
+    0
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::sessions::SessionOutput;
+    use super::*;
+
+    fn command(script: &str) -> TerminalCommand {
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: [
+                ("TERM".into(), "xterm-256color".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]
+            .into(),
+            cwd: std::env::temp_dir(),
+        }
+    }
+
+    async fn screen_contains(workers: &AgentWorkerTerminals, id: &str, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = workers.screen_text(id).unwrap();
+            if text.contains(needle) {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "missing {needle:?} in {text:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn exit(rx: &mut mpsc::UnboundedReceiver<WorkerExit>) -> WorkerExit {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rendered_history_raw_paste_and_attach_share_a_real_pty() {
+        let sessions = Arc::new(SessionManager::default());
+        let workers = AgentWorkerTerminals::new(sessions.clone());
+        let mut exits = workers.take_exit_events().unwrap();
+        assert!(workers.take_exit_events().is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let mut cmd = command(
+            r#"
+            stty size
+            printf '%s\n' "$WORKER_MARKER"
+            test -f cwd-marker || exit 91
+            i=0; while [ "$i" -lt 120 ]; do printf 'line-%s\n' "$i"; i=$((i + 1)); done
+            printf '\033[31mold\r\033[2Krendered-ready\033[0m\n'
+            IFS= read -r line
+            printf 'received:<%s>\n' "$line"
+            exit 7
+        "#,
+        );
+        std::fs::write(temp.path().join("cwd-marker"), "fixture").unwrap();
+        cmd.cwd = temp.path().into();
+        cmd.env.insert(
+            "WORKER_MARKER".into(),
+            "literal $value; no expansion".into(),
+        );
+        let id = workers.spawn(cmd, "task-session".into()).await.unwrap();
+        let text = screen_contains(&workers, &id, "rendered-ready").await;
+        assert!(text.contains("50 200"), "{text:?}");
+        assert!(text.contains("literal $value; no expansion"));
+        assert!(text.contains("line-0\n") && text.contains("line-119\n"));
+        assert!(!text.contains('\x1b') && !text.contains("old"));
+        assert_eq!(workers.state(&id).unwrap(), WorkerState::Running);
+        let identity = workers.child_identity(&id).unwrap().unwrap();
+        assert!(identity.pid > 1 && !identity.birth.is_empty());
+        let mut attach = sessions.attach(&id, 81, 25).unwrap();
+        assert!(String::from_utf8_lossy(&attach.replay).contains("line-0"));
+        assert_eq!(
+            workers
+                .worker(&id)
+                .unwrap()
+                .screen
+                .lock()
+                .unwrap()
+                .columns(),
+            81
+        );
+        sessions.resize(&id, 100, 30).unwrap();
+        assert_eq!(
+            workers
+                .worker(&id)
+                .unwrap()
+                .screen
+                .lock()
+                .unwrap()
+                .screen_lines(),
+            30
+        );
+        // No newline is supplied until the second write: no implicit Enter.
+        workers.paste(&id, "literal $value; ").await.unwrap();
+        screen_contains(&workers, &id, "literal $value; ").await;
+        assert_eq!(workers.state(&id).unwrap(), WorkerState::Running);
+        workers.paste(&id, "tail\r").await.unwrap();
+        let event = exit(&mut exits).await;
+        assert_eq!(
+            event,
+            WorkerExit {
+                id: id.clone(),
+                session_id: "task-session".into(),
+                code: Some(7)
+            }
+        );
+        assert_eq!(
+            workers.state(&id).unwrap(),
+            WorkerState::Exited { code: Some(7) }
+        );
+        assert!(workers.child_identity(&id).unwrap().is_none());
+        assert!(workers
+            .screen_text(&id)
+            .unwrap()
+            .contains("received:<literal $value; tail>"));
+        assert!(workers.paste(&id, "late").await.is_err());
+        let mut live = Vec::new();
+        while let Ok(output) = attach.output_rx.try_recv() {
+            if let SessionOutput::Data(data) = output {
+                live.extend(data);
+            }
+        }
+        assert!(String::from_utf8_lossy(&live).contains("received:<literal $value; tail>"));
+        assert_eq!(sessions.attach(&id, 0, 0).unwrap().already_exited, Some(7));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), exits.recv())
+                .await
+                .is_err()
+        );
+        // Already reaped is success and never sends another signal/event.
+        workers
+            .terminate(&id, &identity, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn termination_checks_identity_and_kills_grandchildren_after_grace() {
+        let sessions = Arc::new(SessionManager::default());
+        let workers = AgentWorkerTerminals::new(sessions);
+        let mut exits = workers.take_exit_events().unwrap();
+        let id = workers
+            .spawn(
+                command(
+                    r#"
+            trap '' TERM
+            /bin/sh -c 'trap "" TERM; sleep 60 & printf "grandchild:%s\n" "$!"; wait' &
+            printf 'child:%s\n' "$!"
+            wait
+        "#,
+                ),
+                "group-session".into(),
+            )
+            .await
+            .unwrap();
+        let text = screen_contains(&workers, &id, "grandchild:").await;
+        let pids: Vec<u32> = text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("grandchild:")
+                    .or_else(|| line.strip_prefix("child:"))?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(pids.len(), 2, "{text:?}");
+        let identity = workers.child_identity(&id).unwrap().unwrap();
+        for pid in &pids {
+            assert_eq!(unsafe { libc::getpgid(*pid as i32) }, identity.pid as i32);
+        }
+        let mut wrong = identity.clone();
+        wrong.birth.push_str("-wrong");
+        assert!(workers
+            .terminate(&id, &wrong, Duration::ZERO)
+            .await
+            .unwrap_err()
+            .contains("mismatch"));
+        wrong = identity.clone();
+        wrong.pid += 1;
+        assert!(workers
+            .terminate(&id, &wrong, Duration::ZERO)
+            .await
+            .is_err());
+        assert_eq!(workers.state(&id).unwrap(), WorkerState::Running);
+        let start = Instant::now();
+        workers
+            .terminate(&id, &identity, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_eq!(exit(&mut exits).await.code, None);
+        for pid in pids {
+            assert_process_stopped(pid).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), exits.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn escalation_keeps_exited_leaders_group_reserved() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        let mut exits = workers.take_exit_events().unwrap();
+        let id = workers
+            .spawn(
+                command(
+                    r#"
+            trap 'exit 0' TERM
+            /bin/sh -c 'trap "" TERM HUP; sleep 60 & printf "grandchild:%s\n" "$!"; wait' &
+            wait
+        "#,
+                ),
+                "term-leader".into(),
+            )
+            .await
+            .unwrap();
+        let text = screen_contains(&workers, &id, "grandchild:").await;
+        let pid = text
+            .lines()
+            .find_map(|line| line.strip_prefix("grandchild:")?.trim().parse().ok())
+            .unwrap();
+        let identity = workers.child_identity(&id).unwrap().unwrap();
+        workers
+            .terminate(&id, &identity, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(exit(&mut exits).await.code, Some(0));
+        assert_process_stopped(pid).await;
+    }
+
+    async fn assert_process_stopped(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // Orphaned zombies are already dead, awaiting the system reaper.
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
+                return;
+            }
+            assert!(Instant::now() < deadline, "process {pid} remains {state}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exited_leader_does_not_leave_a_pty_holding_descendant() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        let mut exits = workers.take_exit_events().unwrap();
+        let id = workers
+            .spawn(
+                command("trap '' HUP; sleep 60 & printf 'descendant:%s\\n' \"$!\"; exit 3"),
+                "short-leader".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exit(&mut exits).await.code, Some(3));
+        let text = workers.screen_text(&id).unwrap();
+        let pid = text
+            .lines()
+            .find_map(|line| line.strip_prefix("descendant:")?.trim().parse().ok())
+            .unwrap();
+        assert_process_stopped(pid).await;
+    }
+
+    #[tokio::test]
+    async fn command_environment_is_exact_and_argv_is_not_interpolated() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        let mut exits = workers.take_exit_events().unwrap();
+        let mut cmd = command("");
+        cmd.program = "/usr/bin/env".into();
+        cmd.args.clear();
+        cmd.env = [("ONLY_VARIABLE".into(), "literal $value; untouched".into())].into();
+        let id = workers.spawn(cmd, "env".into()).await.unwrap();
+        assert_eq!(exit(&mut exits).await.code, Some(0));
+        assert_eq!(
+            workers.screen_text(&id).unwrap().trim(),
+            "ONLY_VARIABLE=literal $value; untouched"
+        );
+        let mut cmd = command("");
+        cmd.program = "/usr/bin/printf".into();
+        cmd.args = vec!["%s".into(), "$(exit 99); $SHELL".into()];
+        let id = workers.spawn(cmd, "argv".into()).await.unwrap();
+        assert_eq!(exit(&mut exits).await.code, Some(0));
+        assert_eq!(
+            workers.screen_text(&id).unwrap().trim(),
+            "$(exit 99); $SHELL"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_exits_are_lossless_and_unknown_ids_are_errors() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        assert!(workers
+            .spawn(command("exit 0"), "not-subscribed".into())
+            .await
+            .is_err());
+        let mut exits = workers.take_exit_events().unwrap();
+        let mut ids = HashSet::new();
+        for index in 0..12 {
+            ids.insert(
+                workers
+                    .spawn(
+                        command("printf 'first-cell'; exit 0"),
+                        format!("fast-{index}"),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        for _ in 0..12 {
+            let event = exit(&mut exits).await;
+            assert!(ids.remove(&event.id), "duplicate exit {event:?}");
+            assert_eq!(event.code, Some(0));
+            assert!(workers
+                .screen_text(&event.id)
+                .unwrap()
+                .starts_with("first-cell"));
+        }
+        assert!(ids.is_empty());
+        assert!(workers.state("missing").is_err());
+        assert!(workers.screen_text("missing").is_err());
+        assert!(workers.child_identity("missing").is_err());
+        assert!(workers.paste("missing", "text").await.is_err());
+        let invalid = TerminalCommand {
+            program: "/nonexistent-worker-program".into(),
+            ..command("")
+        };
+        assert!(workers.spawn(invalid, "failed".into()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), exits.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_owner_stops_workers_and_closes_exit_channel() {
+        let workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        let mut exits = workers.take_exit_events().unwrap();
+        let id = workers
+            .spawn(
+                command("printf 'ready\\n'; exec sleep 60"),
+                "owner-drop".into(),
+            )
+            .await
+            .unwrap();
+        screen_contains(&workers, &id, "ready").await;
+        let pid = workers.child_identity(&id).unwrap().unwrap().pid;
+        drop(workers);
+        assert_eq!(exit(&mut exits).await.id, id);
+        assert!(tokio::time::timeout(Duration::from_secs(5), exits.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert_process_stopped(pid).await;
+    }
+}
