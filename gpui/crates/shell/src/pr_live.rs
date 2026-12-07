@@ -24,7 +24,7 @@ pub(crate) struct Snapshot {
     pub logins: BTreeMap<Option<String>, String>,
     pub groups: HashMap<String, Vec<crate::work_sidebar::PullRequestGroup>>,
     pub found: HashMap<String, Vec<PrRef>>,
-    pub index: Vec<gitterm_core::chats::ChatIndexEntry>,
+    pub index: Arc<Vec<gitterm_core::chats::ChatIndexEntry>>,
     pub links: Vec<chat_facts::ChildLink>,
     pub error: Option<String>,
     watch_dirty: bool,
@@ -35,6 +35,18 @@ pub(crate) struct Snapshot {
         HashMap<gitterm_core::work::pr_discovery::TaskBranch, (String, Vec<prs::BranchPr>)>,
 }
 impl Snapshot {
+    // Every rendered PR field. The transcript index and links feed these
+    // projections, but their stamps and other discovery bookkeeping do not render.
+    fn rendered_eq(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.watch == other.watch
+            && self.plans == other.plans
+            && self.found == other.found
+            && self.accounts == other.accounts
+            && self.logins == other.logins
+            && self.error == other.error
+    }
+
     fn poll_due(&self) -> bool {
         let now = chrono::Utc::now();
         self.groups
@@ -68,6 +80,7 @@ impl Snapshot {
 pub(crate) struct LivePrs {
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
     pub root: PathBuf,
+    home: Option<PathBuf>,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     serial: Arc<Mutex<()>>,
@@ -129,6 +142,10 @@ impl LivePrs {
         let this = Self {
             read_cache: Default::default(),
             root: services.state_root().into(),
+            #[cfg(not(test))]
+            home: dirs::home_dir(),
+            #[cfg(test)]
+            home: Some(services.state_root().join("home")),
             services,
             snapshot: Default::default(),
             serial: Default::default(),
@@ -175,21 +192,12 @@ impl LivePrs {
                 if this.stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                let before = this.snapshot();
                 let worker = this.clone();
-                let result = cx
+                let changed = cx
                     .background_executor()
-                    .spawn(async move { worker.refresh() })
+                    .spawn(async move { worker.refresh_for_publish() })
                     .await;
-                if let Err(error) = result {
-                    eprintln!("[pr-watch] refresh: {error}");
-                    if let Ok(mut snapshot) =
-                        crate::lock(&this.snapshot, "Publish PR refresh error")
-                    {
-                        snapshot.error = Some(error);
-                    }
-                }
-                if this.read(|after| after != &before) {
+                if changed {
                     cx.update(|cx| cx.refresh_windows());
                 }
                 let branches_pending =
@@ -235,6 +243,18 @@ impl LivePrs {
         );
         Ok(snapshot)
     }
+    // Snapshot cloning, errors and rendered equality all stay on the worker.
+    // The main thread receives only the notification decision.
+    fn refresh_for_publish(&self) -> bool {
+        let before = self.snapshot();
+        if let Err(error) = self.refresh() {
+            eprintln!("[pr-watch] refresh: {error}");
+            if let Ok(mut snapshot) = crate::lock(&self.snapshot, "Publish PR refresh error") {
+                snapshot.error = Some(error);
+            }
+        }
+        self.read(|after| !after.rendered_eq(&before))
+    }
     pub(crate) fn refresh(&self) -> Result<(), String> {
         self.read_cache.scope(|| self.refresh_cached())
     }
@@ -260,16 +280,15 @@ impl LivePrs {
             self.scan_workers(&store, &workspaces, &home, chrono::Utc::now());
         }
         let facts = chat_facts::facts_dir(&self.root);
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
-        #[cfg(test)]
-        let home: Option<PathBuf> = None;
-        let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
+        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
+        if explicit_refresh {
+            crate::data::clear_local_chat_index();
+        }
+        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
         let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
-        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
         if explicit_refresh {
             for pr in snapshot.watch.prs.values_mut() {
                 if !pr.done() {
@@ -281,7 +300,7 @@ impl LivePrs {
             }
         }
         snapshot.links = links;
-        snapshot.index = index;
+        snapshot.index = Arc::new(index);
         for id in crate::lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
             if let Some(pr) = snapshot.watch.prs.get_mut(&id)
                 && !pr.done()
@@ -852,6 +871,7 @@ impl LivePrs {
         Self {
             read_cache: Default::default(),
             root: root.into(),
+            home: Some(root.join("home")),
             services: Arc::new(
                 gitterm_core::preview::service::ServiceContext::production(root, "example-pr-test")
                     .unwrap()
@@ -879,7 +899,7 @@ impl LivePrs {
     ) -> serde_json::Value {
         let mut snapshot = self.snapshot();
         snapshot.links = links.to_vec();
-        snapshot.index = self.current_tree(links);
+        snapshot.index = Arc::new(self.current_tree(links));
         let root =
             chat_facts::root_chat_of(&snapshot.index, conversation, || snapshot.links.clone());
         let saved = chat_facts::load_root_prs(
@@ -1108,6 +1128,85 @@ impl crate::Shell {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn incremental_fixture_home_refresh_skips_parses_and_index_only_redraw() {
+        let (dir, live, _) = fixture();
+        std::fs::write(
+            dir.path().join("workspaces.json"),
+            r#"{"active_workspace":0,"workspaces":[]}"#,
+        )
+        .unwrap();
+        let home = dir.path().join("home");
+        let transcript = home.join(".claude/projects/example/root.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            serde_json::json!({
+                "type":"user", "cwd":dir.path().join("missing-cwd"),
+                "message":{"content":"Example fixture title"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        live.refresh_for_publish();
+        assert_eq!(live.snapshot().index.len(), 1);
+        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+        let before = live.snapshot();
+        for _ in 0..5 {
+            assert!(!live.refresh_for_publish());
+            assert_eq!(crate::data::local_chat_index_counts(), Default::default());
+        }
+        // Both readers share the already-warmed metadata owner.
+        crate::workspace_config::read_iced_chat_index(dir.path(), &home);
+        assert_eq!(crate::data::local_chat_index_counts(), Default::default());
+        let old = std::fs::metadata(&transcript).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(old + Duration::from_secs(1))
+            .unwrap();
+        // This is the exact decision controlling refresh_windows in install().
+        assert!(!live.refresh_for_publish());
+        let after = live.snapshot();
+        assert_ne!(before.index, after.index);
+        assert!(before.rendered_eq(&after));
+        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+        // A title change for an admitted group is a rendered change.
+        std::fs::write(
+            dir.path().join("workspaces.json"),
+            serde_json::json!({
+                "active_workspace":0, "workspaces":[{"name":"Example", "dir":dir.path(),
+                "abbrev":"E", "color":"blue", "chats":["root"], "tabs":[]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(live.refresh_for_publish());
+        assert!(!live.refresh_for_publish());
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(old + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            !live.refresh_for_publish(),
+            "mtime alone must not redraw an admitted group"
+        );
+        std::fs::write(
+            &transcript,
+            serde_json::json!({"type":"user",
+            "cwd":dir.path().join("missing-cwd"), "message":{"content":"Changed title"}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(live.refresh_for_publish());
+        live.request_refresh();
+        live.refresh_for_publish();
+        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+    }
+
     #[test]
     fn pr_index_catches_up_once_and_leaves_hosted_chats_to_live_writer() {
         let root = tempfile::tempdir().unwrap();
@@ -1451,12 +1550,15 @@ pub(crate) mod tests {
         let old_links = vec![link("old-root")];
         {
             let mut snapshot = live.snapshot.lock().unwrap();
-            snapshot.index = chat_facts::saved_facts_index(
+            snapshot.index = Arc::new(chat_facts::saved_facts_index(
                 &chat_facts::facts_dir(dir.path()),
                 &old_links,
                 |_| {},
+            ));
+            chat_facts::resolve_tree(
+                Arc::make_mut(&mut snapshot.index).as_mut_slice(),
+                &old_links,
             );
-            chat_facts::resolve_tree(&mut snapshot.index, &old_links);
         }
         let links = vec![link("new-root")];
         let root = live.root_chat("child", &links);

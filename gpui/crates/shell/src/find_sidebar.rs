@@ -3503,6 +3503,7 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) {
         use gitterm_core::find::state::Effect;
+        let force_index = matches!(&intent, Intent::LoadIndex { force: true, .. });
         let loading_index = matches!(&intent, Intent::LoadIndex { .. });
         let effects = self.find_state.borrow_mut().reduce(intent);
         // A freshness no-op must not schedule another render/load loop.
@@ -3533,7 +3534,10 @@ impl crate::Shell {
                                 let home = home.ok_or_else(|| {
                                     "Local transcript source not available in preview".to_string()
                                 })?;
-                                let mut entries = gitterm_core::find::build_local_index(&home);
+                                if force_index {
+                                    crate::data::clear_local_chat_index();
+                                }
+                                let mut entries = crate::data::read_local_chat_index(&home);
                                 if let Some(source) = source {
                                     if live {
                                         let catalog = crate::workspace_config::IcedCatalog::read(

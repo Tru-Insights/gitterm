@@ -1420,6 +1420,33 @@ impl WorkGit {
     }
 }
 
+// One owner for all local GPUI readers. Lock only on blocking workers; facts
+// and links remain caller projections and are refreshed even on metadata hits.
+static LOCAL_CHAT_INDEX: std::sync::LazyLock<
+    std::sync::Mutex<gitterm_core::find::index::LocalIndex>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Default::default()));
+
+pub(crate) fn read_local_chat_index(
+    home: &std::path::Path,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    LOCAL_CHAT_INDEX
+        .lock()
+        .expect("Local chat index lock poisoned")
+        .refresh(home)
+}
+
+pub(crate) fn clear_local_chat_index() {
+    LOCAL_CHAT_INDEX
+        .lock()
+        .expect("Local chat index lock poisoned")
+        .clear();
+}
+
+#[cfg(test)]
+pub(crate) fn local_chat_index_counts() -> gitterm_core::find::index::RefreshCounts {
+    LOCAL_CHAT_INDEX.lock().unwrap().counts()
+}
+
 /// Each Live local-index load catches PR creates missed while a chat had no
 /// native writer. Preview keeps using the read-only index adapter.
 pub(crate) fn read_live_chat_index(
@@ -1427,7 +1454,7 @@ pub(crate) fn read_live_chat_index(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
     home: &std::path::Path,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    let mut entries = gitterm_core::find::build_local_index(home);
+    let mut entries = read_local_chat_index(home);
     catch_up_workspace_index(config, workspaces, home, &mut entries);
     entries
 }

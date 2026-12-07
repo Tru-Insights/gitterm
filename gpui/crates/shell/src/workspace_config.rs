@@ -417,7 +417,7 @@ pub(crate) fn read_iced_chat_index(
     config: &Path,
     home: &Path,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    let mut entries = gitterm_core::find::build_local_index(home);
+    let mut entries = crate::data::read_local_chat_index(home);
     gitterm_core::chat_facts::attach_facts(
         &mut entries,
         &gitterm_core::chat_facts::facts_dir(config),
