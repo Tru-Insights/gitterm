@@ -1186,24 +1186,6 @@ impl TaskHostOwner {
             .is_some_and(|launched| launched.needs_input.load(Ordering::Relaxed))
     }
 
-    /// Pulse scheduling reads this small host snapshot only on host updates,
-    /// rather than walking all panes on every Shell notification.
-    pub(crate) fn notification_input_sessions(&self) -> std::collections::HashSet<String> {
-        if let Some(mirror) = &self.mirror {
-            return mirror
-                .workers
-                .iter()
-                .filter(|worker| worker.needs_input)
-                .map(|worker| worker.task_session_id.clone())
-                .collect();
-        }
-        self.launched
-            .iter()
-            .filter(|(_, launched)| launched.needs_input.load(Ordering::Relaxed))
-            .map(|(session, _)| session.clone())
-            .collect()
-    }
-
     /// Whether this host launched `session_id` and, if so, whether its
     /// session is observably live (Iced's `task_live_state.is_some()`, the
     /// fact its close prompt reads).
@@ -2891,6 +2873,11 @@ pub(crate) fn with_preassigned_session_id(command: &str) -> (String, Option<Stri
 
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_set_terminal_needs_input(&mut self, session: &str, needs_input: bool) {
+        self.launched[session]
+            .needs_input
+            .store(needs_input, Ordering::Relaxed);
+    }
     pub(crate) fn test_plan_limits(&mut self) -> &mut gitterm_core::limits::PlanLimitsState {
         self.plan_limits.as_mut().unwrap()
     }

@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static TASK_PANE_SYNCS: Cell<usize> = const { Cell::new(0) };
     pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SIDEBAR_RENDERS: Cell<usize> = const { Cell::new(0) };
@@ -415,7 +416,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
                             cwd: root.path().into(),
                             provider: root.path().join("provider"),
                             session_id: Some("fixture-chat".into()),
-                            records: (0..200)
+                            records: (0..if chats.is_empty() { 10_000 } else { 200 })
                                 .map(|_| gitterm_gpui_chat::events::Record {
                                     at_ms: None,
                                     entry: gitterm_gpui_chat::events::Entry::UserPrompt(
@@ -445,6 +446,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     });
     assert_eq!(chats.len(), 71);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let pulse_events = Rc::new(Cell::new(0));
     let mut observers = Vec::new();
     cx.update(|_, cx| {
         let count = counts.clone();
@@ -456,6 +458,13 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
             let count = counts.clone();
             observers.push(cx.observe(pane, move |_, _| count[2].set(count[2].get() + 1)));
         }
+        let count = pulse_events.clone();
+        let owner = shell.read(cx).owner.clone();
+        observers.push(
+            cx.subscribe(&owner, move |_, _: &notifications::AttentionPulse, _| {
+                count.set(count.get() + 1)
+            }),
+        );
     });
     let pending = &chats[70].1;
     pending.update(cx, |chat, cx| {
@@ -490,8 +499,10 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     }
     let reset = || {
         counts.iter().for_each(|c| c.set(0));
+        pulse_events.set(0);
         SHELL_RENDERS.set(0);
         NOTIFICATION_SYNCS.set(0);
+        SPINE_CLOCK_TICKS.set(0);
         PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
         typing_redraw_tests::PREPARES.set(0);
         typing_redraw_tests::TASK_INPUTS.set(0);
@@ -520,8 +531,10 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let pulse = snapshot();
+    let pulse_clock_ticks = SPINE_CLOCK_TICKS.get();
+    let pulse_event_count = pulse_events.get();
     eprintln!(
-        "TRU-274 pulse budget (owner/Shell/panes, frames, prepares, task inputs, notification syncs, spine/strip/bar, pane renders): {pulse:?}"
+        "TRU-274 pulse budget (owner/Shell/panes, frames, prepares, task inputs, notification syncs, spine/strip/bar, pane renders): {pulse:?}; base spine clock ticks={pulse_clock_ticks}"
     );
 
     pending.update(cx, |chat, cx| {
@@ -543,6 +556,8 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let resolved = snapshot();
+    let resolved_clock_ticks = SPINE_CLOCK_TICKS.get();
+    let resolved_pulse_events = pulse_events.get();
     eprintln!("TRU-274 resolved budget: {resolved:?}");
     reset();
     chats[70].0.update(cx, |pane, cx| {
@@ -558,11 +573,14 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     let unchanged_facts = counts[1].get();
     eprintln!("TRU-274 unchanged facts Shell notifies: {unchanged_facts}");
     assert_eq!(pulse.0, [0; 3]);
-    assert!(pulse.1 <= 21);
+    assert_eq!(pulse_event_count, 20, "twenty dedicated attention pulses");
+    assert_eq!(pulse_clock_ticks, 2, "preserve the base five-second clock");
+    assert!(pulse.1 <= 22);
     assert_eq!((pulse.2, pulse.3, pulse.4), (0, 0, 0));
-    assert!(pulse.5.iter().all(|n| (19..=21).contains(n)));
+    assert!((19..=22).contains(&pulse.5[0]));
+    assert!(pulse.5[1..].iter().all(|n| (19..=21).contains(n)));
     let visible = chats[0].0.entity_id();
-    assert!(pulse.6.get(&visible).copied().unwrap_or(0) <= 21);
+    assert!(pulse.6.get(&visible).copied().unwrap_or(0) <= 22);
     assert!(
         pulse
             .6
@@ -572,13 +590,27 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         pulse.6
     );
     assert_eq!(resolved.0, [0; 3]);
-    assert_eq!(
-        (resolved.1, resolved.2, resolved.3, resolved.4, resolved.5),
-        (0, 0, 0, 0, [0; 3])
+    assert_eq!(resolved_pulse_events, 0);
+    assert_eq!((resolved.2, resolved.3, resolved.4), (0, 0, 0));
+    // The base five-second clock may invalidate only the spine, without
+    // publishing Shell state or preparing the content again.
+    assert_eq!(resolved_clock_ticks, 2);
+    assert!(resolved.1 <= 2);
+    assert!(resolved.5[0] <= 2);
+    assert_eq!(&resolved.5[1..], &[0, 0]);
+    assert!(
+        resolved
+            .6
+            .iter()
+            .all(|(id, count)| *id == visible && *count <= resolved_clock_ticks)
     );
-    assert!(resolved.6.is_empty());
-    assert_eq!(hidden.0[1], 1);
+    assert_eq!(hidden.0, [0, 1, 1]);
     assert!(hidden.1 <= 1);
+    assert_eq!(
+        (hidden.2, hidden.4),
+        (1, 1),
+        "base prepare and notification synchronization semantics"
+    );
     assert_eq!(unchanged_facts, 0, "unchanged saved facts");
 }
 
@@ -630,7 +662,7 @@ fn saved_facts_refresh_publishes_changes_and_error_edges(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn unchanged_shell_notification_reuses_pane_and_directory_inputs(cx: &mut TestAppContext) {
+fn bare_shell_notification_preserves_base_preparation_and_sync(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
     workspace_navigation::settle_slide(cx, 0);
@@ -650,7 +682,7 @@ fn unchanged_shell_notification_reuses_pane_and_directory_inputs(cx: &mut TestAp
             DIRECTORY_SCANS.get(),
             typing_redraw_tests::PREPARES.get()
         ),
-        (0, 0, 0, 0)
+        (1, 1, 1, 1)
     );
     assert_eq!(
         (
@@ -658,6 +690,6 @@ fn unchanged_shell_notification_reuses_pane_and_directory_inputs(cx: &mut TestAp
             typing_redraw_tests::STRIPS.get(),
             typing_redraw_tests::BARS.get()
         ),
-        (0, 0, 0)
+        (1, 1, 1)
     );
 }

@@ -52,7 +52,6 @@ mod h8_tests;
 mod h9_tests;
 #[cfg(test)]
 mod hookup_tests;
-mod input_sync;
 mod key_trace;
 #[path = "../../../src/launch.rs"]
 pub mod launch;
@@ -184,11 +183,7 @@ struct RosterPane {
 pub struct Shell {
     chrome: chrome_cache::Chrome,
     task_directories: Rc<task_panel::DirectorySnapshot>,
-    task_directory_inputs: Option<task_panel::DirectoryInputs>,
     render_dirty: bool,
-    chrome_dirty: bool,
-    pane_styles_dirty: bool,
-    pane_sync: input_sync::PaneSync,
     render_viewport: Option<gpui::Size<gpui::Pixels>>,
     #[cfg(feature = "stt")]
     dictation: dictation::Dictation,
@@ -218,7 +213,7 @@ pub struct Shell {
     run_sidebar_subscriptions: HashMap<WorkspaceId, Subscription>,
     workspaces: Vec<WorkspaceDock>,
     owner: Entity<WorkspaceOwner>,
-    registry: Rc<RefCell<input_sync::PaneRegistry>>,
+    registry: Rc<RefCell<HashMap<String, gpui::WeakEntity<Pane>>>>,
     config_dir: std::path::PathBuf,
     local: bool,
     selected_files: HashMap<WorkspaceId, FileOpen>,
@@ -404,7 +399,7 @@ impl Shell {
             .iter()
             .flat_map(|w| w.panes.iter().map(|(id, p)| (id.clone(), p.downgrade())))
             .collect();
-        let registry = Rc::new(RefCell::new(input_sync::PaneRegistry::from(handles)));
+        let registry = Rc::new(RefCell::new(handles));
         let handles = registry.clone();
         register_panel(cx, PANEL_NAME, move |context, _, _| {
             let gpui_component::dock::PanelInfo::Panel(value) = context.info() else {
@@ -514,8 +509,6 @@ impl Shell {
             },
         ));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
-            this.render_dirty = true;
-            this.chrome_dirty = true;
             for workspace in &this.workspaces {
                 for pane in workspace.panes.values() {
                     pane.update(cx, |_, cx| cx.notify());
@@ -596,9 +589,10 @@ impl Shell {
                     cx.notify();
                 },
             ));
-            subscriptions.push(cx.observe(&host, |shell, host, cx| {
-                let input_sessions = host.read(cx).notification_input_sessions();
-                shell.sync_host_attention(input_sessions, cx);
+            subscriptions.push(cx.observe(&host, |shell, _, cx| {
+                shell
+                    .owner
+                    .update(cx, |owner, cx| owner.sync_attention_pulse(cx));
                 shell.sync_rosters(cx);
                 if !safe_mode::active(cx) {
                     shell.refresh_saved_facts(cx);
@@ -678,17 +672,17 @@ impl Shell {
         subscriptions
             .push(cx.observe(&owner, |shell, _, cx| shell.sync_settings_sheet_pending(cx)));
         // Panes, their sessions and the active one change with the shell.
-        subscriptions.push(cx.observe_self(|shell, cx| shell.sync_pane_inputs(cx)));
+        subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
         subscriptions.push(cx.observe_self(|shell, cx| {
-            shell.sync_task_directories(cx);
-            shell.sync_render_inputs(cx);
-        }));
-        subscriptions.push(cx.observe_global::<gpui_component::Theme>(|shell, cx| {
-            shell.pane_styles_dirty = true;
             shell.render_dirty = true;
-            shell.chrome_dirty = true;
-            cx.notify();
+            shell.sync_phone_workspaces(cx);
+            shell.sync_task_directories(cx);
+            shell
+                .chrome
+                .set_task_rail_visible(shell.task_rail_visible(cx), cx);
+            shell.chrome.invalidate(cx);
         }));
+        subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
         subscriptions.push(cx.observe_global_in::<local_agent::Access>(
             window,
             |shell, window, cx| {
@@ -706,11 +700,7 @@ impl Shell {
         let mut shell = Self {
             chrome,
             task_directories: Default::default(),
-            task_directory_inputs: None,
             render_dirty: true,
-            chrome_dirty: true,
-            pane_styles_dirty: true,
-            pane_sync: Default::default(),
             render_viewport: None,
             data,
             content,
@@ -823,7 +813,7 @@ impl Shell {
                             return;
                         }
                         shell.sync_task_worktree_presence(cx);
-                        shell.chrome.tick(shell, cx);
+                        shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
                         shell.poll_task_rail_worktrees(cx);
                         shell.auto_tell_pr_news(cx);
@@ -1303,6 +1293,7 @@ impl Shell {
     fn sync_task_panes(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         idle_redraw_tests::TASK_PANE_SYNCS.set(idle_redraw_tests::TASK_PANE_SYNCS.get() + 1);
+        self.sync_notification_panes(cx);
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
@@ -2455,8 +2446,6 @@ fn save_layout(state: &mut WorkspaceDock, cx: &mut Context<Shell>) {
 fn observe_content_dock(dock: &Entity<DockArea>, cx: &mut Context<Shell>) -> Subscription {
     // Zoom changes notify the dock without emitting a persisted layout change.
     cx.observe(dock, |shell, _, cx| {
-        shell.render_dirty = true;
-        shell.pane_styles_dirty = true;
         shell.sync_content_selection(cx);
         cx.notify();
     })
@@ -2483,7 +2472,6 @@ fn subscribe_git(
 fn subscribe_dock(state: &WorkspaceDock, cx: &mut Context<Shell>) -> Subscription {
     let id = state.workspace.id;
     cx.subscribe(&state.dock, move |this, dock, _: &DockEvent, cx| {
-        this.pane_sync.layout_revision = this.pane_sync.layout_revision.wrapping_add(1);
         let imported = this.owner.read(cx).iced_workspace(id).is_some();
         let Some(state) = this.workspaces.iter_mut().find(|w| w.workspace.id == id) else {
             eprintln!(
@@ -3120,7 +3108,6 @@ impl Shell {
             .iced_catalog()
             .map(Self::saved_facts_catalog_key);
         if key != self.saved_facts_catalog_key {
-            self.pane_sync.catalog_revision = self.pane_sync.catalog_revision.wrapping_add(1);
             if cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
                 self.work_catalog_saved(cx);
             }
@@ -3239,10 +3226,13 @@ impl Shell {
                 {
                     return;
                 }
+                let source = catalog.source.clone();
+                if result.0.is_ok() {
+                    shell.connect_remotes(cx);
+                }
                 if !result.4 && !result.5 {
                     return;
                 }
-                let source = catalog.source.clone();
                 if result.5 {
                     shell.roster_facts_error = result.3;
                     match result.1 {
@@ -3259,7 +3249,6 @@ impl Shell {
                     match result.0 {
                         Ok(facts) => {
                             shell.saved_facts.replace(facts);
-                            shell.connect_remotes(cx);
                         }
                         Err(error) => eprintln!(
                             "read workspace bar facts {}: {error:#}",
@@ -3267,8 +3256,6 @@ impl Shell {
                         ),
                     }
                 }
-                shell.render_dirty = true;
-                shell.chrome_dirty = true;
                 cx.notify();
             });
         })
@@ -3502,10 +3489,8 @@ impl Shell {
         #[cfg(test)]
         typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let weak = cx.weak_entity();
-        let input = self.spine_input(cx);
-        self.chrome.record_spine_clock(&input);
         spine::render(
-            &input,
+            &self.spine_input(cx),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| match outcome {
@@ -5349,7 +5334,6 @@ impl Shell {
         }));
     }
     fn sync_usage(&self, cx: &mut Context<Self>) {
-        self.chrome.invalidate(cx);
         self.usage_page.update(cx, |page, cx| {
             let mut input = self.usage_input.clone();
             if let Some(file) = cx
@@ -6974,7 +6958,6 @@ impl Shell {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
                 let observer = cx.observe(sidebar, |shell, _, cx| {
-                    shell.chrome_dirty = true;
                     shell.sync_rosters(cx);
                     if let Some(switcher) = &shell.task_switcher {
                         let inputs = shell.switcher_inputs(cx);
@@ -8230,13 +8213,18 @@ fn title_with_machine(mut title: String, machine: Option<&str>) -> String {
 }
 
 impl Shell {
+    fn task_rail_visible(&self, cx: &App) -> bool {
+        self.workspaces
+            .iter()
+            .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
+            .is_some_and(|w| {
+                !w.store.regions.sidebar_collapsed
+                    && w.store.regions.sidebar_mode == SidebarMode::Tasks
+            })
+    }
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Some layout actions prepare synchronously before their notifications
-        // are delivered; bring the input revisions up to date on that path too.
-        self.sync_pane_inputs(cx);
         self.chrome
             .set_task_rail_visible(self.task_rail_visible(cx), cx);
-        self.render_dirty = false;
         #[cfg(test)]
         typing_redraw_tests::PREPARES.set(typing_redraw_tests::PREPARES.get() + 1);
         self.ensure_task_panel(window, cx);
@@ -8269,21 +8257,19 @@ impl Shell {
             title = title_with_machine(title, machine.as_deref());
             window.set_window_title(&title);
         }
-        if std::mem::take(&mut self.pane_styles_dirty) {
-            for state in &self.workspaces {
-                terminal_setup::sync_workspace_insets(state, cx);
-                for pane in state.panes.values() {
-                    if let pane::PaneContent::Chat(view) = &pane.read(cx).content {
-                        let view = view.clone();
-                        view.update(cx, |view, cx| view.set_width(theme::chat_width(cx), cx));
-                    }
-                    let terminal = match &pane.read(cx).content {
-                        pane::PaneContent::Terminal(view) => Some(view.clone()),
-                        _ => None,
-                    };
-                    if let Some(view) = terminal {
-                        theme::sync_terminal_typography(&view, cx);
-                    }
+        for state in &self.workspaces {
+            terminal_setup::sync_workspace_insets(state, cx);
+            for pane in state.panes.values() {
+                if let pane::PaneContent::Chat(view) = &pane.read(cx).content {
+                    view.clone()
+                        .update(cx, |view, cx| view.set_width(theme::chat_width(cx), cx));
+                }
+                let terminal = match &pane.read(cx).content {
+                    pane::PaneContent::Terminal(view) => Some(view.clone()),
+                    _ => None,
+                };
+                if let Some(view) = terminal {
+                    theme::sync_terminal_typography(&view, cx);
                 }
             }
         }

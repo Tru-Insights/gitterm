@@ -113,7 +113,6 @@ struct PaneSnapshot {
     repo_title: String,
     front: bool,
     _attention: Option<Subscription>,
-    chat: Option<gpui::EntityId>,
 }
 pub(crate) struct Notifications {
     notifier: NeedsYouNotifier<Target>,
@@ -156,7 +155,7 @@ fn kind(reason: AttentionReason) -> AttentionKind {
         _ => AttentionKind::Review,
     }
 }
-pub(super) fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
+fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
     match &pane.content {
         PaneContent::PreviewChat(view) => {
             let chat = view.read(cx);
@@ -316,12 +315,6 @@ impl Shell {
         }
         let active = self.owner.read(cx).model.active();
         let active_task = self.active_task_context(cx);
-        let mut previous: std::collections::HashMap<_, _> = self.owner.update(cx, |owner, _| {
-            std::mem::take(&mut owner.notifications.as_mut().unwrap().panes)
-                .into_iter()
-                .map(|entry| (entry.id, entry))
-                .collect()
-        });
         let mut panes = Vec::new();
         for state in &self.workspaces {
             let repo_title = self.data.repository(state.workspace.id, cx);
@@ -333,29 +326,20 @@ impl Shell {
                     PaneContent::PreviewChat(chat) => Some(chat.clone()),
                     _ => None,
                 };
-                let chat_id = chat.as_ref().map(|chat| chat.entity_id());
-                let old = previous.remove(&session.id.0);
-                let attention = if let Some(old) =
-                    old.filter(|old| old.pane == pane.downgrade() && old.chat == chat_id)
-                {
-                    old._attention
-                } else {
-                    let weak_pane = pane.downgrade();
-                    chat.map(|chat| {
-                        cx.observe(&chat, move |_, _, cx| {
-                            // Preserve the existing stage-2 output notifications,
-                            // including hidden chats; membership is retained.
-                            if let Some(pane) = weak_pane.upgrade() {
-                                pane.update(cx, |_, cx| cx.notify());
-                            }
-                            cx.notify();
-                        })
+                let weak_pane = pane.downgrade();
+                let attention = chat.map(|chat| {
+                    cx.observe(&chat, move |_, _, cx| {
+                        // The dock's pane observer has the window needed to return
+                        // a running park; delivery follows the chat's update.
+                        if let Some(pane) = weak_pane.upgrade() {
+                            pane.update(cx, |_, cx| cx.notify());
+                        }
+                        cx.notify();
                     })
-                };
+                });
                 panes.push(PaneSnapshot {
                     id: session.id.0,
                     _attention: attention,
-                    chat: chat_id,
                     pane: pane.downgrade(),
                     repo_title: repo_title.clone(),
                     front: active == Some(state.workspace.id)
@@ -398,34 +382,49 @@ impl Shell {
 }
 
 impl WorkspaceOwner {
-    pub(super) fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
-        let active = self.notifications.as_ref().is_some_and(|state| {
+    fn has_input_attention(&self, cx: &App) -> bool {
+        self.notifications.as_ref().is_some_and(|state| {
             state.panes.iter().any(|entry| {
                 entry.pane.upgrade().is_some_and(|pane| {
                     live_attention(pane.read(cx), cx).reason
                         == Some(AttentionReason::HumanInputRequired)
                 })
             })
-        });
+        })
+    }
+    pub(super) fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
+        let active = self.has_input_attention(cx);
         let Some(state) = self.notifications.as_mut() else {
             return;
         };
         if !active {
-            state.pulse_task = None;
+            if state.pulse_task.take().is_some() {
+                cx.emit(AttentionPulse);
+            }
         } else if state.pulse_task.is_none() {
             // Like Iced's conditional subscription, the first edge starts a
             // full 500ms interval, and resolving the last request cancels it.
             state.pulse_task = Some(cx.spawn(async move |owner, cx| {
                 loop {
                     cx.background_executor().timer(PULSE_INTERVAL).await;
-                    if owner
+                    if !owner
                         .update(cx, |owner, cx| {
+                            // Host terminal titles can clear attention without
+                            // notifying the host or Shell. Stop on that edge too.
+                            if !owner.has_input_attention(cx) {
+                                if let Some(state) = &mut owner.notifications {
+                                    state.pulse_task = None;
+                                }
+                                cx.emit(AttentionPulse);
+                                return false;
+                            }
                             if let Some(state) = &mut owner.notifications {
                                 state.pulse_bright = !state.pulse_bright;
                                 cx.emit(AttentionPulse);
                             }
+                            true
                         })
-                        .is_err()
+                        .unwrap_or(false)
                     {
                         break;
                     }
@@ -697,7 +696,6 @@ mod tests {
             state.panes.push(PaneSnapshot {
                 id: 1,
                 _attention: None,
-                chat: None,
                 pane: pane.downgrade(),
                 repo_title: "fixture-repo".into(),
                 front: false,

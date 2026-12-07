@@ -243,7 +243,7 @@ pub(super) fn fixture(
     fixture_records(cx, vec![])
 }
 
-fn fixture_records(
+pub(crate) fn fixture_records(
     cx: &mut TestAppContext,
     records: Vec<gitterm_gpui_chat::events::Record>,
 ) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext) {

@@ -267,7 +267,6 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     mirror_wait(cx, |cx| {
         owner.read_with(cx, |owner, _| owner.needs_input("child"))
     });
-    assert_eq!(owner.read_with(cx, |owner, _| owner.notification_input_sessions()), ["child".to_owned()].into());
     assert_eq!(
         owner.read_with(cx, |owner, cx| owner.worker_tab(
             "worker",

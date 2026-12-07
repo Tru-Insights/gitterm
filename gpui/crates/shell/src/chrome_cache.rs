@@ -1,17 +1,16 @@
 //! Sibling cache boundaries: dirty composer descendants cannot invalidate chrome.
 //!
-//! Invalidation inputs (Shell::observe_self compares the retained input revisions):
+//! Invalidation inputs (all state notifications fan out through Shell::observe_self):
 //! - Catalog/order/placement/name/color, active workspace/tab, task selection:
 //!   owner observer and Shell navigation/session/park actions.
 //! - Tab title/input/running/reason/pending: pane observers and
 //!   sync_notification_panes' ChatPane observer (also for hidden chats).
 //! - Task attention/lifecycle/title/timestamp/location, worker reports and tab
 //!   task identity: host observer, sidebar roster observer, saved-facts completion.
-//! - Woke badges: owner state updates. Pulse: its dedicated three-view event.
+//! - Woke badges, pulse: owner notifications; pulse uses its dedicated three-view event.
 //! - Usage open/limits/badge: toggle_usage and sync_usage (including host limits).
 //! - Theme/typography: Theme global observer. Bounds/text style: GPUI cache key.
-//! - Waiting age and time-dependent usage tooltip: the existing 5s Shell poll,
-//!   publishing only when the displayed text changes.
+//! - Waiting age and time-dependent usage tooltip: the existing 5s Shell poll.
 //!
 //! Rail inputs survive geometry-only redraws; the panel's projection survives
 //! Shell notifications unless its store revision, location, filter, directory
@@ -56,19 +55,6 @@ impl Render for ChromeView {
             .unwrap_or_else(|_| div().into_any_element())
     }
 }
-struct SpineClock {
-    sampled_at: std::time::SystemTime,
-    waiting: Vec<std::time::Duration>,
-    ages: Vec<String>,
-    usage_hint: String,
-}
-fn clock_now() -> std::time::SystemTime {
-    #[cfg(test)]
-    if let Some(now) = crate::typing_redraw_tests::NOW.get() {
-        return now;
-    }
-    std::time::SystemTime::now()
-}
 pub(super) struct Chrome {
     spine: Entity<ChromeView>,
     strip: Entity<ChromeView>,
@@ -77,7 +63,6 @@ pub(super) struct Chrome {
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
     task_input: RefCell<Option<Rc<task_panel::Inputs>>>,
     task_rail_visible: std::cell::Cell<bool>,
-    spine_clock: RefCell<Option<SpineClock>>,
 }
 impl Chrome {
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
@@ -96,11 +81,10 @@ impl Chrome {
             bar_input: RefCell::new(None),
             task_input: RefCell::new(None),
             task_rail_visible: std::cell::Cell::new(false),
-            spine_clock: RefCell::new(None),
         }
     }
-    /// Changed Shell inputs cover catalog/order/color, selection, task and
-    /// worker snapshots, pane attention/title/running state and usage.
+    /// Shell's state notifications cover catalog/order/color, selection, task and
+    /// worker snapshots, pane attention/title/running state, usage and pulse.
     pub(super) fn invalidate(&self, cx: &mut App) {
         self.invalidate_task_rail(cx);
         self.invalidate_pulse(cx);
@@ -136,43 +120,11 @@ impl Chrome {
             .get_or_insert_with(|| Rc::new(shell.task_inputs(cx)))
             .clone()
     }
-    pub(super) fn record_spine_clock(&self, input: &spine::Input) {
-        self.spine_clock.replace(Some(SpineClock {
-            sampled_at: clock_now(),
-            waiting: input.attention.iter().map(|row| row.waiting).collect(),
-            ages: input
-                .attention
-                .iter()
-                .map(|row| spine::age(row.waiting))
-                .collect(),
-            usage_hint: input.usage_hint.clone(),
-        }));
-    }
-    pub(super) fn tick(&self, shell: &Shell, cx: &mut App) {
-        let changed = self.spine_clock.borrow().as_ref().is_some_and(|clock| {
-            let elapsed = clock_now()
-                .duration_since(clock.sampled_at)
-                .unwrap_or_default();
-            let age_changed = clock
-                .waiting
-                .iter()
-                .zip(&clock.ages)
-                .any(|(waiting, age)| spine::age(*waiting + elapsed) != *age);
-            let limits = cx
-                .try_global::<task_host::GpuiTaskHost>()
-                .and_then(|host| host.0.read(cx).chrome_plan_limits())
-                .unwrap_or(&shell.usage_input.plan_limits);
-            age_changed
-                || clock.usage_hint
-                    != gitterm_core::plan_limits::usage_tooltip(
-                        limits,
-                        chrono::Utc::now().timestamp(),
-                        &chrono::Local,
-                    )
-        });
-        if changed {
-            self.spine.update(cx, |_, cx| cx.notify());
-        }
+    pub(super) fn tick(&self, cx: &mut App) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::SPINE_CLOCK_TICKS
+            .set(crate::idle_redraw_tests::SPINE_CLOCK_TICKS.get() + 1);
+        self.spine.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn task_rail(&self) -> impl IntoElement + use<> {
         self.task_rail

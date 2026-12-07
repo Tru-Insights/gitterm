@@ -3011,6 +3011,32 @@ mod parity_tests {
         assert_eq!(fake.attempts.load(Ordering::SeqCst), attempts);
     }
     #[gpui::test]
+    fn unchanged_saved_facts_refresh_still_connects_remotes(cx: &mut TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        cx.run_until_parked();
+        let fake = Arc::new(Flaky::default());
+        let before = f.shell.update(cx, |shell, cx| {
+            shell.set_remote_client(fake.clone());
+            shell.remote.connections.remove("mini");
+            let before = shell.saved_facts.shared_snapshot();
+            shell.refresh_saved_facts(cx);
+            before
+        });
+        settle(&f, 1, &fake, cx);
+        f.shell.read_with(cx, |shell, _| {
+            assert!(
+                Arc::ptr_eq(&before, &shell.saved_facts.shared_snapshot()),
+                "unchanged facts must retain their snapshot"
+            );
+            assert!(matches!(
+                shell.remote.connections.get("mini"),
+                Some(Connection::Connected { .. })
+            ));
+        });
+    }
+
+    #[gpui::test]
     fn tru274_row94_workspace_select_retries_offline_mac_and_suppresses_connected(
         cx: &mut TestAppContext,
     ) {

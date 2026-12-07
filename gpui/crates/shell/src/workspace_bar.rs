@@ -685,7 +685,7 @@ pub struct RemoteWorkspace {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Browser {
     pub color: u32,
     pub driving: bool,
