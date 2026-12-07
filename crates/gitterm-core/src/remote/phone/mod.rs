@@ -1,4 +1,5 @@
 //! Protocol-1 phone service, shared by the agent and desktop hosts.
+pub mod agent_host;
 pub mod claude_chats;
 pub mod phone_http;
 pub mod phone_push;
@@ -26,9 +27,10 @@ pub trait PhoneHost: Send + Sync {
     }
     fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
     fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
-    /// Complete admission through the host's normal composer/permission path.
+    /// Complete admission through the host's authoritative command/permission path.
     fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
-        Box::pin(async move { chat.send(command) })
+        let request = chat.phone_request_instance(&command);
+        Box::pin(async move { chat.send_phone(command, request) })
     }
 }
 

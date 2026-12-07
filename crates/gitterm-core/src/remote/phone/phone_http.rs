@@ -58,7 +58,7 @@ pub struct PhoneServerConfig {
 }
 
 /// Recent conversations listed beside the running chats.
-const RECENT_CHATS: usize = 30;
+pub(super) const RECENT_CHATS: usize = 30;
 /// A socket must say hello this soon after it opens.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pings keep mobile networks from dropping an idle socket and find
@@ -672,6 +672,14 @@ async fn handle_chats(
 pub fn chats_listing(running: Vec<super::claude_chats::ChatInfo>) -> (Vec<Value>, Vec<Value>) {
     let index =
         crate::find::build_local_index(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    chats_listing_from_index(running, &index)
+}
+
+/// Project a host-authorized index, without broadening its history scope.
+pub fn chats_listing_from_index(
+    running: Vec<super::claude_chats::ChatInfo>,
+    index: &[crate::chats::ChatIndexEntry],
+) -> (Vec<Value>, Vec<Value>) {
     let by_session = |session: &str| index.iter().find(|entry| entry.id == session);
     let mut running_rows: Vec<(u64, Value)> = running
         .into_iter()
@@ -925,9 +933,13 @@ pub fn history_events(session_id: &str) -> Result<Option<Vec<Value>>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let entries = crate::chat::history::load_claude_history(&path)
+    history_events_from_path(&path).map(Some)
+}
+
+pub(super) fn history_events_from_path(path: &std::path::Path) -> Result<Vec<Value>, String> {
+    let entries = crate::chat::history::load_claude_history(path)
         .map_err(|err| format!("could not read transcript {}: {err}", path.display()))?;
-    Ok(Some(crate::chat::history::history_payloads(entries)))
+    Ok(crate::chat::history::history_payloads(entries))
 }
 
 /// A socket's first message.
