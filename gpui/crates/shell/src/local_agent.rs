@@ -133,6 +133,12 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<serde_json::Value, String> {
         Err("Agent task control unavailable".into())
     }
+    fn browser_ui(
+        &self,
+        _request: gitterm_browser::browser_mcp::BrowserUiRequest,
+    ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
+        Err("Agent browser controls unavailable".into())
+    }
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
         Err("Agent task watch unavailable".into())
     }
@@ -290,6 +296,22 @@ impl LocalAgentLink for SystemLink {
                     .map_err(|e| e.to_string())?;
                 serde_json::from_str(&result.result_json)
                     .map_err(|e| format!("Decode agent task control: {e}"))
+            })
+        })
+    }
+    fn browser_ui(
+        &self,
+        request: gitterm_browser::browser_mcp::BrowserUiRequest,
+    ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
+        let request = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+        system_call(move |backend| {
+            Box::pin(async move {
+                let result = backend
+                    .browser_ui(request)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_str(&result)
+                    .map_err(|e| format!("Decode agent browser controls: {e}"))
             })
         })
     }

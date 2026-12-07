@@ -62,6 +62,7 @@ pub struct LocalHost {
     path: PathBuf,
     delivery_path: PathBuf,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    browser_generation: std::sync::atomic::AtomicU64,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -153,6 +154,7 @@ impl LocalHost {
             path,
             delivery_path,
             task_events: Mutex::default(),
+            browser_generation: std::sync::atomic::AtomicU64::new(1),
         });
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
@@ -180,6 +182,54 @@ impl LocalHost {
 
     pub(super) fn owns_tasks(&self) -> bool {
         self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    pub(super) fn browser_terminal_caller(&self, uid: &str) -> bool {
+        let app = self.app.state.lock().expect("app link poisoned");
+        app.ready && app.browser_callers.contains_key(uid)
+    }
+
+    pub(super) fn set_browser_callers(
+        &self,
+        callers: &[String],
+        link_generation: &str,
+    ) -> Result<(), String> {
+        let mut app = self.app.state.lock().expect("app link poisoned");
+        if app.link_generation != link_generation {
+            return Err("stale browser app link generation".into());
+        }
+        if !app.ready && !callers.is_empty() {
+            return Err("browser terminal callers require a Ready app".into());
+        }
+        let callers: HashSet<_> = callers.iter().cloned().collect();
+        app.browser_callers.retain(|uid, _| callers.contains(uid));
+        for uid in callers {
+            app.browser_callers.entry(uid).or_insert_with(|| {
+                self.browser_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn browser_caller_generation(&self, uid: &str) -> u64 {
+        if self
+            .agent_chats()
+            .iter()
+            .any(|chat| chat.session_uid == uid)
+        {
+            0
+        } else {
+            let app = self.app.state.lock().expect("app link poisoned");
+            app.browser_callers
+                .get(uid)
+                .copied()
+                .unwrap_or(app.browser_generation)
+        }
+    }
+
+    pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
+        *self.app.browser.lock().expect("browser MCP poisoned") = browser;
     }
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
@@ -505,8 +555,13 @@ impl LocalHost {
         if link.sender.is_some() {
             return Err(Status::already_exists("another GitTerm app is linked"));
         }
+        let browser_generation = self
+            .browser_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.app.state.lock().expect("app link poisoned") = AppConnection {
             hello: Some(hello),
+            link_generation: uuid::Uuid::new_v4().to_string(),
+            browser_generation,
             ..Default::default()
         };
         let ids: Vec<_> = self
@@ -549,13 +604,32 @@ impl LocalHost {
             .expect("task MCP poisoned")
             .as_ref()
             .map(|t| (t.url.clone(), t.token.clone()));
+        let browser = self
+            .app
+            .browser
+            .lock()
+            .expect("browser MCP poisoned")
+            .clone()
+            .unwrap_or_default();
         let mut link = self.link.lock().expect("task link poisoned");
         link.replay_done = true;
         if let Some(sender) = &link.sender {
             if let Some((url, token)) = owned {
                 let _ = sender.send(Ok(TaskHostEvent {
                     message: Some(task_host_event::Message::TaskMcp(
-                        super::protocol::v6::TaskMcp { url, token },
+                        super::protocol::v6::TaskMcp {
+                            url,
+                            token,
+                            browser_url: browser.0.clone(),
+                            browser_token: browser.1.clone(),
+                            link_generation: self
+                                .app
+                                .state
+                                .lock()
+                                .expect("app link poisoned")
+                                .link_generation
+                                .clone(),
+                        },
                     )),
                 }));
             }
@@ -1195,6 +1269,444 @@ mod tests {
         }
     }
 
+    async fn browser_rpc(
+        host: &LocalHost,
+        uid: &str,
+        session: Option<&str>,
+        value: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let mut request = hyper::Request::builder()
+            .method("POST")
+            .uri(format!("{}/browser/mcp?caller={uid}", host.proxy.endpoint))
+            .header("authorization", format!("Bearer {}", host.proxy.token))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        let response = hyper::Client::new()
+            .request(request.body(hyper::Body::from(value.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let session = response
+            .headers()
+            .get("mcp-session-id")
+            .map(|s| s.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let bytes = hyper::body::to_bytes(response).await.unwrap();
+        assert_eq!(
+            status,
+            hyper::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let json = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .next_back()
+            .unwrap_or(&text)
+            .trim();
+        (session, serde_json::from_str(json).unwrap())
+    }
+
+    /// Minimal loopback CDP peer, never launches or adopts a real Chrome.
+    async fn fake_cdp(profile: &Path) -> tokio::task::JoinHandle<()> {
+        fake_cdp_with_stops(profile, Arc::default()).await
+    }
+
+    async fn fake_cdp_with_stops(
+        profile: &Path,
+        stops: Arc<Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use futures_util::{SinkExt, StreamExt};
+        use warp::Filter;
+        let pages = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let list_pages = pages.clone();
+        let list = warp::path!("json" / "list")
+            .map(move || warp::reply::json(&*list_pages.lock().unwrap()));
+        let ws_port = port.clone();
+        let ws = warp::path("devtools").and(warp::path::tail()).and(warp::ws()).map(move |path: warp::path::Tail, ws: warp::ws::Ws| {
+            let path = path.as_str().to_owned();
+            let stops = stops.clone();
+            let (pages, port) = (pages.clone(), ws_port.clone());
+            ws.on_upgrade(move |mut socket| async move {
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.to_str() else { continue; };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { continue; };
+                    if value["method"] == "Page.stopScreencast" { stops.lock().unwrap().push(path.clone()); }
+                    let result = if value["method"] == "Target.createTarget" {
+                        let mut pages = pages.lock().unwrap();
+                        let id = format!("target-{}", pages.len());
+                        pages.push(json!({"id":id,"type":"page","url":value["params"]["url"],"title":"fixture","webSocketDebuggerUrl":format!("ws://127.0.0.1:{}/devtools/page/{id}",port.load(std::sync::atomic::Ordering::SeqCst))}));
+                        json!({"targetId":id})
+                    } else if value["method"] == "Page.addScriptToEvaluateOnNewDocument" { json!({"identifier":"fixture"})
+                    } else if value["method"] == "Runtime.evaluate" { json!({"result":{"value":true}})
+                    } else { json!({}) };
+                    if socket.send(warp::ws::Message::text(json!({"id":value["id"],"result":result}).to_string())).await.is_err() { break; }
+                }
+            })
+        });
+        let (address, server) = warp::serve(list.or(ws)).bind_ephemeral(([127, 0, 0, 1], 0));
+        port.store(address.port(), std::sync::atomic::Ordering::SeqCst);
+        std::fs::create_dir_all(profile).unwrap();
+        std::fs::write(
+            profile.join("DevToolsActivePort"),
+            format!("{}\n/devtools/browser/fixture\n", address.port()),
+        )
+        .unwrap();
+        tokio::spawn(server)
+    }
+
+    fn ready_browser_link(host: &Arc<LocalHost>) -> (LinkGuard, String) {
+        let (sender, _events) = mpsc::unbounded_channel();
+        let guard = host.register(hello(), sender).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let generation = host.app.state.lock().unwrap().link_generation.clone();
+        (guard, generation)
+    }
+
+    fn terminal_admission(
+        host: &Arc<LocalHost>,
+        active: &Arc<Mutex<HashMap<String, u64>>>,
+    ) -> gitterm_browser::browser_mcp::BrowserCallerAdmission {
+        let host = host.clone();
+        let active = active.clone();
+        Arc::new(move |uid, expected| {
+            let (host, active) = (host.clone(), active.clone());
+            Box::pin(async move {
+                if !host.browser_terminal_caller(&uid) {
+                    return Err("closed caller".into());
+                }
+                let generation = host.browser_caller_generation(&uid);
+                if expected.is_some_and(|old| old != generation) {
+                    return Err("stale caller".into());
+                }
+                active.lock().unwrap().insert(uid, generation);
+                Ok(generation)
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn browser_caller_set_changes_preserve_other_targets_and_recordings() {
+        use super::super::browser_host::reap_callers;
+        use gitterm_browser::{
+            browser_control::BrowserControlService, browser_engine::BrowserEngine,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (_guard, link) = ready_browser_link(&host);
+        host.set_browser_callers(&["a".into(), "b".into()], &link)
+            .unwrap();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let check = terminal_admission(&host, &active);
+        let a = check("a".into(), None).await.unwrap();
+        let b = check("b".into(), None).await.unwrap();
+        let pane = host.browser_caller_generation("pane");
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let cdp = fake_cdp_with_stops(&root.path().join("browser-profile"), stops.clone()).await;
+        let engine = BrowserEngine::GitTerm(BrowserControlService::with_profile_dir(
+            root.path().join("browser-profile"),
+            gitterm_browser::browser_control::DefaultTarget::Never,
+        ));
+        engine.service().status().await.unwrap();
+        let mut target_ids = HashMap::new();
+        for uid in ["a", "b"] {
+            let target = engine
+                .open_target(uid, "private", "https://example.com")
+                .await
+                .unwrap();
+            target_ids.insert(uid, target.target_id);
+            engine
+                .record_start(uid, Some("private"), uid)
+                .await
+                .unwrap();
+        }
+        host.set_browser_callers(&["a".into(), "b".into(), "c".into()], &link)
+            .unwrap();
+        assert_eq!(host.browser_caller_generation("a"), a);
+        assert_eq!(host.browser_caller_generation("b"), b);
+        assert_eq!(host.browser_caller_generation("pane"), pane);
+        reap_callers(&active, &check, |uid| {
+            let engine = engine.clone();
+            async move {
+                engine
+                    .release_owners(&[uid].into_iter().collect())
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .await;
+        assert!(stops.lock().unwrap().is_empty());
+        for uid in ["a", "b"] {
+            assert_eq!(engine.targets(uid).await.unwrap().len(), 1);
+        }
+        host.set_browser_callers(&["a".into(), "c".into()], &link)
+            .unwrap();
+        reap_callers(&active, &check, |uid| {
+            let engine = engine.clone();
+            async move {
+                engine
+                    .release_owners(&[uid].into_iter().collect())
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .await;
+        assert_eq!(engine.targets("a").await.unwrap().len(), 1);
+        assert!(engine.targets("b").await.unwrap().is_empty());
+        assert_eq!(
+            *stops.lock().unwrap(),
+            vec![format!("page/{}", target_ids["b"])]
+        );
+        host.set_browser_callers(&["a".into(), "b".into(), "c".into()], &link)
+            .unwrap();
+        assert_ne!(host.browser_caller_generation("b"), b);
+        assert_eq!(host.browser_caller_generation("a"), a);
+        // No frames are supplied: cleanup still stops recording and retains diagnostic metadata.
+        let _ = engine
+            .release_owners(&["a".into()].into_iter().collect())
+            .await;
+        std::fs::remove_file(root.path().join("browser-profile/DevToolsActivePort")).unwrap();
+        cdp.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_browser_snapshot_after_relink_cannot_restore_callers() {
+        use super::super::task_host::AgentTaskHost;
+        use gitterm_browser::browser_mcp::BrowserUiRequest;
+        let root = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            root.path(),
+            Arc::new(crate::agentd::sessions::SessionManager::default()),
+            &host,
+        )
+        .unwrap()
+        .unwrap();
+        let (guard, old) = ready_browser_link(&host);
+        let snapshot = |link_generation, caller: &str| BrowserUiRequest::Snapshot {
+            labels: Default::default(),
+            callers: vec![caller.into()],
+            link_generation,
+        };
+        owner
+            .browser_ui(snapshot(old.clone(), "old"))
+            .await
+            .unwrap();
+        let queued = snapshot(old.clone(), "old");
+        drop(guard);
+        let (_guard, new) = ready_browser_link(&host);
+        assert_ne!(old, new);
+        owner.browser_ui(snapshot(new, "new")).await.unwrap();
+        assert!(owner.browser_ui(queued).await.is_err());
+        assert!(!host.browser_terminal_caller("old"));
+        assert!(host.browser_terminal_caller("new"));
+        owner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_readmission_during_release_tracks_later_targets() {
+        use super::super::browser_host::reap_callers;
+        use gitterm_browser::{
+            browser_control::BrowserControlService, browser_engine::BrowserEngine,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (guard, old) = ready_browser_link(&host);
+        host.set_browser_callers(&["a".into()], &old).unwrap();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let check = terminal_admission(&host, &active);
+        let old_registration = check("a".into(), None).await.unwrap();
+        let cdp = fake_cdp(&root.path().join("browser-profile")).await;
+        let engine = BrowserEngine::GitTerm(BrowserControlService::with_profile_dir(
+            root.path().join("browser-profile"),
+            gitterm_browser::browser_control::DefaultTarget::Never,
+        ));
+        engine.service().status().await.unwrap();
+        engine
+            .open_target("a", "old", "https://example.com")
+            .await
+            .unwrap();
+        drop(guard);
+        let (released, entered) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let cleanup = {
+            let (active, check, engine) = (active.clone(), check.clone(), engine.clone());
+            tokio::spawn(async move {
+                let mut barrier = Some((released, resumed));
+                reap_callers(&active, &check, |uid| {
+                    let engine = engine.clone();
+                    let (released, resumed) = barrier.take().unwrap();
+                    async move {
+                        engine
+                            .release_owners(&[uid].into_iter().collect())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        released.send(()).unwrap();
+                        resumed.await.unwrap();
+                        Ok(())
+                    }
+                })
+                .await;
+            })
+        };
+        entered.await.unwrap();
+        let (_guard, new) = ready_browser_link(&host);
+        host.set_browser_callers(&["a".into()], &new).unwrap();
+        let fresh = check("a".into(), None).await.unwrap();
+        assert_ne!(fresh, old_registration);
+        resume.send(()).unwrap();
+        cleanup.await.unwrap();
+        assert_eq!(active.lock().unwrap().get("a"), Some(&fresh));
+        engine
+            .open_target("a", "later", "https://example.com")
+            .await
+            .unwrap();
+        host.set_browser_callers(&[], &new).unwrap();
+        reap_callers(&active, &check, |uid| {
+            let engine = engine.clone();
+            async move {
+                engine
+                    .release_owners(&[uid].into_iter().collect())
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .await;
+        assert!(active.lock().unwrap().is_empty());
+        assert!(engine.targets("a").await.unwrap().is_empty());
+        std::fs::remove_file(root.path().join("browser-profile/DevToolsActivePort")).unwrap();
+        cdp.abort();
+    }
+
+    #[tokio::test]
+    async fn owned_browser_without_app_scopes_targets_and_ignores_app_backend() {
+        use crate::agentd::task_host::AgentTaskHost;
+        let root = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        std::fs::write(desktop.path().join("workspaces.json"), json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":root.path(),"repos":[],"color":"Blue","tabs":[]}],"active_workspace":0}).to_string()).unwrap();
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            root.path(),
+            Arc::new(crate::agentd::sessions::SessionManager::default()),
+            &host,
+        )
+        .unwrap()
+        .unwrap();
+        let a = start(root.path());
+        let mut b = a.clone();
+        b.session_uid = uuid::Uuid::new_v4().to_string();
+        let _a = host.start(a.clone(), None).unwrap();
+        let _b = host.start(b.clone(), None).unwrap();
+        let profile = desktop.path().join("browser-profile");
+        let cdp = fake_cdp(&profile).await;
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
+        let (sa, _) = browser_rpc(&host, &a.session_uid, None, initialize.clone()).await;
+        let (sb, _) = browser_rpc(&host, &b.session_uid, None, initialize).await;
+        let tool = |name: &str, arguments: serde_json::Value| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        for (uid, session, name) in [
+            (&a.session_uid, &sa, "private-a"),
+            (&b.session_uid, &sb, "private-b"),
+        ] {
+            let (_, status) =
+                browser_rpc(&host, uid, Some(session), tool("browser_status", json!({}))).await;
+            assert_ne!(status["result"]["isError"], true, "{status}");
+            let (_, opened) = browser_rpc(
+                &host,
+                uid,
+                Some(session),
+                tool(
+                    "browser_target_open",
+                    json!({"name":name,"url":"https://example.com"}),
+                ),
+            )
+            .await;
+            assert_ne!(opened["result"]["isError"], true, "{opened}");
+        }
+        // An owning proxy never falls back to a linked app's deliberately dead backend.
+        let (send, _events) = mpsc::unbounded_channel();
+        let guard = host.register(hello(), send).unwrap();
+        for (uid, session, own, other) in [
+            (&a.session_uid, &sa, "private-a", "private-b"),
+            (&b.session_uid, &sb, "private-b", "private-a"),
+        ] {
+            let (_, targets) = browser_rpc(
+                &host,
+                uid,
+                Some(session),
+                tool("browser_targets", json!({})),
+            )
+            .await;
+            assert!(targets.to_string().contains(own), "{targets}");
+            assert!(!targets.to_string().contains(other), "{targets}");
+            let (_, refused) = browser_rpc(
+                &host,
+                uid,
+                Some(session),
+                tool("browser_target_focus", json!({"target":other})),
+            )
+            .await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+        }
+        host.snapshot();
+        host.ready().unwrap();
+        let generation = host.app.state.lock().unwrap().link_generation.clone();
+        host.set_browser_callers(&["terminal-99".into()], &generation)
+            .unwrap();
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
+        let (terminal, _) = browser_rpc(&host, "terminal-99", None, initialize).await;
+        let (_, status) = browser_rpc(
+            &host,
+            "terminal-99",
+            Some(&terminal),
+            tool("browser_status", json!({})),
+        )
+        .await;
+        assert_ne!(status["result"]["isError"], true, "{status}");
+        drop(guard);
+        let (_, refused) = browser_rpc(
+            &host,
+            "terminal-99",
+            Some(&terminal),
+            tool("browser_status", json!({})),
+        )
+        .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let (_, status) = browser_rpc(
+            &host,
+            &a.session_uid,
+            Some(&sa),
+            tool("browser_status", json!({})),
+        )
+        .await;
+        assert_ne!(status["result"]["isError"], true);
+        std::fs::remove_file(profile.join("DevToolsActivePort")).unwrap();
+        owner
+            .browser_ui(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+                labels: Default::default(),
+                callers: vec![],
+                link_generation: String::new(),
+            })
+            .await
+            .unwrap();
+        cdp.abort();
+        owner.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn owned_sink_delivers_once_without_any_app_and_reuses_p2_ledger() {
         use crate::agentd::task_host::{AgentDeliverySink, AgentTaskHost};
@@ -1239,7 +1751,7 @@ mod tests {
         assert_eq!(caller.tab.home, root.path());
         assert_eq!(caller.tab.repos, vec![root.path().to_path_buf()]);
         // The same proxy descriptors work with no app linked; task MCP is core's
-        // real streamable HTTP server, browser MCP still reports app closed.
+        // real streamable HTTP servers, with no app hello or readiness needed.
         let client = hyper::Client::new();
         let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
         let response = client
@@ -1259,21 +1771,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), hyper::StatusCode::OK);
-        let response = client
-            .request(
-                hyper::Request::builder()
-                    .method(hyper::Method::POST)
-                    .uri(format!(
-                        "{}/browser/mcp?caller={}",
-                        host.proxy.endpoint, request.session_uid
-                    ))
-                    .header("authorization", format!("Bearer {}", host.proxy.token))
-                    .body(hyper::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        let (browser_session, _) = browser_rpc(&host, &request.session_uid, None, initialize).await;
+        let (_, listed) = browser_rpc(
+            &host,
+            &request.session_uid,
+            Some(&browser_session),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        )
+        .await;
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "browser_status"));
+        let (_, status) = browser_rpc(&host, &request.session_uid, Some(&browser_session), json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_status","arguments":{}}})).await;
+        assert_ne!(status["result"]["isError"], true, "{status}");
+        assert!(status.to_string().contains("browser-profile"));
         assert!(sink.chat_state(&request.session_uid).unwrap().is_some());
         assert_eq!(
             sink.deliver(request.clone()).await.unwrap(),
@@ -1577,6 +2090,8 @@ mod tests {
         let mut mirror = hello();
         mirror.task_mcp_url.clear();
         mirror.task_mcp_token.clear();
+        mirror.browser_mcp_url.clear();
+        mirror.browser_mcp_token.clear();
         let (tx, _rx) = mpsc::unbounded_channel();
         assert!(host.register(mirror.clone(), tx).is_err());
         host.install_tasks(Some(super::super::mcp_proxy::OwnedTasks {
@@ -1584,6 +2099,10 @@ mod tests {
             token: "agent-tasks".into(),
             callers: Arc::new(NoCallers),
         }));
+        host.install_browser(Some((
+            "http://127.0.0.1:10/mcp".into(),
+            "agent-browser".into(),
+        )));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(mirror, tx).unwrap();
         host.snapshot();
@@ -1591,6 +2110,8 @@ mod tests {
             Some(task_host_event::Message::TaskMcp(m)) => {
                 assert_eq!(m.url, "http://127.0.0.1:9/mcp");
                 assert_eq!(m.token, "agent-tasks");
+                assert_eq!(m.browser_url, "http://127.0.0.1:10/mcp");
+                assert_eq!(m.browser_token, "agent-browser");
             }
             other => panic!("expected TaskMcp first, got {other:?}"),
         }

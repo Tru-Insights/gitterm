@@ -194,6 +194,8 @@ pub struct FindFacts {
     pub open_sessions: Vec<OpenSession>,
     /// Running remote native chats with no local tab. Resume joins the process.
     pub running_remote: Vec<ChatRef>,
+    /// Open remote chats in a generic root workspace, with a verified mirror destination.
+    pub remote_chat_moves: Vec<(ChatRef, String)>,
     pub workspaces: Vec<WorkspaceFacts>,
     /// Iced only offers Relevant with a configured ranking client.
     pub relevance_available: bool,
@@ -1534,7 +1536,14 @@ fn preview_actions(
             mode,
         },
     };
-    if facts.open(id).is_some() {
+    if let Some(session) = facts.open(id) {
+        if let Some((_, destination)) = facts.remote_chat_moves.iter().find(|(chat, _)| chat == id)
+        {
+            return (
+                vec![resume("Open Chat", ResumeMode::Chat)],
+                format!("open in {} — moves to {destination}", session.workspace),
+            );
+        }
         return (
             vec![Control {
                 label: "Go to Session".into(),
@@ -2917,12 +2926,42 @@ impl crate::Shell {
             })
     }
 
+    fn find_remote_chat_mirror(
+        &self,
+        id: &ChatRef,
+        workspace: crate::WorkspaceId,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let remote = id.remote_id.as_deref()?;
+        if self.mirror_root(workspace, cx).as_deref() != Some(remote) {
+            return None;
+        }
+        let chat = self
+            .overview_reads
+            .remote
+            .get(remote)?
+            .iter()
+            .find(|chat| chat.claude_session_id == id.id || chat.chat_id == id.id)?;
+        if chat.workspace.is_empty() {
+            return None;
+        }
+        let catalog = self.remote.mirrors.catalogs.get(remote)?.as_ref().ok()?;
+        let mut hosts = catalog.iter().filter(|host| host.name == chat.workspace);
+        let host = hosts.next()?;
+        if hosts.next().is_some() {
+            return None;
+        }
+        let machine = self.configured_remotes().iter().find(|r| r.id == remote)?;
+        Some(format!("{} · {}", host.name, machine.name))
+    }
+
     fn find_facts(&self, cx: &gpui::App) -> FindFacts {
         #[cfg(test)]
         FIND_FACTS.set(FIND_FACTS.get() + 1);
         let mut sessions = vec![];
         let mut snapshot = overview::OverviewSnapshot::default();
         let mut digests = vec![];
+        let mut remote_chat_moves = vec![];
         let now = std::time::SystemTime::now();
         let tasks = crate::task_panel::host(cx).and_then(|h| h.store().as_ref());
         let mut delegations: Vec<_> = tasks
@@ -2960,6 +2999,11 @@ impl crate::Shell {
                     continue;
                 };
                 let pane = pane.read(cx);
+                if let Some(destination) =
+                    self.find_remote_chat_mirror(&id, workspace.workspace.id, cx)
+                {
+                    remote_chat_moves.push((id.clone(), destination));
+                }
                 let title = pane.tab_title();
                 let uid = self.find_owner_for(workspace, Some(session.id), cx);
                 open_uids.insert(uid.clone());
@@ -3176,6 +3220,7 @@ impl crate::Shell {
             .collect(),
             open_sessions: sessions.into_iter().map(|(_, session)| session).collect(),
             running_remote,
+            remote_chat_moves,
             workspaces: self.owner.read(cx).iced_catalog().map(|catalog| catalog.workspaces.iter().chain(&catalog.closed).enumerate().filter(|(_, w)| w.remote_session.is_none() && w.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|(index,w)| WorkspaceFacts { id: index as u64 + 1, name: w.name.clone(), chats: w.chats.clone(), open: w.active }).collect()).unwrap_or_else(|| self.workspaces.iter().map(|w| WorkspaceFacts { id: w.workspace.id.0, name: w.workspace.name.clone(), chats: vec![], open: true }).collect()),
             relevance_available: ranking_key().is_some(),
             relevance_down: false,
@@ -3763,6 +3808,28 @@ impl crate::Shell {
                     .then_some((workspace.workspace.id, session.id))
             })
         });
+        if let Some((workspace, session)) = target
+            && matches!(
+                outcome,
+                FindOutcome::Resume {
+                    mode: ResumeMode::Chat,
+                    ..
+                }
+            )
+            && self.find_remote_chat_mirror(id, workspace, cx).is_some()
+        {
+            let indexed = entry(&self.find_state.borrow(), id).cloned();
+            if let Some(indexed) = indexed {
+                self.move_find_remote_chat(
+                    id.remote_id.as_deref().unwrap(),
+                    indexed,
+                    (workspace, session),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
         if let Some((workspace, session)) = target {
             self.find_state
                 .borrow_mut()

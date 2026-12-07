@@ -1707,10 +1707,9 @@ impl TaskHostOwner {
             }
         };
         let servers = self.servers.as_ref().ok_or(SHUT_DOWN)?;
-        if servers.browser_available {
+        if let Some(browser) = self.browser_connection() {
             env.extend(
-                servers
-                    .browser
+                browser
                     .terminal_environment(Some(browser_caller))
                     .into_iter()
                     .map(|(k, v)| (k.into(), v.into())),

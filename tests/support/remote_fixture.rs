@@ -26,6 +26,13 @@ impl Fixture {
 }
 #[tonic::async_trait]
 impl git_term_agent_server::GitTermAgent for Fixture {
+    async fn browser_ui(
+        &self,
+        _: Request<BrowserUiRequest>,
+    ) -> Result<Response<BrowserUiResponse>, Status> {
+        Err(Status::unimplemented("fixture browser UI"))
+    }
+
     async fn task_control(
         &self,
         request: Request<TaskControlRequest>,

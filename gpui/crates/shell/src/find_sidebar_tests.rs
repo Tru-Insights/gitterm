@@ -2557,3 +2557,35 @@ fn find_sidebar_resume_recorded_acp_without_claude_index(cx: &mut TestAppContext
     assert_eq!(saved.workspaces[1].active_tab, Some(1));
     cx.read(|cx| assert!(shell.read(cx).owner.read(cx).error.is_none()));
 }
+
+// Shared by the host-mirror tests so they exercise the actual Find projection and controls.
+pub(crate) fn install_running_remote_chat(
+    shell: &mut crate::Shell,
+    remote: &str,
+    running: gitterm_core::remote::client::RunningClaudeChat,
+) -> ChatRef {
+    let id = ChatRef::new(Some(remote), &running.claude_session_id);
+    load(
+        &mut shell.find_state.borrow_mut(),
+        Some(remote.into()),
+        vec![chat(&id.id, &running.cwd, ChatBackend::Claude)],
+    );
+    shell
+        .overview_reads
+        .remote
+        .insert(remote.into(), vec![running]);
+    id
+}
+
+pub(crate) fn shell_preview_actions(
+    shell: &crate::Shell,
+    id: &ChatRef,
+    cx: &gpui::App,
+) -> (Vec<(String, FindOutcome)>, String) {
+    let state = shell.find_state.borrow();
+    let (controls, note) = preview_actions(entry(&state, id).unwrap(), id, &shell.find_facts(cx));
+    (
+        controls.into_iter().map(|c| (c.label, c.outcome)).collect(),
+        note,
+    )
+}

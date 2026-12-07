@@ -298,6 +298,32 @@ impl GitTermAgent for GitTermAgentService {
         }))
     }
 
+    async fn browser_ui(
+        &self,
+        request: Request<super::protocol::v6::BrowserUiRequest>,
+    ) -> Result<Response<super::protocol::v6::BrowserUiResponse>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "BrowserUi requires local owner token",
+            ));
+        }
+        let host = self
+            .tasks
+            .as_ref()
+            .filter(|h| h.owns_tasks())
+            .ok_or_else(|| Status::unimplemented("browser host is not installed"))?;
+        let request = serde_json::from_str(&request.into_inner().request_json)
+            .map_err(|_| Status::invalid_argument("invalid browser UI request"))?;
+        let result = host
+            .browser_ui(request)
+            .await
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(super::protocol::v6::BrowserUiResponse {
+            result_json: serde_json::to_string(&result)
+                .map_err(|e| Status::internal(format!("encode browser UI response: {e}")))?,
+        }))
+    }
+
     type WatchTasksStream = tokio_stream::wrappers::ReceiverStream<
         Result<super::protocol::v6::WatchTasksEvent, Status>,
     >;
@@ -1518,7 +1544,12 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     .with_local_host(&config.store_dir, own_token.clone())?
     .with_task_host(&config.store_dir)?;
     if let Some(phone_config) = &config.phone {
-        match start_phone_server(phone_config, &config.agent_name, service.claude_chats()) {
+        let recordings = service
+            .tasks
+            .as_ref()
+            .map(|host| host.recordings_dir())
+            .unwrap_or_else(|| phone_config.store_dir.join("recordings"));
+        match start_phone_server(phone_config, &config.agent_name, service.claude_chats(), recordings) {
             Ok(access) => service = service.with_phone_access(access),
             Err(err) if phone_config.required => {
                 return Err(format!("phone access: {err}").into());
@@ -1617,6 +1648,7 @@ fn start_phone_server(
     config: &PhoneServerConfig,
     agent_name: &str,
     claude_chats: Arc<ClaudeChatRegistry>,
+    recordings: PathBuf,
 ) -> Result<PhoneAccess, String> {
     let phones = PhoneRegistry::load(&config.store_dir)?;
     let state = PhoneState::new(
@@ -1624,7 +1656,7 @@ fn start_phone_server(
         phones.clone(),
         Arc::new(super::phone_http::AgentPhoneHost(
             claude_chats.clone(),
-            config.store_dir.join("recordings"),
+            recordings,
         )),
     )?;
     let sender = config

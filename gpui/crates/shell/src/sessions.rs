@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct Removed(pub Target);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosePersistence {
+    Pending,
+    Saved,
+    Moved,
+}
+
 pub(crate) fn subscribe(
     pane: &gpui::Entity<crate::pane::Pane>,
     window: &mut gpui::Window,
@@ -80,14 +87,21 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) {
         self.remote.mirrors.invalidate();
-        self.close_target_saved(requested, confirmed, false, false, window, cx);
+        self.close_target_saved(
+            requested,
+            confirmed,
+            ClosePersistence::Pending,
+            false,
+            window,
+            cx,
+        );
     }
 
     fn close_target_saved(
         &mut self,
         requested: &Target,
         confirmed: bool,
-        persisted: bool,
+        persistence: ClosePersistence,
         final_worker: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
@@ -113,7 +127,9 @@ impl crate::Shell {
         };
         let pane_id = crate::session_pane_id(id);
         let worker_attach = state.panes[&pane_id].read(cx).worker_attach;
-        let detach = worker_attach
+        let moved = persistence == ClosePersistence::Moved;
+        let detach = moved
+            || worker_attach
             || self
                 .owner
                 .read(cx)
@@ -150,7 +166,7 @@ impl crate::Shell {
             self.show_session(workspace, id, true, window, cx);
             return;
         }
-        if !persisted && live {
+        if persistence == ClosePersistence::Pending && live {
             let workspace = state.workspace.id;
             // Bottom descriptors have no UID. Their append/restore order is
             // the local inventory order, independent of dock rearrangements.
@@ -202,7 +218,7 @@ impl crate::Shell {
                                     shell.close_target_saved(
                                         &requested,
                                         true,
-                                        true,
+                                        ClosePersistence::Saved,
                                         final_worker,
                                         window,
                                         cx,
@@ -242,11 +258,18 @@ impl crate::Shell {
             cx.try_global::<crate::task_host::GpuiTaskHost>()
                 .map(|host| host.0.clone()),
         ) && !worker_attach
+            && !moved
         {
             host.update(cx, |host, cx| host.session_closed(session, cx));
         }
         let pane = &state.panes[&pane_id];
-        pane.update(cx, |pane, cx| pane.stop_target(requested, cx));
+        pane.update(cx, |pane, cx| {
+            if moved {
+                pane.detach_target(requested, cx);
+            } else {
+                pane.stop_target(requested, cx);
+            }
+        });
         self.owner.update(cx, |owner, _| {
             owner.chats.remove(&requested.session_uid);
         });
@@ -276,12 +299,14 @@ impl crate::Shell {
             Some(task) => self.land_after_task_close(workspace, task, window, cx),
             None if was_active => {
                 if let Some(next) = self.workspace(workspace).active_session {
-                    self.show_session(workspace, next, true, window, cx);
+                    self.show_session(workspace, next, !moved, window, cx);
                 }
             }
             None => {}
         }
-        self.persist_remote_tabs(workspace, cx);
+        if !moved {
+            self.persist_remote_tabs(workspace, cx);
+        }
         self.focus.focus(window, cx);
         if let Some(active) = other_active {
             self.show_session(workspace, active, true, window, cx);
@@ -291,6 +316,16 @@ impl crate::Shell {
             self.remember_context(self.selected_task.clone());
         }
         cx.notify();
+    }
+
+    /// The destination and source removal already committed together. Only detach locally.
+    pub(crate) fn detach_moved_chat(
+        &mut self,
+        target: &Target,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.close_target_saved(target, true, ClosePersistence::Moved, false, window, cx);
     }
 
     /// Iced's `close_task_tab` landing in `workspace` after a pane of `task`
@@ -357,7 +392,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(target, true, false, true, window, cx);
+        self.close_target_saved(target, true, ClosePersistence::Pending, true, window, cx);
     }
 
     /// Makes session `id` of `workspace` its active session and the pane

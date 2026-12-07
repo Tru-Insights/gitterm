@@ -16,7 +16,7 @@ pub(super) struct AgentHost {
     commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     binding: Option<crate::chat::remote::Binding>,
     ready: bool,
-    generation: u64,
+    pub(super) generation: u64,
     pub(super) registrations: HashMap<String, Registered>,
     // Retain target identity across replays, including temporarily absent chats.
     targets: HashMap<String, usize>,
@@ -84,11 +84,12 @@ impl TaskHostOwner {
         }
         let servers = self.servers.as_ref()?;
         let task_mcp = servers.task_mcp.as_ref()?;
+        let browser = servers.browser.as_ref()?;
         let hello = Hello {
             task_mcp_url: task_mcp.endpoint().into(),
             task_mcp_token: task_mcp.terminal_environment(None)[1].1.clone(),
-            browser_mcp_url: servers.browser.endpoint().into(),
-            browser_mcp_token: servers.browser.terminal_environment(None)[1].1.clone(),
+            browser_mcp_url: browser.endpoint().into(),
+            browser_mcp_token: browser.terminal_environment(None)[1].1.clone(),
             app_pid: std::process::id(),
             app_version: SERVER_VERSION.into(),
         };
@@ -341,10 +342,25 @@ impl TaskHostOwner {
                 self.deliver_to_pane(delivery, cx);
                 return;
             }
-            Event::TaskMcp { url, token } => {
+            Event::TaskMcp {
+                url,
+                token,
+                browser_url,
+                browser_token,
+                link_generation,
+            } => {
                 if let Some(mirror) = &mut self.mirror {
-                    match TaskMcpConnection::from_local_owner(url, token) {
-                        Ok(connection) => mirror.mcp = Some(connection),
+                    let connections =
+                        TaskMcpConnection::from_local_owner(url, token).and_then(|task| {
+                            BrowserMcpEndpoint::from_local_owner(browser_url, browser_token)
+                                .map(|browser| (task, browser))
+                        });
+                    match connections {
+                        Ok((task, browser)) => {
+                            mirror.mcp = Some(task);
+                            mirror.browser = Some(browser);
+                            mirror.link_generation = link_generation;
+                        }
                         Err(error) => self.raise(error, cx),
                     }
                 }

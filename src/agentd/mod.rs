@@ -13,6 +13,7 @@ pub mod local_host;
 pub mod mcp_proxy;
 pub mod worker_terminals;
 
+mod browser_host;
 pub mod task_host;
 
 mod task_executor;

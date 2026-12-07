@@ -1378,6 +1378,18 @@ impl ChatPane {
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
     }
+    pub(crate) fn detach_for_move(&mut self, cx: &gpui::App) {
+        self.detach_remote_runtime();
+        if self.controller.remote {
+            // The old port can no longer send. Release its claim before the new pane attaches,
+            // even if GPUI or the shutdown queue still retains this pane/runtime for a frame.
+            if let Some(runtime) = self.controller.runtime.as_mut() {
+                runtime._conversation = None;
+            }
+            self.live_claim = None;
+        }
+        self.quit_runtime(cx);
+    }
     fn detach_remote_runtime(&mut self) {
         if self.controller.remote
             && let Some(runtime) = self.controller.runtime.as_mut()
@@ -2194,6 +2206,10 @@ fn live_mcp_servers(
             .read(cx),
     };
     validate_live_host(services, host.host().services())?;
+    anyhow::ensure!(
+        host.chat_mcp_ready(),
+        "Agent task/browser connection is starting or disconnected; retry when it reconnects"
+    );
     let servers = if issue_authority {
         host.claude_mcp_servers(caller)
     } else {
