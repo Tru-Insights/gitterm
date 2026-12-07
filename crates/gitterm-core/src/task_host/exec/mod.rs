@@ -8,6 +8,7 @@ use crate::delegation_state::Caller;
 use crate::session;
 use crate::tasks::model::LaunchIdentity;
 
+pub mod delivery;
 mod delivery_state;
 mod effects_state;
 pub mod launch;

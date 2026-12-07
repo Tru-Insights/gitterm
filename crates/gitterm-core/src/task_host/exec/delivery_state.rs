@@ -1,6 +1,15 @@
-//! S3 owns this state and adds the delivery impl module, including the uid to
-//! core delivery-handle map. Core's existing tab-id reducer stays unchanged.
+//! Executor-local handles for the unchanged tab-keyed delivery reducer.
+use std::collections::HashMap;
+
 #[derive(Default)]
 pub struct DeliveryState {
-    // S0 reserves the slice boundary; S3 supplies its runtime state.
+    pub(super) handles: HashMap<String, usize>,
+    pub(super) waiting_counts: HashMap<String, usize>,
+}
+
+impl DeliveryState {
+    pub(super) fn handle(&mut self, uid: &str) -> usize {
+        let next = self.handles.len();
+        *self.handles.entry(uid.to_string()).or_insert(next)
+    }
 }
