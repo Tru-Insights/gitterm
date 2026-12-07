@@ -729,6 +729,7 @@ pub enum Outcome {
     OpenMoreMenu,
     /// A machine header's "+": the folder picker on that machine (key).
     AddWorkspace(String),
+    OpenMachineWorkspace(String),
     /// "Open a repo…": the folder picker on the active machine.
     OpenFolder,
     /// "Show {machine} chats" (machine key): Find, that machine only.
@@ -1255,6 +1256,17 @@ pub fn render(
                                     ));
                                 }
                                 menu = menu.child(header);
+                                if let Some(id) = machine.key.strip_prefix("agent:") {
+                                    menu = menu.child(menu_control(
+                                        format!("pstrip-machine-open-{position}"),
+                                        format!("Open a {} workspace…", machine.name),
+                                        Outcome::OpenMachineWorkspace(id.into()),
+                                        colors,
+                                        menu_emit.clone(),
+                                        cx,
+                                    ));
+                                }
+
                                 let section = menu_input
                                     .layout()
                                     .sections

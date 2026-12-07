@@ -5749,6 +5749,7 @@ impl Focusable for Shell {
 }
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_sheet_remote_groups(cx);
         #[cfg(test)]
         idle_redraw_tests::SHELL_RENDERS.set(idle_redraw_tests::SHELL_RENDERS.get() + 1);
         // GPUI visits ancestors of a dirty input. Only real Shell changes or

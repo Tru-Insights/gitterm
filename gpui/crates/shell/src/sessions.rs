@@ -700,6 +700,12 @@ impl crate::Shell {
         match outcome {
             O::SelectWorkspace(id) => self.pick_workspace_id(id, window, cx),
             O::NewWork => self.open_new_work_sheet(window, cx),
+            O::OpenMachineWorkspace(id) => {
+                self.open_new_work_sheet(window, cx);
+                if let Some(sheet) = &self.new_work_sheet {
+                    sheet.update(cx, |sheet, cx| sheet.scroll_to_remote(id, cx));
+                }
+            }
             O::ToggleTerminal if self.active_workspace(cx).is_some() => {
                 self.open_bottom_terminal(window, cx)
             }
@@ -890,6 +896,8 @@ impl crate::Shell {
             },
         ));
         self.new_work_sheet = Some(sheet);
+        self.refresh_sheet_remote_groups(cx);
+        self.poll_mirrors(window, cx);
         self.cover_sheet(true, window, cx);
         cx.notify();
     }
@@ -970,6 +978,24 @@ impl crate::Shell {
                     });
                 }
             }
+            O::OpenHost { remote_id, name } => {
+                if self.live_chat_enabled(cx) {
+                    self.open_host_workspace(remote_id, name, window, cx);
+                } else if let Some(sheet) = &self.new_work_sheet {
+                    sheet.update(cx, |sheet, cx| {
+                        sheet.show_error(
+                            "Opening host workspaces isn't available in the preview".into(),
+                            cx,
+                        )
+                    });
+                }
+            }
+            O::BrowseRemote { remote_id } => self.open_folder_picker(
+                crate::workspace_sheet::FolderPickerPurpose::NewWorkspace,
+                Some(remote_id.clone()),
+                window,
+                cx,
+            ),
             O::Cancel => {
                 self.new_work_sheet = None;
                 self.new_work_subscription = None;
