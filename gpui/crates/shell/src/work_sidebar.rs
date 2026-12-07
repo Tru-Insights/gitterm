@@ -1239,7 +1239,6 @@ impl WorkSidebar {
             rows.push(Row::text(summary::shorten(error, 200)));
         }
         self.mirror_worker_rows(&mut rows);
-        self.attention_rows(&mut rows);
         rows
     }
 
@@ -1677,30 +1676,6 @@ impl WorkSidebar {
             rows.push(Row::text(
                 "Stopped reading at the scan's limit; some documents may be missing.",
             ));
-        }
-    }
-
-    fn attention_rows(&self, rows: &mut Vec<Row>) {
-        let tasks = crate::tasks::attention_tasks(&self.tasks);
-        if tasks.is_empty() {
-            return;
-        }
-        let mut header = Row::text("Needs you");
-        header.heading = true;
-        header.badges.push(tasks.len().to_string());
-        rows.push(header);
-        for task in tasks {
-            let (_, icon, label) = task
-                .attention
-                .reason
-                .map(crate::tasks::attention_presentation)
-                .unwrap_or((3, "✓", "Ready to review"));
-            let mut row = Row::text(format!("{icon} {}", task.title));
-            row.badges.push(label.into());
-            row.action = Some(Action::Emit(WorkSidebarOutcome::OpenTask {
-                task: task.task_id.clone(),
-            }));
-            rows.push(row);
         }
     }
 

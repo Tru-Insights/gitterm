@@ -111,6 +111,7 @@ pub(crate) fn fixture_task(task_id: &str, title: &str, branch: &str) -> TaskReco
 }
 
 /// Iced's task attention scale, retained independently of persisted lifecycle.
+#[cfg(test)]
 pub(crate) fn attention_presentation(
     reason: gitterm_core::tasks::TaskAttentionReason,
 ) -> (u8, &'static str, &'static str) {
@@ -124,6 +125,7 @@ pub(crate) fn attention_presentation(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn attention_tasks(tasks: &[TaskRecord]) -> Vec<&TaskRecord> {
     let mut tasks: Vec<_> = tasks
         .iter()
