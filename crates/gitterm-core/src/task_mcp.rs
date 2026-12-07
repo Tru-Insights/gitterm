@@ -450,6 +450,37 @@ pub struct TaskMcpConnection {
 }
 
 impl TaskMcpConnection {
+    /// Descriptor-only connection supplied by the local task owner. No listener
+    /// is bound and dropping this value cannot cancel the owner's server.
+    pub fn from_local_owner(endpoint: String, token: String) -> Result<Self, String> {
+        let url = url::Url::parse(&endpoint).map_err(|_| "Invalid agent task MCP URL")?;
+        let local = url
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback());
+        if url.scheme() != "http"
+            || !local
+            || url.port_or_known_default() == Some(0)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/mcp"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || token.is_empty()
+        {
+            return Err("Agent task MCP requires a loopback HTTP /mcp endpoint and bearer".into());
+        }
+        Ok(Self {
+            endpoint,
+            token,
+            cancellation: CancellationToken::new(),
+        })
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -2626,3 +2657,37 @@ mod tests {
 
 #[cfg(test)]
 mod stage45_tests;
+
+#[cfg(test)]
+mod owner_descriptor_tests {
+    use super::*;
+    #[test]
+    fn local_task_owner_descriptor_rejects_nonlocal_or_ambiguous_credentials() {
+        for endpoint in [
+            "http://example.org:1234/mcp",
+            "https://127.0.0.1:1234/mcp",
+            "http://127.0.0.1:0/mcp",
+            "http://127.0.0.1:1234/other",
+            "http://127.0.0.1:1234/mcp?caller=other",
+        ] {
+            assert!(
+                TaskMcpConnection::from_local_owner(endpoint.into(), "fixture-bearer".into())
+                    .is_err()
+            );
+        }
+        assert!(TaskMcpConnection::from_local_owner(
+            "http://127.0.0.1:1234/mcp".into(),
+            String::new()
+        )
+        .is_err());
+        let descriptor = TaskMcpConnection::from_local_owner(
+            "http://127.0.0.1:1234/mcp".into(),
+            "fixture-bearer".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor.acp_mcp_server(Some("pane")).url,
+            "http://127.0.0.1:1234/mcp?caller=pane"
+        );
+    }
+}

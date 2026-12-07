@@ -1,0 +1,697 @@
+// Included in live_writes: synthetic HOME/config before GPUI or services start.
+use crate::local_agent::{
+    Command as MirrorCommand, Connection as MirrorConnection, Event as MirrorEvent,
+    Hello as MirrorHello, LinkError as MirrorError, LocalAgentLink as MirrorLink,
+    WorkerEvents as MirrorWorkers,
+};
+use gitterm_core::remote::client::{
+    HostAction as MirrorAction, RemoteAgentHandshake as MirrorHandshake,
+    TaskWorkerRow as MirrorWorker, WatchTasksEvent as MirrorSnapshot,
+};
+use std::{collections::VecDeque as MirrorQueue, sync::Mutex as MirrorMutex};
+
+#[derive(Default)]
+struct MirrorFake {
+    offline: bool,
+    reject: bool,
+    reject_later: std::sync::atomic::AtomicBool,
+    hellos: MirrorMutex<Vec<MirrorHello>>,
+    connections: MirrorMutex<MirrorQueue<MirrorConnection>>,
+    watch: MirrorMutex<Option<MirrorWorkers>>,
+    actions: MirrorMutex<Vec<MirrorAction>>,
+    controls: MirrorMutex<Vec<gitterm_core::remote::client::TaskControlRequest>>,
+    fail_action: std::sync::atomic::AtomicBool,
+    handshakes: std::sync::atomic::AtomicUsize,
+}
+impl MirrorLink for MirrorFake {
+    fn handshake(&self) -> Result<MirrorHandshake, String> {
+        self.handshakes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.offline {
+            return Err("fixture offline".into());
+        }
+        Ok(MirrorHandshake {
+            owns_tasks: true,
+            remote_id: "fixture".into(),
+            endpoint: "http://127.0.0.1:8797".into(),
+            agent_name: "fixture".into(),
+            agent_version: "fixture".into(),
+            protocol_version: gitterm_core::remote::client::PROTOCOL_VERSION,
+            capabilities: vec!["local_host".into(), "task_host".into()],
+            home_dir: "/fixture".into(),
+        })
+    }
+    fn connect(&self, hello: MirrorHello) -> Result<MirrorConnection, String> {
+        self.hellos.lock().unwrap().push(hello);
+        self.connections
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or("fixture disconnected".into())
+    }
+    fn connect_mirror(&self, hello: MirrorHello) -> Result<MirrorConnection, MirrorError> {
+        if self.reject || self.reject_later.load(std::sync::atomic::Ordering::Relaxed) {
+            self.hellos.lock().unwrap().push(hello);
+            return Err(MirrorError::OwnershipChanged);
+        }
+        self.connect(hello).map_err(MirrorError::Other)
+    }
+    fn watch_tasks(&self) -> Result<MirrorWorkers, String> {
+        self.watch
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("fixture watch unavailable".into())
+    }
+    fn host_action(&self, action: MirrorAction) -> Result<serde_json::Value, String> {
+        self.actions.lock().unwrap().push(action);
+        if self.fail_action.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("fixture action rejected".into())
+        } else {
+            Ok(json!({}))
+        }
+    }
+    fn task_control(
+        &self,
+        request: gitterm_core::remote::client::TaskControlRequest,
+    ) -> Result<serde_json::Value, String> {
+        self.controls.lock().unwrap().push(request);
+        Ok(json!({"agent_result": true}))
+    }
+}
+struct MirrorPeer {
+    commands: tokio::sync::mpsc::UnboundedReceiver<MirrorCommand>,
+    events: tokio::sync::mpsc::UnboundedSender<MirrorEvent>,
+    workers: std::sync::mpsc::Sender<Result<MirrorSnapshot, String>>,
+}
+fn mirror_peer(fake: &MirrorFake, fixture: &Fixture) -> MirrorPeer {
+    let (commands, output) = tokio::sync::mpsc::unbounded_channel();
+    let (events, input) = tokio::sync::mpsc::unbounded_channel();
+    fake.connections
+        .lock()
+        .unwrap()
+        .push_back(MirrorConnection {
+            agent: crate::local_agent::agent_under(&fixture.iced).unwrap(),
+            client: Arc::new(crate::remote_client::Offline),
+            commands,
+            events: input,
+        });
+    let (workers, receiver) = std::sync::mpsc::channel();
+    *fake.watch.lock().unwrap() = Some(MirrorWorkers {
+        receiver,
+        alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    MirrorPeer {
+        commands: output,
+        events,
+        workers,
+    }
+}
+fn start_mirror(
+    fixture: &Fixture,
+    fake: Arc<MirrorFake>,
+    enabled: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<TaskHostOwner>, TaskControlSender) {
+    let (config, sender) = fixture.config();
+    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
+    let services = Arc::new(
+        ServiceContext::production(&fixture.iced, "mirror-fixture")
+            .unwrap()
+            .for_gpui_live(),
+    );
+    let owner = cx
+        .update(|cx| {
+            TaskHostOwner::start_agent_tasks_for_test(config, lock, services, enabled, fake, cx)
+        })
+        .unwrap();
+    (owner, sender)
+}
+fn mirror_wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "mirror timed out");
+        cx.executor().advance_clock(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn mirror_dispatch(
+    cx: &mut TestAppContext,
+    sender: &TaskControlSender,
+    operation: TaskControlOperation,
+) -> serde_json::Value {
+    let pending = sender.enqueue(operation, Some("caller".into())).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        send.send(runtime.block_on(pending)).unwrap();
+    });
+    let mut result = None;
+    mirror_wait(cx, |_| {
+        result = receive.try_recv().ok();
+        result.is_some()
+    });
+    result.unwrap().unwrap()
+}
+fn mirror_command(peer: &mut MirrorPeer, cx: &mut TestAppContext) -> MirrorCommand {
+    let mut command = None;
+    mirror_wait(cx, |_| {
+        command = peer.commands.try_recv().ok();
+        command.is_some()
+    });
+    command.unwrap()
+}
+fn mirror_until(
+    peer: &mut MirrorPeer,
+    cx: &mut TestAppContext,
+    wanted: impl Fn(&MirrorCommand) -> bool,
+) -> MirrorCommand {
+    for _ in 0..30 {
+        let command = mirror_command(peer, cx);
+        if wanted(&command) {
+            return command;
+        }
+    }
+    panic!("Expected mirror command did not arrive")
+}
+
+#[gpui::test]
+fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext) {
+    if child("tru150_s6_mirror_hello_tools_actions_watch_and_reseed") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, git) = fixture();
+    fixture.write_iced(
+        vec![task_at("worker", TaskLifecycle::Running, &git.worktree)],
+        vec![],
+    );
+    let before = std::fs::read(fixture.source()).unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let task_lock =
+        HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
+    let (owner, sender) = start_mirror(&fixture, fake.clone(), true, cx);
+    owner.read_with(cx, |owner, _| {
+        assert_eq!(owner.test_mirror_state(), (true, true, false, false));
+        assert!(owner.task_endpoint().is_none());
+        assert_eq!(owner.claude_mcp_servers("pane").len(), 1);
+    });
+    let hello = fake.hellos.lock().unwrap()[0].clone();
+    assert!(hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty());
+    assert!(!hello.browser_mcp_url.is_empty() && !hello.browser_mcp_token.is_empty());
+    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+    assert_eq!(
+        mirror_command(&mut peer, cx),
+        MirrorCommand::PaneChats(gitterm_core::remote::task_host_link::PaneChats { chats: vec![] })
+    );
+    peer.events
+        .send(MirrorEvent::TaskMcp {
+            url: "http://127.0.0.1:23456/mcp".into(),
+            token: "fixture-agent-bearer".into(),
+        })
+        .unwrap();
+    mirror_wait(cx, |cx| {
+        owner.read_with(cx, |owner, _| owner.claude_mcp_servers("pane").len() == 2)
+    });
+    owner.read_with(cx, |owner, _| {
+        let descriptor = &owner.claude_mcp_servers("pane")[0];
+        assert_eq!(
+            descriptor.config["mcpServers"]["gitterm_tasks"]["url"],
+            "http://127.0.0.1:23456/mcp?caller=pane"
+        );
+        assert!(descriptor.env.contains(&(
+            gitterm_core::task_mcp::TASK_MCP_TOKEN_ENV.into(),
+            "fixture-agent-bearer".into()
+        )));
+        assert_eq!(
+            owner.acp_mcp_servers("pane")[0].headers[0].1,
+            "Bearer fixture-agent-bearer"
+        );
+    });
+    peer.workers
+        .send(Ok(MirrorSnapshot {
+            revision: 1,
+            workers: vec![MirrorWorker {
+                task_id: "worker".into(),
+                task_session_id: "child".into(),
+                workspace: "FX".into(),
+                live: true,
+                needs_input: true,
+                agent_session_id: "pty".into(),
+            }],
+        }))
+        .unwrap();
+    mirror_wait(cx, |cx| {
+        owner.read_with(cx, |owner, _| owner.needs_input("child"))
+    });
+    assert_eq!(
+        owner.read_with(cx, |owner, cx| owner.worker_tab(
+            "worker",
+            Some("child"),
+            cx
+        )),
+        Some(gitterm_core::delegations::WorkerTab::AwaitingInput)
+    );
+    owner.update(cx, |owner, cx| {
+        owner
+            .execute_panel_action(
+                gitterm_core::task_commands::TaskMutationAction::StopTask {
+                    task_id: "worker".into(),
+                    targets: vec![],
+                },
+                cx,
+            )
+            .unwrap()
+            .detach();
+        owner.launch_from_ui("worker", None, cx).unwrap();
+    });
+    mirror_wait(cx, |_| fake.actions.lock().unwrap().len() == 2);
+    let actions = fake.actions.lock().unwrap().clone();
+    assert!(actions.contains(&MirrorAction::StopTask(
+        gitterm_core::remote::client::StopTaskAction {
+            task_id: "worker".into()
+        }
+    )));
+    assert!(actions.contains(&MirrorAction::LaunchFromUi(
+        gitterm_core::remote::client::LaunchFromUiAction {
+            task_id: "worker".into(),
+            preset_name: None
+        }
+    )));
+    assert_eq!(
+        mirror_dispatch(
+            cx,
+            &sender,
+            TaskControlOperation::List(ListTasksRequest {
+                include_archived: false
+            })
+        ),
+        json!({"agent_result": true})
+    );
+    assert_eq!(fake.controls.lock().unwrap().len(), 1);
+    let create = gitterm_core::task_commands::TaskCreate {
+        title: "Remote create".into(),
+        objective: "Create on agent".into(),
+        repository_path: git.repo.clone(),
+        workspace_name: Some("FX".into()),
+        issue_key: Some("TRU-150".into()),
+        base_reference: None,
+        stopping_boundary: gitterm_core::tasks::StoppingBoundary::PlanOnly,
+        origin: gitterm_core::task_commands::TaskCreateOrigin::Form,
+    };
+    let mut reply = owner.update(cx, |owner, cx| {
+        owner
+            .create_from_panel(create, "form-id".into(), cx)
+            .unwrap()
+    });
+    mirror_wait(cx, |_| reply.try_recv().is_ok());
+    let operation: TaskControlOperation =
+        serde_json::from_str(&fake.controls.lock().unwrap()[1].operation_json).unwrap();
+    assert!(
+        matches!(operation, TaskControlOperation::Create(request) if request.title == "Remote create" && matches!(request.stopping_boundary, Some(gitterm_core::task_mcp::TaskStoppingBoundary::PlanOnly)))
+    );
+    fake.fail_action
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    owner.update(cx, |owner, cx| {
+        owner.launch_from_ui("worker", None, cx).unwrap();
+    });
+    mirror_wait(cx, |cx| {
+        owner.read_with(cx, |owner, _| {
+            owner.notice.as_deref() == Some("fixture action rejected")
+        })
+    });
+    assert_eq!(
+        std::fs::read(fixture.source()).unwrap(),
+        before,
+        "mirror never reconciles or saves task state"
+    );
+    fixture.write_iced(
+        vec![task_at("updated", TaskLifecycle::Ready, &git.worktree)],
+        vec![],
+    );
+    owner.update(cx, |owner, cx| {
+        assert_eq!(owner.refresh_seed(cx), Reseed::Reseeded);
+    });
+    assert!(owner.read_with(cx, |owner, _| {
+        owner
+            .host()
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("updated")
+            .is_some()
+    }));
+    owner.update(cx, |owner, _| owner.shutdown());
+    drop(task_lock);
+}
+
+#[gpui::test]
+fn tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only(cx: &mut TestAppContext) {
+    if child("tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let task_lock =
+        HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
+    for (offline, reject) in [(true, false), (false, true)] {
+        let fake = Arc::new(MirrorFake {
+            offline,
+            reject,
+            ..Default::default()
+        });
+        let before = std::fs::read(fixture.source()).unwrap();
+        let (owner, _) = start_mirror(&fixture, fake, true, cx);
+        owner.read_with(cx, |owner, _| {
+            assert_eq!(owner.test_mirror_state(), (false, true, false, false));
+            assert!(owner.task_endpoint().is_none());
+            assert!(owner.notice.as_ref().unwrap().contains("read-only"));
+        });
+        owner.update(cx, |owner, _| owner.shutdown());
+        assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+        assert!(
+            HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(task_lock);
+}
+
+#[gpui::test]
+fn tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock(
+    cx: &mut TestAppContext,
+) {
+    if child("tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    for enabled in [false, true] {
+        let fake = Arc::new(MirrorFake {
+            reject: true,
+            ..Default::default()
+        });
+        let (owner, _) = start_mirror(&fixture, fake.clone(), enabled, cx);
+        owner.read_with(cx, |owner, _| {
+            assert_eq!(owner.test_mirror_state(), (false, false, true, true));
+            assert!(owner.task_endpoint().is_some());
+        });
+        assert_eq!(
+            fake.handshakes.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(enabled)
+        );
+        if enabled {
+            assert!(
+                HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        owner.update(cx, |owner, _| owner.shutdown());
+    }
+}
+
+#[gpui::test]
+fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut TestAppContext) {
+    if child("tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, git) = fixture();
+    let chats = Chats::new(&fixture, cx);
+    let workspace: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(json!({"name":"FX", "dir":git.repo, "repos":[git.outside], "abbrev":"FX", "color":"blue", "tabs":[]})).unwrap();
+    cx.update(|cx| {
+        cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
+            .workspaces = vec![workspace];
+    });
+    let saved = crate::chat::SavedChat {
+        uid: "fixture".into(),
+        cwd: git.outside.clone(),
+        provider: fixture.roots.provider(),
+        session_id: None,
+        records: vec![],
+    };
+    let (pane, window) = cx.add_window_view(|window, cx| {
+        crate::chat::ChatPane::history(crate::chat::RuntimeShutdown::new(), saved, window, cx)
+    });
+    let program = super::delivery_tests::fake_claude(fixture.iced.parent().unwrap());
+    let preview = fixture.roots.clone();
+    pane.update_in(window, |pane, window, cx| {
+        pane.bind_tab_context(crate::WorkspaceId(1), crate::data::SessionId(17), cx);
+        pane.bind_task_session("task", "session");
+        pane.start_fake_runtime(preview, &program, window, cx)
+    })
+    .unwrap();
+    let target = pane.read_with(cx, |pane, _| pane.target());
+    chats.owner.update(cx, |owner, _| {
+        owner.chats.insert(target.session_uid.clone(), pane.clone());
+    });
+    mirror_wait(cx, |cx| pane.read_with(cx, |pane, _| pane.runtime_ready()));
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    owner.update(cx, |owner, cx| {
+        owner.set_pane_chat_metadata(
+            vec![(target.session_uid.clone(), "Pane label".into(), true)],
+            cx,
+        )
+    });
+    peer.events
+        .send(MirrorEvent::TaskMcp {
+            url: "http://127.0.0.1:23456/mcp".into(),
+            token: "first-bearer".into(),
+        })
+        .unwrap();
+    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+    let MirrorCommand::PaneChats(snapshot) = mirror_command(&mut peer, cx) else {
+        panic!("missing pane snapshot")
+    };
+    assert_eq!(
+        snapshot.chats,
+        vec![gitterm_core::remote::task_host_link::PaneChat {
+            session_uid: target.session_uid.clone(),
+            busy: false,
+            chat_session_id: None,
+            workspace: "FX".into(),
+            cwd: git.outside.clone(),
+            home: git.repo.clone(),
+            repos: vec![git.outside.clone()],
+            remote: false,
+            target: Some(target.clone()),
+            workspace_uid: crate::layout::stable_path_hash(&git.repo),
+            label: "Pane label".into(),
+            active: true
+        }]
+    );
+    owner.update(cx, |owner, cx| {
+        use gitterm_gpui_chat::interactions::{DismissRequest, TranscriptAction};
+        owner.card_action(
+            target.tab_id,
+            TranscriptAction::SendDelegation {
+                id: "card".into(),
+                finding_ids: vec!["finding".into()],
+            },
+            cx,
+        );
+        owner.card_action(
+            target.tab_id,
+            TranscriptAction::Dismiss(DismissRequest {
+                id: "card".into(),
+                label: "Dismiss".into(),
+                active: false,
+            }),
+            cx,
+        );
+        owner
+            .execute_panel_action(
+                gitterm_core::task_commands::TaskMutationAction::Session(
+                    gitterm_core::session::Effect::Close(target.clone()),
+                ),
+                cx,
+            )
+            .unwrap()
+            .detach();
+    });
+    mirror_wait(cx, |_| fake.actions.lock().unwrap().len() == 3);
+    let actions = fake.actions.lock().unwrap().clone();
+    assert!(actions.contains(&MirrorAction::SendDelegation(
+        gitterm_core::remote::client::SendDelegationAction {
+            session_uid: target.session_uid.clone(),
+            delegation_id: "card".into(),
+            finding_ids: vec!["finding".into()]
+        }
+    )));
+    assert!(actions.contains(&MirrorAction::DismissDelegation(
+        gitterm_core::remote::client::DismissDelegationAction {
+            session_uid: target.session_uid.clone(),
+            delegation_id: "card".into()
+        }
+    )));
+    assert!(actions.contains(&MirrorAction::CloseWorker(
+        gitterm_core::remote::client::CloseWorkerAction {
+            task_id: "task".into(),
+            task_session_id: "session".into()
+        }
+    )));
+    let delivery = gitterm_core::remote::task_host_link::DeliverToPane {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_uid: target.session_uid.clone(),
+        prompt: "Delivered result".into(),
+    };
+    peer.events
+        .send(MirrorEvent::DeliverToPane(delivery.clone()))
+        .unwrap();
+    let receipt = mirror_until(&mut peer, cx, |command| {
+        matches!(command, MirrorCommand::PaneDeliveryResult(_))
+    });
+    assert!(
+        matches!(&receipt, MirrorCommand::PaneDeliveryResult(result) if result.status == "delivered")
+    );
+    peer.events
+        .send(MirrorEvent::DeliverToPane(delivery.clone()))
+        .unwrap();
+    assert_eq!(
+        mirror_until(&mut peer, cx, |command| matches!(
+            command,
+            MirrorCommand::PaneDeliveryResult(_)
+        )),
+        receipt
+    );
+    mirror_wait(cx, |_| {
+        std::fs::read_to_string(git.outside.join("prompts.jsonl")).is_ok()
+    });
+    assert_eq!(
+        std::fs::read_to_string(git.outside.join("prompts.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    // A pending foreground send is busy before the provider's next event.
+    mirror_wait(cx, |cx| !pane.read_with(cx, |pane, _| pane.is_working()));
+    pane.update(cx, |pane, cx| {
+        pane.submit_prompt("Human turn".into(), cx);
+    });
+    assert!(pane.read_with(cx, |pane, _| pane.is_working()));
+    let held = gitterm_core::remote::task_host_link::DeliverToPane {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_uid: target.session_uid.clone(),
+        prompt: "Held result".into(),
+    };
+    // Feed on the foreground before pumping the fake provider's completion.
+    owner.update(cx, |owner, cx| {
+        owner.test_mirror_event(MirrorEvent::DeliverToPane(held), cx)
+    });
+    assert!(
+        matches!(mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::PaneDeliveryResult(_))), MirrorCommand::PaneDeliveryResult(result) if result.status == "held")
+    );
+    pane.update(cx, |pane, cx| pane.close(cx));
+    let closing = gitterm_core::remote::task_host_link::DeliverToPane {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_uid: target.session_uid.clone(),
+        prompt: "Closing result".into(),
+    };
+    owner.update(cx, |owner, cx| {
+        owner.test_mirror_event(MirrorEvent::DeliverToPane(closing), cx)
+    });
+    assert!(
+        matches!(mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::PaneDeliveryResult(_))), MirrorCommand::PaneDeliveryResult(result) if result.status == "held")
+    );
+    assert!(matches!(
+        mirror_until(
+            &mut peer,
+            cx,
+            |command| matches!(command, MirrorCommand::PaneChats(snapshot) if snapshot.chats.is_empty())
+        ),
+        MirrorCommand::PaneChats(_)
+    ));
+    chats.owner.update(cx, |owner, _| {
+        owner.chats.clear();
+    });
+    // Lost replies are retried with the same UUID and must not submit twice.
+    let mut next = mirror_peer(&fake, &fixture);
+    drop(peer.events);
+    next.events
+        .send(MirrorEvent::TaskMcp {
+            url: "http://127.0.0.1:23457/mcp".into(),
+            token: "second-bearer".into(),
+        })
+        .unwrap();
+    next.events.send(MirrorEvent::ReplayDone).unwrap();
+    assert_eq!(mirror_command(&mut next, cx), MirrorCommand::Ready);
+    assert!(
+        matches!(mirror_command(&mut next, cx), MirrorCommand::PaneChats(snapshot) if snapshot.chats.is_empty())
+    );
+    next.events
+        .send(MirrorEvent::DeliverToPane(delivery))
+        .unwrap();
+    assert_eq!(
+        mirror_until(&mut next, cx, |command| matches!(
+            command,
+            MirrorCommand::PaneDeliveryResult(_)
+        )),
+        receipt
+    );
+    assert_eq!(
+        owner.read_with(cx, |owner, _| owner.acp_mcp_servers("pane")[0].headers[0]
+            .1
+            .clone()),
+        "Bearer second-bearer"
+    );
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_s6_rejected_reconnect_rechecks_task_lock(cx: &mut TestAppContext) {
+    if child("tru150_s6_rejected_reconnect_rechecks_task_lock") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    for busy in [true, false] {
+        let task_lock = busy.then(|| {
+            HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
+                .unwrap()
+        });
+        let fake = Arc::new(MirrorFake::default());
+        let mut peer = mirror_peer(&fake, &fixture);
+        let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+        peer.events.send(MirrorEvent::ReplayDone).unwrap();
+        assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+        fake.reject_later
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(peer.events);
+        mirror_wait(cx, |cx| {
+            owner.read_with(cx, |owner, _| !owner.test_mirror_state().0)
+        });
+        owner.read_with(cx, |owner, _| {
+            assert_eq!(owner.test_mirror_state(), (false, busy, !busy, !busy));
+            assert_eq!(owner.task_endpoint().is_none(), busy);
+            if busy {
+                assert!(owner.notice.as_ref().unwrap().contains("task lock"));
+            }
+        });
+        assert!(
+            HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
+                .unwrap()
+                .is_none()
+        );
+        owner.update(cx, |owner, _| owner.shutdown());
+        drop(task_lock);
+    }
+}

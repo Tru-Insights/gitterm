@@ -558,6 +558,23 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            if host.read(cx).tasks_read_only()
+                && let Some(notice) = host.read(cx).notice.clone()
+            {
+                owner.update(cx, |owner, cx| {
+                    owner.error = Some(notice);
+                    cx.notify();
+                });
+            }
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, event: &task_host::TaskNotice, cx| {
+                    shell.owner.update(cx, |owner, cx| {
+                        owner.error = Some(event.0.clone());
+                        cx.notify();
+                    });
+                },
+            ));
             subscriptions.push(cx.subscribe(
                 &host,
                 |shell, _, event: &task_host::BrowserStopped, cx| {
@@ -1268,6 +1285,29 @@ impl Shell {
             return;
         };
         let callers = self.terminal_callers(cx);
+        let active = self.active_workspace(cx);
+        if host.read(cx).tasks_read_only() {
+            let app: &App = cx;
+            let chats = self
+                .workspaces
+                .iter()
+                .flat_map(|state| {
+                    state.sessions.iter().filter_map(move |session| {
+                        let pane = state.panes.get(&session_pane_id(session.id))?.read(app);
+                        let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
+                            return None;
+                        };
+                        Some((
+                            chat.read(app).target().session_uid,
+                            pane.title.clone(),
+                            active == Some(state.workspace.id)
+                                && state.active_session == Some(session.id),
+                        ))
+                    })
+                })
+                .collect();
+            host.update(cx, |host, cx| host.set_pane_chat_metadata(chats, cx));
+        }
         host.update(cx, |host, _| host.terminal_callers = callers);
         let panes = self.task_panes(cx);
         if host.read(cx).panes() != panes.as_slice() {

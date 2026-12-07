@@ -216,6 +216,29 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let label = "task_launch_session";
+        if self.task_read_only {
+            let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
+            let preset_name = preset_index
+                .map(|index| {
+                    settings
+                        .agent_presets
+                        .get(index)
+                        .map(|preset| preset.name.clone())
+                        .ok_or_else(|| "The selected agent preset is unavailable".to_string())
+                })
+                .transpose()?;
+            self.mirror_action(
+                gitterm_core::remote::client::HostAction::LaunchFromUi(
+                    gitterm_core::remote::client::LaunchFromUiAction {
+                        task_id: task_id.into(),
+                        preset_name,
+                    },
+                ),
+                cx,
+            )?
+            .detach();
+            return Ok(serde_json::json!({"task_id": task_id, "pending": true}));
+        }
         if !self.own_tasks.contains(task_id) {
             return Err(preview_notice(label));
         }
@@ -275,6 +298,9 @@ impl TaskHostOwner {
         saved: &crate::layout::TerminalSession,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
+        if self.task_read_only && saved.task_id.is_some() {
+            return Err("Agent worker panes are not available in this slice".into());
+        }
         if self.is_live() {
             if saved.bottom {
                 return Err("Bottom terminals restore separately".into());
@@ -379,6 +405,8 @@ impl TaskHostOwner {
             .as_ref()
             .ok_or(SHUT_DOWN)?
             .task_mcp
+            .as_ref()
+            .ok_or(SHUT_DOWN)?
             .notify_endpoint();
         // A transcript lives where the fixture child's Claude writes it.
         let projects = runs::value_of(&env, "CLAUDE_CONFIG_DIR")
@@ -706,6 +734,8 @@ impl TaskHostOwner {
                 .as_ref()
                 .ok_or(SHUT_DOWN)?
                 .task_mcp
+                .as_ref()
+                .ok_or(SHUT_DOWN)?
                 .notify_endpoint();
             let command = match command {
                 Some(command) if backend == Some(HarnessConversationBackend::Codex) => {
@@ -1145,6 +1175,12 @@ impl TaskHostOwner {
     }
     /// Whether launched session `session_id` shows Iced's input-needed attention.
     pub(crate) fn needs_input(&self, session_id: &str) -> bool {
+        if let Some(mirror) = &self.mirror {
+            return mirror
+                .workers
+                .iter()
+                .any(|worker| worker.task_session_id == session_id && worker.needs_input);
+        }
         self.launched
             .get(session_id)
             .is_some_and(|launched| launched.needs_input.load(Ordering::Relaxed))
@@ -1154,6 +1190,13 @@ impl TaskHostOwner {
     /// session is observably live (Iced's `task_live_state.is_some()`, the
     /// fact its close prompt reads).
     pub(crate) fn launched_live(&self, session_id: &str) -> Option<bool> {
+        if let Some(mirror) = &self.mirror {
+            return mirror
+                .workers
+                .iter()
+                .find(|worker| worker.task_session_id == session_id)
+                .map(|worker| worker.live);
+        }
         self.launched
             .get(session_id)
             .map(|launched| launched.live.is_some())
@@ -1422,6 +1465,9 @@ impl TaskHostOwner {
         if !self.is_live() {
             return Err(preview_notice("Terminal"));
         }
+        if self.task_read_only && tab.task_id.is_some() {
+            return Err("Agent worker panes are not available in this slice".into());
+        }
         // Iced's restore_task_tab: final worker sessions stay closed unless
         // their shutdown was refused, and missing worktrees never launch.
         if restore && let Some(task_id) = tab.task_id.as_deref() {
@@ -1510,7 +1556,11 @@ impl TaskHostOwner {
                     (Some(task), Some(session), Some(servers)) => {
                         gitterm_core::task_mcp::configure_codex_notify(
                             &command,
-                            &servers.task_mcp.notify_endpoint(),
+                            &servers
+                                .task_mcp
+                                .as_ref()
+                                .expect("hosting task MCP")
+                                .notify_endpoint(),
                             task,
                             session,
                         )
@@ -1668,6 +1718,8 @@ impl TaskHostOwner {
             env.extend(
                 servers
                     .task_mcp
+                    .as_ref()
+                    .ok_or(SHUT_DOWN)?
                     .terminal_environment(task_caller)
                     .map(|(k, v)| (k.into(), v.into())),
             );
@@ -2253,6 +2305,26 @@ impl TaskHostOwner {
         cx: &App,
     ) -> Option<gitterm_core::delegations::WorkerTab> {
         use gitterm_core::delegations::WorkerTab;
+        if let Some(mirror) = &self.mirror {
+            return Some(
+                mirror
+                    .workers
+                    .iter()
+                    .find(|worker| {
+                        worker.task_id == task
+                            && session.is_none_or(|session| session == worker.task_session_id)
+                    })
+                    .map_or(WorkerTab::Closed, |worker| {
+                        if worker.needs_input {
+                            WorkerTab::AwaitingInput
+                        } else if worker.live {
+                            WorkerTab::Working
+                        } else {
+                            WorkerTab::Idle
+                        }
+                    }),
+            );
+        }
         let launched = session
             .and_then(|id| self.launched.get(id))
             .filter(|launched| launched.task_id == task)?;

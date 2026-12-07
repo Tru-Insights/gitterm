@@ -48,14 +48,14 @@ impl AgentHost {
         Ok(state)
     }
 
-    fn linked(&self) -> bool {
+    pub(super) fn linked(&self) -> bool {
         self.ready
             && self
                 .commands
                 .as_ref()
                 .is_some_and(|sender| !sender.is_closed())
     }
-    fn send(&self, command: Command) -> bool {
+    pub(super) fn send(&self, command: Command) -> bool {
         self.commands
             .as_ref()
             .is_some_and(|sender| sender.send(command).is_ok())
@@ -72,9 +72,10 @@ impl TaskHostOwner {
             return None;
         }
         let servers = self.servers.as_ref()?;
+        let task_mcp = servers.task_mcp.as_ref()?;
         let hello = Hello {
-            task_mcp_url: servers.task_mcp.endpoint().into(),
-            task_mcp_token: servers.task_mcp.terminal_environment(None)[1].1.clone(),
+            task_mcp_url: task_mcp.endpoint().into(),
+            task_mcp_token: task_mcp.terminal_environment(None)[1].1.clone(),
             browser_mcp_url: servers.browser.endpoint().into(),
             browser_mcp_token: servers.browser.terminal_environment(None)[1].1.clone(),
             app_pid: std::process::id(),
@@ -214,6 +215,7 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn agent_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.mirror_disconnected();
         for uid in self.agent.registrations.keys() {
             self.host.revoke_caller(uid);
         }
@@ -323,9 +325,20 @@ impl TaskHostOwner {
                     self.resend_agent_deliveries(cx);
                 }
             }
-            // P3 is not enabled by the S0 contract. S6 installs pane delivery.
-            // Mirror mode (S6) consumes these; the hosting app ignores them.
-            Event::DeliverToPane(_) | Event::TaskMcp { .. } => return,
+            // Only a mirror consumes agent task descriptors and pane delivery.
+            Event::DeliverToPane(delivery) => {
+                self.deliver_to_pane(delivery, cx);
+                return;
+            }
+            Event::TaskMcp { url, token } => {
+                if let Some(mirror) = &mut self.mirror {
+                    match TaskMcpConnection::from_local_owner(url, token) {
+                        Ok(connection) => mirror.mcp = Some(connection),
+                        Err(error) => self.raise(error, cx),
+                    }
+                }
+                return;
+            }
             Event::ReplayDone => {
                 if self.agent.ready {
                     return;
@@ -344,6 +357,10 @@ impl TaskHostOwner {
                         binding.clone(),
                         commands,
                     ));
+                }
+                if self.mirror.is_some() {
+                    self.notice = None;
+                    self.publish_pane_chats(cx);
                 }
                 self.resend_agent_deliveries(cx);
             }
@@ -609,7 +626,7 @@ impl TaskHostOwner {
     }
 
     fn resend_agent_deliveries(&self, cx: &App) {
-        if !self.agent.linked() {
+        if self.task_read_only || !self.agent.linked() {
             return;
         }
         for delivery in self.host.pending_agent_deliveries() {
@@ -657,5 +674,12 @@ impl TaskHostOwner {
         self._agent_link = None;
         self.agent_disconnected(cx);
         self._agent_link = self.start_agent_link(link, cx);
+    }
+}
+
+#[cfg(test)]
+impl TaskHostOwner {
+    pub(crate) fn test_mirror_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        self.agent_event(self.agent.generation, event, cx);
     }
 }

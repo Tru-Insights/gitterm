@@ -3758,6 +3758,7 @@ mod live_writes {
         assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
         owner.update(cx, |owner, _| owner.shutdown());
     }
+    include!("task_host_mirror_tests.rs");
     include!("task_host_live_worker_tests.rs");
     include!("task_host_background_tests.rs");
     include!("task_host_live_delivery_tests.rs");

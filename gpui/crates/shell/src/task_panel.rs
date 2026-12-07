@@ -1768,6 +1768,20 @@ impl TaskPanel {
                 _ => None,
             };
             let action = owner.update(cx, |o, cx| {
+                if o.tasks_read_only() {
+                    return match mutation {
+                        TaskMutation::Stop { task_id } => Ok(TaskMutationAction::StopTask {
+                            task_id,
+                            targets: vec![],
+                        }),
+                        TaskMutation::CloseSession { target, .. } => {
+                            Ok(TaskMutationAction::Session(session::Effect::Close(target)))
+                        }
+                        _ => {
+                            Err("This task action is unavailable while the agent owns tasks".into())
+                        }
+                    };
+                }
                 let mut facts = o.panel_facts(cx);
                 facts
                     .sessions
