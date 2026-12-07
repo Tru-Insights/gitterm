@@ -2,7 +2,7 @@
 name: pr
 description: "Open or update a pull request for the current branch against v6."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:6a80511c4eafde7fd99bba098db988c3fd668bf35b6b8c87d160626d51055ca6 -->
+<!-- agent-kit:managed v0.2.2 sha256:6a80511c4eafde7fd99bba098db988c3fd668bf35b6b8c87d160626d51055ca6 -->
 # Pull request
 
 Push and open a PR only when the user asks.

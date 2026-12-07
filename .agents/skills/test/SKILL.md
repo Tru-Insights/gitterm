@@ -2,7 +2,7 @@
 name: test
 description: "Run the gitterm-v6 test suite and fix or report failures."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:de326f7b266c20daf47da881ccea55eeaeef57bb9881108a049e06a2b2116c8e -->
+<!-- agent-kit:managed v0.2.2 sha256:de326f7b266c20daf47da881ccea55eeaeef57bb9881108a049e06a2b2116c8e -->
 # Test
 
 1. Run the tests:
