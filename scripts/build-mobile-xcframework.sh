@@ -10,18 +10,16 @@ cd "$ROOT"
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-17.0}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/mobile}
-case "$CARGO_TARGET_DIR" in
-    "$ROOT"/*) ;;
-    *) echo "CARGO_TARGET_DIR must be inside this worktree" >&2; exit 2 ;;
-esac
 mkdir -p "$1" "$CARGO_TARGET_DIR"
 OUTPUT=$(cd "$1" && pwd)
+export CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
+BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 STAGING=$(mktemp -d "$CARGO_TARGET_DIR/xcframework.XXXXXX")
 trap 'rm -rf "$STAGING"' EXIT
 for TARGET in aarch64-apple-ios aarch64-apple-ios-sim; do
-    nice -n 10 scripts/cargo.sh build -p gitterm-mobile --lib --release --target "$TARGET" -j 4
+    nice -n 10 scripts/cargo.sh build -p gitterm-mobile --lib --release --target "$TARGET" -j "$BUILD_JOBS"
 done
-nice -n 10 scripts/cargo.sh run -p gitterm-mobile --features bindgen --bin uniffi-bindgen --release -j 4 -- \
+nice -n 10 scripts/cargo.sh run -p gitterm-mobile --features bindgen --bin uniffi-bindgen --release -j "$BUILD_JOBS" -- \
     generate "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libgitterm_mobile.a" \
     --language swift --out-dir "$STAGING/bindings"
 mkdir -p "$STAGING/headers"
