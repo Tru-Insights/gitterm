@@ -64,6 +64,9 @@ message HandshakeResponse {
   string home_dir = 5;
   // True only while this agent holds the desktop root's task lock.
   bool owns_tasks = 6;
+  // Live workers + active Codex runs + non-terminal delegations. Zero when
+  // this agent does not own tasks; absent (zero) on older agents.
+  uint64 task_activity = 7;
 }
 
 message ListDirRequest {

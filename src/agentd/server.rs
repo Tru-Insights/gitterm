@@ -456,6 +456,10 @@ impl GitTermAgent for GitTermAgentService {
             capabilities,
             home_dir,
             owns_tasks,
+            task_activity: match &self.tasks {
+                Some(tasks) if owns_tasks => tasks.task_activity().await,
+                _ => 0,
+            },
         }))
     }
 
@@ -1589,6 +1593,11 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         }
     });
     let tasks = service.tasks.clone();
+    let awake_chats = service.claude_chats.clone();
+    let phone_serving = service.phone.is_some();
+    let awake_tasks = tasks.clone();
+    let keep_awake = super::keep_awake::maintain(awake_chats, awake_tasks, phone_serving);
+    tokio::pin!(keep_awake);
     let remote = serve_address(
         service.clone(),
         expected_token.clone(),
@@ -1606,13 +1615,10 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             tokio::select! { result = remote => result, result = local => result }
         }
     };
-    let served = if tasks.is_some() {
-        tokio::select! {
-            result = serving => result.map_err(|e| e.to_string()),
-            result = task_shutdown_signal() => result,
-        }
-    } else {
-        serving.await.map_err(|e| e.to_string())
+    let served = tokio::select! {
+        result = serving => result.map_err(|e| e.to_string()),
+        result = task_shutdown_signal() => result,
+        () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
     if let Some(tasks) = tasks {

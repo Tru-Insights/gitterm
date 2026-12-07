@@ -95,9 +95,17 @@ fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
         protocol_version: PROTOCOL_VERSION,
         capabilities: vec![TASK_HOST_CAPABILITY.into()],
         owns_tasks: true,
+        task_activity: 3,
         ..Default::default()
     });
     assert!(handshake.owns_tasks);
+    assert_eq!(handshake.task_activity, 3);
+    assert_eq!(
+        wire::HandshakeResponse::decode(&b"\x18\x01"[..])
+            .unwrap()
+            .task_activity,
+        0
+    );
     // Field 6 absent on pre-P3 agents.
     assert!(
         !wire::HandshakeResponse::decode(&b"\x18\x01"[..])
@@ -112,7 +120,10 @@ use super::test_fixture as remote_fixture;
 #[tokio::test]
 async fn task_client_methods_roundtrip_over_loopback() {
     use tokio_stream::wrappers::TcpListenerStream;
-    let fixture = remote_fixture::Fixture::default();
+    let fixture = remote_fixture::Fixture {
+        task_activity: 3,
+        ..Default::default()
+    };
     let requests = fixture.requests.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -135,6 +146,10 @@ async fn task_client_methods_roundtrip_over_loopback() {
         |_| Ok("fixture-token".into()),
         "fixture",
     );
+    let (handshake, activity) = client.handshake_with_task_activity().await.unwrap();
+    assert!(handshake.owns_tasks);
+    assert_eq!(activity, 3);
+    requests.lock().unwrap().clear();
     let control = TaskControlRequest {
         caller: Some("session-uid".into()),
         operation_json: r#"{"operation":"plan_limits"}"#.into(),
