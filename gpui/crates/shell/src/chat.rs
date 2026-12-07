@@ -1429,7 +1429,12 @@ impl ChatPane {
             if self.controller.remote {
                 // Iced sends Stop then drops the handle. Closing the port lets
                 // core bound delivery on a lost connection instead of reaping forever.
-                let _ = runtime.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
+                let command = if self.host_delivery_closing {
+                    gitterm_core::chat::types::HarnessCommand::CloseTab
+                } else {
+                    gitterm_core::chat::types::HarnessCommand::Shutdown
+                };
+                let _ = runtime.send(command);
                 runtime.request_shutdown();
             }
             if let Err(runtime) = self.shutdown.enqueue(runtime) {

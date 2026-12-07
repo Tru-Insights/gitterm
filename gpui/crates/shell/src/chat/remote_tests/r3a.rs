@@ -581,7 +581,7 @@ fn close_case(cx: &mut TestAppContext, busy: bool, worker: bool, app_hosted: boo
     });
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     f.store.drain().wait().unwrap();
     let file: serde_json::Value = serde_json::from_slice(
@@ -610,7 +610,7 @@ fn close_case(cx: &mut TestAppContext, busy: bool, worker: bool, app_hosted: boo
         reopened.update(cx, |p, cx| p.close(cx));
         assert_eq!(
             receive_command(&mut resumed, cx),
-            serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+            serde_json::to_value(HarnessCommand::CloseTab).unwrap()
         );
         drop(resumed);
         f.shutdown.drain().unwrap();
@@ -682,4 +682,85 @@ fn tru150_adopted_tab_removes_only_on_requested_close(cx: &mut TestAppContext) {
         "removing a closed background tab must not attach or stop it again"
     );
     f.shutdown.drain().unwrap();
+}
+
+fn stop_retains_host_tab_after_unregister(cx: &mut TestAppContext, workspace_stop: bool) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, link, cx) = fixture(cx, true, true, true, 1);
+    let pane = chat(&shell, cx);
+    let mut stream = call(&f, cx);
+    opened(&stream, 0, false);
+    event(
+        &stream,
+        HarnessEvent::Ready {
+            session_id: f.workspace.tabs[0].chat_session_id.clone(),
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        },
+        1,
+        false,
+    );
+    close_wait(cx, |cx| pane.read_with(cx, |p, _| p.controller.ready));
+    pane.update(cx, |p, cx| p.agent_registered("stop-handle", cx));
+    f.store.drain().wait().unwrap();
+    let uid = pane.read_with(cx, |p, _| p.target().session_uid);
+    if workspace_stop {
+        shell.update_in(cx, |shell, window, cx| {
+            let target = shell.active(cx).park_target(cx);
+            shell.apply_park(
+                gitterm_core::park::Effect::Park {
+                    target,
+                    mode: gitterm_core::park::Mode::Stop,
+                    info: gitterm_core::park::Info::new("", "2026-12-07T00:00:00Z".into()),
+                },
+                window,
+                cx,
+            );
+        });
+    } else {
+        pane.update(cx, |p, cx| assert!(p.stop_runtime(cx)));
+    }
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+    );
+    cx.update(|_, cx| {
+        let host = cx.global::<task_host::GpuiTaskHost>().0.clone();
+        host.update(cx, |host, cx| {
+            host.agent_event(
+                link.generation,
+                local_agent::Event::Unregistered {
+                    session_uid: uid.clone(),
+                },
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+    f.store.drain().wait().unwrap();
+    let saved: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(f.store.root().join("workspaces.json")).unwrap())
+            .unwrap();
+    assert!(
+        saved.workspaces[0]
+            .tabs
+            .iter()
+            .any(|tab| tab.session_uid.as_deref() == Some(&uid))
+    );
+    if !workspace_stop {
+        assert!(shell.read_with(cx, |s, cx| s.owner.read(cx).chats.contains_key(&uid)));
+    }
+    drop(stream);
+    f.shutdown.drain().unwrap();
+}
+
+#[gpui::test]
+fn tru150_stop_chat_retains_host_tab_after_unregister(cx: &mut TestAppContext) {
+    stop_retains_host_tab_after_unregister(cx, false);
+}
+#[gpui::test]
+fn tru150_workspace_stop_retains_host_tab_after_unregister(cx: &mut TestAppContext) {
+    stop_retains_host_tab_after_unregister(cx, true);
 }

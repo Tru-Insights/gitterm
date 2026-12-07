@@ -157,6 +157,30 @@ impl crate::remote_client::RemoteClient for Client {
             .into_iter()
             .collect())
     }
+    fn overview_running_chats(
+        &self,
+        _: &RemoteAgentConfig,
+    ) -> std::result::Result<Vec<RunningClaudeChat>, String> {
+        Ok(self
+            .0
+            .running
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|chat_id| RunningClaudeChat {
+                chat_id,
+                claude_session_id: "placeholder-session".into(),
+                session_uid: "placeholder-caller".into(),
+                cwd: "/remote/project".into(),
+                workspace: "Placeholder".into(),
+                state: RunningClaudeChatState::Idle,
+                created_unix_secs: 0,
+                last_activity_unix_secs: 0,
+                attached_clients: 0,
+            })
+            .into_iter()
+            .collect())
+    }
     fn handshake(
         &self,
         _: &RemoteAgentConfig,
@@ -505,7 +529,7 @@ fn golive20b_remote_start_permission_close_and_legacy(cx: &mut gpui::TestAppCont
     pane.update(cx, |pane, cx| pane.close(cx));
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();
@@ -704,7 +728,7 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
     cx.simulate_prompt_answer("Stop and close");
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     shell.read_with(cx, |shell, cx| {
@@ -763,7 +787,7 @@ fn golive20b_review_f2_close_during_history_load_stops(cx: &mut gpui::TestAppCon
     opened(&stream, 0, false);
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();
@@ -1067,7 +1091,7 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
     opened(&stream, 0, false);
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();
@@ -1097,7 +1121,7 @@ fn tru150_agent_local_restore_only_attaches_and_close_stops(cx: &mut gpui::TestA
     pane.update(cx, |pane, cx| pane.close(cx));
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     assert!(
         stream.commands.try_recv().is_err(),
@@ -1173,7 +1197,7 @@ fn tru150_mirror_close_during_history_load_stops(cx: &mut gpui::TestAppContext) 
     opened(&stream, 0, false);
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();
@@ -1204,8 +1228,34 @@ fn tru150_mirror_attaches_before_claude_id_without_changing_registered_uid(
     pane.update(cx, |p, cx| p.close(cx));
     assert_eq!(
         receive_command(&mut stream, cx),
-        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();
+}
+
+#[gpui::test]
+fn tru150_pending_close_does_not_stop_resumed_conversation_with_another_uid(
+    cx: &mut gpui::TestAppContext,
+) {
+    let f = Fixture::new(cx, true);
+    // The conversation is running again, but the original tab identity is gone.
+    *f.fake.running.lock().unwrap() = Some("new-agent-handle".into());
+    let tab = resume::tab(
+        PathBuf::from(&f.workspace.dir).as_path(),
+        "original-caller".into(),
+        Some("placeholder-session".into()),
+    );
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        let mut pane = f.saved_pane(tab, window, cx);
+        pane._history_load = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+        pane
+    });
+    pane.update(cx, |pane, cx| pane.close(cx));
+    drop(pane);
+    f.shutdown.drain().unwrap();
+    assert!(
+        f.calls.try_recv().is_err(),
+        "must not attach or stop the replacement UID"
+    );
 }

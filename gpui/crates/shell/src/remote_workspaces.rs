@@ -134,13 +134,12 @@ impl State {
             return true;
         }
         let key = worker_key(remote, workspace);
-        if self.worker_errors.contains(&key) {
-            return false;
+        if self.worker_errors.contains(&key) || !self.workers.contains_key(&key) {
+            return true;
         }
         self.workers.get(&key).is_some_and(|rows| {
             rows.iter().any(|row| {
                 row.parent_session_uid == uid
-                    && !row.delegation_status.is_empty()
                     && !matches!(
                         row.delegation_status.as_str(),
                         "completed" | "failed" | "cancelled"
@@ -1434,10 +1433,58 @@ mod tests {
                 !matches!(status, "completed" | "failed" | "cancelled")
             );
             assert!(!state.chat_is_working(&remote, "Garden", "another-parent"));
-            assert!(!state.chat_is_working(&remote, "Other", "parent"));
+            assert!(state.chat_is_working(&remote, "Other", "parent"));
             let mut different = remote.clone();
             different.endpoint = "http://different.invalid:1".into();
-            assert!(!state.chat_is_working(&different, "Garden", "parent"));
+            assert!(state.chat_is_working(&different, "Garden", "parent"));
+        }
+    }
+
+    #[test]
+    fn failed_or_unknown_worker_poll_keeps_close_warning() {
+        use gitterm_core::remote::protocol::v6::WorkerSummary;
+        let remote = remote();
+        let mut state = State::default();
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        let key = worker_key(&remote, "Garden");
+        state.workers.insert(
+            key.clone(),
+            vec![WorkerSummary {
+                parent_session_uid: "parent".into(),
+                delegation_status: "running".into(),
+                ..Default::default()
+            }],
+        );
+        state.worker_errors.insert(key.clone());
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        assert_eq!(state.workers[&key][0].delegation_status, "running");
+        state.workers.insert(key.clone(), vec![]);
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        state.worker_errors.remove(&key);
+        assert!(!state.chat_is_working(&remote, "Garden", "parent"));
+    }
+
+    #[test]
+    fn ordinary_stop_snapshot_keeps_tabs_on_host_and_peer() {
+        for _ in ["stop_chat", "workspace_stop"] {
+            let mut host: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+                "name":"Garden", "abbrev":"G", "color":"blue", "dir":"/fixture/project",
+                "tabs":[{"dir":"/fixture/project", "tab_kind":"agent", "agent_local":true,
+                    "session_uid":chat().session_uid, "chat_session_id":chat().claude_session_id}]
+            }))
+            .unwrap();
+            let mut peer = host.clone();
+            peer.extra.insert(MIRROR.into(), "Garden".into());
+            // Ordinary Shutdown returns no closed UIDs. Missing running chats mark
+            // peer tabs ended, while only explicit close tombstones remove tabs.
+            remove_closed_tabs(&mut host, &[]);
+            remove_closed_tabs(&mut peer, &[]);
+            poll(&mut peer, &[]);
+            assert_eq!(host.tabs.len(), 1);
+            assert_eq!(peer.tabs.len(), 1);
+            remove_closed_tabs(&mut host, &[chat().session_uid.clone()]);
+            remove_closed_tabs(&mut peer, &[chat().session_uid]);
+            assert!(host.tabs.is_empty() && peer.tabs.is_empty());
         }
     }
 
@@ -1582,6 +1629,14 @@ mod tests {
         >,
     }
     impl crate::remote_client::RemoteClient for Fake {
+        fn list_worker_summaries(
+            &self,
+            _: &RemoteAgentConfig,
+            _: String,
+        ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
+            Ok(vec![])
+        }
+
         fn handshake(
             &self,
             _: &RemoteAgentConfig,
@@ -2360,7 +2415,14 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         shell.update_in(cx, |s, w, cx| {
-            s.remote.mirrors.workers.clear();
+            s.remote
+                .mirrors
+                .worker_errors
+                .remove(&worker_key(&remote(), "Garden"));
+            s.remote
+                .mirrors
+                .workers
+                .insert(worker_key(&remote(), "Garden"), vec![]);
             s.close_target(&target, w, cx);
         });
         settle(cx, |cx| {
@@ -2372,7 +2434,7 @@ mod tests {
                 while let Ok(command) = rx.try_recv() {
                     assert!(matches!(
                         command,
-                        gitterm_core::chat::types::HarnessCommand::Shutdown
+                        gitterm_core::chat::types::HarnessCommand::CloseTab
                     ));
                     shutdowns += 1;
                 }

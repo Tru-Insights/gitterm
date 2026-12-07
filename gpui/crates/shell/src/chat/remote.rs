@@ -14,6 +14,8 @@ pub(crate) struct Binding {
 /// The application's shutdown queue owns this lookup, stop, and completion.
 pub(super) struct PendingStop {
     remote: Binding,
+    session_uid: String,
+    close_tab: bool,
     config: gitterm_core::harness::claude::ClaudeSessionConfig,
     chat_id: Option<String>,
     local: Option<crate::local_agent::Start>,
@@ -23,7 +25,21 @@ impl PendingStop {
     pub(super) fn run(self, executor: &tokio::runtime::Runtime) -> Result<()> {
         let id = if let Some(id) = self.chat_id {
             id
+        } else if self.close_tab {
+            let Some(chat) = self
+                .remote
+                .client
+                .overview_running_chats(&self.remote.agent)
+                .map_err(anyhow::Error::msg)
+                .context("List original remote chat for close")?
+                .into_iter()
+                .find(|chat| chat.session_uid == self.session_uid)
+            else {
+                return Ok(());
+            };
+            chat.chat_id
         } else {
+            // Ordinary Stop keeps its existing resume lookup semantics.
             let id = self
                 .config
                 .resume
@@ -34,7 +50,7 @@ impl PendingStop {
                 .running_chats
                 .lookup(self.remote.client.as_ref(), &self.remote.agent, id)
                 .map_err(anyhow::Error::msg)
-                .context("List running remote chat for close")?
+                .context("List running remote chat for stop")?
             else {
                 return Ok(());
             };
@@ -52,7 +68,11 @@ impl PendingStop {
         let (mut session, events) = attached
             .map_err(anyhow::Error::msg)
             .context("Attach remote chat for close")?;
-        let sent = session.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
+        let sent = session.send(if self.close_tab {
+            gitterm_core::chat::types::HarnessCommand::CloseTab
+        } else {
+            gitterm_core::chat::types::HarnessCommand::Shutdown
+        });
         session.request_shutdown();
         let completed = executor.block_on(session.completed());
         drop(events);
@@ -101,6 +121,8 @@ impl ChatPane {
             .sender
             .send(ShutdownCommand::StopRemote(Box::new(PendingStop {
                 chat_id: self.agent_chat_id(),
+                session_uid: self.target().session_uid,
+                close_tab: self.host_delivery_closing,
                 local,
                 remote,
                 config,

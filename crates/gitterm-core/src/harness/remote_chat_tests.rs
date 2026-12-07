@@ -507,7 +507,11 @@ async fn remote_chat_old_agent_uses_legacy_stream_and_refuses_attach() {
 
 #[tokio::test]
 async fn remote_chat_close_retries_shutdown_while_quit_ends_reconnect() {
-    for close in [false, true] {
+    for command in [
+        None,
+        Some(HarnessCommand::Shutdown),
+        Some(HarnessCommand::CloseTab),
+    ] {
         let mut running = run(true, config(), None);
         let Call::Attach { frames, .. } = recv(&mut running.calls).await else {
             panic!("attach")
@@ -530,12 +534,12 @@ async fn remote_chat_close_retries_shutdown_while_quit_ends_reconnect() {
             HarnessEvent::RemoteDisconnected { .. }
         ));
         let mut session = Session::from_port(running.commands, false);
-        if close {
-            session.send(HarnessCommand::Shutdown).unwrap();
+        if let Some(command) = &command {
+            session.send(command.clone()).unwrap();
         }
         session.request_shutdown();
         drop(session);
-        if close {
+        if let Some(command) = &command {
             let Call::Attach {
                 open,
                 mut commands,
@@ -554,7 +558,7 @@ async fn remote_chat_close_retries_shutdown_while_quit_ends_reconnect() {
             frames.send(Ok(opened(1, false))).unwrap();
             assert_eq!(
                 recv(&mut commands).await,
-                serde_json::to_string(&HarnessCommand::Shutdown).unwrap()
+                serde_json::to_string(command).unwrap()
             );
             assert!(
                 tokio::time::timeout(Duration::from_secs(5), commands.recv())
@@ -598,7 +602,7 @@ fn link() -> (
         open_requests: std::collections::HashSet::new(),
         queued: VecDeque::new(),
         handle_dropped: false,
-        shutdown_requested: false,
+        shutdown_requested: None,
         disconnected: false,
         backoff: RECONNECT_FIRST_DELAY,
     };

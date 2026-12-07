@@ -569,16 +569,21 @@ impl Chat {
     /// any that attaches later and replays it, shows it too. It is
     /// recorded before the process gets it, so the echo always comes ahead
     /// of the message's lifecycle events and the turn it starts.
-    pub fn send(&self, command: HarnessCommand) -> Result<(), String> {
+    pub fn send(&self, mut command: HarnessCommand) -> Result<(), String> {
         let _gate = self
             .command_gate
             .lock()
             .expect("chat command gate poisoned");
-        if matches!(command, HarnessCommand::Shutdown) {
+        if matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
             let watcher = self.watcher.lock().expect("chat watcher poisoned").clone();
             if let Some(watcher) = watcher {
-                watcher.stopping(&self.chat_id)?;
+                if command == HarnessCommand::CloseTab {
+                    watcher.closing(&self.chat_id)?;
+                } else {
+                    watcher.stopping(&self.chat_id)?;
+                }
             }
+            command = HarnessCommand::Shutdown;
             self.lock().stopping = true;
         }
         if let HarnessCommand::Answer { request_id, .. } = &command {
@@ -864,6 +869,9 @@ impl Drop for ChatAttachment {
 
 /// Receives original ingestion only, never replay or standing-state delivery.
 pub trait ChatEventWatcher: Send + Sync {
+    fn closing(&self, chat_id: &str) -> Result<(), String> {
+        self.stopping(chat_id)
+    }
     fn stopping(&self, _chat_id: &str) -> Result<(), String> {
         Ok(())
     }
@@ -906,6 +914,10 @@ impl ClaudeChatRegistry {
             fn observe(&self, id: &str, event: &HarnessEvent) {
                 self.0.observe(id, event);
                 self.1.observe(id, event);
+            }
+            fn closing(&self, id: &str) -> Result<(), String> {
+                self.0.closing(id)?;
+                self.1.closing(id)
             }
             fn stopping(&self, id: &str) -> Result<(), String> {
                 self.0.stopping(id)?;
