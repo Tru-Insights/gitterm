@@ -1,0 +1,952 @@
+//! Worker launch/publication, queue promotion and birth-checked final closure.
+use super::{workers_state::Launched, *};
+use crate::{
+    plan_limits::Provider,
+    preview::service::{Access, Class},
+    settings::DesktopSettings,
+    task_commands::{SessionLaunch, TaskMutationFacts, TaskPreset},
+    task_host::{
+        LaunchAdmission, LaunchPolicy, LaunchRequest, LaunchedSession, LinkedSession, Promotion,
+        TaskSessionLiveState, TaskSessionOutcome,
+    },
+    tasks::{
+        ExecutorTarget, HarnessConversationBackend, HarnessConversationRef, HarnessKind,
+        HarnessSelection, ObjectiveDeliveryState, TaskLifecycle, TaskWorktreeState,
+        WorkspaceLocationIdentity,
+    },
+    workers::{provider_for_command, WorkerProvider},
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+/// Fresh launch inputs supplied by ingress. `env` includes the task MCP base
+/// URL/token and optional browser environment, before binding the new caller.
+/// Home is explicit so fixture launches/probes cannot fall back to a real home.
+pub struct LaunchContext<'a> {
+    pub settings: &'a DesktopSettings,
+    pub env: &'a [(String, String)],
+    pub notify_endpoint: &'a str,
+    pub home: &'a Path,
+    pub caller: Option<&'a str>,
+    pub codex_runs: usize,
+    /// Existing browser command adapter; core has no browser dependency.
+    pub configure_browser: fn(&str, &str) -> String,
+}
+
+#[derive(Debug)]
+pub enum Started {
+    Session(serde_json::Value),
+    Queued(usize),
+}
+
+impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
+    /// Must run before any worker is spawned. Repeated initialization preserves
+    /// the one lossless receiver; the constructor itself remains side-effect free.
+    pub fn initialize_workers(&mut self) -> Result<(), String> {
+        if self.workers.exits.is_none() {
+            self.workers.exits = Some(self.terminals.take_exit_events()?);
+            self.workers.plan_limits =
+                crate::limits::PlanLimitsState::load(self.host.services().state_root());
+        }
+        Ok(())
+    }
+
+    pub fn worker_launch_facts(&self, settings: &DesktopSettings) -> TaskMutationFacts {
+        TaskMutationFacts {
+            sessions: self
+                .callers
+                .chat_sessions()
+                .into_iter()
+                .chain(self.workers.session_states())
+                .collect(),
+            working_sessions: self.workers.working_sessions(),
+            presets: settings
+                .agent_presets
+                .iter()
+                .map(|preset| TaskPreset {
+                    name: preset.name.clone(),
+                    command: preset.command.clone(),
+                })
+                .collect(),
+            slot_holders: self.worker_slot_holders(),
+            queue: self
+                .host
+                .launch_queue()
+                .iter()
+                .map(|entry| entry.task_id.clone())
+                .collect(),
+            concurrency_limit: settings.max_concurrent_local_tasks,
+            directories: self.host.store().as_ref().map_or_else(Vec::new, |store| {
+                store
+                    .tasks()
+                    .iter()
+                    .filter_map(|task| task.worktree.path.as_ref())
+                    .filter(|path| path.is_dir())
+                    .cloned()
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn worker_slot_holders(&self) -> Vec<String> {
+        let Some(store) = self.host.store().as_ref() else {
+            return Vec::new();
+        };
+        let mut holders: Vec<_> = self
+            .workers
+            .launched
+            .values()
+            .filter(|worker| {
+                !worker.exited
+                    && crate::task_host::worker_session_is_working(Some(store), &worker.worker())
+            })
+            .filter_map(|worker| store.get(&worker.task_id))
+            .filter(|task| {
+                task.executor == ExecutorTarget::Local && task.lifecycle == TaskLifecycle::Running
+            })
+            .map(|task| task.task_id.clone())
+            .collect();
+        holders.sort();
+        holders.dedup();
+        holders
+    }
+
+    pub fn running_worker_count(&self, provider: Provider) -> usize {
+        self.workers
+            .launched
+            .values()
+            .filter(|worker| {
+                worker.provider == Some(provider)
+                    && !worker.exited
+                    && crate::task_host::worker_session_is_working(
+                        self.host.store().as_ref(),
+                        &worker.worker(),
+                    )
+            })
+            .count()
+    }
+
+    pub async fn launch_worker(
+        &mut self,
+        launch: &SessionLaunch,
+        context: &LaunchContext<'_>,
+    ) -> Result<Started, String> {
+        self.launch_worker_at(launch, context, None).await
+    }
+
+    async fn launch_worker_at(
+        &mut self,
+        launch: &SessionLaunch,
+        context: &LaunchContext<'_>,
+        queued_preset: Option<Option<usize>>,
+    ) -> Result<Started, String> {
+        self.initialize_workers()?;
+        self.drain_worker_exits()?;
+        let caller = context
+            .caller
+            .map(|uid| self.callers.caller(uid))
+            .transpose()?;
+        let task = self
+            .host
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(&launch.task_id))
+            .cloned()
+            .ok_or_else(|| format!("Task {} is not available", launch.task_id))?;
+        let worktree = task
+            .worktree
+            .path
+            .clone()
+            .ok_or_else(|| format!("Task {} has no prepared worktree to resume", task.title))?;
+        if task.worktree.state != TaskWorktreeState::Ready || !worktree.is_dir() {
+            return Err(format!(
+                "Task {} worktree is not ready at {}",
+                task.title,
+                worktree.display()
+            ));
+        }
+        let WorkspaceLocationIdentity::Local { .. } = task.workspace.location else {
+            return Err("Remote task sessions require the later remote-executor slice".into());
+        };
+        let facts = self.worker_launch_facts(context.settings);
+        // The reducer resolves explicit preset names with the shell's matching rules.
+        let preset_idx = if let Some(index) = queued_preset {
+            index
+        } else {
+            match self
+                .host
+                .reduce_mutation(
+                    crate::task_commands::TaskMutationCommand {
+                        reply: None,
+                        mutation: crate::task_commands::TaskMutation::LaunchSession(launch.clone()),
+                    },
+                    &facts,
+                )
+                .action?
+            {
+                crate::task_commands::TaskMutationAction::LaunchSession {
+                    preset_index, ..
+                } => preset_index,
+                crate::task_commands::TaskMutationAction::QueueSession { preset_index, .. } => {
+                    Some(preset_index)
+                }
+                _ => unreachable!("launch decision"),
+            }
+        };
+        let (mut command, label, mut harness, backend) = match preset_idx {
+            Some(index) => {
+                let preset = context
+                    .settings
+                    .agent_presets
+                    .get(index)
+                    .ok_or("The selected agent preset is unavailable")?;
+                crate::workers::require_task_tools(&preset.command)?;
+                (
+                    Some(preset.command.clone()),
+                    preset.name.clone(),
+                    Some(HarnessSelection {
+                        kind: HarnessKind::TerminalPreset {
+                            preset_name: preset.name.clone(),
+                        },
+                        model: None,
+                    }),
+                    preset_backend(&preset.name, &preset.command),
+                )
+            }
+            None => (None, "Terminal".into(), None, None),
+        };
+        let worker = command.as_ref().and_then(|_| {
+            self.host
+                .worker_awaiting_launch(&launch.task_id, &label, |session| {
+                    self.workers.launched.contains_key(session)
+                })
+        });
+        let options = worker
+            .as_ref()
+            .map(|worker| worker.options.clone())
+            .unwrap_or_default();
+        let model = worker.as_ref().and_then(|worker| worker.model.as_deref());
+        if let (Some(value), Some(model)) = (&mut command, model) {
+            *value = crate::workers::with_model_flag(value, model).map_err(|error| {
+                format!("The worker model {model} cannot be passed to preset {label}: {error}")
+            })?;
+            if let Some(harness) = &mut harness {
+                harness.model = Some(model.into());
+            }
+        }
+        command = command
+            .map(|value| {
+                crate::workers::with_launch_options(&value, options.effort, &options.add_dirs)
+            })
+            .transpose()?;
+        let (command, conversation_id) = command
+            .map(|value| {
+                let (value, id) = crate::workers::with_preassigned_session_id(&value);
+                (Some(value), id)
+            })
+            .unwrap_or((None, None));
+        let provider = command
+            .as_deref()
+            .and_then(crate::task_host::launch_provider);
+        let launched_agent = command.is_some();
+        let targets: Vec<_> = std::iter::once(worktree.clone())
+            .chain(options.add_dirs.iter().cloned())
+            .collect();
+        let authorized = self
+            .host
+            .services()
+            .authorize_targets(
+                Class {
+                    label: "task_launch_session",
+                    access: Access::Process,
+                },
+                &targets,
+            )
+            .map_err(|denied| denied.notice().to_string())?;
+        let evaluation = self.workers.plan_limits.evaluation_for_launch();
+        let policy = LaunchPolicy {
+            reason: evaluation.report.routing.reason.clone(),
+            evaluation,
+            running_workers: provider.map_or(0, |provider| self.running_worker_count(provider)),
+            codex_runs: context.codex_runs,
+        };
+        let ticket = match self.host.admit_launch(
+            LaunchRequest {
+                task_id: launch.task_id.clone(),
+                preset_idx,
+                preset_name: preset_idx.map(|_| label.clone()),
+                origin: launch.origin,
+                user_model_choice: launch.user_model_choice,
+                worker,
+                provider,
+                harness: harness.clone(),
+                launched_agent,
+                worktree: worktree.clone(),
+            },
+            policy,
+            facts,
+        )? {
+            LaunchAdmission::Queued { position } => return Ok(Started::Queued(position)),
+            LaunchAdmission::Open(ticket) => ticket,
+        };
+        let session_id = ticket.session_id().to_string();
+        let prepared = self.prepare_worker_command(
+            command,
+            backend,
+            &session_id,
+            ticket.worker(),
+            &task,
+            context,
+        );
+        let (terminal, objective_delivery) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.host.abandon_launch(ticket);
+                return Err(error);
+            }
+        };
+        let env = terminal
+            .env
+            .iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect::<Vec<_>>();
+        let checked = self
+            .host
+            .services()
+            .recheck(&authorized)
+            .and_then(|()| {
+                self.host
+                    .services()
+                    .recheck_git_work_trees(&authorized, &env)
+            })
+            .map_err(|denied| denied.notice().to_string());
+        if let Err(error) = checked {
+            self.host.abandon_launch(ticket);
+            return Err(error);
+        }
+        if let Some(before) = &caller {
+            let checked = self
+                .callers
+                .caller(&before.tab.session_uid)
+                .and_then(|current| {
+                    if current == *before {
+                        Ok(())
+                    } else {
+                        Err("The calling GitTerm tab changed; request the delegation again".into())
+                    }
+                });
+            if let Err(error) = checked {
+                self.host.abandon_launch(ticket);
+                return Err(error);
+            }
+        }
+        let id = match self.terminals.spawn(terminal, session_id.clone()).await {
+            Ok(id) => id,
+            Err(error) => {
+                self.host.abandon_launch(ticket);
+                return Err(error);
+            }
+        };
+        // Capture the spawn identity before any async continuation. Never read
+        // a stored launch_identity (or a later replacement identity) for signals.
+        let identity = self.terminals.child_identity(&id);
+        let checked = (|| {
+            if let Some(before) = &caller {
+                if self.callers.caller(&before.tab.session_uid)? != *before {
+                    return Err(
+                        "The calling GitTerm tab changed; request the delegation again".into(),
+                    );
+                }
+            }
+            self.host
+                .services()
+                .recheck(&authorized)
+                .map_err(|denied| denied.notice().to_string())
+        })();
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let conversation = conversation_id.map(|id| HarnessConversationRef {
+            backend: backend.unwrap_or(HarnessConversationBackend::Claude),
+            session_id: id,
+        });
+        let published = match checked {
+            Ok(()) if identity.is_ok() => self.host.publish_launch(
+                ticket,
+                LaunchedSession {
+                    label: label.clone(),
+                    harness,
+                    conversation,
+                    objective_delivery,
+                    timestamp,
+                },
+                (),
+            ),
+            result => {
+                self.host.abandon_launch(ticket);
+                result.and(identity.as_ref().map(|_| ()).map_err(Clone::clone))
+            }
+        };
+        if let Err(error) = published {
+            let cleanup = match identity {
+                Ok(Some(identity)) => {
+                    self.terminals
+                        .terminate(&id, &identity, Duration::from_secs(2))
+                        .await
+                }
+                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
+                    Ok(())
+                }
+                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
+            };
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
+        }
+        self.workers.next_target += 1;
+        let target = session::Target {
+            tab_id: self.workers.next_target,
+            session_uid: session_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            task_session_id: Some(session_id.clone()),
+        };
+        self.workers.launched.insert(
+            session_id.clone(),
+            Launched {
+                task_id: task.task_id.clone(),
+                cwd: worktree,
+                id,
+                target,
+                provider,
+                backend,
+                live: launched_agent.then_some(TaskSessionLiveState::Working),
+                needs_input: false,
+                closing: false,
+                shutdown_refused: false,
+                exited: false,
+                identity: identity?,
+                identity_persisted: !launched_agent,
+                watchdog_reported: false,
+                prompt: Default::default(),
+            },
+        );
+        self.host.issue_caller(&session_id);
+        // Publication is the acceptance boundary: later observation/save
+        // failures must not invite a retry of a worker already running.
+        if launched_agent {
+            if let Err(error) = self.apply_worker_session_signal(&task.task_id, None) {
+                eprintln!(
+                    "[tasks] {}: lifecycle not updated after launch: {error}",
+                    task.task_id
+                );
+            }
+        }
+        if let Err(error) = self.persist_worker_identities() {
+            eprintln!("[tasks] persist worker launch for {session_id}: {error}");
+        }
+        // Includes an exit queued before spawn returned, after publication.
+        if let Err(error) = self.drain_worker_exits() {
+            eprintln!("[tasks] record worker exit after launch: {error}");
+        }
+        let conversation_id = self
+            .host
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(&task.task_id))
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|session| session.task_session_id == session_id)
+            })
+            .and_then(|session| session.conversation.as_ref())
+            .map(|conversation| conversation.session_id.clone());
+        Ok(Started::Session(
+            serde_json::json!({ "task_id": task.task_id, "session_id": session_id, "label": label, "workspace": task.workspace.name,
+            "worktree_path": task.worktree.path, "preset_name": preset_idx.map(|_| label), "conversation_id": conversation_id, "objective_submitted": false }),
+        ))
+    }
+
+    fn prepare_worker_command(
+        &self,
+        command: Option<String>,
+        backend: Option<HarnessConversationBackend>,
+        session: &str,
+        worker: Option<&str>,
+        task: &crate::tasks::TaskRecord,
+        context: &LaunchContext<'_>,
+    ) -> Result<(TerminalCommand, ObjectiveDeliveryState), String> {
+        let root = self.host.services().state_root();
+        let cwd = task
+            .worktree
+            .path
+            .as_deref()
+            .ok_or("task worktree disappeared")?;
+        let mut file = match std::fs::read(root.join("workspaces.json")) {
+            Ok(bytes) => serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes)
+                .map_err(|error| format!("read workspace environment: {error}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(format!("read workspace environment: {error}")),
+        };
+        file.normalize_repos();
+        let mut env: Vec<_> = file
+            .workspace_env(&task.workspace.name, Some(cwd))
+            .into_iter()
+            .collect();
+        env.extend_from_slice(context.env);
+        for (key, value) in &mut env {
+            if key == crate::task_mcp::TASK_MCP_URL_ENV
+                || key == crate::task_commands::mcp_protocol::BROWSER_MCP_URL_ENV
+            {
+                *value = crate::task_mcp::caller_endpoint(value, Some(session));
+            }
+        }
+        let command = command.map(|command| {
+            if backend == Some(HarnessConversationBackend::Codex) {
+                crate::task_mcp::configure_codex_notify(
+                    &command,
+                    context.notify_endpoint,
+                    &task.task_id,
+                    session,
+                )
+            } else {
+                command
+            }
+        });
+        let (command, delivery) = match command {
+            Some(command)
+                if backend.is_some()
+                    || provider_for_command(&command) == WorkerProvider::Antigravity =>
+            {
+                match crate::task_host::command::write_task_brief(root, session, task, worker) {
+                    Ok(brief) => {
+                        let flag = if provider_for_command(&command) == WorkerProvider::Antigravity
+                        {
+                            " --prompt-interactive"
+                        } else {
+                            ""
+                        };
+                        (
+                            Some(format!("{command}{flag} \"$(cat '{}')\"", brief.display())),
+                            if matches!(
+                                backend,
+                                Some(
+                                    HarnessConversationBackend::Claude
+                                        | HarnessConversationBackend::Codex
+                                )
+                            ) {
+                                ObjectiveDeliveryState::Pending
+                            } else {
+                                ObjectiveDeliveryState::Delivered
+                            },
+                        )
+                    }
+                    Err(error) => {
+                        eprintln!("[tasks] brief for {session} could not be embedded ({error}); session starts unbriefed");
+                        (Some(command), ObjectiveDeliveryState::NotDelivered)
+                    }
+                }
+            }
+            other => (other, ObjectiveDeliveryState::NotDelivered),
+        };
+        let roots: Vec<_> = file
+            .workspaces
+            .iter()
+            .filter(|workspace| {
+                matches!(
+                    workspace.location,
+                    None | Some(crate::remote::config::WorkspaceLocationConfig::Local { .. })
+                )
+            })
+            .flat_map(|workspace| std::iter::once(&workspace.dir).chain(&workspace.repos))
+            .map(PathBuf::from)
+            .collect();
+        let saved = file
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.name == task.workspace.name);
+        let command = command
+            .map(|command| {
+                let command = worker_trust_command(&command, cwd, context.home, &roots, &env)?;
+                let command = if crate::guidelines::starts_a_harness(&command) {
+                    let places = saved.and_then(crate::guidelines::config_document_places);
+                    if let Some(places) = &places {
+                        if let Err(error) = std::fs::create_dir_all(&places.docs_dir) {
+                            eprintln!("[guidelines] create work docs: {error}");
+                        }
+                    }
+                    let instance = root.join(format!(
+                        "instance-{}",
+                        self.host.services().task_mcp().instance_id()
+                    ));
+                    match crate::guidelines::launch_instructions(
+                        crate::guidelines::for_launch(
+                            root,
+                            cwd,
+                            saved.is_some_and(|workspace| workspace.guidelines_off),
+                            crate::guidelines::instruction_file_for_command(&command),
+                        ),
+                        places.as_ref(),
+                        true,
+                        &instance,
+                    ) {
+                        Some(instructions) => {
+                            crate::guidelines::configure_terminal_command(&command, &instructions)
+                        }
+                        None => command,
+                    }
+                } else {
+                    command
+                };
+                Ok::<_, String>(crate::harness::claude::configure_terminal_chrome(
+                    &command,
+                    saved.is_some_and(|workspace| workspace.claude_in_chrome),
+                ))
+            })
+            .transpose()?;
+        let refs: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let mut terminal = crate::task_host::command::terminal_command(
+            cwd,
+            command.as_deref(),
+            &refs,
+            root,
+            context.configure_browser,
+        );
+        // The agent's root, never inherited config/PID-file authority.
+        terminal.env.insert(
+            "GITTERM_V6_CONFIG_DIR".into(),
+            root.to_string_lossy().into_owned(),
+        );
+        terminal.env.remove(crate::worker_process::PID_FILE_ENV);
+        Ok((terminal, delivery))
+    }
+
+    pub async fn promote_worker_queue(
+        &mut self,
+        context: &LaunchContext<'_>,
+    ) -> Result<(), String> {
+        for _ in 0..self.host.launch_queue().len() {
+            let entry = match self.host.next_queued_launch(
+                self.worker_slot_holders().len(),
+                context.settings.max_concurrent_local_tasks,
+            ) {
+                Promotion::Stop => break,
+                Promotion::Skip => continue,
+                Promotion::Start(entry) => entry,
+            };
+            let launch = SessionLaunch {
+                task_id: entry.task_id.clone(),
+                preset_name: entry
+                    .preset_idx
+                    .and_then(|index| context.settings.agent_presets.get(index))
+                    .map(|preset| preset.name.clone()),
+                origin: entry.origin,
+                user_model_choice: entry.user_model_choice,
+            };
+            let result = if entry
+                .preset_idx
+                .is_some_and(|index| context.settings.agent_presets.get(index).is_none())
+            {
+                Err("The selected agent preset is unavailable".into())
+            } else {
+                self.launch_worker_at(&launch, context, Some(entry.preset_idx))
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(error) = result {
+                self.host.fail_queued_launch(&entry.task_id, &error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn persist_worker_identities(&mut self) -> Result<(), String> {
+        let store = self
+            .host
+            .store_mut()
+            .as_mut()
+            .ok_or("GitTerm's task store is unavailable")?;
+        let mut errors = Vec::new();
+        for (session, worker) in &mut self.workers.launched {
+            if worker.identity_persisted {
+                continue;
+            }
+            if let Some(identity) = &worker.identity {
+                match crate::worker_process::persist_identity_record(
+                    store,
+                    &worker.task_id,
+                    session,
+                    identity,
+                ) {
+                    Ok(()) => worker.identity_persisted = true,
+                    Err(error) => {
+                        errors.push(format!("persist worker launch for {session}: {error}"))
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Drain only after publication. Unknown/unpublished ids never mutate a
+    /// session; duplicate or stale events cannot clear a replacement worker.
+    pub fn drain_worker_exits(&mut self) -> Result<usize, String> {
+        let mut count = 0;
+        loop {
+            let event = self.workers.pending_exits.pop_front().or_else(|| {
+                self.workers
+                    .exits
+                    .as_mut()
+                    .and_then(|events| events.try_recv().ok())
+            });
+            let Some(event) = event else {
+                break;
+            };
+            let Some(worker) = self
+                .workers
+                .launched
+                .get_mut(&event.session_id)
+                .filter(|worker| worker.id == event.id && !worker.exited)
+            else {
+                continue;
+            };
+            let live = worker.live.take();
+            let task = worker.task_id.clone();
+            self.host.revoke_caller(&event.session_id);
+            if live.is_some() {
+                if let Err(error) =
+                    self.apply_worker_session_signal(&task, Some((TaskLifecycle::Stopped, None)))
+                {
+                    self.workers
+                        .launched
+                        .get_mut(&event.session_id)
+                        .unwrap()
+                        .live = live;
+                    self.workers.pending_exits.push_front(event);
+                    return Err(error);
+                }
+            }
+            self.workers
+                .launched
+                .get_mut(&event.session_id)
+                .unwrap()
+                .exited = true;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn apply_worker_session_signal(
+        &mut self,
+        task: &str,
+        ended: Option<TaskSessionOutcome>,
+    ) -> Result<(), String> {
+        let store = self
+            .host
+            .store()
+            .as_ref()
+            .ok_or("GitTerm's task store is unavailable")?;
+        let sessions: Vec<_> = self
+            .workers
+            .launched
+            .iter()
+            .filter(|(_, worker)| worker.task_id == task)
+            .map(|(id, worker)| LinkedSession {
+                live: worker.live,
+                is_final: store.worker_session_is_final(task, Some(id)),
+            })
+            .chain(
+                self.callers
+                    .chat_sessions()
+                    .iter()
+                    .filter(|chat| chat.target.task_id.as_deref() == Some(task))
+                    .map(|chat| LinkedSession {
+                        live: None,
+                        is_final: store
+                            .worker_session_is_final(task, chat.target.task_session_id.as_deref()),
+                    }),
+            )
+            .collect();
+        if let Some((state, detail)) = crate::task_host::task_session_signal(&sessions, ended) {
+            self.host
+                .store_mut()
+                .as_mut()
+                .unwrap()
+                .record_lifecycle_signal(task, state, detail, &chrono::Utc::now().to_rfc3339())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub async fn close_final_workers(&mut self, ready: &HashSet<String>) -> Result<(), String> {
+        let Some(store) = self.host.store().as_ref() else {
+            return Ok(());
+        };
+        let mut closing = Vec::new();
+        let mut errors = Vec::new();
+        for (session, worker) in &mut self.workers.launched {
+            if crate::task_host::final_worker_closes(store, &worker.worker(), ready) {
+                worker.closing = true;
+                worker.live = None;
+                closing.push(session.clone());
+            }
+        }
+        for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
+            if !self
+                .workers
+                .launched
+                .values()
+                .any(|worker| worker.task_id == task && !worker.closing && worker.live.is_some())
+            {
+                if let Err(error) = self
+                    .host
+                    .store_mut()
+                    .as_mut()
+                    .unwrap()
+                    .record_lifecycle_signal(&task, state, None, &chrono::Utc::now().to_rfc3339())
+                {
+                    errors.push(format!("finalize worker task {task}: {error}"));
+                }
+            }
+        }
+        for session in closing {
+            if let Err(error) = self.stop_worker(&session).await {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    pub async fn stop_worker(&mut self, session: &str) -> Result<(), String> {
+        let worker = self
+            .workers
+            .launched
+            .get(session)
+            .ok_or_else(|| format!("no owned worker session {session}"))?;
+        let result = match &worker.identity {
+            Some(identity) => {
+                self.terminals
+                    .terminate(&worker.id, identity, Duration::from_secs(2))
+                    .await
+            }
+            None if worker.exited => Ok(()),
+            None => Err("refuse worker shutdown: no launch identity".into()),
+        };
+        if let Err(error) = result {
+            let worker = self.workers.launched.get_mut(session).unwrap();
+            worker.closing = false;
+            worker.shutdown_refused = true;
+            return Err(format!("keep worker {session} open: {error}"));
+        }
+        let worker = self.workers.launched.remove(session).unwrap();
+        self.host.revoke_caller(session);
+        self.apply_worker_session_signal(
+            &worker.task_id,
+            worker
+                .live
+                .is_some()
+                .then_some((TaskLifecycle::Stopped, None)),
+        )?;
+        Ok(())
+    }
+
+    /// Polling is driven by the agent; no timer or process starts at construction.
+    pub async fn poll_worker_plan_limits(&mut self, sessions_root: Option<PathBuf>, now: Instant) {
+        self.workers
+            .plan_limits
+            .evaluate(&[], chrono::Utc::now().timestamp());
+        if self.workers.plan_limits.codex_read_due(now) {
+            if let Some(job) = self
+                .workers
+                .plan_limits
+                .begin_codex_read(sessions_root, now)
+            {
+                let event = job.run().await;
+                self.update_worker_plan_limits(event);
+            }
+        }
+        while let Some(job) =
+            self.workers
+                .plan_limits
+                .begin_save(crate::plan_limits::PlanLimitsFile::path_in(
+                    self.host.services().state_root(),
+                ))
+        {
+            let event = job.run().await;
+            let failed = matches!(&event, crate::limits::PlanLimitsEvent::Saved(Err(_)));
+            self.update_worker_plan_limits(event);
+            if failed {
+                break;
+            }
+        }
+    }
+
+    pub fn update_worker_plan_limits(&mut self, event: crate::limits::PlanLimitsEvent) {
+        self.workers.plan_limits.complete_event(
+            event,
+            &crate::plan_limits::PlanLimitsFile::path_in(self.host.services().state_root()),
+            chrono::Utc::now().timestamp(),
+        );
+    }
+}
+
+pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {
+    let name = name.to_lowercase();
+    let executable = command
+        .split_whitespace()
+        .next()
+        .and_then(|word| Path::new(word.trim_matches(['\'', '"'])).file_name())
+        .map(|word| word.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.contains("claude") || executable == "claude" {
+        Some(HarnessConversationBackend::Claude)
+    } else if name.contains("codex") || executable == "codex" {
+        Some(HarnessConversationBackend::Codex)
+    } else if name == "pi" || executable == "pi" {
+        Some(HarnessConversationBackend::Pi)
+    } else {
+        None
+    }
+}
+
+fn worker_trust_command(
+    command: &str,
+    cwd: &Path,
+    home: &Path,
+    roots: &[PathBuf],
+    env: &[(String, String)],
+) -> Result<String, String> {
+    #[cfg(feature = "codex-trust")]
+    {
+        crate::workers::task_trust_command(command, cwd, home, roots, env)
+    }
+    #[cfg(not(feature = "codex-trust"))]
+    {
+        let _ = (cwd, home, roots, env);
+        if matches!(
+            provider_for_command(command),
+            WorkerProvider::Claude | WorkerProvider::Codex
+        ) {
+            Err("worker trust requires the codex-trust feature".into())
+        } else {
+            Ok(command.into())
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

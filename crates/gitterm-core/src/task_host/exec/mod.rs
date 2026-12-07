@@ -10,6 +10,8 @@ use crate::tasks::model::LaunchIdentity;
 
 mod delivery_state;
 mod effects_state;
+pub mod launch;
+pub mod watchdogs;
 mod workers_state;
 pub use delivery_state::DeliveryState;
 pub use effects_state::EffectsState;
