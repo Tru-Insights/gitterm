@@ -370,23 +370,106 @@ fn task_control_stream() -> impl iced::futures::Stream<Item = Event> + Send + 's
     gitterm_core::task_host::command_stream().map(Event::TaskControlRequested)
 }
 
+/// Held outside App through executor shutdown, just like the desktop lock.
+struct IcedTaskAccess {
+    lock: Option<gitterm_core::state_lock::StateLock>,
+}
+
+impl IcedTaskAccess {
+    fn acquire(root: &Path) -> Result<Self, gitterm_core::state_lock::LockError> {
+        Ok(Self {
+            lock: gitterm_core::state_lock::StateLock::try_acquire(
+                root,
+                gitterm_core::state_lock::TASK_LOCK_FILE,
+            )?,
+        })
+    }
+
+    fn read_only(&self) -> bool {
+        self.lock.is_none()
+    }
+
+    fn start_host<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
+        (!self.read_only()).then(start)
+    }
+}
+
+fn iced_task_notice(read_only: bool) -> Option<&'static str> {
+    read_only.then_some(gitterm_core::task_host::TASKS_READ_ONLY_NOTICE)
+}
+
+fn iced_task_action_allowed(read_only: bool, event: &Event) -> bool {
+    !read_only
+        || !matches!(
+            event,
+            Event::TaskCreateOpen
+                | Event::TaskCreateSubmit
+                | Event::TaskMetadataResolved(..)
+                | Event::TaskWorktreePrepared(..)
+                | Event::TaskStartupChecked(..)
+                | Event::TaskChildAdd(..)
+                | Event::TaskChildLaunchPreset(..)
+                | Event::TaskChildLaunchTerminal(..)
+                | Event::TaskResumeConversation(..)
+                | Event::TaskResume(..)
+                | Event::TaskStop(..)
+                | Event::TaskQueueCancel(..)
+                | Event::TaskDeliveryDiscovered(..)
+                | Event::TaskPushBranch(..)
+                | Event::TaskOpenDraftPr(..)
+                | Event::TaskPublishConfirm
+                | Event::TaskPublishCompleted(..)
+                | Event::TaskArchive(..)
+                | Event::TaskArchiveAllFailed
+                | Event::TaskArchiveFinished
+                | Event::TaskTabStopAndClose
+                | Event::TaskWorktreeDeleteOpen(..)
+                | Event::TaskWorktreeDeleteInspected(..)
+                | Event::TaskWorktreeDeleteConfirm
+                | Event::TaskWorktreeDeleteCompleted(..)
+                | Event::WorktreeAdopt(..)
+                | Event::WorktreeAdoptResolved(..)
+                | Event::DelegationChecked(..)
+                | Event::DelegationStartChecked(..)
+                | Event::DelegateTaskTargetsChecked(..)
+                | Event::DelegationProgress(..)
+                | Event::WorkerTimeLimitReached(..)
+                | Event::FinalWorkerStopped(..)
+                | Event::DelegationFinished(..)
+                | Event::DelegationSendRequested(..)
+                | Event::DelegationRerunRequested(..)
+                | Event::DelegationDismissRequested(..)
+                | Event::DelegationOpenWorkerRequested(..)
+                | Event::AgentWebviewIpc(
+                    AgentIpcMessage::ReviewRequest { .. }
+                        | AgentIpcMessage::ConsultRequest { .. }
+                        | AgentIpcMessage::DelegationSend { .. }
+                        | AgentIpcMessage::DelegationRerun { .. }
+                        | AgentIpcMessage::DelegationDismiss { .. }
+                        | AgentIpcMessage::DelegationOpenWorker { .. }
+                )
+        )
+}
+
 /// Iced's composition of the shared task host: the real V6 root, so the
 /// service gate allows every operation, on the process command ingress.
 fn production_task_host(
     store: Option<TaskStore>,
     commands: task_mcp::TaskControlSender,
 ) -> TaskHost {
+    TaskHost::new(store, iced_task_services(), commands)
+}
+
+fn iced_task_services() -> gitterm_core::preview::service::ServiceContext {
     let root = std::path::absolute(config::global_config_dir())
         .expect("GitTerm V6 needs an absolute config directory for its task host");
-    let services =
-        gitterm_core::preview::service::ServiceContext::production(&root, config::instance_id())
-            .unwrap_or_else(|error| {
-                panic!(
-                    "GitTerm V6 task host services at {}: {error}",
-                    root.display()
-                )
-            });
-    TaskHost::new(store, services, commands)
+    gitterm_core::preview::service::ServiceContext::production(&root, config::instance_id())
+        .unwrap_or_else(|error| {
+            panic!(
+                "GitTerm V6 task host services at {}: {error}",
+                root.display()
+            )
+        })
 }
 
 // Stable process-owner subscription: taking the receiver never restarts status jobs.
@@ -2019,6 +2102,17 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
     };
+    let task_access = Arc::new(
+        IcedTaskAccess::acquire(&config::global_config_dir()).unwrap_or_else(|error| {
+            eprintln!("GitTerm task lock: {error}");
+            show_state_lock_alert(format!("GitTerm could not lock its task state: {error}"));
+            std::process::exit(1);
+        }),
+    );
+    let tasks_read_only = task_access.read_only();
+    if let Some(notice) = iced_task_notice(tasks_read_only) {
+        eprintln!("{notice}");
+    }
     // First launch imports into the held directory without replacing it.
     config_import::import_v5_config_on_first_launch();
 
@@ -2032,13 +2126,14 @@ fn main() -> iced::Result {
     // post messages into it. The receiver is parked for the subscription to
     // take on first build.
     init_agent_ipc_channel();
-    init_task_control_channel();
+    task_access.start_host(init_task_control_channel);
 
     // Load app icon from embedded PNG
     let icon = iced::window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok();
 
     gitterm::shutdown::activate_desktop();
-    let result = iced::application(App::new, App::update, App::view)
+    let app_task_access = task_access.clone();
+    let result = iced::application(move || App::new(&app_task_access), App::update, App::view)
         .executor::<gitterm::shutdown::Executor>()
         .title(App::title)
         .window_size(Size {
@@ -2056,6 +2151,7 @@ fn main() -> iced::Result {
     // registered blocking writers and chat/child joins, even on runtime error.
     gitterm::shutdown::operations().wait();
     gitterm::shutdown::log_children();
+    drop(task_access);
     result
 }
 
@@ -6217,6 +6313,7 @@ pub enum Event {
     TaskSwitcherActivateFirst,
     TaskControlRequested(TaskControlEnvelope),
     TaskMcpStopped(Result<(), String>),
+    ReadOnlyTasksLoaded(Arc<Mutex<Option<Result<TaskStore, String>>>>),
     TaskTabCloseCancel,
     TaskTabStopAndClose,
     TaskWorktreeDeleteOpen(String),
@@ -7076,6 +7173,7 @@ struct App {
     next_tab_id: usize,
     // Durable task registry and cross-workspace Tasks UI state.
     task_host: TaskHost,
+    task_snapshot_loading: bool,
     missing_task_worktrees_logged: HashSet<String>,
     /// Review… button defaults (config `review`, TRU-142).
     review_config: config::ReviewConfig,
@@ -11705,6 +11803,9 @@ impl App {
     /// task rail. Shared by the confirmed stop-and-close and the silent close
     /// of a tab whose session is no longer live.
     fn close_task_tab(&mut self, prompt: TaskTabClosePrompt) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let Some(task_id) = prompt.target.task_id.clone() else {
             return Task::none();
         };
@@ -11812,6 +11913,9 @@ impl App {
     /// every Tick for whichever task context is active — merely seeing the
     /// rail never acknowledges anything.
     fn acknowledge_task_attention(&mut self, task_id: &str) {
+        if self.task_host.is_read_only() {
+            return;
+        }
         let Some(store) = self.task_host.store_mut().as_mut() else {
             return;
         };
@@ -12083,6 +12187,9 @@ impl App {
     /// granularity and the store no-ops on identical snapshots, so output
     /// spam costs at most one write per minute.
     fn flush_task_progress(&mut self) {
+        if self.task_host.is_read_only() {
+            return;
+        }
         let Some(store) = self.task_host.store().as_ref() else {
             return;
         };
@@ -12369,6 +12476,11 @@ impl App {
         &mut self,
         mutation: TaskMutation,
     ) -> Result<TaskMutationAction, String> {
+        if self.task_host.is_read_only()
+            && !matches!(&mutation, TaskMutation::CloseSession { target, .. } if target.task_id.is_none())
+        {
+            return Err(gitterm_core::task_host::TASKS_READ_ONLY_NOTICE.into());
+        }
         let facts = self.mutation_facts(&mutation);
         self.task_host
             .reduce_mutation(
@@ -12923,6 +13035,9 @@ impl App {
     /// Startup probes read harness files off the UI thread even when Chats
     /// is hidden. Prompt stability ignores cursor/spinner PTY redraws.
     fn poll_task_watchdogs(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let Some(store) = self.task_host.store().as_ref() else {
             return Task::none();
         };
@@ -13118,6 +13233,9 @@ impl App {
     }
 
     fn sync_task_sessions_from_chat_index(&mut self) {
+        if self.task_host.is_read_only() {
+            return;
+        }
         sync_task_sessions_from_chat_index(
             &self.chat_index,
             &self.workspaces,
@@ -13514,6 +13632,9 @@ impl App {
     /// a task with a prepared local worktree; a no-op Task otherwise.
     /// Discovery only reads state — publishing stays behind explicit actions.
     fn probe_task_delivery(&mut self, task_id: &str) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let Some(task) = self
             .task_host
             .store()
@@ -13733,6 +13854,9 @@ impl App {
         origin: TaskLaunchOrigin,
         user_model_choice: bool,
     ) -> Result<TaskChildLaunch, String> {
+        if self.task_host.is_read_only() {
+            return Err(gitterm_core::task_host::TASKS_READ_ONLY_NOTICE.into());
+        }
         let Some(task) = self
             .task_host
             .store()
@@ -16013,6 +16137,9 @@ impl App {
     }
 
     fn poll_worker_prs(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if self.shutdown_phase != ShutdownPhase::Running {
             return Task::none();
         }
@@ -18549,6 +18676,13 @@ impl App {
         new: Result<gitterm::tasks::NewDelegation, String>,
         origin: DelegationOrigin,
     ) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            Self::report_delegation_error(
+                &origin,
+                gitterm_core::task_host::TASKS_READ_ONLY_NOTICE.into(),
+            );
+            return Task::none();
+        }
         let new = match new {
             Ok(new) => new,
             Err(error) => {
@@ -18743,6 +18877,9 @@ impl App {
     }
 
     fn start_queued_delegations(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if self.shutdown_phase != ShutdownPhase::Running {
             return Task::none();
         }
@@ -19765,6 +19902,9 @@ impl App {
     }
 
     fn persist_worker_launch_identities(&mut self) {
+        if self.task_host.is_read_only() {
+            return;
+        }
         let Some(store) = self.task_host.store_mut().as_mut() else {
             return;
         };
@@ -19778,6 +19918,9 @@ impl App {
     /// Called after durable results have been delivered or queued.
     /// Keep the terminal alive during TERM's grace period, then remove its tab.
     fn close_final_workers(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if self.shutdown_phase != ShutdownPhase::Running {
             return Task::none();
         }
@@ -20075,6 +20218,9 @@ impl App {
     /// Collect every finished outcome at the same moment. Idle chats flush
     /// now; busy chats keep the existing held queue until their turn ends.
     fn auto_deliver_delegations(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let tick = self
             .task_host
             .deliver_finished(&self.delivery_chats(), self.delegations_config.auto_tell);
@@ -20096,6 +20242,9 @@ impl App {
     /// Both Tick and turn-end use this path, including results that finished
     /// since the last tick. There is at most one submitted prompt per chat.
     fn flush_held_delegation(&mut self, tab_id: usize) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let chats = self.delivery_chats();
         if !chats.iter().any(|chat| chat.tab_id == tab_id) {
             eprintln!("[delegation] not sent: requesting chat tab {tab_id} is gone");
@@ -20277,6 +20426,20 @@ fn renew_final_worker_session(
     session.updated_at = timestamp.to_string();
 }
 
+fn saved_tab_uses_task_worktree(store: Option<&TaskStore>, tab: &WorkspaceTabConfig) -> bool {
+    store.is_some_and(|store| {
+        store.tasks().iter().any(|task| {
+            task.worktree.path.as_ref().is_some_and(|worktree| {
+                Path::new(&tab.dir).starts_with(worktree)
+                    || tab
+                        .repo_dir
+                        .as_ref()
+                        .is_some_and(|repo| Path::new(repo).starts_with(worktree))
+            })
+        })
+    })
+}
+
 fn restore_task_tab(
     store: Option<&TaskStore>,
     tab: &WorkspaceTabConfig,
@@ -20394,6 +20557,18 @@ fn persist_worker_identity_record(
     gitterm::worker_process::persist_identity_record(store, task, session, identity)
 }
 
+fn load_iced_task_store(
+    path: PathBuf,
+    timestamp: &str,
+    read_only: bool,
+) -> Result<(TaskStore, usize), TaskStoreError> {
+    if read_only {
+        TaskStore::load(path).map(|store| (store, 0))
+    } else {
+        load_task_store_for_startup(path, timestamp)
+    }
+}
+
 fn load_task_store_for_startup(
     path: PathBuf,
     timestamp: &str,
@@ -20492,6 +20667,17 @@ impl App {
             }
         } else {
             for tab_config in &ws_config.tabs {
+                if self.task_host.is_read_only()
+                    && (tab_config.task_id.is_some()
+                        || (!workspace_is_remote_agent
+                            && saved_tab_uses_task_worktree(
+                                self.task_host.store().as_ref(),
+                                tab_config,
+                            )))
+                {
+                    // Legacy task workspaces predate the explicit tab binding.
+                    continue;
+                }
                 if !workspace_is_remote_agent
                     && !restore_task_tab(
                         self.task_host.store().as_ref(),
@@ -20739,7 +20925,8 @@ impl App {
         workspace
     }
 
-    fn new() -> (Self, Task<Event>) {
+    fn new(task_access: &IcedTaskAccess) -> (Self, Task<Event>) {
+        let tasks_read_only = task_access.read_only();
         // Iced creates winit's event loop/delegate before booting App. Install
         // before startup I/O and the first window/menu tasks can receive quit.
         #[cfg(target_os = "macos")]
@@ -20752,9 +20939,10 @@ impl App {
         let task_commands = init_task_control_channel();
         let host_commands = task_commands.clone();
         let task_store_path = TaskStore::path_for_config_root(&config::global_config_dir());
-        let (mut task_store, mut task_store_error) = match load_task_store_for_startup(
+        let (mut task_store, mut task_store_error) = match load_iced_task_store(
             task_store_path,
             &chrono::Utc::now().to_rfc3339(),
+            tasks_read_only,
         ) {
             Ok((store, reconciled)) => {
                 if reconciled > 0 {
@@ -20774,7 +20962,7 @@ impl App {
         // only writes the transcript once the session receives a message.
         // Drop refs whose transcript never materialized so Resume and startup
         // reconnect don't run `claude --resume` against a phantom id.
-        if let Some(store) = task_store.as_mut() {
+        if let Some(store) = task_store.as_mut().filter(|_| !tasks_read_only) {
             let phantom_tasks: Vec<TaskRecord> = store
                 .tasks()
                 .iter()
@@ -20801,7 +20989,7 @@ impl App {
         // back to the task's latest conversation (TRU-126). New ones are no
         // longer indexed at all; this prunes records written before that.
         // Must run before tabs are restored so the fallback reads clean data.
-        if let Some(store) = task_store.as_mut() {
+        if let Some(store) = task_store.as_mut().filter(|_| !tasks_read_only) {
             let codex_ids: HashSet<String> = store
                 .tasks()
                 .iter()
@@ -20845,7 +21033,7 @@ impl App {
             }
         }
         // Restore only the recorded provider; unresolved requests become visible failures.
-        let task_launch_queue = match task_store.as_mut() {
+        let task_launch_queue = match task_store.as_mut().filter(|_| !tasks_read_only) {
             Some(store) => match restore_task_launch_queue(store, &config.agent_presets) {
                 Ok(queue) => queue,
                 Err(error) => {
@@ -20877,21 +21065,25 @@ impl App {
                 (None, None, Some(message))
             }
         };
-        let (task_mcp, task_mcp_server) = match task_mcp::prepare(
-            config::instance_id(),
-            task_commands,
-            gitterm::browser_control::html_preview_runner(),
-            env!("CARGO_PKG_VERSION"),
-        ) {
-            Ok((connection, server)) => {
-                eprintln!("GitTerm V6 task MCP reserved at {}", connection.endpoint());
-                (Some(connection), Some(server))
-            }
-            Err(error) => {
-                eprintln!(
+        let (task_mcp, task_mcp_server) = if tasks_read_only {
+            (None, None)
+        } else {
+            match task_mcp::prepare(
+                config::instance_id(),
+                task_commands,
+                gitterm::browser_control::html_preview_runner(),
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok((connection, server)) => {
+                    eprintln!("GitTerm V6 task MCP reserved at {}", connection.endpoint());
+                    (Some(connection), Some(server))
+                }
+                Err(error) => {
+                    eprintln!(
                         "GitTerm V6 agent task controls are unavailable: failed to reserve the task MCP loopback endpoint: {error}"
                     );
-                (None, None)
+                    (None, None)
+                }
             }
         };
 
@@ -20931,10 +21123,17 @@ impl App {
             task_host: {
                 // The queue's durable truth is the store's Queued lifecycle;
                 // the host carries order and preset within a run.
-                let mut host = production_task_host(task_store, host_commands);
-                host.restore_launch_queue(task_launch_queue);
+                let mut host = task_access
+                    .start_host(|| production_task_host(task_store.take(), host_commands.clone()))
+                    .unwrap_or_else(|| {
+                        TaskHost::read_only(task_store.take(), iced_task_services(), host_commands)
+                    });
+                if !tasks_read_only {
+                    host.restore_launch_queue(task_launch_queue);
+                }
                 host
             },
+            task_snapshot_loading: false,
             missing_task_worktrees_logged: HashSet::new(),
             review_config: config.review.clone(),
             model_policy: config.policy.clone(),
@@ -23635,7 +23834,6 @@ impl App {
             // Built once via a fn pointer; re-runs are guarded by the
             // identity hash of `Subscription::run`'s function-pointer arg.
             Subscription::run(agent_ipc_stream),
-            Subscription::run(task_control_stream),
             Subscription::run_with(self.status_jobs.clone(), status_result_stream),
             iced::time::every(Duration::from_millis(5000)).map(|_| Event::Tick),
             // Poll menu events frequently
@@ -23669,8 +23867,11 @@ impl App {
             }),
         ];
 
-        if let Some(store) = self.task_host.store() {
-            subs.extend(worker_time_limit_subscriptions(store, &self.workspaces));
+        if !self.task_host.is_read_only() {
+            subs.push(Subscription::run(task_control_stream));
+            if let Some(store) = self.task_host.store() {
+                subs.extend(worker_time_limit_subscriptions(store, &self.workspaces));
+            }
         }
 
         if self.browser_mcp.is_some() {
@@ -23829,7 +24030,7 @@ impl App {
             Event::Tick | Event::TaskControlRequested(_) | Event::WorkerTimeLimitReached(..)
         );
         let task = self.update_event(event);
-        let task = if check_worker_prs {
+        let task = if check_worker_prs && !self.task_host.is_read_only() {
             Task::batch([task, self.poll_worker_prs()])
         } else {
             task
@@ -23854,6 +24055,10 @@ impl App {
     }
 
     fn update_event(&mut self, event: Event) -> Task<Event> {
+        if !iced_task_action_allowed(self.task_host.is_read_only(), &event) {
+            self.task_ui_error = iced_task_notice(true).map(str::to_owned);
+            return Task::none();
+        }
         // Validate complete chat ingress before even the common focus/heartbeat
         // effects. Normalize synchronously so no target can change in between.
         let admitted = match &event {
@@ -23959,6 +24164,18 @@ impl App {
         }
         self.record_task_session_focus();
         match event {
+            Event::ReadOnlyTasksLoaded(result) => {
+                self.task_snapshot_loading = false;
+                if let Some(result) = result.lock().unwrap().take() {
+                    match result {
+                        Ok(store) => {
+                            self.task_host.replace_store(Some(store));
+                            self.task_store_error = None;
+                        }
+                        Err(error) => self.task_store_error = Some(error),
+                    }
+                }
+            }
             Event::TaskMcpStopped(result) => {
                 self.task_host.shutdown();
                 let error = match result {
@@ -24470,6 +24687,24 @@ impl App {
             }
             Event::Tick => {
                 let mut tasks: Vec<Task<Event>> = Vec::new();
+                if self.task_host.is_read_only() && !self.task_snapshot_loading {
+                    self.task_snapshot_loading = true;
+                    let path =
+                        TaskStore::path_for_config_root(self.task_host.services().state_root());
+                    tasks.push(periodic_task(
+                        "read_agent_tasks",
+                        async move {
+                            let result =
+                                gitterm::shutdown::blocking("read_agent_tasks", move || {
+                                    TaskStore::load(path).map_err(|error| error.to_string())
+                                })
+                                .await
+                                .unwrap_or_else(|error| Err(format!("read agent tasks: {error}")));
+                            Arc::new(Mutex::new(Some(result)))
+                        },
+                        Event::ReadOnlyTasksLoaded,
+                    ));
+                }
                 if self
                     .turn_snapshot_sweep_at
                     .is_none_or(|at| at.elapsed() >= Duration::from_secs(3600))
@@ -24488,9 +24723,11 @@ impl App {
                 tasks.push(self.poll_work_documents());
                 // The PR watch (TRU-173): one background poll when PRs are due.
                 tasks.push(self.poll_pr_watch());
-                self.persist_worker_launch_identities();
-                tasks.push(self.auto_deliver_delegations());
-                tasks.push(self.close_final_workers());
+                if !self.task_host.is_read_only() {
+                    self.persist_worker_launch_identities();
+                    tasks.push(self.auto_deliver_delegations());
+                    tasks.push(self.close_final_workers());
+                }
                 // Its actionable news, to idle coordinators (TRU-197).
                 tasks.push(self.auto_tell_coordinators());
                 // Titles of the shown Issues, from `linear` (TRU-203).
@@ -24604,8 +24841,10 @@ impl App {
 
                 // Debounced task progress persistence (no-ops unless a
                 // snapshot actually changed).
-                self.flush_task_progress();
-                tasks.push(self.poll_task_watchdogs());
+                if !self.task_host.is_read_only() {
+                    self.flush_task_progress();
+                    tasks.push(self.poll_task_watchdogs());
+                }
                 // The task the user is looking at counts as read — covers
                 // completion arriving while its context is already focused,
                 // and focusing a session tab through ordinary tab switching.
@@ -26536,6 +26775,13 @@ impl App {
                 webview::evaluate_script(
                     WebviewSurface::Agent(tab_id),
                     &format!("window.__setChatFontSize({})", self.chat_font_size),
+                );
+                webview::evaluate_script(
+                    WebviewSurface::Agent(tab_id),
+                    &format!(
+                        "window.__setTasksReadOnly({})",
+                        self.task_host.is_read_only()
+                    ),
                 );
                 let composer = self.chat_composer_state(tab_id);
                 set_agent_webview_tab_id(
@@ -34630,7 +34876,7 @@ impl App {
             })
             .padding(0)
             .width(Length::Fill)
-            .on_press(event)
+            .on_press_maybe(self.task_control(event))
             .into()
         };
 
@@ -38125,7 +38371,10 @@ impl App {
                     }
                 })
                 .padding([4, 4])
-                .on_press(Event::TabClose(idx));
+                .on_press_maybe(
+                    (!self.task_host.is_read_only() || tab.task_id.is_none())
+                        .then_some(Event::TabClose(idx)),
+                );
 
             tabs_row = tabs_row.push(
                 row![tab_btn, close_btn]
@@ -38165,11 +38414,13 @@ impl App {
                 }
             })
             .padding([4, 8])
-            .on_press(if let Some(task_id) = task_context_id.clone() {
-                Event::TaskChildAdd(task_id)
-            } else {
-                Event::ShowTabPicker
-            });
+            .on_press_maybe(self.task_control(
+                if let Some(task_id) = task_context_id.clone() {
+                    Event::TaskChildAdd(task_id)
+                } else {
+                    Event::ShowTabPicker
+                },
+            ));
             tabs_row = tabs_row.push(add_btn);
         }
 
@@ -40359,6 +40610,10 @@ impl App {
         row.into()
     }
 
+    fn task_control(&self, event: Event) -> Option<Event> {
+        iced_task_action_allowed(self.task_host.is_read_only(), &event).then_some(event)
+    }
+
     fn view_task_rail(&self) -> Element<'_, Event, Theme, iced::Renderer> {
         let theme = &self.theme;
         let mono = iced::Font::with_name("Menlo");
@@ -40425,7 +40680,7 @@ impl App {
             button(text("+ New task").size(11).color(theme.blue()).font(mono))
                 .style(self.ghost_button_style())
                 .padding([4, 5])
-                .on_press(Event::TaskCreateOpen),
+                .on_press_maybe(self.task_control(Event::TaskCreateOpen)),
         ]
         .align_y(iced::Alignment::Center);
         let general_color = workspace
@@ -40559,7 +40814,7 @@ impl App {
                     ..Default::default()
                 })
                 .padding([2, 6])
-                .on_press(Event::TaskArchiveAllFailed),
+                .on_press_maybe(self.task_control(Event::TaskArchiveAllFailed)),
             );
         }
         if finished_count > 0 {
@@ -40588,7 +40843,7 @@ impl App {
                     ..Default::default()
                 })
                 .padding([2, 6])
-                .on_press(Event::TaskArchiveFinished),
+                .on_press_maybe(self.task_control(Event::TaskArchiveFinished)),
             );
         }
         let mut content = Column::new()
@@ -40602,6 +40857,9 @@ impl App {
                     .color(text_muted)
                     .font(mono),
             );
+        if let Some(notice) = iced_task_notice(self.task_host.is_read_only()) {
+            content = content.push(text(notice).size(11).color(theme.warning()).font(mono));
+        }
         if !compact {
             content = content.push(filters);
         }
@@ -40796,7 +41054,7 @@ impl App {
                 let archive = button(text("Archive").size(9).color(text_muted).font(mono))
                     .style(self.ghost_button_style())
                     .padding([6, 4])
-                    .on_press(Event::TaskArchive(task.task_id.clone()));
+                    .on_press_maybe(self.task_control(Event::TaskArchive(task.task_id.clone())));
                 content = content.push(
                     row![select_row, archive]
                         .spacing(2)
@@ -40889,7 +41147,9 @@ impl App {
                             button(text("Adopt").size(9).color(theme.blue()).font(mono))
                                 .style(self.ghost_button_style())
                                 .padding([6, 4])
-                                .on_press(Event::WorktreeAdopt(entry.path.clone())),
+                                .on_press_maybe(
+                                    self.task_control(Event::WorktreeAdopt(entry.path.clone())),
+                                ),
                         );
                     }
                     let offer_force = op.is_some_and(|op| op.offer_force);
@@ -40983,13 +41243,17 @@ impl App {
         let action = button(text(action_label).size(12).font(mono))
             .style(self.primary_button_style())
             .padding([7, 14])
-            .on_press_maybe(can_add_session.then(|| Event::TaskChildAdd(task.task_id.clone())));
+            .on_press_maybe(
+                (can_add_session.then(|| Event::TaskChildAdd(task.task_id.clone())))
+                    .and_then(|event| self.task_control(event)),
+            );
         let archive = button(text("Archive").size(12).font(mono))
             .style(self.ghost_button_style())
             .padding([7, 12])
             .on_press_maybe(
-                (!task.lifecycle.is_active() && task.lifecycle != TaskLifecycle::Archived)
-                    .then(|| Event::TaskArchive(task.task_id.clone())),
+                ((!task.lifecycle.is_active() && task.lifecycle != TaskLifecycle::Archived)
+                    .then(|| Event::TaskArchive(task.task_id.clone())))
+                .and_then(|event| self.task_control(event)),
             );
         let short_commit = task.base.commit.chars().take(10).collect::<String>();
         let worktree = task
@@ -41131,7 +41395,10 @@ impl App {
                     .style(self.ghost_button_style())
                     .padding([6, 9])
                     .width(Length::Fill)
-                    .on_press_maybe(tab.task_session_id.clone().map(Event::TaskFocusSession)),
+                    .on_press_maybe(
+                        (tab.task_session_id.clone().map(Event::TaskFocusSession))
+                            .and_then(|event| self.task_control(event)),
+                    ),
                 );
             }
         }
@@ -41208,12 +41475,15 @@ impl App {
                 .style(self.ghost_button_style())
                 .padding([6, 9])
                 .width(Length::Fill)
-                .on_press_maybe((open || worktree_ready).then(|| {
-                    Event::TaskResumeConversation(
-                        task.task_id.clone(),
-                        conversation.session_id.clone(),
-                    )
-                })),
+                .on_press_maybe(
+                    ((open || worktree_ready).then(|| {
+                        Event::TaskResumeConversation(
+                            task.task_id.clone(),
+                            conversation.session_id.clone(),
+                        )
+                    }))
+                    .and_then(|event| self.task_control(event)),
+                ),
             );
         }
         if resumable_count == 0 {
@@ -41275,7 +41545,7 @@ impl App {
                 button(text("▸ Resume").size(12).font(mono))
                     .style(self.secondary_button_style())
                     .padding([7, 12])
-                    .on_press(Event::TaskResume(task.task_id.clone())),
+                    .on_press_maybe(self.task_control(Event::TaskResume(task.task_id.clone()))),
             );
         }
         if let Some(session_id) = first_open_session.clone().flatten() {
@@ -41311,14 +41581,19 @@ impl App {
                     )
                     .style(self.secondary_button_style())
                     .padding([7, 12])
-                    .on_press_maybe((!busy).then(|| Event::TaskPushBranch(task.task_id.clone()))),
+                    .on_press_maybe(
+                        ((!busy).then(|| Event::TaskPushBranch(task.task_id.clone())))
+                            .and_then(|event| self.task_control(event)),
+                    ),
                 );
                 if task.delivery.pr_url.is_none() && !busy {
                     verbs = verbs.push(
                         button(text("Open draft PR").size(12).font(mono))
                             .style(self.secondary_button_style())
                             .padding([7, 12])
-                            .on_press(Event::TaskOpenDraftPr(task.task_id.clone())),
+                            .on_press_maybe(
+                                self.task_control(Event::TaskOpenDraftPr(task.task_id.clone())),
+                            ),
                     );
                 }
             }
@@ -41329,7 +41604,7 @@ impl App {
                 button(text("■ Stop").size(12).font(mono).color(danger))
                     .style(self.ghost_button_style())
                     .padding([7, 12])
-                    .on_press(Event::TaskStop(task.task_id.clone())),
+                    .on_press_maybe(self.task_control(Event::TaskStop(task.task_id.clone()))),
             );
         }
         if task.lifecycle == TaskLifecycle::Queued {
@@ -41337,7 +41612,9 @@ impl App {
                 button(text("Cancel queue").size(12).font(mono))
                     .style(self.ghost_button_style())
                     .padding([7, 12])
-                    .on_press(Event::TaskQueueCancel(task.task_id.clone())),
+                    .on_press_maybe(
+                        self.task_control(Event::TaskQueueCancel(task.task_id.clone())),
+                    ),
             );
         }
         verbs = verbs.push(archive);
@@ -41388,7 +41665,9 @@ impl App {
                     button(text("Delete worktree…").size(11).color(danger).font(mono))
                         .style(self.ghost_button_style())
                         .padding([5, 10])
-                        .on_press(Event::TaskWorktreeDeleteOpen(task.task_id.clone())),
+                        .on_press_maybe(
+                            self.task_control(Event::TaskWorktreeDeleteOpen(task.task_id.clone()))
+                        ),
                     text("Removes the working copy from disk. The branch and task record stay.")
                         .size(10)
                         .color(text_muted),
@@ -41557,7 +41836,10 @@ impl App {
         let cancel = button(text("Cancel").size(12).font(mono))
             .style(self.ghost_button_style())
             .padding([5, 12])
-            .on_press_maybe((!form.submitting).then_some(Event::TaskCreateCancel));
+            .on_press_maybe(
+                ((!form.submitting).then_some(Event::TaskCreateCancel))
+                    .and_then(|event| self.task_control(event)),
+            );
         let create = button(
             text(if form.submitting {
                 "Checking repository…"
@@ -41569,7 +41851,10 @@ impl App {
         )
         .style(self.ghost_button_style())
         .padding([5, 12])
-        .on_press_maybe((!form.submitting).then_some(Event::TaskCreateSubmit));
+        .on_press_maybe(
+            ((!form.submitting).then_some(Event::TaskCreateSubmit))
+                .and_then(|event| self.task_control(event)),
+        );
 
         let mut body = Column::new()
             .spacing(10)
@@ -41713,7 +41998,7 @@ impl App {
         let stop = button(text("Stop and close").size(12).color(danger).font(mono))
             .style(self.ghost_button_style())
             .padding([5, 12])
-            .on_press(Event::TaskTabStopAndClose);
+            .on_press_maybe(self.task_control(Event::TaskTabStopAndClose));
         let keep = button(text("Keep open").size(12).font(mono))
             .style(self.ghost_button_style())
             .padding([5, 12])
@@ -41883,7 +42168,10 @@ impl App {
                 button(text("Keep worktree").size(12).font(mono))
                     .style(self.ghost_button_style())
                     .padding([5, 12])
-                    .on_press_maybe((!prompt.deleting).then_some(Event::TaskWorktreeDeleteCancel)),
+                    .on_press_maybe(
+                        ((!prompt.deleting).then_some(Event::TaskWorktreeDeleteCancel))
+                            .and_then(|event| self.task_control(event)),
+                    ),
             );
         if let Some(label) = confirm_label {
             let label = if prompt.deleting {
@@ -41895,7 +42183,10 @@ impl App {
                 button(text(label).size(12).color(danger).font(mono))
                     .style(self.ghost_button_style())
                     .padding([5, 12])
-                    .on_press_maybe((!prompt.deleting).then_some(Event::TaskWorktreeDeleteConfirm)),
+                    .on_press_maybe(
+                        ((!prompt.deleting).then_some(Event::TaskWorktreeDeleteConfirm))
+                            .and_then(|event| self.task_control(event)),
+                    ),
             );
         }
         body = body.push(buttons);
@@ -41991,7 +42282,7 @@ impl App {
                         button(text(continue_label).size(12).color(warning).font(mono))
                             .style(self.ghost_button_style())
                             .padding([5, 12])
-                            .on_press(Event::TaskPublishConfirm),
+                            .on_press_maybe(self.task_control(Event::TaskPublishConfirm)),
                     ),
             );
 
@@ -46778,7 +47069,9 @@ impl App {
                         button(text("Adopt as task").size(font_small).color(theme.blue()))
                             .style(self.ghost_button_style())
                             .padding([3, 8])
-                            .on_press(Event::WorktreeAdopt(worktree.path.clone())),
+                            .on_press_maybe(
+                                self.task_control(Event::WorktreeAdopt(worktree.path.clone())),
+                            ),
                     );
                 }
                 let offer_force = op.is_some_and(|op| op.offer_force);
@@ -50181,6 +50474,210 @@ mod tests {
         assert_eq!(shrank.gist.asked.as_deref(), Some("Publish the crate"));
         assert_eq!(shrank.pending, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn iced_task_access_busy_preserves_task_files_and_notice() {
+        use gitterm_core::state_lock::{StateLock, TASK_LOCK_FILE};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        let task = slot_task(ExecutorTarget::Local, TaskLifecycle::Ready);
+        store.insert(task).unwrap();
+        store
+            .record_lifecycle_signal("task-slot", TaskLifecycle::Running, None, "running")
+            .unwrap();
+        let mut queued = slot_task(ExecutorTarget::Local, TaskLifecycle::Ready);
+        queued.task_id = "queued-task".into();
+        store.insert(queued).unwrap();
+        store
+            .record_lifecycle_signal("queued-task", TaskLifecycle::Queued, None, "queued")
+            .unwrap();
+        // Queue order is the Queued lifecycle in tasks.json. The other files
+        // represent the independently persisted task-owned artifacts.
+        let protected = [
+            "tasks.json",
+            "task-briefs/session.md",
+            "plan-limits.json",
+            "merge-plans/chat.json",
+        ];
+        for name in &protected[1..] {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"unchanged fixture\n").unwrap();
+        }
+        let snapshot = || {
+            protected
+                .iter()
+                .map(|name| {
+                    let file = root.join(name);
+                    (
+                        std::fs::read(&file).unwrap(),
+                        std::fs::metadata(file).unwrap().modified().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        let _agent = StateLock::try_acquire(root, TASK_LOCK_FILE)
+            .unwrap()
+            .unwrap();
+        let _desktop = StateLock::acquire(root).unwrap();
+        let access = IcedTaskAccess::acquire(root).unwrap();
+        assert!(access.read_only());
+        assert_eq!(
+            iced_task_notice(access.read_only()),
+            Some("Tasks are run by the agent on this Mac; read-only here")
+        );
+        let host_started = std::cell::Cell::new(false);
+        assert!(access.start_host(|| host_started.set(true)).is_none());
+        assert!(!host_started.get());
+        let (store, reconciled) =
+            load_iced_task_store(path, "restart", access.read_only()).unwrap();
+        assert_eq!(reconciled, 0);
+        assert_eq!(
+            store.get("task-slot").unwrap().lifecycle,
+            TaskLifecycle::Running
+        );
+        let (commands, _receiver) = gitterm_core::task_commands::runtime::command_channel();
+        let mut view = TaskHost::read_only(
+            Some(store),
+            gitterm_core::preview::service::ServiceContext::production(root, "iced-test").unwrap(),
+            commands,
+        );
+        assert!(view.store_mut().is_none());
+        for mutation in [
+            TaskMutation::Stop {
+                task_id: "task-slot".into(),
+            },
+            TaskMutation::CancelQueue {
+                task_id: "task-slot".into(),
+            },
+        ] {
+            assert_eq!(
+                view.reduce_mutation(
+                    TaskMutationCommand {
+                        reply: None,
+                        mutation
+                    },
+                    &TaskMutationFacts::default()
+                )
+                .action
+                .unwrap_err(),
+                gitterm_core::task_host::TASKS_READ_ONLY_NOTICE
+            );
+        }
+        assert_eq!(snapshot(), before);
+        // Refresh uses the same read path, retaining no writable authority.
+        view.replace_store(Some(TaskStore::load(root.join("tasks.json")).unwrap()));
+        assert!(view.store().is_some());
+        assert!(view.store_mut().is_none());
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn iced_task_access_recognizes_legacy_worker_restore_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, _, mut tab) = final_worker_fixture(temp.path());
+        tab.task_id = None;
+        tab.task_session_id = None;
+        assert!(saved_tab_uses_task_worktree(Some(&store), &tab));
+        tab.dir = temp.path().join("nested").to_string_lossy().into_owned();
+        assert!(saved_tab_uses_task_worktree(Some(&store), &tab));
+        tab.repo_dir = Some(tab.dir.clone());
+        tab.dir = temp
+            .path()
+            .with_extension("other")
+            .to_string_lossy()
+            .into_owned();
+        assert!(saved_tab_uses_task_worktree(Some(&store), &tab));
+        tab.repo_dir = None;
+        assert!(!saved_tab_uses_task_worktree(Some(&store), &tab));
+    }
+
+    #[test]
+    fn iced_task_access_free_holds_lock_until_shutdown() {
+        use gitterm_core::state_lock::{StateLock, TASK_LOCK_FILE};
+        let temp = tempfile::tempdir().unwrap();
+        let _desktop = StateLock::acquire(temp.path()).unwrap();
+        let access = IcedTaskAccess::acquire(temp.path()).unwrap();
+        assert!(!access.read_only());
+        assert_eq!(iced_task_notice(access.read_only()), None);
+        assert_eq!(access.start_host(|| "started"), Some("started"));
+        assert!(StateLock::try_acquire(temp.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .is_none());
+        drop(access);
+        assert!(StateLock::try_acquire(temp.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn iced_task_access_free_keeps_startup_reconciliation() {
+        let temp = tempfile::tempdir().unwrap();
+        let access = IcedTaskAccess::acquire(temp.path()).unwrap();
+        let path = temp.path().join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        store
+            .insert(slot_task(ExecutorTarget::Local, TaskLifecycle::Ready))
+            .unwrap();
+        store
+            .record_lifecycle_signal("task-slot", TaskLifecycle::Running, None, "running")
+            .unwrap();
+        let (store, count) = load_iced_task_store(path, "restart", access.read_only()).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            store.get("task-slot").unwrap().lifecycle,
+            TaskLifecycle::Interrupted
+        );
+    }
+
+    #[test]
+    fn iced_task_access_guards_mutations_and_allows_browsing() {
+        let actions = [
+            Event::TaskCreateOpen,
+            Event::TaskCreateSubmit,
+            Event::TaskChildAdd("t".into()),
+            Event::TaskChildLaunchPreset("t".into(), 0),
+            Event::TaskChildLaunchTerminal("t".into()),
+            Event::TaskStop("t".into()),
+            Event::TaskResume("t".into()),
+            Event::TaskTabStopAndClose,
+            Event::TaskQueueCancel("t".into()),
+            Event::TaskArchive("t".into()),
+            Event::TaskArchiveAllFailed,
+            Event::TaskArchiveFinished,
+            Event::TaskPushBranch("t".into()),
+            Event::TaskOpenDraftPr("t".into()),
+            Event::TaskWorktreeDeleteOpen("t".into()),
+            Event::TaskWorktreeDeleteConfirm,
+            Event::DelegationSendRequested(1, "d".into(), vec![]),
+            Event::DelegationRerunRequested(1, "d".into()),
+            Event::DelegationDismissRequested(1, "d".into()),
+            Event::DelegationOpenWorkerRequested(1, "d".into()),
+            Event::AgentWebviewIpc(AgentIpcMessage::ConsultRequest {
+                tab_id: 1,
+                request: Err("fixture".into()),
+            }),
+            Event::AgentWebviewIpc(AgentIpcMessage::DelegationDismiss {
+                tab_id: 1,
+                delegation_id: "d".into(),
+            }),
+        ];
+        for event in actions {
+            assert!(!iced_task_action_allowed(true, &event), "{event:?}");
+            assert!(iced_task_action_allowed(false, &event), "{event:?}");
+        }
+        for event in [
+            Event::TaskSelected("t".into()),
+            Event::TaskOverview,
+            Event::TaskReviewChanges("t".into()),
+            Event::TaskContextBack,
+        ] {
+            assert!(iced_task_action_allowed(true, &event), "{event:?}");
+        }
     }
 
     fn slot_task(executor: ExecutorTarget, lifecycle: TaskLifecycle) -> TaskRecord {

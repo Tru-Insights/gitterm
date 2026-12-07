@@ -1449,3 +1449,57 @@ fn task_host_agent_manual_save_failure_preserves_held_intent_and_recipient_is_im
         .is_err());
     assert_eq!(host.pending_agent_deliveries(), [delivery]);
 }
+
+#[test]
+fn iced_task_access_read_only_projection_refuses_task_ingress() {
+    let dir = tempfile::tempdir().unwrap();
+    let (commands, _receiver) = command_channel();
+    let mut host = TaskHost::read_only(None, production(&dir), commands);
+    let target = crate::session::Target {
+        tab_id: 1,
+        session_uid: "chat".into(),
+        task_id: None,
+        task_session_id: None,
+    };
+    let facts = crate::task_commands::TaskMutationFacts {
+        sessions: vec![crate::session::State {
+            target: target.clone(),
+            control: crate::session::TurnControl::Terminal,
+            task_live: false,
+            last_tab: false,
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        host.reduce_mutation(
+            crate::task_commands::TaskMutationCommand {
+                reply: None,
+                mutation: crate::task_commands::TaskMutation::CloseSession {
+                    target,
+                    confirmed: false
+                },
+            },
+            &facts
+        )
+        .action,
+        Ok(crate::task_commands::TaskMutationAction::Session(
+            crate::session::Effect::Close(_)
+        ))
+    ));
+    for operation in [
+        Op::Create(req(
+            json!({"title": "t", "objective": "o", "repository_path": "/repo"}),
+        )),
+        Op::LaunchSession(req(json!({"task_id": "t"}))),
+        Op::UpdateHandoff(req(json!({"task_id": "t", "summary": "s"}))),
+        Op::MergePlanSet(req(json!({"entries": []}))),
+        Op::RequestReview(req(json!({"target": "uncommitted"}))),
+        Op::RequestConsult(req(json!({"brief": "b"}))),
+        Op::DelegateTask(req(json!({"title": "t", "objective": "o"}))),
+    ] {
+        let (effect, pending) = dispatch(&host, operation, Some("caller"));
+        assert!(effect.is_none());
+        assert_eq!(wait(pending), Err(TASKS_READ_ONLY_NOTICE.into()));
+    }
+    assert!(!dir.path().join("tasks.json").exists());
+}
