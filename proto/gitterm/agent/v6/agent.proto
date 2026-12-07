@@ -557,6 +557,10 @@ message PaneChat {
   repeated string repos = 7;
   bool remote = 8;
   PaneChatTarget target = 9;
+  // The pane's label as the task tools list it (folder name once read, else
+  // title) and whether the app shows it as the active pane.
+  string label = 10;
+  bool active = 11;
 }
 // Runtime incarnation and task bindings; absent facts confer no authority.
 message PaneChatTarget {

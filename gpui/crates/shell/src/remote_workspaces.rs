@@ -1289,7 +1289,9 @@ mod tests {
         let disk: WorkspacesFile =
             serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
         assert_eq!(disk.workspaces.len(), 1);
-        shell.update_in(cx, |s, w, cx| s.open_host_workspace("mini", "Garden", w, cx));
+        shell.update_in(cx, |s, w, cx| {
+            s.open_host_workspace("mini", "Garden", w, cx)
+        });
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| {
                 !s.owner.read(cx).workspace_save_pending && s.workspaces.len() == 2

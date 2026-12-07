@@ -103,10 +103,7 @@ impl AgentTaskHost {
             .map_err(|e| e.to_string())?;
         let token = services.task_mcp().token().to_owned();
         let (commands, mut input) = command_channel();
-        let callers = Arc::new(AgentCallerFacts {
-            local: Arc::downgrade(local),
-            root: root.into(),
-        });
+        let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
         let mut exits = terminals.take_exit_events()?;
         let executor = Arc::new(tokio::sync::Mutex::new(Executor::new(
@@ -459,6 +456,11 @@ pub struct AgentCallerFacts {
     local: Weak<LocalHost>,
     root: PathBuf,
 }
+impl AgentCallerFacts {
+    pub(super) fn new(local: Weak<LocalHost>, root: PathBuf) -> Self {
+        Self { local, root }
+    }
+}
 fn identity_hash(value: impl Hash) -> u64 {
     let mut hash = DefaultHasher::new();
     value.hash(&mut hash);
@@ -559,6 +561,26 @@ impl CallerFacts for AgentCallerFacts {
                 repos: pane.repos.into_iter().map(PathBuf::from).collect(),
             },
         })
+    }
+    /// Task-session panes the app reports. Agent chats have no window and
+    /// workers are not panes, so with no app linked this is empty.
+    fn open_sessions(&self) -> Vec<gitterm_core::task_host::OpenSession> {
+        let Some(local) = self.local.upgrade() else {
+            return Vec::new();
+        };
+        local
+            .pane_chats()
+            .into_iter()
+            .filter_map(|pane| {
+                let task_session_id = pane.target.as_ref()?.task_session_id.clone()?;
+                Some(gitterm_core::task_host::OpenSession {
+                    session_id: Some(task_session_id),
+                    label: pane.label,
+                    workspace: pane.workspace,
+                    is_active: pane.active,
+                })
+            })
+            .collect()
     }
     fn chat_sessions(&self) -> Vec<session::State> {
         let Some(local) = self.local.upgrade() else {

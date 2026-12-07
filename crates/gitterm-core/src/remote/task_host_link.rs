@@ -49,6 +49,10 @@ pub struct PaneChat {
     pub remote: bool,
     pub target: Option<crate::session::Target>,
     pub workspace_uid: u64,
+    /// Task-tool label (folder name once read, else title).
+    pub label: String,
+    /// The app shows this pane as active.
+    pub active: bool,
 }
 /// Full replacement snapshot of app-owned panes, sent only after Ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +91,8 @@ impl From<PaneChats> for wire::PaneChats {
                         task_id: target.task_id,
                         task_session_id: target.task_session_id,
                     }),
+                    label: chat.label,
+                    active: chat.active,
                 })
                 .collect(),
         }
@@ -322,6 +328,8 @@ mod tests {
                     task_session_id: Some("session".into()),
                 }),
                 workspace_uid: 23,
+                label: "repo-folder".into(),
+                active: true,
             }],
         ] {
             let wire = encode(Command::PaneChats(PaneChats {

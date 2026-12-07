@@ -414,3 +414,42 @@ async fn pane_delivery_held_without_app_retries_same_id_and_persists_receipt() {
     assert_eq!(log[0]["status"], "delivered");
     service.tasks.as_ref().unwrap().shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn open_sessions_list_task_panes_with_app_label_and_active() {
+    use gitterm_core::task_host::exec::CallerFacts;
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let service = service(root.path(), agent.path(), true);
+    let host = &service.local.as_ref().unwrap().0;
+    let facts = super::super::task_host::AgentCallerFacts::new(
+        std::sync::Arc::downgrade(host),
+        root.path().into(),
+    );
+    assert!(facts.open_sessions().is_empty());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let _guard = host.register(hello(), tx).unwrap();
+    host.snapshot();
+    host.ready().unwrap();
+    let mut task_pane = pane(root.path());
+    task_pane.label = "repo-folder".into();
+    task_pane.active = true;
+    task_pane.target.as_mut().unwrap().task_id = Some("task".into());
+    task_pane.target.as_mut().unwrap().task_session_id = Some("task-session".into());
+    let mut chat_pane = pane(root.path());
+    chat_pane.session_uid = "10000000-0000-4000-8000-000000000002".into();
+    chat_pane.label = "plain chat".into();
+    host.set_pane_chats(PaneChats {
+        chats: vec![task_pane, chat_pane],
+    })
+    .unwrap();
+    assert_eq!(
+        facts.open_sessions(),
+        vec![gitterm_core::task_host::OpenSession {
+            session_id: Some("task-session".into()),
+            label: "repo-folder".into(),
+            workspace: "fixture".into(),
+            is_active: true,
+        }]
+    );
+}
