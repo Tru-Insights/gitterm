@@ -1773,7 +1773,7 @@ fn tru274_work_list_includes_task_from_non_primary_repo() {
 }
 
 #[test]
-fn tru274_local_work_omits_tasks_and_workers_but_keeps_attention_and_roster() {
+fn tru274_local_work_omits_tasks_and_workers_but_keeps_roster() {
     let fixture = IcedFixture::new();
     let before = tree_snapshot(fixture.root.path());
     let roster = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
@@ -1789,7 +1789,14 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_attention_and_roster() {
     let state = Rc::new(RefCell::new(State::default()));
     data.apply(&mut state.borrow_mut());
     let mut sidebar = WorkSidebar::new(data.facts, state);
+    let mut unread = data.tasks[0].clone();
+    unread.task_id = "task-unread".into();
+    unread.title = "Unread fixture task".into();
+    unread.lifecycle = gitterm_core::tasks::TaskLifecycle::Completed;
+    unread.attention.reason = Some(gitterm_core::tasks::TaskAttentionReason::CompletedUnread);
+    unread.attention.unread = true;
     sidebar.tasks = data.tasks;
+    sidebar.tasks.push(unread);
     let rows = sidebar.rows();
     assert!(
         !rows
@@ -1797,12 +1804,9 @@ fn tru274_local_work_omits_tasks_and_workers_but_keeps_attention_and_roster() {
             .any(|r| r.heading && matches!(r.label.as_str(), "Tasks" | "Workers"))
     );
     assert!(!rows.iter().any(|r| r.label == "Implement fixture"));
-    assert!(rows.iter().any(|r| r.heading && r.label == "Needs you"));
-    assert!(rows.iter().any(|r| r.label.contains("Fixture task")
-        && r.action
-            == Some(Action::Emit(WorkSidebarOutcome::OpenTask {
-                task: "task-1".into()
-            }))));
+    assert!(!rows.iter().any(|r| r.label == "Needs you"));
+    assert!(!rows.iter().any(|r| r.label.contains("Fixture task")));
+    assert!(!rows.iter().any(|r| r.label.contains("Unread fixture task")));
     let after = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
     assert_eq!(
         crate::chat::RosterProjection::new(&after.tasks, &after.workers, |_| {
@@ -1862,7 +1866,7 @@ fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mt
             .filter(|r| r.heading)
             .map(|r| r.label.as_str())
             .collect::<Vec<_>>(),
-        ["Work fixture", "Repos", "Chats", "Documents", "Needs you"]
+        ["Work fixture", "Repos", "Chats", "Documents"]
     );
     assert!(!sidebar.rows().iter().any(|r| r.label == "Work note"));
     sidebar.open.insert(Fold::Documents);
