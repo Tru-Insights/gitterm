@@ -1,5 +1,6 @@
 //! Narrow remote projection of the host's on-disk worker snapshot.
 use super::*;
+use gitterm_core::chat::tool_input::resolve_for_match;
 use gitterm_core::remote::protocol::v6::WorkerSummary;
 use gitterm_core::tasks::{
     DelegationChild, DelegationStatus, TaskLifecycle, TaskRecord, TaskStore,
@@ -38,14 +39,18 @@ impl GitTermAgentService {
                 && matches!(&t.workspace.location, WorkspaceLocationIdentity::Local { directory } if directory == Path::new(&workspace.dir))
         }).collect();
         let mut rows: Vec<_> = tasks.iter().map(|task| task_summary(task)).collect();
-        for delegation in store
-            .delegations()
-            .iter()
-            .filter(|d| d.parent.workspace == name)
-        {
+        let roots: Vec<_> = std::iter::once(&workspace.dir)
+            .chain(workspace.repos.iter())
+            .filter_map(|root| provenance_path(Path::new(root)))
+            .collect();
+        for delegation in store.delegations().iter().filter(|d| {
+            d.parent.workspace == name
+                && provenance_path(&d.parent.cwd)
+                    .is_some_and(|cwd| roots.iter().any(|root| cwd.starts_with(root)))
+        }) {
             let task = match &delegation.child {
                 DelegationChild::TaskSession { task_id, .. } => {
-                    tasks.iter().find(|t| t.task_id == *task_id).copied()
+                    store.tasks().iter().find(|t| t.task_id == *task_id)
                 }
                 _ => None,
             };
@@ -55,35 +60,41 @@ impl GitTermAgentService {
                 state: delegation.status.label().into(),
                 ..Default::default()
             });
-            row.delegation_id = safe_text(&delegation.delegation_id, usize::MAX);
+            row.delegation_id = safe_text(&delegation.delegation_id);
             row.delegation_kind = delegation.kind.label().into();
             row.delegation_status = delegation.status.label().into();
             row.needs_input |= delegation.status == DelegationStatus::Blocked;
             row.attention |= row.needs_input;
-            row.updated_at = safe_text(&delegation.updated_at, usize::MAX);
-            let handoff = task
-                .and_then(|t| t.handoff.as_ref())
-                .into_iter()
-                .chain(delegation.result.as_ref().and_then(|r| r.handoff.as_ref()))
-                .max_by_key(|h| chrono::DateTime::parse_from_rfc3339(&h.updated_at).ok());
-            if let Some(handoff) = handoff {
-                row.handoff_summary = safe_text(&handoff.summary, 300);
-            }
+            row.updated_at = safe_text(&delegation.updated_at);
             rows.push(row);
         }
         Ok(rows)
     }
 }
 
+fn provenance_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    std::fs::canonicalize(path).ok().or_else(|| {
+        // Removed work directories still have provenance. Reject unresolved `..`
+        // rather than folding it before a symlink and admitting an outside path.
+        (!path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir))
+        .then(|| resolve_for_match(path))
+    })
+}
+
 fn task_summary(task: &TaskRecord) -> WorkerSummary {
     use gitterm_core::tasks::TaskAttentionReason;
     WorkerSummary {
-        task_id: safe_text(&task.task_id, usize::MAX),
-        title: safe_text(&task.title, usize::MAX),
+        task_id: safe_text(&task.task_id),
+        title: safe_text(&task.title),
         issue_key: task
             .issue
             .as_ref()
-            .map(|i| safe_text(&i.key, usize::MAX))
+            .map(|i| safe_text(&i.key))
             .unwrap_or_default(),
         state: match task.lifecycle {
             TaskLifecycle::Draft => "draft",
@@ -102,23 +113,27 @@ fn task_summary(task: &TaskRecord) -> WorkerSummary {
         attention: task.attention.reason.is_some() || task.attention.unread,
         needs_input: task.lifecycle == TaskLifecycle::WaitingForInput
             || task.attention.reason == Some(TaskAttentionReason::RequiresInput),
-        branch: safe_text(&task.branch, usize::MAX),
-        handoff_summary: task
-            .handoff
-            .as_ref()
-            .map(|h| safe_text(&h.summary, 300))
-            .unwrap_or_default(),
-        updated_at: safe_text(&task.updated_at, usize::MAX),
+        branch: safe_text(&task.branch),
+        updated_at: safe_text(&task.updated_at),
         ..Default::default()
     }
 }
 
-// Summaries can mention absolute paths in prose. Redact path-bearing words
-// rather than exporting host filesystem locations through a display field.
-fn safe_text(text: &str, limit: usize) -> String {
-    let redacted = text
-        .split_whitespace()
+// Display fields can mention paths in prose; none may export host locations.
+fn safe_text(text: &str) -> String {
+    text.split_whitespace()
         .map(|word| {
+            // Split prose delimiters before checking home and UNC prefixes.
+            let private_path = word
+                .split(['=', ':'])
+                .map(|part| {
+                    part.trim_matches(|c: char| {
+                        !c.is_alphanumeric() && !matches!(c, '~' | '/' | '\\')
+                    })
+                })
+                .any(|part| {
+                    part.starts_with("\\\\") || (part.starts_with('~') && part.contains('/'))
+                });
             let absolute = word.match_indices('/').any(|(at, _)| {
                 at == 0
                     || !word[..at]
@@ -128,7 +143,7 @@ fn safe_text(text: &str, limit: usize) -> String {
             });
             if absolute
                 || word.contains(":\\")
-                || word.starts_with("\\\\")
+                || private_path
                 || word.contains("../")
                 || word.contains("..\\")
             {
@@ -138,13 +153,7 @@ fn safe_text(text: &str, limit: usize) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = redacted.chars();
-    let mut result: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        result.push('…');
-    }
-    result
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -274,12 +283,9 @@ mod tests {
             "../../private/file",
             "~/private/file",
         ] {
-            assert_eq!(
-                safe_text(&format!("See {path} next"), 300),
-                "See [path] next"
-            );
+            assert_eq!(safe_text(&format!("See {path} next")), "See [path] next");
         }
-        assert_eq!(safe_text("task/orchard", usize::MAX), "task/orchard");
+        assert_eq!(safe_text("task/orchard"), "task/orchard");
     }
 
     #[test]
@@ -307,8 +313,6 @@ mod tests {
         assert_eq!(rows[0].state, "draft");
         assert!(rows[0].attention && rows[0].needs_input);
         assert_eq!(rows[0].branch, "task/orchard");
-        assert!(rows[0].handoff_summary.ends_with('…'));
-        assert_eq!(rows[0].handoff_summary.chars().count(), 301);
         assert_eq!(rows[1].delegation_kind, "implement");
         assert_eq!(rows[1].delegation_status, "requested");
         assert_eq!(rows[2].title, "consult");
@@ -337,18 +341,21 @@ mod tests {
     }
 
     #[test]
-    fn worker_summaries_use_latest_handoff_for_delegation() {
+    fn worker_summaries_never_export_task_or_delegation_handoff_text() {
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         let mut document = document();
-        let mut older = document.tasks[0].handoff.clone().unwrap();
-        older.summary = "Older delegation result".into();
-        older.updated_at = "2025-01-01T00:00:00Z".into();
-        document.delegations[0].status = DelegationStatus::Completed;
-        document.delegations[0].result = Some(DelegationResult {
-            handoff: Some(older),
-            ..Default::default()
-        });
+        document.tasks[0].handoff.as_mut().unwrap().summary =
+            "FIXTURE_TASK_CREDENTIAL objective-from-screen".into();
+        for delegation in &mut document.delegations {
+            delegation.status = DelegationStatus::Completed;
+            let mut handoff = document.tasks[0].handoff.clone().unwrap();
+            handoff.summary = "FIXTURE_DELEGATION_CREDENTIAL objective-from-screen".into();
+            delegation.result = Some(DelegationResult {
+                handoff: Some(handoff),
+                ..Default::default()
+            });
+        }
         std::fs::write(
             root.path().join("tasks.json"),
             serde_json::to_vec(&document).unwrap(),
@@ -357,7 +364,168 @@ mod tests {
         let service = GitTermAgentService::new("fixture".into())
             .with_workspace_config_root(root.path().into());
         let rows = service.worker_summaries("Orchard").unwrap();
-        assert_eq!(rows[1].handoff_summary, rows[0].handoff_summary);
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let wire = row.encode_to_vec();
+            let wire = String::from_utf8_lossy(&wire);
+            assert!(!wire.contains("CREDENTIAL"));
+            assert!(!wire.contains("objective-from-screen"));
+        }
+    }
+
+    #[test]
+    fn worker_summaries_reject_reused_workspace_name_with_wrong_parent_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        workspace(root.path(), true, false);
+        let mut document = document();
+        let prototype = document.delegations[0].clone();
+        document.delegations.clear();
+        for (id, parent_workspace, cwd) in [
+            ("nested", "Orchard", "/host/orchard/nested"),
+            ("repo", "Orchard", "/host/repo/src"),
+            ("old", "Orchard", "/host/old-orchard"),
+            ("prefix", "Orchard", "/host/orchard-other"),
+            ("escape", "Orchard", "/host/orchard/../elsewhere"),
+            ("relative", "Orchard", "relative/path"),
+            ("wrong-name", "Other", "/host/orchard"),
+        ] {
+            let mut delegation = prototype.clone();
+            delegation.delegation_id = id.into();
+            delegation.parent.workspace = parent_workspace.into();
+            delegation.parent.cwd = cwd.into();
+            document.delegations.push(delegation);
+        }
+        let path = root.path().join("workspaces.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["workspaces"][0]["repos"] = json!(["/host/repo"]);
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(
+            root.path().join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        let rows = service.worker_summaries("Orchard").unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| !r.delegation_id.is_empty())
+                .map(|r| r.delegation_id.as_str())
+                .collect::<Vec<_>>(),
+            ["nested", "repo"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_summaries_reject_symlink_parent_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace_dir = root.path().join("workspace");
+        let outside = root.path().join("outside/nested");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace_dir.join("link")).unwrap();
+        workspace(root.path(), true, false);
+        let path = root.path().join("workspaces.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["workspaces"][0]["dir"] = json!(workspace_dir);
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut document = document();
+        document.tasks.clear();
+        let prototype = document.delegations[2].clone();
+        document.delegations.clear();
+        for (index, cwd) in [
+            workspace_dir.clone(),
+            workspace_dir.join("link"),
+            workspace_dir.join("link/.."),
+            workspace_dir.join("link/../removed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut delegation = prototype.clone();
+            delegation.delegation_id = index.to_string();
+            delegation.parent.cwd = cwd;
+            document.delegations.push(delegation);
+        }
+        std::fs::write(
+            root.path().join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        let rows = service.worker_summaries("Orchard").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].delegation_id, "0");
+    }
+
+    #[test]
+    fn worker_summaries_resolve_admitted_child_from_full_store_only() {
+        let root = tempfile::tempdir().unwrap();
+        workspace(root.path(), true, false);
+        let mut document = document();
+        document.tasks[0].workspace.name = "repo-basename".into();
+        document.tasks[0].workspace.location = WorkspaceLocationIdentity::Local {
+            directory: "/host/repo".into(),
+        };
+        document.delegations[1].parent.workspace = "Orchard".into();
+        document.delegations[1].parent.cwd = "/host/old-orchard".into();
+        std::fs::write(
+            root.path().join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        let rows = service.worker_summaries("Orchard").unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.delegation_id != "other-delegation")
+                .count(),
+            2
+        );
+        let row = rows
+            .iter()
+            .find(|r| r.delegation_kind == "implement" && r.delegation_id != "other-delegation")
+            .unwrap();
+        assert_eq!(row.task_id, "orchard-task");
+        assert_eq!(row.title, "Fix orchard");
+        assert_eq!(row.issue_key, "TRU-150");
+        assert_eq!(row.branch, "task/orchard");
+        assert!(row.attention && row.needs_input);
+        assert_eq!(
+            rows.len(),
+            2,
+            "full-store lookup must not admit other delegations or tasks"
+        );
+    }
+
+    #[test]
+    fn worker_summaries_redact_qualified_homes_and_wrapped_unc_titles() {
+        for path in [
+            "~otheruser/private/file",
+            "~other.user/private/file",
+            r"\\server\share\file",
+        ] {
+            for (open, close) in [
+                ("", ""),
+                ("`", "`"),
+                ("'", "'"),
+                ("\"", "\""),
+                ("(", "),"),
+                ("[", "];"),
+                ("root=", "!"),
+                ("...", "."),
+                ("“", "”),"),
+            ] {
+                let mut task = task();
+                task.title = format!("Check {open}{path}{close} next");
+                assert_eq!(task_summary(&task).title, "Check [path] next");
+            }
+        }
     }
 
     #[test]

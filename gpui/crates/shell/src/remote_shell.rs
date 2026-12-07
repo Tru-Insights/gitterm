@@ -251,6 +251,7 @@ impl Shell {
                 vec![]
             }
         };
+        self.sync_mirror_workers(cx);
         cx.notify();
         self.remote.remotes.clone()
     }

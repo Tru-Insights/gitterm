@@ -14,6 +14,13 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn worker_summary_discards_reserved_handoff_field_from_older_peer() {
+        let legacy = b"\x42\x17FIXTURE_HANDOFF_SECRET!";
+        let row = WorkerSummary::decode(legacy.as_slice()).unwrap();
+        assert!(row.encode_to_vec().is_empty());
+    }
+
+    #[test]
     fn worker_summary_wire_roundtrip() {
         let request = ListWorkerSummariesRequest {
             workspace: "Orchard".into(),
@@ -31,7 +38,6 @@ mod tests {
                 attention: true,
                 needs_input: true,
                 branch: "task/orchard".into(),
-                handoff_summary: "Waiting for a decision".into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
                 delegation_id: "delegation".into(),
                 delegation_kind: "implement".into(),

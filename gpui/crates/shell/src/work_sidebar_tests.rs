@@ -4720,7 +4720,6 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
                 issue_key: "TRU-150".into(),
                 state: "running".into(),
                 branch: "task/orchard".into(),
-                handoff_summary: "Checks running".into(),
                 ..Default::default()
             }])
         }
@@ -4872,5 +4871,49 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
         std::thread::sleep(Duration::from_millis(10));
     }
     shell.read_with(cx, |s, cx| check(s, cx, true));
+    // Keeping the same ID/name must not carry the old host's rows across
+    // an endpoint or credential identity change, before another poll settles.
+    shell.update(cx, |s, cx| {
+        let original = s
+            .remote
+            .remotes
+            .iter()
+            .find(|r| r.id == "orchard-mac")
+            .unwrap()
+            .clone();
+        s.remote.connections.insert(
+            original.id.clone(),
+            crate::remote_shell::Connection::Connected {
+                capabilities: vec!["workspaces".into(), "worker_summaries".into()],
+            },
+        );
+        s.remote.mirrors.catalogs.remove(&original.id);
+        for change_auth in [false, true] {
+            let mut remote = original.clone();
+            if change_auth {
+                remote.auth = gitterm_core::remote::config::RemoteAgentAuthConfig::Token {
+                    token_ref: "different-fixture".into(),
+                };
+            } else {
+                remote.endpoint = "http://other.example.invalid:7777".into();
+            }
+            std::fs::write(
+                state.join("remote-agents.json"),
+                serde_json::json!({"remote_agents":[remote]}).to_string(),
+            )
+            .unwrap();
+            s.reload_remotes(cx);
+            let snapshot = s.work_sidebars[&mirror_id]
+                .read(cx)
+                .mirror_workers
+                .as_ref()
+                .unwrap();
+            assert!(
+                snapshot.rows.is_empty(),
+                "exported previous remote identity's workers"
+            );
+            assert!(!snapshot.offline);
+        }
+    });
     store.drain().wait().unwrap();
 }

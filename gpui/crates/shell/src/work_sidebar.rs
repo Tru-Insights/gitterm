@@ -1607,13 +1607,9 @@ impl WorkSidebar {
                     row.badges.push(worker.delegation_status.clone());
                 }
                 row.details.extend(
-                    [
-                        worker.branch.clone(),
-                        worker.handoff_summary.clone(),
-                        worker.updated_at.clone(),
-                    ]
-                    .into_iter()
-                    .filter(|s| !s.is_empty()),
+                    [worker.branch.clone(), worker.updated_at.clone()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty()),
                 );
                 rows.push(row);
             }

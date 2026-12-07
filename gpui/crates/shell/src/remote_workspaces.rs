@@ -22,12 +22,22 @@ pub(crate) const MIRROR: &str = "agent_workspace";
 pub(crate) const DETACH: &str = "remote_chat_tabs";
 const SUPPRESSED: &str = "suppressed_agent_chats";
 
+// A saved remote ID can be reused for a different host or credential identity.
+type WorkerKey = (String, String, String);
+fn worker_key(remote: &RemoteAgentConfig, workspace: &str) -> WorkerKey {
+    (
+        remote.id.clone(),
+        workspace.to_owned(),
+        serde_json::json!([remote.endpoint, remote.auth]).to_string(),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub catalogs: HashMap<String, Result<Vec<AgentWorkspace>, String>>,
     pending: HashSet<String>,
-    workers: HashMap<(String, String), Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
-    worker_errors: HashSet<(String, String)>,
+    workers: HashMap<WorkerKey, Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
+    worker_errors: HashSet<WorkerKey>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl State {
@@ -577,7 +587,7 @@ impl Shell {
                         match result {
                             Ok((catalog, updates, workers)) => {
                                 for (name, result) in workers {
-                                    let key = (remote.id.clone(), name);
+                                    let key = worker_key(&remote, &name);
                                     match result {
                                         Ok(rows) => {
                                             s.remote.mirrors.worker_errors.remove(&key);
@@ -648,14 +658,13 @@ impl Shell {
     pub(crate) fn sync_mirror_workers(&self, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
             let projection = self.owner.read(cx).iced_workspace(*id).and_then(|w| {
-                let key = (remote_id(w)?.to_owned(), name(w)?.to_owned());
-                let machine = self
+                let remote = self
                     .remote
                     .remotes
                     .iter()
-                    .find(|r| r.id == key.0)?
-                    .name
-                    .clone();
+                    .find(|r| Some(r.id.as_str()) == remote_id(w))?;
+                let key = worker_key(remote, name(w)?);
+                let machine = remote.name.clone();
                 let offline = !matches!(
                     self.remote.connections.get(&key.0),
                     Some(crate::remote_shell::Connection::Connected { .. })

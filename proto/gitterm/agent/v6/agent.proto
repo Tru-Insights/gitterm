@@ -600,7 +600,8 @@ message WorkerSummary {
   bool attention = 5;
   bool needs_input = 6;
   string branch = 7;
-  string handoff_summary = 8;
+  reserved 8;
+  reserved "handoff_summary";
   string updated_at = 9;
   string delegation_id = 10;
   string delegation_kind = 11;
