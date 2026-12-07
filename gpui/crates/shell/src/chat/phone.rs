@@ -641,6 +641,28 @@ mod tests {
                 ),
                 Ok(())
             );
+            wait(visual, || {
+                pane.read_with(visual, |pane, _| {
+                    pane.conversation_events()
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::Other(value) if value["type"] == "user_prompt" && value["id"] == id))
+                })
+            });
+            let full_rebuild: Vec<_> = pane.read_with(visual, |pane, _| {
+                pane.conversation_events()
+                    .iter()
+                    .filter_map(AgentEvent::webview_payload)
+                    .collect()
+            });
+            let published = host.history(chat.chat_id()).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&published).unwrap(),
+                serde_json::to_vec(&full_rebuild).unwrap()
+            );
+            assert_eq!(
+                host.list_chats().unwrap().0[0]["title"],
+                "phone composer prompt"
+            );
             wait(visual, || chat.awaits_answer("permit"));
             let sent = trace(&root);
             assert!(

@@ -352,6 +352,7 @@ impl NativeHost {
                 chat.title = title.clone();
             }
             let (from, suffix) = history;
+            debug_assert!(from <= chat.history.len());
             chat.history.truncate(from);
             chat.history
                 .extend(suffix.iter().map(AgentEvent::webview_payload));
@@ -982,7 +983,7 @@ mod tests {
         ] {
             state.reduce(Intent::Record {
                 event,
-                now_ms: None,
+                now_ms: Some(1234),
             });
             publish_state(&host, &mut cursor, &state, false);
             assert_full_history(&host, &state);
