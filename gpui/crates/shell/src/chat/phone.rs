@@ -1,6 +1,6 @@
 //! Native chat phone ingress shares ChatPane::dispatch with the composer and cards.
 use super::*;
-use crate::phone_host::{NativeHost, PhoneAccess};
+use crate::phone_host::{HistoryCursor, NativeHost, PhoneAccess};
 use gitterm_core::{
     chat::types::{AgentBackend, HarnessCommand, RuntimeDecision},
     remote::phone::claude_chats::Chat,
@@ -11,6 +11,9 @@ pub(super) struct Binding {
     chat: Arc<Chat>,
     source: RuntimeStamp,
     cursor: usize,
+    history_cursor: HistoryCursor,
+    history_load: gitterm_core::chat::types::HistoryLoad,
+    title: Option<String>,
     answers: HashMap<String, (gitterm_core::chat::state::RequestIdentity, AttemptId)>,
 }
 impl Drop for Binding {
@@ -66,6 +69,9 @@ impl ChatPane {
                 chat,
                 source: source.clone(),
                 cursor: 0,
+                history_cursor: HistoryCursor::default(),
+                history_load: self.controller.adapter.state().history,
+                title: None,
                 answers: HashMap::new(),
             });
             cx.spawn(async move |pane, cx| {
@@ -127,6 +133,7 @@ impl ChatPane {
                 .set_chat_workspace(binding.chat.chat_id(), workspace.0);
         }
         let conversation = &self.controller.adapter.state().conversation;
+        let previous_len = binding.cursor;
         if binding.cursor > conversation.len() {
             binding.cursor = 0;
         }
@@ -150,12 +157,6 @@ impl ChatPane {
             }
         }
         binding.cursor = conversation.len();
-        let title = conversation.iter().find_map(|event| match event {
-            AgentEvent::Other(v) if v["type"] == "user_prompt" => {
-                v["text"].as_str().map(|s| s.chars().take(100).collect())
-            }
-            _ => None,
-        });
         binding.answers.retain(|_, (identity, id)| {
             self.controller
                 .adapter
@@ -207,10 +208,32 @@ impl ChatPane {
                 events.push(event.clone());
             }
         }
-        binding.host.publish(
+        let state = self.controller.adapter.state();
+        // Loaded history prepends without incrementing the record revision.
+        let history_replaced = reset
+            || (binding.history_load != state.history
+                && state.history == gitterm_core::chat::types::HistoryLoad::Loaded
+                && conversation.len() != previous_len);
+        binding.history_load = state.history;
+        let from =
+            binding
+                .history_cursor
+                .changed_from(conversation, state.revision, history_replaced);
+        if from == 0 {
+            binding.title = None;
+        }
+        if binding.title.is_none() {
+            binding.title = conversation[from..].iter().find_map(|event| match event {
+                AgentEvent::Other(v) if v["type"] == "user_prompt" => {
+                    v["text"].as_str().map(|s| s.chars().take(100).collect())
+                }
+                _ => None,
+            });
+        }
+        binding.host.publish_suffix(
             binding.chat.chat_id(),
-            title,
-            conversation,
+            &binding.title,
+            (from, &conversation[from..]),
             requests,
             &events,
             reset,
