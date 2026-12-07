@@ -221,6 +221,16 @@ pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, S
         session_commands: Default::default(),
     })
 }
+/// P1 bundles the bridge beside the desktop executable. Development installs
+/// use the per-user binary, never an arbitrary executable from PATH.
+pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    exe.parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .map(|dir| dir.join("gitterm-v6-agent"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| home.join(".local/bin/gitterm-v6-agent"))
+}
+
 pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     Ok(crate::chat::remote::Binding {
@@ -453,6 +463,24 @@ pub(crate) fn new_binding(
 
 #[cfg(test)]
 mod link_boundary_tests {
+    #[test]
+    fn attach_binary_prefers_bundle_then_user_install_without_path_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let macos = root.path().join("GitTerm.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("GitTerm");
+        let fallback = home.join(".local/bin/gitterm-v6-agent");
+        assert_eq!(super::attach_binary(&exe, &home), fallback);
+        let bundled = macos.join("gitterm-v6-agent");
+        std::fs::write(&bundled, "fixture").unwrap();
+        assert_eq!(super::attach_binary(&exe, &home), bundled);
+        let dev = root.path().join("debug");
+        std::fs::create_dir(&dev).unwrap();
+        std::fs::write(dev.join("gitterm-v6-agent"), "fixture").unwrap();
+        assert_eq!(super::attach_binary(&dev.join("desktop"), &home), fallback);
+    }
+
     use super::*;
     #[test]
     fn tru150_agent_token_only_targets_the_local_listener() {

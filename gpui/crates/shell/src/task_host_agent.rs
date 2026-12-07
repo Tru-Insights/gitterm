@@ -55,6 +55,17 @@ impl AgentHost {
                 .as_ref()
                 .is_some_and(|sender| !sender.is_closed())
     }
+    pub(super) fn config(
+        &self,
+    ) -> Result<&gitterm_core::remote::config::RemoteAgentConfig, String> {
+        if !self.linked() {
+            return Err("Local agent is disconnected".into());
+        }
+        self.binding
+            .as_ref()
+            .map(|binding| &binding.agent)
+            .ok_or_else(|| "Local agent configuration is unavailable".into())
+    }
     pub(super) fn send(&self, command: Command) -> bool {
         self.commands
             .as_ref()

@@ -3538,10 +3538,16 @@ impl crate::Shell {
                 cx.notify();
             }
             None => {
-                let notice = format!(
-                    "Task session {} is no longer open",
-                    session.chars().take(8).collect::<String>()
-                );
+                let result = self.attach_worker_session(session, window, cx);
+                if matches!(result, Ok(true)) {
+                    return;
+                }
+                let notice = result.err().unwrap_or_else(|| {
+                    format!(
+                        "Task session {} is no longer open",
+                        session.chars().take(8).collect::<String>()
+                    )
+                });
                 if let Some(panel) = &self.task_panel {
                     panel.update(cx, |panel, cx| {
                         panel.notice = Some(notice);
