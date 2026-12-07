@@ -1795,6 +1795,7 @@ pub(crate) mod tests {
                 group: group.into(),
                 work,
                 parked,
+                host_mirror: false,
             },
             attention: None,
             woke: None,

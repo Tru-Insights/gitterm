@@ -350,6 +350,7 @@ fn bar_order_reuses_core_with_menu_sections_and_active_remote_pin() {
         group: group.into(),
         work,
         parked,
+        host_mirror: false,
     });
     let shown = bar_layout(&chips, 1, true);
     assert_eq!(shown.work, [2]);
