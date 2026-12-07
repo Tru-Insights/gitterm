@@ -968,6 +968,12 @@ impl RemoteAgentBackend {
     pub async fn list_claude_chats(
         &self,
     ) -> Result<Vec<RunningClaudeChat>, RemoteAgentClientError> {
+        self.claude_chat_snapshot().await.map(|(chats, _)| chats)
+    }
+
+    pub async fn claude_chat_snapshot(
+        &self,
+    ) -> Result<(Vec<RunningClaudeChat>, Vec<String>), RemoteAgentClientError> {
         let mut request = Request::new(ListClaudeChatsRequest {});
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
@@ -976,7 +982,7 @@ impl RemoteAgentBackend {
             .await
             .map_err(|err| rpc_failed("list_claude_chats", err))?
             .into_inner();
-        response
+        let chats = response
             .chats
             .into_iter()
             .map(|chat| {
@@ -1003,7 +1009,8 @@ impl RemoteAgentBackend {
                     session_uid: chat.session_uid,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((chats, response.closed_session_uids))
     }
 
     /// A Claude session's timeline from its transcript on the agent's

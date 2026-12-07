@@ -242,7 +242,6 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
     Ok(crate::chat::remote::Binding {
         agent_local: true,
         tools_workspace: None,
-        detach_on_close: false,
         agent: agent_under(&home)?,
         client: Arc::new(crate::remote_client::AgentClient),
         running_chats: Default::default(),
@@ -549,7 +548,6 @@ mod link_boundary_tests {
         let binding = crate::chat::remote::Binding {
             agent_local: true,
             tools_workspace: None,
-            detach_on_close: false,
             agent: agent_under(home.path()).unwrap(),
             client: Arc::new(crate::remote_client::Offline),
             running_chats: Default::default(),

@@ -349,6 +349,8 @@ message ListClaudeChatsRequest {}
 
 message ListClaudeChatsResponse {
   repeated ClaudeChatInfo chats = 1;
+  // Explicit requested closes only; never inferred from a missing live process.
+  repeated string closed_session_uids = 2;
 }
 
 enum ClaudeChatState {
@@ -464,6 +466,7 @@ message TaskHostEvent {
     ReplayDone replay_done = 5;
     DeliverToPane deliver_to_pane = 6;
     TaskMcp task_mcp = 7;
+    ChatClosed chat_closed = 8;
   }
 }
 // Agent -> app, before ReplayDone on every link while the agent owns tasks:
@@ -486,6 +489,7 @@ message ChatRegistered {
   optional string claude_session_id = 6;
 }
 message ChatUnregistered { string session_uid = 1; }
+message ChatClosed { string session_uid = 1; }
 message ChatState {
   string session_uid = 1;
   bool busy = 2;
@@ -606,5 +610,7 @@ message WorkerSummary {
   string delegation_id = 10;
   string delegation_kind = 11;
   string delegation_status = 12;
+  // Opaque chat identity, used to warn before closing a worker's parent.
+  string parent_session_uid = 13;
 }
 message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }

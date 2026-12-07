@@ -6,7 +6,6 @@ use gitterm_core::remote::config::RemoteAgentConfig;
 pub(crate) struct Binding {
     pub agent_local: bool,
     pub tools_workspace: Option<String>,
-    pub detach_on_close: bool,
     pub agent: RemoteAgentConfig,
     pub client: Arc<dyn crate::remote_client::RemoteClient>,
     pub running_chats: crate::remote_client::RunningChats,
@@ -17,6 +16,7 @@ pub(super) struct PendingStop {
     remote: Binding,
     config: gitterm_core::harness::claude::ClaudeSessionConfig,
     chat_id: Option<String>,
+    local: Option<crate::local_agent::Start>,
     _claim: Option<Arc<provider::ConversationClaim>>,
 }
 impl PendingStop {
@@ -40,10 +40,16 @@ impl PendingStop {
             };
             id
         };
-        let (mut session, events) = self
-            .remote
-            .client
-            .chat_runtime(&self.remote.agent, self.config, Some(id))
+        let attached = if let Some(start) = self.local {
+            self.remote
+                .client
+                .local_chat_runtime(&self.remote.agent, self.config, start, Some(id))
+        } else {
+            self.remote
+                .client
+                .chat_runtime(&self.remote.agent, self.config, Some(id))
+        };
+        let (mut session, events) = attached
             .map_err(anyhow::Error::msg)
             .context("Attach remote chat for close")?;
         let sent = session.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
@@ -78,10 +84,24 @@ impl ChatPane {
             false,
         );
         config.resume = self.saved.session_id.clone();
+        let local = if remote.agent_local || remote.tools_workspace.is_some() {
+            Some(crate::local_agent::Start::new(
+                remote
+                    .tools_workspace
+                    .clone()
+                    .or_else(|| self.live_tab.as_ref().map(|t| t.workspace_name.clone()))
+                    .context("Missing agent workspace for close")?,
+                self.target().session_uid,
+                &config,
+            ))
+        } else {
+            None
+        };
         self.shutdown
             .sender
             .send(ShutdownCommand::StopRemote(Box::new(PendingStop {
                 chat_id: self.agent_chat_id(),
+                local,
                 remote,
                 config,
                 _claim: self.live_claim.clone(),

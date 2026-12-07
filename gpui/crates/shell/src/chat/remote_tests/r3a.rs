@@ -57,7 +57,6 @@ fn fixture(
     let binding = remote::Binding {
         agent_local: true,
         tools_workspace: None,
-        detach_on_close: false,
         agent: agent.clone(),
         client: Arc::new(Client(fake.clone())),
         running_chats: Default::default(),
@@ -456,4 +455,231 @@ fn tru150_r3a_preview_history_reopen_stays_app_hosted(cx: &mut TestAppContext) {
     reopen(&shell, "r3a-preview", cx);
     assert!(!chat(&shell, cx).read_with(cx, |pane, _| pane.is_agent_local()));
     assert!(f.calls.try_recv().is_err());
+}
+
+fn close_wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    wait(cx, |cx| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(20));
+        done(cx)
+    });
+}
+
+fn close_event(
+    shell: &Entity<Shell>,
+    link: &Link,
+    event: local_agent::Event,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|_, cx| {
+        let host = cx.global::<task_host::GpuiTaskHost>().0.clone();
+        host.update(cx, |host, cx| host.agent_event(link.generation, event, cx));
+    });
+    // Let the DesktopStore receipt publish before inspecting the shell.
+    close_wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+    });
+}
+
+fn close_case(cx: &mut TestAppContext, busy: bool, worker: bool, app_hosted: bool) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, link, cx) = fixture(cx, true, true, true, 1);
+    let mut stream = call(&f, cx);
+    let pane = chat(&shell, cx);
+    opened(&stream, 0, false);
+    let history_id = f.workspace.tabs[0].chat_session_id.clone();
+    event(
+        &stream,
+        HarnessEvent::Ready {
+            session_id: history_id.clone(),
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        },
+        1,
+        false,
+    );
+    close_wait(cx, |cx| pane.read_with(cx, |p, _| p.controller.ready));
+    let target = pane.read_with(cx, |p, _| p.target());
+    pane.update(cx, |p, cx| p.agent_registered("close-handle", cx));
+    f.store.drain().wait().unwrap();
+    let remote_binding = pane.read_with(cx, |p, _| p.remote.clone());
+    if app_hosted {
+        pane.update(cx, |p, cx| p.bind_remote(None, cx));
+    }
+    if busy {
+        event(
+            &stream,
+            HarnessEvent::TurnStarted {
+                session_id: history_id.clone(),
+                model: None,
+            },
+            2,
+            false,
+        );
+        close_wait(cx, |cx| pane.read_with(cx, |p, _| p.is_working()));
+    }
+    if worker {
+        use gitterm_core::tasks::*;
+        cx.update(|_, cx| {
+            let host = cx.global::<task_host::GpuiTaskHost>().0.clone();
+            host.update(cx, |host, _| {
+                let delegation = Delegation::new_requested(
+                    NewDelegation {
+                        kind: DelegationKind::Consult,
+                        parent: DelegationParent {
+                            session_uid: target.session_uid.clone(),
+                            chat_session_id: None,
+                            workspace: "Resume".into(),
+                            cwd: f.workspace.dir.clone().into(),
+                        },
+                        child: DelegationChild::CodexConsult {
+                            thread_id: None,
+                            model: None,
+                        },
+                        brief: "Fixture".into(),
+                        target: None,
+                        previous: None,
+                        options: DelegationRunOptions::default(),
+                    },
+                    "2026-12-07T00:00:00Z",
+                );
+                host.host_mut()
+                    .store_mut()
+                    .as_mut()
+                    .unwrap()
+                    .insert_delegation(delegation)
+                    .unwrap();
+            });
+        });
+    }
+    shell.update_in(cx, |s, w, cx| s.close_target(&target, w, cx));
+    if busy || worker {
+        assert!(cx.has_pending_prompt());
+        assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
+        assert!(stream.commands.try_recv().is_err());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(stream.commands.try_recv().is_err());
+        assert!(shell.read_with(cx, |s, cx| {
+            s.owner.read(cx).chats.contains_key(&target.session_uid)
+        }));
+        shell.update_in(cx, |s, w, cx| s.close_target(&target, w, cx));
+        if app_hosted {
+            pane.update(cx, |p, cx| p.bind_remote(remote_binding, cx));
+        }
+        cx.simulate_prompt_answer("Stop and close");
+    } else {
+        assert!(!cx.has_pending_prompt());
+    }
+    close_wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| {
+            !s.owner.read(cx).workspace_save_pending
+                && !s.owner.read(cx).chats.contains_key(&target.session_uid)
+        })
+    });
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+    );
+    f.store.drain().wait().unwrap();
+    let file: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(f._root.path().join("iced/workspaces.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(file["workspaces"][0]["tabs"].as_array().unwrap().is_empty());
+    assert!(
+        stream.commands.try_recv().is_err(),
+        "close sends one Shutdown"
+    );
+    drop(stream);
+    f.shutdown.drain().unwrap();
+    if !busy && !worker && !app_hosted {
+        // History retains the provider conversation, while resume mints a new
+        // caller so old close notifications cannot remove the reopened tab.
+        let id = history_id.unwrap();
+        reopen(&shell, &id, cx);
+        let reopened = chat(&shell, cx);
+        let mut resumed = assert_start(&f, &id, cx);
+        assert_ne!(
+            reopened.read_with(cx, |p, _| p.target().session_uid),
+            target.session_uid
+        );
+        opened(&resumed, 0, false);
+        reopened.update(cx, |p, cx| p.close(cx));
+        assert_eq!(
+            receive_command(&mut resumed, cx),
+            serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+        );
+        drop(resumed);
+        f.shutdown.drain().unwrap();
+    }
+    drop(link);
+}
+
+#[gpui::test]
+fn tru150_idle_local_agent_tab_close_stops_and_persists(cx: &mut TestAppContext) {
+    close_case(cx, false, false, false);
+}
+#[gpui::test]
+fn tru150_busy_local_agent_tab_close_cancel_and_confirm(cx: &mut TestAppContext) {
+    close_case(cx, true, false, false);
+}
+#[gpui::test]
+fn tru150_local_agent_parent_with_worker_warns(cx: &mut TestAppContext) {
+    close_case(cx, false, true, false);
+}
+#[gpui::test]
+fn tru150_busy_app_hosted_tab_close_warns(cx: &mut TestAppContext) {
+    close_case(cx, true, false, true);
+}
+
+#[gpui::test]
+fn tru150_adopted_tab_removes_only_on_requested_close(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, link, cx) = fixture(cx, true, true, true, 0);
+    let uid = "10000000-0000-4000-8000-000000000001";
+    let registered = || local_agent::Event::Registered {
+        session_uid: uid.into(),
+        agent_chat_id: "adopted-handle".into(),
+        claude_session_id: Some("adopted-conversation".into()),
+        workspace: "Resume".into(),
+        cwd: f.workspace.dir.clone().into(),
+    };
+    close_event(&shell, &link, registered(), cx);
+    close_wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| s.owner.read(cx).chats.contains_key(uid))
+    });
+    close_event(
+        &shell,
+        &link,
+        local_agent::Event::Unregistered {
+            session_uid: uid.into(),
+        },
+        cx,
+    );
+    assert!(shell.read_with(cx, |s, cx| s.owner.read(cx).chats.contains_key(uid)));
+    close_event(
+        &shell,
+        &link,
+        local_agent::Event::Closed {
+            session_uid: uid.into(),
+        },
+        cx,
+    );
+    close_wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| !s.owner.read(cx).chats.contains_key(uid))
+    });
+    f.store.drain().wait().unwrap();
+    let file: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(f._root.path().join("iced/workspaces.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(file["workspaces"][0]["tabs"].as_array().unwrap().is_empty());
+    assert!(
+        f.calls.try_recv().is_err(),
+        "removing a closed background tab must not attach or stop it again"
+    );
+    f.shutdown.drain().unwrap();
 }

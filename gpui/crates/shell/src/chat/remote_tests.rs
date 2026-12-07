@@ -282,7 +282,6 @@ impl Fixture {
             Some(remote::Binding {
                 agent_local,
                 tools_workspace: None,
-                detach_on_close: false,
                 agent: self.agent.clone(),
                 client: Arc::new(Client(self.fake.clone())),
                 running_chats: Default::default(),
@@ -700,6 +699,9 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
     shell.update_in(cx, |shell, window, cx| {
         shell.close_target(&target, window, cx)
     });
+    assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
+    assert!(stream.commands.try_recv().is_err());
+    cx.simulate_prompt_answer("Stop and close");
     assert_eq!(
         receive_command(&mut stream, cx),
         serde_json::to_value(HarnessCommand::Shutdown).unwrap()
@@ -1044,7 +1046,6 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
             Some(remote::Binding {
                 agent_local: false,
                 tools_workspace: None,
-                detach_on_close: false,
                 agent: f.agent.clone(),
                 client: Arc::new(Client(f.fake.clone())),
                 running_chats: Default::default(),
@@ -1073,7 +1074,7 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
 }
 
 #[gpui::test]
-fn tru150_agent_local_restore_only_attaches_and_close_detaches(cx: &mut gpui::TestAppContext) {
+fn tru150_agent_local_restore_only_attaches_and_close_stops(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, true);
     let mut tab = resume::tab(
         PathBuf::from(&f.workspace.dir).as_path(),
@@ -1094,11 +1095,14 @@ fn tru150_agent_local_restore_only_attaches_and_close_detaches(cx: &mut gpui::Te
     assert!(pane.read_with(cx, |pane, _| pane.is_agent_local() && !pane.is_remote()));
     opened(&stream, 0, false);
     pane.update(cx, |pane, cx| pane.close(cx));
-    wait(cx, |_| match stream.commands.try_recv() {
-        Err(channel::error::TryRecvError::Disconnected) => true,
-        Err(_) => false,
-        Ok(command) => panic!("close sent a command instead of detaching: {command}"),
-    });
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
+    );
+    assert!(
+        stream.commands.try_recv().is_err(),
+        "one Shutdown per close"
+    );
     drop(stream);
     f.shutdown.drain().unwrap();
 }
@@ -1125,7 +1129,6 @@ fn tru150_new_live_agent_identity_updates_every_binding(cx: &mut gpui::TestAppCo
             Some(remote::Binding {
                 agent_local: true,
                 tools_workspace: None,
-                detach_on_close: false,
                 agent: f.agent.clone(),
                 client: Arc::new(Client(f.fake.clone())),
                 running_chats: Default::default(),
@@ -1150,12 +1153,11 @@ fn tru150_new_live_agent_identity_updates_every_binding(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn tru150_mirror_close_during_history_load_only_detaches(cx: &mut gpui::TestAppContext) {
+fn tru150_mirror_close_during_history_load_stops(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, true);
     *f.fake.running.lock().unwrap() = Some("placeholder-chat".into());
     let (pane, cx) = cx.add_window_view(|window, cx| {
         let mut pane = f.pane(Some("placeholder-session"), window, cx);
-        pane.remote.as_mut().unwrap().detach_on_close = true;
         pane._history_load = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
         pane
     });
@@ -1167,11 +1169,14 @@ fn tru150_mirror_close_during_history_load_only_detaches(cx: &mut gpui::TestAppC
     });
     drop(pane);
     cx.update(|window, _| window.remove_window());
-    f.shutdown.drain().unwrap();
-    assert!(
-        f.calls.try_recv().is_err(),
-        "close must not attach to send Shutdown"
+    let mut stream = call(&f, cx);
+    opened(&stream, 0, false);
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
     );
+    drop(stream);
+    f.shutdown.drain().unwrap();
 }
 
 #[gpui::test]
@@ -1186,11 +1191,7 @@ fn tru150_mirror_attaches_before_claude_id_without_changing_registered_uid(
         crate::local_agent::CHAT_ID.into(),
         "placeholder-chat".into(),
     );
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        let mut pane = f.saved_pane(tab, window, cx);
-        pane.remote.as_mut().unwrap().detach_on_close = true;
-        pane
-    });
+    let (pane, cx) = cx.add_window_view(|window, cx| f.saved_pane(tab, window, cx));
     let mut stream = call(&f, cx);
     assert!(
         matches!(&stream.open,ClaudeChatOpen::Chat {chat_id,..} if chat_id == "placeholder-chat")
@@ -1201,9 +1202,9 @@ fn tru150_mirror_attaches_before_claude_id_without_changing_registered_uid(
     });
     assert_eq!(pane.read_with(cx, |p, _| p.target().session_uid), uid);
     pane.update(cx, |p, cx| p.close(cx));
-    assert!(
-        stream.commands.try_recv().is_err(),
-        "mirrored close sent a command"
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::Shutdown).unwrap()
     );
     drop(stream);
     f.shutdown.drain().unwrap();

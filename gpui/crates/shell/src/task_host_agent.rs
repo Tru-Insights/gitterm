@@ -74,6 +74,10 @@ impl AgentHost {
 }
 
 impl TaskHostOwner {
+    pub(crate) fn agent_chat_busy(&self, uid: &str) -> bool {
+        self.agent.registrations.get(uid).is_some_and(|r| r.busy)
+    }
+
     pub(crate) fn start_agent_link(
         &self,
         link: Arc<dyn LocalAgentLink>,
@@ -218,7 +222,6 @@ impl TaskHostOwner {
         self.agent.binding = Some(crate::chat::remote::Binding {
             agent_local: true,
             tools_workspace: None,
-            detach_on_close: false,
             agent: connection.agent,
             client: connection.client,
             running_chats: Default::default(),
@@ -390,6 +393,11 @@ impl TaskHostOwner {
                     self.publish_pane_chats(cx);
                 }
                 self.resend_agent_deliveries(cx);
+            }
+            Event::Closed { session_uid } => {
+                self.agent.registrations.remove(&session_uid);
+                self.host.revoke_caller(&session_uid);
+                crate::remote_workspaces::closed_on_host(session_uid, cx);
             }
             Event::Unregistered { session_uid } => {
                 self.agent.registrations.remove(&session_uid);

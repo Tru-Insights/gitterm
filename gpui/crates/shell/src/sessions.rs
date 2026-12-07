@@ -65,6 +65,14 @@ pub(crate) fn can_close(current: &Target, requested: &Target, last: bool) -> boo
 }
 
 impl crate::Shell {
+    pub(crate) fn remove_closed_chat(
+        &mut self,
+        target: &Target,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.close_target_saved(target, true, ClosePersistence::Moved, false, window, cx);
+    }
     pub(crate) fn close_target(
         &mut self,
         requested: &Target,
@@ -136,9 +144,62 @@ impl crate::Shell {
                 .iced_workspace(state.workspace.id)
                 .is_some_and(crate::remote_workspaces::detaches);
         let pane = &state.panes[&pane_id];
+        let chat = match &pane.read(cx).content {
+            crate::pane::PaneContent::PreviewChat(chat) => Some(chat.clone()),
+            _ => None,
+        };
+        let mirror_working = self
+            .owner
+            .read(cx)
+            .iced_workspace(state.workspace.id)
+            .and_then(|w| {
+                Some((
+                    crate::workspace_config::workspace_remote_id(w)?,
+                    crate::remote_workspaces::name(w)?,
+                ))
+            })
+            .is_some_and(|(id, name)| {
+                self.remote
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.id == id)
+                    .is_some_and(|remote| {
+                        self.remote
+                            .mirrors
+                            .chat_is_working(remote, name, &requested.session_uid)
+                    })
+            });
+        if !confirmed
+            && !moved
+            && !worker_attach
+            && chat
+                .as_ref()
+                .is_some_and(|chat| chat.read(cx).close_is_working(cx) || mirror_working)
+        {
+            let workspace = state.workspace.id;
+            self.show_session(workspace, id, true, window, cx);
+            let answer = window.prompt(
+                gpui::PromptLevel::Warning,
+                "Stop and close?",
+                None,
+                &["Stop and close", "Cancel"],
+                cx,
+            );
+            let requested = requested.clone();
+            cx.spawn_in(window, async move |shell, cx| {
+                if answer.await == Ok(0) {
+                    _ = shell.update_in(cx, |shell, window, cx| {
+                        shell.close_target_with(&requested, true, window, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         // Iced's running-task prompt (`TaskTabClose` → Stop and close / Keep open).
         if !confirmed
             && !worker_attach
+            && chat.is_none()
             && crate::task_panel::close_needs_confirm(
                 pane.read(cx).session.as_ref().unwrap(),
                 requested,
@@ -159,7 +220,7 @@ impl crate::Shell {
         if !can_close(
             pane.read(cx).session.as_ref().unwrap(),
             requested,
-            state.sessions.len() <= 1 && !detach,
+            state.sessions.len() <= 1 && !detach && chat.is_none(),
         ) {
             // Dock removal precedes the close decision; keep a protected last tab visible.
             let workspace = state.workspace.id;

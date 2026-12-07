@@ -956,8 +956,21 @@ impl GitTermAgent for GitTermAgentService {
             .list()
             .into_iter()
             .map(proto_claude_chat)
+            .collect::<Vec<_>>();
+        let closed_session_uids = self
+            .local
+            .as_ref()
+            .map(|(host, _)| host.closed_session_uids())
+            .unwrap_or_default();
+        // Shutdown may still be reaping the process after registry removal.
+        let chats = chats
+            .into_iter()
+            .filter(|chat: &ClaudeChatInfo| !closed_session_uids.contains(&chat.session_uid))
             .collect();
-        Ok(Response::new(ListClaudeChatsResponse { chats }))
+        Ok(Response::new(ListClaudeChatsResponse {
+            chats,
+            closed_session_uids,
+        }))
     }
 
     async fn create_phone_pairing(
