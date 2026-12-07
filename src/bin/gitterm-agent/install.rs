@@ -1,0 +1,629 @@
+//! Per-user macOS installation. All filesystem and launchd inputs are injected in tests.
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use gitterm::agentd::config::{AgentConfigFile, AGENT_SERVICE_LABEL};
+use serde_json::{Map, Value};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+trait Launchctl {
+    fn run(&self, args: &[&str]) -> Result<bool>;
+}
+struct SystemLaunchctl;
+impl Launchctl for SystemLaunchctl {
+    fn run(&self, args: &[&str]) -> Result<bool> {
+        let output = std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .output()?;
+        if !output.status.success() && args.first() != Some(&"print") {
+            return Err(format!(
+                "launchctl {} failed ({}): {}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(output.status.success())
+    }
+}
+
+pub(super) fn run() -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err("install is supported only on macOS".into());
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME is required for agent install")?;
+    let home = Path::new(&home);
+    // SAFETY: getuid has no preconditions and does not modify process state.
+    let uid = unsafe { libc::getuid() };
+    install(home, &std::env::current_exe()?, uid, &SystemLaunchctl)?;
+    println!(
+        "Installed {}",
+        home.join(".local/bin/gitterm-v6-agent").display()
+    );
+    Ok(())
+}
+
+fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+    if !home.is_absolute() {
+        return Err("agent install requires an absolute HOME".into());
+    }
+    let root = home.join(".config/gitterm-v6-agent");
+    let executable = home.join(".local/bin/gitterm-v6-agent");
+    let plist_path = home
+        .join("Library/LaunchAgents")
+        .join(format!("{AGENT_SERVICE_LABEL}.plist"));
+    let config_path = root.join("config.json");
+    let mut config = match fs::read(&config_path) {
+        Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes)
+            .map_err(|_| format!("invalid agent config {}", config_path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error.into()),
+    };
+    // Old launch flags/env override config at runtime, so carry that same precedence forward.
+    let old_plist = match plist::Value::from_file(&plist_path) {
+        Ok(value) => Some(value),
+        Err(_) if !plist_path.exists() => None,
+        Err(error) => {
+            return Err(format!("read LaunchAgent {}: {error}", plist_path.display()).into())
+        }
+    };
+    let migrated_token = migrate(old_plist.as_ref(), &mut config)?;
+    for (key, default) in [
+        ("bind_addr", super::DEFAULT_ADDR.to_string()),
+        ("agent_name", super::hostname_fallback()),
+        ("phone_addr", "off".to_string()),
+    ] {
+        config.entry(key).or_insert(default.into());
+    }
+    let encoded = serde_json::to_vec_pretty(&config)?;
+    let parsed: AgentConfigFile = serde_json::from_slice(&encoded)
+        .map_err(|_| format!("invalid agent config {}", config_path.display()))?;
+    let addr: std::net::SocketAddr = parsed
+        .bind_addr
+        .as_deref()
+        .ok_or("missing bind_addr")?
+        .parse()?;
+    if addr.port() == 0 {
+        return Err("agent bind_addr requires a nonzero port".into());
+    }
+    super::phone_bind_addr(addr, parsed.phone_addr.as_deref())?;
+    if parsed
+        .agent_name
+        .as_ref()
+        .is_none_or(|name| name.trim().is_empty())
+    {
+        return Err("agent_name must not be empty".into());
+    }
+    let binary = fs::read(source)?;
+    fs::create_dir_all(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
+    fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
+    ensure_token(&root.join("token"), migrated_token.as_deref())?;
+    atomic_write(&config_path, &encoded, 0o600)?;
+    if executable.exists() && fs::canonicalize(source)? != fs::canonicalize(&executable)? {
+        atomic_write(
+            &executable.with_extension("prev"),
+            &fs::read(&executable)?,
+            0o755,
+        )?;
+    }
+    atomic_write(&executable, &binary, 0o755)?;
+
+    let mut dict = plist::Dictionary::new();
+    dict.insert("Label".into(), AGENT_SERVICE_LABEL.into());
+    dict.insert(
+        "ProgramArguments".into(),
+        plist::Value::Array(vec![
+            executable.to_string_lossy().to_string().into(),
+            "serve".into(),
+        ]),
+    );
+    dict.insert("KeepAlive".into(), true.into());
+    dict.insert("RunAtLoad".into(), true.into());
+    // launchd's default PATH omits common Claude/worker locations.
+    let mut env = plist::Dictionary::new();
+    env.insert("HOME".into(), home.to_string_lossy().to_string().into());
+    env.insert("PATH".into(), format!("{}/.local/bin:{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", home.display(), home.display()).into());
+    dict.insert("EnvironmentVariables".into(), env.into());
+    for (key, name) in [
+        ("StandardOutPath", "agent.stdout.log"),
+        ("StandardErrorPath", "agent.stderr.log"),
+    ] {
+        dict.insert(
+            key.into(),
+            root.join(name).to_string_lossy().to_string().into(),
+        );
+    }
+    let mut bytes = Vec::new();
+    plist::Value::Dictionary(dict).to_writer_xml(&mut bytes)?;
+    atomic_write(&plist_path, &bytes, 0o600)?;
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
+    // A loaded job retains its old ProgramArguments until it is booted out.
+    if launchctl.run(&["print", &service])? {
+        require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
+        // bootout returns before launchd has removed the job; bootstrapping
+        // straight away fails with "Bootstrap failed: 5: Input/output error"
+        // and leaves the agent unloaded.
+        let mut waits = 0;
+        while launchctl.run(&["print", &service])? {
+            waits += 1;
+            if waits > 100 {
+                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
+    let mut attempt = 1;
+    loop {
+        match launchctl
+            .run(&["bootstrap", &domain, plist_arg])
+            .and_then(|ok| require_success(ok, "bootstrap"))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+const BOOTSTRAP_ATTEMPTS: u32 = 5;
+
+fn require_success(success: bool, operation: &str) -> Result<()> {
+    if success {
+        Ok(())
+    } else {
+        Err(format!("launchctl {operation} failed").into())
+    }
+}
+
+fn migrate(old: Option<&plist::Value>, config: &mut Map<String, Value>) -> Result<Option<String>> {
+    let Some(old) = old else { return Ok(None) };
+    let dict = old
+        .as_dictionary()
+        .ok_or("LaunchAgent must be a dictionary")?;
+    let mut token = None;
+    if let Some(env) = dict
+        .get("EnvironmentVariables")
+        .and_then(plist::Value::as_dictionary)
+    {
+        if env.contains_key(super::AGENT_CONFIG_DIR_ENV) {
+            return Err("existing LaunchAgent overrides the agent storage directory; migrate its token, chats and deliveries to the default directory before installing".into());
+        }
+        for (name, key) in [
+            (super::AGENT_ADDR_ENV, "bind_addr"),
+            (super::AGENT_NAME_ENV, "agent_name"),
+            (super::AGENT_PHONE_ADDR_ENV, "phone_addr"),
+        ] {
+            if let Some(value) = env.get(name).and_then(plist::Value::as_string) {
+                config.insert(key.into(), value.into());
+            }
+        }
+        token = env
+            .get(super::AGENT_TOKEN_ENV)
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+    }
+    let args = dict
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .ok_or(
+            "existing LaunchAgent has no ProgramArguments; migrate it manually before installing",
+        )?;
+    let args: Vec<_> = args
+        .iter()
+        .map(|v| {
+            v.as_string()
+                .map(str::to_owned)
+                .ok_or("invalid LaunchAgent argument")
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let shell = args
+        .first()
+        .is_some_and(|a| a.ends_with("/zsh") || a.ends_with("/sh") || a.ends_with("/bash"));
+    let args = if shell {
+        let command = args.last().ok_or("missing launch shell command")?;
+        // Parse only; never execute the previous shell wrapper during migration.
+        shell_words::split(command)
+            .map_err(|_| "cannot parse existing LaunchAgent shell command")?
+    } else {
+        args
+    };
+    let start = args
+        .iter()
+        .position(|arg| arg == "serve")
+        .ok_or("existing LaunchAgent does not run serve; migrate it manually")?;
+    if args[..start]
+        .iter()
+        .any(|word| word.contains("GITTERM_V6_AGENT_"))
+    {
+        return Err("existing launch command exports or references agent settings; move those settings into config.json and the token file before installing".into());
+    }
+    let mut flags = args[start + 1..].iter();
+    while let Some(flag) = flags.next() {
+        let key = match flag.as_str() {
+            "--addr" => "bind_addr",
+            "--name" => "agent_name",
+            "--phone-addr" => "phone_addr",
+            "--token" => "token",
+            _ => {
+                return Err(
+                    "unsupported existing LaunchAgent serve argument; migrate it manually".into(),
+                )
+            }
+        };
+        let value = flags
+            .next()
+            .ok_or("missing existing LaunchAgent argument value")?;
+        if value.contains('$') || value.contains('`') {
+            return Err("dynamic LaunchAgent argument cannot be migrated automatically".into());
+        }
+        if key == "token" {
+            token = Some(value.clone());
+        } else {
+            config.insert(key.into(), value.clone().into());
+        }
+    }
+    Ok(token)
+}
+
+fn ensure_token(path: &Path, migrated: Option<&str>) -> Result<()> {
+    if migrated.is_some_and(|token| token.trim().is_empty()) {
+        return Err("existing launch token is empty".into());
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(mut file) => {
+            let token = migrated.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            });
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err("agent token must be a regular file".into());
+            }
+            let mut existing = String::new();
+            file.read_to_string(&mut existing)?;
+            if existing.trim().is_empty() {
+                return Err("agent token is empty".into());
+            }
+            if migrated.is_some_and(|token| token.trim() != existing.trim()) {
+                return Err("LaunchAgent token differs from token file; reconcile credentials before installing".into());
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let stage = path.with_extension(format!("stage-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(&stage)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&stage, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
+    }
+    result.map_err(|error| format!("write {}: {error}", path.display()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct FakeLaunchctl {
+        loaded: bool,
+        /// `print` calls that still report the job after bootout.
+        lingering_prints: Mutex<u32>,
+        /// Bootstrap calls that fail before one succeeds.
+        failing_bootstraps: Mutex<u32>,
+        booted_out: Mutex<bool>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+    impl Launchctl for FakeLaunchctl {
+        fn run(&self, args: &[&str]) -> Result<bool> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| s.to_string()).collect());
+            match args.first().copied() {
+                Some("print") if *self.booted_out.lock().unwrap() => {
+                    let mut lingering = self.lingering_prints.lock().unwrap();
+                    if *lingering == 0 {
+                        return Ok(false);
+                    }
+                    *lingering -= 1;
+                    Ok(true)
+                }
+                Some("print") => Ok(self.loaded),
+                Some("bootout") => {
+                    *self.booted_out.lock().unwrap() = true;
+                    Ok(true)
+                }
+                Some("bootstrap") => {
+                    let mut failing = self.failing_bootstraps.lock().unwrap();
+                    if *failing == 0 {
+                        return Ok(true);
+                    }
+                    *failing -= 1;
+                    Err("Bootstrap failed: 5: Input/output error".into())
+                }
+                _ => Ok(true),
+            }
+        }
+    }
+    #[test]
+    fn reinstall_waits_for_bootout_and_retries_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled-agent");
+        fs::write(&source, b"binary").unwrap();
+        let ctl = FakeLaunchctl {
+            loaded: true,
+            lingering_prints: Mutex::new(2),
+            failing_bootstraps: Mutex::new(1),
+            ..Default::default()
+        };
+        install(home.path(), &source, 501, &ctl).unwrap();
+        let ops: Vec<String> = ctl
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call[0].clone())
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "print",
+                "bootout",
+                "print",
+                "print",
+                "print",
+                "bootstrap",
+                "bootstrap"
+            ]
+        );
+    }
+    #[test]
+    fn bootstrap_gives_up_after_bounded_attempts() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled-agent");
+        fs::write(&source, b"binary").unwrap();
+        let ctl = FakeLaunchctl {
+            failing_bootstraps: Mutex::new(BOOTSTRAP_ATTEMPTS),
+            ..Default::default()
+        };
+        let error = install(home.path(), &source, 501, &ctl).unwrap_err();
+        assert!(error.to_string().contains("Input/output error"));
+    }
+    #[test]
+    fn install_and_reinstall_preserve_binary_token_config_and_chat_registry() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled-agent");
+        fs::write(&source, b"first binary").unwrap();
+        let ctl = FakeLaunchctl::default();
+        install(home.path(), &source, 501, &ctl).unwrap();
+        let root = home.path().join(".config/gitterm-v6-agent");
+        let token = fs::read(root.join("token")).unwrap();
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            fs::metadata(root.join("token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(root.join("config.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let config = AgentConfigFile::load_from_path(&root.join("config.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            config.bind_addr.as_deref(),
+            Some(super::super::DEFAULT_ADDR)
+        );
+        assert_eq!(config.phone_addr.as_deref(), Some("off"));
+        let plist_path = home
+            .path()
+            .join(format!("Library/LaunchAgents/{AGENT_SERVICE_LABEL}.plist"));
+        let plist = plist::Value::from_file(&plist_path).unwrap();
+        let dict = plist.as_dictionary().unwrap();
+        assert_eq!(dict["Label"].as_string(), Some(AGENT_SERVICE_LABEL));
+        assert_eq!(dict["KeepAlive"].as_boolean(), Some(true));
+        assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
+        let args = dict["ProgramArguments"].as_array().unwrap();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].as_string(), Some("serve"));
+        assert!(!String::from_utf8(fs::read(&plist_path).unwrap())
+            .unwrap()
+            .contains(std::str::from_utf8(&token).unwrap()));
+        fs::write(root.join("chats.json"), b"persisted registry fixture").unwrap();
+        fs::write(root.join("config.json"), r#"{"bind_addr":"100.64.1.2:7777","agent_name":"Mini","phone_addr":"off","custom":{"kept":true}}"#).unwrap();
+        fs::write(&source, b"new binary").unwrap();
+        let ctl = FakeLaunchctl {
+            loaded: true,
+            ..Default::default()
+        };
+        install(home.path(), &source, 501, &ctl).unwrap();
+        assert_eq!(
+            fs::read(home.path().join(".local/bin/gitterm-v6-agent.prev")).unwrap(),
+            b"first binary"
+        );
+        assert_eq!(
+            fs::read(home.path().join(".local/bin/gitterm-v6-agent")).unwrap(),
+            b"new binary"
+        );
+        assert_eq!(fs::read(root.join("token")).unwrap(), token);
+        assert_eq!(
+            fs::read(root.join("chats.json")).unwrap(),
+            b"persisted registry fixture"
+        );
+        let config: Value =
+            serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(config["custom"]["kept"], true);
+        assert_eq!(config["bind_addr"], "100.64.1.2:7777");
+        let calls = ctl.calls.lock().unwrap();
+        assert_eq!(calls[0], ["print", "gui/501/com.cree8.gitterm.v6.agent"]);
+        assert_eq!(calls[1][0], "bootout");
+        assert_eq!(calls[2][0], "print");
+        assert_eq!(calls[3][..2], ["bootstrap", "gui/501"]);
+    }
+    #[test]
+    fn migration_preserves_direct_and_shell_launch_arguments() {
+        for shell in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let source = home.path().join("bundled");
+            fs::write(&source, "binary").unwrap();
+            let path = home
+                .path()
+                .join(format!("Library/LaunchAgents/{AGENT_SERVICE_LABEL}.plist"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let args = if shell {
+                vec!["/bin/zsh", "-lc", "export PATH=/opt/homebrew/bin:$PATH; exec /old/agent serve --addr 100.100.151.63:7777 --name 'Mac Mini' --phone-addr off"]
+            } else {
+                vec![
+                    "/old/agent",
+                    "serve",
+                    "--addr",
+                    "100.100.151.63:7777",
+                    "--name",
+                    "Mac Mini",
+                    "--phone-addr",
+                    "off",
+                ]
+            };
+            let mut dict = plist::Dictionary::new();
+            dict.insert(
+                "ProgramArguments".into(),
+                plist::Value::Array(args.into_iter().map(Into::into).collect()),
+            );
+            plist::Value::Dictionary(dict).to_file_xml(&path).unwrap();
+            install(home.path(), &source, 502, &FakeLaunchctl::default()).unwrap();
+            let config = AgentConfigFile::load_from_path(
+                &home.path().join(".config/gitterm-v6-agent/config.json"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(config.bind_addr.as_deref(), Some("100.100.151.63:7777"));
+            assert_eq!(config.agent_name.as_deref(), Some("Mac Mini"));
+            assert_eq!(config.phone_addr.as_deref(), Some("off"));
+        }
+    }
+    #[test]
+    fn unsupported_shell_exports_and_storage_overrides_leave_existing_installation_untouched() {
+        for program in [
+            vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_ADDR=100.100.151.63:7777; exec /old/agent serve --phone-addr off"],
+            vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_TOKEN=existing-secret; exec /old/agent serve --phone-addr off"],
+            vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_CONFIG_DIR=/old/storage; exec /old/agent serve --phone-addr off"],
+            vec!["/usr/bin/env", "GITTERM_V6_AGENT_CONFIG_DIR=/old/storage", "/old/agent", "serve", "--phone-addr", "off"],
+            vec!["/old/agent", "serve", "--phone-addr", "off"],
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let source = home.path().join("bundled");
+            fs::write(&source, "new binary").unwrap();
+            let binary = home.path().join(".local/bin/gitterm-v6-agent");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, "old binary").unwrap();
+            let path = home.path().join(format!("Library/LaunchAgents/{AGENT_SERVICE_LABEL}.plist"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut dict = plist::Dictionary::new();
+            let direct = program[0] == "/old/agent";
+            dict.insert("ProgramArguments".into(), plist::Value::Array(program.into_iter().map(Into::into).collect()));
+            if direct {
+                let mut env = plist::Dictionary::new();
+                env.insert(super::super::AGENT_CONFIG_DIR_ENV.into(), "/old/storage".into());
+                dict.insert("EnvironmentVariables".into(), env.into());
+            }
+            plist::Value::Dictionary(dict).to_file_xml(&path).unwrap();
+            let previous = fs::read(&path).unwrap();
+            let ctl = FakeLaunchctl::default();
+            let error = install(home.path(), &source, 501, &ctl).unwrap_err().to_string();
+            assert!(error.contains(if direct { "storage directory" } else { "launch command" }), "{error}");
+            assert!(ctl.calls.lock().unwrap().is_empty());
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            assert_eq!(fs::read_to_string(&binary).unwrap(), "old binary");
+            assert!(!home.path().join(".config/gitterm-v6-agent").exists());
+        }
+    }
+    #[test]
+    fn token_symlinks_and_conflicting_credentials_are_refused_without_replacing_token() {
+        let home = tempfile::tempdir().unwrap();
+        let token = home.path().join("token");
+        let outside = home.path().join("outside");
+        fs::write(&outside, "existing-secret").unwrap();
+        std::os::unix::fs::symlink(&outside, &token).unwrap();
+        assert!(ensure_token(&token, None).is_err());
+        fs::remove_file(&token).unwrap();
+        fs::write(&token, "existing-secret").unwrap();
+        assert!(ensure_token(&token, Some("different-secret")).is_err());
+        assert_eq!(fs::read_to_string(&token).unwrap(), "existing-secret");
+        assert!(!require_success(false, "bootstrap")
+            .unwrap_err()
+            .to_string()
+            .is_empty());
+    }
+    #[test]
+    fn invalid_config_or_dynamic_arguments_never_replace_installation() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled");
+        fs::write(&source, "binary").unwrap();
+        let root = home.path().join(".config/gitterm-v6-agent");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("config.json"), b"invalid").unwrap();
+        let ctl = FakeLaunchctl::default();
+        assert!(install(home.path(), &source, 501, &ctl).is_err());
+        assert!(ctl.calls.lock().unwrap().is_empty());
+        assert!(!root.join("token").exists());
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![
+                "/bin/zsh".into(),
+                "-c".into(),
+                "agent serve --addr $ADDR".into(),
+            ]),
+        );
+        assert!(migrate(Some(&plist::Value::Dictionary(dict)), &mut Map::new()).is_err());
+    }
+}

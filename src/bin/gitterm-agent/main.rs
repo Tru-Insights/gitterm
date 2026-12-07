@@ -7,10 +7,13 @@ use gitterm::agentd::server::{self, AgentServerConfig};
 
 #[cfg(unix)]
 mod attach;
+#[cfg(unix)]
+mod install;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8797";
 const AGENT_ADDR_ENV: &str = "GITTERM_V6_AGENT_ADDR";
 const AGENT_TOKEN_ENV: &str = "GITTERM_V6_AGENT_TOKEN";
+const AGENT_PHONE_ADDR_ENV: &str = "GITTERM_V6_AGENT_PHONE_ADDR";
 const AGENT_NAME_ENV: &str = "GITTERM_V6_AGENT_NAME";
 /// Overrides where the agent keeps its token, chats and paired phones (tests and smoke runs
 /// that must not touch the real config dir).
@@ -27,6 +30,17 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--version") => {
+            println!("{}", gitterm::agentd::config::AGENT_VERSION);
+            Ok(())
+        }
+        #[cfg(unix)]
+        Some("install") => {
+            if args.next().is_some() {
+                return Err("install takes no arguments".into());
+            }
+            install::run()
+        }
         Some("serve") => {
             let config = parse_serve_config(args)?;
             eprintln!(
@@ -69,12 +83,14 @@ fn parse_serve_config(
         .ok()
         .or(file_config.bind_addr)
         .unwrap_or_else(|| DEFAULT_ADDR.into());
-    let mut auth_token = std::env::var(AGENT_TOKEN_ENV).unwrap_or_default();
+    let mut auth_token = std::env::var(AGENT_TOKEN_ENV).ok();
     let mut agent_name = std::env::var(AGENT_NAME_ENV)
         .ok()
         .or(file_config.agent_name)
         .unwrap_or_else(hostname_fallback);
-    let mut phone_addr: Option<String> = None;
+    let mut phone_addr = std::env::var(AGENT_PHONE_ADDR_ENV)
+        .ok()
+        .or(file_config.phone_addr);
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -83,7 +99,7 @@ fn parse_serve_config(
                 bind_addr = next_arg(&mut args, "--addr")?;
             }
             "--token" => {
-                auth_token = next_arg(&mut args, "--token")?;
+                auth_token = Some(next_arg(&mut args, "--token")?);
             }
             "--name" => {
                 agent_name = next_arg(&mut args, "--name")?;
@@ -99,8 +115,20 @@ fn parse_serve_config(
         }
     }
 
+    let auth_token = match auth_token {
+        Some(token) => token,
+        None => std::fs::read_to_string(storage.join("token"))
+            .map_err(|error| {
+                format!(
+                    "read agent token {}: {error}",
+                    storage.join("token").display()
+                )
+            })?
+            .trim()
+            .to_string(),
+    };
     if auth_token.is_empty() {
-        return Err(format!("missing token; set {AGENT_TOKEN_ENV} or pass --token").into());
+        return Err("agent token is empty".into());
     }
 
     let bind_addr = bind_addr.parse::<SocketAddr>()?;
@@ -181,6 +209,8 @@ fn hostname_fallback() -> String {
 fn print_usage() {
     eprintln!(
         "Usage:
+  gitterm-v6-agent install
+  gitterm-v6-agent --version
   gitterm-v6-agent serve [--addr HOST:PORT] [--token TOKEN] [--name NAME]
                          [--phone-addr HOST:PORT|off]
   gitterm-v6-agent attach --endpoint URL --token-ref REF --session ID
@@ -190,7 +220,8 @@ fn print_usage() {
 
 Environment:
   {AGENT_ADDR_ENV}    default: {DEFAULT_ADDR}
-  {AGENT_TOKEN_ENV}   required unless --token is passed
+  {AGENT_TOKEN_ENV}   overrides the private token file
+  {AGENT_PHONE_ADDR_ENV}  overrides config phone_addr
   {AGENT_NAME_ENV}    default: HOSTNAME/COMPUTERNAME/gitterm-v6-agent
   {AGENT_CONFIG_DIR_ENV}  default: ~/.config/gitterm-v6-agent (token, chats and paired phones)
 
@@ -200,8 +231,8 @@ Phone app:
   --phone-addr off turns it off.
 
 Config:
-  ~/.config/gitterm-v6-agent/config.json may set bind_addr and agent_name.
-  Remote tokens are supplied by env/CLI. Local app access uses the private
+  ~/.config/gitterm-v6-agent/config.json may set bind_addr, agent_name and phone_addr.
+  Tokens are read from the token file unless supplied by env/CLI. Local app access uses the private
   token file in the agent config dir and loopback on the same agent port."
     );
 }
@@ -209,6 +240,90 @@ Config:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_config_file_child() {
+        if std::env::var_os("GITTERM_SERVE_FILE_TEST").is_none() {
+            return;
+        }
+        let config = parse_serve_config(Vec::new()).unwrap();
+        assert_eq!(
+            config.auth_token,
+            std::env::var("GITTERM_EXPECT_TOKEN").unwrap()
+        );
+        assert_eq!(config.bind_addr.to_string(), "127.0.0.1:9001");
+        let expected = std::env::var("GITTERM_EXPECT_PHONE").unwrap();
+        assert_eq!(
+            config.phone.map(|phone| phone.bind_addr.to_string()),
+            (expected != "off").then_some(expected)
+        );
+        let config = parse_serve_config(
+            ["--phone-addr", "127.0.0.1:9002", "--token", "flag-token"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(config.auth_token, "flag-token");
+        assert_eq!(
+            config.phone.unwrap().bind_addr.to_string(),
+            "127.0.0.1:9002"
+        );
+    }
+
+    #[test]
+    fn serve_reads_phone_off_and_token_file_without_launch_flags() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("agent");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            r#"{"bind_addr":"127.0.0.1:9001","phone_addr":"off"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("token"), "file-secret\n").unwrap();
+        for (phone, override_env, expected) in [
+            ("off", false, "off"),
+            ("127.0.0.1:9003", false, "127.0.0.1:9003"),
+            ("127.0.0.1:9003", true, "off"),
+        ] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({"bind_addr":"127.0.0.1:9001","phone_addr":phone}).to_string(),
+            )
+            .unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "tests::serve_config_file_child", "--nocapture"])
+                .env("GITTERM_SERVE_FILE_TEST", "1")
+                .env("GITTERM_EXPECT_PHONE", expected)
+                .env(
+                    "GITTERM_EXPECT_TOKEN",
+                    if override_env {
+                        "env-secret"
+                    } else {
+                        "file-secret"
+                    },
+                )
+                .env("HOME", temp.path().join("home"))
+                .env(AGENT_CONFIG_DIR_ENV, &root)
+                .env(
+                    gitterm_core::config_paths::CONFIG_DIR_ENV,
+                    temp.path().join("desktop"),
+                )
+                .env_remove(AGENT_ADDR_ENV)
+                .env_remove(AGENT_TOKEN_ENV)
+                .env_remove(AGENT_PHONE_ADDR_ENV);
+            if override_env {
+                command
+                    .env(AGENT_PHONE_ADDR_ENV, "off")
+                    .env(AGENT_TOKEN_ENV, "env-secret");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
 
     #[test]
     fn agent_storage_override_child() {
