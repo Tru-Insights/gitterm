@@ -7,12 +7,15 @@ use gitterm_core::remote::phone::claude_chats::ChatActivity;
 pub(super) async fn maintain(
     chats: Arc<ClaudeChatRegistry>,
     tasks: Option<Arc<AgentTaskHost>>,
-    phone_serving: bool,
+    phone_serving: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
     let mut awake = KeepAwake { assertion: None };
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tick.tick().await;
+        let phone_serving = phone_serving
+            .as_ref()
+            .is_some_and(|value| value.load(std::sync::atomic::Ordering::Relaxed));
         let hosted_chats = chats.list();
         let chat_busy = hosted_chats
             .iter()

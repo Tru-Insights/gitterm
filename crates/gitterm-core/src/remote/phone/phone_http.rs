@@ -1,7 +1,8 @@
 //! The agent's phone web app (TRU-151).
 //!
 //! A small HTTP server beside the gRPC one, on the agent's host at the
-//! next port up (`--phone-addr` overrides, `off` disables). Plain HTTP:
+//! configured address (`phone_addr: "app"` reuses the desktop listener,
+//! `off` or unset disables). Plain HTTP:
 //! the tailnet's WireGuard already encrypts it, and every URL the pages use
 //! is relative, so `tailscale serve` can front it with HTTPS later.
 //!
@@ -51,10 +52,13 @@ pub struct PhoneServerConfig {
     pub bind_addr: SocketAddr,
     /// The agent's config dir; `phones.json` lives here.
     pub store_dir: PathBuf,
-    /// Asked for explicitly (`--phone-addr`): failing to start is an error
-    /// rather than a logged "phone access disabled".
+    /// Legacy startup hint retained for callers. Opted-in agent hosts now retry
+    /// bind failures regardless of this value.
     pub required: bool,
     pub apns: Option<super::ApnsConfig>,
+    /// Cut over the desktop listener using its enabled flag and Tailscale port.
+    /// When set, bind_addr is ignored.
+    pub app_config_root: Option<PathBuf>,
 }
 
 /// Recent conversations listed beside the running chats.
@@ -463,6 +467,7 @@ pub fn spawn(state: PhoneState, bind_addr: SocketAddr) -> Result<SocketAddr, Str
 
 /// Owned by a desktop host; dropping stops the listener and every phone socket.
 pub struct Server {
+    pub address: SocketAddr,
     shutdown: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -474,10 +479,11 @@ impl Drop for Server {
 }
 pub fn spawn_owned(state: PhoneState, bind_addr: SocketAddr) -> Result<Server, String> {
     let shutdown = state.shutdown.clone();
-    let (_, server) = warp::serve(routes(state))
+    let (address, server) = warp::serve(routes(state))
         .try_bind_ephemeral(bind_addr)
         .map_err(|error| format!("could not listen on {bind_addr}: {error}"))?;
     Ok(Server {
+        address,
         shutdown,
         task: tokio::spawn(server),
     })

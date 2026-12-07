@@ -85,7 +85,8 @@ impl AgentPhoneHost {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
             for tab in &workspace.tabs {
-                if tab.tab_kind.as_deref() == Some("agent")
+                if tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+                    && tab.tab_kind.as_deref() == Some("agent")
                     && tab.agent_config.as_ref().is_some_and(|config| {
                         config.backend() == crate::chat::types::AgentBackend::Claude
                     })
@@ -220,7 +221,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join(".claude/projects/fixture");
         std::fs::create_dir_all(&project).unwrap();
-        for id in ["saved", "running", "terminal", "disabled", "foreign"] {
+        for id in [
+            "saved",
+            "running",
+            "terminal",
+            "disabled",
+            "foreign",
+            "app-hosted",
+            "mirror",
+        ] {
             let transcript = format!(
                 "{}\n{}\n",
                 json!({"type":"user", "cwd":root.path(), "message":{"role":"user","content":format!("Prompt {id}")}}),
@@ -228,10 +237,15 @@ mod tests {
             );
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
-        let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id});
+        let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true});
+        let mut app_tab = tab("app-hosted");
+        app_tab["agent_local"] = json!(false);
+        let mut mirror_tab = tab("mirror");
+        mirror_tab["agent_local"] = json!(false);
+        mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -296,7 +310,15 @@ mod tests {
             .any(|r| r["session_id"] == "running" && r["workspace"]["id"] == "Second"));
         assert!(host.history("saved").unwrap().is_some());
         assert!(host.history("running").unwrap().is_some());
-        for id in ["terminal", "disabled", "foreign", "unowned", "../saved"] {
+        for id in [
+            "terminal",
+            "disabled",
+            "foreign",
+            "unowned",
+            "app-hosted",
+            "mirror",
+            "../saved",
+        ] {
             assert!(host.history(id).unwrap().is_none(), "{id}");
         }
         assert_eq!(host.recordings_dir(), Some(root.path().join("recordings")));

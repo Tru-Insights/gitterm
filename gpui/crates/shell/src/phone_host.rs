@@ -15,141 +15,19 @@ use gitterm_core::{
     },
 };
 use gpui::{App, AppContext, Context, Entity, Global};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
 
-const CONFIG_FILE: &str = "phone-host.json";
-pub const DEFAULT_PORT: u16 = 17778;
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    pub enabled: bool,
-    pub port: u16,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            port: DEFAULT_PORT,
-        }
-    }
-}
-impl Config {
-    fn load(root: &Path) -> Result<Self, String> {
-        match std::fs::read(root.join(CONFIG_FILE)) {
-            Ok(bytes) => {
-                let config: Self = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("Read {CONFIG_FILE}: {e}"))?;
-                if config.port == 0 {
-                    return Err("Phone port must be nonzero".into());
-                }
-                Ok(config)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("Read {CONFIG_FILE}: {e}")),
-        }
-    }
-    fn save(&self, root: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(root).map_err(|e| format!("Create phone config directory: {e}"))?;
-        write_phone_file_atomically(
-            &root.join(CONFIG_FILE),
-            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
-        )
-    }
-    pub fn address(
-        &self,
-        addresses: impl IntoIterator<Item = IpAddr>,
-    ) -> Result<SocketAddr, String> {
-        if !self.enabled {
-            return Err("Phone access is off".into());
-        }
-        let mut addresses: Vec<_> = addresses
-            .into_iter()
-            .filter_map(|ip| match ip {
-                IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]) => {
-                    Some(ip)
-                }
-                _ => None,
-            })
-            .collect();
-        addresses.sort();
-        addresses.first().copied().map(|ip| SocketAddr::from((ip, self.port)))
-            .ok_or_else(|| "Phone access needs a Tailscale IPv4 address (100.64.0.0/10). Connect Tailscale, then retry.".into())
-    }
-}
+#[cfg(test)]
+use gitterm_core::remote::phone::host_config::CONFIG_FILE;
+use gitterm_core::remote::phone::host_config::{Config, interface_addresses};
 
-#[cfg(unix)]
-fn write_phone_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no file name", path.display()))?;
-    let temporary = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        gitterm_core::atomic_file::replace_file_atomically(&temporary, path)
-    })();
-    result.map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("cannot write {}: {error}", path.display())
-    })
-}
-
-#[cfg(not(unix))]
-fn write_phone_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    gitterm_core::atomic_file::write_atomically(path, bytes)
-}
-
-/// Read assigned interface addresses; never fall back to a wildcard or LAN listener.
-fn interface_addresses() -> Result<Vec<IpAddr>, String> {
-    let mut head = std::ptr::null_mut();
-    // getifaddrs owns this linked list until freeifaddrs; copy only AF_INET values.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(format!(
-            "Read network interfaces: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut next = head;
-    let mut result = Vec::new();
-    while !next.is_null() {
-        let entry = unsafe { &*next };
-        if !entry.ifa_addr.is_null()
-            && unsafe { (*entry.ifa_addr).sa_family } as i32 == libc::AF_INET
-        {
-            let addr = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
-            result.push(IpAddr::V4(Ipv4Addr::from(
-                addr.sin_addr.s_addr.to_ne_bytes(),
-            )));
-        }
-        next = entry.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(head) };
-    Ok(result)
-}
 pub(crate) fn native_session_ids(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
 ) -> std::collections::HashSet<String> {
@@ -458,6 +336,12 @@ impl PhoneHost for NativeHost {
 #[derive(Clone)]
 pub(crate) struct PhoneAccess(pub Entity<Service>);
 impl Global for PhoneAccess {}
+pub(crate) enum PhoneReply {
+    List(Result<Vec<PairedPhoneInfo>, String>),
+    Pair(Result<PhonePairing, String>),
+    Revoke(Result<bool, String>),
+}
+
 pub(crate) struct Service {
     pub host: Arc<NativeHost>,
     pub config: Config,
@@ -471,6 +355,8 @@ pub(crate) struct Service {
     valid: bool,
     /// Keeps the Mac from idle-sleeping on the power adapter while the server runs.
     awake: Option<KeepAwake>,
+    agent: Option<Arc<dyn crate::local_agent::LocalAgentLink>>,
+    monitoring: bool,
 }
 
 /// `caffeinate -s` holds macOS's "prevent system sleep" assertion, which macOS
@@ -511,6 +397,20 @@ impl Service {
     }
 
     pub fn install(root: PathBuf, cx: &mut App) -> Result<(), String> {
+        // Isolated launches and tests never probe the user's real agent.
+        let link = (!cfg!(test)
+            && crate::local_agent::lifecycle::manages_root(&root, dirs::home_dir().as_deref()))
+        .then(|| {
+            Arc::new(crate::local_agent::SystemLink) as Arc<dyn crate::local_agent::LocalAgentLink>
+        });
+        Self::install_with_link(root, link, cx)
+    }
+
+    fn install_with_link(
+        root: PathBuf,
+        link: Option<Arc<dyn crate::local_agent::LocalAgentLink>>,
+        cx: &mut App,
+    ) -> Result<(), String> {
         let executor = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -540,17 +440,136 @@ impl Service {
             generation: 0,
             valid,
             awake: None,
+            agent: None,
+            monitoring: link.is_some(),
         });
         cx.set_global(PhoneAccess(service.clone()));
         service.update(cx, |s, cx| {
-            if s.valid && s.config.enabled {
+            if !s.monitoring && s.valid && s.config.enabled {
                 s.start(cx);
             }
         });
+        if let Some(link) = link {
+            service.update(cx, |_, cx| {
+                cx.spawn(async move |service, cx| {
+                    loop {
+                        let transport = link.clone();
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let handshake = transport.handshake()?;
+                                let owns = handshake.capabilities.iter().any(|c| {
+                                    c == gitterm_core::remote::client::PHONE_HOST_CAPABILITY
+                                });
+                                let status = if owns {
+                                    Some(transport.phone_host(None))
+                                } else {
+                                    None
+                                };
+                                Ok::<_, String>(status)
+                            })
+                            .await;
+                        if service
+                            .update(cx, |s, cx| s.agent_probed(link.clone(), result, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(5))
+                            .await;
+                    }
+                })
+                .detach();
+            });
+        }
         Ok(())
     }
+
+    fn agent_probed(
+        &mut self,
+        link: Arc<dyn crate::local_agent::LocalAgentLink>,
+        result: Result<
+            Option<Result<gitterm_core::remote::client::PhoneHostResponse, String>>,
+            String,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        let first = self.monitoring;
+        self.monitoring = false;
+        match result {
+            Ok(Some(status)) => {
+                if self.agent.is_none() {
+                    self.generation += 1;
+                }
+                self.server = None;
+                self.address = None;
+                self.phones = None;
+                self.awake = None;
+                self.agent = Some(link);
+                self.agent_status(status);
+            }
+            Ok(None) => {
+                if self.agent.take().is_some() || first {
+                    // Reload changes made by the agent so rollback keeps panel on/off.
+                    match Config::load(&self.root) {
+                        Ok(config) => {
+                            self.config = config;
+                            self.valid = true;
+                            self.start(cx);
+                        }
+                        Err(error) => {
+                            self.valid = false;
+                            self.status = error;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                // Loss of transport is not a transfer of ownership. Only a new
+                // authenticated handshake without the capability restores local hosting.
+                if self.agent.is_some() {
+                    self.status = error;
+                } else if first && self.valid {
+                    self.start(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn agent_status(
+        &mut self,
+        result: Result<gitterm_core::remote::client::PhoneHostResponse, String>,
+    ) {
+        match result {
+            Ok(status) => {
+                self.config.enabled = status.enabled;
+                self.status = status.status;
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !self.valid {
+        if let Some(link) = self.agent.clone() {
+            let generation = self.generation;
+            let call = cx
+                .background_executor()
+                .spawn(async move { link.phone_host(Some(enabled)) });
+            cx.spawn(async move |service, cx| {
+                let result = call.await;
+                _ = service.update(cx, |s, cx| {
+                    if s.generation == generation && s.agent.is_some() {
+                        s.agent_status(result);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if !self.valid || self.monitoring {
             return;
         }
         let config = Config {
@@ -570,6 +589,9 @@ impl Service {
         self.server = None;
         self.address = None;
         self.awake = None;
+        if self.agent.is_some() || self.monitoring {
+            return;
+        }
         if !self.config.enabled {
             self.status = "Phone access is off".into();
             cx.notify();
@@ -597,7 +619,11 @@ impl Service {
         result: Result<SocketAddr, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.generation != generation || !self.config.enabled {
+        if self.generation != generation
+            || !self.config.enabled
+            || self.agent.is_some()
+            || self.monitoring
+        {
             return;
         }
         // Binding is quick and stays on the owner thread: a prepared start
@@ -755,6 +781,35 @@ impl crate::Shell {
             return;
         };
         let key = call.remote_id;
+        if let Some(link) = call.client.read(cx).agent.clone() {
+            let generation = call.client.read(cx).generation;
+            let access = call.client.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { link.phone_call(call.request) });
+            cx.spawn(async move |shell, cx| {
+                let result = result.await;
+                _ = shell.update(cx, |shell, cx| {
+                    if access.read(cx).generation != generation || access.read(cx).agent.is_none() {
+                        return;
+                    }
+                    let revoked = matches!(result, PhoneReply::Revoke(_));
+                    panel.update(cx, |p, cx| match result {
+                        PhoneReply::List(result) => p.phones_loaded(&key, result, cx),
+                        PhoneReply::Pair(result) => p.pairing_created(&key, result, cx),
+                        PhoneReply::Revoke(result) => {
+                            p.panel.revoked(&key, result, |_| Ok(()));
+                            cx.notify();
+                        }
+                    });
+                    if revoked {
+                        shell.local_phone_call(None, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         // Pair/revoke persist through the same registry used by the live server.
         // They never pass through the Iced DesktopStore/settings writer.
         match call.request {
@@ -781,7 +836,9 @@ impl crate::Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_agent::LocalAgentLink as _;
     use gitterm_core::chat::types::{RuntimeRequestKind, TurnStatus};
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn gpui_phone_replies_match_mobile_bridge_fixtures() {
@@ -966,6 +1023,163 @@ mod tests {
             json!({"id":1,"name":"Renamed"})
         );
     }
+    #[derive(Default)]
+    struct PhoneAgent(std::sync::Mutex<Vec<String>>);
+    impl crate::local_agent::LocalAgentLink for PhoneAgent {
+        fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
+            Ok(gitterm_core::remote::client::RemoteAgentHandshake {
+                owns_tasks: false,
+                remote_id: "fixture".into(),
+                endpoint: "http://127.0.0.1:8797".into(),
+                agent_name: "fixture".into(),
+                agent_version: "fixture".into(),
+                protocol_version: 1,
+                capabilities: vec![gitterm_core::remote::client::PHONE_HOST_CAPABILITY.into()],
+                home_dir: "/fixture".into(),
+            })
+        }
+        fn connect(
+            &self,
+            _: crate::local_agent::Hello,
+        ) -> Result<crate::local_agent::Connection, String> {
+            Err("unused".into())
+        }
+        fn phone_host(
+            &self,
+            enabled: Option<bool>,
+        ) -> Result<gitterm_core::remote::client::PhoneHostResponse, String> {
+            self.0.lock().unwrap().push(format!("enabled {enabled:?}"));
+            Ok(gitterm_core::remote::client::PhoneHostResponse {
+                enabled: enabled.unwrap_or(true),
+                address: "127.0.0.1:17778".into(),
+                status: "agent fixture".into(),
+            })
+        }
+        fn phone_call(
+            &self,
+            request: gitterm_core::remote::phone_panel::PhoneRequest,
+        ) -> PhoneReply {
+            use gitterm_core::remote::phone_panel::PhoneRequest;
+            match request {
+                PhoneRequest::List => {
+                    self.0.lock().unwrap().push("list".into());
+                    PhoneReply::List(Ok(vec![PairedPhoneInfo {
+                        id: "fixture-phone".into(),
+                        name: "fixture".into(),
+                        scope: "act".into(),
+                        created_unix_secs: 0,
+                        last_seen_unix_secs: 0,
+                    }]))
+                }
+                PhoneRequest::Create { scope, .. } => {
+                    self.0.lock().unwrap().push(format!("pair {scope}"));
+                    PhoneReply::Pair(Ok(PhonePairing {
+                        pairing_url: "http://127.0.0.1:17778/pair#fixture".into(),
+                        short_code: "ABCD-EFGH".into(),
+                        scope: scope.into(),
+                        expires_unix_secs: 0,
+                    }))
+                }
+                PhoneRequest::Revoke { id } => {
+                    self.0.lock().unwrap().push(format!("revoke {id}"));
+                    PhoneReply::Revoke(Ok(true))
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn initial_phone_host_capability_prevents_native_start(cx: &mut gpui::TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        Config {
+            enabled: true,
+            port: 17778,
+        }
+        .save(dir.path())
+        .unwrap();
+        let agent = Arc::new(PhoneAgent::default());
+        cx.update(|cx| {
+            Service::install_with_link(dir.path().into(), Some(agent.clone()), cx).unwrap()
+        });
+        cx.run_until_parked();
+        cx.read_global::<PhoneAccess, _>(|access, cx| {
+            let service = access.0.read(cx);
+            assert!(service.agent.is_some());
+            assert!(service.server_is_stopped());
+            assert_eq!(service.status, "agent fixture");
+        });
+        assert_eq!(*agent.0.lock().unwrap(), ["enabled None"]);
+        assert!(!dir.path().join("phones.json").exists());
+    }
+
+    #[gpui::test]
+    fn agent_ownership_stops_native_listener_and_routes_the_local_panel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::remote_shell_tests::{draw, fixture};
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let root = f.root.path().join("phone");
+        cx.update(|_, cx| Service::install(root.clone(), cx).unwrap());
+        let service = cx.read(|cx| cx.global::<PhoneAccess>().0.clone());
+        // Begin with a real isolated NativeHost listener, then cut it over.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let agent = Arc::new(PhoneAgent::default());
+        service.update(cx, |s, cx| {
+            s.config.enabled = true;
+            s.finish_start(0, Ok(address), cx);
+            assert!(s.server.is_some());
+            s.agent_probed(agent.clone(), Ok(Some(agent.phone_host(None))), cx);
+            assert!(s.server_is_stopped());
+            let generation = s.generation;
+            s.finish_start(generation, Ok(address), cx);
+            assert!(s.server_is_stopped());
+            s.agent_probed(agent.clone(), Err("transport lost".into()), cx);
+            assert!(s.agent.is_some());
+        });
+        f.shell.update_in(cx, |shell, window, cx| {
+            shell.open_local_phone_panel(window, cx)
+        });
+        draw(cx);
+        let panel = cx.read(|cx| f.shell.read(cx).phone_panel().unwrap().clone());
+        panel.update(cx, |p, cx| p.create(cx));
+        draw(cx);
+        cx.read(|cx| {
+            assert!(panel.read(cx).panel.pairing.is_some());
+            assert_eq!(panel.read(cx).panel.phones.as_ref().unwrap().len(), 1);
+        });
+        panel.update(cx, |p, cx| p.revoke("fixture-phone".into(), cx));
+        draw(cx);
+        service.update(cx, |s, cx| s.set_enabled(false, cx));
+        draw(cx);
+        assert_eq!(
+            *agent.0.lock().unwrap(),
+            [
+                "enabled None",
+                "list",
+                "pair view",
+                "revoke fixture-phone",
+                "list",
+                "enabled Some(false)"
+            ]
+        );
+        assert!(!root.join("phones.json").exists());
+        service.update(cx, |s, cx| {
+            assert!(!s.config.enabled);
+            assert!(s.server_is_stopped());
+            // A handshake without ownership restores the existing local path.
+            s.agent_probed(agent.clone(), Ok(None), cx);
+            assert!(s.agent.is_none());
+            s.config.enabled = true;
+            let generation = s.generation;
+            s.finish_start(generation, Ok("127.0.0.1:0".parse().unwrap()), cx);
+            assert!(s.server.is_some());
+        });
+    }
+
     #[gpui::test]
     fn a_prepared_start_cannot_listen_after_access_is_off(cx: &mut gpui::TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);

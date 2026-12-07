@@ -242,7 +242,24 @@ pub struct RemoteAgentBackend {
     client_version: &'static str,
 }
 
+pub use super::protocol::v6::PhoneHostResponse;
+pub const PHONE_HOST_CAPABILITY: &str = "phone_host";
+
 impl RemoteAgentBackend {
+    pub async fn phone_host(
+        &self,
+        enabled: Option<bool>,
+    ) -> Result<PhoneHostResponse, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::PhoneHostRequest { enabled });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config().endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .phone_host(request)
+            .await
+            .map(|r| r.into_inner())
+            .map_err(|e| RemoteAgentClientError::new(format!("phone_host failed: {}", e.message())))
+    }
+
     /// A one-time pairing for a phone named `device_name` (capability
     /// "phone").
     pub async fn create_phone_pairing(
