@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const AGENT_CONFIG_DIR_NAME: &str = "gitterm-v6-agent";
 pub const AGENT_SERVICE_LABEL: &str = "com.cree8.gitterm.v6.agent";
+/// Bundle builds include a sortable source revision after the package version.
+pub const AGENT_VERSION: &str = match option_env!("GITTERM_V6_AGENT_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub const AGENT_TOKEN_SERVICE: &str = "gitterm-v6-agent";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -12,6 +18,8 @@ pub struct AgentConfigFile {
     pub bind_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apns: Option<ApnsConfig>,
 }
@@ -41,7 +49,7 @@ impl AgentConfigFile {
         Self::load_from_path(&Self::file_path())
     }
 
-    fn load_from_path(path: &std::path::Path) -> Result<Option<Self>, String> {
+    pub fn load_from_path(path: &std::path::Path) -> Result<Option<Self>, String> {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

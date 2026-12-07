@@ -45,8 +45,9 @@ impl TaskHostOwner {
         if !self.delivers() {
             return;
         }
+        self.retry_agent_receipts();
         let auto_tell = self.auto_tell();
-        let chats = delivery_chats(cx);
+        let chats = self.delivery_chats(cx);
         let tick = if self.is_live() && !crate::safe_mode::active(cx) {
             self.host.deliver_finished(&chats, auto_tell)
         } else {
@@ -92,7 +93,7 @@ impl TaskHostOwner {
         }
         let ready = self
             .host
-            .final_workers_ready(&delivery_chats(cx), self.auto_tell());
+            .final_workers_ready(&self.delivery_chats(cx), self.auto_tell());
         let closing = self.start_final_worker_closes(&ready);
         if closing.is_empty() {
             return;
@@ -171,7 +172,7 @@ impl TaskHostOwner {
             && !self.host.store().as_ref().is_some_and(|store| {
                 store.delegations().iter().any(|d| {
                     self.own_delegations.contains_key(&d.delegation_id)
-                        && delivery_chats(cx).iter().any(|chat| {
+                        && self.delivery_chats(cx).iter().any(|chat| {
                             chat.tab_id == tab_id && chat.session_uid == d.parent.session_uid
                         })
                 })
@@ -180,7 +181,7 @@ impl TaskHostOwner {
             return;
         }
         // Read again for each chat: the previous submission changed its state.
-        let chats = delivery_chats(cx);
+        let chats = self.delivery_chats(cx);
         if !chats.iter().any(|chat| chat.tab_id == tab_id) {
             eprintln!("[delegation] not sent: requesting chat tab {tab_id} is gone");
         }
@@ -222,7 +223,7 @@ impl TaskHostOwner {
 
     fn card_notice(&self, tab_id: usize, notice: String, cx: &mut Context<Self>) {
         eprintln!("[delegation] chat {tab_id}: {notice}");
-        if let Some(pane) = chat_pane(tab_id, cx) {
+        if let Some(pane) = self.delivery_pane(tab_id, cx) {
             pane.update(cx, |pane, cx| pane.show_notice(notice, cx));
         }
     }
@@ -239,9 +240,28 @@ impl TaskHostOwner {
         if !self.is_live() || !self.delivers() {
             return;
         }
-        let chats = delivery_chats(cx);
+        let tab_id = chat_pane(tab_id, cx)
+            .and_then(|pane| self.agent_delivery_target(&pane.read(cx).target().session_uid))
+            .unwrap_or(tab_id);
+        let chats = self.delivery_chats(cx);
         match action {
             A::SendDelegation { id, finding_ids } => {
+                if let Some(recipient) = self.agent_recipient(tab_id) {
+                    match self.host.durable_manual_agent_send(
+                        &chats,
+                        tab_id,
+                        &id,
+                        &finding_ids,
+                        recipient,
+                    ) {
+                        Ok(delivery) => {
+                            self.send_agent_delivery(&delivery, cx);
+                            cx.notify();
+                        }
+                        Err(error) => self.card_notice(tab_id, format!("Not sent: {error}"), cx),
+                    }
+                    return;
+                }
                 let effects =
                     self.host
                         .send_delegation(&chats, tab_id, &id, &finding_ids, self.auto_tell());
@@ -324,7 +344,7 @@ impl TaskHostOwner {
             .flatten()
             .map(|send| send.delegation_id.clone())
             .collect();
-        if let Some(pane) = chat_pane(tab_id, cx) {
+        if let Some(pane) = self.delivery_pane(tab_id, cx) {
             pane.update(cx, |pane, cx| pane.set_delivery_held(held, cx));
         }
     }
@@ -337,7 +357,7 @@ impl TaskHostOwner {
     fn submit(&mut self, submission: Submission, cx: &mut Context<Self>) {
         let (tab_id, delivery) = (submission.tab_id, submission.delivery);
         let ids = &submission.batch.delegation_ids;
-        let chats = delivery_chats(cx);
+        let chats = self.delivery_chats(cx);
         let completion = if ids
             .iter()
             .any(|id| self.host.chat_delegation(&chats, tab_id, id).is_err())
@@ -349,6 +369,11 @@ impl TaskHostOwner {
             None
         } else if !self.continues("submit") {
             None
+        } else if self.submit_to_agent(&submission, cx) {
+            // Async acknowledgement owns this reservation, including unknown
+            // outcomes after disconnect. Pane delivery below stays synchronous.
+            cx.notify();
+            return;
         } else {
             self.write_into_chat(&submission, cx)
         };
@@ -357,7 +382,7 @@ impl TaskHostOwner {
                 self.host.delivery_completed(tab_id, delivery, completion)
         {
             eprintln!("[delegation] {ids:?}: delivery acknowledgement failed: {error}");
-            if let Some(pane) = chat_pane(tab_id, cx) {
+            if let Some(pane) = self.delivery_pane(tab_id, cx) {
                 pane.update(cx, |pane, cx| {
                     pane.show_notice(
                         format!(
@@ -392,7 +417,7 @@ impl TaskHostOwner {
                 }
             });
         }
-        let Some(pane) = chat_pane(submission.tab_id, cx) else {
+        let Some(pane) = self.delivery_pane(submission.tab_id, cx) else {
             eprintln!(
                 "[delegation] {:?}: not sent: requesting chat tab {} is gone",
                 submission.batch.delegation_ids, submission.tab_id
@@ -436,13 +461,17 @@ pub(crate) fn forward_turn_ends(
                     .get(workspace.0.saturating_sub(1) as usize)
             })
             .is_some_and(crate::work_background::local)
-            && !view.read(cx).is_remote();
+            && !view.read(cx).is_remote()
+            && !view.read(cx).is_agent_local();
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
             host.update(cx, |host, cx| {
                 if local && let Some(reading) = &event.0 {
                     host.observe_claude_rate_limit(reading, cx);
                 }
-                host.chat_turn_ended(tab_id, cx);
+                // Agent ChatState is the authority for turn ends and limits.
+                if !view.read(cx).is_agent_local() {
+                    host.chat_turn_ended(tab_id, cx);
+                }
             });
         }
     })
@@ -452,6 +481,7 @@ pub(crate) fn forward_turn_ends(
 pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
     chat_panes(cx)
         .into_iter()
+        .filter(|pane| !pane.read(cx).is_agent_local())
         .map(|pane| {
             let pane = pane.read(cx);
             let target = pane.target();
@@ -478,4 +508,32 @@ fn chat_panes(cx: &App) -> Vec<Entity<crate::chat::ChatPane>> {
         .and_then(|source| source.owner.upgrade())
         .map(|owner| owner.read(cx).chats.values().cloned().collect())
         .unwrap_or_default()
+}
+
+impl TaskHostOwner {
+    fn delivery_pane(&self, tab_id: usize, cx: &App) -> Option<Entity<crate::chat::ChatPane>> {
+        chat_panes(cx).into_iter().find(|pane| {
+            let pane = pane.read(cx);
+            let target = pane.target();
+            self.agent_delivery_target(&target.session_uid)
+                .unwrap_or(target.tab_id)
+                == tab_id
+        })
+    }
+}
+
+pub(super) fn agent_registered(uid: &str, agent_chat_id: &str, cx: &mut App) {
+    if let Some(pane) = chat_panes(cx).into_iter().find(|pane| {
+        let pane = pane.read(cx);
+        pane.is_agent_local() && pane.target().session_uid == uid
+    }) {
+        pane.update(cx, |pane, cx| pane.agent_registered(agent_chat_id, cx));
+    }
+}
+
+pub(super) fn is_agent_pane(uid: &str, cx: &App) -> bool {
+    chat_panes(cx).iter().any(|pane| {
+        let pane = pane.read(cx);
+        pane.is_agent_local() && pane.target().session_uid == uid
+    })
 }

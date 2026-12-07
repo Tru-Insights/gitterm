@@ -300,7 +300,9 @@ fn live_delivery_busy_closed_and_restart_preserve_undelivered_results(cx: &mut T
 }
 
 #[gpui::test]
-fn live_delivery_restores_unstarted_background_parent_without_selecting_it(cx: &mut TestAppContext) {
+fn live_delivery_restores_unstarted_background_parent_without_selecting_it(
+    cx: &mut TestAppContext,
+) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     if child("live_delivery_restores_unstarted_background_parent_without_selecting_it") {
         return;
@@ -320,7 +322,9 @@ fn live_card_send_launches_restored_unstarted_parent(cx: &mut TestAppContext) {
 #[gpui::test]
 fn safe_mode_keeps_held_restored_parent_result_undelivered(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("safe_mode_keeps_held_restored_parent_result_undelivered") { return; }
+    if child("safe_mode_keeps_held_restored_parent_result_undelivered") {
+        return;
+    }
     deliver_to_restored_unstarted_parent(false, true, cx);
 }
 
@@ -336,14 +340,18 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
              "active_tab":0, "tabs":[tab("selected-caller")]},
             {"name":"Background", "abbrev":"B", "dir":d.git.repo, "color":"green",
              "active_tab":0, "tabs":[tab(&d.parent)]}
-        ]})).unwrap(),
-    ).unwrap();
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
     d.stop(cx);
     wait_until(cx, |_| HostLock::acquire(&d.fixture.iced).is_ok());
     cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(safe)));
     let (restarted, _) = start(&d.fixture, cx);
     d.owner = restarted;
-    let services = d.owner.read_with(cx, |owner, _| owner.host().services().clone());
+    let services = d
+        .owner
+        .read_with(cx, |owner, _| owner.host().services().clone());
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::chat::policy::install_live(services, cx).unwrap();
@@ -355,15 +363,23 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
     let (shell, cx) = cx.add_window_view(|window, cx| {
         let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
         crate::Shell::with_owner(
-            Rc::new(crate::data::LocalData(owner.clone())), owner, &layout, true, window, cx,
-        ).unwrap()
+            Rc::new(crate::data::LocalData(owner.clone())),
+            owner,
+            &layout,
+            true,
+            window,
+            cx,
+        )
+        .unwrap()
     });
     let selected = shell.read_with(cx, |shell, cx| {
         (shell.active_workspace(cx), shell.active(cx).active_session)
     });
-    let pane = shell.read_with(cx, |shell, cx| {
-        shell.owner.read(cx).chats.get(&d.parent).cloned()
-    }).expect("restored background parent must be registered before any selection");
+    let pane = shell
+        .read_with(cx, |shell, cx| {
+            shell.owner.read(cx).chats.get(&d.parent).cloned()
+        })
+        .expect("restored background parent must be registered before any selection");
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
     let program = super::delivery_tests::fake_claude(d.fixture.iced.parent().unwrap());
@@ -371,41 +387,67 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
     std::fs::copy(program, bin).unwrap();
     assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
     let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
-    let chats = vec![pane.read_with(cx, |pane, _| gitterm_core::task_host::DeliveryChat {
-        tab_id: tab,
-        session_uid: pane.target().session_uid,
-        chat_session_id: pane.chat_session_id(),
-        remote: false,
-        streaming: true,
-    })];
+    let chats = vec![
+        pane.read_with(cx, |pane, _| gitterm_core::task_host::DeliveryChat {
+            tab_id: tab,
+            session_uid: pane.target().session_uid,
+            chat_session_id: pane.chat_session_id(),
+            remote: false,
+            streaming: true,
+        }),
+    ];
     d.owner.update(cx, |owner, _| {
         owner.submit_hook = None;
         if !manual {
             // The result is held until the restored chat can accept a prompt.
             let effects = owner.host_mut().flush_delivery(&chats, tab, true);
-            assert!(!effects.iter().any(|effect| matches!(effect, DeliveryEffect::Submit(_))));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, DeliveryEffect::Submit(_)))
+            );
             assert!(owner.host().delivery_held(tab, "background-restart"));
         }
     });
     if manual {
-        d.owner.update(cx, |owner, cx| owner.card_action(tab, CardAction::SendDelegation {
-            id: "background-restart".into(), finding_ids: vec![],
-        }, cx));
+        d.owner.update(cx, |owner, cx| {
+            owner.card_action(
+                tab,
+                CardAction::SendDelegation {
+                    id: "background-restart".into(),
+                    finding_ids: vec![],
+                },
+                cx,
+            )
+        });
     } else {
         d.tick(cx);
     }
     if safe {
-        for _ in 0..3 { d.tick(cx); }
-        assert_eq!(shell.read_with(cx, |shell, _| shell.browser.bar(crate::workspace_bar::Colors::new(true)).action),
-            Some(crate::workspace_bar::BrowserAction::Open));
-        d.owner.update(cx, |owner, cx| owner.chat_turn_ended(tab, cx));
+        for _ in 0..3 {
+            d.tick(cx);
+        }
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell
+                .browser
+                .bar(crate::workspace_bar::Colors::new(true))
+                .action),
+            Some(crate::workspace_bar::BrowserAction::Open)
+        );
+        d.owner
+            .update(cx, |owner, cx| owner.chat_turn_ended(tab, cx));
         assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
         assert!(pane.read_with(cx, |pane, _| pane.user_prompts().is_empty()));
-        let record = TaskStore::load(d.fixture.source()).unwrap()
-            .delegation("background-restart").unwrap().clone();
+        let record = TaskStore::load(d.fixture.source())
+            .unwrap()
+            .delegation("background-restart")
+            .unwrap()
+            .clone();
         assert!(!record.is_delivered());
         assert!(record.dismissed_at.is_none());
-        assert!(d.owner.read_with(cx, |owner, _| owner.host().delivery_held(tab, "background-restart")));
+        assert!(d.owner.read_with(cx, |owner, _| {
+            owner.host().delivery_held(tab, "background-restart")
+        }));
         // A normal launch uses the unchanged path and delivers the same held report.
         cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
         d.tick(cx);
@@ -417,12 +459,26 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
     wait_until(cx, |_| d.git.repo.join("prompts.jsonl").exists());
     assert!(d.record("background-restart", cx).is_delivered());
     assert_eq!(pane.read_with(cx, |pane, _| pane.user_prompts().len()), 1);
-    assert_eq!(std::fs::read_to_string(d.git.repo.join("prompts.jsonl")).unwrap().lines().count(), 1);
-    assert_eq!(shell.read_with(cx, |shell, cx| {
-        (shell.active_workspace(cx), shell.active(cx).active_session)
-    }), selected);
-    assert!(TaskStore::load(d.fixture.source()).unwrap()
-        .delegation("background-restart").unwrap().is_delivered());
+    assert_eq!(
+        std::fs::read_to_string(d.git.repo.join("prompts.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| {
+            (shell.active_workspace(cx), shell.active(cx).active_session)
+        }),
+        selected
+    );
+    assert!(
+        TaskStore::load(d.fixture.source())
+            .unwrap()
+            .delegation("background-restart")
+            .unwrap()
+            .is_delivered()
+    );
     pane.update(cx, |pane, cx| pane.close(cx));
     d.stop(cx);
 }
@@ -744,25 +800,362 @@ fn live_card_cancel_stops_fake_running_consult(cx: &mut TestAppContext) {
 #[gpui::test]
 fn safe_mode_leaves_old_codex_requests_queued_while_new_requests_run(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("safe_mode_leaves_old_codex_requests_queued_while_new_requests_run") { return; }
+    if child("safe_mode_leaves_old_codex_requests_queued_while_new_requests_run") {
+        return;
+    }
     let d = LiveDelivery::new(cx);
     let mut old = finished_review("old-queued", &d, cx);
     old.status = DelegationStatus::Requested;
     old.result = None;
-    d.owner.update(cx, |owner, _| owner.host_mut().store_mut().as_mut().unwrap().insert_delegation(old).unwrap());
+    d.owner.update(cx, |owner, _| {
+        owner
+            .host_mut()
+            .store_mut()
+            .as_mut()
+            .unwrap()
+            .insert_delegation(old)
+            .unwrap()
+    });
     cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
     d.owner.update(cx, |owner, cx| owner.start_queued_runs(cx));
-    assert_eq!(d.record("old-queued", cx).status, DelegationStatus::Requested);
+    assert_eq!(
+        d.record("old-queued", cx).status,
+        DelegationStatus::Requested
+    );
     assert!(!d._fake.file("ready", 1).exists());
     // The same caller can request new work without admitting or failing the saved request.
     d.insert_result(finished_review("rerun-source", &d, cx), cx);
-    d.action(CardAction::RerunDelegation { id: "rerun-source".into() }, cx);
-    wait_until(cx, |cx| d.owner.read_with(cx, |owner, _| owner.host().store().as_ref().unwrap().delegations().len() == 3));
-    let new = d.owner.read_with(cx, |owner, _| owner.host().store().as_ref().unwrap().delegations()[2].delegation_id.clone());
+    d.action(
+        CardAction::RerunDelegation {
+            id: "rerun-source".into(),
+        },
+        cx,
+    );
+    wait_until(cx, |cx| {
+        d.owner.read_with(cx, |owner, _| {
+            owner.host().store().as_ref().unwrap().delegations().len() == 3
+        })
+    });
+    let new = d.owner.read_with(cx, |owner, _| {
+        owner.host().store().as_ref().unwrap().delegations()[2]
+            .delegation_id
+            .clone()
+    });
     wait_until(cx, |cx| d.record(&new, cx).status.is_final());
     d.tick(cx);
     assert!(d.record(&new, cx).is_delivered());
     assert!(!d.record("rerun-source", cx).is_delivered());
-    assert_eq!(d.record("old-queued", cx).status, DelegationStatus::Requested);
+    assert_eq!(
+        d.record("old-queued", cx).status,
+        DelegationStatus::Requested
+    );
+    d.stop(cx);
+}
+
+#[gpui::test]
+fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru150_live_link_hello_readiness_drop_and_reconnect") {
+        return;
+    }
+    use crate::local_agent::{Command, Connection, Event, Hello, LocalAgentLink};
+    use std::{collections::VecDeque, sync::Mutex};
+    use tokio::sync::mpsc;
+    #[derive(Default)]
+    struct Link {
+        hellos: Mutex<Vec<Hello>>,
+        connections: Mutex<VecDeque<Connection>>,
+    }
+    impl LocalAgentLink for Link {
+        fn connect(&self, hello: Hello) -> Result<Connection, String> {
+            self.hellos.lock().unwrap().push(hello);
+            self.connections
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or("offline".into())
+        }
+    }
+    let d = LiveDelivery::new(cx);
+    let link = Arc::new(Link::default());
+    let mut events = Vec::new();
+    let mut outputs = Vec::new();
+    for _ in 0..2 {
+        let (commands, output) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        link.connections.lock().unwrap().push_back(Connection {
+            agent: crate::local_agent::agent_under(&d.fixture.iced).unwrap(),
+            client: Arc::new(crate::remote_client::Offline),
+            commands,
+            events: receiver,
+        });
+        events.push(sender);
+        outputs.push(output);
+    }
+    d.owner.update(cx, |owner, cx| {
+        owner.test_replace_agent_link(link.clone(), cx)
+    });
+    wait_until(cx, |_| !link.hellos.lock().unwrap().is_empty());
+    let expected = d.owner.read_with(cx, |owner, _| {
+        (
+            owner.task_endpoint().unwrap(),
+            owner.browser_endpoint().unwrap(),
+            owner.host().services().task_mcp().token().to_owned(),
+        )
+    });
+    {
+        let hellos = link.hellos.lock().unwrap();
+        let hello = &hellos[0];
+        assert_eq!(hello.task_mcp_url, expected.0);
+        assert_eq!(hello.browser_mcp_url, expected.1);
+        assert_eq!(hello.task_mcp_token, expected.2);
+        assert!(!hello.browser_mcp_token.is_empty());
+        assert_eq!(hello.app_pid, std::process::id());
+        assert!(!hello.app_version.is_empty());
+    }
+    let uid = uuid::Uuid::new_v4().to_string();
+    let registration = Event::Registered {
+        session_uid: uid.clone(),
+        agent_chat_id: "agent-handle".into(),
+        claude_session_id: None,
+        workspace: "FX".into(),
+        cwd: d.git.repo.clone(),
+    };
+    events[0].send(registration.clone()).unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        matches!(outputs[0].try_recv(), Ok(Command::Ack { .. }))
+    });
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
+    events[0].send(Event::ReplayDone).unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        matches!(outputs[0].try_recv(), Ok(Command::Ready))
+    });
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
+    // A remote stream closes on its runtime thread, while the foreground
+    // receiver is parked. Its sender must not retain a GPUI task waker.
+    let disconnected = events.remove(0);
+    std::thread::spawn(move || drop(disconnected)).join().unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err()
+    });
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        link.hellos.lock().unwrap().len() >= 2
+    });
+    events[0].send(registration).unwrap();
+    events[0].send(Event::ReplayDone).unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        matches!(outputs[1].try_recv(), Ok(Command::Ready))
+    });
+    assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_ok());
+    events[0]
+        .send(Event::Unregistered {
+            session_uid: uid.clone(),
+        })
+        .unwrap();
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err()
+    });
+    d.stop(cx);
+}
+
+#[gpui::test]
+fn tru150_terminal_caller_uid_collision_is_rejected(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru150_terminal_caller_uid_collision_is_rejected") {
+        return;
+    }
+    use crate::local_agent::{Command, Connection, Event};
+    let d = LiveDelivery::new(cx);
+    let uid = uuid::Uuid::new_v4().to_string();
+    let (commands, mut output) = tokio::sync::mpsc::unbounded_channel();
+    let (_events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    d.owner.update(cx, |owner, cx| {
+        owner.host_mut().issue_caller(&uid);
+        owner
+            .terminal_callers
+            .push(gitterm_core::delegation_state::Caller {
+                target: gitterm_core::session::Target {
+                    tab_id: 12345,
+                    session_uid: uid.clone(),
+                    task_id: None,
+                    task_session_id: None,
+                },
+                tab: gitterm_core::delegations::CallerTab {
+                    session_uid: uid.clone(),
+                    chat_session_id: None,
+                    workspace: "FX".into(),
+                    cwd: d.git.repo.clone(),
+                    remote: false,
+                    home: d.git.root.clone(),
+                    repos: vec![d.git.repo.clone()],
+                },
+                workspace_uid: 1,
+                local_root: Some(d.git.root.clone()),
+            });
+        let (generation, _) = owner.agent_connected(
+            Connection {
+                agent: crate::local_agent::agent_under(&d.fixture.iced).unwrap(),
+                client: Arc::new(crate::remote_client::Offline),
+                commands,
+                events: receiver,
+            },
+            cx,
+        );
+        owner.agent_event(
+            generation,
+            Event::Registered {
+                session_uid: uid.clone(),
+                agent_chat_id: "intruder".into(),
+                claude_session_id: None,
+                workspace: "FX".into(),
+                cwd: d.git.repo.clone(),
+            },
+            cx,
+        );
+        assert!(matches!(output.try_recv().unwrap(), Command::Reject { .. }));
+        owner.agent_disconnected(cx);
+        assert!(
+            owner
+                .host()
+                .require_issued_caller(Some(&uid), "terminal")
+                .is_ok(),
+            "agent drop must not revoke terminal authority"
+        );
+    });
+    d.stop(cx);
+}
+
+#[gpui::test]
+fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    if child("tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off") {
+        return;
+    }
+    use crate::local_agent::{Command, Connection, Event};
+    let d = LiveDelivery::new(cx);
+    std::fs::write(
+        d.fixture.iced.join("settings.json"),
+        br#"{"delegations":{"auto_tell":false}}"#,
+    )
+    .unwrap();
+    let uid = uuid::Uuid::new_v4().to_string();
+    let registration = Event::Registered {
+        session_uid: uid.clone(),
+        agent_chat_id: "busy-agent".into(),
+        claude_session_id: None,
+        workspace: "FX".into(),
+        cwd: d.git.repo.clone(),
+    };
+    let connect = |cx: &mut TestAppContext| {
+        let (commands, output) = tokio::sync::mpsc::unbounded_channel();
+        let (_events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let generation = d.owner.update(cx, |owner, cx| {
+            let (generation, _) = owner.agent_connected(
+                Connection {
+                    agent: crate::local_agent::agent_under(&d.fixture.iced).unwrap(),
+                    client: Arc::new(crate::remote_client::Offline),
+                    commands,
+                    events: receiver,
+                },
+                cx,
+            );
+            owner.agent_event(generation, registration.clone(), cx);
+            owner.agent_event(generation, Event::ReplayDone, cx);
+            generation
+        });
+        (generation, output)
+    };
+    let (generation, mut output) = connect(cx);
+    assert!(matches!(output.try_recv(), Ok(Command::Ack { .. })));
+    assert_eq!(output.try_recv().unwrap(), Command::Ready);
+    d.owner.update(cx, |owner, cx| {
+        owner.agent_event(
+            generation,
+            Event::State {
+                session_uid: uid.clone(),
+                busy: true,
+                turn_ended: false,
+                rate_limit_json: None,
+            },
+            cx,
+        )
+    });
+    let mut result = worker_delegation("manual-agent", "worker", "child-manual");
+    result.parent = gitterm_core::tasks::DelegationParent {
+        session_uid: uid.clone(),
+        chat_session_id: None,
+        workspace: "FX".into(),
+        cwd: d.git.repo.clone(),
+    };
+    result.result = Some(DelegationResult {
+        handoff: Some(TaskHandoff {
+            summary: "selected manual result".into(),
+            decisions: vec![],
+            next_steps: vec![],
+            blockers: vec![],
+            updated_by_session_id: None,
+            updated_at: "t1".into(),
+        }),
+        ..Default::default()
+    });
+    d.insert_result(result, cx);
+    d.owner.update(cx, |owner, cx| {
+        owner.card_action(
+            usize::MAX,
+            CardAction::SendDelegation {
+                id: "manual-agent".into(),
+                finding_ids: vec![],
+            },
+            cx,
+        )
+    });
+    let first = match output.try_recv().unwrap() {
+        Command::Deliver(delivery) => delivery,
+        other => panic!("{other:?}"),
+    };
+    d.owner.update(cx, |owner, cx| {
+        owner.agent_event(
+            generation,
+            Event::DeliveryResult {
+                id: first.id.clone(),
+                status: "held".into(),
+                detail: String::new(),
+            },
+            cx,
+        )
+    });
+    assert!(!d.record("manual-agent", cx).is_delivered());
+    d.owner.update(cx, |owner, cx| {
+        owner.test_restart_agent_delivery(d.sender.clone(), cx)
+    });
+    let (generation, mut output) = connect(cx);
+    assert!(matches!(output.try_recv(), Ok(Command::Ack { .. })));
+    assert_eq!(output.try_recv().unwrap(), Command::Ready);
+    let retry = match output.try_recv().unwrap() {
+        Command::Deliver(delivery) => delivery,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        retry, first,
+        "busy manual selection keeps its ID and exact prompt through restart"
+    );
+    d.owner.update(cx, |owner, cx| {
+        owner.agent_event(
+            generation,
+            Event::DeliveryResult {
+                id: retry.id,
+                status: "delivered".into(),
+                detail: String::new(),
+            },
+            cx,
+        )
+    });
+    assert!(d.record("manual-agent", cx).is_delivered());
     d.stop(cx);
 }

@@ -74,7 +74,7 @@ impl TaskHostOwner {
                 .codex_model;
             let new = match request {
                 CodexRequest::Rerun(id) => {
-                    let chats = super::delivery::delivery_chats(cx);
+                    let chats = self.delivery_chats(cx);
                     let delegation =
                         self.host
                             .chat_delegation(&chats, identity.target.tab_id, &id)?;
@@ -756,7 +756,10 @@ impl TaskHostOwner {
         if let Some(caller) = self.live_terminal_caller(uid, cx) {
             return Ok(caller);
         }
-        let chat = open_chats(cx)
+        if let Some(caller) = self.agent_caller(uid, cx) {
+            return Ok(caller);
+        }
+        let chat = self.caller_chats(cx)
             .into_iter()
             .find(|chat| chat.session_uid == uid)
             .ok_or_else(|| {

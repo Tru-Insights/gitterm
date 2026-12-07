@@ -536,6 +536,12 @@ impl WorkSidebar {
         if crate::safe_mode::active(cx) || self.loading {
             return;
         }
+        if !self.workspace.local {
+            if visible {
+                self.load_refresh(false, cx);
+            }
+            return;
+        }
         if visible && self.state.borrow().pane(self.workspace.id).is_none() {
             self.load(false, cx);
             return;
@@ -735,7 +741,6 @@ impl WorkSidebar {
             self.workspace.repos = saved
             .repos
             .iter()
-            .filter(|_| self.workspace.local)
             .map(|dir| RepoFacts {
                 dir: dir.into(),
                 local: self.workspace.local,
@@ -757,7 +762,28 @@ impl WorkSidebar {
         let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let cache = self.read_cache.clone();
+        let remote = if !self.workspace.local {
+            source
+                .owner
+                .upgrade()
+                .map(|owner| owner.read(cx).remote_source(crate::WorkspaceId(id), cx))
+                .transpose()
+        } else {
+            Ok(None)
+        };
         let job = cx.background_executor().spawn(async move {
+            if !crate::work_background::local(&saved) {
+                let result = remote
+                    .and_then(|remote| {
+                        remote
+                            .flatten()
+                            .ok_or("Remote Work source unavailable".into())
+                    })
+                    .map_err(anyhow::Error::msg)
+                    .and_then(|remote| crate::data::IcedWorkData::read_remote(id, &saved, &remote));
+                _ = sender.send((result, Default::default(), Default::default(), focus));
+                return;
+            }
             cache.scope(|| {
                 let focus = if load_focus && saved.chats.is_empty() {
                     crate::work_background::load_focus(

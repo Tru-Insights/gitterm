@@ -225,6 +225,7 @@ async fn main() {
     tokio::spawn(server::serve(AgentServerConfig {
         bind_addr: agent_addr,
         auth_token: token.clone(),
+        store_dir: store.path().to_path_buf(),
         agent_name: "phone-smoke".into(),
         claude_chat_limits: Default::default(),
         phone: Some(PhoneServerConfig {

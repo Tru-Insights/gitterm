@@ -93,6 +93,9 @@ pub(crate) type PublishHook = Box<dyn FnOnce(&mut TaskHostOwner)>;
 pub(crate) type TerminalSpecHook =
     Box<dyn Fn(&mut gitterm_core::task_host::command::TerminalCommand)>;
 
+#[path = "task_host_agent.rs"]
+mod agent;
+
 #[path = "task_host_delegate.rs"]
 mod delegate;
 #[path = "task_host_delivery.rs"]
@@ -132,6 +135,39 @@ const RESEED_POLL: Duration = Duration::from_secs(2);
 /// Bounds quit: the servers were cancelled already; this only lets their
 /// graceful shutdown finish before the runtime is dropped.
 const SERVER_DRAIN: Duration = Duration::from_millis(500);
+// Keep GPUI wakers out of channels shared with Tokio. Foreground ingress is
+// polled so sending or dropping a server-side handle cannot own a UI task.
+const INGRESS_POLL_MIN: Duration = Duration::from_millis(10);
+const INGRESS_POLL_MAX: Duration = Duration::from_millis(250);
+const INGRESS_ACTIVITY_WINDOW: Duration = Duration::from_secs(1);
+#[derive(Default)]
+pub(crate) struct IngressPoll {
+    next: Option<Duration>,
+    last_activity: Option<std::time::Instant>,
+}
+impl IngressPoll {
+    pub(crate) fn activity(&mut self) {
+        self.next = Some(INGRESS_POLL_MIN);
+        self.last_activity = Some(std::time::Instant::now());
+    }
+
+    /// Return the next delay, doubling after empty polls. Known agent work
+    /// stays at the minimum; unknown browser ingress backs off while idle.
+    pub(crate) fn empty_poll(&mut self, keep_fast: bool) -> Duration {
+        let now = std::time::Instant::now();
+        if keep_fast
+            || self
+                .last_activity
+                .is_some_and(|activity| now.duration_since(activity) < INGRESS_ACTIVITY_WINDOW)
+        {
+            self.next = Some(INGRESS_POLL_MIN);
+            return INGRESS_POLL_MIN;
+        }
+        let delay = self.next.unwrap_or(INGRESS_POLL_MIN);
+        self.next = Some((delay * 2).min(INGRESS_POLL_MAX));
+        delay
+    }
+}
 /// Bounds quit: a stopped fixture run kills its Codex process tree and
 /// reaps it; this only waits for that.
 const RUN_STOP: Duration = Duration::from_secs(3);
@@ -147,7 +183,10 @@ impl Global for GpuiTaskHost {}
 /// Session teardown must precede accepting another task write from this caller.
 pub(crate) fn revoke_caller(caller: &str, cx: &gpui::App) {
     if let Some(host) = cx.try_global::<GpuiTaskHost>() {
-        host.0.read(cx).host.revoke_caller(caller);
+        let host = host.0.read(cx);
+        if host.agent_caller(caller, cx).is_none() {
+            host.host.revoke_caller(caller);
+        }
     }
 }
 
@@ -329,6 +368,9 @@ pub(crate) struct TaskPane {
 
 pub(crate) struct TaskHostOwner {
     host: TaskHost,
+    agent: agent::AgentHost,
+    _agent_link: Option<Task<()>>,
+    _agent_lifecycle: Option<Task<()>>,
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
@@ -402,6 +444,7 @@ pub(crate) struct TaskHostOwner {
     #[cfg(test)]
     pub(crate) delivery_probe_result: Option<gitterm_core::task_worktree::DeliveryDiscovery>,
     _pump: Task<()>,
+    _browser_admission: Task<()>,
     server_events: Vec<Task<()>>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
@@ -570,6 +613,11 @@ impl TaskHostOwner {
             )
         }
         .context("bind GPUI task MCP")?;
+        let (browser_admission, browser_requests) = std::sync::mpsc::channel::<(
+            String,
+            Option<u64>,
+            tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
+        )>();
         let (browser, browser_server) = {
             let _entered = runtime.enter();
             if live && !ephemeral_listeners {
@@ -586,6 +634,19 @@ impl TaskHostOwner {
             }
             .context("bind GPUI browser MCP")?
         };
+        let browser_server =
+            browser_server.with_caller_admission(Arc::new(move |uid, generation| {
+                let sender = browser_admission.clone();
+                Box::pin(async move {
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    sender
+                        .send((uid, generation, reply))
+                        .map_err(|_| "Browser caller admission is closed".to_string())?;
+                    result
+                        .await
+                        .map_err(|_| "Browser caller admission stopped".to_string())?
+                })
+            }));
         let log = gitterm_core::log_server::ServerState::new();
         // Establish the log listener before publishing the host or starting MCP
         // dispatch. Production retains its existing V6 port selection.
@@ -668,6 +729,7 @@ impl TaskHostOwner {
         if live && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
+        let agent = agent::AgentHost::recover(&host)?;
         Ok(cx.new(|cx| {
             let mut server_events = Vec::new();
             for (browser, result) in [(false, task_result), (true, browser_result)] {
@@ -678,6 +740,24 @@ impl TaskHostOwner {
                     _ = owner.update(cx, |owner, cx| owner.server_stopped(browser, result, cx));
                 }));
             }
+            let browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let mut poll = IngressPoll::default();
+                loop {
+                    match browser_requests.try_recv() {
+                        Ok((uid, expected, reply)) => {
+                            poll.activity();
+                            let result = owner
+                                .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
+                                .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
+                            let _ = reply.send(result);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor().timer(poll.empty_poll(false)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            });
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let mut commands = commands;
                 while let Some(envelope) = commands.next().await {
@@ -748,8 +828,11 @@ impl TaskHostOwner {
                 owner.quit(cx);
                 std::future::ready(())
             });
-            Self {
+            let mut owner = Self {
                 host,
+                agent,
+                _agent_link: None,
+                _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
                 folder_labels: std::collections::HashMap::new(),
@@ -805,13 +888,26 @@ impl TaskHostOwner {
                 #[cfg(test)]
                 delivery_probe_result: None,
                 _pump: pump,
+                _browser_admission: browser_admission,
                 server_events,
                 _reseed: reseed,
                 _deliver: deliver,
                 _workers: workers,
                 unpublished_stops: Vec::new(),
                 _quit: quit,
+            };
+            if owner.is_live()
+                && !crate::safe_mode::active(cx)
+                && crate::local_agent::lifecycle::manages_root(
+                    owner.host.services().state_root(),
+                    dirs::home_dir().as_deref(),
+                )
+            {
+                owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
             }
+            owner._agent_link =
+                owner.start_agent_link(Arc::new(crate::local_agent::SystemLink), cx);
+            owner
         }))
     }
 
@@ -822,8 +918,16 @@ impl TaskHostOwner {
         &self,
         caller: &str,
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
+        self.host.issue_caller(caller);
+        self.claude_mcp_tools(caller)
+    }
+
+    /// Construct allowed tools without granting authority to an agent pane.
+    pub(crate) fn claude_mcp_tools(
+        &self,
+        caller: &str,
+    ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
-            self.host.issue_caller(caller);
             let mut tools = Vec::new();
             if servers.task_available {
                 tools.push(servers.task_mcp.claude_mcp_server(Some(caller)));
@@ -974,10 +1078,16 @@ impl TaskHostOwner {
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
         let label = classify_operation(&envelope.operation).label;
         let caller = envelope.caller.as_deref().and_then(|uid| {
-            open_chats(cx)
+            self.caller_chats(cx)
                 .into_iter()
                 .find(|chat| chat.session_uid == uid)
         });
+        if let Some(uid) = envelope.caller.as_deref()
+            && let Err(error) = self.caller_admission(uid, None, cx)
+        {
+            envelope.reply.send(Err(format!("{label}: {error}")));
+            return;
+        }
         let effect = self.host.dispatch_with_caller(
             envelope,
             caller.as_ref().and_then(|chat| chat.task_id.as_deref()),
@@ -1020,7 +1130,11 @@ impl TaskHostOwner {
                 reply,
                 caller,
                 request,
-            } => reply.send(html_render(request, caller.as_deref(), &open_chats(cx))),
+            } => reply.send(html_render(
+                request,
+                caller.as_deref(),
+                &self.caller_chats(cx),
+            )),
             // Iced's settings file is read on the background executor; the
             // panes are read back on the UI thread, which sends the reply.
             HostEffect::Read { reply, effect } => {
@@ -1171,7 +1285,7 @@ impl TaskHostOwner {
         if !self.host.services().is_preview() {
             self.host.require_issued_caller(caller, label)?;
         }
-        let chats = open_chats(cx);
+        let chats = self.caller_chats(cx);
         // A launched terminal's report is its task session's, as Iced's
         // facts list a task tab.
         let facts = TaskMutationFacts {
@@ -1312,7 +1426,7 @@ impl TaskHostOwner {
             self.apply_task_session_signal(task_id, None, cx);
         }
         let hosted = terminal
-            || open_chats(cx).iter().any(|chat| {
+            || self.caller_chats(cx).iter().any(|chat| {
                 chat.task_id.as_deref() == Some(task_id)
                     && chat.task_session_id.as_deref() == Some(session_id)
             });
@@ -1353,7 +1467,7 @@ impl TaskHostOwner {
         const TOOL: &str = "merge_plan_set";
         let target: Vec<PathBuf> = caller
             .and_then(|caller| {
-                open_chats(cx)
+                self.caller_chats(cx)
                     .into_iter()
                     .find(|chat| chat.session_uid == caller)
             })
@@ -1783,7 +1897,7 @@ impl TaskHostOwner {
     ) -> Result<(String, Vec<gitterm_core::chat_facts::ChildLink>), String> {
         let caller =
             caller.ok_or_else(|| gitterm_core::task_mcp::missing_plan_caller_error(tool))?;
-        let chat = open_chats(cx)
+        let chat = self.caller_chats(cx)
             .into_iter()
             .find(|chat| chat.session_uid == caller)
             .ok_or_else(|| {
@@ -1944,6 +2058,8 @@ impl TaskHostOwner {
     /// [`Self::shutdown`] at quit, with the killed terminals' children
     /// reaped on the background thread too.
     pub(crate) fn quit(&mut self, cx: &mut App) {
+        cx.set_global(crate::local_agent::Access(None));
+        self._agent_link = None;
         self.persist_live_worker_identities();
         let children = self.shutdown_children();
         let terminals = self.stop_terminals(cx);
@@ -1976,6 +2092,11 @@ impl TaskHostOwner {
         children: Vec<gitterm_core::shutdown::OwnedChild>,
     ) {
         // Cancel UI receivers before normal server teardown can wake them.
+        self._agent_link = None;
+        for uid in self.agent.registrations.keys() {
+            self.host.revoke_caller(uid);
+        }
+        self.agent = Default::default();
         self.server_events.clear();
         for session in self.launched.keys() {
             self.host.revoke_caller(session);
@@ -2092,7 +2213,7 @@ impl TaskHostOwner {
     }
 
     /// After stop admission is closed; completion may still be reaping.
-    fn is_shut_down(&self) -> bool {
+    pub(crate) fn is_shut_down(&self) -> bool {
         self.servers.is_none()
     }
 }
@@ -2175,6 +2296,7 @@ fn open_chats(cx: &App) -> Vec<OpenChat> {
         .read(cx)
         .chats
         .values()
+        .filter(|pane| !pane.read(cx).is_agent_local())
         .map(|pane| {
             let pane = pane.read(cx);
             let target = pane.target();

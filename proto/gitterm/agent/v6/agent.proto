@@ -3,6 +3,10 @@ syntax = "proto3";
 package gitterm.agent.v6;
 
 service GitTermAgent {
+  // Local app registration and delivery, capability "local_host".
+  rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
+  // Enabled local host workspaces, capability "workspaces".
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
@@ -356,6 +360,8 @@ message ClaudeChatInfo {
   uint64 created_unix_secs = 5;
   uint64 last_activity_unix_secs = 6;
   uint32 attached_clients = 7;
+  string workspace = 8;
+  string session_uid = 9;
 }
 
 message ClaudeChatHistoryResponse {
@@ -411,4 +417,75 @@ message RevokePhoneRequest {
 message RevokePhoneResponse {
   // False when no phone had the id.
   bool revoked = 1;
+}
+
+// Only loopback callers authenticated with the agent's own token file.
+message TaskHostRequest {
+  oneof message {
+    TaskHostHello hello = 1;
+    TaskHostDeliver deliver = 2;
+    TaskHostReady ready = 3;
+    TaskHostAck ack = 4;
+    TaskHostReject reject = 5;
+  }
+}
+message TaskHostHello {
+  string task_mcp_url = 1;
+  string task_mcp_token = 2;
+  string browser_mcp_url = 3;
+  string browser_mcp_token = 4;
+  uint32 app_pid = 5;
+  string app_version = 6;
+}
+message TaskHostDeliver {
+  string id = 1;
+  string session_uid = 2;
+  string prompt = 3;
+}
+message TaskHostEvent {
+  oneof message {
+    ChatRegistered chat_registered = 1;
+    ChatUnregistered chat_unregistered = 2;
+    ChatState chat_state = 3;
+    DeliveryResult delivery_result = 4;
+    ReplayDone replay_done = 5;
+  }
+}
+message ChatRegistered {
+  string session_uid = 1;
+  string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
+  string workspace = 3;
+  string cwd = 4;
+  string agent_chat_id = 5;
+  optional string claude_session_id = 6;
+}
+message ChatUnregistered { string session_uid = 1; }
+message ChatState {
+  string session_uid = 1;
+  bool busy = 2;
+  bool turn_ended = 3;
+  optional string rate_limit_json = 4;
+}
+message DeliveryResult {
+  string id = 1;
+  // delivered | held | failed
+  string status = 2;
+  string detail = 3;
+}
+
+message ReplayDone {}
+message TaskHostReady {}
+message TaskHostAck { string session_uid = 1; }
+message TaskHostReject { string session_uid = 1; string reason = 2; }
+
+message ListWorkspacesRequest {}
+message AgentWorkspace {
+  bool agent_enabled = 5;
+  string name = 1;
+  string dir = 2;
+  repeated string repos = 3;
+  string color = 4;
+}
+message ListWorkspacesResponse {
+  repeated AgentWorkspace workspaces = 1;
 }

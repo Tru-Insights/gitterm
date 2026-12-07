@@ -900,7 +900,8 @@ impl TaskHostOwner {
             Err(_) => Vec::new(),
         };
         Ok(TaskMutationFacts {
-            sessions: open_chats(cx)
+            sessions: self
+                .caller_chats(cx)
                 .iter()
                 .map(OpenChat::session_state)
                 .chain(self.terminal_session_states())

@@ -55,6 +55,7 @@ const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20
 pub struct AgentServerConfig {
     pub bind_addr: SocketAddr,
     pub auth_token: String,
+    pub store_dir: PathBuf,
     pub agent_name: String,
     /// Replay buffer bounds and idle timeout of agent-owned Claude chats.
     pub claude_chat_limits: ChatLimits,
@@ -77,6 +78,8 @@ pub struct GitTermAgentService {
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
+    local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
+    workspace_config_root: Option<PathBuf>,
 }
 
 impl GitTermAgentService {
@@ -90,7 +93,108 @@ impl GitTermAgentService {
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
+            local: None,
+            workspace_config_root: None,
         }
+    }
+
+    /// Inject a desktop config fixture; production resolves core's config directory.
+    pub fn with_workspace_config_root(mut self, root: PathBuf) -> Self {
+        self.workspace_config_root = Some(root);
+        self
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        let root = match &self.workspace_config_root {
+            Some(root) => root.as_path(),
+            None => gitterm_core::config_paths::desktop_config_dir()
+                .map_err(|e| Status::internal(format!("resolve workspace config root: {e}")))?,
+        };
+        let path = root.join("workspaces.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Status::internal(format!("read {}: {e}", path.display()))),
+        };
+        let file: gitterm_core::workspace_config::WorkspacesFile<String> =
+            serde_json::from_slice(&bytes)
+                .map_err(|e| Status::internal(format!("parse {}: {e}", path.display())))?;
+        Ok(file
+            .workspaces
+            .into_iter()
+            .filter(|workspace| {
+                workspace.remote_session.is_none()
+                    && matches!(
+                        workspace.location,
+                        None | Some(WorkspaceLocationConfig::Local { .. })
+                    )
+            })
+            .map(|workspace| super::protocol::v6::AgentWorkspace {
+                agent_enabled: workspace
+                    .extra
+                    .get("run_chats_in_agent")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+                name: workspace.name,
+                dir: workspace.dir,
+                repos: workspace.repos,
+                color: workspace.color,
+            })
+            .collect())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn admit_remote_start(&self, start: &mut RemoteClaudeChatStart) -> Result<(), Status> {
+        if !start.gitterm_tools || !start.persist {
+            return Err(Status::permission_denied(
+                "remote host starts require gitterm_tools and persist",
+            ));
+        }
+        let matches: Vec<_> = self
+            .host_workspaces()?
+            .into_iter()
+            .filter(|w| w.name == start.workspace)
+            .collect();
+        if matches.len() != 1 {
+            return Err(Status::permission_denied(
+                "workspace is missing or has a duplicate name",
+            ));
+        }
+        let workspace = &matches[0];
+        if !workspace.agent_enabled {
+            return Err(Status::permission_denied("workspace is not agent-enabled"));
+        }
+        let cwd = canonical_dir(&start.cwd, "cwd")?;
+        let contained = std::iter::once(&workspace.dir)
+            .chain(workspace.repos.iter())
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .any(|root| root.is_dir() && cwd.starts_with(root));
+        if !contained {
+            return Err(Status::permission_denied(
+                "cwd is outside workspace dir and repos",
+            ));
+        }
+        start.cwd = cwd.to_string_lossy().into_owned();
+        Ok(())
+    }
+
+    pub fn with_local_host(mut self, root: &Path, token: String) -> Result<Self, String> {
+        let host =
+            super::local_host::LocalHost::new(&self.claude_chats, root, self.agent_name.clone())?;
+        self.claude_chats.add_watcher(host.clone());
+        self.local = Some((host, Arc::new(token)));
+        Ok(self)
+    }
+
+    fn is_local<T>(&self, request: &Request<T>) -> bool {
+        self.local.as_ref().is_some_and(|(_, token)| {
+            request
+                .remote_addr()
+                .is_some_and(|address| address.ip().is_loopback())
+                && is_authorized_metadata(request.metadata(), token)
+        })
     }
 
     /// The agent's running Claude chats, shared with the phone server.
@@ -115,6 +219,60 @@ impl GitTermAgentService {
 
 #[tonic::async_trait]
 impl GitTermAgent for GitTermAgentService {
+    type TaskHostLinkStream = tokio_stream::wrappers::UnboundedReceiverStream<
+        Result<super::protocol::v6::TaskHostEvent, Status>,
+    >;
+
+    async fn task_host_link(
+        &self,
+        request: Request<tonic::Streaming<super::protocol::v6::TaskHostRequest>>,
+    ) -> Result<Response<Self::TaskHostLinkStream>, Status> {
+        use super::protocol::v6::task_host_request::Message;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "TaskHostLink requires loopback plus the agent's own token file",
+            ));
+        }
+        let host = self.local.as_ref().expect("local host checked").0.clone();
+        let mut input = request.into_inner();
+        let hello = match input.message().await?.and_then(|message| message.message) {
+            Some(Message::Hello(hello)) => hello,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "TaskHostLink must start with Hello",
+                ))
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let guard = host.register(hello, tx.clone())?;
+        host.snapshot();
+        tokio::spawn(async move {
+            let _guard = guard;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    message = input.message() => {
+                        let result = match message {
+                            Ok(Some(message)) => match message.message {
+                                Some(Message::Deliver(delivery)) => host.deliver(delivery),
+                                Some(Message::Ready(_)) => host.ready(),
+                                Some(Message::Ack(ack)) => host.ack(&ack.session_uid),
+                                Some(Message::Reject(reject)) => host.reject(&reject.session_uid, &reject.reason),
+                                _ => Err(Status::invalid_argument("Hello is only valid as the first message")),
+                            },
+                            Ok(None) => break,
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result { let _ = tx.send(Err(error)); break; }
+                    }
+                }
+            }
+        });
+        Ok(Response::new(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+        ))
+    }
+
     async fn handshake(
         &self,
         request: Request<HandshakeRequest>,
@@ -139,6 +297,7 @@ impl GitTermAgent for GitTermAgentService {
 
         let mut capabilities = vec![
             "handshake".to_string(),
+            "workspaces".to_string(),
             "list_dir".to_string(),
             "read_file".to_string(),
             "git_status".to_string(),
@@ -147,16 +306,29 @@ impl GitTermAgent for GitTermAgentService {
             "chats".to_string(),
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
+            gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
         ];
+        if self.local.is_some() {
+            capabilities.push("remote_tools_start".into());
+        }
         if self.phone.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());
         }
         Ok(Response::new(HandshakeResponse {
             agent_name: self.agent_name.clone(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_version: super::config::AGENT_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             capabilities,
             home_dir,
+        }))
+    }
+
+    async fn list_workspaces(
+        &self,
+        _request: Request<super::protocol::v6::ListWorkspacesRequest>,
+    ) -> Result<Response<super::protocol::v6::ListWorkspacesResponse>, Status> {
+        Ok(Response::new(super::protocol::v6::ListWorkspacesResponse {
+            workspaces: self.host_workspaces()?,
         }))
     }
 
@@ -529,24 +701,72 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
     ) -> Result<Response<Self::ClaudeChatStream>, Status> {
+        let local = self.is_local(&request);
         let mut input = request.into_inner();
-        let (attachment, sequenced) = match claude_chat_opening(input.message().await?)? {
-            ChatOpening::Start(config) => (self.claude_chats.start_or_attach(config, None), false),
-            ChatOpening::StartOrAttach { config, after_seq } => {
-                (self.claude_chats.start_or_attach(config, after_seq), true)
+        let first = input.message().await?;
+        let local_start = match first.as_ref().and_then(|message| message.message.as_ref()) {
+            Some(claude_chat_client_message::Message::StartJson(json)) => {
+                Some((json.as_str(), None, false))
             }
-            ChatOpening::Attach { chat_id, after_seq } => {
-                let attachment =
-                    self.claude_chats
-                        .attach(&chat_id, after_seq)
-                        .ok_or_else(|| {
-                            eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
-                            Status::not_found(format!("no running Claude chat {chat_id}"))
-                        })?;
-                eprintln!(
+            Some(claude_chat_client_message::Message::Attach(attach))
+                if attach.chat_id.is_empty() =>
+            {
+                Some((attach.start_json.as_str(), attach.after_seq, true))
+            }
+            _ => None,
+        };
+        let local_attachment = if let Some((json, after, sequenced)) = local_start {
+            let mut start: RemoteClaudeChatStart = serde_json::from_str(json)
+                .map_err(|_| Status::invalid_argument("invalid chat start JSON"))?;
+            let remote_tools = !local && (start.gitterm_tools || start.persist);
+            if remote_tools {
+                self.admit_remote_start(&mut start)?;
+            }
+            super::local_host::validate_start(&start, local || remote_tools)?;
+            if (local || remote_tools) && !start.session_uid.is_empty() {
+                Some((
+                    self.local
+                        .as_ref()
+                        .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
+                        .0
+                        .start(start, after)?,
+                    sequenced,
+                ))
+            } else {
+                if let Some((host, _)) = &self.local {
+                    host.restore_by_resume(start.resume.as_deref())?;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let (attachment, sequenced) = if let Some(attachment) = local_attachment {
+            attachment
+        } else {
+            match claude_chat_opening(first)? {
+                ChatOpening::Start(config) => {
+                    (self.claude_chats.start_or_attach(config, None), false)
+                }
+                ChatOpening::StartOrAttach { config, after_seq } => {
+                    (self.claude_chats.start_or_attach(config, after_seq), true)
+                }
+                ChatOpening::Attach { chat_id, after_seq } => {
+                    if let Some((host, _)) = &self.local {
+                        host.restore_missing(&chat_id)?;
+                    }
+                    let attachment =
+                        self.claude_chats
+                            .attach(&chat_id, after_seq)
+                            .ok_or_else(|| {
+                                eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
+                                Status::not_found(format!("no running Claude chat {chat_id}"))
+                            })?;
+                    eprintln!(
                     "[agent] claude_chat {chat_id}: a client reattached after seq {after_seq:?}"
                 );
-                (attachment, true)
+                    (attachment, true)
+                }
             }
         };
 
@@ -780,7 +1000,7 @@ fn claude_chat_start_config(json: &str) -> Result<ClaudeSessionConfig, Status> {
 /// A Claude session id names a transcript file; refuse anything that could
 /// step outside the projects directory.
 #[allow(clippy::result_large_err)]
-fn validate_claude_session_id(session_id: &str) -> Result<(), Status> {
+pub(super) fn validate_claude_session_id(session_id: &str) -> Result<(), Status> {
     let valid = !session_id.is_empty()
         && session_id
             .chars()
@@ -971,6 +1191,8 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
         created_unix_secs: info.created_unix_secs,
         last_activity_unix_secs: info.last_activity_unix_secs,
         attached_clients: info.attached_clients,
+        workspace: info.workspace,
+        session_uid: info.session_uid,
     }
 }
 
@@ -1158,7 +1380,7 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
 }
 
 #[allow(clippy::result_large_err)]
-fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
+pub(super) fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(Status::invalid_argument(format!(
@@ -1182,10 +1404,12 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     }
 
     let expected_token = Arc::new(config.auth_token.clone());
+    let own_token = super::local_host::own_token(&config.store_dir)?;
     let mut service = GitTermAgentService::with_claude_chat_limits(
         config.agent_name.clone(),
         config.claude_chat_limits,
-    );
+    )
+    .with_local_host(&config.store_dir, own_token.clone())?;
     if let Some(phone_config) = &config.phone {
         match start_phone_server(phone_config, &config.agent_name, service.claude_chats()) {
             Ok(access) => service = service.with_phone_access(access),
@@ -1205,25 +1429,53 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             claude_chats.reap_idle();
         }
     });
+    let remote = serve_address(
+        service.clone(),
+        expected_token.clone(),
+        Arc::new(own_token.clone()),
+        config.bind_addr,
+    );
+    let served = if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
+        remote.await
+    } else {
+        // A specific remote interface needs its own loopback listener; an
+        // unspecified bind above already accepts loopback on that port.
+        let local_addr = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
+        let local = serve_address(service, expected_token, Arc::new(own_token), local_addr);
+        tokio::select! { result = remote => result, result = local => result }
+    };
+    reaper.abort();
+    served?;
+
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
+async fn serve_address(
+    service: GitTermAgentService,
+    expected: Arc<String>,
+    own: Arc<String>,
+    address: SocketAddr,
+) -> Result<(), tonic::transport::Error> {
     let authenticated_service =
         GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
-            if is_authorized_metadata(request.metadata(), expected_token.as_str()) {
+            if is_authorized_metadata(request.metadata(), &expected)
+                || (request
+                    .remote_addr()
+                    .is_some_and(|address| address.ip().is_loopback())
+                    && is_authorized_metadata(request.metadata(), &own))
+            {
                 Ok(request)
             } else {
                 Err(Status::unauthenticated("missing or invalid bearer token"))
             }
         });
-
-    let served = Server::builder()
+    Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .add_service(authenticated_service)
-        .serve(config.bind_addr)
-        .await;
-    reaper.abort();
-    served?;
-
-    Ok(())
+        .serve(address)
+        .await
 }
 
 /// Load the paired phones and start the phone web app.
@@ -1249,7 +1501,7 @@ fn start_phone_server(
     let addr = super::phone_http::spawn(state, config.bind_addr)?;
     match sender {
         Some(sender) => {
-            claude_chats.set_watcher(super::phone_push::start(phones.clone(), Arc::new(sender)))
+            claude_chats.add_watcher(super::phone_push::start(phones.clone(), Arc::new(sender)))
         }
         None => eprintln!("[phone] APNs is unconfigured; push notifications disabled"),
     }
@@ -1287,6 +1539,191 @@ mod tests {
     use super::super::protocol::v6::git_term_agent_client::GitTermAgentClient;
     use super::*;
     use tokio_stream::wrappers::TcpListenerStream;
+
+    fn workspace_fixture(root: &Path, entries: &[serde_json::Value]) {
+        let file = gitterm_core::workspace_config::WorkspacesFile::<String> {
+            workspaces: entries
+                .iter()
+                .map(|entry| {
+                    let mut workspace = serde_json::json!({
+                        "name":"fixture", "abbrev":"fx", "dir":root, "color":"Blue", "tabs":[],
+                        "repos":[root], "run_chats_in_agent":true
+                    });
+                    workspace
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(entry.as_object().unwrap().clone());
+                    serde_json::from_value(workspace).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("workspaces.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_reads_all_local_host_workspaces_with_opt_in_flag() {
+        let root = tempfile::tempdir().unwrap();
+        workspace_fixture(
+            root.path(),
+            &[
+                serde_json::json!({}),
+                serde_json::json!({"name":"disabled", "run_chats_in_agent":false}),
+                serde_json::json!({"name":"remote", "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"/remote", "root":"/remote"}}),
+                serde_json::json!({"name":"local", "location":{"kind":"local", "root":root.path()}}),
+            ],
+        );
+        let path = root.path().join("workspaces.json");
+        let before = std::fs::read(&path).unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = service.clone();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(GitTermAgentServer::new(served))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let backend = gitterm_core::remote::client::RemoteAgentBackend::new(
+            gitterm_core::remote::client::RemoteAgentClientConfig {
+                remote_id: "fixture".into(),
+                name: "fixture".into(),
+                endpoint: format!("http://{addr}"),
+                token_ref: "fixture".into(),
+            },
+            |_| Ok("fixture-token".into()),
+            "fixture",
+        );
+        let handshake = backend.handshake().await.unwrap();
+        assert_eq!(handshake.protocol_version, 1);
+        assert!(handshake.capabilities.iter().any(|cap| cap == "workspaces"));
+        let workspaces = backend.list_workspaces().await.unwrap();
+        server.abort();
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture", "disabled", "local"]
+        );
+        assert!(workspaces[0].agent_enabled);
+        assert!(!workspaces[1].agent_enabled);
+        assert_eq!(workspaces[0].color, "Blue");
+        assert_eq!(workspaces[0].repos, [root.path().to_string_lossy()]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(service.host_workspaces().is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(service.host_workspaces().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_link_requires_own_token_and_refuses_second_stream() {
+        use super::super::protocol::v6::{task_host_request, TaskHostHello, TaskHostRequest};
+        let root = tempfile::tempdir().unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_local_host(root.path(), "own-token".into())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(GitTermAgentServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = GitTermAgentClient::new(channel);
+        let hello = TaskHostRequest {
+            message: Some(task_host_request::Message::Hello(TaskHostHello {
+                task_mcp_url: "http://127.0.0.1:1/mcp".into(),
+                task_mcp_token: "tasks".into(),
+                browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
+                browser_mcp_token: "browser".into(),
+                ..Default::default()
+            })),
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(hello.clone()).unwrap();
+        let denied = client
+            .task_host_link(Request::new(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(hello.clone()).unwrap();
+        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer own-token".parse().unwrap());
+        let stream = client.task_host_link(request).await.unwrap().into_inner();
+        let (other_tx, other_rx) = tokio::sync::mpsc::unbounded_channel();
+        other_tx.send(hello).unwrap();
+        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            other_rx,
+        ));
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer own-token".parse().unwrap());
+        assert_eq!(
+            client.task_host_link(request).await.unwrap_err().message(),
+            "another GitTerm app is linked"
+        );
+        // A loopback connection carrying a remote/shared credential cannot enable tools.
+        let start = serde_json::json!({"cwd":root.path(),"workspace":"fixture","session_uid":"uid","gitterm_tools":true,"persist":true,"permission_mode":"default","chrome":false});
+        let mut request = Request::new(tokio_stream::once(ClaudeChatClientMessage {
+            message: Some(claude_chat_client_message::Message::StartJson(
+                start.to_string(),
+            )),
+        }));
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer remote-token".parse().unwrap());
+        assert_eq!(
+            client.claude_chat(request).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        drop(tx);
+        drop(stream);
+        drop(other_tx);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn own_token_alone_does_not_make_a_remote_peer_local() {
+        let root = tempfile::tempdir().unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_local_host(root.path(), "own-token".into())
+            .unwrap();
+        let mut request = Request::new(());
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer own-token".parse().unwrap());
+        assert!(!service.is_local(&request));
+        for (peer, expected) in [("100.64.0.2:1234", false), ("127.0.0.1:1234", true)] {
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some(peer.parse().unwrap()),
+                });
+            assert_eq!(service.is_local(&request), expected);
+        }
+    }
 
     #[test]
     fn auth_rejects_missing_header() {
@@ -1344,6 +1781,7 @@ mod tests {
         assert_eq!(response.agent_name, "test-agent");
         assert_eq!(response.protocol_version, PROTOCOL_VERSION);
         assert!(response.capabilities.contains(&"handshake".to_string()));
+        assert!(response.capabilities.contains(&"local_host".to_string()));
         assert_eq!(
             response.home_dir,
             dirs::home_dir().unwrap().to_string_lossy().to_string()
@@ -1729,6 +2167,8 @@ mod tests {
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry.clone(),
             phone: None,
+            local: None,
+            workspace_config_root: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2275,3 +2715,11 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "task_host_link_tests.rs"]
+mod task_host_link_tests;
+
+#[cfg(test)]
+#[path = "server_r4_tests.rs"]
+mod r4_tests;

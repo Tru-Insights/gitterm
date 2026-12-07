@@ -4,6 +4,9 @@ use gitterm_core::remote::config::RemoteAgentConfig;
 
 #[derive(Clone)]
 pub(crate) struct Binding {
+    pub agent_local: bool,
+    pub tools_workspace: Option<String>,
+    pub detach_on_close: bool,
     pub agent: RemoteAgentConfig,
     pub client: Arc<dyn crate::remote_client::RemoteClient>,
     pub running_chats: crate::remote_client::RunningChats,
@@ -13,23 +16,29 @@ pub(crate) struct Binding {
 pub(super) struct PendingStop {
     remote: Binding,
     config: gitterm_core::harness::claude::ClaudeSessionConfig,
+    chat_id: Option<String>,
     _claim: Option<Arc<provider::ConversationClaim>>,
 }
 impl PendingStop {
     pub(super) fn run(self, executor: &tokio::runtime::Runtime) -> Result<()> {
-        let id = self
-            .config
-            .resume
-            .as_deref()
-            .context("Missing saved remote chat id")?;
-        let Some(id) = self
-            .remote
-            .running_chats
-            .lookup(self.remote.client.as_ref(), &self.remote.agent, id)
-            .map_err(anyhow::Error::msg)
-            .context("List running remote chat for close")?
-        else {
-            return Ok(());
+        let id = if let Some(id) = self.chat_id {
+            id
+        } else {
+            let id = self
+                .config
+                .resume
+                .as_deref()
+                .context("Missing saved remote chat id")?;
+            let Some(id) = self
+                .remote
+                .running_chats
+                .lookup(self.remote.client.as_ref(), &self.remote.agent, id)
+                .map_err(anyhow::Error::msg)
+                .context("List running remote chat for close")?
+            else {
+                return Ok(());
+            };
+            id
         };
         let (mut session, events) = self
             .remote
@@ -72,6 +81,7 @@ impl ChatPane {
         self.shutdown
             .sender
             .send(ShutdownCommand::StopRemote(Box::new(PendingStop {
+                chat_id: self.agent_chat_id(),
                 remote,
                 config,
                 _claim: self.live_claim.clone(),
@@ -80,7 +90,33 @@ impl ChatPane {
     }
     pub(crate) fn bind_remote(&mut self, binding: Option<Binding>, cx: &mut Context<Self>) {
         self.controller.remote = binding.is_some();
+        let agent_local = binding.as_ref().is_some_and(|binding| binding.agent_local);
+        let mirror = binding
+            .as_ref()
+            .is_some_and(|binding| binding.tools_workspace.is_some());
         self.remote = binding;
+        if (agent_local || mirror) && self.saved.session_id.is_none() {
+            // The local-agent contract uses an app-minted UUID as MCP caller.
+            // Restores replace this with their persisted identity below.
+            let uid = uuid::Uuid::new_v4().to_string();
+            self.controller.target.session_uid = uid.clone();
+            self.saved.uid = uid.clone();
+            self.controller.source = self
+                .controller
+                .adapter
+                .begin_runtime(self.controller.target.clone());
+            if let Some(launch) = &mut self.deferred_live {
+                launch.caller = uid.clone();
+            }
+            if let Some(tab) = &mut self.live_tab {
+                tab.tab.session_uid = Some(uid);
+            }
+        }
+        if agent_local && let Some(tab) = &mut self.live_tab {
+            tab.tab
+                .extra
+                .insert(crate::local_agent::TAB_FLAG.into(), true.into());
+        }
         if self.remote.is_some() {
             self.defaults_loading = false;
             self.view.update(cx, |view, cx| {
@@ -89,14 +125,90 @@ impl ChatPane {
             });
         }
     }
+    pub(crate) fn observe_remote_tab(
+        &mut self,
+        observed: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_agent_local()
+            && let Some(id) = observed.extra.get(crate::local_agent::CHAT_ID)
+        {
+            if let Some(live) = &mut self.live_tab {
+                live.tab
+                    .extra
+                    .insert(crate::local_agent::CHAT_ID.into(), id.clone());
+                live.tab.extra.remove("agent_chat_ended");
+            }
+            return;
+        }
+        if self.is_agent_local()
+            || observed
+                .extra
+                .get("agent_chat_ended")
+                .and_then(|v| v.as_bool())
+                != Some(true)
+        {
+            return;
+        }
+        let Some(live) = &mut self.live_tab else {
+            return;
+        };
+        if live
+            .tab
+            .extra
+            .get("agent_chat_ended")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            && !live.tab.extra.contains_key(crate::local_agent::CHAT_ID)
+        {
+            return;
+        }
+        live.tab.extra.remove(crate::local_agent::CHAT_ID);
+        live.tab
+            .extra
+            .insert("agent_chat_ended".into(), true.into());
+        self._history_load = None;
+        self.history_loading = false;
+        self.detach_remote_runtime();
+        self.shutdown_runtime(cx);
+        if self.saved.session_id.is_some() {
+            self.deferred_history = Some((None, self.controller.config.clone()));
+        }
+        self.show_notice("Chat ended on the host".into(), cx);
+    }
+    pub(crate) fn agent_chat_id(&self) -> Option<String> {
+        self.live_tab
+            .as_ref()?
+            .tab
+            .extra
+            .get(crate::local_agent::CHAT_ID)?
+            .as_str()
+            .map(str::to_owned)
+    }
+    pub(crate) fn agent_registered(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.is_agent_local() {
+            return;
+        }
+        if let Some(tab) = &mut self.live_tab {
+            tab.tab
+                .extra
+                .insert(crate::local_agent::TAB_FLAG.into(), true.into());
+            tab.tab
+                .extra
+                .insert(crate::local_agent::CHAT_ID.into(), id.into());
+            if let Err(error) = self.persist_live_tab(cx) {
+                self.show_notice(format!("Save agent chat identity: {error:#}"), cx);
+            }
+        }
+    }
     pub(super) fn claim_provider(
         &self,
         claim: &provider::ConversationClaim,
         id: &str,
     ) -> Result<()> {
         match &self.remote {
-            Some(remote) => claim.remote_provider_id(&remote.agent.id, id),
-            None => match self.controller.config.backend() {
+            Some(remote) if !remote.agent_local => claim.remote_provider_id(&remote.agent.id, id),
+            _ => match self.controller.config.backend() {
                 gitterm_core::chat::types::AgentBackend::Acp(agent) => claim.acp_id(agent, id),
                 _ => claim.provider_id(id),
             },
@@ -105,6 +217,7 @@ impl ChatPane {
     pub(super) fn launch_remote(
         &mut self,
         attach: Option<String>,
+        host: Option<&crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let launch = self
@@ -135,11 +248,15 @@ impl ChatPane {
         let mut config = live_config(
             self.saved.cwd.clone(),
             &settings,
-            vec![],
+            if remote.agent_local && attach.is_none() {
+                live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
+            } else {
+                vec![]
+            },
             workspace.as_ref().is_some_and(|w| w.claude_in_chrome),
         );
         config.resume = self.saved.session_id.clone();
-        if attach.is_none() {
+        if attach.is_none() && (remote.agent_local || remote.tools_workspace.is_none()) {
             use gitterm_core::guidelines;
             let instructions = guidelines::for_launch(
                 launch.services.state_root(),
@@ -161,10 +278,57 @@ impl ChatPane {
         if let Some(id) = &config.resume {
             self.claim_provider(&claim, id)?;
         }
-        let (session, mut events) = remote
-            .client
-            .chat_runtime(&remote.agent, config, attach)
-            .map_err(anyhow::Error::msg)?;
+        if attach.is_none()
+            && self.agent_chat_id().is_none()
+            && let Some(live) = &mut self.live_tab
+        {
+            live.tab.extra.remove("agent_chat_ended");
+        }
+        let mut local = crate::local_agent::Start::new(
+            self.live_tab
+                .as_ref()
+                .map(|tab| tab.workspace_name.clone())
+                .unwrap_or_default(),
+            self.controller.target.session_uid.clone(),
+            &config,
+        );
+        if let Some(host_workspace) = &remote.tools_workspace {
+            local.workspace = host_workspace.clone();
+            // Only the normal preapproval names cross machines, never local MCP credentials.
+            if attach.is_none() && self.agent_chat_id().is_none() {
+                anyhow::ensure!(
+                    workspace.as_ref().is_some_and(|w| w
+                        .extra
+                        .get("agent_enabled")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)),
+                    "New chats are disabled on the host workspace"
+                );
+                local.allowed_tools =
+                    live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
+                        .iter()
+                        .flat_map(|s| s.allowed_tools.clone())
+                        .collect();
+            }
+        }
+        let (session, mut events) = if remote.agent_local || remote.tools_workspace.is_some() {
+            let saved_id = self.agent_chat_id();
+            let attach = attach.or(saved_id);
+            anyhow::ensure!(
+                attach.is_some() || self.saved.session_id.is_some() || self.live_claim.is_none(),
+                "Saved agent chat has no attach identity"
+            );
+            remote
+                .client
+                .local_chat_runtime(&remote.agent, config, local, attach)
+        } else {
+            remote.client.chat_runtime(
+                &remote.agent,
+                config,
+                attach.or_else(|| self.agent_chat_id()),
+            )
+        }
+        .map_err(anyhow::Error::msg)?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         cx.background_executor()
             .spawn(async move {
@@ -193,6 +357,19 @@ impl ChatPane {
         let Some(remote) = self.remote.clone() else {
             return;
         };
+        if remote.agent_local || self.agent_chat_id().is_some() {
+            match (self.agent_chat_id(), self.saved.session_id.as_ref()) {
+                (id @ Some(_), _) | (id @ None, Some(_)) => {
+                    if let Err(error) = self.launch_remote(id, None, cx) {
+                        self.resume_failed(format!("Attach local agent chat: {error:#}"), cx);
+                    }
+                }
+                (None, None) => {
+                    self.resume_failed("Saved agent chat has no attach identity".into(), cx)
+                }
+            }
+            return;
+        }
         let Some(id) = self.saved.session_id.clone() else {
             return;
         };
@@ -215,7 +392,7 @@ impl ChatPane {
                 }
                 match running {
                     Ok(Some(id)) => {
-                        if let Err(error) = pane.launch_remote(Some(id), cx) {
+                        if let Err(error) = pane.launch_remote(Some(id), None, cx) {
                             pane.resume_failed(format!("Attach remote chat: {error:#}"), cx);
                         }
                     }
@@ -249,9 +426,12 @@ impl ChatPane {
             return;
         };
         self.history_loading = true;
+        let agent_id = self.agent_chat_id();
         let load = cx.background_executor().spawn(async move {
             let events = remote.client.chat_history(&remote.agent, &id)?;
-            let running = if attach_running {
+            let running = if attach_running && (remote.agent_local || agent_id.is_some()) {
+                Ok(agent_id)
+            } else if attach_running {
                 remote
                     .running_chats
                     .lookup(remote.client.as_ref(), &remote.agent, &id)
@@ -281,7 +461,7 @@ impl ChatPane {
                         pane.changed(cx);
                         match running {
                             Ok(Some(id)) if pane.controller.runtime.is_none() => {
-                                if let Err(error) = pane.launch_remote(Some(id), cx) {
+                                if let Err(error) = pane.launch_remote(Some(id), None, cx) {
                                     pane.resume_failed(
                                         format!("Attach remote chat: {error:#}"),
                                         cx,

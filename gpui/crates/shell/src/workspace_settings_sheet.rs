@@ -45,6 +45,7 @@ pub enum Outcome {
     EditGuidelines,
     Rename(String),
     Edit(Edit),
+    AgentChats(bool),
     /// A control that would write; the label names it for the notice.
     Unavailable(String),
 }
@@ -63,6 +64,7 @@ pub struct SheetModel {
     /// The active tab's repo and whether the guidelines are on for it.
     pub guidelines_repo: Option<(String, bool)>,
     pub chrome: bool,
+    pub agent_chats: bool,
     pub decisions: String,
     pub decisions_choices: Vec<(Option<String>, String)>,
 }
@@ -118,6 +120,7 @@ impl SheetModel {
             guidelines_workspace: !ws.guidelines_off,
             guidelines_repo,
             chrome: ws.claude_in_chrome,
+            agent_chats: crate::local_agent::workspace_enabled(ws),
             decisions: decisions_label(ws),
             decisions_choices: {
                 let mut choices = vec![(None, "None".into())];
@@ -265,6 +268,8 @@ impl WorkspaceSettingsSheet {
             let SelectEvent::Confirm(dir) = event;
             this.edit("Decisions repo", Edit::Decisions(dir.clone().flatten()), cx);
         }));
+        subscriptions
+            .push(cx.observe_global::<crate::local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -576,6 +581,31 @@ impl Render for WorkspaceSettingsSheet {
                     .child("Off: agents use GitTerm's browser. Applies to Claude sessions started from now on; a running chat keeps its setting until it restarts."),
             );
 
+        let agent_chats = div()
+            .child(
+                div()
+                    .debug_selector(|| "settings-agent-chats".into())
+                    .child(
+                        Checkbox::new("settings-agent-chats")
+                            .label("Run chats in the agent")
+                            .checked(model.agent_chats)
+                            .disabled(saving)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if cx
+                                    .try_global::<crate::workspace_config::LiveWorkspaces>()
+                                    .is_none()
+                                {
+                                    this.unavailable("Run chats in the agent", cx);
+                                } else if !this.save_pending {
+                                    cx.emit(Outcome::AgentChats(!this.model.agent_chats));
+                                }
+                            })),
+                    ),
+            )
+            .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(
+                "New Claude chats use this Mac's linked agent. Existing chats keep their host.",
+            ));
+
         let decisions = div()
             .flex()
             .flex_col()
@@ -761,6 +791,9 @@ impl Render for WorkspaceSettingsSheet {
             .child(spacer(16.))
             .child(chrome)
             .child(spacer(16.))
+            .child(agent_chats)
+            .children(crate::local_agent::lifecycle::panel(cx, true))
+            .child(spacer(16.))
             .child(decisions)
             .child(spacer(16.))
             .child(mono("Environment Variables").text_size(px(12.)).text_color(rgb(accent)))
@@ -886,6 +919,9 @@ impl crate::Shell {
                 ),
                 Outcome::EditGuidelines => shell.edit_guidelines(id, window, cx),
                 Outcome::Edit(edit) => shell.save_sheet_edit(id, edit.clone(), window, cx),
+                Outcome::AgentChats(enabled) => {
+                    shell.save_sheet_change(id, None, Some(*enabled), window, cx)
+                }
             },
         ));
         self.settings_sheet = Some(sheet);
@@ -897,6 +933,17 @@ impl crate::Shell {
         &mut self,
         id: crate::WorkspaceId,
         edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_sheet_change(id, Some(edit), None, window, cx);
+    }
+
+    fn save_sheet_change(
+        &mut self,
+        id: crate::WorkspaceId,
+        edit: Option<Edit>,
+        agent_chats: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -913,7 +960,7 @@ impl crate::Shell {
             return;
         };
         let target = WorkspaceTarget::of(saved);
-        let draft = matches!(edit, Edit::Env(EnvEdit::Set { value: Some(_), .. }))
+        let draft = matches!(edit, Some(Edit::Env(EnvEdit::Set { value: Some(_), .. })))
             .then(|| {
                 self.settings_sheet.as_ref().map(|sheet| {
                     let sheet = sheet.read(cx);
@@ -930,9 +977,21 @@ impl crate::Shell {
         });
         self.sync_settings_sheet_pending(cx);
         let root = store.0.root().to_path_buf();
-        let result = cx
-            .background_executor()
-            .spawn(async move { store.0.edit_workspace_settings(target, edit).wait() });
+        let result = cx.background_executor().spawn(async move {
+            if let Some(enabled) = agent_chats {
+                store
+                    .0
+                    .try_edit_workspaces(move |file| {
+                        crate::local_agent::set_workspace_enabled(file, &target, enabled)
+                    })
+                    .wait()
+            } else {
+                store
+                    .0
+                    .edit_workspace_settings(target, edit.expect("sheet edit"))
+                    .wait()
+            }
+        });
         cx.spawn_in(window, async move |shell, cx| {
             let result = result.await;
             _ = shell.update_in(cx, |shell, window, cx| {

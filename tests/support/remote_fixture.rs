@@ -26,6 +26,21 @@ impl Fixture {
 }
 #[tonic::async_trait]
 impl git_term_agent_server::GitTermAgent for Fixture {
+    type TaskHostLinkStream = tokio_stream::Empty<Result<TaskHostEvent, Status>>;
+    async fn task_host_link(
+        &self,
+        _: Request<tonic::Streaming<TaskHostRequest>>,
+    ) -> Result<Response<Self::TaskHostLinkStream>, Status> {
+        Err(Status::unimplemented("fixture has no local host"))
+    }
+
+    async fn list_workspaces(
+        &self,
+        _: Request<ListWorkspacesRequest>,
+    ) -> Result<Response<ListWorkspacesResponse>, Status> {
+        Err(Status::unimplemented("fixture predates workspaces"))
+    }
+
     async fn handshake(
         &self,
         request: Request<HandshakeRequest>,

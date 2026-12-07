@@ -66,6 +66,7 @@ pub use startup_failure::show_startup_failure;
 mod chrome_cache;
 #[cfg(test)]
 mod idle_redraw_tests;
+mod local_agent;
 #[cfg(test)]
 mod modal_input_tests;
 mod notifications;
@@ -88,6 +89,7 @@ pub mod remote_client;
 mod remote_shell;
 #[cfg(test)]
 mod remote_shell_tests;
+mod remote_workspaces;
 mod review_reload;
 #[cfg(test)]
 mod roster_sync_tests;
@@ -651,6 +653,19 @@ impl Shell {
             shell.chrome.invalidate(cx);
         }));
         subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
+        subscriptions.push(cx.observe_global_in::<local_agent::Access>(
+            window,
+            |shell, window, cx| {
+                if shell.live_chat_enabled(cx)
+                    && cx
+                        .try_global::<local_agent::Access>()
+                        .is_some_and(|access| access.0.is_some())
+                {
+                    shell.load_active_iced_history(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
             chrome,
@@ -836,6 +851,7 @@ impl Shell {
         }
         shell.load_active_iced_history(window, cx);
         shell.watch_chat_background(window, cx);
+        shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
         }
@@ -1425,8 +1441,23 @@ impl Shell {
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };
+        if let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
+            && crate::remote_workspaces::name(saved).is_some()
+            && (!saved.extra.get("agent_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+                || !crate::workspace_config::workspace_remote_id(saved).is_some_and(|id| matches!(self.remote.connections.get(&id), Some(remote_shell::Connection::Connected {capabilities}) if capabilities.iter().any(|c| c == "remote_tools_start"))))
+        {
+            self.owner.update(cx, |o,cx| {o.error=Some("New chats require an agent-enabled host workspace and remote tools support".into());cx.notify();});
+            return;
+        }
         let remote = match self.remote_chat_binding(workspace, cx) {
-            Ok(remote) => remote,
+            Ok(remote) => remote.or_else(|| {
+                self.owner
+                    .read(cx)
+                    .iced_workspace(workspace)
+                    .and_then(|workspace| {
+                        local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
+                    })
+            }),
             Err(error) => {
                 self.owner.update(cx, |owner, cx| {
                     owner.error = Some(format!("Start remote chat: {error:#}"));
@@ -1435,6 +1466,37 @@ impl Shell {
                 return;
             }
         };
+        if remote.as_ref().is_some_and(|binding| binding.agent_local)
+            && let Some(saved) = &history
+            && let Some(id) = &saved.session_id
+        {
+            let mut tab = self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(|workspace| {
+                    workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.chat_session_id.as_ref() == Some(id))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    chat::resume::tab(&saved.cwd, saved.uid.clone(), Some(id.clone()))
+                });
+            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
+                chat::saved_history_config(&catalog.workspaces, Some(id)).cloned()
+            }) {
+                tab.agent_config = Some(config);
+            }
+            if let Err(error) = self.mount_opened_live_chat(workspace, tab, None, window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Open agent chat: {error:#}"));
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let cwd = remote
             .as_ref()
             .and_then(|_| {
@@ -3247,6 +3309,7 @@ impl Shell {
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx));
         let saved = state.and_then(|w| self.owner.read(cx).iced_workspace(w.workspace.id));
         session_strip::Input {
+            new_session_notice: saved.filter(|w| remote_workspaces::name(w).is_some() && w.extra.get("agent_enabled").and_then(|v| v.as_bool()) != Some(true)).map(|_| "New chats disabled on host".into()),
             workspace: state.map(|w| w.workspace.id),
             workspace_name: state.map(|w| w.workspace.name.clone()).unwrap_or_default(),
             workspace_color: saved
@@ -3704,6 +3767,9 @@ impl Shell {
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let active = Some(state.workspace.id) == self.active_workspace(cx);
+        if let Some(id) = self.mirror_root(state.workspace.id, cx) {
+            return self.mirror_home(&id, cx);
+        }
         if active
             && state.active_session.is_none()
             && let Some(home) = self.remote_session_home(cx)
@@ -5679,6 +5745,7 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .children(safe_mode::banner(cx))
+                        .children(local_agent::lifecycle::panel(cx, false))
                         .child(self.chrome.session_strip())
                         .child(
                             div()
@@ -5713,6 +5780,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .children(safe_mode::banner(cx))
+            .children(local_agent::lifecycle::panel(cx, false))
             .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));

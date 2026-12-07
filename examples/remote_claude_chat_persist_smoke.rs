@@ -186,13 +186,19 @@ async fn start_agent(name: &str, limits: ChatLimits, token: &str) -> SocketAddr 
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("free loopback port");
-    tokio::spawn(server::serve(AgentServerConfig {
+    let store = tempfile::tempdir().expect("temp agent store");
+    let config = AgentServerConfig {
         bind_addr: addr,
         auth_token: token.to_string(),
+        store_dir: store.path().to_path_buf(),
         agent_name: name.to_string(),
         claude_chat_limits: limits,
         phone: None,
-    }));
+    };
+    tokio::spawn(async move {
+        let _store = store;
+        server::serve(config).await
+    });
     addr
 }
 

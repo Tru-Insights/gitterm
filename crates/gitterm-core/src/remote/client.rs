@@ -25,6 +25,16 @@ use super::protocol::v6::{CreatePhonePairingRequest, ListPhonesRequest, RevokePh
 /// V6 wire protocol version, pinned against the host server in fixture tests.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A local workspace on the agent's own Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWorkspace {
+    pub agent_enabled: bool,
+    pub name: String,
+    pub dir: String,
+    pub repos: Vec<String>,
+    pub color: String,
+}
+
 /// The agent's side of a remote Claude chat: one harness event as JSON
 /// per item, in order (TRU-152).
 pub type ClaudeChatEventStream = std::pin::Pin<
@@ -95,6 +105,8 @@ pub struct RunningClaudeChat {
     pub created_unix_secs: u64,
     pub last_activity_unix_secs: u64,
     pub attached_clients: u32,
+    pub workspace: String,
+    pub session_uid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +598,29 @@ impl RemoteAgentBackend {
         })
     }
 
+    /// Requires the additive `workspaces` handshake capability.
+    pub async fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::ListWorkspacesRequest {});
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        let response = GitTermAgentClient::new(channel)
+            .list_workspaces(request)
+            .await
+            .map_err(|err| rpc_failed("list_workspaces", err))?
+            .into_inner();
+        Ok(response
+            .workspaces
+            .into_iter()
+            .map(|workspace| AgentWorkspace {
+                agent_enabled: workspace.agent_enabled,
+                name: workspace.name,
+                dir: workspace.dir,
+                repos: workspace.repos,
+                color: workspace.color,
+            })
+            .collect())
+    }
+
     pub async fn list_sessions(
         &self,
         workspace_id: String,
@@ -711,6 +746,24 @@ impl RemoteAgentBackend {
         });
 
         Ok((input_tx, Box::pin(output)))
+    }
+
+    /// Local app link; send Hello first, then Deliver messages. Dropping either
+    /// half closes the registration. Requires the `local_host` capability.
+    pub async fn task_host_link(
+        &self,
+        messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
+    ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
+        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            messages,
+        ));
+        self.authorize(&mut request)?;
+        GitTermAgentClient::new(channel)
+            .task_host_link(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|err| rpc_failed("task_host_link", err))
     }
 
     /// Open a native Claude chat on the agent (TRU-152): `start_json` is
@@ -853,6 +906,8 @@ impl RemoteAgentBackend {
                     created_unix_secs: chat.created_unix_secs,
                     last_activity_unix_secs: chat.last_activity_unix_secs,
                     attached_clients: chat.attached_clients,
+                    workspace: chat.workspace,
+                    session_uid: chat.session_uid,
                 })
             })
             .collect()

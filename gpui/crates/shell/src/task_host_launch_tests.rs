@@ -2108,3 +2108,6 @@ fn safe_mode_paused_terminal_keeps_saved_metadata_on_layout_save(cx: &mut TestAp
     assert_eq!(sessions[0]["task_session_id"], "child-1");
     assert_eq!(agent.runs(), 0);
 }
+
+#[path = "task_host_agent_tests.rs"]
+mod agent_tests;

@@ -21,6 +21,8 @@ use crate::remote::client::{
 /// Agents advertising this capability keep chats alive across connections.
 pub const CLAUDE_CHAT_PERSISTENT_CAPABILITY: &str = "claude_chat_persistent";
 
+pub const LOCAL_HOST_CAPABILITY: &str = "local_host";
+
 /// The first message of a remote chat stream: the session config minus
 /// what cannot cross machines. MCP servers point at this Mac's GitTerm and
 /// the wire log is a local directory, so neither travels.
@@ -28,6 +30,16 @@ pub const CLAUDE_CHAT_PERSISTENT_CAPABILITY: &str = "claude_chat_persistent";
 pub struct RemoteClaudeChatStart {
     /// A directory on the agent's machine.
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_uid: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gitterm_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persist: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
     pub model: Option<String>,
     pub permission_mode: String,
     pub effort: Option<String>,
@@ -39,6 +51,25 @@ pub struct RemoteClaudeChatStart {
 }
 
 impl RemoteClaudeChatStart {
+    /// Local-only launch: the agent supplies its own MCP endpoints and credentials.
+    pub fn from_local_config(
+        config: &ClaudeSessionConfig,
+        workspace: String,
+        session_uid: String,
+        persist: bool,
+        allowed_tools: Vec<String>,
+    ) -> Result<Self, String> {
+        let mut without_mcp = config.clone();
+        without_mcp.mcp_servers.clear();
+        let mut start = Self::from_config(&without_mcp)?;
+        start.workspace = workspace;
+        start.session_uid = session_uid;
+        start.gitterm_tools = true;
+        start.persist = persist;
+        start.allowed_tools = allowed_tools;
+        Ok(start)
+    }
+
     /// The remote start for a desktop config. A config carrying MCP servers
     /// is refused rather than started without them.
     pub fn from_config(config: &ClaudeSessionConfig) -> Result<Self, String> {
@@ -68,6 +99,11 @@ impl RemoteClaudeChatStart {
             .transpose()?;
         Ok(Self {
             cwd: config.cwd.to_string_lossy().into_owned(),
+            workspace: String::new(),
+            session_uid: String::new(),
+            gitterm_tools: false,
+            persist: false,
+            allowed_tools: Vec::new(),
             model: config.model.clone(),
             permission_mode: config.permission_mode.clone(),
             effort: config.effort.clone(),
@@ -117,7 +153,7 @@ pub fn spawn_remote(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
 ) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>) {
-    remote(backend, config, None)
+    remote(backend, config, None, None)
 }
 
 /// Attach to chat `chat_id`, which `ListClaudeChats` reported running
@@ -131,13 +167,25 @@ pub fn attach_remote(
     config: ClaudeSessionConfig,
     chat_id: String,
 ) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>) {
-    remote(backend, config, Some(chat_id))
+    remote(backend, config, Some(chat_id), None)
+}
+
+/// Start or attach a local agent chat, using the capability-gated local start.
+/// The server independently enforces loopback plus its own token.
+pub fn spawn_local(
+    backend: impl RemoteChatTransport,
+    config: ClaudeSessionConfig,
+    start: RemoteClaudeChatStart,
+    chat_id: Option<String>,
+) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>) {
+    remote(backend, config, chat_id, Some(start))
 }
 
 fn remote(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
     chat_id: Option<String>,
+    local_start: Option<RemoteClaudeChatStart>,
 ) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -157,7 +205,14 @@ fn remote(
                     return;
                 }
             };
-            rt.block_on(run_remote_session(backend, config, chat_id, cmd_rx, ev_tx));
+            rt.block_on(run_agent_session(
+                backend,
+                config,
+                chat_id,
+                local_start,
+                cmd_rx,
+                ev_tx,
+            ));
         });
     let remote_thread = match spawn_result {
         Ok(thread) => Some(thread),
@@ -225,6 +280,7 @@ impl RemoteChatTransport for RemoteAgentBackend {
 /// Relay one remote chat: commands out as JSON, events back from JSON.
 /// Picks the agent's protocol from its handshake. `chat_id`: attach to
 /// that running chat instead of starting (or attaching by resume id).
+#[cfg(test)]
 async fn run_remote_session(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
@@ -232,6 +288,18 @@ async fn run_remote_session(
     commands: mpsc::UnboundedReceiver<HarnessCommand>,
     events: mpsc::UnboundedSender<HarnessEvent>,
 ) {
+    run_agent_session(backend, config, chat_id, None, commands, events).await;
+}
+
+async fn run_agent_session(
+    backend: impl RemoteChatTransport,
+    config: ClaudeSessionConfig,
+    chat_id: Option<String>,
+    local_start: Option<RemoteClaudeChatStart>,
+    commands: mpsc::UnboundedReceiver<HarnessCommand>,
+    events: mpsc::UnboundedSender<HarnessEvent>,
+) {
+    let local = local_start.is_some();
     let client = backend.config();
     let remote = format!("{} ({})", client.name, client.endpoint);
     let fail = |msg: String| {
@@ -239,7 +307,10 @@ async fn run_remote_session(
         let _ = events.send(HarnessEvent::Error(msg));
         let _ = events.send(HarnessEvent::ProcessExited { code: None });
     };
-    let start = match RemoteClaudeChatStart::from_config(&config) {
+    let start = match local_start
+        .map(Ok)
+        .unwrap_or_else(|| RemoteClaudeChatStart::from_config(&config))
+    {
         Ok(start) => start,
         Err(e) => return fail(format!("could not start Claude on {remote}: {e}")),
     };
@@ -253,10 +324,20 @@ async fn run_remote_session(
     ));
     let machine = client.name.clone();
     let persistent = match backend.handshake().await {
-        Ok(handshake) => handshake
-            .capabilities
-            .iter()
-            .any(|c| c == CLAUDE_CHAT_PERSISTENT_CAPABILITY),
+        Ok(handshake) => {
+            if local
+                && !handshake
+                    .capabilities
+                    .iter()
+                    .any(|c| c == LOCAL_HOST_CAPABILITY)
+            {
+                return fail(format!("{remote} does not support local_host"));
+            }
+            handshake
+                .capabilities
+                .iter()
+                .any(|c| c == CLAUDE_CHAT_PERSISTENT_CAPABILITY)
+        }
         Err(e) => return fail(format!("could not reach {remote}: {e}")),
     };
     if persistent {
@@ -768,3 +849,33 @@ fn trim_for_log(s: &str, max: usize) -> String {
 #[cfg(test)]
 #[path = "remote_chat_tests.rs"]
 mod remote_chat_tests;
+
+#[cfg(test)]
+mod local_contract_tests {
+    use super::*;
+
+    #[test]
+    fn old_start_defaults_and_local_mcp_boundary() {
+        let old = r#"{"cwd":"/tmp","model":null,"permission_mode":"default","effort":null,"resume":null,"chrome":false}"#;
+        let start: RemoteClaudeChatStart = serde_json::from_str(old).unwrap();
+        assert!(!start.gitterm_tools && !start.persist);
+        assert!(start.workspace.is_empty() && start.session_uid.is_empty());
+        let mut config = start.into_config(PathBuf::from("/tmp"));
+        config.mcp_servers.push(crate::harness::claude::ClaudeMcpServer {
+            config: serde_json::json!({"mcpServers": {"local": {"url": "http://127.0.0.1:1/mcp"}}}),
+            allowed_tools: vec![], env: vec![], public_env: vec![],
+        });
+        assert!(RemoteClaudeChatStart::from_config(&config).is_err());
+        let local = RemoteClaudeChatStart::from_local_config(
+            &config,
+            "work".into(),
+            "uid".into(),
+            true,
+            vec!["tool".into()],
+        )
+        .unwrap();
+        assert!(local.gitterm_tools && local.persist);
+        assert_eq!(local.allowed_tools, ["tool"]);
+        assert!(!serde_json::to_string(&local).unwrap().contains("127.0.0.1"));
+    }
+}

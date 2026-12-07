@@ -1,6 +1,8 @@
 //! H5b B4: the GPUI task host on temp preview roots, with a sentinel Iced
 //! root that is protected, read-only and snapshotted.
-use crate::task_host::{HostConfig, HostLock, Ingress, Reseed, TaskHostOwner, owns_in_flight_work};
+use crate::task_host::{
+    HostConfig, HostLock, Ingress, IngressPoll, Reseed, TaskHostOwner, owns_in_flight_work,
+};
 use gitterm_core::{
     preview::{Preview, ProtectedRoots},
     task_commands::{TaskLaunchOrigin, runtime::command_channel},
@@ -19,6 +21,21 @@ use std::{
 };
 
 const LOCK_CHILD_ENV: &str = "GITTERM_B4_LOCK_CHILD_ROOT";
+
+#[test]
+fn ingress_poll_backs_off_while_idle_and_resets_on_activity() {
+    let mut poll = IngressPoll::default();
+    let delays = (0..7).map(|_| poll.empty_poll(false)).collect::<Vec<_>>();
+    assert_eq!(
+        delays,
+        [10, 20, 40, 80, 160, 250, 250].map(Duration::from_millis)
+    );
+
+    poll.activity();
+    assert_eq!(poll.empty_poll(false), Duration::from_millis(10));
+    assert_eq!(poll.empty_poll(true), Duration::from_millis(10));
+    assert_eq!(poll.empty_poll(false), Duration::from_millis(10));
+}
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -183,6 +200,7 @@ fn dispatch_as(
 }
 
 /// A minimal streamable-HTTP MCP client over a plain socket.
+#[derive(Clone)]
 struct McpClient {
     address: String,
     /// `/mcp`, with the caller query when the endpoint carries one.
@@ -231,6 +249,30 @@ impl McpClient {
         let response: serde_json::Value =
             serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {body:?}"));
         response["result"].clone()
+    }
+    fn call_pumping(
+        &self,
+        cx: &mut TestAppContext,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let client = self.clone();
+        let tool = tool.to_owned();
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(client.call(&tool, arguments));
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            if let Ok(value) = received.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "browser did not answer");
+            std::thread::sleep(Duration::from_millis(10));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(10));
+        }
     }
     fn post(&self, body: serde_json::Value) -> (String, String) {
         let body = body.to_string();
@@ -322,9 +364,9 @@ fn live_browser_chat_write_and_cli_descriptors_use_the_host_context(cx: &mut Tes
             .contains(&env(BROWSER_MCP_TOKEN_ENV))
     );
     let client = McpClient::connect(&env(BROWSER_MCP_URL_ENV), &env(BROWSER_MCP_TOKEN_ENV));
-    let result = client.call("browser_disconnect", serde_json::json!({}));
+    let result = client.call_pumping(cx, "browser_disconnect", serde_json::json!({}));
     assert_eq!(result["isError"], false, "{result}");
-    let status = client.call("browser_status", serde_json::json!({}));
+    let status = client.call_pumping(cx, "browser_status", serde_json::json!({}));
     assert_eq!(
         status["structuredContent"]["profile_dir"],
         fixture
@@ -388,7 +430,7 @@ fn host_browser_serves_reads_and_refuses_launch(cx: &mut TestAppContext) {
             .unwrap()
     };
     let client = McpClient::connect(&env(BROWSER_MCP_URL_ENV), &env(BROWSER_MCP_TOKEN_ENV));
-    let status = client.call("browser_status", serde_json::json!({}));
+    let status = client.call_pumping(cx, "browser_status", serde_json::json!({}));
     assert_ne!(status["isError"], true, "{status}");
     assert_eq!(status["structuredContent"]["state"], "stopped", "{status}");
     let profile = PathBuf::from(
@@ -402,7 +444,7 @@ fn host_browser_serves_reads_and_refuses_launch(cx: &mut TestAppContext) {
         "browser_navigate",
         "browser_network_capture",
     ] {
-        let result = client.call(tool, serde_json::json!({}));
+        let result = client.call_pumping(cx, tool, serde_json::json!({}));
         assert_eq!(result["isError"], true, "{tool}: {result}");
         assert_eq!(
             result["content"][0]["text"],
@@ -464,6 +506,27 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
         assert!(Instant::now() < deadline, "log server did not bind");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[gpui::test]
+fn tru150_browser_server_drop_cannot_retain_a_foreground_waker(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let fixture = Fixture::new();
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    let (config, _sender) = fixture.config();
+    let owner = cx
+        .update(|cx| {
+            cx.set_global(lifetime.barrier.clone());
+            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+        })
+        .unwrap();
+    // Park admission before the server drops its last hook on a Tokio worker.
+    // Keep the owner and its foreground receiver alive throughout shutdown.
+    cx.run_until_parked();
+    owner.update(cx, |owner, _| owner.shutdown());
+    lifetime
+        .finish()
+        .expect("server teardown panicked on a GPUI waker");
 }
 
 #[gpui::test]

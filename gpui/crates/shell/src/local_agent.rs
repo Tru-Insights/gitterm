@@ -1,0 +1,378 @@
+//! Local agent opt-in and link boundary. Preview never acquires this link.
+#[path = "agent_lifecycle.rs"]
+pub(crate) mod lifecycle;
+use gitterm_core::{
+    harness::claude::ClaudeSessionConfig,
+    remote::config::RemoteAgentConfig,
+    workspace_config::{WorkspaceConfig, WorkspaceTarget, WorkspacesFile},
+};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub(crate) use gitterm_core::remote::task_host_link::{Command, Deliver, Event, Hello};
+
+pub(crate) const WORKSPACE_OPT_IN: &str = "run_chats_in_agent";
+pub(crate) const TAB_FLAG: &str = "agent_local";
+pub(crate) const CHAT_ID: &str = "agent_chat_session_id";
+
+pub(crate) fn workspace_enabled(workspace: &WorkspaceConfig) -> bool {
+    workspace
+        .extra
+        .get(WORKSPACE_OPT_IN)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+pub(crate) fn set_workspace_enabled(
+    file: &mut WorkspacesFile,
+    target: &WorkspaceTarget,
+    enabled: bool,
+) -> Result<(), String> {
+    let matches: Vec<_> = file
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| target.matches(workspace))
+        .map(|(i, _)| i)
+        .collect();
+    if matches.len() != 1 {
+        return Err(
+            "Workspace is missing or ambiguous; agent chat preference was not saved".into(),
+        );
+    }
+    let workspace = &mut file.workspaces[matches[0]];
+    if workspace.is_legacy_remote()
+        || crate::workspace_config::workspace_remote_id(workspace).is_some()
+    {
+        return Err("Run chats in the agent requires a local workspace".into());
+    }
+    workspace
+        .extra
+        .insert(WORKSPACE_OPT_IN.into(), enabled.into());
+    Ok(())
+}
+
+pub(crate) fn is_agent_tab(tab: &gitterm_core::workspace_config::WorkspaceTabConfig) -> bool {
+    tab.extra.get(TAB_FLAG).and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Start {
+    pub workspace: String,
+    pub session_uid: String,
+    pub gitterm_tools: bool,
+    pub persist: bool,
+    pub allowed_tools: Vec<String>,
+}
+impl Start {
+    pub(crate) fn new(
+        workspace: String,
+        session_uid: String,
+        config: &ClaudeSessionConfig,
+    ) -> Self {
+        Self {
+            workspace,
+            session_uid,
+            gitterm_tools: true,
+            persist: true,
+            allowed_tools: config
+                .mcp_servers
+                .iter()
+                .flat_map(|server| server.allowed_tools.clone())
+                .collect(),
+        }
+    }
+}
+pub(crate) struct Connection {
+    pub agent: RemoteAgentConfig,
+    pub client: Arc<dyn crate::remote_client::RemoteClient>,
+    pub commands: mpsc::UnboundedSender<Command>,
+    pub events: mpsc::UnboundedReceiver<Event>,
+}
+/// A connection owns its event stream; dropping it unregisters the app.
+/// The production implementation validates loopback before reading the token.
+pub(crate) trait LocalAgentLink: Send + Sync {
+    fn connect(&self, hello: Hello) -> Result<Connection, String>;
+}
+
+/// Available only while Hello's link is live. Used by NEW chats, never to
+/// decide whether a saved agent tab should turn into a local harness.
+#[derive(Clone, Default)]
+pub(crate) struct Access(
+    pub  Option<(
+        crate::chat::remote::Binding,
+        mpsc::WeakUnboundedSender<Command>,
+    )>,
+);
+impl Access {
+    pub(crate) fn linked(
+        binding: crate::chat::remote::Binding,
+        commands: &mpsc::UnboundedSender<Command>,
+    ) -> Self {
+        Self(Some((binding, commands.downgrade())))
+    }
+}
+impl gpui::Global for Access {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tru150_workspace_opt_in_is_explicit_and_preserves_tabs() {
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace": 0, "workspaces":[
+            {"name":"work", "dir":"/fixture", "abbrev":"W", "color":"blue", "tabs":[{"dir":"/fixture","session_uid":"existing"}]}
+        ]})).unwrap();
+        assert!(!workspace_enabled(&file.workspaces[0]));
+        let tabs = file.workspaces[0].tabs.clone();
+        let target = WorkspaceTarget::of(&file.workspaces[0]);
+        set_workspace_enabled(&mut file, &target, true).unwrap();
+        let file: WorkspacesFile =
+            serde_json::from_slice(&serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(workspace_enabled(&file.workspaces[0]));
+        assert_eq!(
+            serde_json::to_value(&file.workspaces[0].tabs).unwrap(),
+            serde_json::to_value(tabs).unwrap()
+        );
+    }
+}
+
+/// Read only the agent's own configuration. Never send its token to a saved
+/// remote, hostname, wildcard, or non-loopback address.
+pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        bind_addr: Option<String>,
+    }
+    let root = home.join(".config/gitterm-v6-agent");
+    let path = root.join("config.json");
+    let addr = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Config>(&bytes)
+            .map_err(|_| format!("Invalid local agent config {}", path.display()))?
+            .bind_addr
+            .unwrap_or_else(|| "127.0.0.1:8797".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "127.0.0.1:8797".into(),
+        Err(error) => {
+            return Err(format!(
+                "Read local agent config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|_| "Local agent bind_addr must be a socket address")?;
+    if addr.port() == 0 {
+        return Err("Local agent link requires a nonzero port".into());
+    }
+    let addr = gitterm_core::remote::task_host_link::local_address(addr);
+    Ok(RemoteAgentConfig {
+        id: "gitterm-v6-local-agent".into(),
+        name: "This Mac's agent".into(),
+        endpoint: format!("http://{addr}"),
+        auth: gitterm_core::remote::config::RemoteAgentAuthConfig::Token {
+            token_ref: format!("file:{}", root.join("token").display()),
+        },
+        shell_command: None,
+        session_commands: Default::default(),
+    })
+}
+pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
+    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+    Ok(crate::chat::remote::Binding {
+        agent_local: true,
+        tools_workspace: None,
+        detach_on_close: false,
+        agent: agent_under(&home)?,
+        client: Arc::new(crate::remote_client::AgentClient),
+        running_chats: Default::default(),
+    })
+}
+pub(crate) struct SystemLink;
+impl LocalAgentLink for SystemLink {
+    fn connect(&self, hello: Hello) -> Result<Connection, String> {
+        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+        connect_system(agent_under(&home)?, hello)
+    }
+}
+fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, String> {
+    let (started, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("gitterm-local-agent-link".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = started.send(Err(format!("Start local agent runtime: {error}")));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.clone());
+                let connected = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    gitterm_core::remote::task_host_link::connect(&backend, hello),
+                )
+                .await;
+                match connected {
+                    Ok(Ok(link)) => {
+                        let completed = link.completed;
+                        if started
+                            .send(Ok(Connection {
+                                agent,
+                                client: Arc::new(crate::remote_client::AgentClient),
+                                commands: link.commands,
+                                events: link.events,
+                            }))
+                            .is_ok()
+                        {
+                            let _ = completed.await;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let _ = started.send(Err(error.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = started.send(Err("Local agent link timed out".into()));
+                    }
+                }
+            });
+        })
+        .map_err(|error| format!("Start local agent thread: {error}"))?;
+    result
+        .recv()
+        .map_err(|_| "Local agent link stopped during startup".to_string())?
+}
+
+pub(crate) fn new_binding(
+    workspace: &WorkspaceConfig,
+    live: bool,
+    cx: &gpui::App,
+) -> Option<crate::chat::remote::Binding> {
+    if !live
+        || !workspace_enabled(workspace)
+        || workspace.is_legacy_remote()
+        || crate::workspace_config::workspace_remote_id(workspace).is_some()
+    {
+        return None;
+    }
+    let (binding, commands) = cx.try_global::<Access>()?.0.as_ref()?;
+    let commands = commands.upgrade()?;
+    (!commands.is_closed()).then(|| binding.clone())
+}
+
+#[cfg(test)]
+mod link_boundary_tests {
+    use super::*;
+    #[test]
+    fn tru150_agent_token_only_targets_the_local_listener() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".config/gitterm-v6-agent");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            agent_under(home.path()).unwrap().endpoint,
+            "http://127.0.0.1:8797"
+        );
+        for addr in ["example.org:8797", "127.0.0.1:0"] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({"bind_addr": addr}).to_string(),
+            )
+            .unwrap();
+            assert!(agent_under(home.path()).is_err(), "{addr}");
+        }
+        for bind in ["100.64.0.1:8797", "192.168.1.2:8797", "0.0.0.0:8797"] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({"bind_addr":bind}).to_string(),
+            )
+            .unwrap();
+            let agent = agent_under(home.path()).unwrap();
+            assert_eq!(agent.endpoint, "http://127.0.0.1:8797", "{bind}");
+            let gitterm_core::remote::config::RemoteAgentAuthConfig::Token { token_ref } =
+                agent.auth;
+            assert_eq!(token_ref, format!("file:{}", root.join("token").display()));
+        }
+        std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::]:8797"}"#).unwrap();
+        assert_eq!(
+            agent_under(home.path()).unwrap().endpoint,
+            "http://[::1]:8797"
+        );
+        std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::1]:9000"}"#).unwrap();
+        let agent = agent_under(home.path()).unwrap();
+        assert_eq!(agent.endpoint, "http://[::1]:9000");
+    }
+    #[gpui::test]
+    fn tru150_opt_in_needs_live_and_a_link(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let mut workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"work", "dir":"/fixture", "abbrev":"W", "color":"blue", "tabs":[]})).unwrap();
+        let binding = crate::chat::remote::Binding {
+            agent_local: true,
+            tools_workspace: None,
+            detach_on_close: false,
+            agent: agent_under(home.path()).unwrap(),
+            client: Arc::new(crate::remote_client::Offline),
+            running_chats: Default::default(),
+        };
+        cx.update(|cx| {
+            assert!(new_binding(&workspace, true, cx).is_none());
+            let (commands, _receiver) = mpsc::unbounded_channel();
+            cx.set_global(Access::linked(binding, &commands));
+            assert!(
+                new_binding(&workspace, true, cx).is_none(),
+                "switch defaults off"
+            );
+            workspace.extra.insert(WORKSPACE_OPT_IN.into(), true.into());
+            assert!(
+                new_binding(&workspace, false, cx).is_none(),
+                "Preview never uses a link"
+            );
+            assert!(new_binding(&workspace, true, cx).unwrap().agent_local);
+            cx.set_global(Access(None));
+            assert!(
+                new_binding(&workspace, true, cx).is_none(),
+                "no link preserves local routing"
+            );
+        });
+    }
+    #[test]
+    fn tru150_local_start_carries_the_same_allowed_tools() {
+        use gitterm_core::harness::claude::ClaudeMcpServer;
+        let config = ClaudeSessionConfig {
+            cwd: "/fixture".into(),
+            snapshot_facts_dir: None,
+            model: None,
+            permission_mode: "default".into(),
+            effort: None,
+            resume: None,
+            wire_log_dir: None,
+            chrome: false,
+            guidelines_file: None,
+            guidelines_content: None,
+            mcp_servers: vec![ClaudeMcpServer {
+                config: serde_json::json!({}),
+                env: vec![],
+                public_env: vec![],
+                allowed_tools: vec![
+                    "mcp__tasks__delegate_task".into(),
+                    "mcp__browser__open".into(),
+                ],
+            }],
+        };
+        let start = Start::new("work".into(), "caller".into(), &config);
+        assert!(start.gitterm_tools && start.persist);
+        let wire = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+            &config,
+            start.workspace,
+            start.session_uid,
+            start.persist,
+            start.allowed_tools,
+        )
+        .unwrap();
+        assert_eq!(wire.workspace, "work");
+        assert_eq!(wire.session_uid, "caller");
+        assert_eq!(wire.allowed_tools, config.mcp_servers[0].allowed_tools);
+    }
+}

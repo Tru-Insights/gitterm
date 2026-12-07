@@ -1008,7 +1008,7 @@ impl ChatPane {
             return self.launch_acp(host, cx);
         }
         if self.remote.is_some() {
-            return self.launch_remote(None, cx);
+            return self.launch_remote(None, host, cx);
         }
         let launch = self
             .deferred_live
@@ -1016,7 +1016,7 @@ impl ChatPane {
             .context("Live chat already launched")?;
         // Resolve descriptors while the caller and matching host are still on
         // the UI thread, before the runtime does any asynchronous preparation.
-        let servers = live_mcp_servers(&launch.services, &launch.caller, host, cx)?;
+        let servers = live_mcp_servers(&launch.services, &launch.caller, host, true, cx)?;
         let settings = launch.settings.borrow().clone();
         let workspace = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
@@ -1216,7 +1216,7 @@ impl ChatPane {
     /// main thread, for the cards' "branch has moved" banner. Read-only git;
     /// nothing runs without cards. A failed read is logged, as Iced does.
     fn refresh_checkout_head(&mut self, cx: &mut Context<Self>) {
-        if self.remote.is_some() {
+        if self.is_remote() {
             return;
         }
         if self.cards.is_empty() {
@@ -1277,7 +1277,14 @@ impl ChatPane {
         &self.controller.config
     }
     pub(crate) fn is_remote(&self) -> bool {
-        self.remote.is_some()
+        self.remote
+            .as_ref()
+            .is_some_and(|binding| !binding.agent_local)
+    }
+    pub(crate) fn is_agent_local(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|binding| binding.agent_local)
     }
     pub(crate) fn cwd(&self) -> &std::path::Path {
         &self.saved.cwd
@@ -1320,6 +1327,10 @@ impl ChatPane {
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.is_agent_local() || self.remote.as_ref().is_some_and(|r| r.detach_on_close) {
+            self.quit_runtime(cx);
+            return;
+        }
         if let Some(runtime) = &self.controller.runtime {
             runtime.close_turn_snapshots();
         }
@@ -1367,7 +1378,9 @@ impl ChatPane {
         }
     }
     pub(crate) fn shutdown_runtime(&mut self, cx: &gpui::App) {
-        crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
+        if !self.is_agent_local() {
+            crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
+        }
         self.enqueue_shutdown();
     }
     fn enqueue_shutdown(&mut self) {
@@ -1730,7 +1743,7 @@ impl ChatPane {
     }
 }
 
-fn saved_history_config<'a>(
+pub(crate) fn saved_history_config<'a>(
     workspaces: &'a [gitterm_core::workspace_config::WorkspaceConfig],
     session_id: Option<&str>,
 ) -> Option<&'a gitterm_core::chat::types::AgentBackendConfig> {
@@ -1830,7 +1843,7 @@ enum ShutdownCommand {
     StopRemote(Box<remote::PendingStop>),
     Persist(
         gitterm_core::desktop_store::Receipt<()>,
-        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+        std::sync::mpsc::Sender<std::result::Result<(), String>>,
     ),
     #[cfg(test)]
     Wait(std::sync::mpsc::Receiver<()>),
@@ -2048,6 +2061,15 @@ impl Render for ChatPane {
             .size_full()
             .flex()
             .flex_col()
+            .children(self.is_agent_local().then(|| {
+                div().flex().justify_end().p_1().child(
+                    gpui_component::button::Button::new("stop-agent-chat")
+                        .label("Stop chat")
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            pane.stop_runtime(cx);
+                        })),
+                )
+            }))
             .child(div().flex_1().min_h_0().child(self.view.clone()))
             .children(self.resume_error.as_ref().map(|_| {
                 div()
@@ -2152,6 +2174,7 @@ fn live_mcp_servers(
     services: &gitterm_core::preview::service::ServiceContext,
     caller: &str,
     host: Option<&crate::task_host::TaskHostOwner>,
+    issue_authority: bool,
     cx: &gpui::App,
 ) -> Result<Vec<gitterm_core::harness::claude::ClaudeMcpServer>> {
     let host = match host {
@@ -2163,7 +2186,11 @@ fn live_mcp_servers(
             .read(cx),
     };
     validate_live_host(services, host.host().services())?;
-    let servers = host.claude_mcp_servers(caller);
+    let servers = if issue_authority {
+        host.claude_mcp_servers(caller)
+    } else {
+        host.claude_mcp_tools(caller)
+    };
     anyhow::ensure!(
         servers.len() == 2,
         "Live Claude task/browser host has shut down"

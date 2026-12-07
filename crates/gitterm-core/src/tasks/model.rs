@@ -14,6 +14,8 @@ pub struct TaskStoreDocument {
     /// load with an empty list, and an empty list is not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<Delegation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_outbox: Vec<AgentDelivery>,
 }
 
 impl Default for TaskStoreDocument {
@@ -22,8 +24,29 @@ impl Default for TaskStoreDocument {
             schema_version: TASK_STORE_SCHEMA_VERSION,
             tasks: Vec::new(),
             delegations: Vec::new(),
+            agent_outbox: Vec::new(),
         }
     }
+}
+
+/// The immutable identity captured before sending to a locally hosted agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDeliveryRecipient {
+    pub session_uid: String,
+    pub agent_chat_id: String,
+    pub workspace: String,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_session_id: Option<String>,
+}
+
+/// A persisted reservation. Reconnects replay this exact UUID and prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDelivery {
+    pub id: String,
+    pub prompt: String,
+    pub delegation_ids: Vec<String>,
+    pub recipient: AgentDeliveryRecipient,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

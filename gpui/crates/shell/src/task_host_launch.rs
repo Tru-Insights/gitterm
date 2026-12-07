@@ -1035,7 +1035,8 @@ impl TaskHostOwner {
                 live: launched.live,
                 is_final: is_final(Some(session)),
             });
-        let chats = open_chats(cx)
+        let chats = self
+            .caller_chats(cx)
             .into_iter()
             .filter(|chat| chat.task_id.as_deref() == Some(task_id))
             .map(|chat| LinkedSession {
@@ -1900,7 +1901,8 @@ impl TaskHostOwner {
         let Some(delegation) = store.delegation(id) else {
             return;
         };
-        let uid_to_chat = super::delivery::delivery_chats(cx)
+        let uid_to_chat = self
+            .delivery_chats(cx)
             .into_iter()
             .filter_map(|chat| Some((chat.session_uid, chat.chat_session_id?)))
             .collect();
@@ -1917,7 +1919,7 @@ impl TaskHostOwner {
     fn close_live_final_workers(&mut self, cx: &mut Context<Self>) {
         let ready = self
             .host
-            .final_workers_ready(&super::delivery::delivery_chats(cx), self.auto_tell());
+            .final_workers_ready(&self.delivery_chats(cx), self.auto_tell());
         let closing = self.start_final_worker_closes(&ready);
         let sessions: Vec<_> = closing
             .iter()
@@ -2186,7 +2188,11 @@ impl TaskHostOwner {
         cx: &App,
     ) -> TaskMutationFacts {
         TaskMutationFacts {
-            sessions: open_chats(cx).iter().map(OpenChat::session_state).collect(),
+            sessions: self
+                .caller_chats(cx)
+                .iter()
+                .map(OpenChat::session_state)
+                .collect(),
             presets: settings
                 .agent_presets
                 .iter()

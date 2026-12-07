@@ -20,6 +20,7 @@ pub(super) struct LiveTab {
     pub workspace_dir: String,
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
+    pub previous_uid: Option<String>,
 }
 impl LiveTab {
     pub fn new(
@@ -33,6 +34,7 @@ impl LiveTab {
             workspace_dir: workspace.dir.clone(),
             tab,
             location: workspace.location.clone(),
+            previous_uid: None,
         }
     }
     /// Submit before queuing receipt waits behind process shutdown. Tab removal
@@ -66,6 +68,21 @@ impl LiveTab {
         &self,
         file: &mut gitterm_core::workspace_config::WorkspacesFile,
     ) -> Result<()> {
+        // A start-with-resume gets a fresh MCP caller. Replace only the exact
+        // saved tab it came from, before the ordinary ownership checks.
+        if let Some(previous) = &self.previous_uid {
+            for workspace in &mut file.workspaces {
+                if workspace.name == self.workspace_name && workspace.dir == self.workspace_dir {
+                    for tab in &mut workspace.tabs {
+                        if tab.session_uid.as_ref() == Some(previous)
+                            && tab.chat_session_id == self.tab.chat_session_id
+                        {
+                            tab.session_uid = self.tab.session_uid.clone();
+                        }
+                    }
+                }
+            }
+        }
         let uid = self.tab.session_uid.as_deref();
         let bound = uid.is_some_and(|uid| {
             file.workspaces.iter().any(|workspace| {
@@ -106,6 +123,20 @@ impl LiveTab {
             workspace.location == self.location,
             "Live chat workspace machine changed before saving"
         );
+        // A delayed identity/history save must not resurrect a detached tab.
+        if crate::remote_workspaces::is_suppressed(workspace, &self.tab) {
+            return Ok(());
+        }
+        // A delayed provider confirmation cannot restore a handle retired by
+        // an authoritative host observation.
+        if self.tab.extra.contains_key(crate::local_agent::CHAT_ID)
+            && workspace.tabs.iter().any(|tab| {
+                tab.session_uid == self.tab.session_uid
+                    && tab.extra.get("agent_chat_ended").and_then(|v| v.as_bool()) == Some(true)
+            })
+        {
+            return Ok(());
+        }
         let tabs = &mut workspace.tabs;
         let uid = self
             .tab
@@ -242,7 +273,7 @@ impl ChatPane {
             .0
             .clone();
         self.persisted_id = tab.tab.chat_session_id.clone();
-        let (reply, saved) = tokio::sync::oneshot::channel();
+        let (reply, saved) = std::sync::mpsc::channel();
         self.shutdown
             .sender
             .send(ShutdownCommand::Persist(tab.submit(&store), reply))
@@ -256,9 +287,20 @@ impl ChatPane {
             });
         }
         cx.spawn(async move |pane, cx| {
-            let result = saved
-                .await
-                .unwrap_or_else(|_| Err("Live chat persistence queue stopped".into()));
+            // A Tokio oneshot would carry this foreground task's waker to the
+            // shutdown thread. Keep receipt delivery independent of GPUI handles.
+            let mut poll = crate::task_host::IngressPoll::default();
+            let result = loop {
+                match saved.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err("Live chat persistence queue stopped".into());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(poll.empty_poll(false)).await
+                    }
+                }
+            };
             if let Err(error) = result {
                 let _ = pane.update(cx, |pane, cx| {
                     pane.persisted_id = None;
@@ -325,6 +367,11 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            !crate::local_agent::is_agent_tab(&tab)
+                || remote.as_ref().is_some_and(|binding| binding.agent_local),
+            "Saved agent chat requires this Mac's agent; local launch is forbidden"
+        );
         let config = tab
             .agent_config
             .clone()
@@ -355,10 +402,16 @@ impl ChatPane {
         let mut pane = Self::new(shutdown, preview, cwd, window, cx);
         pane.defaults_loading = false;
         pane.bind_remote(remote, cx);
-        pane.controller.target.session_uid = tab
-            .session_uid
-            .clone()
-            .unwrap_or_else(|| pane.saved.uid.clone());
+        let starting_agent = pane.is_agent_local()
+            && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
+            && id.is_some();
+        pane.controller.target.session_uid = if starting_agent {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            tab.session_uid
+                .clone()
+                .unwrap_or_else(|| pane.saved.uid.clone())
+        };
         pane.controller.target.task_id = tab.task_id.clone();
         pane.controller.target.task_session_id = tab.task_session_id.clone();
         pane.saved.uid = pane.controller.target.session_uid.clone();
@@ -390,16 +443,15 @@ impl ChatPane {
         if let Some(id) = &id {
             match config.backend() {
                 AgentBackend::Acp(agent) => claim.acp_id(agent, id)?,
-                _ => match &pane.remote {
-                    Some(remote) => claim.remote_provider_id(&remote.agent.id, id)?,
-                    None => claim.provider_id(id)?,
-                },
+                _ => pane.claim_provider(&claim, id)?,
             }
         }
         pane.live_claim = Some(claim);
         let mut tab = tab;
+        let previous_uid = starting_agent.then(|| tab.session_uid.clone()).flatten();
         tab.session_uid = Some(pane.saved.uid.clone());
         pane.live_tab = Some(LiveTab::new(services, &workspace, tab));
+        pane.live_tab.as_mut().unwrap().previous_uid = previous_uid;
         pane.refresh_live_checkout_source(cx);
         if matches!(config.backend(), AgentBackend::Acp(_)) {
             let restoring = config.read_only_note().is_none() && id.is_some();
@@ -437,6 +489,15 @@ impl ChatPane {
             pane.deferred_history = Some((projects, config));
         } else {
             pane.controller.seed_launch(&settings);
+        }
+        if pane.live_tab.as_ref().is_some_and(|t| {
+            t.tab
+                .extra
+                .get("agent_chat_ended")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        }) {
+            pane.show_notice("Chat ended on the host".into(), cx);
         }
         Ok(pane)
     }
@@ -486,6 +547,12 @@ impl ChatPane {
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         let Some((projects, config)) = self.deferred_history.take() else {
+            if self.remote.is_some()
+                && self.agent_chat_id().is_some()
+                && self.controller.runtime.is_none()
+            {
+                self.attach_running_remote(cx);
+            }
             return;
         };
         // Delivery can record live messages while this restored tab is hidden.
@@ -593,6 +660,9 @@ impl ChatPane {
         self.live_claim = None;
         let old_target = self.controller.target.clone();
         let config = self.controller.config.clone();
+        if let Some(tab) = &mut self.live_tab {
+            tab.tab.extra.remove(crate::local_agent::CHAT_ID);
+        }
         self.controller = Controller::new();
         self.controller.config = config;
         self.controller.live = true;
@@ -1044,12 +1114,22 @@ mod tests {
         }]});
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         cx.update(|_, cx| install_store(services.state_root(), cx));
+        let (release, gate) = std::sync::mpsc::channel();
         pane.update(cx, |pane, cx| {
             assert!(pane.persisted_id.is_none());
+            pane.shutdown
+                .sender
+                .send(ShutdownCommand::Wait(gate))
+                .unwrap();
             let id = pane.saved.session_id.clone().unwrap();
             pane.confirm_provider_id(&id, cx).unwrap();
-            pane.shutdown.drain().unwrap();
         });
+        // Poll the foreground receipt before the shutdown thread completes it.
+        // A oneshot would retain that task's GPUI waker on the worker thread.
+        cx.run_until_parked();
+        release.send(()).unwrap();
+        pane.update(cx, |pane, _| pane.shutdown.drain().unwrap());
+        cx.run_until_parked();
         let persisted: gitterm_core::workspace_config::WorkspacesFile =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(

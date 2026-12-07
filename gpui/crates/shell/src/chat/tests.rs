@@ -1980,6 +1980,7 @@ fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
             workspace_name: "Facts".into(),
             workspace_dir: dir.path().display().to_string(),
             location: None,
+            previous_uid: None,
             tab: resume::tab(dir.path(), "facts-caller".into(), Some("facts-chat".into())),
         });
         pane.controller.chat_facts.request_catch_up();

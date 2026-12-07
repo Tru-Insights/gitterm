@@ -27,6 +27,12 @@ pub type RunningChatList = Vec<(String, String)>;
 /// Blocking calls, run on the background executor. Errors are user-facing.
 pub trait RemoteClient: Send + Sync {
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String>;
+    fn list_workspaces(
+        &self,
+        _remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
+        Err("Host workspace listing unavailable".into())
+    }
     fn source_list(
         &self,
         _source: &source::Spec,
@@ -80,6 +86,21 @@ pub trait RemoteClient: Send + Sync {
         String,
     > {
         Err("Remote chat unavailable".into())
+    }
+    fn local_chat_runtime(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _config: gitterm_core::harness::claude::ClaudeSessionConfig,
+        _start: crate::local_agent::Start,
+        _attach: Option<String>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        Err("Local agent chat unavailable".into())
     }
     fn chat_history(
         &self,
@@ -187,6 +208,12 @@ pub struct AgentClient;
 #[derive(Debug, Clone)]
 pub struct PreviewSourceHost;
 
+impl PreviewSourceHost {
+    pub(crate) fn backend_local(agent: RemoteAgentConfig) -> RemoteAgentBackend {
+        <Self as SourceHost>::backend(agent.into())
+    }
+}
+
 impl SourceHost for PreviewSourceHost {
     type ClientConfig = RemoteAgentClientConfig;
     fn backend(config: Self::ClientConfig) -> RemoteAgentBackend {
@@ -288,6 +315,31 @@ impl RemoteClient for AgentClient {
             None => gitterm_core::harness::remote_chat::spawn_remote(backend, config),
         })
     }
+    fn local_chat_runtime(
+        &self,
+        remote: &RemoteAgentConfig,
+        config: gitterm_core::harness::claude::ClaudeSessionConfig,
+        start: crate::local_agent::Start,
+        attach: Option<String>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        let backend = PreviewSourceHost::backend_local(remote.clone());
+        let start = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+            &config,
+            start.workspace,
+            start.session_uid,
+            start.persist,
+            start.allowed_tools,
+        )?;
+        Ok(gitterm_core::harness::remote_chat::spawn_local(
+            backend, config, start, attach,
+        ))
+    }
     fn chat_history(
         &self,
         remote: &RemoteAgentConfig,
@@ -308,6 +360,13 @@ impl RemoteClient for AgentClient {
                 }
             })
             .collect())
+    }
+    fn list_workspaces(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async { backend.list_workspaces().await.map_err(|e| e.to_string()) })?
     }
     fn overview_running_chats(
         &self,

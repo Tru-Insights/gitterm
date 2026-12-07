@@ -75,9 +75,11 @@ async fn main() {
         .expect("free loopback port");
     let token = uuid::Uuid::new_v4().to_string();
     std::env::set_var(TOKEN_ENV, &token);
+    let store = tempfile::tempdir().expect("temp agent store");
     let agent = tokio::spawn(server::serve(AgentServerConfig {
         bind_addr: addr,
         auth_token: token,
+        store_dir: store.path().to_path_buf(),
         agent_name: "remote-chat-smoke".into(),
         claude_chat_limits: Default::default(),
         phone: None,

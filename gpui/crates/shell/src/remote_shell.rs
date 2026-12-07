@@ -78,6 +78,7 @@ pub(crate) struct RemoteState {
     pending_connect: Vec<(Entity<ConnectForm>, Subscription)>,
     connection_generations: HashMap<String, u64>,
     pub sessions: RemoteSessions,
+    pub mirrors: crate::remote_workspaces::State,
     pub remotes: Vec<RemoteAgentConfig>,
     /// Connecting/connected agents suppress automatic retries, as in Iced.
     pub connections: HashMap<String, Connection>,
@@ -100,6 +101,7 @@ impl Default for RemoteState {
             pending_connect: Vec::new(),
             connection_generations: HashMap::new(),
             sessions: RemoteSessions::default(),
+            mirrors: Default::default(),
             remotes: vec![],
             connections: HashMap::new(),
         }
@@ -1436,6 +1438,18 @@ impl Shell {
                 )
             })?;
         Ok(Some(crate::chat::remote::Binding {
+            agent_local: false,
+            tools_workspace: self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(crate::remote_workspaces::name)
+                .map(str::to_owned),
+            detach_on_close: self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .is_some_and(crate::remote_workspaces::detaches),
             agent,
             client: self.remote.client.clone(),
             running_chats: self.remote.running_chats.clone(),
@@ -1662,6 +1676,13 @@ impl Shell {
                 id.id,
                 entry.cwd.display()
             );
+        }
+        if mode == ResumeMode::Chat
+            && self.live_chat_enabled(cx)
+            && matches!(self.remote.connections.get(remote_id), Some(Connection::Connected {capabilities}) if capabilities.iter().any(|c| c == "workspaces"))
+        {
+            self.open_find_remote_chat(remote_id, entry, window, cx);
+            return Ok(());
         }
         let catalog = self
             .owner
