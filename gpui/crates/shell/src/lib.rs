@@ -2908,13 +2908,16 @@ impl Shell {
                         .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
                     placement: gitterm_core::workspace::BarChip {
                         group,
+                        host_mirror: saved
+                            .is_some_and(|w| crate::remote_workspaces::name(w).is_some()),
                         work: saved.is_some_and(|w| {
-                            gitterm_core::work::catalog::is_work(
-                                &w.chats,
-                                self.owner.read(cx).iced_catalog().is_some_and(|c| {
-                                    c.claims.contains(&(state.workspace.id.0 as usize - 1))
-                                }),
-                            )
+                            crate::remote_workspaces::name(w).is_some()
+                                || gitterm_core::work::catalog::is_work(
+                                    &w.chats,
+                                    self.owner.read(cx).iced_catalog().is_some_and(|c| {
+                                        c.claims.contains(&(state.workspace.id.0 as usize - 1))
+                                    }),
+                                )
                         }),
                         parked: !state.on_bar(),
                     },

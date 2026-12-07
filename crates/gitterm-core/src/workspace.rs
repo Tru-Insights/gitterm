@@ -217,6 +217,9 @@ pub struct BarChip {
     /// Parked while it keeps running (TRU-186): off the bar, the menu, the
     /// slide and Ctrl+1-9 entirely, even when pinned.
     pub parked: bool,
+    /// Mirrors a workspace hosted by another Mac's agent: it stays on the bar
+    /// like this Mac's work instead of hiding in that machine's menu.
+    pub host_mirror: bool,
 }
 
 /// One machine's section of the `Repos ▾` menu.
@@ -286,7 +289,9 @@ fn layout_pinned(chips: &[BarChip], pinned: &[usize], repos_on_bar: bool) -> Bar
             layout.work.push(idx);
             continue;
         }
-        if pinned.contains(&idx) || (local && repos_on_bar) {
+        if chip.host_mirror {
+            layout.work.push(idx);
+        } else if pinned.contains(&idx) || (local && repos_on_bar) {
             layout.after.push(idx);
         } else {
             layout.hidden.push(idx);
@@ -692,6 +697,7 @@ mod tests {
             group: group.to_string(),
             work,
             parked: false,
+            host_mirror: false,
         }
     }
 
@@ -719,6 +725,30 @@ mod tests {
         // Even pinned (active or a slide's start), it stays off.
         assert_eq!(slide_order(&chips, 0, Some(1), true), [0]);
         assert_eq!(slide_order(&chips, 0, Some(2), true), [0]);
+    }
+
+    #[test]
+    fn host_mirrors_stay_on_the_bar_when_not_active() {
+        let mut chips = [
+            chip("local", true),
+            chip("agent:mini", true),
+            chip("agent:mini", true),
+            chip("agent:mini", false),
+        ];
+        chips[1].host_mirror = true;
+        let layout = bar_layout(&chips, 0, true);
+        // The mirror stays visible; other remote work and folders still hide.
+        assert_eq!(layout.work, [0, 1]);
+        assert_eq!(layout.hidden, [2, 3]);
+        assert_eq!(visible_order(&layout), [0, 1]);
+        // It is still listed under its machine in the menu.
+        assert_eq!(
+            layout.sections,
+            [section("local", &[]), section("agent:mini", &[1, 2, 3])]
+        );
+        // A parked mirror stays off the bar.
+        chips[1].parked = true;
+        assert_eq!(visible_order(&bar_layout(&chips, 0, true)), [0]);
     }
 
     #[test]
