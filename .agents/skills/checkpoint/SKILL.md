@@ -2,7 +2,7 @@
 name: checkpoint
 description: "Read or write the session checkpoint so a later session can resume the work."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:1c30e92f9fb872857ac30f9549ed46613abf764c64028897c12672c70c696fad -->
+<!-- agent-kit:managed v0.2.2 sha256:1c30e92f9fb872857ac30f9549ed46613abf764c64028897c12672c70c696fad -->
 # Checkpoint
 
 ## Which file
