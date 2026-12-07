@@ -148,17 +148,36 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     // A loaded job retains its old ProgramArguments until it is booted out.
     if launchctl.run(&["print", &service])? {
         require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
+        // bootout returns before launchd has removed the job; bootstrapping
+        // straight away fails with "Bootstrap failed: 5: Input/output error"
+        // and leaves the agent unloaded.
+        let mut waits = 0;
+        while launchctl.run(&["print", &service])? {
+            waits += 1;
+            if waits > 100 {
+                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
-    require_success(
-        launchctl.run(&[
-            "bootstrap",
-            &domain,
-            plist_path.to_str().ok_or("non-UTF8 plist path")?,
-        ])?,
-        "bootstrap",
-    )?;
-    Ok(())
+    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
+    let mut attempt = 1;
+    loop {
+        match launchctl
+            .run(&["bootstrap", &domain, plist_arg])
+            .and_then(|ok| require_success(ok, "bootstrap"))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
 }
+
+const BOOTSTRAP_ATTEMPTS: u32 = 5;
 
 fn require_success(success: bool, operation: &str) -> Result<()> {
     if success {
@@ -328,6 +347,11 @@ mod tests {
     #[derive(Default)]
     struct FakeLaunchctl {
         loaded: bool,
+        /// `print` calls that still report the job after bootout.
+        lingering_prints: Mutex<u32>,
+        /// Bootstrap calls that fail before one succeeds.
+        failing_bootstraps: Mutex<u32>,
+        booted_out: Mutex<bool>,
         calls: Mutex<Vec<Vec<String>>>,
     }
     impl Launchctl for FakeLaunchctl {
@@ -336,8 +360,75 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(args.iter().map(|s| s.to_string()).collect());
-            Ok(args.first() != Some(&"print") || self.loaded)
+            match args.first().copied() {
+                Some("print") if *self.booted_out.lock().unwrap() => {
+                    let mut lingering = self.lingering_prints.lock().unwrap();
+                    if *lingering == 0 {
+                        return Ok(false);
+                    }
+                    *lingering -= 1;
+                    Ok(true)
+                }
+                Some("print") => Ok(self.loaded),
+                Some("bootout") => {
+                    *self.booted_out.lock().unwrap() = true;
+                    Ok(true)
+                }
+                Some("bootstrap") => {
+                    let mut failing = self.failing_bootstraps.lock().unwrap();
+                    if *failing == 0 {
+                        return Ok(true);
+                    }
+                    *failing -= 1;
+                    Err("Bootstrap failed: 5: Input/output error".into())
+                }
+                _ => Ok(true),
+            }
         }
+    }
+    #[test]
+    fn reinstall_waits_for_bootout_and_retries_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled-agent");
+        fs::write(&source, b"binary").unwrap();
+        let ctl = FakeLaunchctl {
+            loaded: true,
+            lingering_prints: Mutex::new(2),
+            failing_bootstraps: Mutex::new(1),
+            ..Default::default()
+        };
+        install(home.path(), &source, 501, &ctl).unwrap();
+        let ops: Vec<String> = ctl
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call[0].clone())
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "print",
+                "bootout",
+                "print",
+                "print",
+                "print",
+                "bootstrap",
+                "bootstrap"
+            ]
+        );
+    }
+    #[test]
+    fn bootstrap_gives_up_after_bounded_attempts() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("bundled-agent");
+        fs::write(&source, b"binary").unwrap();
+        let ctl = FakeLaunchctl {
+            failing_bootstraps: Mutex::new(BOOTSTRAP_ATTEMPTS),
+            ..Default::default()
+        };
+        let error = install(home.path(), &source, 501, &ctl).unwrap_err();
+        assert!(error.to_string().contains("Input/output error"));
     }
     #[test]
     fn install_and_reinstall_preserve_binary_token_config_and_chat_registry() {
@@ -415,7 +506,8 @@ mod tests {
         let calls = ctl.calls.lock().unwrap();
         assert_eq!(calls[0], ["print", "gui/501/com.cree8.gitterm.v6.agent"]);
         assert_eq!(calls[1][0], "bootout");
-        assert_eq!(calls[2][..2], ["bootstrap", "gui/501"]);
+        assert_eq!(calls[2][0], "print");
+        assert_eq!(calls[3][..2], ["bootstrap", "gui/501"]);
     }
     #[test]
     fn migration_preserves_direct_and_shell_launch_arguments() {
