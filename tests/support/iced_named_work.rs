@@ -122,7 +122,7 @@ fn iced_sheet_baseline() {
 }
 
 #[test]
-fn shared_sheet_matches_frozen_iced_rules() {
+fn shared_creation_matches_iced_while_gpui_list_is_unbounded() {
     use gitterm_core::work::catalog as core;
     use ExistingWorkStatus::*;
     let work = [
@@ -145,6 +145,7 @@ fn shared_sheet_matches_frozen_iced_rules() {
     let shared = work
         .iter()
         .map(|(name, status)| core::ExistingWork {
+            machine: gitterm_core::workspace::LOCAL_GROUP.into(),
             name: (*name).into(),
             status: match status {
                 Open => core::ExistingWorkStatus::Open,
@@ -168,8 +169,12 @@ fn shared_sheet_matches_frozen_iced_rules() {
                 .iter()
                 .map(|w| &w.name)
                 .collect::<Vec<_>>(),
+            // Iced retains its own cap and blank-query done rule. The GPUI
+            // catalog intentionally contains the full list (TRU-150).
             core::existing_work_matches(&shared, query)
-                .iter()
+                .into_iter()
+                .filter(|w| !query.trim().is_empty() || w.status != core::ExistingWorkStatus::Done)
+                .take(NEW_WORK_EXISTING_SHOWN)
                 .map(|w| &w.name)
                 .collect::<Vec<_>>()
         );
@@ -178,6 +183,8 @@ fn shared_sheet_matches_frozen_iced_rules() {
             core::existing_work_named(&shared, query)
         );
     }
+    assert_eq!(existing_work_matches(&iced, "").len(), 5);
+    assert_eq!(core::existing_work_matches(&shared, "").len(), 8);
     for repos in [
         vec![],
         vec![PathBuf::from("/api")],

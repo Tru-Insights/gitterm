@@ -1,4 +1,4 @@
-//! Named-work sheet rules from the Iced host. No filesystem or UI effects.
+//! Workspace sheet rules derived from the Iced host. No filesystem or UI effects.
 //!
 //! Persisted workspace DTOs remain host-owned. The projections below preserve
 //! catalog indices and runtime-only claims without creating a second catalog.
@@ -100,35 +100,25 @@ pub enum ExistingWorkAction {
 /// A piece of work that already exists, as the sheet lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingWork {
+    /// Host machine group (for example `workspace::LOCAL_GROUP` or `agent:<id>`).
+    pub machine: String,
     pub name: String,
     pub status: ExistingWorkStatus,
     pub action: Option<ExistingWorkAction>,
 }
 
-/// How many existing pieces of work the sheet lists.
-pub const NEW_WORK_EXISTING_SHOWN: usize = 5;
-
-/// The sheet's existing work rows for the typed `name` (TRU-205), from
-/// `work` in recency order within each status. A blank name lists the
-/// open and parked work, most recent first; otherwise the work whose
-/// name holds the typed one ignoring case, open before parked before
-/// done. At most [`NEW_WORK_EXISTING_SHOWN`].
+/// All work whose name contains the normalized query, ignoring case.
+/// Stable status ordering preserves catalog recency within each status. Done
+/// visibility belongs to the host's explicit Show done toggle, not the query.
 pub fn existing_work_matches<'a>(work: &'a [ExistingWork], name: &str) -> Vec<&'a ExistingWork> {
     let query = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let query = query.to_lowercase();
     let mut matches: Vec<&ExistingWork> = work
         .iter()
-        .filter(|item| {
-            if query.is_empty() {
-                item.status != ExistingWorkStatus::Done
-            } else {
-                item.name.to_lowercase().contains(&query)
-            }
-        })
+        .filter(|item| item.name.to_lowercase().contains(&query))
         .collect();
     // Stable: recency order holds within a status.
     matches.sort_by_key(|item| item.status);
-    matches.truncate(NEW_WORK_EXISTING_SHOWN);
     matches
 }
 
@@ -268,6 +258,8 @@ pub fn local_workspace_index<'a>(
 /// An open catalog entry, in host Vec order; running parked entries stay here.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenWork<'a> {
+    pub machine: &'a str,
+    pub parked_at: Option<&'a str>,
     pub uid: u64,
     pub name: &'a str,
     pub dir: &'a str,
@@ -279,6 +271,7 @@ pub struct OpenWork<'a> {
 /// A saved closed entry; claims_new_chats is intentionally not persisted.
 #[derive(Debug, Clone, Copy)]
 pub struct ClosedWork<'a> {
+    pub machine: &'a str,
     pub name: &'a str,
     pub dir: &'a str,
     pub chats: &'a [String],
@@ -300,8 +293,8 @@ pub fn parked_order(configs: &[ClosedWork<'_>]) -> Vec<usize> {
     order.into_iter().map(|(idx, _)| idx).collect()
 }
 
-/// Open work in host Vec order, running parked before closed parked (newest first),
-/// then done (newest first). Filtering by query/status happens in matches.
+/// Every workspace: open in host order, parked newest first, then done newest
+/// first. Chatless folders are workspaces too. Indices/keys remain host-owned.
 pub fn existing_work(open: &[OpenWork<'_>], closed: &[ClosedWork<'_>]) -> Vec<ExistingWork> {
     let key = |name: &str, dir: &str| crate::park::Key {
         name: name.into(),
@@ -309,43 +302,57 @@ pub fn existing_work(open: &[OpenWork<'_>], closed: &[ClosedWork<'_>]) -> Vec<Ex
     };
     let mut work: Vec<_> = open
         .iter()
-        .filter(|ws| is_work(ws.chats, ws.claims_new_chats))
-        .map(|ws| ExistingWork {
-            name: ws.name.into(),
-            status: if ws.running_park {
-                ExistingWorkStatus::Parked
-            } else {
-                ExistingWorkStatus::Open
-            },
-            action: Some(if ws.running_park {
-                ExistingWorkAction::Resume(key(ws.name, ws.dir))
-            } else {
-                ExistingWorkAction::Switch(ws.uid)
-            }),
+        .map(|ws| {
+            (
+                ExistingWork {
+                    machine: ws.machine.into(),
+                    name: ws.name.into(),
+                    status: if ws.running_park {
+                        ExistingWorkStatus::Parked
+                    } else {
+                        ExistingWorkStatus::Open
+                    },
+                    action: Some(if ws.running_park {
+                        ExistingWorkAction::Resume(key(ws.name, ws.dir))
+                    } else {
+                        ExistingWorkAction::Switch(ws.uid)
+                    }),
+                },
+                ws.parked_at,
+            )
         })
         .collect();
-    work.extend(
-        parked_order(closed)
-            .into_iter()
-            .map(|idx| &closed[idx])
-            .filter(|cfg| owns_chats(cfg.chats))
-            .map(|cfg| ExistingWork {
+    work.extend(closed.iter().filter(|cfg| !cfg.active).map(|cfg| {
+        let done = cfg.done_at.is_some();
+        (
+            ExistingWork {
+                machine: cfg.machine.into(),
                 name: cfg.name.into(),
-                status: ExistingWorkStatus::Parked,
-                action: Some(ExistingWorkAction::Resume(key(cfg.name, cfg.dir))),
-            }),
-    );
-    let mut done: Vec<_> = closed
-        .iter()
-        .filter(|cfg| owns_chats(cfg.chats) && cfg.done_at.is_some())
-        .collect();
-    done.sort_by_key(|cfg| std::cmp::Reverse(cfg.done_at.and_then(super::summary::parse_stamp)));
-    work.extend(done.into_iter().map(|cfg| ExistingWork {
-        name: cfg.name.into(),
-        status: ExistingWorkStatus::Done,
-        action: Some(ExistingWorkAction::Reopen(key(cfg.name, cfg.dir))),
+                status: if done {
+                    ExistingWorkStatus::Done
+                } else {
+                    ExistingWorkStatus::Parked
+                },
+                action: Some(if done {
+                    ExistingWorkAction::Reopen(key(cfg.name, cfg.dir))
+                } else {
+                    ExistingWorkAction::Resume(key(cfg.name, cfg.dir))
+                }),
+            },
+            if done { cfg.done_at } else { cfg.parked_at },
+        )
     }));
-    work
+    work.sort_by_key(|(row, stamp)| {
+        (
+            row.status,
+            std::cmp::Reverse(if row.status == ExistingWorkStatus::Open {
+                None
+            } else {
+                stamp.and_then(super::summary::parse_stamp)
+            }),
+        )
+    });
+    work.into_iter().map(|(row, _)| row).collect()
 }
 
 #[cfg(test)]
