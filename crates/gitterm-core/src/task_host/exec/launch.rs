@@ -115,6 +115,10 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         holders
     }
 
+    /// Live workers spending `provider`, for plan limits and headless-run
+    /// admission (the shell's `running_workers`): provider captured at launch
+    /// (never re-derived from today's presets), not exited, and
+    /// `worker_session_is_working`.
     pub fn running_worker_count(&self, provider: Provider) -> usize {
         self.workers
             .launched
