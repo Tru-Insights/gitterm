@@ -73,6 +73,15 @@ impl git_term_agent_server::GitTermAgent for Fixture {
         Err(Status::unimplemented("fixture has no local host"))
     }
 
+    async fn list_worker_summaries(
+        &self,
+        _request: Request<ListWorkerSummariesRequest>,
+    ) -> Result<Response<ListWorkerSummariesResponse>, Status> {
+        Ok(Response::new(ListWorkerSummariesResponse {
+            workers: vec![],
+        }))
+    }
+
     async fn list_workspaces(
         &self,
         _: Request<ListWorkspacesRequest>,

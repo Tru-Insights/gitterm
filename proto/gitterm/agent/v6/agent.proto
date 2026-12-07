@@ -7,6 +7,7 @@ service GitTermAgent {
   rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
   // Enabled local host workspaces, capability "workspaces".
   rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+  rpc ListWorkerSummaries(ListWorkerSummariesRequest) returns (ListWorkerSummariesResponse);
   // P3 contracts, capability "task_host" (not advertised until implemented).
   rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
   rpc HostAction(HostActionRequest) returns (HostActionResponse);
@@ -588,3 +589,22 @@ message PaneChatTarget {
 
 message BrowserUiRequest { string request_json = 1; }
 message BrowserUiResponse { string result_json = 1; }
+
+// Read-only, workspace-scoped projection. Never carries task documents or paths.
+message ListWorkerSummariesRequest { string workspace = 1; }
+message WorkerSummary {
+  string task_id = 1;
+  string title = 2;
+  string issue_key = 3;
+  string state = 4;
+  bool attention = 5;
+  bool needs_input = 6;
+  string branch = 7;
+  reserved 8;
+  reserved "handoff_summary";
+  string updated_at = 9;
+  string delegation_id = 10;
+  string delegation_kind = 11;
+  string delegation_status = 12;
+}
+message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }

@@ -697,6 +697,23 @@ impl RemoteAgentBackend {
             .collect())
     }
 
+    /// Read-only summaries; requires the additive `worker_summaries` capability.
+    pub async fn list_worker_summaries(
+        &self,
+        workspace: String,
+    ) -> Result<Vec<super::protocol::v6::WorkerSummary>, RemoteAgentClientError> {
+        let mut request =
+            Request::new(super::protocol::v6::ListWorkerSummariesRequest { workspace });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        Ok(GitTermAgentClient::new(channel)
+            .list_worker_summaries(request)
+            .await
+            .map_err(|err| rpc_failed("list_worker_summaries", err))?
+            .into_inner()
+            .workers)
+    }
+
     pub async fn list_sessions(
         &self,
         workspace_id: String,

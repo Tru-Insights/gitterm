@@ -320,6 +320,13 @@ impl Row {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct MirrorWorkers {
+    pub machine: String,
+    pub rows: Vec<gitterm_core::remote::protocol::v6::WorkerSummary>,
+    pub offline: bool,
+}
+
 pub struct WorkSidebar {
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     /// Task/worker projections have no clock or disclosure inputs. Replaced
@@ -337,6 +344,7 @@ pub struct WorkSidebar {
     edit_subscription: Option<Subscription>,
     tasks: Vec<gitterm_core::tasks::TaskRecord>,
     workers: Vec<gitterm_core::tasks::Delegation>,
+    mirror_workers: Option<MirrorWorkers>,
     running_task_ids: HashSet<String>,
     running_chats: Vec<(PathBuf, Option<String>)>,
     repo_recency: Vec<(PathBuf, std::time::SystemTime)>,
@@ -455,6 +463,7 @@ impl WorkSidebar {
             edit_subscription: None,
             tasks: vec![],
             workers: vec![],
+            mirror_workers: None,
             running_task_ids: HashSet::new(),
             running_chats: vec![],
             repo_recency: vec![],
@@ -1549,7 +1558,63 @@ impl WorkSidebar {
         }
     }
 
+    pub(crate) fn set_mirror_workers(
+        &mut self,
+        projection: Option<MirrorWorkers>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mirror_workers != projection {
+            self.mirror_workers = projection;
+            self.task_rows_cache.replace(None);
+            cx.notify();
+        }
+    }
+
     fn task_rows(&self, rows: &mut Vec<Row>) {
+        if let Some(MirrorWorkers {
+            machine,
+            rows: workers,
+            offline,
+        }) = &self.mirror_workers
+        {
+            let mut header = Row::text("Workers");
+            header.heading = true;
+            header.badges.push(workers.len().to_string());
+            rows.push(header);
+            let mut note = Row::text(format!("Workers run on {machine}"));
+            note.small = true;
+            note.quiet = true;
+            if *offline {
+                note.badges.push("unreachable".into());
+            }
+            rows.push(note);
+            for worker in workers {
+                let mut row = Row::text(if worker.issue_key.is_empty() {
+                    worker.title.clone()
+                } else {
+                    format!("{} · {}", worker.issue_key, worker.title)
+                });
+                row.quiet = *offline;
+                row.badges.push(worker.state.clone());
+                if worker.attention {
+                    row.badges.push("!".into());
+                }
+                if worker.needs_input {
+                    row.badges.push("needs input".into());
+                }
+                if !worker.delegation_kind.is_empty() {
+                    row.badges.push(worker.delegation_kind.clone());
+                    row.badges.push(worker.delegation_status.clone());
+                }
+                row.details.extend(
+                    [worker.branch.clone(), worker.updated_at.clone()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty()),
+                );
+                rows.push(row);
+            }
+            return;
+        }
         if !self.tasks.is_empty() {
             let mut header = Row::text("Tasks");
             header.heading = true;
@@ -4000,6 +4065,7 @@ impl crate::Shell {
 
 impl crate::Shell {
     pub(crate) fn poll_work_overview(&self, cx: &mut Context<Self>) {
+        self.sync_mirror_workers(cx);
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };

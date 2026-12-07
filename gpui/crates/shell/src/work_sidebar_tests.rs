@@ -4656,3 +4656,264 @@ fn waiting_work_refresh_keeps_only_latest_request(cx: &mut gpui::TestAppContext)
         assert!(view.refresh_pending.lock().unwrap().is_none());
     });
 }
+
+#[gpui::test]
+fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::remote_client::{Offline, RemoteClient};
+    use gitterm_core::remote::protocol::v6::WorkerSummary;
+    use gitterm_core::remote::{
+        client::{AgentWorkspace, RemoteAgentHandshake, RunningClaudeChat},
+        config::RemoteAgentConfig,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct Fake {
+        offline: AtomicBool,
+        calls: AtomicUsize,
+    }
+    impl RemoteClient for Fake {
+        fn handshake(&self, r: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String> {
+            Ok(RemoteAgentHandshake {
+                remote_id: r.id.clone(),
+                endpoint: r.endpoint.clone(),
+                agent_name: r.name.clone(),
+                agent_version: "fixture".into(),
+                protocol_version: 1,
+                capabilities: vec!["workspaces".into(), "worker_summaries".into()],
+                home_dir: "/host".into(),
+                owns_tasks: false,
+            })
+        }
+        fn list_workspaces(&self, _: &RemoteAgentConfig) -> Result<Vec<AgentWorkspace>, String> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            Ok(vec![AgentWorkspace {
+                name: "Orchard".into(),
+                dir: "/host/orchard".into(),
+                repos: vec![],
+                color: "blue".into(),
+                agent_enabled: true,
+            }])
+        }
+        fn overview_running_chats(
+            &self,
+            _: &RemoteAgentConfig,
+        ) -> Result<Vec<RunningClaudeChat>, String> {
+            Ok(vec![])
+        }
+        fn list_worker_summaries(
+            &self,
+            _: &RemoteAgentConfig,
+            workspace: String,
+        ) -> Result<Vec<WorkerSummary>, String> {
+            assert_eq!(workspace, "Orchard");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![WorkerSummary {
+                task_id: "remote-task".into(),
+                title: "Prune orchard".into(),
+                issue_key: "TRU-150".into(),
+                state: "running".into(),
+                branch: "task/orchard".into(),
+                ..Default::default()
+            }])
+        }
+        fn list_dir(
+            &self,
+            r: &RemoteAgentConfig,
+            dir: String,
+        ) -> gitterm_core::remote::source::SourceDirListing {
+            Offline.list_dir(r, dir)
+        }
+        fn list_chats(&self, r: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
+            Offline.list_chats(r)
+        }
+        fn list_sessions(
+            &self,
+            h: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,
+        ) -> gitterm_core::remote::ssh_sessions::RemoteSessionsSnapshot {
+            Offline.list_sessions(h)
+        }
+        fn list_phones(
+            &self,
+            r: &RemoteAgentConfig,
+        ) -> Result<Vec<gitterm_core::remote::phone_panel::PairedPhoneInfo>, String> {
+            Offline.list_phones(r)
+        }
+    }
+    let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["remote_agents"] = serde_json::json!([{"id":"orchard-mac","name":"Orchard Mac","endpoint":"http://127.0.0.1:1","auth":{"type":"token","token_ref":"fixture"}}]);
+        file["workspaces"] = serde_json::json!([
+            {"name":"Orchard · Orchard Mac","abbrev":"O","dir":"/host/orchard","color":"blue","tabs":[],"agent_workspace":"Orchard","location":{"kind":"remote_agent","remote_id":"orchard-mac","workspace_id":"Orchard","root":"/host/orchard"}},
+            {"name":"Local","abbrev":"L","dir":"/fixture/local","color":"blue","tabs":[]}
+        ]);
+    });
+    let state = root.path().join("iced");
+    let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(crate::workspace_config::LiveWorkspaces(store.clone()));
+        crate::chat::policy::install_live(
+            gitterm_core::preview::service::ServiceContext::production(
+                &state,
+                "mirror-workers-fixture",
+            )
+            .unwrap()
+            .for_gpui_live(),
+            cx,
+        )
+        .unwrap();
+    });
+    let (mirror_id, local_id) = shell.read_with(cx, |s, cx| {
+        let workspaces = &s.owner.read(cx).iced_catalog().unwrap().workspaces;
+        let mirror = workspaces
+            .iter()
+            .position(|w| crate::remote_workspaces::name(w) == Some("Orchard"))
+            .unwrap();
+        let local = workspaces.iter().position(|w| w.name == "Local").unwrap();
+        (
+            crate::WorkspaceId(mirror as u64 + 1),
+            crate::WorkspaceId(local as u64 + 1),
+        )
+    });
+    let fake = Arc::new(Fake::default());
+    shell.update(cx, |s, cx| {
+        s.work_sidebars[&local_id].update(cx, |sidebar, _| {
+            sidebar.tasks = vec![crate::tasks::fixture_task(
+                "local-task",
+                "Local work",
+                "task/local",
+            )];
+            sidebar.task_rows_cache.replace(None);
+        });
+    });
+    let local_before = shell.read_with(cx, |s, cx| {
+        let mut rows = vec![];
+        s.work_sidebars[&local_id].read(cx).task_rows(&mut rows);
+        assert!(rows.iter().any(|r| r.action.is_some()));
+        rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>()
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.set_remote_client(fake.clone());
+        s.ensure_remote_connection("orchard-mac", true, cx);
+        s.remote.connections.insert(
+            "orchard-mac".into(),
+            crate::remote_shell::Connection::Connected {
+                capabilities: vec!["workspaces".into(), "worker_summaries".into()],
+            },
+        );
+        s.poll_mirrors(window, cx);
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if shell.read_with(cx, |s, cx| {
+            s.work_sidebars[&mirror_id]
+                .read(cx)
+                .mirror_workers
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.rows.is_empty())
+        }) {
+            break;
+        }
+        assert!(Instant::now() < end, "worker poll did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fake.calls.load(Ordering::SeqCst) > 0);
+    let check = |shell: &crate::Shell, cx: &gpui::App, offline: bool| {
+        let sidebar = shell.work_sidebars[&mirror_id].read(cx);
+        let mut rows = vec![];
+        sidebar.task_rows(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            [
+                "Workers",
+                "Workers run on Orchard Mac",
+                "TRU-150 · Prune orchard"
+            ]
+        );
+        assert_eq!(rows[2].quiet, offline);
+        assert_eq!(rows[1].badges.contains(&"unreachable".into()), offline);
+        assert!(rows[2].details.contains(&"task/orchard".into()));
+        assert!(rows.iter().all(|r| r.action.is_none()
+            && r.run.is_none()
+            && r.controls.is_empty()
+            && r.detail_controls.is_empty()));
+        let local = shell.work_sidebars[&local_id].read(cx);
+        assert!(local.mirror_workers.is_none());
+        let mut local_rows = vec![];
+        local.task_rows(&mut local_rows);
+        assert!(local_rows.iter().any(|r| r.action.is_some()));
+        assert_eq!(
+            local_rows
+                .iter()
+                .map(|r| r.label.clone())
+                .collect::<Vec<_>>(),
+            local_before
+        );
+    };
+    shell.read_with(cx, |s, cx| check(s, cx, false));
+    fake.offline.store(true, Ordering::SeqCst);
+    shell.update_in(cx, |s, window, cx| s.poll_mirrors(window, cx));
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if shell.read_with(cx, |s, _| {
+            matches!(s.remote.mirrors.catalogs.get("orchard-mac"), Some(Err(_)))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < end, "offline poll did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shell.read_with(cx, |s, cx| check(s, cx, true));
+    // Keeping the same ID/name must not carry the old host's rows across
+    // an endpoint or credential identity change, before another poll settles.
+    shell.update(cx, |s, cx| {
+        let original = s
+            .remote
+            .remotes
+            .iter()
+            .find(|r| r.id == "orchard-mac")
+            .unwrap()
+            .clone();
+        s.remote.connections.insert(
+            original.id.clone(),
+            crate::remote_shell::Connection::Connected {
+                capabilities: vec!["workspaces".into(), "worker_summaries".into()],
+            },
+        );
+        s.remote.mirrors.catalogs.remove(&original.id);
+        for change_auth in [false, true] {
+            let mut remote = original.clone();
+            if change_auth {
+                remote.auth = gitterm_core::remote::config::RemoteAgentAuthConfig::Token {
+                    token_ref: "different-fixture".into(),
+                };
+            } else {
+                remote.endpoint = "http://other.example.invalid:7777".into();
+            }
+            std::fs::write(
+                state.join("remote-agents.json"),
+                serde_json::json!({"remote_agents":[remote]}).to_string(),
+            )
+            .unwrap();
+            s.reload_remotes(cx);
+            let snapshot = s.work_sidebars[&mirror_id]
+                .read(cx)
+                .mirror_workers
+                .as_ref()
+                .unwrap();
+            assert!(
+                snapshot.rows.is_empty(),
+                "exported previous remote identity's workers"
+            );
+            assert!(!snapshot.offline);
+        }
+    });
+    store.drain().wait().unwrap();
+}
