@@ -54,6 +54,39 @@ impl AgentWorkerTerminals {
         }
     }
 
+    pub(super) fn ids(&self) -> Vec<WorkerId> {
+        self.workers
+            .lock()
+            .expect("workers poisoned")
+            .ids
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Fence new launches before waiting for every owned child to be reaped.
+    pub(super) async fn shutdown(&self) -> Result<(), String> {
+        self.workers.lock().expect("workers poisoned").stopped = true;
+        let mut errors = Vec::new();
+        for id in self.ids() {
+            match self.child_identity(&id) {
+                Ok(Some(identity)) => {
+                    if let Err(error) = self.terminate(&id, &identity, Duration::from_secs(2)).await
+                    {
+                        errors.push(format!("stop worker {id}: {error}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => errors.push(error),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     fn worker(&self, id: &str) -> Result<Arc<WorkerSession>, String> {
         if !self
             .workers
@@ -365,7 +398,9 @@ impl WorkerSession {
             if state.identity.as_ref() != Some(expected) {
                 return Err("refuse worker termination: launch identity mismatch".into());
             }
-            state.signal(libc_signal_term())?;
+            state
+                .signal(libc_signal_term())
+                .map_err(|e| format!("send worker TERM: {e}"))?;
             state.terminating_until = Some(Instant::now() + grace);
         }
         loop {
@@ -378,7 +413,9 @@ impl WorkerSession {
                     .terminating_until
                     .is_some_and(|deadline| Instant::now() >= deadline)
                 {
-                    state.signal(libc_signal_kill())?;
+                    state
+                        .signal(libc_signal_kill())
+                        .map_err(|e| format!("escalate worker KILL: {e}"))?;
                     state.terminating_until = None;
                 }
             }
@@ -471,6 +508,16 @@ impl ChildState {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM)
+            && child_exited(self.pid)?
+            && !macos_group_has_live_members(self.pid)?
+        {
+            // Darwin can report EPERM for an unreaped, zombie-only group.
+            // The child still reserves its PGID. Prove no live member remains;
+            // a permission/inspection error on any other member still fails.
+            return Ok(());
+        }
         if error.raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
@@ -492,6 +539,61 @@ impl ChildState {
     #[cfg(not(unix))]
     fn signal(&self, _signal: i32) -> Result<(), String> {
         Err("worker group signalling is unsupported on this platform".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_group_has_live_members(leader: u32) -> Result<bool, String> {
+    let mut capacity = 64;
+    loop {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        // Like proc_listchildpids in core, this convenience API returns a count.
+        let count = unsafe {
+            // libproc maps syscall failure to zero; clear errno so zero
+            // members cannot conceal a failed group inspection.
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(
+                leader as libc::pid_t,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if count < 0 || (count == 0 && std::io::Error::last_os_error().raw_os_error() != Some(0)) {
+            return Err(format!(
+                "inspect worker group {leader}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if count as usize >= capacity {
+            capacity *= 4;
+            if capacity > 1 << 16 {
+                return Err(format!("worker group {leader} has too many members"));
+            }
+            continue;
+        }
+        for pid in pids
+            .into_iter()
+            .take(count as usize)
+            .filter(|p| *p > 0 && *p as u32 != leader)
+        {
+            // A disappearing/reused PID outside the pinned group confers no
+            // signal authority. An uninspectable member must remain an error.
+            if gitterm_core::worker_process::macos::info(pid as u32)?.is_none() {
+                continue;
+            }
+            let group = unsafe { libc::getpgid(pid) };
+            if group < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(format!("inspect worker group member {pid}: {error}"));
+            }
+            if group == leader as libc::pid_t {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
 }
 
@@ -728,6 +830,8 @@ mod tests {
             .collect();
         assert_eq!(pids.len(), 2, "{text:?}");
         let identity = workers.child_identity(&id).unwrap().unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(macos_group_has_live_members(identity.pid).unwrap());
         for pid in &pids {
             assert_eq!(unsafe { libc::getpgid(*pid as i32) }, identity.pid as i32);
         }

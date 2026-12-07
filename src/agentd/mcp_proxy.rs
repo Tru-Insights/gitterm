@@ -9,12 +9,19 @@ use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
 #[derive(Default)]
 pub struct AppLink {
     pub state: Mutex<AppConnection>,
+    pub tasks: Mutex<Option<OwnedTasks>>,
+}
+pub struct OwnedTasks {
+    pub url: String,
+    pub token: String,
+    pub callers: Arc<dyn gitterm_core::task_host::exec::CallerFacts>,
 }
 #[derive(Default)]
 pub struct AppConnection {
     pub hello: Option<TaskHostHello>,
     pub ready: bool,
     pub accepted: HashSet<String>,
+    pub panes: Vec<super::protocol::v6::PaneChat>,
 }
 
 pub struct McpProxy {
@@ -135,7 +142,33 @@ async fn forward(
             "MCP supports POST, GET and DELETE",
         ));
     }
-    let backend = {
+    let owned = if request.uri().path() == "/tasks/mcp" {
+        let tasks = app.tasks.lock().expect("task MCP poisoned");
+        if let Some(tasks) = tasks.as_ref() {
+            let caller = request.uri().query().and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == "caller")
+                    .map(|(_, value)| value.into_owned())
+            });
+            if caller
+                .as_deref()
+                .is_none_or(|uid| tasks.callers.caller(uid).is_err())
+            {
+                return Ok(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unknown or closed task caller",
+                ));
+            }
+            Some((tasks.url.clone(), tasks.token.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let backend = if let Some(backend) = owned {
+        Some(Some(backend))
+    } else {
         let link = app.state.lock().expect("app link poisoned");
         if link.hello.is_some() {
             let caller = request.uri().query().and_then(|query| {

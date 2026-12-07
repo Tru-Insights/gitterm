@@ -57,8 +57,9 @@ fn adapters_and_executor_are_implementable_without_a_frontend() {
     assert_send_sync::<Sink>();
     // Type-check the constructor without opening an ingress or creating a host.
     assert_send_sync::<Callers>();
-    let _: fn(TaskHost, Terminals, Sink, Arc<dyn CallerFacts>) -> Executor<Terminals, Sink> =
-        Executor::new;
+    type Constructor =
+        fn(TaskHost, Terminals, Sink, Arc<dyn CallerFacts>) -> Executor<Terminals, Sink>;
+    let _: Constructor = Executor::new;
     // Both traits remain object-safe for a host's adapter boundary.
     let _: &dyn WorkerTerminals = &Terminals;
     let _: &dyn DeliverySink = &Sink;

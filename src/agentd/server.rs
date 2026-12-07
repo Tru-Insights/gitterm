@@ -80,6 +80,7 @@ pub struct GitTermAgentService {
     phone: Option<PhoneAccess>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
+    tasks: Option<Arc<super::task_host::AgentTaskHost>>,
 }
 
 impl GitTermAgentService {
@@ -95,6 +96,7 @@ impl GitTermAgentService {
             phone: None,
             local: None,
             workspace_config_root: None,
+            tasks: None,
         }
     }
 
@@ -188,6 +190,34 @@ impl GitTermAgentService {
         Ok(self)
     }
 
+    /// Switch-off returns before resolving or reading the desktop task root.
+    pub fn with_task_host(mut self, agent_root: &Path) -> Result<Self, String> {
+        if !gitterm_core::remote::config::agent_owns_tasks(&agent_root.join("config.json"))? {
+            return Ok(self);
+        }
+        let root = match &self.workspace_config_root {
+            Some(root) => root.clone(),
+            None => gitterm_core::config_paths::desktop_config_dir()
+                .map_err(|e| e.to_string())?
+                .to_path_buf(),
+        };
+        let local = &self
+            .local
+            .as_ref()
+            .ok_or("task ownership requires local host")?
+            .0;
+        match super::task_host::AgentTaskHost::start(
+            &root,
+            agent_root,
+            self.sessions.clone(),
+            local,
+        ) {
+            Ok(owner) => self.tasks = owner,
+            Err(error) => eprintln!("[agent] task ownership refused: {error}"),
+        }
+        Ok(self)
+    }
+
     fn is_local<T>(&self, request: &Request<T>) -> bool {
         self.local.as_ref().is_some_and(|(_, token)| {
             request
@@ -219,19 +249,53 @@ impl GitTermAgentService {
 
 #[tonic::async_trait]
 impl GitTermAgent for GitTermAgentService {
-    // S0 exposes only the additive contract. S5 installs the task host.
     async fn task_control(
         &self,
-        _request: Request<super::protocol::v6::TaskControlRequest>,
+        request: Request<super::protocol::v6::TaskControlRequest>,
     ) -> Result<Response<super::protocol::v6::TaskControlResponse>, Status> {
-        Err(Status::unimplemented("task host is not installed"))
+        let host = self
+            .tasks
+            .as_ref()
+            .filter(|h| h.owns_tasks())
+            .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "TaskControl requires local owner token",
+            ));
+        }
+        let request = request.into_inner();
+        let operation = serde_json::from_str(&request.operation_json)
+            .map_err(|_| Status::invalid_argument("invalid task operation JSON"))?;
+        let result = host
+            .control(request.caller, operation)
+            .await
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(super::protocol::v6::TaskControlResponse {
+            result_json: result.to_string(),
+        }))
     }
 
     async fn host_action(
         &self,
-        _request: Request<super::protocol::v6::HostActionRequest>,
+        request: Request<super::protocol::v6::HostActionRequest>,
     ) -> Result<Response<super::protocol::v6::HostActionResponse>, Status> {
-        Err(Status::unimplemented("task host is not installed"))
+        let host = self
+            .tasks
+            .as_ref()
+            .filter(|h| h.owns_tasks())
+            .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "HostAction requires local owner token",
+            ));
+        }
+        let result = host
+            .action(request.into_inner())
+            .await
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(super::protocol::v6::HostActionResponse {
+            result_json: result.to_string(),
+        }))
     }
 
     type WatchTasksStream = tokio_stream::wrappers::ReceiverStream<
@@ -239,9 +303,19 @@ impl GitTermAgent for GitTermAgentService {
     >;
     async fn watch_tasks(
         &self,
-        _request: Request<super::protocol::v6::WatchTasksRequest>,
+        request: Request<super::protocol::v6::WatchTasksRequest>,
     ) -> Result<Response<Self::WatchTasksStream>, Status> {
-        Err(Status::unimplemented("task host is not installed"))
+        let host = self
+            .tasks
+            .as_ref()
+            .filter(|h| h.owns_tasks())
+            .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "WatchTasks requires local owner token",
+            ));
+        }
+        Ok(Response::new(host.watch()))
     }
 
     type TaskHostLinkStream = tokio_stream::wrappers::UnboundedReceiverStream<
@@ -279,6 +353,8 @@ impl GitTermAgent for GitTermAgentService {
                     message = input.message() => {
                         let result = match message {
                             Ok(Some(message)) => match message.message {
+                                Some(Message::PaneChats(panes)) if host.owns_tasks() => host.set_pane_chats(panes),
+                                Some(Message::PaneDeliveryResult(result)) if host.owns_tasks() => host.pane_delivery_result(result),
                                 Some(Message::Deliver(delivery)) => host.deliver(delivery),
                                 Some(Message::Ready(_)) => host.ready(),
                                 Some(Message::Ack(ack)) => host.ack(&ack.session_uid),
@@ -336,6 +412,10 @@ impl GitTermAgent for GitTermAgentService {
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
         }
+        let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
+        if owns_tasks {
+            capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
+        }
         if self.phone.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());
         }
@@ -345,7 +425,7 @@ impl GitTermAgent for GitTermAgentService {
             protocol_version: PROTOCOL_VERSION,
             capabilities,
             home_dir,
-            owns_tasks: false,
+            owns_tasks,
         }))
     }
 
@@ -1435,7 +1515,8 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
-    .with_local_host(&config.store_dir, own_token.clone())?;
+    .with_local_host(&config.store_dir, own_token.clone())?
+    .with_task_host(&config.store_dir)?;
     if let Some(phone_config) = &config.phone {
         match start_phone_server(phone_config, &config.agent_name, service.claude_chats()) {
             Ok(access) => service = service.with_phone_access(access),
@@ -1455,25 +1536,52 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             claude_chats.reap_idle();
         }
     });
+    let tasks = service.tasks.clone();
     let remote = serve_address(
         service.clone(),
         expected_token.clone(),
         Arc::new(own_token.clone()),
         config.bind_addr,
     );
-    let served = if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
-        remote.await
+    let serving = async {
+        if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
+            remote.await
+        } else {
+            // A specific remote interface needs its own loopback listener; an
+            // unspecified bind above already accepts loopback on that port.
+            let local_addr = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
+            let local = serve_address(service, expected_token, Arc::new(own_token), local_addr);
+            tokio::select! { result = remote => result, result = local => result }
+        }
+    };
+    let served = if tasks.is_some() {
+        tokio::select! {
+            result = serving => result.map_err(|e| e.to_string()),
+            result = task_shutdown_signal() => result,
+        }
     } else {
-        // A specific remote interface needs its own loopback listener; an
-        // unspecified bind above already accepts loopback on that port.
-        let local_addr = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
-        let local = serve_address(service, expected_token, Arc::new(own_token), local_addr);
-        tokio::select! { result = remote => result, result = local => result }
+        serving.await.map_err(|e| e.to_string())
     };
     reaper.abort();
+    if let Some(tasks) = tasks {
+        tasks.shutdown().await?;
+    }
     served?;
 
     Ok(())
+}
+
+async fn task_shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| format!("install agent shutdown handler: {e}"))?;
+        tokio::select! { result = tokio::signal::ctrl_c() => result.map_err(|e| e.to_string()), _ = term.recv() => Ok(()) }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.map_err(|e| e.to_string())
+    }
 }
 
 #[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
@@ -2236,6 +2344,7 @@ mod tests {
             phone: None,
             local: None,
             workspace_config_root: None,
+            tasks: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2790,3 +2899,7 @@ mod task_host_link_tests;
 #[cfg(test)]
 #[path = "server_r4_tests.rs"]
 mod r4_tests;
+
+#[cfg(test)]
+#[path = "task_owner_tests.rs"]
+mod task_owner_tests;
