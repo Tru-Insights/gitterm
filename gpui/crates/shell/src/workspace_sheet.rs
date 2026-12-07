@@ -1,4 +1,4 @@
-//! Iced's Workspace sheet, without catalog mutations or filesystem effects.
+//! Open a workspace: a searchable catalog with creation below it.
 //!
 //! The host seeds `NewWorkSheet::recent` with core `new_work_recent_repos` and
 //! supplies core `existing_work` in catalog order. Retain this entity while a
@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use gitterm_core::{
     checkout_name::repo_name,
     work::catalog::{
-        ExistingWork, ExistingWorkAction, NewWorkSheet, WorkStart, existing_work_matches,
-        existing_work_named,
+        ExistingWork, ExistingWorkAction, ExistingWorkStatus, NewWorkSheet, WorkStart,
+        existing_work_matches, existing_work_named,
     },
 };
 use gpui::{
@@ -86,6 +86,7 @@ pub struct WorkspaceSheet {
     name: Entity<InputState>,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
     picking_folder: bool,
+    show_done: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -100,7 +101,8 @@ impl WorkspaceSheet {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Name, e.g. Cloud migration");
+            let mut input =
+                InputState::new(window, cx).placeholder("Search workspaces or name new work");
             input.set_value(sheet.name.clone(), window, cx);
             input.focus(window, cx);
             input
@@ -146,6 +148,7 @@ impl WorkspaceSheet {
             name,
             decisions,
             picking_folder: false,
+            show_done: false,
             _subscriptions: subscriptions,
         }
     }
@@ -237,6 +240,11 @@ impl WorkspaceSheet {
 
     fn matching_work(&self) -> Vec<&ExistingWork> {
         existing_work_matches(&self.existing, &self.sheet.name)
+            .into_iter()
+            // Slice C adds other machine groups here using the same row identity.
+            .filter(|item| item.machine == gitterm_core::workspace::LOCAL_GROUP)
+            .filter(|item| self.show_done || item.status != ExistingWorkStatus::Done)
+            .collect()
     }
 }
 
@@ -298,14 +306,14 @@ impl Render for WorkspaceSheet {
                 div()
                     .debug_selector(|| "workspace-sheet-title".into())
                     .text_size(px(font))
-                    .child("Workspace"),
+                    .child("Open a workspace"),
             )
-            .child(secondary("Open existing work or start new work."))
             .child(
                 div()
                     .debug_selector(|| "workspace-sheet-name".into())
                     .child(
                         Input::new(&self.name)
+                            .aria_label("Search workspaces or name new work")
                             .small()
                             .text_size(px(small))
                             .line_height(gpui::relative(1.3))
@@ -318,59 +326,91 @@ impl Render for WorkspaceSheet {
             );
 
         let matches = self.matching_work();
-        if !matches.is_empty() {
-            let heading = if self.sheet.name.trim().is_empty() {
-                "Recent work"
-            } else {
-                "Matching work"
-            };
-            let mut rows = div().flex().flex_col().gap(px(4.)).child(hint(heading));
-            for (index, item) in matches.into_iter().enumerate() {
-                let mut row = div()
+        let mut rows = div()
+            .id("workspace-sheet-list")
+            .debug_selector(|| "workspace-sheet-list".into())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .min_h_0()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .py(px(4.))
-                    .px(px(8.))
-                    .bg(rgb(p.base))
-                    .rounded(px(6.))
-                    .child(div().flex_1().child(item.name.clone()))
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(hint("THIS MAC"))
                     .child(
-                        div()
-                            .text_size(px(small - 1.))
-                            .text_color(rgb(muted))
-                            .child(item.status.label()),
-                    );
-                if let Some(id) = &item.action {
-                    let label = match id {
-                        ExistingWorkAction::Switch(_) => "Switch",
-                        ExistingWorkAction::Resume(_) => "Resume",
-                        ExistingWorkAction::Reopen(_) => "Reopen",
-                    };
-                    let id = id.clone();
-                    row = row.child(
-                        sheet_button(("existing-work", index), label, small)
-                            .debug_selector(|| format!("workspace-sheet-existing-{index}"))
-                            .h(px(20.))
-                            .px(px(10.))
-                            .outline()
-                            .border_color(rgb(button_border))
-                            .disabled(self.picking_folder)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_existing(id.clone(), cx)
-                            })),
-                    );
-                }
-                rows = rows.child(row);
-            }
-            card = card.child(rows);
+                        sheet_button(
+                            "show-done",
+                            if self.show_done {
+                                "Hide done"
+                            } else {
+                                "Show done"
+                            },
+                            small,
+                        )
+                        .debug_selector(|| "workspace-sheet-show-done".into())
+                        .ghost()
+                        .disabled(self.picking_folder)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_done = !this.show_done;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        if matches.is_empty() {
+            rows = rows.child(hint("No matching workspaces"));
         }
+        for (index, item) in matches.into_iter().enumerate() {
+            let mut row = div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .py(px(4.))
+                .px(px(8.))
+                .bg(rgb(p.base))
+                .rounded(px(6.))
+                .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
+                .child(
+                    div()
+                        .text_size(px(small - 1.))
+                        .text_color(rgb(muted))
+                        .child(item.status.label()),
+                );
+            if let Some(id) = &item.action {
+                let label = match id {
+                    ExistingWorkAction::Switch(_) => "Switch",
+                    ExistingWorkAction::Resume(_) => "Resume",
+                    ExistingWorkAction::Reopen(_) => "Reopen",
+                };
+                let id = id.clone();
+                row = row.child(
+                    sheet_button(("existing-work", index), label, small)
+                        .debug_selector(|| format!("workspace-sheet-existing-{index}"))
+                        .h(px(20.))
+                        .px(px(10.))
+                        .outline()
+                        .border_color(rgb(button_border))
+                        .disabled(self.picking_folder)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.open_existing(id.clone(), cx)),
+                        ),
+                );
+            }
+            rows = rows.child(row);
+        }
+        card = card.child(rows);
         if existing_work_named(&self.existing, &self.sheet.name) {
             card = card.child(hint(
                 "Work with this name exists — open it above, or create another.",
             ));
         }
 
+        card = card.child(secondary("New workspace"));
         let mut repos = div()
             .flex()
             .flex_col()

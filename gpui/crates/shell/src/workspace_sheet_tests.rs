@@ -134,6 +134,7 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
     ]
     .into_iter()
     .map(|(name, status)| ExistingWork {
+        machine: gitterm_core::workspace::LOCAL_GROUP.into(),
         name: name.into(),
         status,
         action: None,
@@ -145,6 +146,9 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
         assert_eq!(
             sheet.matching_work(),
             existing_work_matches(&sheet.existing, "")
+                .into_iter()
+                .filter(|row| row.status != Done)
+                .collect::<Vec<_>>()
         );
         assert!(sheet.matching_work().iter().all(|item| item.status != Done));
         assert_eq!(sheet.create_label(), "Create workspace");
@@ -155,6 +159,9 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
         assert_eq!(
             sheet.matching_work(),
             existing_work_matches(&sheet.existing, "cLoUd")
+                .into_iter()
+                .filter(|row| row.status != Done)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             sheet
@@ -172,6 +179,8 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
         );
     });
     name(&view, " cloud   done ", cx);
+    cx.read(|cx| assert!(view.read(cx).matching_work().is_empty()));
+    click("workspace-sheet-show-done", cx);
     cx.read(|cx| {
         assert_eq!(view.read(cx).matching_work()[0].status, Done);
         assert_eq!(view.read(cx).create_label(), "Create another");
@@ -195,6 +204,7 @@ fn emits_each_existing_identity_and_cancel(cx: &mut TestAppContext) {
         .iter()
         .enumerate()
         .map(|(index, action)| ExistingWork {
+            machine: gitterm_core::workspace::LOCAL_GROUP.into(),
             name: format!("Cloud {index}"),
             status: [
                 ExistingWorkStatus::Open,
@@ -212,6 +222,7 @@ fn emits_each_existing_identity_and_cancel(cx: &mut TestAppContext) {
         },
         work,
     );
+    click("workspace-sheet-show-done", cx);
     for selector in [
         "workspace-sheet-existing-0",
         "workspace-sheet-existing-1",
@@ -440,4 +451,230 @@ fn gap7_new_work_sheet_tracks_configured_ui_font_size(cx: &mut TestAppContext) {
         enlarged > initial,
         "sheet title retained the constant UI font size"
     );
+}
+
+#[gpui::test]
+fn full_list_scrolls_and_done_requires_toggle_even_when_searching(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    use gitterm_core::work::catalog::{ClosedWork, OpenWork, existing_work};
+    let open: Vec<_> = (0..6)
+        .map(|uid| OpenWork {
+            machine: gitterm_core::workspace::LOCAL_GROUP,
+            parked_at: None,
+            uid,
+            name: "Open",
+            dir: "/open",
+            chats: &[],
+            claims_new_chats: false,
+            running_park: false,
+        })
+        .collect();
+    let chats = vec!["chat".into()];
+    let closed = [
+        ClosedWork {
+            machine: "local",
+            name: "Parked older",
+            dir: "/older",
+            chats: &chats,
+            active: false,
+            parked_at: Some("2026-11-01T00:00:00Z"),
+            done_at: None,
+        },
+        ClosedWork {
+            machine: "local",
+            name: "Parked newest",
+            dir: "/newest",
+            chats: &chats,
+            active: false,
+            parked_at: Some("2026-11-03T00:00:00Z"),
+            done_at: None,
+        },
+        ClosedWork {
+            machine: "local",
+            name: "Chatless parked",
+            dir: "/empty",
+            chats: &[],
+            active: false,
+            parked_at: Some("2026-11-02T00:00:00Z"),
+            done_at: None,
+        },
+        ClosedWork {
+            machine: "local",
+            name: "Done",
+            dir: "/done",
+            chats: &[],
+            active: false,
+            parked_at: None,
+            done_at: Some("2026-11-01T00:00:00Z"),
+        },
+    ];
+    let (view, cx, outcomes) = fixture(cx, NewWorkSheet::default(), existing_work(&open, &closed));
+    cx.read(|cx| {
+        let rows = view.read(cx).matching_work();
+        assert_eq!(rows.len(), 9);
+        assert!(
+            rows[..6]
+                .iter()
+                .all(|row| row.status == ExistingWorkStatus::Open)
+        );
+        assert_eq!(
+            rows[6..]
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Parked newest", "Chatless parked", "Parked older"]
+        );
+    });
+    let list = cx.debug_bounds("workspace-sheet-list").unwrap();
+    assert!(list.size.height <= px(240.));
+    let create = cx.debug_bounds("workspace-sheet-create").unwrap();
+    assert!(list.bottom() < create.top());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
+        ..Default::default()
+    });
+    draw(cx);
+    let last = cx.debug_bounds("workspace-sheet-existing-8").unwrap();
+    assert!(
+        last.top() >= list.top() && last.bottom() <= list.bottom(),
+        "last parked row is reachable by scrolling"
+    );
+    cx.simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(400.))),
+        ..Default::default()
+    });
+    draw(cx);
+    click("workspace-sheet-show-done", cx);
+    cx.read(|cx| assert_eq!(view.read(cx).matching_work().len(), 10));
+    click("workspace-sheet-show-done", cx);
+    name(&view, "done", cx);
+    cx.read(|cx| assert!(view.read(cx).matching_work().is_empty()));
+    click("workspace-sheet-show-done", cx);
+    click("workspace-sheet-existing-0", cx);
+    assert_eq!(
+        outcomes.borrow().last(),
+        Some(&WorkspaceSheetOutcome::OpenExisting {
+            id: ExistingWorkAction::Reopen(Key {
+                name: "Done".into(),
+                dir: "/done".into()
+            })
+        })
+    );
+    name(&view, " Brand new work ", cx);
+    cx.read(|cx| assert!(view.read(cx).matching_work().is_empty()));
+    click("workspace-sheet-create", cx);
+    assert_eq!(
+        outcomes.borrow().last(),
+        Some(&WorkspaceSheetOutcome::Create {
+            name: "Brand new work".into(),
+            start: WorkStart::default()
+        })
+    );
+}
+
+#[gpui::test]
+fn sheet_resume_restores_saved_tabs_through_the_live_parked_action(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let desktop = root.join("desktop");
+    let work = root.join("work");
+    std::fs::create_dir(&desktop).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    let mut workspaces: Vec<_> = (0..6)
+        .map(|n| {
+            serde_json::json!({
+                "name": format!("Open {n}"), "abbrev":"O", "dir":work, "color":"blue", "tabs":[]
+            })
+        })
+        .collect();
+    let tabs = serde_json::json!([
+        {"dir":work, "session_uid":"parked-first"},
+        {"dir":work, "session_uid":"parked-second"}
+    ]);
+    workspaces.push(serde_json::json!({
+        "name":"Parked tabs", "abbrev":"P", "dir":work, "color":"blue", "active":false,
+        "chats":["owned-chat"], "tabs":tabs, "active_tab":1,
+        "parked":{"note":"Keep these tabs", "parked_at":"2026-11-03T00:00:00Z"}
+    }));
+    for (name, chats, done_at) in [
+        ("Chatless parked", vec![], None),
+        ("Older parked", vec!["older-chat"], None),
+        ("Done", vec![], Some("2026-11-01T00:00:00Z")),
+    ] {
+        workspaces.push(serde_json::json!({
+            "name":name, "abbrev":"P", "dir":work, "color":"blue", "active":false,
+            "chats":chats, "tabs":[], "done_at":done_at,
+            "parked":{"note":"", "parked_at":"2026-11-01T00:00:00Z"}
+        }));
+    }
+    std::fs::write(
+        desktop.join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "active_workspace":0, "workspaces":workspaces
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let live = gitterm_core::desktop_store::DesktopStore::open(&desktop).unwrap();
+    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(live.clone())));
+    let mut store = crate::preview::tests::guarded_store(&root.join("preview"));
+    store.iced = Some(crate::workspace_config::IcedCatalog::read(&desktop).unwrap());
+    let model = crate::workspace_status::WorkspaceStatus::from_iced(store.iced.as_ref().unwrap());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+        let data = Rc::new(crate::data::LocalData(owner.clone()));
+        crate::Shell::with_owner(data, owner, &root.join("preview"), true, window, cx).unwrap()
+    });
+    draw(cx);
+    click("pstrip-new-work", cx);
+    let sheet = cx.read(|cx| shell.read(cx).new_work_sheet.clone().unwrap());
+    cx.read(|cx| {
+        let rows = sheet.read(cx).matching_work();
+        assert_eq!(rows.len(), 9);
+        assert!(
+            rows[..6]
+                .iter()
+                .all(|row| row.status == ExistingWorkStatus::Open)
+        );
+        assert_eq!(rows[6].name, "Parked tabs");
+        assert!(rows.iter().any(|row| row.name == "Chatless parked"));
+    });
+    click("workspace-sheet-show-done", cx);
+    cx.read(|cx| assert_eq!(sheet.read(cx).matching_work().len(), 10));
+    name(&sheet, "Parked tabs", cx);
+    click("workspace-sheet-existing-0", cx);
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.new_work_sheet.is_none());
+        let active = shell.active_workspace(cx).unwrap();
+        let saved = shell.owner.read(cx).iced_workspace(active).unwrap();
+        assert_eq!(saved.name, "Parked tabs");
+        assert!(saved.active);
+        assert!(saved.parked.is_none());
+        assert_eq!(saved.active_tab, Some(1));
+        assert_eq!(
+            saved
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.session_uid.as_deref())
+                .collect::<Vec<_>>(),
+            ["parked-first", "parked-second"]
+        );
+        assert_eq!(
+            shell
+                .workspaces
+                .iter()
+                .find(|state| state.workspace.id == active)
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
+    });
+    live.drain().wait().unwrap();
 }
