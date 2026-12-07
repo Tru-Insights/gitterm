@@ -52,6 +52,7 @@ fn fixture(
         calls,
         history: Mutex::new(vec![]),
         running: Mutex::new(None),
+        local_opens: Mutex::new(vec![]),
     });
     let binding = remote::Binding {
         agent_local: true,

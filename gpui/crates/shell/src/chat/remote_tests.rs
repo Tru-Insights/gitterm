@@ -18,6 +18,7 @@ use tokio::sync::mpsc as channel;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 mod r3a;
+mod startup;
 
 struct Call {
     open: ClaudeChatOpen,
@@ -31,6 +32,7 @@ struct Fake {
     calls: mpsc::Sender<Call>,
     history: Mutex<Vec<AgentEvent>>,
     running: Mutex<Option<String>>,
+    local_opens: Mutex<Vec<Option<String>>>,
 }
 struct Transport(Arc<Fake>);
 impl std::ops::Deref for Transport {
@@ -119,6 +121,7 @@ impl crate::remote_client::RemoteClient for Client {
         start: crate::local_agent::Start,
         attach: Option<String>,
     ) -> std::result::Result<(Session, channel::UnboundedReceiver<HarnessEvent>), String> {
+        self.0.local_opens.lock().unwrap().push(attach.clone());
         let start = remote_chat::RemoteClaudeChatStart::from_local_config(
             &config,
             start.workspace,
@@ -249,6 +252,7 @@ impl Fixture {
                 calls,
                 history: Mutex::new(vec![]),
                 running: Mutex::new(None),
+                local_opens: Mutex::new(vec![]),
             }),
             calls: rx,
             shutdown: RuntimeShutdown::new(),

@@ -220,6 +220,11 @@ impl ChatPane {
         host: Option<&crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Selection/Ready can attach while saved history is loading. Its
+        // completion must keep that receiver, whose supervisor owns reconnects.
+        if self.controller.runtime.is_some() {
+            return Ok(());
+        }
         let launch = self
             .deferred_live
             .as_ref()

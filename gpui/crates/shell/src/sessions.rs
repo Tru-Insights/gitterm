@@ -1682,8 +1682,17 @@ impl crate::Shell {
         let remote = if crate::local_agent::is_agent_tab(&tab) {
             anyhow::ensure!(self.live_chat_enabled(cx), "Agent chats require Live");
             Some(if starting_agent && tab.chat_session_id.is_some() {
-                crate::local_agent::new_binding(&saved, self.live_chat_enabled(cx), cx)
-                    .ok_or_else(|| anyhow::anyhow!("Saved agent chat has no attach identity; resume requires an enabled workspace and live agent link"))?
+                let binding = crate::local_agent::new_binding(&saved, true, cx);
+                if binding.is_none()
+                    && !activate
+                    && existing.is_some()
+                    && crate::local_agent::workspace_enabled(&saved)
+                {
+                    // The adoption poll also reaches this path before Ready.
+                    // Leave the saved placeholder for the Access retry.
+                    return Ok(());
+                }
+                binding.ok_or_else(|| anyhow::anyhow!("Saved agent chat has no attach identity; resume requires an enabled workspace and live agent link"))?
             } else {
                 crate::local_agent::saved_binding().map_err(anyhow::Error::msg)?
             })
