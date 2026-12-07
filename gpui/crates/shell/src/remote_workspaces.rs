@@ -2287,7 +2287,6 @@ mod tests {
         let data = crate::data::IcedWorkData::read_remote(1, &file.workspaces[i], &source).unwrap();
         assert_eq!(data.facts.repos.len(), 1);
         assert!(!data.facts.repos[0].local);
-        assert!(data.workers.is_empty());
         assert!(data.tasks.is_empty());
         let mut state = gitterm_core::work::state::State::default();
         data.apply(&mut state);

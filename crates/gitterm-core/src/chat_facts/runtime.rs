@@ -610,7 +610,10 @@ fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
             .write(true)
             .create_new(true)
             .open(staging.join(COMPLETE))?;
-        std::io::Write::write_all(&mut completion, b"issue_keys_version=1\n")?;
+        std::io::Write::write_all(
+            &mut completion,
+            format!("issue_keys_version={ISSUE_KEYS_VERSION}\n").as_bytes(),
+        )?;
         completion.sync_all()?;
         #[cfg(unix)]
         std::fs::File::open(&staging)?.sync_all()?;
@@ -705,9 +708,8 @@ fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()
     Ok(())
 }
 
-/// Replaces only legacy issue keys. Saved checkout evidence still counts even
-/// when an old tool call has fallen out of the transcript. All other fields,
-/// including unknown JSON, stay in the loaded object.
+/// Replaces only legacy issue keys after a complete scan and the backup gate.
+/// All unrelated facts, including unknown JSON, stay in the loaded object.
 fn recompute_issue_keys(
     facts: &mut ChatFacts,
     path: &Path,
@@ -722,21 +724,6 @@ fn recompute_issue_keys(
     }
     let mut fresh = ChatFacts::default();
     raw.clone().resolve_into(&mut fresh, resolver);
-    for checkout in &facts.checkouts {
-        if checkout.edits == 0 && checkout.dir == checkout.repo {
-            continue;
-        }
-        for name in checkout
-            .branch
-            .iter()
-            .map(String::as_str)
-            .chain(checkout.dir.file_name().and_then(|name| name.to_str()))
-        {
-            for key in issue_keys_in_name(name) {
-                fresh.add_issue_key(&key);
-            }
-        }
-    }
     facts.issue_keys = fresh.issue_keys;
     facts.issue_keys_version = ISSUE_KEYS_VERSION;
     Ok(true)
@@ -829,9 +816,11 @@ impl LiveFacts {
                         .live_created_prs
                         .extend(prs.iter().map(|pr| pr.key().id()));
                     self.pending.prs.extend(prs);
-                    self.pending
-                        .issue_keys
-                        .extend(created_linear_issue_keys(&command, output));
+                    if !is_error {
+                        self.pending
+                            .issue_keys
+                            .extend(created_linear_issue_keys(&command, output));
+                    }
                 }
             }
             HarnessEvent::ProcessExited { .. } => {
@@ -1861,8 +1850,10 @@ fn observe_claude_line_with(
             }
             if let Some(command) = command {
                 raw.prs.extend(created_prs(&command, &output));
-                raw.issue_keys
-                    .extend(created_linear_issue_keys(&command, &output));
+                if block.get("is_error").and_then(Value::as_bool) != Some(true) {
+                    raw.issue_keys
+                        .extend(created_linear_issue_keys(&command, &output));
+                }
             }
         }
     }
@@ -1872,19 +1863,21 @@ fn observe_claude_line_with(
             if flag("isMeta") || flag("isSidechain") || flag("isCompactSummary") {
                 return;
             }
-            let text = match content {
-                Value::String(text) => text.clone(),
+            // Each text block has its own provenance. Joining first lets a
+            // trailing hook leak keys, or a leading hook hide the typed prompt.
+            let texts: Vec<&str> = match content {
+                Value::String(text) => vec![text],
                 Value::Array(blocks) => blocks
                     .iter()
                     .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
                     .filter_map(|block| block.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                    .collect(),
                 _ => return,
             };
-            // Harness-injected wrappers (command caveats, reminders).
-            if !injected_issue_prompt(&text) {
-                raw.observe_user_text(&text);
+            for text in texts {
+                if !injected_issue_prompt(text) {
+                    raw.observe_user_text(text);
+                }
             }
         }
         Some("assistant") => {
@@ -2474,7 +2467,7 @@ branch refs/heads/tracey/tru-12-thing
         std::fs::create_dir(&dir).unwrap();
         let path = facts_path(&dir, ChatBackend::Claude, "placeholder").unwrap();
         let old = json!({
-            "issue_keys":["OPS-99", "PR-1"], "documents":["/placeholder/keep.md"],
+            "issue_keys_version":1, "issue_keys":["OPS-99", "PR-1"], "documents":["/placeholder/keep.md"],
             "repos_touched":[{"dir":"/placeholder/repo", "edits":7, "future":{"nested":[1,{"value":"repo"}]}}],
             "checkouts":[{"repo":"/placeholder/repo", "dir":"/placeholder/ops-12", "branch":"ops-12", "edits":3, "last":"2026-01-01T00:00:00Z", "future":{"nested":[2,{"value":"checkout"}]}}],
             "children":[{"session_id":"placeholder-child", "kind":"worker", "future":{"nested":[3,{"value":"child"}]}}],
@@ -2510,7 +2503,7 @@ branch refs/heads/tracey/tru-12-thing
         )
         .unwrap();
         let facts = load_facts(&path).unwrap().unwrap();
-        assert_eq!(facts.issue_keys, vec!["ACME-12", "ACME-13", "OPS-12"]);
+        assert_eq!(facts.issue_keys, vec!["ACME-12", "ACME-13"]);
         assert_eq!(facts.issue_keys_version, ISSUE_KEYS_VERSION);
         let mut expected = old;
         expected["issue_keys"] = json!(facts.issue_keys);
@@ -3228,7 +3221,7 @@ branch refs/heads/tracey/tru-12-thing
     }
 
     #[test]
-    fn touches_count_edits_per_repo_and_checkout_and_collect_keys() {
+    fn touches_count_edits_without_inventing_issue_keys() {
         let mut facts = ChatFacts::default();
         let main = resolved("/repos/app", "/repos/app", Some("main"));
         let wt = resolved("/repos/app", "/wt/app-tru-12", Some("tracey/tru-12-thing"));
@@ -3247,7 +3240,7 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(facts.checkouts.len(), 2);
         assert_eq!(facts.checkouts[1].edits, 2);
         assert_eq!(facts.checkouts[1].last, "2026-10-28T12:00:00Z");
-        assert_eq!(facts.issue_keys, vec!["TRU-12"]);
+        assert!(facts.issue_keys.is_empty());
         // A command-only repo is touched with zero edits, and its current
         // branch says nothing about this chat.
         facts.record_touch(
@@ -3255,7 +3248,7 @@ branch refs/heads/tracey/tru-12-thing
             TouchKind::Visit,
             "2026-10-28T13:00:00Z",
         );
-        assert_eq!(facts.issue_keys, vec!["TRU-12"]);
+        assert!(facts.issue_keys.is_empty());
         assert_eq!(facts.repo_names(), vec!["app", "lib"]);
         assert_eq!(facts.repos_touched[1].edits, 0);
     }
@@ -5208,7 +5201,11 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(facts.checkouts.len(), 2);
         assert_eq!(facts.checkouts[1].dir, canonical_linked);
         assert_eq!(facts.checkouts[1].branch.as_deref(), Some("prj-7-thing"));
-        assert_eq!(facts.issue_keys, vec!["PRJ-6", "PRJ-7"]);
+        assert_eq!(
+            facts.issue_keys,
+            vec!["PRJ-6"],
+            "typed key kept; the branch-name key is not provenance"
+        );
         assert_eq!(
             facts.fan_out_line().as_deref(),
             Some("1 subagent · 1 review")
@@ -5274,7 +5271,7 @@ branch refs/heads/tracey/tru-12-thing
         let facts = load_facts(&facts_dir.join("claude-s1.json"))
             .unwrap()
             .unwrap();
-        assert_eq!(facts.issue_keys, vec!["PRJ-6", "PRJ-7", "TRU-5"]);
+        assert_eq!(facts.issue_keys, vec!["PRJ-6", "TRU-5"]);
         assert!(facts.backfilled);
     }
 

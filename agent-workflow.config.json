@@ -1,5 +1,5 @@
 {
-  "kitVersion": "0.2.0",
+  "kitVersion": "0.2.2",
   "project": {
     "name": "gitterm-v6",
     "facts": ["Protected branches: `v4`, `v5`, `v6`."]

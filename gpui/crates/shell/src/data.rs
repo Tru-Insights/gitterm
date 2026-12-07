@@ -537,7 +537,6 @@ pub(crate) fn iced_active_tab(saved: &gitterm_core::workspace_config::WorkspaceC
 pub(crate) struct IcedWorkData {
     pub facts: crate::work_sidebar::WorkspaceFacts,
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
-    pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub running_task_ids: std::collections::HashSet<String>,
     pub repo_recency: Vec<(std::path::PathBuf, std::time::SystemTime)>,
     pub pull_requests: Vec<crate::work_sidebar::PullRequestGroup>,
@@ -676,7 +675,6 @@ impl IcedWorkData {
                 selected_checkout: None,
             },
             tasks: vec![],
-            workers: vec![],
             running_task_ids: HashSet::new(),
             repo_recency: Vec::<(PathBuf, SystemTime)>::new(),
             pull_requests: vec![],
@@ -846,24 +844,6 @@ impl IcedWorkData {
                 .cmp(&crate::tasks::sort_bucket(b))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
-        let workers = store
-            .delegations()
-            .iter()
-            .rev()
-            .filter(|d| {
-                d.dismissed_at.is_none()
-                    && (saved
-                        .tabs
-                        .iter()
-                        .any(|t| t.session_uid.as_deref() == Some(&d.parent.session_uid))
-                        || d.parent
-                            .chat_session_id
-                            .as_ref()
-                            .is_some_and(|id| saved.chats.contains(id))
-                        || (local && equal(&d.parent.cwd, Path::new(&saved.dir))))
-            })
-            .cloned()
-            .collect();
         let mut errors = vec![];
         let mut entries = if local {
             home.map(|home| {
@@ -1185,7 +1165,6 @@ impl IcedWorkData {
         let mut data = Self {
             facts,
             tasks,
-            workers,
             running_task_ids: store
                 .tasks()
                 .iter()
@@ -1250,15 +1229,15 @@ impl IcedWorkData {
             data.branches = result.branches;
             data.errors.extend(result.errors);
         }
+        if !measure_branches {
+            data.retain_repos(previous);
+        }
         eprintln!(
             "[work-sidebar] finished {} (workspace {id}): {} branches in {:?}",
             config.display(),
             data.branches.len(),
             started.elapsed()
         );
-        if !measure_branches {
-            data.retain_repos(previous);
-        }
         Ok(data)
     }
 
@@ -1272,6 +1251,7 @@ impl IcedWorkData {
             self.facts.running_by_repo = previous.facts.running_by_repo.clone();
             self.summary.repos = previous.summary.repos.clone();
             self.branches = previous.branches.clone();
+            self.pull_requests = previous.pull_requests.clone();
         }
     }
 
@@ -1689,8 +1669,7 @@ mod work_index_tests {
             |data| {
                 data.apply(&mut state);
                 assert!(state.pane(1).unwrap().summary.coordinators.is_empty());
-                assert_eq!(data.pull_requests.len(), 1);
-                assert_eq!(data.pull_requests[0].root, "never-indexed-chat");
+                assert_eq!(data.pull_requests, first.pull_requests);
             },
         )
         .unwrap();

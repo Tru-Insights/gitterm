@@ -623,8 +623,8 @@ fn roster_is_fed_from_worker_fixture_and_row_click_stays_in_place(cx: &mut TestA
     assert!(cx.debug_bounds("roster-dlg:worker").is_some());
     cx.read(|cx| {
         let s = shell.read(cx);
-        let sidebar = s.work_sidebars[&WorkspaceId(1)].read(cx);
-        let rows = roster_entries(sidebar.tasks(), sidebar.workers(), |worker| {
+        let facts = s.roster_facts.as_ref().unwrap();
+        let rows = roster_entries(&facts.tasks, &facts.workers, |worker| {
             s.worker_tab(worker, cx)
         });
         assert_eq!(rows.len(), 1);

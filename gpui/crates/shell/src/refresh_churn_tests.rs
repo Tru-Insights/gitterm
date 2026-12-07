@@ -312,7 +312,6 @@ fn refresh_churn_child() {
     eprintln!("churn early snapshot git={early_git}");
     let data = IcedWorkData::read_with_home(&config, Some(&home), 1, saved, Focus::Latest).unwrap();
     assert_eq!(data.facts.repos.len(), 20);
-    assert_eq!(data.workers.len(), 800);
     assert_eq!(data.branches.len(), 20);
     assert!(data.errors.is_empty(), "{:?}", data.errors);
     assert!(
