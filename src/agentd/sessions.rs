@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
+use super::worker_terminals::{spawn_worker_child, WorkerLaunch, WorkerSession};
+
 /// Bytes of recent output kept per session for reattach replay.
 const RING_CAPACITY: usize = 256 * 1024;
 /// Broadcast depth; slow receivers drop old chunks (they already got the
@@ -42,6 +44,7 @@ pub struct SessionInfo {
 
 struct SessionHandle {
     info: SessionInfo,
+    worker: Option<Arc<WorkerSession>>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -74,6 +77,21 @@ impl SessionManager {
         cols: u16,
         rows: u16,
     ) -> Result<SessionInfo, String> {
+        self.start_inner(workspace_id, cwd, kind, argv, env, cols, rows, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_inner(
+        &self,
+        workspace_id: String,
+        cwd: String,
+        kind: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        worker_launch: Option<WorkerLaunch>,
+    ) -> Result<SessionInfo, String> {
         if argv.is_empty() || argv[0].trim().is_empty() {
             return Err("command must not be empty".to_string());
         }
@@ -103,17 +121,14 @@ impl SessionManager {
         cmd.args(&argv[1..]);
         cmd.cwd(&cwd_canonical);
         cmd.env("TERM", "xterm-256color");
-        for (name, value) in env {
+        if worker_launch.is_some() {
+            cmd.env_clear();
+        }
+        // Worker environments are the complete TerminalCommand environment.
+        // Ordinary interactive sessions retain their inherited environment.
+        for (name, value) in &env {
             cmd.env(name, value);
         }
-
-        let child = pty
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| format!("could not spawn {}: {err}", argv[0]))?;
-        drop(pty.slave);
-
-        let killer = child.clone_killer();
         let mut reader = pty
             .master
             .try_clone_reader()
@@ -122,6 +137,23 @@ impl SessionManager {
             .master
             .take_writer()
             .map_err(|err| format!("could not open pty writer: {err}"))?;
+        let (worker, ordinary_child, killer) = if worker_launch.is_some() {
+            let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical)?;
+            let killer = portable_pty::ChildKiller::clone_killer(&child);
+            (
+                Some(Arc::new(WorkerSession::new(child, cols, rows)?)),
+                None,
+                killer,
+            )
+        } else {
+            let child = pty
+                .slave
+                .spawn_command(cmd)
+                .map_err(|err| format!("could not spawn {}: {err}", argv[0]))?;
+            let killer = child.clone_killer();
+            (None, Some(child), killer)
+        };
+        drop(pty.slave);
 
         let id = format!("sess-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let created_unix_secs = SystemTime::now()
@@ -145,6 +177,7 @@ impl SessionManager {
 
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
+            worker: worker.clone(),
             writer: Mutex::new(writer),
             master: Mutex::new(pty.master),
             killer: Mutex::new(killer),
@@ -152,44 +185,106 @@ impl SessionManager {
             output_tx: output_tx.clone(),
             exit: exit.clone(),
         });
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .insert(id.clone(), handle);
-
-        // Reader thread: PTY output → ring buffer + live broadcast; on EOF
-        // reap the child and broadcast the exit code.
-        let mut child = child;
-        std::thread::Builder::new()
+        // One reader feeds attach replay/live output and the worker emulator.
+        // Workers reap independently: a descendant can keep the PTY open.
+        let screen = worker.as_ref().map(|worker| worker.screen.clone());
+        let read_exit = exit.clone();
+        let read_output = output_tx.clone();
+        let read_thread = std::thread::Builder::new()
             .name(format!("pty-read-{id}"))
             .spawn(move || {
+                let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
+                            if let Some(screen) = &screen {
+                                parser.advance(
+                                    &mut *screen.lock().expect("worker screen poisoned"),
+                                    &chunk,
+                                );
+                            }
                             {
                                 let mut ring = ring.lock().expect("ring poisoned");
                                 ring.extend(chunk.iter().copied());
                                 while ring.len() > RING_CAPACITY {
                                     ring.pop_front();
                                 }
+                                let _ = read_output.send(SessionOutput::Data(chunk));
                             }
-                            let _ = output_tx.send(SessionOutput::Data(chunk));
                         }
                     }
                 }
-                let code = child
-                    .wait()
-                    .map(|status| status.exit_code() as i32)
-                    .unwrap_or(-1);
-                *exit.lock().expect("exit slot poisoned") = Some(code);
-                let _ = output_tx.send(SessionOutput::Exited(code));
+                if let Some(mut child) = ordinary_child {
+                    let code = child
+                        .wait()
+                        .map(|status| status.exit_code() as i32)
+                        .unwrap_or(-1);
+                    *read_exit.lock().expect("exit slot poisoned") = Some(code);
+                    let _ = read_output.send(SessionOutput::Exited(code));
+                }
             })
-            .map_err(|err| format!("could not spawn reader thread: {err}"))?;
-
+            .map_err(|err| {
+                if let Some(worker) = &worker {
+                    worker.stop_now();
+                } else {
+                    let _ = handle.killer.lock().expect("killer poisoned").kill();
+                }
+                format!("could not spawn reader thread: {err}")
+            })?;
+        if let Some(launch) = worker_launch {
+            let worker = worker.as_ref().expect("worker configured").clone();
+            let reaper = worker.clone();
+            let worker_id = id.clone();
+            std::thread::Builder::new()
+                .name(format!("worker-wait-{id}"))
+                .spawn(move || {
+                    let code = reaper.wait_reap();
+                    // Drain final PTY bytes before publishing the final screen/exit.
+                    if read_thread.join().is_err() {
+                        eprintln!("[worker] PTY reader {worker_id} panicked");
+                    }
+                    *exit.lock().expect("exit slot poisoned") = Some(code.unwrap_or(-1));
+                    let _ = output_tx.send(SessionOutput::Exited(code.unwrap_or(-1)));
+                    let _ = launch
+                        .exit_tx
+                        .send(gitterm_core::task_host::exec::WorkerExit {
+                            id: worker_id,
+                            session_id: launch.session_id,
+                            code,
+                        });
+                })
+                .map_err(|err| {
+                    worker.stop_now();
+                    format!("could not spawn worker reaper: {err}")
+                })?;
+        }
+        self.sessions
+            .lock()
+            .expect("session registry poisoned")
+            .insert(id, handle);
         Ok(info)
+    }
+
+    pub(crate) fn worker(&self, id: &str) -> Result<Arc<WorkerSession>, String> {
+        self.sessions
+            .lock()
+            .expect("session registry poisoned")
+            .get(id)
+            .and_then(|handle| handle.worker.clone())
+            .ok_or_else(|| format!("unknown worker {id}"))
+    }
+
+    pub(crate) fn worker_exit(&self, id: &str) -> Result<Option<i32>, String> {
+        let sessions = self.sessions.lock().expect("session registry poisoned");
+        let handle = sessions
+            .get(id)
+            .filter(|handle| handle.worker.is_some())
+            .ok_or_else(|| format!("unknown worker {id}"))?;
+        let code = *handle.exit.lock().expect("exit slot poisoned");
+        Ok(code)
     }
 
     pub fn list_sessions(&self, workspace_id: &str) -> Vec<SessionInfo> {
@@ -221,6 +316,10 @@ impl SessionManager {
         if handle.exit.lock().expect("exit slot poisoned").is_some() {
             return Ok(false);
         }
+        if let Some(worker) = &handle.worker {
+            worker.signal_kill()?;
+            return Ok(true);
+        }
         handle
             .killer
             .lock()
@@ -248,23 +347,14 @@ impl SessionManager {
         let Some(handle) = handle else {
             return Err(format!("unknown session {session_id}"));
         };
-        // Subscribe before copying the ring so no chunk lands in the gap.
-        let output_rx = handle.output_tx.subscribe();
-        let replay: Vec<u8> = {
+        // Ring updates and live publication share this lock: each byte is
+        // either in the replay or in live output, never both or neither.
+        let (output_rx, replay) = {
             let ring = handle.ring.lock().expect("ring poisoned");
-            ring.iter().copied().collect()
+            (handle.output_tx.subscribe(), ring.iter().copied().collect())
         };
         if cols > 0 && rows > 0 {
-            let _ = handle
-                .master
-                .lock()
-                .expect("master poisoned")
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+            self.resize(session_id, cols, rows)?;
         }
         let already_exited = *handle.exit.lock().expect("exit slot poisoned");
         Ok(AttachHandles {
@@ -297,6 +387,10 @@ impl SessionManager {
         let Some(handle) = handle else {
             return Err(format!("unknown session {session_id}"));
         };
+        let mut screen = handle
+            .worker
+            .as_ref()
+            .map(|worker| worker.screen.lock().expect("worker screen poisoned"));
         let result = handle
             .master
             .lock()
@@ -307,7 +401,14 @@ impl SessionManager {
                 pixel_width: 0,
                 pixel_height: 0,
             });
-        result.map_err(|err| format!("resize of {session_id} failed: {err}"))
+        result.map_err(|err| format!("resize of {session_id} failed: {err}"))?;
+        if let Some(screen) = &mut screen {
+            screen.resize(alacritty_terminal::term::test::TermSize::new(
+                cols.max(2) as usize,
+                rows.max(2) as usize,
+            ));
+        }
+        Ok(())
     }
 }
 

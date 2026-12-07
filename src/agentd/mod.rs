@@ -11,3 +11,4 @@ pub mod sessions;
 
 pub mod local_host;
 pub mod mcp_proxy;
+pub mod worker_terminals;
