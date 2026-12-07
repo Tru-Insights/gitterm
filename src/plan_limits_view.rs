@@ -187,6 +187,9 @@ impl App {
     /// Tick: a Codex read when one is due, and a save when anything
     /// changed.
     pub(super) fn poll_plan_limits(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         self.evaluate_plan_limits();
         let read = self
             .plan_limits
@@ -203,6 +206,9 @@ impl App {
 
     /// Read the newest Codex rollout's limits now, unless a read runs.
     pub(super) fn read_codex_limits(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if self.plan_limits.codex_read_in_flight() {
             return Task::none();
         }
@@ -215,6 +221,9 @@ impl App {
 
     /// Writes the readings off the UI thread, one write at a time.
     pub(super) fn save_plan_limits(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let path = PlanLimitsFile::path_in(&config::global_config_dir());
         let Some(job) = self.plan_limits.begin_save(path) else {
             return Task::none();
@@ -223,6 +232,9 @@ impl App {
     }
 
     pub(super) fn update_plan_limits(&mut self, event: PlanLimitsEvent) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let path = PlanLimitsFile::path_in(&config::global_config_dir());
         if self.plan_limits.complete_event(event, &path, now_unix()) {
             self.save_plan_limits()
