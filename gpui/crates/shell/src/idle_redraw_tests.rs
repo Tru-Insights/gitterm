@@ -4,6 +4,10 @@ use gpui::TestAppContext;
 use std::{cell::Cell, time::Duration};
 
 thread_local! {
+    pub(super) static TASK_PANE_SYNCS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SIDEBAR_RENDERS: Cell<usize> = const { Cell::new(0) };
 }
@@ -370,4 +374,290 @@ fn cached_work_sidebar_is_told_when_running_chats_change(cx: &mut TestAppContext
     );
     shell.update(cx, |shell, cx| shell.sync_work_running(cx));
     assert_eq!(notifies.get(), 1, "no change, no sidebar redraw");
+}
+
+/// Standing performance gate: production attention wiring with 71 retained chats.
+#[gpui::test]
+fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"] = serde_json::json!(
+            (0..7)
+                .map(|w| serde_json::json!({
+                    "name": format!("Workspace {w}"), "abbrev": "W", "color": "blue",
+                    "dir": format!("/fixture/work-{w}"), "active_tab": 0,
+                    "tabs": (0..if w == 0 {11} else {10}).map(|_| serde_json::json!({
+                        "dir": format!("/fixture/work-{w}"), "tab_kind": "agent",
+                        "agent_config": {"backend":"claude", "model":"default"},
+                        "chat_session_id":"saved-chat"
+                    })).collect::<Vec<_>>()
+                }))
+                .collect::<Vec<_>>()
+        );
+    });
+    // The Always-visible scrollbar's dependency idle hold uses wall time but
+    // sleeps on the fake executor. Zero the invisible hold so it can settle.
+    cx.update(|_, cx| {
+        let theme = gpui::base::Theme::global_mut(cx);
+        let motion = theme.scrollbar.motion().with_idle(Duration::ZERO);
+        theme.scrollbar = theme.scrollbar.clone().with_motion(motion);
+    });
+    let chats = shell.update_in(cx, |shell, window, cx| {
+        let shutdown = shell.owner.read(cx).chat_shutdown.clone();
+        let mut chats = Vec::new();
+        for state in &shell.workspaces {
+            for session in &state.sessions {
+                let chat = cx.new(|cx| {
+                    chat::ChatPane::history(
+                        shutdown.clone(),
+                        chat::SavedChat {
+                            uid: format!("budget-{}", session.id.0),
+                            cwd: root.path().into(),
+                            provider: root.path().join("provider"),
+                            session_id: Some("fixture-chat".into()),
+                            records: (0..200)
+                                .map(|_| gitterm_gpui_chat::events::Record {
+                                    at_ms: None,
+                                    entry: gitterm_gpui_chat::events::Entry::UserPrompt(
+                                        "Long conversation record ".repeat(20),
+                                    ),
+                                })
+                                .collect(),
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                let pane = state.panes[&session_pane_id(session.id)].clone();
+                pane.update(cx, |pane, cx| {
+                    pane.content = pane::PaneContent::PreviewChat(chat.clone());
+                    cx.notify();
+                });
+                chats.push((pane, chat));
+            }
+        }
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(notifications::Notifications::new(Instant::now()))
+        });
+        shell.sync_notification_panes(cx);
+        cx.notify();
+        chats
+    });
+    assert_eq!(chats.len(), 71);
+    let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let mut observers = Vec::new();
+    cx.update(|_, cx| {
+        let count = counts.clone();
+        observers.push(cx.observe(&shell, move |_, _| count[1].set(count[1].get() + 1)));
+        let count = counts.clone();
+        let owner = shell.read(cx).owner.clone();
+        observers.push(cx.observe(&owner, move |_, _| count[0].set(count[0].get() + 1)));
+        for (pane, _) in &chats {
+            let count = counts.clone();
+            observers.push(cx.observe(pane, move |_, _| count[2].set(count[2].get() + 1)));
+        }
+    });
+    let pending = &chats[70].1;
+    pending.update(cx, |chat, cx| {
+        let source = chat.runtime_source();
+        chat.receive_runtime_event(
+            &source,
+            gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                    request_id: "budget-request".into(),
+                    tool_use_id: "budget-request".into(),
+                    kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                        tool_name: "fixture".into(),
+                        input: serde_json::json!({}),
+                        suggestions: vec![],
+                        decision_reason: None,
+                    },
+                },
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let focus = shell.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    workspace_navigation::settle_slide(cx, 0);
+    // Settle dock/layout and scroll-fade timers before the ten-second budget.
+    for _ in 0..100 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let reset = || {
+        counts.iter().for_each(|c| c.set(0));
+        SHELL_RENDERS.set(0);
+        NOTIFICATION_SYNCS.set(0);
+        PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
+        typing_redraw_tests::PREPARES.set(0);
+        typing_redraw_tests::TASK_INPUTS.set(0);
+        typing_redraw_tests::SPINES.set(0);
+        typing_redraw_tests::STRIPS.set(0);
+        typing_redraw_tests::BARS.set(0);
+    };
+    let snapshot = || {
+        (
+            counts.each_ref().map(Cell::get),
+            SHELL_RENDERS.get(),
+            typing_redraw_tests::PREPARES.get(),
+            typing_redraw_tests::TASK_INPUTS.get(),
+            NOTIFICATION_SYNCS.get(),
+            [
+                typing_redraw_tests::SPINES.get(),
+                typing_redraw_tests::STRIPS.get(),
+                typing_redraw_tests::BARS.get(),
+            ],
+            PANE_RENDERS.with_borrow(|counts| counts.clone()),
+        )
+    };
+    reset();
+    for _ in 0..500 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let pulse = snapshot();
+    eprintln!(
+        "TRU-274 pulse budget (owner/Shell/panes, frames, prepares, task inputs, notification syncs, spine/strip/bar, pane renders): {pulse:?}"
+    );
+
+    pending.update(cx, |chat, cx| {
+        let source = chat.runtime_source();
+        chat.receive_runtime_event(
+            &source,
+            gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                gitterm_core::chat::types::HarnessEvent::RuntimeRequestResolved {
+                    request_id: "budget-request".into(),
+                },
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    reset();
+    for _ in 0..500 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let resolved = snapshot();
+    eprintln!("TRU-274 resolved budget: {resolved:?}");
+    reset();
+    chats[70].0.update(cx, |pane, cx| {
+        pane.title = "Changed hidden title".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let hidden = snapshot();
+    eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
+    reset();
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    let unchanged_facts = counts[1].get();
+    eprintln!("TRU-274 unchanged facts Shell notifies: {unchanged_facts}");
+    assert_eq!(pulse.0, [0; 3]);
+    assert!(pulse.1 <= 21);
+    assert_eq!((pulse.2, pulse.3, pulse.4), (0, 0, 0));
+    assert!(pulse.5.iter().all(|n| (19..=21).contains(n)));
+    let visible = chats[0].0.entity_id();
+    assert!(pulse.6.get(&visible).copied().unwrap_or(0) <= 21);
+    assert!(
+        pulse
+            .6
+            .iter()
+            .all(|(id, count)| *id == visible || *count == 0),
+        "hidden panes: {:?}",
+        pulse.6
+    );
+    assert_eq!(resolved.0, [0; 3]);
+    assert_eq!(
+        (resolved.1, resolved.2, resolved.3, resolved.4, resolved.5),
+        (0, 0, 0, 0, [0; 3])
+    );
+    assert!(resolved.6.is_empty());
+    assert_eq!(hidden.0[1], 1);
+    assert!(hidden.1 <= 1);
+    assert_eq!(unchanged_facts, 0, "unchanged saved facts");
+}
+
+#[gpui::test]
+fn saved_facts_refresh_publishes_changes_and_error_edges(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = h2_tests::fixture_catalog(cx, false);
+    workspace_navigation::settle_slide(cx, 0);
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&shell, move |_, _| count.set(count.get() + 1)));
+    let path = root.path().join("iced/tasks.json");
+    let mut document = gitterm_core::tasks::TaskStoreDocument::default();
+    document.tasks.push(tasks::fixture_task(
+        "fixture-refresh",
+        "Changed task",
+        "task/fixture-refresh",
+    ));
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert!(notifies.get() > 0);
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.roster_facts.as_ref().unwrap().tasks.len(), 1)
+    });
+    notifies.set(0);
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert_eq!(notifies.get(), 0, "identical successful read");
+
+    std::fs::write(&path, "invalid task document").unwrap();
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert!(notifies.get() > 0, "new error must publish");
+    shell.read_with(cx, |shell, _| assert!(shell.roster_facts_error.is_some()));
+    notifies.set(0);
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert_eq!(notifies.get(), 0, "identical failed read");
+
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert!(
+        notifies.get() > 0,
+        "recovery must clear the error even with identical facts"
+    );
+    shell.read_with(cx, |shell, _| assert!(shell.roster_facts_error.is_none()));
+}
+
+#[gpui::test]
+fn unchanged_shell_notification_reuses_pane_and_directory_inputs(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
+    workspace_navigation::settle_slide(cx, 0);
+    NOTIFICATION_SYNCS.set(0);
+    TASK_PANE_SYNCS.set(0);
+    DIRECTORY_SCANS.set(0);
+    typing_redraw_tests::PREPARES.set(0);
+    typing_redraw_tests::SPINES.set(0);
+    typing_redraw_tests::STRIPS.set(0);
+    typing_redraw_tests::BARS.set(0);
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(
+        (
+            NOTIFICATION_SYNCS.get(),
+            TASK_PANE_SYNCS.get(),
+            DIRECTORY_SCANS.get(),
+            typing_redraw_tests::PREPARES.get()
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        (
+            typing_redraw_tests::SPINES.get(),
+            typing_redraw_tests::STRIPS.get(),
+            typing_redraw_tests::BARS.get()
+        ),
+        (0, 0, 0)
+    );
 }

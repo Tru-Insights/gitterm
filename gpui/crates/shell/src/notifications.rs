@@ -24,6 +24,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A phase change has no owner, pane, task or roster state to publish.
+pub(crate) struct AttentionPulse;
+impl gpui::EventEmitter<AttentionPulse> for WorkspaceOwner {}
+
 /// Iced's native tab attention, reduced before the view renders. A worker's
 /// report replaces the prior reason; visiting acknowledges delegation results.
 #[derive(Default)]
@@ -109,6 +113,7 @@ struct PaneSnapshot {
     repo_title: String,
     front: bool,
     _attention: Option<Subscription>,
+    chat: Option<gpui::EntityId>,
 }
 pub(crate) struct Notifications {
     notifier: NeedsYouNotifier<Target>,
@@ -151,7 +156,7 @@ fn kind(reason: AttentionReason) -> AttentionKind {
         _ => AttentionKind::Review,
     }
 }
-fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
+pub(super) fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
     match &pane.content {
         PaneContent::PreviewChat(view) => {
             let chat = view.read(cx);
@@ -303,13 +308,23 @@ impl Shell {
     /// Selection/catalog facts only; live attention is read on the owner's
     /// poll, including hidden panes whose render loop does not run.
     pub(crate) fn sync_notification_panes(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::NOTIFICATION_SYNCS
+            .set(crate::idle_redraw_tests::NOTIFICATION_SYNCS.get() + 1);
         if self.owner.read(cx).notifications.is_none() {
             return;
         }
         let active = self.owner.read(cx).model.active();
         let active_task = self.active_task_context(cx);
+        let mut previous: std::collections::HashMap<_, _> = self.owner.update(cx, |owner, _| {
+            std::mem::take(&mut owner.notifications.as_mut().unwrap().panes)
+                .into_iter()
+                .map(|entry| (entry.id, entry))
+                .collect()
+        });
         let mut panes = Vec::new();
         for state in &self.workspaces {
+            let repo_title = self.data.repository(state.workspace.id, cx);
             for session in &state.sessions {
                 let Some(pane) = state.panes.get(&crate::session_pane_id(session.id)) else {
                     continue;
@@ -318,22 +333,31 @@ impl Shell {
                     PaneContent::PreviewChat(chat) => Some(chat.clone()),
                     _ => None,
                 };
-                let weak_pane = pane.downgrade();
-                let attention = chat.map(|chat| {
-                    cx.observe(&chat, move |_, _, cx| {
-                        // The dock's pane observer has the window needed to return
-                        // a running park; delivery follows the chat's update.
-                        if let Some(pane) = weak_pane.upgrade() {
-                            pane.update(cx, |_, cx| cx.notify());
-                        }
-                        cx.notify();
+                let chat_id = chat.as_ref().map(|chat| chat.entity_id());
+                let old = previous.remove(&session.id.0);
+                let attention = if let Some(old) =
+                    old.filter(|old| old.pane == pane.downgrade() && old.chat == chat_id)
+                {
+                    old._attention
+                } else {
+                    let weak_pane = pane.downgrade();
+                    chat.map(|chat| {
+                        cx.observe(&chat, move |_, _, cx| {
+                            // Preserve the existing stage-2 output notifications,
+                            // including hidden chats; membership is retained.
+                            if let Some(pane) = weak_pane.upgrade() {
+                                pane.update(cx, |_, cx| cx.notify());
+                            }
+                            cx.notify();
+                        })
                     })
-                });
+                };
                 panes.push(PaneSnapshot {
                     id: session.id.0,
                     _attention: attention,
+                    chat: chat_id,
                     pane: pane.downgrade(),
-                    repo_title: self.data.status(state.workspace.id, cx).repository,
+                    repo_title: repo_title.clone(),
                     front: active == Some(state.workspace.id)
                         && state.active_session == Some(session.id),
                 });
@@ -374,7 +398,7 @@ impl Shell {
 }
 
 impl WorkspaceOwner {
-    fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
         let active = self.notifications.as_ref().is_some_and(|state| {
             state.panes.iter().any(|entry| {
                 entry.pane.upgrade().is_some_and(|pane| {
@@ -398,7 +422,7 @@ impl WorkspaceOwner {
                         .update(cx, |owner, cx| {
                             if let Some(state) = &mut owner.notifications {
                                 state.pulse_bright = !state.pulse_bright;
-                                cx.notify();
+                                cx.emit(AttentionPulse);
                             }
                         })
                         .is_err()
@@ -673,6 +697,7 @@ mod tests {
             state.panes.push(PaneSnapshot {
                 id: 1,
                 _attention: None,
+                chat: None,
                 pane: pane.downgrade(),
                 repo_title: "fixture-repo".into(),
                 front: false,
@@ -1026,12 +1051,16 @@ mod chrome_tests {
         let owner = cx.read(|cx| shell.read(cx).owner.clone());
         let _task = owner.update(cx, |_, cx| start(cx));
         cx.run_until_parked();
+        let owner_notifies = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = owner_notifies.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(&owner, move |_, _| count.set(count.get() + 1)));
         let bright = |cx: &mut VisualTestContext| {
             cx.read(|cx| {
                 let s = shell.read(cx);
                 let values = [
                     s.strip_input(cx).pulse_bright,
-                    s.bar_input(cx).pulse_bright,
+                    s.chrome.bar_input(s, cx).pulse_bright,
                     s.spine_input(cx).pulse_bright,
                 ];
                 assert!(values.iter().all(|v| *v == values[0]));
@@ -1048,6 +1077,11 @@ mod chrome_tests {
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         assert!(!bright(cx));
+        assert_eq!(
+            owner_notifies.get(),
+            0,
+            "phase changes use the dedicated event"
+        );
         event(
             &chat,
             HarnessEvent::RuntimeRequestResolved {
@@ -1073,6 +1107,44 @@ mod chrome_tests {
         assert!(
             bright(cx),
             "failed indicators leave the phase static like Iced"
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_attention_edges_start_and_stop_the_dedicated_pulse(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, _chat, cx) = fixture(cx);
+        let pane = shell.update(cx, |shell, cx| {
+            let state = &shell.workspaces[1];
+            let pane = state.panes[&crate::session_pane_id(state.sessions[0].id)].clone();
+            pane.update(cx, |pane, cx| {
+                pane.content = PaneContent::Terminal(cx.new(|cx| {
+                    gitterm_terminal::TerminalView::new_deferred(
+                        Default::default(),
+                        Default::default(),
+                        cx,
+                    )
+                }));
+                pane.terminal_title = Some("✳ Fixture".into());
+                cx.notify();
+            });
+            pane
+        });
+        cx.run_until_parked();
+        assert!(!shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)));
+        pane.update(cx, |pane, cx| {
+            pane.terminal_title = Some("◐ Fixture".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)),
+            "the stopped pulse retains its last phase"
         );
     }
 

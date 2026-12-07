@@ -3092,6 +3092,13 @@ fn create_form(
 
 // ---- Shell hookup.
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct DirectoryInputs {
+    revision: Option<u64>,
+    workspace_paths: Vec<PathBuf>,
+    worktrees: Option<(PathBuf, Vec<RailWorktree>)>,
+}
+
 impl crate::Shell {
     /// The panel, created with its outcome subscription on first use.
     pub(crate) fn ensure_task_panel(
@@ -3138,7 +3145,10 @@ impl crate::Shell {
                 }
             },
         );
-        let observe = cx.observe(&panel, |_, _, cx| cx.notify());
+        let observe = cx.observe(&panel, |shell, _, cx| {
+            shell.chrome.invalidate_task_rail(cx);
+            cx.notify();
+        });
         self._subscriptions.extend([subscription, observe]);
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
             self._subscriptions
@@ -3573,24 +3583,37 @@ impl crate::Shell {
     pub(crate) fn sync_task_directories(&mut self, cx: &App) {
         let store = host(cx).and_then(|host| host.store().as_ref());
         let revision = store.map(TaskStore::revision);
-        let mut paths = Vec::new();
+        let mut workspace_paths = Vec::new();
+        for workspace in &self.workspaces {
+            workspace_paths.extend(self.data.terminal_cwd(workspace.workspace.id, cx));
+            if let Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) =
+                self.owner
+                    .read(cx)
+                    .iced_workspace(workspace.workspace.id)
+                    .and_then(|saved| saved.location.as_ref())
+            {
+                workspace_paths.push(root.into());
+            }
+        }
+        let inputs = DirectoryInputs {
+            revision,
+            workspace_paths,
+            worktrees: self.rail_worktrees.clone(),
+        };
+        if self.task_directory_inputs.as_ref() == Some(&inputs) {
+            return;
+        }
+        #[cfg(test)]
+        crate::idle_redraw_tests::DIRECTORY_SCANS
+            .set(crate::idle_redraw_tests::DIRECTORY_SCANS.get() + 1);
+        let mut paths = inputs.workspace_paths.clone();
+        self.task_directory_inputs = Some(inputs);
         if let Some(store) = store {
             for task in store.tasks() {
                 if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location {
                     paths.push(directory.clone());
                 }
                 paths.extend(task.worktree.path.clone());
-            }
-        }
-        for workspace in self.data.workspaces(cx) {
-            paths.extend(self.data.terminal_cwd(workspace.id, cx));
-            if let Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) =
-                self.owner
-                    .read(cx)
-                    .iced_workspace(workspace.id)
-                    .and_then(|saved| saved.location.as_ref())
-            {
-                paths.push(root.into());
             }
         }
         if let Some((root, rows)) = &self.rail_worktrees {
@@ -3804,7 +3827,11 @@ impl crate::Shell {
                                 .collect(),
                             cx,
                         );
-                        shell.rail_worktrees = Some((root, rows));
+                        let next = Some((root, rows));
+                        if shell.rail_worktrees != next {
+                            shell.rail_worktrees = next;
+                            shell.chrome.invalidate_task_rail(cx);
+                        }
                     }
                     Err(error) => eprintln!(
                         "Read task rail worktrees for workspace {}: {error}",

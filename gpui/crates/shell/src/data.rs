@@ -4,12 +4,21 @@ use gpui::App;
 /// Read-only roster facts from the resolved Iced catalog, never the preview's
 /// own config directory. Keep tasks outside the chat's home workspace too:
 /// workers can run in another repository or worktree.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct RosterFacts {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
     pub workspace_tasks: std::collections::HashMap<u64, std::collections::HashSet<String>>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
+}
+impl PartialEq for RosterFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.tasks == other.tasks
+            && self.workspace_tasks == other.workspace_tasks
+            && self.workers == other.workers
+            && serde_json::to_value(&self.tabs).expect("serialize roster tabs")
+                == serde_json::to_value(&other.tabs).expect("serialize roster tabs")
+    }
 }
 impl RosterFacts {
     #[cfg(test)]
@@ -221,6 +230,9 @@ pub trait ShellData {
         None
     }
     fn status(&self, workspace: WorkspaceId, cx: &App) -> GitStatus;
+    fn repository(&self, workspace: WorkspaceId, cx: &App) -> String {
+        self.status(workspace, cx).repository
+    }
     fn files(&self, workspace: WorkspaceId, cx: &App) -> Vec<FileNode>;
     /// Folder new terminals start in; `None` means the user's home folder.
     fn terminal_cwd(&self, _workspace: WorkspaceId, _cx: &App) -> Option<std::path::PathBuf> {
@@ -449,6 +461,9 @@ impl ShellData for LocalData {
     }
     fn status(&self, workspace: WorkspaceId, cx: &App) -> GitStatus {
         self.0.read(cx).model.status_view(workspace)
+    }
+    fn repository(&self, workspace: WorkspaceId, cx: &App) -> String {
+        self.0.read(cx).model.repository(workspace).to_owned()
     }
     fn files(&self, _: WorkspaceId, _: &App) -> Vec<FileNode> {
         vec![]

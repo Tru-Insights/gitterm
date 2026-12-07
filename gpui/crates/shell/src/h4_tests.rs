@@ -95,7 +95,7 @@ fn unchanged_shell_frames_reuse_find_facts(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = fixture_records(cx, synthetic_transcript());
     shell.update(cx, |shell, cx| {
-        shell.roster_facts = Some(synthetic_roster());
+        shell.roster_facts = Some(std::sync::Arc::new(synthetic_roster()));
         cx.notify();
     });
     click(cx, "Find");
@@ -175,7 +175,7 @@ fn dead_workers_use_reconciled_tasks_and_do_not_repeat_activity_ticks(cx: &mut T
         .unwrap();
     cx.update(|_, cx| cx.set_global(task_host::GpuiTaskHost(host.clone())));
     let chat = shell.update_in(cx, |shell, window, cx| {
-        shell.roster_facts = Some(stale);
+        shell.roster_facts = Some(std::sync::Arc::new(stale));
         let workspace = shell.active(cx);
         let chat = workspace
             .panes

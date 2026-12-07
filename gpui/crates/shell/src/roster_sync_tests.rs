@@ -74,7 +74,7 @@ fn fixture(
                 "dir":"/placeholder", "task_id":id, "task_session_id":format!("placeholder-child-{n}")
             })).unwrap());
         }
-        shell.roster_facts = Some(facts);
+        shell.roster_facts = Some(std::sync::Arc::new(facts));
         shell.sync_rosters(cx);
         chats
     });
@@ -169,7 +169,7 @@ fn delegation_and_task_changes_rebuild_only_the_affected_chat(cx: &mut TestAppCo
     let chat = owner_chat(&chats, cx);
     let before = counts();
     shell.update(cx, |shell, _| {
-        let facts = shell.roster_facts.as_mut().unwrap();
+        let facts = std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap());
         let mut worker = facts.workers[0].clone();
         worker.delegation_id = "placeholder-added".into();
         facts.workers.push(worker);
@@ -187,10 +187,7 @@ fn delegation_and_task_changes_rebuild_only_the_affected_chat(cx: &mut TestAppCo
 
     let before = counts();
     shell.update(cx, |shell, _| {
-        shell
-            .roster_facts
-            .as_mut()
-            .unwrap()
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap())
             .workers
             .last_mut()
             .unwrap()
@@ -213,7 +210,8 @@ fn delegation_and_task_changes_rebuild_only_the_affected_chat(cx: &mut TestAppCo
 
     let before = counts();
     shell.update(cx, |shell, _| {
-        shell.roster_facts.as_mut().unwrap().tasks[0].title = "Changed placeholder task".into()
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap()).tasks[0].title =
+            "Changed placeholder task".into()
     });
     refresh(&shell, cx);
     assert_eq!(PROJECTIONS.get(), before.1 + 1);
@@ -233,7 +231,7 @@ fn delegation_and_task_changes_rebuild_only_the_affected_chat(cx: &mut TestAppCo
 
     let before = counts();
     shell.update(cx, |shell, _| {
-        let facts = shell.roster_facts.as_mut().unwrap();
+        let facts = std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap());
         facts.tasks.push(tasks::fixture_task(
             "placeholder-unrelated",
             "Unrelated",
@@ -249,7 +247,8 @@ fn delegation_and_task_changes_rebuild_only_the_affected_chat(cx: &mut TestAppCo
 
     let before = counts();
     shell.update(cx, |shell, _| {
-        shell.roster_facts.as_mut().unwrap().tasks[0].updated_at = "2026-01-02T00:00:00Z".into()
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap()).tasks[0].updated_at =
+            "2026-01-02T00:00:00Z".into()
     });
     refresh(&shell, cx);
     assert_eq!(
@@ -277,7 +276,9 @@ fn worker_tab_and_chat_running_edges_refresh_roster_and_cards(cx: &mut TestAppCo
     let (_root, shell, chats, cx) = fixture(cx);
     let chat = owner_chat(&chats, cx);
     let tab = shell.update(cx, |shell, _| {
-        shell.roster_facts.as_mut().unwrap().tabs.remove(0)
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap())
+            .tabs
+            .remove(0)
     });
     let before = counts();
     event(
@@ -309,7 +310,9 @@ fn worker_tab_and_chat_running_edges_refresh_roster_and_cards(cx: &mut TestAppCo
         )
     });
     shell.update(cx, |shell, _| {
-        shell.roster_facts.as_mut().unwrap().tabs.push(tab)
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap())
+            .tabs
+            .push(tab)
     });
     let before = counts();
     event(
@@ -390,7 +393,8 @@ fn provider_identity_change_reassigns_the_worker_without_a_running_edge(cx: &mut
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, chats, cx) = fixture(cx);
     shell.update(cx, |shell, _| {
-        let parent = &mut shell.roster_facts.as_mut().unwrap().workers[0].parent;
+        let parent =
+            &mut std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap()).workers[0].parent;
         parent.session_uid = "placeholder-unmounted-parent".into();
         parent.chat_session_id = Some("placeholder-new-id".into());
     });

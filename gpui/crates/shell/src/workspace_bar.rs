@@ -23,7 +23,7 @@ use crate::data::WorkspaceId;
 
 /// A read-only projection of Iced's saved PR and parked facts. The catalog
 /// retains only open workspaces, so closed entries come from its source.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct SavedFacts {
     pub ready: usize,
     pub news_count: usize,
@@ -39,7 +39,7 @@ pub(crate) struct SavedFacts {
     pub parked_rows: Vec<SavedParked>,
 }
 /// A closed, parked workspace of Iced's file, as the Parked list shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedParked {
     pub key: gitterm_core::park::Key,
     pub color: u32,
@@ -349,14 +349,18 @@ pub(crate) fn machine_news(machines: &[Machine]) -> Vec<News> {
 }
 
 #[derive(Default)]
-pub(crate) struct SavedFactsCache(SavedFacts);
+pub(crate) struct SavedFactsCache(std::sync::Arc<SavedFacts>);
 impl SavedFactsCache {
     pub fn snapshot(&self) -> SavedFacts {
+        (*self.0).clone()
+    }
+
+    pub fn shared_snapshot(&self) -> std::sync::Arc<SavedFacts> {
         self.0.clone()
     }
 
     pub fn replace(&mut self, facts: SavedFacts) {
-        self.0 = facts;
+        self.0 = std::sync::Arc::new(facts);
     }
 }
 
@@ -675,13 +679,13 @@ pub struct Input {
     pub browser: Browser,
     pub more_open: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteWorkspace {
     pub session_name: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Browser {
     pub color: u32,
     pub driving: bool,
@@ -690,7 +694,7 @@ pub struct Browser {
     pub action: Option<BrowserAction>,
     pub has_evidence: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machine {
     pub key: String,
     pub name: String,
