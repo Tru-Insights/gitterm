@@ -38,6 +38,8 @@ serde_json = "1.0"
 # Already in the dependency tree; parse Codex trust without guessing TOML or shell syntax.
 toml = "=0.8.2"
 shell-words = "=1.1.1"
+# Parse existing LaunchAgent XML/binary plists during install; already in the tree.
+plist = "1.8"
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
 similar = "2.6"

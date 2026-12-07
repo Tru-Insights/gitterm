@@ -1,4 +1,6 @@
 //! Local agent opt-in and link boundary. Preview never acquires this link.
+#[path = "agent_lifecycle.rs"]
+pub(crate) mod lifecycle;
 use gitterm_core::{
     harness::claude::ClaudeSessionConfig,
     remote::config::RemoteAgentConfig,

@@ -370,6 +370,7 @@ pub(crate) struct TaskHostOwner {
     host: TaskHost,
     agent: agent::AgentHost,
     _agent_link: Option<Task<()>>,
+    _agent_lifecycle: Option<Task<()>>,
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
@@ -831,6 +832,7 @@ impl TaskHostOwner {
                 host,
                 agent,
                 _agent_link: None,
+                _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
                 folder_labels: std::collections::HashMap::new(),
@@ -894,6 +896,15 @@ impl TaskHostOwner {
                 unpublished_stops: Vec::new(),
                 _quit: quit,
             };
+            if owner.is_live()
+                && !crate::safe_mode::active(cx)
+                && crate::local_agent::lifecycle::manages_root(
+                    owner.host.services().state_root(),
+                    dirs::home_dir().as_deref(),
+                )
+            {
+                owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
+            }
             owner._agent_link =
                 owner.start_agent_link(Arc::new(crate::local_agent::SystemLink), cx);
             owner
@@ -2202,7 +2213,7 @@ impl TaskHostOwner {
     }
 
     /// After stop admission is closed; completion may still be reaping.
-    fn is_shut_down(&self) -> bool {
+    pub(crate) fn is_shut_down(&self) -> bool {
         self.servers.is_none()
     }
 }

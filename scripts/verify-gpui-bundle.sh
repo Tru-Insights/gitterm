@@ -25,6 +25,7 @@ EXECUTABLE=$(read_key CFBundleExecutable)
 BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 [ -f "$BINARY" ] && [ -x "$BINARY" ] || die "Missing executable: $BINARY"
 lipo "$BINARY" -verify_arch arm64 || die "Executable must contain arm64: $BINARY"
+[ -x "$APP/Contents/MacOS/gitterm-v6-agent" ] || die "Missing bundled agent: $APP"
 ICON=$(read_key CFBundleIconFile)
 case "$ICON" in */*|.|..) die "Invalid icon name: $ICON" ;; esac
 case "$ICON" in *.icns) ;; *) ICON="$ICON.icns" ;; esac
