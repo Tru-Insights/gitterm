@@ -997,6 +997,45 @@ fn host_session_silent_attention_clear_stops_and_restarts_pulse(cx: &mut TestApp
         start + 4,
         "attention restarts the released pulse task"
     );
+    // The title callback's attention setter starts the pulse with no other
+    // notify, and clearing it stops the pulse.
+    tick(cx);
+    tick(cx);
+    let quiet = pulses.get();
+    launches.runs.owner.update(cx, |host, cx| {
+        host.test_set_terminal_needs_input(&first, false);
+        host.test_set_terminal_needs_input(&second, false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    tick(cx);
+    tick(cx);
+    let stopped = pulses.get();
+    assert!(
+        stopped <= quiet + 2,
+        "pulse stops once no session needs input"
+    );
+    tick(cx);
+    assert_eq!(pulses.get(), stopped, "no pulse while nothing needs input");
+    launches.runs.owner.update(cx, |host, cx| {
+        host.set_terminal_needs_input(&first, true, cx);
+    });
+    cx.run_until_parked();
+    tick(cx);
+    assert_eq!(
+        pulses.get(),
+        stopped + 1,
+        "setting attention starts the pulse without a separate notify"
+    );
+    launches.runs.owner.update(cx, |host, cx| {
+        host.set_terminal_needs_input(&first, false, cx);
+    });
+    cx.run_until_parked();
+    tick(cx);
+    tick(cx);
+    let after = pulses.get();
+    tick(cx);
+    assert_eq!(pulses.get(), after, "clearing attention stops the pulse");
     launches.runs.owner.update(cx, |owner, cx| owner.quit(cx));
 }
 
