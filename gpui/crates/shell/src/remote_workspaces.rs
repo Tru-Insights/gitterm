@@ -929,7 +929,7 @@ mod tests {
     }
     fn host() -> AgentWorkspace {
         AgentWorkspace {
-            name: "Alexa".into(),
+            name: "Garden".into(),
             dir: "/host/work".into(),
             repos: vec!["/host/repo".into()],
             color: "Blue".into(),
@@ -945,7 +945,7 @@ mod tests {
             created_unix_secs: 0,
             last_activity_unix_secs: 0,
             attached_clients: 0,
-            workspace: "Alexa".into(),
+            workspace: "Garden".into(),
             session_uid: "10000000-0000-4000-8000-000000000001".into(),
         }
     }
@@ -970,7 +970,7 @@ mod tests {
             .unwrap();
         let mut file: WorkspacesFile =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(file.workspaces[i].name, "Alexa · Mac Mini");
+        assert_eq!(file.workspaces[i].name, "Garden · Mac Mini");
         assert_eq!(file.workspaces[i].tabs.len(), 1);
         store
             .transact_workspaces(move |file| {
@@ -1043,7 +1043,7 @@ mod tests {
         machine.id = "second".into();
         assert_ne!(i, open_mirror(&mut file, &machine, &host()).unwrap());
         assert!(
-            unique(&[host(), host()], "Alexa")
+            unique(&[host(), host()], "Garden")
                 .unwrap_err()
                 .contains("Duplicate")
         );
@@ -1051,11 +1051,11 @@ mod tests {
     }
     #[test]
     fn host_adoption_merges_unmounted_saved_tabs_and_preserves_opted_out_chats() {
-        let mut file: WorkspacesFile=serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Alexa","abbrev":"A","dir":"/host/work","color":"blue","tabs":[],"run_chats_in_agent":true}]})).unwrap();
+        let mut file: WorkspacesFile=serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Garden","abbrev":"A","dir":"/host/work","color":"blue","tabs":[],"run_chats_in_agent":true}]})).unwrap();
         let recipient = gitterm_core::tasks::AgentDeliveryRecipient {
             session_uid: chat().session_uid,
             agent_chat_id: chat().chat_id,
-            workspace: "Alexa".into(),
+            workspace: "Garden".into(),
             cwd: "/host/repo".into(),
             claude_session_id: None,
         };
@@ -1288,7 +1288,7 @@ mod tests {
         let disk: WorkspacesFile =
             serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
         assert_eq!(disk.workspaces.len(), 1);
-        shell.update_in(cx, |s, w, cx| s.open_host_workspace("mini", "Alexa", w, cx));
+        shell.update_in(cx, |s, w, cx| s.open_host_workspace("mini", "Garden", w, cx));
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| {
                 !s.owner.read(cx).workspace_save_pending && s.workspaces.len() == 2
@@ -1325,7 +1325,7 @@ mod tests {
         let w = disk
             .workspaces
             .iter()
-            .find(|w| name(w) == Some("Alexa"))
+            .find(|w| name(w) == Some("Garden"))
             .unwrap();
         assert!(w.tabs.is_empty());
         assert!(!suppression_ids(w).is_empty());
@@ -1341,7 +1341,7 @@ mod tests {
             repo_root: None,
             is_worktree: false,
             branch: None,
-            title: "Alexa".into(),
+            title: "Garden".into(),
             latest: None,
             mtime: std::time::SystemTime::UNIX_EPOCH,
             size: 0,
@@ -1358,7 +1358,7 @@ mod tests {
         let w = disk
             .workspaces
             .iter()
-            .find(|w| name(w) == Some("Alexa"))
+            .find(|w| name(w) == Some("Garden"))
             .unwrap();
         assert_eq!(w.tabs.len(), 1);
         assert!(suppression_ids(w).is_empty());
@@ -1383,7 +1383,7 @@ mod tests {
             suppression_ids(
                 disk.workspaces
                     .iter()
-                    .find(|w| name(w) == Some("Alexa"))
+                    .find(|w| name(w) == Some("Garden"))
                     .unwrap()
             )
             .contains(&unsaved.session_uid)
@@ -1404,7 +1404,7 @@ mod tests {
                 let i = file
                     .workspaces
                     .iter()
-                    .position(|w| name(w) == Some("Alexa"))
+                    .position(|w| name(w) == Some("Garden"))
                     .unwrap();
                 let mut second = chat();
                 second.session_uid = "10000000-0000-4000-8000-000000000002".into();
@@ -1491,7 +1491,7 @@ mod tests {
         let mirror_saved = disk
             .workspaces
             .iter()
-            .find(|w| name(w) == Some("Alexa"))
+            .find(|w| name(w) == Some("Garden"))
             .unwrap();
         assert!(
             mirror_saved
@@ -1516,7 +1516,7 @@ mod tests {
         let source = crate::remote_client::source::RemoteSource {
             spec: crate::remote_client::source::Spec {
                 remote: remote(),
-                workspace_id: "Alexa".into(),
+                workspace_id: "Garden".into(),
                 root: "/host/work".into(),
             },
             client: std::sync::Arc::new(Fake::default()),
