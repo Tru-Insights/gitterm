@@ -112,6 +112,38 @@ Windows CI exists.
 - **Theme**: Catppuccin Mocha (dark) / Latte (light) via
   `theme::AppTheme::{Dark, Light}` and `markdown::ThemeColors`.
 
+### Performance (R4 review trigger)
+
+Speed is part of "fully works". GitTerm runs with dozens of panes, long chats
+and thousands of task records; code that passes its tests but keeps the idle
+app busy, or redraws the whole window for a local change, is not done. Size
+every change for that load, not for a test fixture.
+
+A change that touches any of these is R4 (consequential behaviour): the
+performance reviewer (Fable) reviews the plan before coding and the diff after.
+
+- Work on the UI/main thread that runs per chat event, terminal output, timer
+  tick, poll or frame.
+- Change-notification or redraw wiring: `notify`, `observe`, `subscribe`,
+  `refresh_windows`, cache invalidation.
+- Timers, polling and file watchers.
+- Reading or cloning a whole store: tasks and delegations, transcripts, the
+  chat index, PR lists.
+- Anything whose cost grows with the number of panes, chats, records or the
+  length of a chat.
+
+Rules for that code:
+
+- Notify only the views whose output changed, and only when it changed. No
+  app-wide or all-pane notification for local state; an animation tick
+  redraws only what animates.
+- Per-event work is proportional to what changed, not to the whole
+  conversation or store.
+- Hidden views do no work until they are shown.
+- I/O, git, parsing and serialisation of large data run off the main thread.
+- The plan states the cost: per event, at 70 panes and a 10,000-event chat,
+  and what redraws as a result.
+
 ### Persistence
 
 - Settings: `~/.config/gitterm-v6/settings.json`, shared by every instance and
@@ -206,7 +238,7 @@ them). Notable: `plans-viewer-integration.md` (the viewer itself),
 `agent-tab-integration.md` (Claude Code / pi tab kind), and
 `design/WORKSPACE_DESIGN.md` for the multi-phase workspace plan.
 
-<!-- agent-kit:begin v0.2.0 sha256:0807aa126676618b404fd7ebf21cc040bf21116aec2ee8f1c8f4bb4bc0f9a9b5 -->
+<!-- agent-kit:begin v0.2.2 sha256:313a30cd96495da8bb07aeaacfa8cb2b48771146206cc18383a23033ba8fbc43 -->
 
 # Agent instructions (agent kit)
 
@@ -253,9 +285,9 @@ outside this section conflict with them, the repository's rules win.
 - Never invent API endpoints, field names, response shapes, data contracts
   or tool commands. Verify them from code, docs or the command's help.
 
-### The smallest complete change
+### The smallest correct change
 
-Take the first option that fully works:
+Take the first option that is correct at the scale it will really run at:
 
 1. Does it need to exist? Skip features, options and flexibility nobody
    asked for, and name what you skipped in one line.
@@ -265,10 +297,16 @@ Take the first option that fully works:
    has its own.
 4. Does an installed dependency do it? Use it. Never add a dependency for a
    few lines.
-5. Otherwise, write the minimum code that works.
+5. Otherwise, write the least code that is correct.
 
-- Be lazy about the solution, never about the change: finish every part the
-  task needs, including the callers, tests and fixtures it breaks.
+- Small means no extras, never a cheaper design. Done means correct on real
+  data and real load (record counts, open views, history length), not just
+  green on a small fixture.
+- Finish every part the task needs, including the callers, tests and
+  fixtures it breaks.
+- Work too big for one change is split into stages that are each correct and
+  complete. Never ship a design with a known limit: report the limit as a
+  blocker, or ask.
 - No abstraction, wrapper, option, config or "for later" code nobody asked
   for. Deleting beats adding. Keep the structure, layers and conventions the
   codebase already has. Prefer focused edits over rewrites.
@@ -278,8 +316,6 @@ Take the first option that fully works:
 - Code you move or merge keeps its error handling and validation.
 - Between options of equal size, take the one that is correct on edge cases.
 - Comment only the why the code cannot show.
-- A shortcut with a known limit gets a comment:
-  `shortcut: <the limit>, <when to upgrade>`.
 
 ### Never cut
 
@@ -288,6 +324,9 @@ Take the first option that fully works:
   them with the operation and input that failed.
 - Silent fallbacks for required values: fail loudly instead.
 - Security and secrets handling, and accessibility.
+- Performance on hot paths: work that runs per event, tick, frame or request
+  stays proportional to what changed. No whole-app redraws, whole-store reads
+  or blocking I/O on the UI thread for a local change.
 - Anything the user asked for.
 
 ### Done means checked
@@ -297,6 +336,8 @@ Take the first option that fully works:
   Trivial changes need none.
 - Run the repository's own checks with their real exit codes. Never claim
   success without that evidence; if a check cannot run, say why.
+- Code on a hot path (per event, tick, frame or request): state its cost at
+  realistic size, and test it there when it can grow with the data.
 - Review your own diff before saying the work is done.
 - End your reply with one or two lines: what you skipped or did not check,
   and any risk the user must know.

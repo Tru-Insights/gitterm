@@ -2,7 +2,7 @@
 name: build
 description: "Build gitterm-v6 with its configured command and fix build failures."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:dca40dfa669165cdedb649704a6fc3b6d4dca1db973966ba87e6b43df74e260f -->
+<!-- agent-kit:managed v0.2.2 sha256:dca40dfa669165cdedb649704a6fc3b6d4dca1db973966ba87e6b43df74e260f -->
 # Build
 
 1. Run the build:

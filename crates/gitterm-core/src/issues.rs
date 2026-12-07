@@ -2,9 +2,8 @@
 //! the user's own `linear` CLI, read-only.
 //!
 //! Which workspaces: `linear auth list` (its WORKSPACE column). Per key:
-//! `linear issue view <KEY> --json --no-comments --no-download
-//! --workspace <slug>`, trying first the workspace that last resolved the
-//! key's prefix ([`try_order`]). One CLI call at a time, each within
+//! `linear api <query> --variable id=<KEY> --workspace <slug>`, trying first
+//! the workspace that last resolved the key's prefix ([`try_order`]). One CLI call at a time, each within
 //! [`CALL_TIMEOUT`]; a round reads at most [`ROUND_MAX_KEYS`] keys.
 //!
 //! What was read is cached in `issue-titles.json` in the config dir
@@ -161,18 +160,19 @@ pub fn workspace_from_issue_url(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Issues.
 
-/// What `linear issue view --json` says about an issue.
+/// Title and workflow metadata read through the Linear CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueInfo {
     pub identifier: String,
     pub title: String,
     pub url: String,
     pub state: String,
+    pub state_type: Option<String>,
     pub assignee: Option<String>,
 }
 
-/// Reads `identifier`, `title`, `url` and `state.name` (all required) and
-/// `assignee` (`displayName`, else `name`; null when unassigned).
+/// Reads `identifier`, `title`, `url` and `state.name` (all required), optional
+/// `state.type`, and `assignee` (`displayName`, else `name`; null when unassigned).
 pub fn parse_issue(json: &str) -> Result<IssueInfo, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|error| format!("issue JSON: {error}"))?;
@@ -223,11 +223,38 @@ pub fn parse_issue(json: &str) -> Result<IssueInfo, String> {
         title,
         url,
         state,
+        state_type: value
+            .get("state")
+            .and_then(|state| state.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         assignee,
     })
 }
 
-/// A failed `issue view` that means "this workspace has no such issue":
+/// The raw API envelope printed by `linear api`.
+#[cfg(any(feature = "runtime", test))]
+fn parse_api_issue(json: &str) -> Result<Option<IssueInfo>, String> {
+    let value: Value =
+        serde_json::from_str(json).map_err(|error| format!("issue JSON: {error}"))?;
+    if value
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err("issue API returned GraphQL errors".to_string());
+    }
+    let issue = value
+        .get("data")
+        .and_then(|data| data.get("issue"))
+        .ok_or("issue API has no data.issue")?;
+    if issue.is_null() {
+        return Ok(None);
+    }
+    parse_issue(&issue.to_string()).map(Some)
+}
+
+/// A failed CLI read that means "this workspace has no such issue":
 /// the CLI prints `... not found ...` (its NotFoundError and the API's
 /// "Entity not found") or the API's "Could not find referenced Issue.".
 pub fn is_not_found(stderr: &str) -> bool {
@@ -295,6 +322,9 @@ pub struct CachedIssue {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Linear workflow type, independent of the team-specific state name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_type: Option<String>,
     /// RFC 3339: first observed in any Done-group state, cleared on reopening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_seen_done_at: Option<String>,
@@ -316,6 +346,7 @@ impl CachedIssue {
             url: Some(info.url),
             workspace: Some(workspace.to_string()),
             state: Some(info.state),
+            state_type: info.state_type,
             first_seen_done_at,
             assignee: info.assignee,
             fetched_at: at.to_string(),
@@ -342,21 +373,16 @@ impl CachedIssue {
             .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
             .is_none()
         {
-            // shortcut: issues already done at upgrade are stamped at first sight,
-            // so leave about a day after upgrade, not their real completion time;
-            // use Linear's completion date if the CLI starts providing it.
+            // Retain the legacy observation stamp for cache compatibility.
+            // Visibility now depends on workflow type, not this timestamp.
             self.first_seen_done_at = Some(at.to_string());
         }
         before != self.first_seen_done_at
     }
 
-    pub fn visible_in_issues(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        self.group() != IssueGroup::Done
-            || self
-                .first_seen_done_at
-                .as_deref()
-                .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-                .is_none_or(|stamp| now.signed_duration_since(stamp) < chrono::Duration::hours(24))
+    /// Unknown workflow types stay visible until the next title refresh.
+    pub fn visible_in_issues(&self, _now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.not_found || !matches!(self.state_type.as_deref(), Some("completed" | "canceled"))
     }
 
     pub fn not_found(at: &str) -> Self {
@@ -593,7 +619,7 @@ async fn run_linear(binary: &Path, args: &[&str]) -> Result<String, CallError> {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_not_found(&stderr) {
+    if is_not_found(&stderr) || is_not_found(&String::from_utf8_lossy(&output.stdout)) {
         return Err(CallError::NotFound);
     }
     Err(CallError::Failed(format!(
@@ -642,19 +668,22 @@ pub async fn fetch_round(request: RoundRequest) -> RoundOutcome {
         let mut failure: Option<String> = None;
         let mut result: Option<KeyResult> = None;
         for workspace in try_order(key, &prefixes, &workspaces) {
+            // issue view's JSON omits state.type (linear-cli 2.0); request it
+            // through the same CLI so credentials, workspace routing and timeouts stay here.
+            let query = "query GitTermIssue($id: String!) { issue(id: $id) { identifier title url state { name type } assignee { name displayName } } }";
+            let variable = format!("id={key}");
             let args = [
-                "issue",
-                "view",
-                key.as_str(),
-                "--json",
-                "--no-comments",
-                "--no-download",
+                "api",
+                query,
+                "--variable",
+                variable.as_str(),
                 "--workspace",
                 workspace.as_str(),
             ];
             match run_linear(&request.binary, &args).await {
-                Ok(stdout) => match parse_issue(&stdout) {
-                    Ok(info) => {
+                Ok(stdout) => match parse_api_issue(&stdout) {
+                    Ok(None) => {}
+                    Ok(Some(info)) => {
                         if let Some(prefix) = key_prefix(key) {
                             prefixes.insert(prefix.to_string(), workspace.clone());
                         }
@@ -723,7 +752,7 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
         "description": "long text",
         "url": "https://linear.app/acme/issue/ABC-12/make-the-widget-faster",
         "branchName": "pat/abc-12-make-the-widget-faster",
-        "state": {"name": "In Progress", "color": "yellow"},
+        "state": {"name": "In Progress", "type": "started", "color": "yellow"},
         "assignee": {"name": "pat", "displayName": "Pat Example"},
         "priority": 2
     }"#;
@@ -738,7 +767,19 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
             "https://linear.app/acme/issue/ABC-12/make-the-widget-faster"
         );
         assert_eq!(info.state, "In Progress");
+        assert_eq!(info.state_type.as_deref(), Some("started"));
         assert_eq!(info.assignee.as_deref(), Some("Pat Example"));
+    }
+
+    #[test]
+    fn api_issue_envelope_preserves_state_and_rejects_errors() {
+        let json = format!(r#"{{"data":{{"issue":{ISSUE}}}}}"#);
+        assert_eq!(parse_api_issue(&json).unwrap().unwrap(), info());
+        assert_eq!(parse_api_issue(r#"{"data":{"issue":null}}"#).unwrap(), None);
+        assert!(
+            parse_api_issue(r#"{"errors":[{"message":"offline"}],"data":{"issue":null}}"#).is_err()
+        );
+        assert!(parse_api_issue("{}").is_err());
     }
 
     #[test]
@@ -900,69 +941,33 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
         }
     }
 
-    #[cfg(feature = "runtime")]
-    fn observe(file: &mut IssueTitlesFile, state: &str, stamp: &str) {
-        let mut info = info();
-        info.state = state.to_string();
-        file.absorb(
-            &RoundOutcome {
-                results: vec![(
-                    "ABC-12".to_string(),
-                    KeyResult::Found {
-                        info,
-                        workspace: "globex".to_string(),
-                    },
-                )],
-            },
-            stamp,
-        );
-    }
-
     #[test]
-    #[cfg(feature = "runtime")]
-    fn done_is_hidden_at_24_hours_and_reopening_clears_the_persisted_stamp() {
+    fn workflow_types_filter_terminal_issues_and_keep_unknown_states() {
         let mut file = IssueTitlesFile::default();
-        observe(&mut file, "Done", "2026-01-01T10:00:00Z");
-        let keys = vec!["ABC-12".to_string()];
+        let keys = slugs(&["ABC-1", "ABC-2", "ABC-3", "ABC-4", "ABC-5"]);
+        for (key, state_type) in
+            keys.iter()
+                .zip([Some("completed"), Some("canceled"), Some("started"), None])
+        {
+            file.issues.insert(
+                key.clone(),
+                CachedIssue {
+                    state: Some("Custom state".into()),
+                    state_type: state_type.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+        }
+        let encoded = serde_json::to_string(&file).unwrap();
+        let file: IssueTitlesFile = serde_json::from_str(&encoded).unwrap();
         assert_eq!(
-            file.issues["ABC-12"].first_seen_done_at.as_deref(),
-            Some("2026-01-01T10:00:00Z")
+            file.grouped_keys(&keys, at("2026-01-01T10:00:00Z")),
+            vec![(IssueGroup::Backlog, keys[2..].iter().collect())]
         );
-        assert_eq!(
-            file.grouped_keys(&keys, at("2026-01-02T09:59:59Z")),
-            vec![(IssueGroup::Done, vec![&keys[0]])]
-        );
-        assert!(file
-            .grouped_keys(&keys, at("2026-01-02T10:00:00Z"))
-            .is_empty());
-        assert!(file
-            .grouped_keys(&keys, at("2026-01-02T10:00:01Z"))
-            .is_empty());
-        // Refreshes and moves between Done states must not restart the clock.
-        observe(&mut file, "Released", "2026-01-02T11:00:00Z");
-        let dir = tempfile::tempdir().unwrap();
-        let path = IssueTitlesFile::path_in(dir.path());
-        file.save(&path).unwrap();
-        let mut file = IssueTitlesFile::load(&path);
-        assert_eq!(
-            file.issues["ABC-12"].first_seen_done_at.as_deref(),
-            Some("2026-01-01T10:00:00Z")
-        );
-        assert!(file
-            .grouped_keys(&keys, at("2026-01-02T11:00:00Z"))
-            .is_empty());
-        observe(&mut file, "In Progress", "2026-01-02T12:00:00Z");
-        assert_eq!(file.issues["ABC-12"].first_seen_done_at, None);
-        assert_eq!(
-            file.grouped_keys(&keys, at("2026-01-02T12:00:00Z")),
-            vec![(IssueGroup::InProgress, vec![&keys[0]])]
-        );
-        observe(&mut file, "Done", "2026-01-03T10:00:00Z");
-        assert_eq!(
-            file.issues["ABC-12"].first_seen_done_at.as_deref(),
-            Some("2026-01-03T10:00:00Z")
-        );
-        assert_eq!(keys, ["ABC-12"]); // The source facts/keys are never pruned.
+        let legacy: CachedIssue =
+            serde_json::from_str(r#"{"state":"Done","fetched_at":"2025-01-01T00:00:00Z"}"#)
+                .unwrap();
+        assert!(legacy.visible_in_issues(at("2026-01-01T10:00:00Z")));
     }
 
     #[test]
@@ -980,7 +985,7 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
             entry.first_seen_done_at.as_deref(),
             Some("2026-01-01T10:00:00Z")
         );
-        assert!(!entry.visible_in_issues(at("2026-01-02T10:00:00Z")));
+        assert!(entry.visible_in_issues(at("2026-01-02T10:00:00Z")));
         entry.state = Some("Backlog".to_string());
         assert!(entry.observe_done("2026-01-02T11:00:00Z"));
         assert_eq!(entry.first_seen_done_at, None);
@@ -1106,8 +1111,8 @@ if [ "$1" = auth ] && [ "$2" = list ]; then
   exit 0
 fi
 echo "$*" >> "$here/calls.log"
-if [ "$3" = ABC-1 ] && [ "$8" = globex ]; then
-  printf '{"identifier":"ABC-1","title":"Fix it","url":"https://linear.app/globex/issue/ABC-1/fix-it","state":{"name":"Todo","color":"grey"},"assignee":null}'
+if [ "$4" = id=ABC-1 ] && [ "$6" = globex ]; then
+  printf '{"data":{"issue":{"identifier":"ABC-1","title":"Fix it","url":"https://linear.app/globex/issue/ABC-1/fix-it","state":{"name":"Todo","type":"unstarted","color":"grey"},"assignee":null}}}'
   exit 0
 fi
 printf '\n Issue not found: %s\n' "$3" >&2
@@ -1136,6 +1141,7 @@ exit 1
                 assert_eq!(key, "ABC-1");
                 assert_eq!(workspace, "globex");
                 assert_eq!(info.title, "Fix it");
+                assert_eq!(info.state_type.as_deref(), Some("unstarted"));
                 assert_eq!(info.assignee, None);
             }
             other => panic!("ABC-1: {other:?}"),
@@ -1153,6 +1159,6 @@ exit 1
         assert_eq!(tried, ["acme", "globex", "globex", "acme"]);
         assert!(calls
             .lines()
-            .all(|line| line.contains("--json --no-comments --no-download --workspace")));
+            .all(|line| line.contains("state { name type }") && line.contains("--variable id=")));
     }
 }
