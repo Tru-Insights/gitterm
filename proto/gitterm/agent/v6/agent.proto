@@ -480,6 +480,7 @@ message TaskHostReject { string session_uid = 1; string reason = 2; }
 
 message ListWorkspacesRequest {}
 message AgentWorkspace {
+  bool agent_enabled = 5;
   string name = 1;
   string dir = 2;
   repeated string repos = 3;

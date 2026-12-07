@@ -443,7 +443,10 @@ impl WorkspaceOwner {
                     .position(|session| session.id == id)
                     .filter(|&at| at < saved.tabs.len())
             });
-        let Some(at) = at else { return Ok(None) };
+        let detach = crate::remote_workspaces::detaches(saved);
+        if at.is_none() && !detach {
+            return Ok(None);
+        }
         let desktop = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .ok_or("Live workspace store is unavailable; terminal was kept open")?
@@ -453,10 +456,16 @@ impl WorkspaceOwner {
             name: saved.name.clone(),
             dir: saved.dir.clone(),
         };
-        let expected = serde_json::to_value(&saved.tabs[at]).map_err(|e| e.to_string())?;
-        let uid = saved.tabs[at].session_uid.clone();
+        let location = saved.location.clone();
+        let expected = at
+            .map(|i| serde_json::to_value(&saved.tabs[i]))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let uid = at
+            .and_then(|i| saved.tabs[i].session_uid.clone())
+            .or_else(|| detach.then(|| target.session_uid.clone()));
         Ok(Some(desktop.transact_workspaces(move |file| {
-            let mut matches = file.workspaces.iter_mut().filter(|w| key.matches(w));
+            let mut matches = file.workspaces.iter_mut().filter(|w| key.matches(w) && w.location == location);
             let workspace = matches.next().ok_or("Terminal workspace no longer exists")?;
             if matches.next().is_some() {
                 return Err("Several saved workspaces have the same name and folder; terminal was kept open".into());
@@ -464,13 +473,18 @@ impl WorkspaceOwner {
             let index = if let Some(uid) = &uid {
                 workspace.tabs.iter().position(|tab| tab.session_uid.as_ref() == Some(uid))
             } else {
-                workspace.tabs.get(at).filter(|tab| serde_json::to_value(tab).ok().as_ref() == Some(&expected)).map(|_| at)
-            }.ok_or("Saved terminal changed before close; terminal was kept open")?;
-            workspace.tabs.remove(index);
-            // Iced selects the right sibling, or the last tab when closing it.
-            workspace.active_tab = workspace.active_tab.and_then(|active| {
-                (!workspace.tabs.is_empty()).then(|| if active > index { active - 1 } else { active.min(workspace.tabs.len() - 1) })
-            });
+                at.and_then(|at| workspace.tabs.get(at).filter(|tab| serde_json::to_value(tab).ok().as_ref() == expected.as_ref()).map(|_| at))
+            };
+            if let Some(index) = index {
+                let removed = workspace.tabs.remove(index);
+                crate::remote_workspaces::suppress(workspace, &removed);
+                // Iced selects the right sibling, or the last tab when closing it.
+                workspace.active_tab = workspace.active_tab.and_then(|active| {
+                    (!workspace.tabs.is_empty()).then(|| if active > index { active - 1 } else { active.min(workspace.tabs.len() - 1) })
+                });
+            } else if detach {
+                crate::remote_workspaces::suppress_uid(workspace, uid.as_deref().ok_or("Closing remote chat has no identity")?);
+            } else { return Err("Saved terminal changed before close; terminal was kept open".into()); }
             Ok(crate::workspace_config::LiveWorkspaceSaved {
                 workspace: workspace.clone(), repos: file.repos.clone(),
                 closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
@@ -1320,11 +1334,17 @@ impl WorkspaceOwner {
             .or_else(|| {
                 catalog.workspaces.iter().position(|w| {
                     !append
-                        && w.name == workspace.name
-                        && w.dir == workspace.dir
-                        && w.location == workspace.location
-                        && w.remote_session.as_ref().map(|s| &s.session_name)
-                            == workspace.remote_session.as_ref().map(|s| &s.session_name)
+                        && if let Some(name) = crate::remote_workspaces::name(&workspace) {
+                            crate::remote_workspaces::name(w) == Some(name)
+                                && crate::workspace_config::workspace_remote_id(w)
+                                    == crate::workspace_config::workspace_remote_id(&workspace)
+                        } else {
+                            w.name == workspace.name
+                                && w.dir == workspace.dir
+                                && w.location == workspace.location
+                                && w.remote_session.as_ref().map(|s| &s.session_name)
+                                    == workspace.remote_session.as_ref().map(|s| &s.session_name)
+                        }
                 })
             })
             .unwrap_or(catalog.workspaces.len());

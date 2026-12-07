@@ -79,6 +79,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.remote.mirrors.invalidate();
         self.close_target_saved(requested, confirmed, false, false, window, cx);
     }
 
@@ -111,6 +112,11 @@ impl crate::Shell {
             return;
         };
         let pane_id = crate::session_pane_id(id);
+        let detach = self
+            .owner
+            .read(cx)
+            .iced_workspace(state.workspace.id)
+            .is_some_and(crate::remote_workspaces::detaches);
         let pane = &state.panes[&pane_id];
         // Iced's running-task prompt (`TaskTabClose` → Stop and close / Keep open).
         if !confirmed
@@ -134,7 +140,7 @@ impl crate::Shell {
         if !can_close(
             pane.read(cx).session.as_ref().unwrap(),
             requested,
-            state.sessions.len() <= 1,
+            state.sessions.len() <= 1 && !detach,
         ) {
             // Dock removal precedes the close decision; keep a protected last tab visible.
             let workspace = state.workspace.id;
@@ -410,6 +416,14 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if let Some(saved) = self
+            .active_workspace(cx)
+            .and_then(|id| self.owner.read(cx).iced_workspace(id))
+            && crate::remote_workspaces::name(saved).is_some()
+        {
+            self.new_claude_chat(None, window, cx);
+            return;
+        }
         self.open_picker(None, window, cx)
     }
     /// The session picker, over a task when `task` is set (Iced `TaskChildAdd`).

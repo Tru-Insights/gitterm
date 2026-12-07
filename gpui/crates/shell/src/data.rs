@@ -425,11 +425,12 @@ impl ShellData for LocalData {
     ) -> Option<gitterm_core::workspace_config::WorkspaceTabConfig> {
         let owner = self.0.read(cx);
         let saved = owner.iced_workspace(workspace)?;
-        if saved.is_legacy_remote()
+        if (saved.is_legacy_remote()
             || matches!(
                 saved.location,
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-            )
+            ))
+            && !crate::remote_workspaces::detaches(saved)
         {
             return None;
         }
@@ -591,6 +592,110 @@ fn task_in_workspace(
     }
 }
 impl IcedWorkData {
+    /// Mirrored Work reads only host RPCs. The laptop's task store never participates.
+    pub(crate) fn read_remote(
+        id: u64,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        source: &crate::remote_client::source::RemoteSource,
+    ) -> anyhow::Result<Self> {
+        use gitterm_core::work::{state::*, summary::*};
+        use std::{
+            collections::{HashMap, HashSet},
+            path::PathBuf,
+            time::SystemTime,
+        };
+        let mut branches = vec![];
+        for dir in &saved.repos {
+            let mut repo = source.clone();
+            repo.spec.root = dir.clone();
+            let status = repo.status(id as usize);
+            let counts = StatusCounts {
+                head: Some(status.branch_name.clone()),
+                staged: status.staged.len(),
+                unstaged: status.unstaged.len(),
+                untracked: status.untracked.len(),
+                files: status.staged.len() + status.unstaged.len() + status.untracked.len(),
+                ..Default::default()
+            };
+            branches.push(BranchStatus {
+                owned: OwnedBranch {
+                    repo: dir.into(),
+                    checkout: dir.into(),
+                    branch: Some(status.branch_name),
+                    is_main: true,
+                    ownership: Ownership::WorkedIn,
+                    owner: "host workspace".into(),
+                    last: None,
+                    edits: 0,
+                    task: None,
+                    gone: false,
+                },
+                base: None,
+                status: status.error.is_none().then_some(counts),
+                vs_base: None,
+                error: status.error,
+                stamp: GitdirStamp::default(),
+                checked_at: SystemTime::now(),
+            });
+        }
+        let source = Source::Folder(saved.dir.clone().into());
+        let focus = Focus::default();
+        let summary = SummaryPlan {
+            source: source.clone(),
+            tasks: vec![],
+            focus: focus.clone(),
+            now: SystemTime::now(),
+        }
+        .build(&[]);
+        Ok(Self {
+            facts: crate::work_sidebar::WorkspaceFacts {
+                id,
+                name: saved.name.clone(),
+                dir: saved.dir.clone().into(),
+                home: saved.home_dir().into(),
+                local: false,
+                repos: saved
+                    .repos
+                    .iter()
+                    .map(|dir| crate::work_sidebar::RepoFacts {
+                        dir: dir.into(),
+                        local: false,
+                        run_command: None,
+                    })
+                    .collect(),
+                removed: vec![],
+                auto_added: vec![],
+                open_chats: saved
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.chat_session_id.clone())
+                    .collect(),
+                owned_chats: vec![],
+                chat_owners: HashMap::new(),
+                running_by_repo: HashMap::new(),
+                selected_checkout: None,
+            },
+            tasks: vec![],
+            workers: vec![],
+            running_task_ids: HashSet::new(),
+            repo_recency: Vec::<(PathBuf, SystemTime)>::new(),
+            pull_requests: vec![],
+            indexed_chats: vec![],
+            issues: Default::default(),
+            collapsed_issue_groups: saved.collapsed_issue_groups.clone(),
+            inputs: Inputs {
+                workspace: id,
+                source,
+                tasks: vec![],
+                focus,
+                documents: None,
+            },
+            summary,
+            branches,
+            documents: Default::default(),
+            errors: vec!["Host worker summaries are not available yet".into()],
+        })
+    }
     pub fn read(
         config: &std::path::Path,
         tasks: &TaskSource,

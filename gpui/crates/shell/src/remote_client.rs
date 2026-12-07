@@ -27,6 +27,12 @@ pub type RunningChatList = Vec<(String, String)>;
 /// Blocking calls, run on the background executor. Errors are user-facing.
 pub trait RemoteClient: Send + Sync {
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String>;
+    fn list_workspaces(
+        &self,
+        _remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
+        Err("Host workspace listing unavailable".into())
+    }
     fn source_list(
         &self,
         _source: &source::Spec,
@@ -354,6 +360,13 @@ impl RemoteClient for AgentClient {
                 }
             })
             .collect())
+    }
+    fn list_workspaces(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async { backend.list_workspaces().await.map_err(|e| e.to_string()) })?
     }
     fn overview_running_chats(
         &self,

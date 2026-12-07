@@ -123,6 +123,20 @@ impl LiveTab {
             workspace.location == self.location,
             "Live chat workspace machine changed before saving"
         );
+        // A delayed identity/history save must not resurrect a detached tab.
+        if crate::remote_workspaces::is_suppressed(workspace, &self.tab) {
+            return Ok(());
+        }
+        // A delayed provider confirmation cannot restore a handle retired by
+        // an authoritative host observation.
+        if self.tab.extra.contains_key(crate::local_agent::CHAT_ID)
+            && workspace.tabs.iter().any(|tab| {
+                tab.session_uid == self.tab.session_uid
+                    && tab.extra.get("agent_chat_ended").and_then(|v| v.as_bool()) == Some(true)
+            })
+        {
+            return Ok(());
+        }
         let tabs = &mut workspace.tabs;
         let uid = self
             .tab
@@ -259,7 +273,7 @@ impl ChatPane {
             .0
             .clone();
         self.persisted_id = tab.tab.chat_session_id.clone();
-        let (reply, saved) = tokio::sync::oneshot::channel();
+        let (reply, saved) = std::sync::mpsc::channel();
         self.shutdown
             .sender
             .send(ShutdownCommand::Persist(tab.submit(&store), reply))
@@ -273,9 +287,20 @@ impl ChatPane {
             });
         }
         cx.spawn(async move |pane, cx| {
-            let result = saved
-                .await
-                .unwrap_or_else(|_| Err("Live chat persistence queue stopped".into()));
+            // A Tokio oneshot would carry this foreground task's waker to the
+            // shutdown thread. Keep receipt delivery independent of GPUI handles.
+            let mut poll = crate::task_host::IngressPoll::default();
+            let result = loop {
+                match saved.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err("Live chat persistence queue stopped".into());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(poll.empty_poll(false)).await
+                    }
+                }
+            };
             if let Err(error) = result {
                 let _ = pane.update(cx, |pane, cx| {
                     pane.persisted_id = None;
@@ -465,6 +490,15 @@ impl ChatPane {
         } else {
             pane.controller.seed_launch(&settings);
         }
+        if pane.live_tab.as_ref().is_some_and(|t| {
+            t.tab
+                .extra
+                .get("agent_chat_ended")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        }) {
+            pane.show_notice("Chat ended on the host".into(), cx);
+        }
         Ok(pane)
     }
     pub(super) fn history_delegations(&self, cx: &gpui::App) -> Vec<(String, String)> {
@@ -513,7 +547,7 @@ impl ChatPane {
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         let Some((projects, config)) = self.deferred_history.take() else {
-            if self.is_agent_local()
+            if self.remote.is_some()
                 && self.agent_chat_id().is_some()
                 && self.controller.runtime.is_none()
             {
@@ -1080,12 +1114,22 @@ mod tests {
         }]});
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         cx.update(|_, cx| install_store(services.state_root(), cx));
+        let (release, gate) = std::sync::mpsc::channel();
         pane.update(cx, |pane, cx| {
             assert!(pane.persisted_id.is_none());
+            pane.shutdown
+                .sender
+                .send(ShutdownCommand::Wait(gate))
+                .unwrap();
             let id = pane.saved.session_id.clone().unwrap();
             pane.confirm_provider_id(&id, cx).unwrap();
-            pane.shutdown.drain().unwrap();
         });
+        // Poll the foreground receipt before the shutdown thread completes it.
+        // A oneshot would retain that task's GPUI waker on the worker thread.
+        cx.run_until_parked();
+        release.send(()).unwrap();
+        pane.update(cx, |pane, _| pane.shutdown.drain().unwrap());
+        cx.run_until_parked();
         let persisted: gitterm_core::workspace_config::WorkspacesFile =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(

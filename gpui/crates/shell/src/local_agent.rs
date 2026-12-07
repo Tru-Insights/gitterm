@@ -178,6 +178,8 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     Ok(crate::chat::remote::Binding {
         agent_local: true,
+        tools_workspace: None,
+        detach_on_close: false,
         agent: agent_under(&home)?,
         client: Arc::new(crate::remote_client::AgentClient),
         running_chats: Default::default(),
@@ -306,6 +308,8 @@ mod link_boundary_tests {
         let mut workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"work", "dir":"/fixture", "abbrev":"W", "color":"blue", "tabs":[]})).unwrap();
         let binding = crate::chat::remote::Binding {
             agent_local: true,
+            tools_workspace: None,
+            detach_on_close: false,
             agent: agent_under(home.path()).unwrap(),
             client: Arc::new(crate::remote_client::Offline),
             running_chats: Default::default(),
