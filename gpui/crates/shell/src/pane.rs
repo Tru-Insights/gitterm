@@ -466,11 +466,28 @@ impl Pane {
     }
     /// Whole-session teardown, distinct from core's terminal StopTurn no-op.
     pub(crate) fn stop_target(&mut self, target: &gitterm_core::session::Target, cx: &mut App) {
+        self.teardown_target(target, false, cx);
+    }
+    pub(crate) fn detach_target(&mut self, target: &gitterm_core::session::Target, cx: &mut App) {
+        self.teardown_target(target, true, cx);
+    }
+    fn teardown_target(
+        &mut self,
+        target: &gitterm_core::session::Target,
+        detach: bool,
+        cx: &mut App,
+    ) {
         if self.session.as_ref() != Some(target) {
             return;
         }
         if let PaneContent::PreviewChat(view) = &self.content {
-            view.update(cx, |view, cx| view.close(cx));
+            view.update(cx, |view, cx| {
+                if detach {
+                    view.detach_for_move(cx);
+                } else {
+                    view.close(cx);
+                }
+            });
         }
         self.close_terminal(cx);
         self.session = None;

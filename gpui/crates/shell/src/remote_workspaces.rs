@@ -46,6 +46,44 @@ fn remote_id(workspace: &WorkspaceConfig) -> Option<&str> {
         _ => None,
     }
 }
+struct ChatMove {
+    source: gitterm_core::workspace_config::WorkspaceTarget,
+    tab: WorkspaceTabConfig,
+    target: gitterm_core::session::Target,
+}
+fn browse_root(workspace: &WorkspaceConfig) -> bool {
+    name(workspace).is_none()
+        && (matches!(&workspace.location, Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) if root == "/")
+            || workspace
+                .remote_session
+                .as_ref()
+                .is_some_and(|r| r.remote_dir == "/"))
+}
+fn detach_root_chat(
+    file: &mut WorkspacesFile,
+    moving: &ChatMove,
+    remote: &str,
+) -> Result<usize, String> {
+    let index = moving.source.index(file)?;
+    let w = &mut file.workspaces[index];
+    if !browse_root(w) || remote_id(w) != Some(remote) {
+        return Err("Chat is no longer in the generic remote workspace".into());
+    }
+    let expected = serde_json::to_value(&moving.tab).map_err(|e| e.to_string())?;
+    let at = w
+        .tabs
+        .iter()
+        .position(|tab| serde_json::to_value(tab).ok().as_ref() == Some(&expected))
+        .ok_or("The open chat tab changed; try Open Chat again")?;
+    w.tabs.remove(at);
+    w.active_tab = match w.active_tab {
+        _ if w.tabs.is_empty() => None,
+        Some(active) if active > at => Some(active - 1),
+        Some(active) => Some(active.min(w.tabs.len() - 1)),
+        None => None,
+    };
+    Ok(index)
+}
 fn unique<'a>(catalog: &'a [AgentWorkspace], name: &str) -> Result<&'a AgentWorkspace, String> {
     let mut matches = catalog.iter().filter(|w| w.name == name);
     let first = matches
@@ -557,6 +595,7 @@ impl Shell {
                                 s.remote.mirrors.catalogs.insert(remote.id, Err(error));
                             }
                         }
+                        s.refresh_find(window, cx);
                         cx.notify();
                     });
             })
@@ -573,22 +612,7 @@ impl Shell {
         {
             return None;
         }
-        if name(w).is_some() {
-            return None;
-        }
-        match &w.location {
-            Some(WorkspaceLocationConfig::RemoteAgent {
-                remote_id, root, ..
-            }) if root == "/" => Some(remote_id.clone()),
-            _ if w
-                .remote_session
-                .as_ref()
-                .is_some_and(|r| r.remote_dir == "/") =>
-            {
-                crate::workspace_config::workspace_remote_id(w)
-            }
-            _ => None,
-        }
+        browse_root(w).then_some(id)
     }
     pub(crate) fn mirror_home(&self, id: &str, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut view = div()
@@ -638,7 +662,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_workspace_chat(id, Some(name.to_owned()), None, window, cx);
+        self.open_remote_workspace_chat(id, Some(name.to_owned()), None, None, window, cx);
     }
     /// Find uses a fresh complete list, never an observation retained after a failed poll.
     pub(crate) fn open_find_remote_chat(
@@ -648,13 +672,63 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_workspace_chat(id, None, Some(entry), window, cx);
+        self.open_remote_workspace_chat(id, None, Some(entry), None, window, cx);
+    }
+    pub(crate) fn move_find_remote_chat(
+        &mut self,
+        id: &str,
+        entry: gitterm_core::chats::ChatIndexEntry,
+        source: (WorkspaceId, crate::SessionId),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moving = (|| {
+            let saved = self.owner.read(cx).iced_workspace(source.0)?;
+            let pane = self
+                .workspace(source.0)
+                .panes
+                .get(&crate::session_pane_id(source.1))?
+                .read(cx);
+            if !matches!(pane.content, crate::pane::PaneContent::PreviewChat(_)) {
+                return None;
+            }
+            let target = pane.session.clone()?;
+            let tab = saved
+                .tabs
+                .iter()
+                .find(|tab| tab.session_uid.as_deref() == Some(&target.session_uid))
+                .cloned()
+                .or_else(|| pane.imported_tab.clone())
+                .or_else(|| {
+                    self.owner
+                        .read(cx)
+                        .iced_sessions(saved)
+                        .iter()
+                        .position(|s| s.id == source.1)
+                        .and_then(|index| saved.tabs.get(index))
+                        .cloned()
+                })?;
+            Some(ChatMove {
+                source: gitterm_core::workspace_config::WorkspaceTarget::of(saved),
+                tab,
+                target,
+            })
+        })();
+        let Some(moving) = moving else {
+            self.owner.update(cx, |o, cx| {
+                o.error = Some("Open Chat: source tab is no longer available".into());
+                cx.notify();
+            });
+            return;
+        };
+        self.open_remote_workspace_chat(id, None, Some(entry), Some(moving), window, cx);
     }
     fn open_remote_workspace_chat(
         &mut self,
         id: &str,
         name: Option<String>,
         entry: Option<gitterm_core::chats::ChatIndexEntry>,
+        moving: Option<ChatMove>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -667,6 +741,7 @@ impl Shell {
         let Some(store) = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone()) else {
             return;
         };
+        let moved_target = moving.as_ref().map(|m| m.target.clone());
         let client = self.remote.client.clone();
         let sheet_open = name
             .is_some()
@@ -704,6 +779,9 @@ impl Shell {
                 .as_ref()
                 .map(|n| unique(&catalog, n).cloned())
                 .transpose()?;
+            if moving.is_some() && host.is_none() {
+                return Err("Chat no longer belongs to a listed host workspace".into());
+            }
             let activate = running.as_ref().map(|c| key(c).to_string());
             let update = store
                 .transact_workspaces(move |file| {
@@ -713,6 +791,10 @@ impl Shell {
                         let e = entry.as_ref().ok_or("Chat metadata is missing")?;
                         fallback_workspace(file, &remote, e)?
                     };
+                    let detached = moving
+                        .as_ref()
+                        .map(|moving| detach_root_chat(file, moving, &remote.id))
+                        .transpose()?;
                     let w = &mut file.workspaces[index];
                     let mut matching: Vec<_> = if let Some(n) = crate::remote_workspaces::name(w) {
                         chats.iter().filter(|c| c.workspace == n).cloned().collect()
@@ -768,7 +850,11 @@ impl Shell {
                             .iter()
                             .position(|t| t.session_uid.as_ref() == Some(uid));
                     }
-                    Ok((saved(file, index), selected))
+                    Ok((
+                        saved(file, index),
+                        selected,
+                        detached.map(|i| saved(file, i)),
+                    ))
                 })
                 .wait()?;
             Ok::<_, String>(update)
@@ -789,7 +875,15 @@ impl Shell {
                             cx.notify();
                         });
                     }
-                    Ok((update, active)) => {
+                    Ok((update, active, detached)) => {
+                        if let Some(detached) = detached {
+                            s.owner.update(cx, |o, cx| {
+                                o.publish_workspace(detached, false, cx);
+                            });
+                            if let Some(target) = &moved_target {
+                                s.detach_moved_chat(target, window, cx);
+                            }
+                        }
                         if let Some(id) = s
                             .owner
                             .update(cx, |o, cx| o.publish_workspace(update, false, cx))
@@ -1338,6 +1432,308 @@ mod tests {
             assert!(std::time::Instant::now() < end, "mirror UI did not settle");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    struct FindMoveCase {
+        root: &'static str,
+        source_mirror: bool,
+        existing_mirror: bool,
+        chat_workspace: &'static str,
+        listed: bool,
+        fresh_listed: bool,
+    }
+    impl Default for FindMoveCase {
+        fn default() -> Self {
+            Self {
+                root: "/",
+                source_mirror: false,
+                existing_mirror: false,
+                chat_workspace: "Garden",
+                listed: true,
+                fresh_listed: true,
+            }
+        }
+    }
+    fn find_move_case(cx: &mut gpui::TestAppContext, case: FindMoveCase) {
+        use crate::find_sidebar::{
+            FindOutcome, ResumeMode,
+            tests::{install_running_remote_chat, shell_preview_actions},
+        };
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let tab = crate::chat::resume::tab(
+            Path::new("/host/repo"),
+            "legacy-root-tab".into(),
+            Some(conversation.clone()),
+        );
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+            file["remote_agents"] = serde_json::json!([remote()]);
+            let mut source = serde_json::json!({
+                "name":"Orchard:remote", "abbrev":"OR", "dir":case.root, "color":"blue",
+                "location":{"kind":"remote_agent", "remote_id":"mini", "workspace_id":case.root, "root":case.root},
+                "tabs":[tab], "active_tab":0
+            });
+            if case.source_mirror {
+                source["name"] = "Garden · Mac Mini".into();
+                source[MIRROR] = "Garden".into();
+            }
+            file["workspaces"] = serde_json::json!([source]);
+            if case.existing_mirror {
+                let mut mirrors = WorkspacesFile::default();
+                open_mirror(&mut mirrors, &remote(), &host()).unwrap();
+                file["workspaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::to_value(&mirrors.workspaces[0]).unwrap());
+            }
+        });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        let fake = std::sync::Arc::new(Fake {
+            catalog: Some(if case.fresh_listed {
+                vec![host()]
+            } else {
+                vec![]
+            }),
+            ..Default::default()
+        });
+        let mut running = chat();
+        running.claude_session_id = conversation;
+        running.workspace = case.chat_workspace.into();
+        *fake.observations.lock().unwrap() = Some(vec![running.clone()]);
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(store.clone()));
+            crate::chat::policy::install_live(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &state,
+                    "find-move-fixture",
+                )
+                .unwrap()
+                .for_gpui_live(),
+                cx,
+            )
+            .unwrap();
+        });
+        let id = shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote.connections.insert(
+                "mini".into(),
+                crate::remote_shell::Connection::Connected {
+                    capabilities: vec![
+                        "workspaces".into(),
+                        "claude_chat".into(),
+                        "remote_tools_start".into(),
+                    ],
+                },
+            );
+            s.remote.mirrors.catalogs.insert(
+                "mini".into(),
+                Ok(if case.listed { vec![host()] } else { vec![] }),
+            );
+            // The fixture starts in Preview. Restore the legacy tab under Live with the fake port.
+            for pane in s.workspace(WorkspaceId(1)).panes.values() {
+                pane.update(cx, |pane, _| {
+                    pane.content = crate::pane::PaneContent::Error("Restoring fixture chat".into());
+                    pane.session = None;
+                });
+            }
+            s.restore_live_workspace_sessions(WorkspaceId(1), window, cx);
+            for pane in s.workspace(WorkspaceId(1)).panes.values() {
+                let view = match &pane.read(cx).content {
+                    crate::pane::PaneContent::PreviewChat(view) => Some(view.clone()),
+                    _ => None,
+                };
+                if let Some(view) = view {
+                    view.update(cx, |view, cx| view.load_saved_history(cx));
+                }
+            }
+            install_running_remote_chat(s, "mini", running)
+        });
+        settle(cx, |cx| {
+            !fake.stops.lock().unwrap().is_empty()
+                && shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+        });
+        let eligible = case.root == "/"
+            && !case.source_mirror
+            && !case.chat_workspace.is_empty()
+            && case.listed;
+        let action = shell.read_with(cx, |s, cx| {
+            let (actions, note) = shell_preview_actions(s, &id, cx);
+            assert_eq!(actions.len(), 1);
+            if eligible {
+                assert_eq!(actions[0].0, "Open Chat");
+                assert!(note.contains("Orchard:remote"), "{note}");
+                assert!(note.contains("moves to Garden · Mac Mini"), "{note}");
+                assert_eq!(
+                    actions[0].1,
+                    FindOutcome::Resume {
+                        id: id.clone(),
+                        mode: ResumeMode::Chat
+                    }
+                );
+            } else {
+                assert_eq!(actions[0].0, "Go to Session");
+                assert_eq!(actions[0].1, FindOutcome::Open { id: id.clone() });
+            }
+            actions[0].1.clone()
+        });
+        shell.update_in(cx, |s, window, cx| {
+            let owner = s.find_owner(cx);
+            s.find_outcome(&owner, &action, window, cx);
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+        });
+        store.drain().wait().unwrap();
+        let disk: WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
+        if eligible && case.fresh_listed {
+            assert!(disk.workspaces[0].tabs.is_empty());
+            let mirror = disk
+                .workspaces
+                .iter()
+                .find(|w| name(w) == Some("Garden"))
+                .unwrap();
+            assert_eq!(mirror.tabs.len(), 1);
+            assert_eq!(
+                mirror.tabs[0].chat_session_id.as_deref(),
+                Some(id.id.as_str())
+            );
+            assert_eq!(mirror.active_tab, Some(0));
+            shell.read_with(cx, |s, cx| {
+                assert!(
+                    s.owner.read(cx).error.is_none(),
+                    "{:?}",
+                    s.owner.read(cx).error
+                );
+                assert!(s.workspace(WorkspaceId(1)).sessions.is_empty());
+                assert!(
+                    s.owner
+                        .read(cx)
+                        .iced_workspace(WorkspaceId(1))
+                        .unwrap()
+                        .tabs
+                        .is_empty()
+                );
+                let selected = s.active_workspace(cx).unwrap();
+                assert_ne!(selected, WorkspaceId(1));
+                assert!(s.workspace(selected).on_bar());
+                assert_eq!(s.workspace(selected).sessions.len(), 1);
+                let session = s.workspace(selected).active_session.unwrap();
+                assert_eq!(
+                    s.find_conversation(
+                        s.workspace(selected),
+                        &s.workspace(selected).sessions[0],
+                        cx
+                    ),
+                    Some(id.clone())
+                );
+                assert_eq!(session, s.workspace(selected).sessions[0].id);
+                assert_eq!(shell_preview_actions(s, &id, cx).0[0].0, "Go to Session");
+            });
+        } else {
+            assert_eq!(disk.workspaces[0].tabs.len(), 1);
+            assert_eq!(disk.workspaces.len(), 1 + usize::from(case.existing_mirror));
+            shell.read_with(cx, |s, cx| {
+                assert_eq!(s.active_workspace(cx), Some(WorkspaceId(1)));
+                assert_eq!(s.workspace(WorkspaceId(1)).sessions.len(), 1);
+                if eligible {
+                    assert!(s.owner.read(cx).error.as_ref().unwrap().contains("missing"));
+                }
+            });
+        }
+        let shutdown = shell.read_with(cx, |s, cx| s.owner.read(cx).chat_shutdown.clone());
+        shutdown.drain().unwrap();
+        let mut ports = fake.stops.lock().unwrap();
+        if eligible && case.fresh_listed {
+            // Selection can attach before saved history finishes and reattaches the same tab.
+            assert!(
+                ports.len() >= 2,
+                "the mirror must attach to the running chat"
+            );
+        } else {
+            assert_eq!(ports.len(), 1);
+        }
+        for port in ports.iter_mut() {
+            assert!(
+                port.try_recv().is_err(),
+                "moving or focusing must never send a command to the host chat"
+            );
+        }
+        if eligible && case.fresh_listed {
+            assert!(
+                matches!(
+                    ports[0].try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                ),
+                "the old chat port must be detached"
+            );
+        }
+    }
+    #[gpui::test]
+    fn find_moves_root_chat_to_new_mirror(cx: &mut gpui::TestAppContext) {
+        find_move_case(cx, FindMoveCase::default());
+    }
+    #[gpui::test]
+    fn find_moves_root_chat_to_existing_mirror(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                existing_mirror: true,
+                ..Default::default()
+            },
+        );
+    }
+    #[gpui::test]
+    fn find_keeps_mirror_chat_in_its_session(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                root: "/host/work",
+                source_mirror: true,
+                ..Default::default()
+            },
+        );
+    }
+    #[gpui::test]
+    fn find_keeps_non_root_chat_in_its_session(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                root: "/host/repo",
+                ..Default::default()
+            },
+        );
+    }
+    #[gpui::test]
+    fn find_keeps_chat_without_host_workspace_in_its_session(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                chat_workspace: "",
+                ..Default::default()
+            },
+        );
+    }
+    #[gpui::test]
+    fn find_keeps_unlisted_host_chat_in_its_session(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                listed: false,
+                fresh_listed: false,
+                ..Default::default()
+            },
+        );
+    }
+    #[gpui::test]
+    fn find_move_revalidates_host_before_detaching(cx: &mut gpui::TestAppContext) {
+        find_move_case(
+            cx,
+            FindMoveCase {
+                fresh_listed: false,
+                ..Default::default()
+            },
+        );
     }
     #[gpui::test]
     fn workspace_sheet_remote_groups_open_search_offline_browse_and_menu(
