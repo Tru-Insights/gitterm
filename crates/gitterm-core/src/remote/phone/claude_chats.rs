@@ -557,6 +557,10 @@ impl Chat {
         &self.chat_id
     }
 
+    pub fn workspace(&self) -> &str {
+        &self.metadata.workspace
+    }
+
     pub fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
         self.process.set_launch_allowed(allowed, without_tools);
     }

@@ -1,6 +1,6 @@
 //! Workspace-owned Claude phone discovery for the headless agent.
 use super::{
-    claude_chats::{ChatAttachment, ChatInfo, ClaudeChatRegistry},
+    claude_chats::{Chat, ChatAttachment, ChatInfo, ClaudeChatRegistry},
     phone_http, PhoneHost,
 };
 use crate::{chats::ChatIndexEntry, workspace_config::WorkspaceConfig};
@@ -48,7 +48,6 @@ struct Catalog {
     ordered: Vec<Value>,
     by_session: HashMap<String, Value>,
     by_chat: HashMap<String, Value>,
-    index: Vec<ChatIndexEntry>,
 }
 
 impl AgentPhoneHost {
@@ -114,20 +113,22 @@ impl AgentPhoneHost {
                 true
             })
             .collect();
-        let index = crate::find::build_local_index(&self.transcript_home)
-            .into_iter()
-            .filter(|entry| {
-                entry.backend == crate::chats::ChatBackend::Claude
-                    && by_session.contains_key(&entry.id)
-            })
-            .collect();
         Ok(Catalog {
             running,
             ordered,
             by_session,
             by_chat,
-            index,
         })
+    }
+
+    fn index(&self, catalog: &Catalog) -> Vec<ChatIndexEntry> {
+        crate::find::build_local_index(&self.transcript_home)
+            .into_iter()
+            .filter(|entry| {
+                entry.backend == crate::chats::ChatBackend::Claude
+                    && catalog.by_session.contains_key(&entry.id)
+            })
+            .collect()
     }
 }
 
@@ -138,8 +139,9 @@ impl PhoneHost for AgentPhoneHost {
 
     fn listing(&self) -> Result<Value, String> {
         let catalog = self.catalog()?;
+        let index = self.index(&catalog);
         let (mut running, mut recent) =
-            phone_http::chats_listing_from_index(catalog.running, &catalog.index);
+            phone_http::chats_listing_from_index(catalog.running, &index);
         for row in &mut running {
             row["workspace"] =
                 catalog.by_chat[row["chat_id"].as_str().ok_or("missing chat id")?].clone();
@@ -167,6 +169,7 @@ impl PhoneHost for AgentPhoneHost {
 
     fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
         let catalog = self.catalog()?;
+        let index = self.index(&catalog);
         let runtime = catalog
             .running
             .iter()
@@ -176,8 +179,7 @@ impl PhoneHost for AgentPhoneHost {
             .unwrap_or(id);
         // Match the app's bounded recent authority, while keeping running
         // sessions readable even when they are older than the recent window.
-        let entry = catalog
-            .index
+        let entry = index
             .iter()
             .take(if runtime.is_some() {
                 usize::MAX
@@ -192,7 +194,18 @@ impl PhoneHost for AgentPhoneHost {
     }
 
     fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
-        self.chats.attach(id, after)
+        let chat = self.chats.get(id)?;
+        if !self.chat_available(&chat) {
+            return None;
+        }
+        chat.attach(after, true)
+    }
+
+    fn chat_available(&self, chat: &Chat) -> bool {
+        // Retained attachments must still deliver a listed chat's final exit
+        // event after the registry has removed it from the running list.
+        self.catalog()
+            .is_ok_and(|catalog| catalog.ordered.iter().any(|w| w["id"] == chat.workspace()))
     }
 }
 
@@ -292,13 +305,15 @@ mod tests {
             std::fs::read(root.path().join("workspaces.json")).unwrap(),
             bytes
         );
-        std::fs::write(root.path().join("workspaces.json"), b"malformed").unwrap();
-        assert!(host.listing().is_err());
-        assert!(host.history("saved").is_err());
         // The command path still targets the registry, rather than a composer.
         assert!(host
             .command(registry.get("running").unwrap(), HarnessCommand::Interrupt)
             .await
             .is_ok());
+        std::fs::write(root.path().join("workspaces.json"), b"malformed").unwrap();
+        assert!(host.listing().is_err());
+        assert!(host.history("saved").is_err());
+        assert!(!host.chat_available(&registry.get("running").unwrap()));
+        assert!(host.attach("running", None).is_none());
     }
 }

@@ -27,8 +27,16 @@ pub trait PhoneHost: Send + Sync {
     }
     fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
     fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
+    /// Recheck host admission for retained attachments before commands or events.
+    /// Hosts without a mutable workspace boundary keep their existing behavior.
+    fn chat_available(&self, _chat: &Chat) -> bool {
+        true
+    }
     /// Complete admission through the host's authoritative command/permission path.
     fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
+        if !self.chat_available(&chat) {
+            return Box::pin(async { Err("chat is not running".into()) });
+        }
         let request = chat.phone_request_instance(&command);
         Box::pin(async move { chat.send_phone(command, request) })
     }
