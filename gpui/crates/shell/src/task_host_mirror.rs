@@ -455,6 +455,61 @@ impl TaskHostOwner {
         cx.notify();
         Ok(())
     }
+    pub(crate) fn mirrors_tasks(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    pub(crate) fn mirror_worker(&self, session: &str) -> Option<TaskWorkerRow> {
+        self.mirror
+            .as_ref()?
+            .workers
+            .iter()
+            .find(|worker| worker.task_session_id == session)
+            .cloned()
+    }
+
+    /// The PTY here owns only the bridge. It must never enter `launched`,
+    /// whose close/exit/quit paths manage locally owned workers.
+    pub(super) fn open_mirror_worker_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        let worker = tab
+            .task_session_id
+            .as_deref()
+            .and_then(|session| self.mirror_worker(session))
+            .filter(|worker| Some(&worker.task_id) == tab.task_id.as_ref())
+            .ok_or("Agent worker session is unavailable")?;
+        if worker.agent_session_id.is_empty() {
+            return Err("Agent worker has no attachable terminal".into());
+        }
+        let config = self.agent.config()?;
+        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+        let exe =
+            std::env::current_exe().map_err(|error| format!("Locate desktop binary: {error}"))?;
+        let binary = crate::local_agent::attach_binary(&exe, &home);
+        let command = gitterm_core::remote::launch::remote_session_attach_command(
+            &binary.to_string_lossy(),
+            config,
+            &worker.agent_session_id,
+        );
+        let cwd = PathBuf::from(&tab.dir);
+        let mut bridge = tab.clone();
+        bridge.startup_command = Some(command);
+        let mut launched = self.open_remote_terminal(&worker.workspace, &bridge, cwd, cx)?;
+        launched.target.task_id = tab.task_id.clone();
+        launched.target.task_session_id = tab.task_session_id.clone();
+        launched.worker_attach = true;
+        launched.title = self
+            .host
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(&worker.task_id))
+            .map_or_else(|| "Worker".into(), |task| task.title.clone());
+        Ok(launched)
+    }
+
     pub(super) fn clear_worker_snapshot(&mut self) {
         if let Some(mirror) = &mut self.mirror {
             mirror.workers.clear();

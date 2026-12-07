@@ -1526,6 +1526,66 @@ impl Shell {
         self.persist_remote_tabs(self.active(cx).workspace.id, cx);
     }
 
+    /// Both the roster and task-session rows open the same normal terminal tab.
+    pub(crate) fn attach_worker_session(
+        &mut self,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let Some(host) = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|host| host.0.clone())
+        else {
+            return Ok(false);
+        };
+        if !host.read(cx).mirrors_tasks() {
+            return Ok(false);
+        }
+        if self.owner.read(cx).workspace_save_pending || !self.local {
+            return Err("Worker terminal cannot open while the workspace is unavailable".into());
+        }
+        let worker = host
+            .read(cx)
+            .mirror_worker(session)
+            .ok_or("Agent worker session is unavailable")?;
+        let workspace = self
+            .workspaces
+            .iter()
+            .find(|state| state.on_bar() && state.workspace.name == worker.workspace)
+            .map(|state| state.workspace.id)
+            .ok_or("Agent worker workspace is not open")?;
+        let cwd = host
+            .read(cx)
+            .host()
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(&worker.task_id))
+            .and_then(|task| task.worktree.path.clone())
+            .or_else(|| self.data.terminal_cwd(workspace, cx))
+            .ok_or("Agent worker directory is unavailable")?;
+        let tab = gitterm_core::workspace_config::WorkspaceTabConfig {
+            dir: cwd.to_string_lossy().into_owned(),
+            task_id: Some(worker.task_id),
+            task_session_id: Some(worker.task_session_id),
+            startup_command: None,
+            repo_dir: None,
+            tab_kind: None,
+            agent_config: None,
+            chat_session_id: None,
+            worker_shutdown_refused: false,
+            session_uid: None,
+            extra: Default::default(),
+        };
+        let launched = host.update(cx, |host, cx| {
+            host.open_live_terminal(&worker.workspace, &tab, false, cx)
+        })?;
+        self.adopt_task_terminal_in(workspace, &host, &launched, window, cx)
+            .ok_or("Agent worker terminal could not be adopted")?;
+        self.select_workspace_id(workspace, window, cx);
+        Ok(true)
+    }
+
     fn open_remote_attach_terminal(
         &mut self,
         workspace: crate::WorkspaceId,

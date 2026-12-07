@@ -695,3 +695,194 @@ fn tru150_s6_rejected_reconnect_rechecks_task_lock(cx: &mut TestAppContext) {
         drop(task_lock);
     }
 }
+
+#[gpui::test]
+fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
+    if child("tru150_s7_worker_rows_attach_detach_and_reopen") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, git) = fixture();
+    let delegation = worker_delegation("row", "worker", "child");
+    fixture.write_iced(
+        vec![task_at("worker", TaskLifecycle::Running, &git.worktree)],
+        vec![delegation.clone()],
+    );
+    let before = std::fs::read(fixture.source()).unwrap();
+    // child() replaced HOME before GPUI/services initialized.
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let binary = home.join(".local/bin/gitterm-v6-agent");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    let trace = tempfile::tempdir().unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+cd {}
+echo run >> runs
+n=$(wc -l < runs | tr -d ' ')
+echo $$ > "pid-$n"
+printf '%s\n' "$@" > "args-$n"
+printf 'bridge output\n'
+printf '%s\n' "$@"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "input-$n"
+    printf 'worker received: %s\n' "$line"
+done
+"#,
+        gitterm_core::workers::shell_word(trace.path().to_str().unwrap())
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+    let (shell, vcx) = caller_shell(&fixture, &owner, cx);
+    let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
+    peer.workers
+        .send(Ok(MirrorSnapshot {
+            revision: 1,
+            workers: vec![MirrorWorker {
+                task_id: "worker".into(),
+                task_session_id: "child".into(),
+                workspace,
+                live: true,
+                needs_input: false,
+                agent_session_id: "worker pty's id".into(),
+            }],
+        }))
+        .unwrap();
+    mirror_wait(vcx, |cx| {
+        owner.read_with(cx, |owner, _| owner.mirror_worker("child").is_some())
+    });
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.roster_facts = Some(crate::data::RosterFacts {
+            workers: vec![delegation.clone()],
+            ..Default::default()
+        });
+        assert_eq!(shell.open_worker_tab("row", window, cx), None);
+    });
+    let read = |name: &str| std::fs::read_to_string(trace.path().join(name)).ok();
+    mirror_wait(vcx, |_| read("args-1").is_some());
+    let args = read("args-1").unwrap();
+    let config = crate::local_agent::agent_under(&fixture.iced).unwrap();
+    let gitterm_core::remote::config::RemoteAgentAuthConfig::Token { token_ref } = config.auth;
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            "attach",
+            "--endpoint",
+            &config.endpoint,
+            "--token-ref",
+            &token_ref,
+            "--session",
+            "worker pty's id"
+        ]
+    );
+    let attached = |cx: &mut TestAppContext| {
+        shell.read_with(cx, |shell, cx| {
+            shell
+                .workspaces
+                .iter()
+                .flat_map(|state| state.panes.values())
+                .find(|pane| pane.read(cx).worker_attach)
+                .unwrap()
+                .clone()
+        })
+    };
+    let pane = attached(vcx);
+    let target = pane.read_with(vcx, |pane, _| pane.session.clone().unwrap());
+    assert_eq!(target.task_id.as_deref(), Some("worker"));
+    assert_eq!(target.task_session_id.as_deref(), Some("child"));
+    let terminal = pane.read_with(vcx, |pane, _| match &pane.content {
+        crate::pane::PaneContent::Terminal(view) => view.clone(),
+        _ => panic!("worker is not a terminal"),
+    });
+    mirror_wait(vcx, |cx| {
+        terminal.read_with(cx, |view, _| {
+            view.backend()
+                .get_all_text()
+                .unwrap_or_default()
+                .contains("bridge output")
+        })
+    });
+    terminal.read_with(vcx, |view, _| {
+        assert!(view.write_input_bytes(b"hello worker\n"))
+    });
+    mirror_wait(vcx, |_| read("input-1").is_some());
+    assert_eq!(read("input-1").unwrap(), "hello worker\n");
+    mirror_wait(vcx, |cx| {
+        terminal.read_with(cx, |view, _| {
+            view.backend()
+                .get_all_text()
+                .unwrap_or_default()
+                .contains("worker received: hello worker")
+        })
+    });
+    shell.update_in(vcx, |shell, window, cx| {
+        // Refresh the synthetic roster after the shell's background refresh.
+        shell.roster_facts = Some(crate::data::RosterFacts {
+            workers: vec![delegation.clone()],
+            ..Default::default()
+        });
+        // Selecting the same row must not start another bridge.
+        assert_eq!(shell.open_worker_tab("row", window, cx), None);
+        shell.close_target(&target, window, cx);
+    });
+    let pid = read("pid-1").unwrap();
+    mirror_wait(vcx, |_| !super::launch_tests::exists(pid.trim()));
+    assert!(pane.read_with(vcx, |pane, _| pane.session.is_none()));
+    assert!(
+        fake.actions.lock().unwrap().is_empty(),
+        "tab close must only detach"
+    );
+    assert_eq!(
+        owner.read_with(vcx, |owner, cx| owner.worker_tab(
+            "worker",
+            Some("child"),
+            cx
+        )),
+        Some(gitterm_core::delegations::WorkerTab::Working)
+    );
+    // The task-session row shares the roster's opener.
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.focus_task_session("child", window, cx)
+    });
+    mirror_wait(vcx, |_| read("args-2").is_some());
+    assert_eq!(read("args-2").unwrap(), args);
+    let pid2 = read("pid-2").unwrap();
+    let panel = shell.update_in(vcx, |shell, window, cx| shell.ensure_task_panel(window, cx));
+    let inputs = vcx.read(|cx| shell.read(cx).task_inputs(cx));
+    let pane2 = attached(vcx);
+    let target2 = pane2.read_with(vcx, |pane, _| pane.session.clone().unwrap());
+    panel.update(vcx, |panel, cx| {
+        panel.write(crate::task_panel::Write::Stop("worker".into()), &inputs, cx);
+        panel.open_stop_and_close(target2.clone(), cx);
+        panel.write(crate::task_panel::Write::StopAndClose, &inputs, cx);
+    });
+    mirror_wait(vcx, |_| fake.actions.lock().unwrap().len() == 2);
+    let actions = fake.actions.lock().unwrap().clone();
+    assert!(actions.contains(&MirrorAction::StopTask(
+        gitterm_core::remote::client::StopTaskAction {
+            task_id: "worker".into()
+        }
+    )));
+    assert!(actions.contains(&MirrorAction::CloseWorker(
+        gitterm_core::remote::client::CloseWorkerAction {
+            task_id: "worker".into(),
+            task_session_id: "child".into()
+        }
+    )));
+    assert!(
+        super::launch_tests::exists(pid2.trim()),
+        "HostActions must not kill the bridge"
+    );
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.close_target(&target2, window, cx)
+    });
+    mirror_wait(vcx, |_| !super::launch_tests::exists(pid2.trim()));
+    owner.update(vcx, |owner, _| owner.shutdown());
+}

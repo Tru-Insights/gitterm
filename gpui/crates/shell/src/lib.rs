@@ -2207,6 +2207,7 @@ impl Shell {
             pane.startup_command = launched.startup_command.clone();
             pane.chat_session_id = launched.chat_session_id.clone();
             pane.title = launched.title.clone();
+            pane.worker_attach = launched.worker_attach;
             cx.notify();
         });
         let id = self
@@ -2769,6 +2770,7 @@ fn build_workspace(
             adopted.push(adopt_view(&pane, view, restored.target.clone(), window, cx));
             pane.update(cx, |pane, _| {
                 pane.title = restored.title.clone();
+                pane.worker_attach = restored.worker_attach;
                 pane.startup_command = restored.startup_command.clone();
                 pane.chat_session_id = restored.chat_session_id.clone();
             });
@@ -7019,7 +7021,20 @@ impl Shell {
         });
         match target {
             Ok((workspace, session)) => self.select_host_session(workspace, session, window, cx),
-            Err(message) => return Some(message),
+            Err(message) => {
+                if let gitterm_core::tasks::DelegationChild::TaskSession {
+                    task_session_id: Some(session),
+                    ..
+                } = &worker.child
+                {
+                    match self.attach_worker_session(session, window, cx) {
+                        Ok(true) => return None,
+                        Ok(false) => {}
+                        Err(error) => return Some(error),
+                    }
+                }
+                return Some(message);
+            }
         }
         None
     }

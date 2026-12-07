@@ -71,6 +71,7 @@ const LAUNCHER_SET: [&str; 7] = [
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalLaunched {
     pub focus: bool,
+    pub worker_attach: bool,
     pub session_id: String,
     pub title: String,
     pub cwd: PathBuf,
@@ -298,9 +299,6 @@ impl TaskHostOwner {
         saved: &crate::layout::TerminalSession,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
-        if self.task_read_only && saved.task_id.is_some() {
-            return Err("Agent worker panes are not available in this slice".into());
-        }
         if self.is_live() {
             if saved.bottom {
                 return Err("Bottom terminals restore separately".into());
@@ -506,6 +504,7 @@ impl TaskHostOwner {
             .find(|session| session.task_session_id == session_id)
             .map_or("Terminal", |session| session.label.as_str());
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             title: format!("{label} · {}", task.title),
             session_id,
@@ -928,6 +927,7 @@ impl TaskHostOwner {
             .and_then(|item| item.conversation.as_ref())
             .map(|conversation| conversation.session_id.clone());
         cx.emit(TerminalLaunched {
+            worker_attach: false,
             focus,
             session_id: session_id.clone(),
             title: format!("{child_label} · {}", task.title),
@@ -1443,6 +1443,7 @@ impl TaskHostOwner {
         self.host.issue_caller(&session_id);
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             session_id,
             title: "Remote".into(),
@@ -1466,7 +1467,7 @@ impl TaskHostOwner {
             return Err(preview_notice("Terminal"));
         }
         if self.task_read_only && tab.task_id.is_some() {
-            return Err("Agent worker panes are not available in this slice".into());
+            return self.open_mirror_worker_terminal(tab, cx);
         }
         // Iced's restore_task_tab: final worker sessions stay closed unless
         // their shutdown was refused, and missing worktrees never launch.
@@ -1653,6 +1654,7 @@ impl TaskHostOwner {
         }
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             session_id,
             title: task
