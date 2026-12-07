@@ -217,11 +217,7 @@ fn connect_contract_uses_absolute_override_and_temporary_home() {
     );
 }
 
-mod wire {
-    pub use crate::remote::protocol::v6::*;
-}
-#[path = "../../../../../tests/support/remote_fixture.rs"]
-mod remote_fixture;
+use crate::remote::{protocol::v6 as wire, test_fixture as remote_fixture};
 
 // Tonic's interceptor API requires its unboxed Status as the error type.
 #[allow(clippy::result_large_err)]

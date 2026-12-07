@@ -332,7 +332,8 @@ pub struct TaskSessionEventRequest {
     pub event_type: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", content = "request", rename_all = "snake_case")]
 pub enum TaskControlOperation {
     PlanLimits,
     HtmlRender(HtmlRenderRequest),

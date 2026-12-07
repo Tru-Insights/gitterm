@@ -219,6 +219,31 @@ impl GitTermAgentService {
 
 #[tonic::async_trait]
 impl GitTermAgent for GitTermAgentService {
+    // S0 exposes only the additive contract. S5 installs the task host.
+    async fn task_control(
+        &self,
+        _request: Request<super::protocol::v6::TaskControlRequest>,
+    ) -> Result<Response<super::protocol::v6::TaskControlResponse>, Status> {
+        Err(Status::unimplemented("task host is not installed"))
+    }
+
+    async fn host_action(
+        &self,
+        _request: Request<super::protocol::v6::HostActionRequest>,
+    ) -> Result<Response<super::protocol::v6::HostActionResponse>, Status> {
+        Err(Status::unimplemented("task host is not installed"))
+    }
+
+    type WatchTasksStream = tokio_stream::wrappers::ReceiverStream<
+        Result<super::protocol::v6::WatchTasksEvent, Status>,
+    >;
+    async fn watch_tasks(
+        &self,
+        _request: Request<super::protocol::v6::WatchTasksRequest>,
+    ) -> Result<Response<Self::WatchTasksStream>, Status> {
+        Err(Status::unimplemented("task host is not installed"))
+    }
+
     type TaskHostLinkStream = tokio_stream::wrappers::UnboundedReceiverStream<
         Result<super::protocol::v6::TaskHostEvent, Status>,
     >;
@@ -320,6 +345,7 @@ impl GitTermAgent for GitTermAgentService {
             protocol_version: PROTOCOL_VERSION,
             capabilities,
             home_dir,
+            owns_tasks: false,
         }))
     }
 
@@ -1541,26 +1567,69 @@ mod tests {
     use tokio_stream::wrappers::TcpListenerStream;
 
     fn workspace_fixture(root: &Path, entries: &[serde_json::Value]) {
-        let mut file = gitterm_core::workspace_config::WorkspacesFile::<String>::default();
-        file.workspaces = entries
-            .iter()
-            .map(|entry| {
-                let mut workspace = serde_json::json!({
-                    "name":"fixture", "abbrev":"fx", "dir":root, "color":"Blue", "tabs":[],
-                    "repos":[root], "run_chats_in_agent":true
-                });
-                workspace
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(entry.as_object().unwrap().clone());
-                serde_json::from_value(workspace).unwrap()
-            })
-            .collect();
+        let file = gitterm_core::workspace_config::WorkspacesFile::<String> {
+            workspaces: entries
+                .iter()
+                .map(|entry| {
+                    let mut workspace = serde_json::json!({
+                        "name":"fixture", "abbrev":"fx", "dir":root, "color":"Blue", "tabs":[],
+                        "repos":[root], "run_chats_in_agent":true
+                    });
+                    workspace
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(entry.as_object().unwrap().clone());
+                    serde_json::from_value(workspace).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
         std::fs::write(
             root.join("workspaces.json"),
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p3_contract_rpcs_are_unimplemented_and_ownership_is_off() {
+        let service = GitTermAgentService::new("fixture".into());
+        assert_eq!(
+            service
+                .task_control(Request::new(
+                    super::super::protocol::v6::TaskControlRequest::default()
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            service
+                .host_action(Request::new(
+                    super::super::protocol::v6::HostActionRequest::default()
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        let result = service
+            .watch_tasks(Request::new(
+                super::super::protocol::v6::WatchTasksRequest {},
+            ))
+            .await;
+        assert!(matches!(result, Err(status) if status.code() == tonic::Code::Unimplemented));
+        let handshake = service
+            .handshake(Request::new(HandshakeRequest {
+                protocol_version: PROTOCOL_VERSION,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!handshake.owns_tasks);
+        assert!(!handshake.capabilities.iter().any(|c| c == "task_host"));
     }
 
     #[tokio::test]

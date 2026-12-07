@@ -26,6 +26,38 @@ impl Fixture {
 }
 #[tonic::async_trait]
 impl git_term_agent_server::GitTermAgent for Fixture {
+    async fn task_control(
+        &self,
+        request: Request<TaskControlRequest>,
+    ) -> Result<Response<TaskControlResponse>, Status> {
+        self.record("task_control", request);
+        Ok(Response::new(TaskControlResponse {
+            result_json: "null".into(),
+        }))
+    }
+    async fn host_action(
+        &self,
+        request: Request<HostActionRequest>,
+    ) -> Result<Response<HostActionResponse>, Status> {
+        self.record("host_action", request);
+        Ok(Response::new(HostActionResponse {
+            result_json: "null".into(),
+        }))
+    }
+    type WatchTasksStream = tokio_stream::Iter<std::vec::IntoIter<Result<WatchTasksEvent, Status>>>;
+    async fn watch_tasks(
+        &self,
+        request: Request<WatchTasksRequest>,
+    ) -> Result<Response<Self::WatchTasksStream>, Status> {
+        self.record("watch_tasks", request);
+        Ok(Response::new(tokio_stream::iter(vec![Ok(
+            WatchTasksEvent {
+                revision: 1,
+                workers: vec![],
+            },
+        )])))
+    }
+
     type TaskHostLinkStream = tokio_stream::Empty<Result<TaskHostEvent, Status>>;
     async fn task_host_link(
         &self,
@@ -57,6 +89,7 @@ impl git_term_agent_server::GitTermAgent for Fixture {
                 "read_file".into(),
             ],
             home_dir: "Q:/opaque/home".into(),
+            owns_tasks: false,
         }))
     }
     async fn list_dir(

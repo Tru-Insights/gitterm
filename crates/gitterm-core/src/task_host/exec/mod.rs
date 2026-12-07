@@ -1,0 +1,140 @@
+//! GPUI-free task executor contracts (P3 S0). No timers, ingress, or processes
+//! start here. S1/S2/S3 add inherent `Executor` impls in their own modules and
+//! extend their own state files; only module registration belongs in this file.
+use std::{future::Future, pin::Pin, time::Duration};
+
+use super::{command::TerminalCommand, TaskHost};
+use crate::tasks::model::LaunchIdentity;
+
+mod delivery_state;
+mod effects_state;
+mod workers_state;
+pub use delivery_state::DeliveryState;
+pub use effects_state::EffectsState;
+pub use workers_state::WorkersState;
+
+pub type ExecFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+/// Opaque agent PTY id, also accepted by the existing terminal attach bridge.
+pub type WorkerId = String;
+pub const WORKER_COLS: u16 = 200;
+pub const WORKER_ROWS: u16 = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerState {
+    Running,
+    Exited { code: Option<i32> },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerExit {
+    pub id: WorkerId,
+    pub session_id: String,
+    pub code: Option<i32>,
+}
+
+/// Agent-owned workers; implementations must not depend on any window or view.
+/// Snapshot methods do no blocking IO. Mutations may use a blocking pool.
+pub trait WorkerTerminals: Send + Sync {
+    /// Execute argv/env/cwd exactly as supplied (no extra shell interpolation).
+    /// Associate the durable task-session id, allocate a fresh opaque PTY id,
+    /// and start at 200x50 until an attach client resizes it. On error, clean up
+    /// any partial child/PTY. Workers die with the owning agent in P3.
+    fn spawn(&self, command: TerminalCommand, session_id: String) -> ExecFuture<'_, WorkerId>;
+    /// Emulator-rendered visible screen AND retained scrollback, in display
+    /// order, without ANSI escapes. Used by watchdogs, not the raw byte ring.
+    /// An unknown id is an error; an exited worker retains its final snapshot.
+    fn screen_text(&self, id: &str) -> Result<String, String>;
+    /// Current child lifecycle; an unknown id is an error, never "exited".
+    fn state(&self, id: &str) -> Result<WorkerState, String>;
+    /// PID + birth captured at spawn, before reaping. None means no live child;
+    /// a PID alone (or read from a stale file) never grants signal authority.
+    fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String>;
+    /// Write terminal input verbatim, preserving newlines and caller-supplied
+    /// submission keystrokes (e.g. carriage return). Adds no Enter or paste
+    /// wrappers; the executor supplies any bracketed-paste framing it needs.
+    /// Reject missing/exited workers and surface write failures.
+    fn paste<'a>(&'a self, id: &'a str, text: &'a str) -> ExecFuture<'a, ()>;
+    /// Verify id + expected birth identity, TERM the owned process group, wait
+    /// grace, then KILL only if still owned. Recheck identity before EACH signal;
+    /// never signal a reused PID/group, and reap before completing. Already
+    /// reaped is success; identity mismatch is an error. Must not block a UI or
+    /// async runtime thread during grace. Never select processes by name.
+    fn terminate<'a>(
+        &'a self,
+        id: &'a str,
+        expected: &'a LaunchIdentity,
+        grace: Duration,
+    ) -> ExecFuture<'a, ()>;
+    /// Take the sole lossless exit receiver before spawning. Exactly one event
+    /// per successfully spawned worker, including exits before spawn returns.
+    /// A second take is an error. Channel closes when the terminal owner stops.
+    fn take_exit_events(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>, String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryChatState {
+    pub busy: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryRequest {
+    /// Stable UUID across retries and reconnects.
+    pub id: String,
+    pub session_uid: String,
+    pub prompt: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    Delivered,
+    /// Busy, pane app closed, not Ready, or outcome unknown after link loss.
+    Held,
+    /// Terminal rejection: guarantees nothing was submitted.
+    Failed {
+        detail: String,
+    },
+}
+
+/// Route by session_uid, never a frontend tab id. Agent chats use the in-process
+/// P2 id log; pane chats use DeliverToPane/PaneDeliveryResult on the fenced link.
+pub trait DeliverySink: Send + Sync {
+    /// Snapshot of a currently authorized chat. None = unavailable (including
+    /// app closed/not Ready), so hold delivery. Stale link registrations grant
+    /// no authority. Busy chats hold until a later tick/turn end.
+    fn chat_state(&self, session_uid: &str) -> Result<Option<DeliveryChatState>, String>;
+    /// Look up a durable terminal receipt by delivery UUID, including after a
+    /// restart. None means no terminal receipt, NOT proof of no submission.
+    /// Retain terminal ids at least seven days, as in P2.
+    fn receipt(&self, id: &str) -> Result<Option<DeliveryStatus>, String>;
+    /// Submit at most once for this UUID. Persist terminal receipts before
+    /// reporting them; a repeated id returns the same result. Agent chats route
+    /// in-process, panes over the Ready-fenced link. Busy/app closed/link loss
+    /// returns Held, never Failed. Retry unknown outcomes with the SAME id.
+    /// Errors carry operation context and never authorize a new delivery id.
+    fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus>;
+}
+
+/// Shared authority and independent slice state. Constructing this value has no
+/// side effects; S5 owns the task lock, runtime, shutdown barrier and ingress.
+/// Slice modules extend these states in separate files, without restructuring
+/// this skeleton or introducing frontend handles.
+pub struct Executor<W: WorkerTerminals, D: DeliverySink> {
+    pub host: TaskHost,
+    pub terminals: W,
+    pub sink: D,
+    pub effects: EffectsState,
+    pub workers: WorkersState,
+    pub delivery: DeliveryState,
+}
+impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
+    pub fn new(host: TaskHost, terminals: W, sink: D) -> Self {
+        Self {
+            host,
+            terminals,
+            sink,
+            effects: EffectsState::default(),
+            workers: WorkersState::default(),
+            delivery: DeliveryState::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

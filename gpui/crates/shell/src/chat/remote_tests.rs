@@ -45,6 +45,7 @@ impl RemoteChatTransport for Transport {
     }
     async fn handshake(&self) -> std::result::Result<RemoteAgentHandshake, RemoteAgentClientError> {
         Ok(RemoteAgentHandshake {
+            owns_tasks: false,
             remote_id: self.config.remote_id.clone(),
             endpoint: self.config.endpoint.clone(),
             agent_name: "Placeholder".into(),
@@ -158,6 +159,7 @@ impl crate::remote_client::RemoteClient for Client {
         _: &RemoteAgentConfig,
     ) -> std::result::Result<RemoteAgentHandshake, String> {
         Ok(RemoteAgentHandshake {
+            owns_tasks: false,
             remote_id: self.0.config.remote_id.clone(),
             endpoint: self.0.config.endpoint.clone(),
             agent_name: "Placeholder".into(),

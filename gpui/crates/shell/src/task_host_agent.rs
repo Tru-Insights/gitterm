@@ -323,6 +323,8 @@ impl TaskHostOwner {
                     self.resend_agent_deliveries(cx);
                 }
             }
+            // P3 is not enabled by the S0 contract. S6 installs pane delivery.
+            Event::DeliverToPane(_) => return,
             Event::ReplayDone => {
                 if self.agent.ready {
                     return;

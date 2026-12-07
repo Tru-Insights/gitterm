@@ -15,6 +15,8 @@ use crate::content::source::SourcePath;
 /// Existing transport DTO, also available without the runtime feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAgentHandshake {
+    /// True only with task_host capability and a currently held task lock.
+    pub owns_tasks: bool,
     pub remote_id: String,
     pub endpoint: String,
     pub agent_name: String,

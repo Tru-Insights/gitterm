@@ -1097,6 +1097,7 @@ mod tests {
             _: &RemoteAgentConfig,
         ) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
             Ok(gitterm_core::remote::client::RemoteAgentHandshake {
+                owns_tasks: false,
                 remote_id: "mini".into(),
                 endpoint: "http://127.0.0.1:1".into(),
                 agent_name: "mini".into(),

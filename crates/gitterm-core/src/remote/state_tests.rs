@@ -27,6 +27,7 @@ fn ensure(state: &mut State, id: &str, force: bool, now: Instant) -> Stamp {
 }
 fn reply(stamp: &Stamp, capabilities: &[&str]) -> RemoteAgentHandshake {
     RemoteAgentHandshake {
+        owns_tasks: false,
         remote_id: stamp.identity.remote_id().into(),
         endpoint: stamp.identity.endpoint().into(),
         agent_name: "agent".into(),

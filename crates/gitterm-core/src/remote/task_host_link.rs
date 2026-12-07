@@ -34,6 +34,50 @@ pub struct Deliver {
     pub session_uid: String,
     pub prompt: String,
 }
+/// P3 link DTOs; pane delivery has the same idempotency contract as Deliver.
+pub use wire::DeliverToPane;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneChat {
+    pub session_uid: String,
+    pub busy: bool,
+}
+/// Full replacement snapshot of app-owned panes, sent only after Ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneChats {
+    pub chats: Vec<PaneChat>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneDeliveryResult {
+    pub id: String,
+    /// delivered | held | failed, with P2's terminal/nonterminal semantics.
+    pub status: String,
+    pub detail: String,
+}
+impl From<PaneChats> for wire::PaneChats {
+    fn from(value: PaneChats) -> Self {
+        Self {
+            chats: value
+                .chats
+                .into_iter()
+                .map(|chat| wire::PaneChat {
+                    session_uid: chat.session_uid,
+                    busy: chat.busy,
+                })
+                .collect(),
+        }
+    }
+}
+impl From<PaneDeliveryResult> for wire::PaneDeliveryResult {
+    fn from(value: PaneDeliveryResult) -> Self {
+        Self {
+            id: value.id,
+            status: value.status,
+            detail: value.detail,
+        }
+    }
+}
+
 /// Round-2 app-to-agent messages. Hello is supplied to `connect`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -41,10 +85,13 @@ pub enum Command {
     Ack { session_uid: String },
     Reject { session_uid: String, reason: String },
     Deliver(Deliver),
+    PaneChats(PaneChats),
+    PaneDeliveryResult(PaneDeliveryResult),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     ReplayDone,
+    DeliverToPane(DeliverToPane),
     Registered {
         session_uid: String,
         agent_chat_id: String,
@@ -162,6 +209,8 @@ pub async fn connect(
 fn encode(command: Command) -> wire::TaskHostRequest {
     use wire::task_host_request::Message;
     let message = match command {
+        Command::PaneChats(chats) => Message::PaneChats(chats.into()),
+        Command::PaneDeliveryResult(result) => Message::PaneDeliveryResult(result.into()),
         Command::Ready => Message::Ready(wire::TaskHostReady {}),
         Command::Ack { session_uid } => Message::Ack(wire::TaskHostAck { session_uid }),
         Command::Reject {
@@ -184,6 +233,7 @@ fn encode(command: Command) -> wire::TaskHostRequest {
 fn decode(event: wire::TaskHostEvent) -> Option<Event> {
     use wire::task_host_event::Message;
     Some(match event.message? {
+        Message::DeliverToPane(delivery) => Event::DeliverToPane(delivery),
         Message::ReplayDone(_) => Event::ReplayDone,
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,
@@ -212,6 +262,58 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pane_link_messages_roundtrip_through_client_codec() {
+        use prost::Message;
+        for status in ["held", "delivered", "failed"] {
+            let result = PaneDeliveryResult {
+                id: "delivery-uuid".into(),
+                status: status.into(),
+                detail: "detail".into(),
+            };
+            let wire = encode(Command::PaneDeliveryResult(result.clone()));
+            let decoded = wire::TaskHostRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(
+                decoded.message,
+                Some(wire::task_host_request::Message::PaneDeliveryResult(
+                    result.into()
+                ))
+            );
+        }
+        for chats in [
+            vec![],
+            vec![PaneChat {
+                session_uid: "pane-uid".into(),
+                busy: true,
+            }],
+        ] {
+            let wire = encode(Command::PaneChats(PaneChats {
+                chats: chats.clone(),
+            }));
+            let decoded = wire::TaskHostRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(
+                decoded.message,
+                Some(wire::task_host_request::Message::PaneChats(
+                    PaneChats { chats }.into()
+                ))
+            );
+        }
+        let delivery = DeliverToPane {
+            id: "delivery-uuid".into(),
+            session_uid: "pane-uid".into(),
+            prompt: "result\ntext".into(),
+        };
+        let event = wire::TaskHostEvent {
+            message: Some(wire::task_host_event::Message::DeliverToPane(
+                delivery.clone(),
+            )),
+        };
+        assert_eq!(
+            decode(wire::TaskHostEvent::decode(event.encode_to_vec().as_slice()).unwrap()),
+            Some(Event::DeliverToPane(delivery))
+        );
+    }
+
     #[tokio::test]
     async fn task_host_link_validates_endpoint_before_resolving_credentials() {
         fn credentials(_: &str) -> Result<String, RemoteAgentClientError> {
