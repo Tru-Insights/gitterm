@@ -295,6 +295,92 @@ fn fallback_workspace(
 }
 
 impl Shell {
+    pub(crate) fn refresh_sheet_remote_groups(&self, cx: &mut Context<Self>) {
+        use crate::remote_shell::Connection;
+        use crate::workspace_sheet::{RemoteGroup, RemoteRow, RemoteRowAction};
+        use gitterm_core::work::catalog::{ExistingWorkStatus, existing_work_matches};
+        let Some(sheet) = &self.new_work_sheet else {
+            return;
+        };
+        let existing = sheet.read(cx).existing();
+        let catalog = self.owner.read(cx).iced_catalog();
+        let groups = self
+            .remote
+            .remotes
+            .iter()
+            .filter_map(|remote| {
+                let machine = format!("agent:{}", remote.id);
+                let here = existing_work_matches(existing, "")
+                    .into_iter()
+                    .filter(|w| w.machine == machine && w.status != ExistingWorkStatus::Done)
+                    .collect::<Vec<_>>();
+                let connection = self.remote.connections.get(&remote.id);
+                let connected = matches!(connection, Some(Connection::Connected { capabilities })
+                if capabilities.iter().any(|c| c == "workspaces"));
+                if matches!(connection, Some(Connection::Connected { .. }))
+                    && !connected
+                    && here.is_empty()
+                {
+                    return None;
+                }
+                let hosts = self.remote.mirrors.catalogs.get(&remote.id);
+                let status = match connection {
+                    Some(Connection::Connected { .. }) if connected => match hosts {
+                        Some(Err(_)) => "unreachable",
+                        _ => "connected",
+                    },
+                    Some(Connection::Connected { .. }) => "workspaces unavailable",
+                    Some(Connection::Connecting) => "connecting",
+                    Some(Connection::Unreachable) => "unreachable",
+                    None => "offline",
+                };
+                let mut rows = here
+                    .iter()
+                    .filter_map(|w| {
+                        Some(RemoteRow {
+                            name: w.name.clone(),
+                            status: w.status.label().into(),
+                            action: RemoteRowAction::Existing(w.action.clone()?),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if connected && let Some(Ok(hosts)) = hosts {
+                    for host in hosts {
+                        let already_here = catalog.is_some_and(|catalog| {
+                            catalog
+                                .workspaces
+                                .iter()
+                                .chain(&catalog.closed)
+                                .any(|saved| {
+                                    remote_id(saved) == Some(&remote.id)
+                                        && name(saved) == Some(&host.name)
+                                        && here.iter().any(|row| row.name == saved.name)
+                                })
+                        });
+                        if !already_here {
+                            rows.push(RemoteRow {
+                                name: host.name.clone(),
+                                status: if host.agent_enabled {
+                                    format!("on {}", remote.name)
+                                } else {
+                                    format!("on {}, chats off", remote.name)
+                                },
+                                action: RemoteRowAction::OpenHost(host.name.clone()),
+                            });
+                        }
+                    }
+                }
+                Some(RemoteGroup {
+                    id: remote.id.clone(),
+                    name: remote.name.clone(),
+                    status: status.into(),
+                    rows,
+                    browse: connected && status == "connected",
+                })
+            })
+            .collect();
+        sheet.update(cx, |s, cx| s.set_remote_groups(groups, cx));
+    }
     pub(crate) fn start_mirror_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |shell, cx| {
             loop {
@@ -312,7 +398,7 @@ impl Shell {
         })
         .detach();
     }
-    fn poll_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn poll_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live_chat_enabled(cx)
             || crate::safe_mode::active(cx)
             || self.owner.read(cx).workspace_save_pending
@@ -582,6 +668,10 @@ impl Shell {
             return;
         };
         let client = self.remote.client.clone();
+        let sheet_open = name
+            .is_some()
+            .then(|| self.new_work_sheet.clone())
+            .flatten();
         self.remote.mirrors.invalidate();
         self.owner
             .update(cx, |o, _| o.workspace_save_pending = true);
@@ -688,10 +778,17 @@ impl Shell {
             _ = shell.update_in(cx, |s, window, cx| {
                 s.owner.update(cx, |o, _| o.workspace_save_pending = false);
                 match result {
-                    Err(error) => s.owner.update(cx, |o, cx| {
-                        o.error = Some(format!("Open host workspace: {error}"));
-                        cx.notify();
-                    }),
+                    Err(error) => {
+                        if let Some(sheet) = &sheet_open {
+                            sheet.update(cx, |sheet, cx| {
+                                sheet.show_error(format!("Open host workspace: {error}"), cx)
+                            });
+                        }
+                        s.owner.update(cx, |o, cx| {
+                            o.error = Some(format!("Open host workspace: {error}"));
+                            cx.notify();
+                        });
+                    }
                     Ok((update, active)) => {
                         if let Some(id) = s
                             .owner
@@ -1083,6 +1180,7 @@ mod tests {
     }
     #[derive(Default)]
     struct Fake {
+        catalog: Option<Vec<AgentWorkspace>>,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
         stops: std::sync::Mutex<
             Vec<tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessCommand>>,
@@ -1127,7 +1225,7 @@ mod tests {
             })
         }
         fn list_workspaces(&self, _: &RemoteAgentConfig) -> Result<Vec<AgentWorkspace>, String> {
-            Ok(vec![host()])
+            Ok(self.catalog.clone().unwrap_or_else(|| vec![host()]))
         }
         fn overview_running_chats(
             &self,
@@ -1241,6 +1339,189 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[gpui::test]
+    fn workspace_sheet_remote_groups_open_search_offline_browse_and_menu(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::remote_shell::Connection;
+        use crate::workspace_sheet::{RemoteRowAction, WorkspaceSheetOutcome};
+        use gitterm_core::work::catalog::ExistingWorkAction;
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+            file["remote_agents"] = serde_json::json!([remote()]);
+            let mut workspaces = (0..9).map(|i| serde_json::json!({"name":format!("Local {i}"),"abbrev":"L","dir":"/fixture/local","color":"blue","tabs":[]})).collect::<Vec<_>>();
+            for (name, dir, active) in [
+                ("Orchard", "/host/orchard", true),
+                ("Chores", "/host/chores", false),
+            ] {
+                workspaces.push(serde_json::json!({"name":format!("{name} · Mac Mini"),"abbrev":"M","dir":dir,"color":"blue","active":active,"agent_workspace":name,"location":{"kind":"remote_agent","remote_id":"mini","workspace_id":name,"root":dir},"tabs":[],"parked": if active { serde_json::Value::Null } else { serde_json::json!({"note":"","parked_at":"2026-12-01T00:00:00Z"}) }}));
+            }
+            file["workspaces"] = workspaces.into();
+        });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(store.clone()));
+            crate::chat::policy::install_live(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &state,
+                    "sheet-remote-fixture",
+                )
+                .unwrap()
+                .for_gpui_live(),
+                cx,
+            )
+            .unwrap();
+        });
+        let mut chores = host();
+        chores.name = "Chores".into();
+        chores.dir = "/host/chores".into();
+        let mut orchard = host();
+        orchard.name = "Orchard".into();
+        orchard.dir = "/host/orchard".into();
+        let mut study = host();
+        study.name = "Local study".into();
+        study.dir = "/host/study".into();
+        study.agent_enabled = false;
+        shell.update_in(cx, |s, _, cx| {
+            s.set_remote_client(std::sync::Arc::new(Fake {
+                catalog: Some(vec![study, chores, orchard]),
+                ..Default::default()
+            }));
+            // Supersede the fixture's in-flight Offline startup handshake.
+            s.ensure_remote_connection("mini", true, cx);
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| {
+                matches!(
+                    s.remote.connections.get("mini"),
+                    Some(Connection::Connected { .. })
+                )
+            })
+        });
+        shell.update_in(cx, |s, window, cx| {
+            s.open_new_work_sheet(window, cx);
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| !s.remote.mirrors.pending.contains("mini"))
+        });
+        crate::h2_tests::draw(cx);
+        let sheet = shell.read_with(cx, |s, _| s.new_work_sheet.clone().unwrap());
+        sheet.read_with(cx, |sheet, _| {
+            let group = &sheet.remote_groups_for_test()[0];
+            assert_eq!(group.status, "connected");
+            assert_eq!(
+                group
+                    .rows
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Orchard · Mac Mini", "Chores · Mac Mini", "Local study"]
+            );
+            assert!(matches!(
+                group.rows[0].action,
+                RemoteRowAction::Existing(ExistingWorkAction::Switch(_))
+            ));
+            assert!(matches!(
+                group.rows[1].action,
+                RemoteRowAction::Existing(ExistingWorkAction::Resume(_))
+            ));
+            assert!(matches!(group.rows[2].action, RemoteRowAction::OpenHost(_)));
+            assert!(group.rows[2].status.contains("chats off"));
+        });
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.search_for_test("local", window, cx)
+        });
+        crate::h2_tests::draw(cx);
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(sheet.matching_counts_for_test(), (9, vec![1]));
+        });
+        for connection in [None, Some(Connection::Unreachable)] {
+            shell.update(cx, |s, cx| {
+                s.remote.connections.remove("mini");
+                if let Some(connection) = connection {
+                    s.remote.connections.insert("mini".into(), connection);
+                }
+                s.refresh_sheet_remote_groups(cx);
+            });
+            sheet.read_with(cx, |sheet, _| {
+                let group = &sheet.remote_groups_for_test()[0];
+                assert!(matches!(group.status.as_str(), "offline" | "unreachable"));
+                assert_eq!(group.rows.len(), 2);
+                assert!(!group.browse);
+            });
+        }
+        shell.update_in(cx, |s, window, cx| {
+            s.remote.connections.insert(
+                "mini".into(),
+                Connection::Connected {
+                    capabilities: vec!["workspaces".into()],
+                },
+            );
+            s.new_work_outcome(&WorkspaceSheetOutcome::Cancel, window, cx);
+        });
+        crate::h2_tests::draw(cx);
+        crate::h2_tests::click(cx, "pstrip-repos");
+        let menu = cx.debug_bounds("pstrip-repos-list").unwrap();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: menu.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
+            ..Default::default()
+        });
+        crate::h2_tests::draw(cx);
+        let item = cx.debug_bounds("pstrip-machine-open-1").unwrap();
+        assert!(
+            menu.contains(&item.center()),
+            "remote menu item must be visible: {menu:?} {item:?}"
+        );
+        crate::h2_tests::click(cx, "pstrip-machine-open-1");
+        crate::h2_tests::draw(cx);
+        let list = cx.debug_bounds("workspace-sheet-list").unwrap();
+        let header = cx.debug_bounds("workspace-sheet-remote-0").unwrap();
+        assert!(
+            header.top() >= list.top() && header.bottom() <= list.bottom(),
+            "menu scrolls to the remote group: {header:?}, {list:?}"
+        );
+        crate::h2_tests::click(cx, "workspace-sheet-browse-0");
+        shell.read_with(cx, |s, cx| {
+            assert_eq!(
+                s.folder_picker().unwrap().read(cx).machine().as_deref(),
+                Some("mini")
+            );
+        });
+        crate::h2_tests::click(cx, "folder-picker-cancel");
+        let sheet = shell.read_with(cx, |s, _| s.new_work_sheet.clone().unwrap());
+        sheet.update_in(cx, |sheet, window, cx| {
+            sheet.search_for_test("Local study", window, cx)
+        });
+        crate::h2_tests::draw(cx);
+        crate::h2_tests::click(cx, "workspace-sheet-remote-0-row-0");
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+        });
+        shell.read_with(cx, |s, cx| {
+            assert!(s.new_work_sheet.is_none());
+            let saved = s
+                .owner
+                .read(cx)
+                .iced_workspace(s.active_workspace(cx).unwrap())
+                .unwrap();
+            assert_eq!(saved.name, "Local study · Mac Mini");
+            assert_eq!(saved.extra["agent_enabled"], false);
+            assert_eq!(
+                saved.location.as_ref().and_then(|_| name(saved)),
+                Some("Local study")
+            );
+        });
+        let disk: WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
+        assert!(
+            disk.workspaces
+                .iter()
+                .any(|w| w.name == "Local study · Mac Mini" && name(w) == Some("Local study"))
+        );
+        store.drain().wait().unwrap();
+    }
+
     #[gpui::test]
     fn root_open_find_close_and_poll_use_a_persistent_mirror(cx: &mut gpui::TestAppContext) {
         let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {

@@ -363,6 +363,15 @@ mod interaction_tests {
             ("pstrip-remote-workspace-0", "+ Fixture:repo"),
         ] {
             click(cx, "pstrip-repos");
+            if selector == "pstrip-remote-workspace-0" {
+                let menu = cx.debug_bounds("pstrip-repos-list").unwrap();
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: menu.center(),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
+                    ..Default::default()
+                });
+                draw(cx);
+            }
             click(cx, selector);
             notice(&shell, label, cx);
         }

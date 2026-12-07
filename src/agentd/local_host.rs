@@ -500,7 +500,7 @@ impl LocalHost {
         hello: TaskHostHello,
         sender: LinkSender,
     ) -> Result<LinkGuard, Status> {
-        validate_hello(&hello)?;
+        validate_hello(&hello, self.owns_tasks())?;
         let mut link = self.link.lock().expect("task link poisoned");
         if link.sender.is_some() {
             return Err(Status::already_exists("another GitTerm app is linked"));
@@ -542,9 +542,23 @@ impl LocalHost {
         for id in ids {
             self.registered(&id);
         }
+        let owned = self
+            .app
+            .tasks
+            .lock()
+            .expect("task MCP poisoned")
+            .as_ref()
+            .map(|t| (t.url.clone(), t.token.clone()));
         let mut link = self.link.lock().expect("task link poisoned");
         link.replay_done = true;
         if let Some(sender) = &link.sender {
+            if let Some((url, token)) = owned {
+                let _ = sender.send(Ok(TaskHostEvent {
+                    message: Some(task_host_event::Message::TaskMcp(
+                        super::protocol::v6::TaskMcp { url, token },
+                    )),
+                }));
+            }
             let _ = sender.send(Ok(TaskHostEvent {
                 message: Some(task_host_event::Message::ReplayDone(
                     super::protocol::v6::ReplayDone {},
@@ -1543,6 +1557,48 @@ mod tests {
         let second = host.start(options, None).unwrap();
         assert_ne!(first.opened.chat_id, second.opened.chat_id);
         assert_eq!(host.records.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owning_agent_accepts_mirror_hello_and_sends_task_mcp_before_replay_done() {
+        struct NoCallers;
+        impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
+            fn caller(&self, uid: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
+                Err(format!("no caller {uid}"))
+            }
+            fn chat_sessions(&self) -> Vec<gitterm_core::session::State> {
+                Vec::new()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let mut mirror = hello();
+        mirror.task_mcp_url.clear();
+        mirror.task_mcp_token.clear();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(host.register(mirror.clone(), tx).is_err());
+        host.install_tasks(Some(super::super::mcp_proxy::OwnedTasks {
+            url: "http://127.0.0.1:9/mcp".into(),
+            token: "agent-tasks".into(),
+            callers: Arc::new(NoCallers),
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(mirror, tx).unwrap();
+        host.snapshot();
+        match rx.recv().await.unwrap().unwrap().message {
+            Some(task_host_event::Message::TaskMcp(m)) => {
+                assert_eq!(m.url, "http://127.0.0.1:9/mcp");
+                assert_eq!(m.token, "agent-tasks");
+            }
+            other => panic!("expected TaskMcp first, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap().message,
+            Some(task_host_event::Message::ReplayDone(_))
+        ));
+        host.ready().unwrap();
     }
 
     #[tokio::test]
