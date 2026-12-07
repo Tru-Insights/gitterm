@@ -55,10 +55,39 @@ pub enum WorkspaceSheetOutcome {
     OpenExisting {
         id: ExistingWorkAction,
     },
+    OpenHost {
+        remote_id: String,
+        name: String,
+    },
+    BrowseRemote {
+        remote_id: String,
+    },
     Cancel,
     PickFolder {
         purpose: FolderPickerPurpose,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteRowAction {
+    Existing(ExistingWorkAction),
+    OpenHost(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteRow {
+    pub name: String,
+    pub status: String,
+    pub action: RemoteRowAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteGroup {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub rows: Vec<RemoteRow>,
+    pub browse: bool,
 }
 
 #[derive(Clone)]
@@ -82,6 +111,9 @@ impl SelectItem for DecisionsChoice {
 pub struct WorkspaceSheet {
     sheet: NewWorkSheet,
     existing: Vec<ExistingWork>,
+    remote_groups: Vec<RemoteGroup>,
+    scroll: gpui::ScrollHandle,
+    scroll_to_remote: Option<String>,
     home: Option<PathBuf>,
     name: Entity<InputState>,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
@@ -144,6 +176,9 @@ impl WorkspaceSheet {
         Self {
             sheet,
             existing,
+            remote_groups: vec![],
+            scroll: gpui::ScrollHandle::new(),
+            scroll_to_remote: None,
             home,
             name,
             decisions,
@@ -151,6 +186,75 @@ impl WorkspaceSheet {
             show_done: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn existing(&self) -> &[ExistingWork] {
+        &self.existing
+    }
+
+    pub(crate) fn set_remote_groups(&mut self, groups: Vec<RemoteGroup>, cx: &mut Context<Self>) {
+        if self.remote_groups != groups {
+            self.remote_groups = groups;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn scroll_to_remote(&mut self, id: String, cx: &mut Context<Self>) {
+        self.scroll_to_remote = Some(id);
+        cx.notify();
+    }
+
+    fn remote_outcome(&mut self, outcome: WorkspaceSheetOutcome, cx: &mut Context<Self>) {
+        if !self.picking_folder {
+            if matches!(outcome, WorkspaceSheetOutcome::BrowseRemote { .. }) {
+                self.picking_folder = true;
+            }
+            cx.emit(outcome);
+            cx.notify();
+        }
+    }
+
+    fn matching_remote_rows<'a>(&self, group: &'a RemoteGroup) -> Vec<&'a RemoteRow> {
+        let query = self
+            .sheet
+            .name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        group
+            .rows
+            .iter()
+            .filter(|row| row.name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_groups_for_test(&self) -> &[RemoteGroup] {
+        &self.remote_groups
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_for_test(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.name.update(cx, |input, cx| {
+            input.replace_all(query.to_owned(), window, cx)
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matching_counts_for_test(&self) -> (usize, Vec<usize>) {
+        (
+            self.matching_work().len(),
+            self.remote_groups
+                .iter()
+                .map(|g| self.matching_remote_rows(g).len())
+                .collect(),
+        )
     }
 
     /// Read-only draft for the host; the emitted Create also carries its name.
@@ -241,7 +345,6 @@ impl WorkspaceSheet {
     fn matching_work(&self) -> Vec<&ExistingWork> {
         existing_work_matches(&self.existing, &self.sheet.name)
             .into_iter()
-            // Slice C adds other machine groups here using the same row identity.
             .filter(|item| item.machine == gitterm_core::workspace::LOCAL_GROUP)
             .filter(|item| self.show_done || item.status != ExistingWorkStatus::Done)
             .collect()
@@ -335,6 +438,7 @@ impl Render for WorkspaceSheet {
             .min_h_0()
             .max_h(px(240.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .child(
                 div()
                     .flex()
@@ -364,6 +468,7 @@ impl Render for WorkspaceSheet {
         if matches.is_empty() {
             rows = rows.child(hint("No matching workspaces"));
         }
+        let mut child_index = 1 + matches.len().max(1);
         for (index, item) in matches.into_iter().enumerate() {
             let mut row = div()
                 .flex()
@@ -402,6 +507,102 @@ impl Render for WorkspaceSheet {
                 );
             }
             rows = rows.child(row);
+        }
+        for (group_index, group) in self.remote_groups.iter().enumerate() {
+            if self.scroll_to_remote.as_deref() == Some(&group.id) {
+                self.scroll.scroll_to_top_of_item(child_index);
+                self.scroll_to_remote = None;
+            }
+            rows = rows.child(
+                div()
+                    .debug_selector(move || format!("workspace-sheet-remote-{group_index}"))
+                    .flex_shrink_0()
+                    .pt(px(8.))
+                    .child(hint(&format!(
+                        "{} ● {}",
+                        group.name.to_uppercase(),
+                        group.status
+                    ))),
+            );
+            child_index += 1;
+            for (index, row) in self.matching_remote_rows(group).into_iter().enumerate() {
+                let (label, outcome) = match &row.action {
+                    RemoteRowAction::Existing(id) => (
+                        match id {
+                            ExistingWorkAction::Switch(_) => "Switch",
+                            ExistingWorkAction::Resume(_) => "Resume",
+                            ExistingWorkAction::Reopen(_) => "Reopen",
+                        },
+                        WorkspaceSheetOutcome::OpenExisting { id: id.clone() },
+                    ),
+                    RemoteRowAction::OpenHost(name) => (
+                        "Open",
+                        WorkspaceSheetOutcome::OpenHost {
+                            remote_id: group.id.clone(),
+                            name: name.clone(),
+                        },
+                    ),
+                };
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(4.))
+                        .px(px(8.))
+                        .bg(rgb(p.base))
+                        .rounded(px(6.))
+                        .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+                        .child(
+                            div()
+                                .text_size(px(small - 1.))
+                                .text_color(rgb(muted))
+                                .child(row.status.clone()),
+                        )
+                        .child(
+                            sheet_button(
+                                format!("remote-work-{group_index}-{index}"),
+                                label,
+                                small,
+                            )
+                            .debug_selector(move || {
+                                format!("workspace-sheet-remote-{group_index}-row-{index}")
+                            })
+                            .h(px(20.))
+                            .px(px(10.))
+                            .outline()
+                            .border_color(rgb(button_border))
+                            .disabled(self.picking_folder)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.remote_outcome(outcome.clone(), cx),
+                            )),
+                        ),
+                );
+                child_index += 1;
+            }
+            if group.browse {
+                let id = group.id.clone();
+                rows = rows.child(
+                    sheet_button(
+                        format!("browse-remote-{group_index}"),
+                        format!("Browse folders on {}…", group.name),
+                        small,
+                    )
+                    .debug_selector(move || format!("workspace-sheet-browse-{group_index}"))
+                    .ghost()
+                    .disabled(self.picking_folder)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remote_outcome(
+                            WorkspaceSheetOutcome::BrowseRemote {
+                                remote_id: id.clone(),
+                            },
+                            cx,
+                        )
+                    })),
+                );
+                child_index += 1;
+            }
         }
         card = card.child(rows);
         if existing_work_named(&self.existing, &self.sheet.name) {
