@@ -11,6 +11,12 @@
 
 set -e
 
+# Git exports GIT_DIR, GIT_INDEX_FILE and friends to hooks. Tests that run
+# git in temporary repos inherit them and act on this repository instead (a
+# test's `git init --bare` set core.bare=true on the real clone).
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 echo "Running cargo clippy (lint)..."
 if ! scripts/cargo.sh clippy --quiet -- -D warnings; then
     echo ""
