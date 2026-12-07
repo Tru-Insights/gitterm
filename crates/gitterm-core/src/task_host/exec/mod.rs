@@ -129,6 +129,14 @@ pub trait CallerFacts: Send + Sync {
     /// `session::State` of every open non-worker chat (agent chats and
     /// app-reported pane chats). Worker sessions come from `WorkersState`.
     fn chat_sessions(&self) -> Vec<session::State>;
+    /// The open sessions the task tools list (the shell's `labelled_panes`):
+    /// label already resolved (folder name once read, else title) and whether
+    /// a frontend shows it as active. Agent chats have no window, so they are
+    /// never active; frontend panes arrive on the link. With no frontend
+    /// linked the true answer is the agent chats alone, not a fallback.
+    fn open_sessions(&self) -> Vec<super::OpenSession> {
+        Vec::new()
+    }
 }
 
 /// Shared authority and independent slice state. Constructing this value has no

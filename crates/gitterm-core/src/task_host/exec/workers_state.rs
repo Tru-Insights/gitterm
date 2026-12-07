@@ -17,4 +17,11 @@ impl WorkersState {
     pub fn working_sessions(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Live workers spending `provider`, for plan limits and headless-run
+    /// admission (the shell's `running_workers`): provider captured AT LAUNCH
+    /// (never re-derived from today's presets), terminal still Running, and,
+    /// as in Live, `worker_session_is_working`. S2 fills it; 0 until then.
+    pub fn running_workers(&self, _provider: crate::plan_limits::Provider) -> usize {
+        0
+    }
 }
