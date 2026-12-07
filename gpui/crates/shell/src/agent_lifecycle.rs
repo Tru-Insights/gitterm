@@ -16,11 +16,16 @@ pub(crate) struct Status {
     pub address: String,
     pub chats: usize,
     pub busy: usize,
+    pub workers: u64,
     pub offer: Option<&'static str>,
     pub detail: String,
     attempted: bool,
 }
 impl Status {
+    fn is_busy(&self) -> bool {
+        self.busy > 0 || self.workers > 0
+    }
+
     pub(crate) fn summary(&self) -> String {
         format!(
             "GitTerm agent · {} · version {} · {} · {} chats hosted",
@@ -84,7 +89,10 @@ impl Platform for System {
         let result = runtime.block_on(async {
             let backend = crate::remote_client::PreviewSourceHost::backend_local(agent);
             tokio::time::timeout(Duration::from_secs(5), async {
-                let handshake = backend.handshake().await.map_err(|e| e.to_string())?;
+                let (handshake, workers) = backend
+                    .handshake_with_task_activity()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION {
                     return Err("Local agent protocol is incompatible with this app".into());
                 }
@@ -98,6 +106,7 @@ impl Platform for System {
                     running: true,
                     address: address.clone(),
                     chats: chats.len(),
+                    workers,
                     busy: chats
                         .iter()
                         .filter(|chat| chat.state != RunningClaudeChatState::Idle)
@@ -203,22 +212,25 @@ fn check(live: bool, approved: bool, automatic: bool, platform: &dyn Platform) -
     };
     let older = older_than(&status, &bundled);
     if older {
-        status.offer = Some("Update the GitTerm agent (restart hosted chats)");
+        status.offer = Some("Update the GitTerm agent (restart chats and workers)");
         status.detail = format!(
-            "Bundled version {bundled} is available. {} chats are busy.",
-            status.busy
+            "Bundled version {bundled} is available. {} chats and {} workers are busy.",
+            status.busy, status.workers
         );
     }
-    if (approved && status.offer.is_some()) || (automatic && older && status.busy == 0) {
+    if (approved && status.offer.is_some()) || (automatic && older && !status.is_busy()) {
         // Recheck immediately before an automatic restart; a stale idle snapshot is insufficient.
         if !approved {
             match platform.probe() {
                 Ok(fresh) if !older_than(&fresh, &bundled) => return fresh,
-                Ok(fresh) if fresh.busy == 0 => {}
+                Ok(fresh) if !fresh.is_busy() => {}
                 Ok(fresh) => {
                     return Status {
                         offer: status.offer,
-                        detail: "Update available; waiting for hosted chats to be idle.".into(),
+                        detail: format!(
+                            "Update available. {} chats and {} workers are busy; waiting until idle.",
+                            fresh.busy, fresh.workers
+                        ),
                         ..fresh
                     };
                 }
@@ -489,6 +501,33 @@ mod tests {
         let fake = Fake::new(vec![running(0), running(1)]);
         assert!(!check(true, false, true, &fake).attempted);
         assert_eq!(fake.installs.get(), 0);
+    }
+    #[test]
+    fn task_activity_blocks_both_automatic_checks_but_not_approval() {
+        let busy = Status {
+            workers: 3,
+            ..running(0)
+        };
+        let fake = Fake::new(vec![busy.clone()]);
+        let status = check(true, false, true, &fake);
+        assert!(!status.attempted);
+        assert!(status.detail.contains("0 chats and 3 workers are busy"));
+        assert_eq!(fake.installs.get(), 0);
+
+        let fake = Fake::new(vec![running(0), busy.clone()]);
+        let status = check(true, false, true, &fake);
+        assert!(!status.attempted);
+        assert!(status.detail.contains("0 chats and 3 workers are busy"));
+        assert_eq!(fake.installs.get(), 0);
+
+        let fake = Fake::new(vec![running(0), running(0)]);
+        assert!(check(true, false, true, &fake).attempted);
+        assert_eq!(fake.installs.get(), 1);
+
+        let fake = Fake::new(vec![busy]);
+        assert!(check(true, true, true, &fake).attempted);
+        assert_eq!(fake.probes.get(), 1);
+        assert_eq!(fake.installs.get(), 1);
     }
     #[test]
     fn agent_replaced_between_checks_is_never_downgraded() {

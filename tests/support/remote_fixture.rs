@@ -6,6 +6,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone, Default)]
 pub struct Fixture {
+    pub task_activity: u64,
     // Tests assert the raw protobuf request bytes recorded by the fixture.
     #[allow(clippy::type_complexity)]
     pub requests: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
@@ -105,7 +106,8 @@ impl git_term_agent_server::GitTermAgent for Fixture {
                 "read_file".into(),
             ],
             home_dir: "Q:/opaque/home".into(),
-            owns_tasks: false,
+            owns_tasks: self.task_activity > 0,
+            task_activity: self.task_activity,
         }))
     }
     async fn list_dir(

@@ -328,6 +328,16 @@ impl RemoteAgentBackend {
     }
 
     pub async fn handshake(&self) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        self.handshake_with_task_activity()
+            .await
+            .map(|(handshake, _)| handshake)
+    }
+
+    /// Service-maintenance health includes task activity without changing the
+    /// connection-authority DTO used by chat and workspace consumers.
+    pub async fn handshake_with_task_activity(
+        &self,
+    ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let mut client = GitTermAgentClient::new(channel);
@@ -357,16 +367,19 @@ impl RemoteAgentBackend {
             })?
             .into_inner();
 
-        Ok(RemoteAgentHandshake {
-            remote_id: self.config.remote_id.clone(),
-            endpoint: self.config.endpoint.clone(),
-            agent_name: response.agent_name,
-            agent_version: response.agent_version,
-            protocol_version: response.protocol_version,
-            capabilities: response.capabilities,
-            home_dir: response.home_dir,
-            owns_tasks: response.owns_tasks,
-        })
+        Ok((
+            RemoteAgentHandshake {
+                remote_id: self.config.remote_id.clone(),
+                endpoint: self.config.endpoint.clone(),
+                agent_name: response.agent_name,
+                agent_version: response.agent_version,
+                protocol_version: response.protocol_version,
+                capabilities: response.capabilities,
+                home_dir: response.home_dir,
+                owns_tasks: response.owns_tasks,
+            },
+            response.task_activity,
+        ))
     }
 
     pub async fn list_dir(
