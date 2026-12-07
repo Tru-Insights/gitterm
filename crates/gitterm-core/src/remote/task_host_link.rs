@@ -37,10 +37,18 @@ pub struct Deliver {
 /// P3 link DTOs; pane delivery has the same idempotency contract as Deliver.
 pub use wire::DeliverToPane;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneChat {
     pub session_uid: String,
     pub busy: bool,
+    pub chat_session_id: Option<String>,
+    pub workspace: String,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub repos: Vec<PathBuf>,
+    pub remote: bool,
+    pub target: Option<crate::session::Target>,
+    pub workspace_uid: u64,
 }
 /// Full replacement snapshot of app-owned panes, sent only after Ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +71,22 @@ impl From<PaneChats> for wire::PaneChats {
                 .map(|chat| wire::PaneChat {
                     session_uid: chat.session_uid,
                     busy: chat.busy,
+                    chat_session_id: chat.chat_session_id,
+                    workspace: chat.workspace,
+                    cwd: chat.cwd.to_string_lossy().into_owned(),
+                    home: chat.home.to_string_lossy().into_owned(),
+                    repos: chat
+                        .repos
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                    remote: chat.remote,
+                    target: chat.target.map(|target| wire::PaneChatTarget {
+                        tab_id: target.tab_id as u64,
+                        workspace_uid: chat.workspace_uid,
+                        task_id: target.task_id,
+                        task_session_id: target.task_session_id,
+                    }),
                 })
                 .collect(),
         }
@@ -285,6 +309,19 @@ mod tests {
             vec![PaneChat {
                 session_uid: "pane-uid".into(),
                 busy: true,
+                chat_session_id: Some("conversation".into()),
+                workspace: "fixture".into(),
+                cwd: "/fixture/repo".into(),
+                home: "/fixture".into(),
+                repos: vec!["/fixture/repo".into()],
+                remote: false,
+                target: Some(crate::session::Target {
+                    tab_id: 17,
+                    session_uid: "pane-uid".into(),
+                    task_id: Some("task".into()),
+                    task_session_id: Some("session".into()),
+                }),
+                workspace_uid: 23,
             }],
         ] {
             let wire = encode(Command::PaneChats(PaneChats {

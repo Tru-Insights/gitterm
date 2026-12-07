@@ -163,6 +163,7 @@ for line in sys.stdin:
         phone: None,
         local: None,
         workspace_config_root: Some(config.clone()),
+        tasks: None,
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();

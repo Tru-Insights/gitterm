@@ -32,6 +32,7 @@ struct LinkState {
     replayed: HashSet<String>,
     announced: HashSet<String>,
     replay_done: bool,
+    pane_inflight: HashSet<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +69,7 @@ impl Drop for LinkGuard {
         let mut link = self.0.link.lock().expect("task link poisoned");
         *self.0.app.state.lock().expect("app link poisoned") = AppConnection::default();
         link.sender = None;
+        link.pane_inflight.clear();
         link.replayed.clear();
         link.announced.clear();
         link.replay_done = false;
@@ -174,6 +176,172 @@ impl LocalHost {
         Ok(host)
     }
 
+    pub(super) fn owns_tasks(&self) -> bool {
+        self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
+        *self.app.tasks.lock().expect("task MCP poisoned") = tasks;
+    }
+
+    pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
+        let Some(chats) = self.chats.upgrade() else {
+            return Vec::new();
+        };
+        let records = self.records.lock().expect("registry poisoned");
+        chats
+            .list()
+            .into_iter()
+            .filter(|chat| {
+                records
+                    .get(&chat.chat_id)
+                    .is_some_and(|r| r.start.gitterm_tools)
+            })
+            .collect()
+    }
+
+    pub(super) fn pane_chats(&self) -> Vec<super::protocol::v6::PaneChat> {
+        let app = self.app.state.lock().expect("app link poisoned");
+        if app.ready {
+            app.panes.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn set_pane_chats(
+        &self,
+        panes: super::protocol::v6::PaneChats,
+    ) -> Result<(), Status> {
+        let mut app = self.app.state.lock().expect("app link poisoned");
+        if !app.ready {
+            return Err(Status::failed_precondition("PaneChats requires Ready"));
+        }
+        let mut seen = HashSet::new();
+        for pane in &panes.chats {
+            if uuid::Uuid::parse_str(&pane.session_uid).is_err() || !seen.insert(&pane.session_uid)
+            {
+                return Err(Status::invalid_argument(
+                    "PaneChats requires unique UUID session_uids",
+                ));
+            }
+        }
+        app.panes = panes.chats;
+        Ok(())
+    }
+
+    pub(super) fn validate_delivery(
+        &self,
+        request: &gitterm_core::task_host::exec::DeliveryRequest,
+    ) -> Result<(), String> {
+        let link = self.link.lock().expect("task link poisoned");
+        if link.deliveries.get(&request.id).is_some_and(|previous| {
+            previous.session_uid != request.session_uid || previous.prompt != request.prompt
+        }) {
+            return Err("delivery id reused with different contents".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn delivery_receipt(&self, id: &str) -> Option<DeliveryResult> {
+        self.link
+            .lock()
+            .expect("task link poisoned")
+            .deliveries
+            .get(id)
+            .map(LoggedDelivery::result)
+    }
+
+    pub(super) fn deliver_to_pane(
+        &self,
+        request: &gitterm_core::task_host::exec::DeliveryRequest,
+    ) -> Result<(), String> {
+        let mut link = self.link.lock().expect("task link poisoned");
+        let app = self.app.state.lock().expect("app link poisoned");
+        if !app.ready
+            || !app
+                .panes
+                .iter()
+                .any(|p| p.session_uid == request.session_uid && !p.busy)
+        {
+            return Ok(());
+        }
+        let Some(sender) = &link.sender else {
+            return Ok(());
+        };
+        let sender = sender.clone();
+        if let Some(previous) = link.deliveries.get(&request.id) {
+            if previous.session_uid != request.session_uid || previous.prompt != request.prompt {
+                return Err("pane delivery id reused with different contents".into());
+            }
+            if previous.status != "held" || link.pane_inflight.contains(&request.id) {
+                return Ok(());
+            }
+        } else {
+            link.deliveries.insert(
+                request.id.clone(),
+                LoggedDelivery {
+                    id: request.id.clone(),
+                    session_uid: request.session_uid.clone(),
+                    prompt: request.prompt.clone(),
+                    status: "held".into(),
+                    detail: "awaiting pane receipt".into(),
+                },
+            );
+            if let Err(error) = self.save_deliveries(&link) {
+                link.deliveries.remove(&request.id);
+                return Err(error);
+            }
+        }
+        link.pane_inflight.insert(request.id.clone());
+        let _ = sender.send(Ok(TaskHostEvent {
+            message: Some(task_host_event::Message::DeliverToPane(
+                super::protocol::v6::DeliverToPane {
+                    id: request.id.clone(),
+                    session_uid: request.session_uid.clone(),
+                    prompt: request.prompt.clone(),
+                },
+            )),
+        }));
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn pane_delivery_result(
+        &self,
+        result: super::protocol::v6::PaneDeliveryResult,
+    ) -> Result<(), Status> {
+        let mut link = self.link.lock().expect("task link poisoned");
+        if !self.app.state.lock().expect("app link poisoned").ready
+            || !link.pane_inflight.contains(&result.id)
+        {
+            return Err(Status::failed_precondition(
+                "pane receipt has no Ready-fenced request",
+            ));
+        }
+        if !matches!(result.status.as_str(), "delivered" | "held" | "failed") {
+            return Err(Status::invalid_argument("unknown pane receipt status"));
+        }
+        let previous = link
+            .deliveries
+            .get(&result.id)
+            .expect("pane ledger entry")
+            .clone();
+        let row = link
+            .deliveries
+            .get_mut(&result.id)
+            .expect("pane ledger entry");
+        row.status = result.status;
+        row.detail = result.detail;
+        if let Err(error) = self.save_deliveries(&link) {
+            link.deliveries.insert(result.id, previous);
+            return Err(Status::internal(error));
+        }
+        link.pane_inflight.remove(&result.id);
+        Ok(())
+    }
+
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn config(&self, start: &RemoteClaudeChatStart) -> Result<ClaudeSessionConfig, Status> {
@@ -213,7 +381,7 @@ impl LocalHost {
         // A fast resumed process may report Ready on another runtime thread.
         // Reserve its record before the event watcher can observe that report.
         let link = self.link.lock().expect("task link poisoned");
-        let allowed = !start.gitterm_tools || link.sender.is_none();
+        let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
         let attachment = chats
             .start_local(self.config(&start)?, metadata(&start), after, allowed)
@@ -249,7 +417,8 @@ impl LocalHost {
         if let Some(record) = record {
             if record.start.persist && record.start.resume.is_some() {
                 let link = self.link.lock().expect("task link poisoned");
-                let allowed = !record.start.gitterm_tools
+                let allowed = self.owns_tasks()
+                    || !record.start.gitterm_tools
                     || link.sender.is_none()
                     || self
                         .app
@@ -318,7 +487,7 @@ impl LocalHost {
         if let Some(chats) = self.chats.upgrade() {
             for id in ids {
                 if let Some(chat) = chats.get(&id) {
-                    chat.set_launch_allowed(false, false);
+                    chat.set_launch_allowed(self.owns_tasks(), false);
                 }
             }
         }
@@ -795,7 +964,7 @@ pub fn validate_start(start: &RemoteClaudeChatStart, local: bool) -> Result<(), 
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| {
@@ -974,6 +1143,150 @@ mod tests {
             cost_usd: None,
             rate_limit: None,
         }
+    }
+
+    #[tokio::test]
+    async fn owned_sink_delivers_once_without_any_app_and_reuses_p2_ledger() {
+        use crate::agentd::task_host::{AgentDeliverySink, AgentTaskHost};
+        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+        let root = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let workspace = json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":root.path(),"repos":[root.path()],"color":"Blue","tabs":[]}],"active_workspace":0});
+        std::fs::write(
+            desktop.path().join("workspaces.json"),
+            workspace.to_string(),
+        )
+        .unwrap();
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            root.path(),
+            Arc::new(crate::agentd::sessions::SessionManager::default()),
+            &host,
+        )
+        .unwrap()
+        .unwrap();
+        let attachment = host.start(start(root.path()), None).unwrap();
+        let sink = AgentDeliverySink(Arc::downgrade(&host));
+        let request = DeliveryRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_uid: start(root.path()).session_uid,
+            prompt: "durable result".into(),
+        };
+        let caller = host
+            .app
+            .tasks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .callers
+            .caller(&request.session_uid)
+            .unwrap();
+        assert_eq!(caller.tab.home, root.path());
+        assert_eq!(caller.tab.repos, vec![root.path().to_path_buf()]);
+        // The same proxy descriptors work with no app linked; task MCP is core's
+        // real streamable HTTP server, browser MCP still reports app closed.
+        let client = hyper::Client::new();
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
+        let response = client
+            .request(
+                hyper::Request::builder()
+                    .method(hyper::Method::POST)
+                    .uri(format!(
+                        "{}/tasks/mcp?caller={}",
+                        host.proxy.endpoint, request.session_uid
+                    ))
+                    .header("authorization", format!("Bearer {}", host.proxy.token))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(hyper::Body::from(initialize.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        let response = client
+            .request(
+                hyper::Request::builder()
+                    .method(hyper::Method::POST)
+                    .uri(format!(
+                        "{}/browser/mcp?caller={}",
+                        host.proxy.endpoint, request.session_uid
+                    ))
+                    .header("authorization", format!("Bearer {}", host.proxy.token))
+                    .body(hyper::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(sink.chat_state(&request.session_uid).unwrap().is_some());
+        assert_eq!(
+            sink.deliver(request.clone()).await.unwrap(),
+            DeliveryStatus::Held
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.receipt(&request.id).unwrap() != Some(DeliveryStatus::Delivered) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sink.deliver(request.clone()).await.unwrap(),
+            DeliveryStatus::Delivered
+        );
+        assert_eq!(state.lock().unwrap().commands.len(), 1);
+        let rows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("deliveries.json")).unwrap())
+                .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], request.id);
+        assert_eq!(rows[0]["status"], "delivered");
+        // Caller roots are resolved afresh and closure revokes authority.
+        let mut changed = workspace;
+        changed["workspaces"][0]["repos"] = json!([]);
+        std::fs::write(desktop.path().join("workspaces.json"), changed.to_string()).unwrap();
+        let current = host
+            .app
+            .tasks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .callers
+            .caller(&request.session_uid)
+            .unwrap();
+        assert_ne!(caller, current);
+        chats
+            .get(&attachment.opened.chat_id)
+            .unwrap()
+            .ingest(&HarnessEvent::ProcessExited { code: Some(0) });
+        assert!(host
+            .app
+            .tasks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .callers
+            .caller(&request.session_uid)
+            .is_err());
+        owner.shutdown().await.unwrap();
+        drop(attachment);
+        drop(host);
+        drop(chats);
+        let restarted_chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let restarted = LocalHost::new(&restarted_chats, root.path(), "fixture".into()).unwrap();
+        let sink = AgentDeliverySink(Arc::downgrade(&restarted));
+        assert_eq!(
+            sink.receipt(&request.id).unwrap(),
+            Some(DeliveryStatus::Delivered)
+        );
     }
 
     #[tokio::test]

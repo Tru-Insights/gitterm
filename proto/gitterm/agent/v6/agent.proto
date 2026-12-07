@@ -547,4 +547,21 @@ message PaneDeliveryResult { string id = 1; string status = 2; string detail = 3
 // App -> agent, after Ready. Full replacement snapshot, including empty to clear.
 // These are app-owned pane chats only; stale streams confer no caller authority.
 message PaneChats { repeated PaneChat chats = 1; }
-message PaneChat { string session_uid = 1; bool busy = 2; }
+message PaneChat {
+  string session_uid = 1;
+  bool busy = 2;
+  optional string chat_session_id = 3;
+  string workspace = 4;
+  string cwd = 5;
+  string home = 6;
+  repeated string repos = 7;
+  bool remote = 8;
+  PaneChatTarget target = 9;
+}
+// Runtime incarnation and task bindings; absent facts confer no authority.
+message PaneChatTarget {
+  uint64 tab_id = 1;
+  uint64 workspace_uid = 2;
+  optional string task_id = 3;
+  optional string task_session_id = 4;
+}
