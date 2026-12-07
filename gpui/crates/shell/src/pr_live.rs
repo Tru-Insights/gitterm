@@ -79,6 +79,7 @@ impl Snapshot {
 #[derive(Clone)]
 pub(crate) struct LivePrs {
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
+    local_chat_index: crate::data::LocalChatIndexOwner,
     pub root: PathBuf,
     home: Option<PathBuf>,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
@@ -106,12 +107,17 @@ fn read_pr_index(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
     links: &[chat_facts::ChildLink],
     home: Option<&std::path::Path>,
+    local_chat_index: &crate::data::LocalChatIndexOwner,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
     // The Live reader already catches up unhosted chats and attaches facts.
     // A second catch-up with an empty hosted set rescans active conversations
     // that Iced leaves to their live writers.
     let mut index = home
-        .map(|home| crate::data::read_live_chat_index(config, workspaces, home))
+        .map(|home| {
+            let mut entries = crate::data::read_local_chat_index_with(local_chat_index, home);
+            crate::data::catch_up_workspace_index(config, workspaces, home, &mut entries);
+            entries
+        })
         .unwrap_or_default();
     for entry in chat_facts::saved_facts_index(&chat_facts::facts_dir(config), links, |message| {
         eprintln!("{message}")
@@ -141,6 +147,7 @@ impl LivePrs {
         assert!(!services.is_preview());
         let this = Self {
             read_cache: Default::default(),
+            local_chat_index: crate::data::local_chat_index_owner(),
             root: services.state_root().into(),
             #[cfg(not(test))]
             home: dirs::home_dir(),
@@ -282,9 +289,15 @@ impl LivePrs {
         let facts = chat_facts::facts_dir(&self.root);
         let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
         if explicit_refresh {
-            crate::data::clear_local_chat_index();
+            crate::data::clear_local_chat_repo_roots(&self.local_chat_index);
         }
-        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
+        let index = read_pr_index(
+            &self.root,
+            &workspaces,
+            &links,
+            self.home.as_deref(),
+            &self.local_chat_index,
+        );
         let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
@@ -870,6 +883,7 @@ impl LivePrs {
     ) -> Self {
         Self {
             read_cache: Default::default(),
+            local_chat_index: Arc::new(Mutex::new(Default::default())),
             root: root.into(),
             home: Some(root.join("home")),
             services: Arc::new(
@@ -1142,7 +1156,7 @@ pub(crate) mod tests {
         std::fs::write(
             &transcript,
             serde_json::json!({
-                "type":"user", "cwd":dir.path().join("missing-cwd"),
+                "type":"user", "cwd":dir.path(),
                 "message":{"content":"Example fixture title"}
             })
             .to_string(),
@@ -1150,15 +1164,26 @@ pub(crate) mod tests {
         .unwrap();
         live.refresh_for_publish();
         assert_eq!(live.snapshot().index.len(), 1);
-        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+        assert_eq!(
+            live.local_chat_index
+                .lock()
+                .unwrap()
+                .counts()
+                .transcripts_parsed,
+            1
+        );
         let before = live.snapshot();
         for _ in 0..5 {
             assert!(!live.refresh_for_publish());
-            assert_eq!(crate::data::local_chat_index_counts(), Default::default());
+            assert_eq!(
+                live.local_chat_index.lock().unwrap().counts(),
+                Default::default()
+            );
         }
-        // Both readers share the already-warmed metadata owner.
-        crate::workspace_config::read_iced_chat_index(dir.path(), &home);
-        assert_eq!(crate::data::local_chat_index_counts(), Default::default());
+        assert_eq!(
+            live.local_chat_index.lock().unwrap().counts(),
+            Default::default()
+        );
         let old = std::fs::metadata(&transcript).unwrap().modified().unwrap();
         std::fs::File::options()
             .write(true)
@@ -1171,7 +1196,14 @@ pub(crate) mod tests {
         let after = live.snapshot();
         assert_ne!(before.index, after.index);
         assert!(before.rendered_eq(&after));
-        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+        assert_eq!(
+            live.local_chat_index
+                .lock()
+                .unwrap()
+                .counts()
+                .transcripts_parsed,
+            1
+        );
         // A title change for an admitted group is a rendered change.
         std::fs::write(
             dir.path().join("workspaces.json"),
@@ -1197,14 +1229,22 @@ pub(crate) mod tests {
         std::fs::write(
             &transcript,
             serde_json::json!({"type":"user",
-            "cwd":dir.path().join("missing-cwd"), "message":{"content":"Changed title"}})
+            "cwd":dir.path(), "message":{"content":"Changed title"}})
             .to_string(),
         )
         .unwrap();
         assert!(live.refresh_for_publish());
         live.request_refresh();
         live.refresh_for_publish();
-        assert_eq!(crate::data::local_chat_index_counts().transcripts_parsed, 1);
+        assert_eq!(
+            live.local_chat_index
+                .lock()
+                .unwrap()
+                .counts()
+                .transcripts_parsed,
+            0
+        );
+        assert_eq!(live.local_chat_index.lock().unwrap().counts().git_calls, 1);
     }
 
     #[test]
@@ -1237,14 +1277,15 @@ pub(crate) mod tests {
             "placeholder-chat",
         )
         .unwrap();
-        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home));
+        let owner = crate::data::local_chat_index_owner();
+        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home), &owner);
         assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
         assert!(
             !facts.exists(),
             "hosted chat must not be caught up a second time"
         );
         workspace.tabs.clear();
-        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home));
+        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home), &owner);
         assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
         let saved = chat_facts::load_facts(&facts).unwrap().unwrap();
         assert_eq!(saved.prs.len(), 1);

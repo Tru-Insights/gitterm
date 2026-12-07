@@ -3535,7 +3535,9 @@ impl crate::Shell {
                                     "Local transcript source not available in preview".to_string()
                                 })?;
                                 if force_index {
-                                    crate::data::clear_local_chat_index();
+                                    crate::data::clear_local_chat_repo_roots(
+                                        &crate::data::local_chat_index_owner(),
+                                    );
                                 }
                                 let mut entries = crate::data::read_local_chat_index(&home);
                                 if let Some(source) = source {

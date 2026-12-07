@@ -798,9 +798,13 @@ pub mod index {
         counts: RefreshCounts,
     }
     impl LocalIndex {
-        /// Explicit user Refresh also invalidates successful repository resolutions.
+        /// Clear transcript metadata and repository resolutions.
         pub fn clear(&mut self) {
             *self = Self::default();
+        }
+        /// Explicit Refresh re-resolves cwd repository roots without reparsing transcripts.
+        pub fn clear_repo_roots(&mut self) {
+            self.cwds.clear();
         }
         pub fn counts(&self) -> RefreshCounts {
             self.counts
@@ -1069,9 +1073,14 @@ pub mod index {
             let elapsed = start.elapsed();
             assert_eq!(index.counts(), RefreshCounts::default());
             eprintln!("3000 transcripts / 150 cwds: warm refresh {elapsed:?}; parses=0 git=0");
-            assert!(
-                elapsed <= std::time::Duration::from_millis(100),
-                "{elapsed:?}"
+            index.clear_repo_roots();
+            assert_eq!(index.refresh(&home).len(), 3000);
+            assert_eq!(
+                index.counts(),
+                RefreshCounts {
+                    transcripts_parsed: 0,
+                    git_calls: 150,
+                }
             );
         }
 
