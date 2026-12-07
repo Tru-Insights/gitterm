@@ -90,6 +90,7 @@ pub(crate) enum Host {
         runtime: tokio::runtime::Handle,
         callers: Vec<String>,
         generation: u64,
+        link_generation: String,
     },
 }
 impl Host {
@@ -171,13 +172,19 @@ impl Host {
                 })
                 .await;
         }
+        let Self::Agent {
+            callers,
+            link_generation,
+            ..
+        } = self
+        else {
+            unreachable!()
+        };
         let response = self
             .remote(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
                 labels: labels.clone(),
-                callers: match self {
-                    Self::Agent { callers, .. } => callers.clone(),
-                    _ => vec![],
-                },
+                link_generation: link_generation.clone(),
+                callers: callers.clone(),
             })
             .await?;
         Ok((
@@ -836,6 +843,67 @@ mod tests {
     use super::*;
     use gitterm_browser::browser_control::BrowserViewport;
     use std::time::SystemTime;
+    #[tokio::test]
+    async fn browser_snapshot_carries_its_originating_link_generation() {
+        use gitterm_browser::browser_mcp::{BrowserUiRequest, BrowserUiResponse};
+        struct Link(std::sync::Mutex<Vec<(String, Vec<String>)>>);
+        impl crate::local_agent::LocalAgentLink for Link {
+            fn connect(
+                &self,
+                _: crate::local_agent::Hello,
+            ) -> Result<crate::local_agent::Connection, String> {
+                Err("fixture".into())
+            }
+            fn browser_ui(&self, request: BrowserUiRequest) -> Result<BrowserUiResponse, String> {
+                let BrowserUiRequest::Snapshot {
+                    link_generation,
+                    callers,
+                    ..
+                } = request
+                else {
+                    panic!("expected snapshot")
+                };
+                self.0.lock().unwrap().push((link_generation, callers));
+                Err("captured".into())
+            }
+        }
+        let link = Arc::new(Link(std::sync::Mutex::new(vec![])));
+        let old = Host::Agent {
+            link: link.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            callers: vec!["old-caller".into()],
+            generation: 1,
+            link_generation: "old-link".into(),
+        };
+        let mut replacement = old.clone();
+        if let Host::Agent {
+            link_generation,
+            callers,
+            generation,
+            ..
+        } = &mut replacement
+        {
+            *link_generation = "new-link".into();
+            *callers = vec!["new-caller".into()];
+            *generation = 2;
+        }
+        // The old queued host is dispatched after its replacement is installed.
+        assert!(
+            replacement
+                .refresh(HashMap::new(), HashMap::new())
+                .await
+                .is_err()
+        );
+        assert!(old.refresh(HashMap::new(), HashMap::new()).await.is_err());
+        assert_eq!(
+            *link.0.lock().unwrap(),
+            vec![
+                ("new-link".into(), vec!["new-caller".into()]),
+                ("old-link".into(), vec!["old-caller".into()]),
+            ]
+        );
+    }
+
     #[gpui::test]
     fn tru274_w6a_bg102_server_failure_is_visible_with_controls_off(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {

@@ -1100,6 +1100,7 @@ impl TaskHostOwner {
             return self.agent.linked().then(|| crate::browser::Host::Agent {
                 link: mirror.link.clone(),
                 generation: self.agent.generation,
+                link_generation: mirror.link_generation.clone(),
                 runtime: servers.runtime.handle().clone(),
                 callers: self
                     .terminal_callers

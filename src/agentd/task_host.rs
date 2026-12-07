@@ -254,11 +254,16 @@ impl AgentTaskHost {
         &self,
         request: gitterm_browser::browser_mcp::BrowserUiRequest,
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
-        if let gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot { callers, .. } = &request {
+        if let gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+            callers,
+            link_generation,
+            ..
+        } = &request
+        {
             self.local
                 .upgrade()
                 .ok_or("browser owner stopped")?
-                .set_browser_callers(callers)?;
+                .set_browser_callers(callers, link_generation)?;
         }
         self.browser.connection.desktop(request).await
     }

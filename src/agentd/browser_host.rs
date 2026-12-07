@@ -77,19 +77,16 @@ impl BrowserHost {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 tokio::select! { _ = stopped.cancelled() => break, _ = tick.tick() => {} }
-                let owners = active.lock().unwrap().clone();
-                for (uid, generation) in owners {
-                    if check(uid.clone(), Some(generation)).await.is_ok() {
-                        continue;
+                reap_callers(&active, &check, |uid| {
+                    let engine = engine.clone();
+                    async move {
+                        engine
+                            .release_owners(&[uid].into_iter().collect())
+                            .await
+                            .map_err(|e| e.to_string())
                     }
-                    let closed = [uid.clone()].into_iter().collect();
-                    match engine.release_owners(&closed).await {
-                        Ok(()) => {
-                            active.lock().unwrap().remove(&uid);
-                        }
-                        Err(error) => eprintln!("[agent] release closed browser caller: {error}"),
-                    }
-                }
+                })
+                .await;
             }
         });
         let server = server.with_caller_admission(admission);
@@ -124,5 +121,31 @@ impl Drop for BrowserHost {
             cleanup.abort();
         }
         self.server.abort();
+    }
+}
+
+pub(super) async fn reap_callers<F, Fut>(
+    active: &Mutex<HashMap<String, u64>>,
+    check: &BrowserCallerAdmission,
+    mut release: F,
+) where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let owners = active.lock().unwrap().clone();
+    for (uid, generation) in owners {
+        if check(uid.clone(), Some(generation)).await.is_ok() {
+            continue;
+        }
+        match release(uid.clone()).await {
+            Ok(()) => {
+                let mut active = active.lock().unwrap();
+                // Admission can install a fresh generation while release awaits CDP.
+                if active.get(&uid) == Some(&generation) {
+                    active.remove(&uid);
+                }
+            }
+            Err(error) => eprintln!("[agent] release closed browser caller: {error}"),
+        }
     }
 }

@@ -153,6 +153,7 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
             &gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
                 labels: Default::default(),
                 callers: vec![],
+                link_generation: String::new(),
             },
         )
         .unwrap(),

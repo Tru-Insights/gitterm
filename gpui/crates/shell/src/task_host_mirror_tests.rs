@@ -213,6 +213,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
         .send(MirrorEvent::TaskMcp {
             browser_url: "http://127.0.0.1:23458/mcp".into(),
             browser_token: "browser-bearer".into(),
+            link_generation: "first-link".into(),
             url: "http://127.0.0.1:23456/mcp".into(),
             token: "fixture-agent-bearer".into(),
         })
@@ -238,7 +239,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
         )));
         assert!(!owner.has_browser_listener());
         assert!(owner.chat_mcp_ready());
-        assert!(matches!(owner.browser_host(), Some(crate::browser::Host::Agent { .. })));
+        assert!(matches!(owner.browser_host(), Some(crate::browser::Host::Agent { link_generation, .. }) if link_generation == "first-link"));
         assert_eq!(owner.browser_environment("pane"), vec![
             (gitterm_browser::browser_mcp::BROWSER_MCP_URL_ENV.into(), "http://127.0.0.1:23458/mcp?caller=pane".into()),
             (gitterm_browser::browser_mcp::BROWSER_MCP_TOKEN_ENV.into(), "browser-bearer".into()),
@@ -487,6 +488,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
         .send(MirrorEvent::TaskMcp {
             browser_url: "http://127.0.0.1:23458/mcp".into(),
             browser_token: "browser-bearer".into(),
+            link_generation: "first-link".into(),
             url: "http://127.0.0.1:23456/mcp".into(),
             token: "first-bearer".into(),
         })
@@ -645,6 +647,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
         .send(MirrorEvent::TaskMcp {
             browser_url: "http://127.0.0.1:23459/mcp".into(),
             browser_token: "browser-bearer-2".into(),
+            link_generation: "second-link".into(),
             url: "http://127.0.0.1:23457/mcp".into(),
             token: "second-bearer".into(),
         })

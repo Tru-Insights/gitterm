@@ -1,5 +1,5 @@
 //! Stable authenticated loopback front for the app-owned MCP servers.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::protocol::v6::TaskHostHello;
@@ -23,7 +23,9 @@ pub struct AppConnection {
     pub ready: bool,
     pub accepted: HashSet<String>,
     pub panes: Vec<super::protocol::v6::PaneChat>,
-    pub browser_callers: HashSet<String>,
+    pub browser_callers: HashMap<String, u64>,
+    pub browser_generation: u64,
+    pub link_generation: String,
 }
 
 pub struct McpProxy {

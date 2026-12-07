@@ -305,6 +305,8 @@ pub enum BrowserUiRequest {
     Snapshot {
         labels: std::collections::HashMap<String, String>,
         callers: Vec<String>,
+        /// Originating owning-agent link, as supplied in TaskMcp.
+        link_generation: String,
     },
     Open,
     Focus,

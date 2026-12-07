@@ -347,6 +347,7 @@ impl TaskHostOwner {
                 token,
                 browser_url,
                 browser_token,
+                link_generation,
             } => {
                 if let Some(mirror) = &mut self.mirror {
                     let connections =
@@ -358,6 +359,7 @@ impl TaskHostOwner {
                         Ok((task, browser)) => {
                             mirror.mcp = Some(task);
                             mirror.browser = Some(browser);
+                            mirror.link_generation = link_generation;
                         }
                         Err(error) => self.raise(error, cx),
                     }

@@ -80,6 +80,7 @@ impl Decision {
                 link,
                 mcp: None,
                 browser: None,
+                link_generation: String::new(),
                 workers: vec![],
                 revision: None,
                 panes: None,
@@ -95,6 +96,7 @@ pub(super) struct Mirror {
     pub(super) link: Arc<dyn LocalAgentLink>,
     pub mcp: Option<TaskMcpConnection>,
     pub browser: Option<BrowserMcpEndpoint>,
+    pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
     revision: Option<u64>,
     panes: Option<PaneChats>,
@@ -620,6 +622,7 @@ impl TaskHostOwner {
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp = None;
             mirror.browser = None;
+            mirror.link_generation.clear();
             mirror.panes = None;
         }
     }

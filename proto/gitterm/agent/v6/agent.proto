@@ -468,7 +468,14 @@ message TaskHostEvent {
 // Agent -> app, before ReplayDone on every link while the agent owns tasks:
 // its loopback task and browser MCP endpoints and bearers, for pane descriptors.
 // A new link (reconnect or agent restart) always carries the current value.
-message TaskMcp { string url = 1; string token = 2; string browser_url = 3; string browser_token = 4; }
+message TaskMcp {
+  string url = 1;
+  string token = 2;
+  string browser_url = 3;
+  string browser_token = 4;
+  // Opaque per-link identity for browser caller snapshots; renewed on reconnect.
+  string link_generation = 5;
+}
 message ChatRegistered {
   string session_uid = 1;
   string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.

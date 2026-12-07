@@ -127,6 +127,7 @@ pub enum Event {
         token: String,
         browser_url: String,
         browser_token: String,
+        link_generation: String,
     },
     DeliverToPane(DeliverToPane),
     Registered {
@@ -277,6 +278,7 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
             token: m.token,
             browser_url: m.browser_url,
             browser_token: m.browser_token,
+            link_generation: m.link_generation,
         },
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,
@@ -314,6 +316,7 @@ mod tests {
                 token: "task-fixture".into(),
                 browser_url: "http://127.0.0.1:2/mcp".into(),
                 browser_token: "browser-fixture".into(),
+                link_generation: "link-fixture".into(),
             })),
         };
         assert_eq!(
@@ -323,6 +326,7 @@ mod tests {
                 token: "task-fixture".into(),
                 browser_url: "http://127.0.0.1:2/mcp".into(),
                 browser_token: "browser-fixture".into(),
+                link_generation: "link-fixture".into(),
             })
         );
     }
