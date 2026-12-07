@@ -260,7 +260,7 @@ fn live_servers(
     validate_live_host(services, host.host().services())?;
     let servers = host.acp_mcp_servers(caller);
     anyhow::ensure!(
-        servers.len() == 2,
+        (host.tasks_read_only() && !host.is_shut_down()) || servers.len() == 2,
         "Live ACP task/browser host has shut down"
     );
     Ok(servers)

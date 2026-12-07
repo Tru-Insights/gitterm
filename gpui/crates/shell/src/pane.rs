@@ -59,6 +59,8 @@ pub struct Pane {
     pub(crate) terminal_title: Option<String>,
     terminal_input_answered: bool,
     center_terminal: bool,
+    /// This terminal owns an attach bridge, not the task worker.
+    pub(crate) worker_attach: bool,
     pub(crate) exited: bool,
     pub(crate) exit_pending: bool,
     pub(crate) terminal_cwd: Option<std::path::PathBuf>,
@@ -382,6 +384,7 @@ impl Pane {
                 kind,
                 PaneKind::CenterTerminal(..) | PaneKind::StoppedTerminal(_, true)
             ),
+            worker_attach: false,
             exited: false,
             exit_pending: false,
             terminal_cwd,

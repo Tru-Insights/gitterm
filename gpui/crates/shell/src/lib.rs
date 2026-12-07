@@ -558,6 +558,23 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
+            if host.read(cx).tasks_read_only()
+                && let Some(notice) = host.read(cx).notice.clone()
+            {
+                owner.update(cx, |owner, cx| {
+                    owner.error = Some(notice);
+                    cx.notify();
+                });
+            }
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, event: &task_host::TaskNotice, cx| {
+                    shell.owner.update(cx, |owner, cx| {
+                        owner.error = Some(event.0.clone());
+                        cx.notify();
+                    });
+                },
+            ));
             subscriptions.push(cx.subscribe(
                 &host,
                 |shell, _, event: &task_host::BrowserStopped, cx| {
@@ -1268,6 +1285,29 @@ impl Shell {
             return;
         };
         let callers = self.terminal_callers(cx);
+        let active = self.active_workspace(cx);
+        if host.read(cx).tasks_read_only() {
+            let app: &App = cx;
+            let chats = self
+                .workspaces
+                .iter()
+                .flat_map(|state| {
+                    state.sessions.iter().filter_map(move |session| {
+                        let pane = state.panes.get(&session_pane_id(session.id))?.read(app);
+                        let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
+                            return None;
+                        };
+                        Some((
+                            chat.read(app).target().session_uid,
+                            pane.title.clone(),
+                            active == Some(state.workspace.id)
+                                && state.active_session == Some(session.id),
+                        ))
+                    })
+                })
+                .collect();
+            host.update(cx, |host, cx| host.set_pane_chat_metadata(chats, cx));
+        }
         host.update(cx, |host, _| host.terminal_callers = callers);
         let panes = self.task_panes(cx);
         if host.read(cx).panes() != panes.as_slice() {
@@ -2167,6 +2207,7 @@ impl Shell {
             pane.startup_command = launched.startup_command.clone();
             pane.chat_session_id = launched.chat_session_id.clone();
             pane.title = launched.title.clone();
+            pane.worker_attach = launched.worker_attach;
             cx.notify();
         });
         let id = self
@@ -2729,6 +2770,7 @@ fn build_workspace(
             adopted.push(adopt_view(&pane, view, restored.target.clone(), window, cx));
             pane.update(cx, |pane, _| {
                 pane.title = restored.title.clone();
+                pane.worker_attach = restored.worker_attach;
                 pane.startup_command = restored.startup_command.clone();
                 pane.chat_session_id = restored.chat_session_id.clone();
             });
@@ -2908,13 +2950,16 @@ impl Shell {
                         .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
                     placement: gitterm_core::workspace::BarChip {
                         group,
+                        host_mirror: saved
+                            .is_some_and(|w| crate::remote_workspaces::name(w).is_some()),
                         work: saved.is_some_and(|w| {
-                            gitterm_core::work::catalog::is_work(
-                                &w.chats,
-                                self.owner.read(cx).iced_catalog().is_some_and(|c| {
-                                    c.claims.contains(&(state.workspace.id.0 as usize - 1))
-                                }),
-                            )
+                            crate::remote_workspaces::name(w).is_some()
+                                || gitterm_core::work::catalog::is_work(
+                                    &w.chats,
+                                    self.owner.read(cx).iced_catalog().is_some_and(|c| {
+                                        c.claims.contains(&(state.workspace.id.0 as usize - 1))
+                                    }),
+                                )
                         }),
                         parked: !state.on_bar(),
                     },
@@ -6979,7 +7024,20 @@ impl Shell {
         });
         match target {
             Ok((workspace, session)) => self.select_host_session(workspace, session, window, cx),
-            Err(message) => return Some(message),
+            Err(message) => {
+                if let gitterm_core::tasks::DelegationChild::TaskSession {
+                    task_session_id: Some(session),
+                    ..
+                } = &worker.child
+                {
+                    match self.attach_worker_session(session, window, cx) {
+                        Ok(true) => return None,
+                        Ok(false) => {}
+                        Err(error) => return Some(error),
+                    }
+                }
+                return Some(message);
+            }
         }
         None
     }

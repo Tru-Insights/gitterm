@@ -137,7 +137,10 @@ impl TaskHostOwner {
     /// Live uses the locked durable store; fixture delivery stays scoped to
     /// its preview copy. Plain Preview never reaches core's receipt retry.
     fn delivers(&mut self) -> bool {
-        if (!self.is_live() && self.fixtures.is_empty()) || self.is_shut_down() {
+        if self.task_read_only
+            || (!self.is_live() && self.fixtures.is_empty())
+            || self.is_shut_down()
+        {
             return false;
         }
         if self.is_live() {
@@ -237,6 +240,49 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) {
         use gitterm_gpui_chat::interactions::TranscriptAction as A;
+        if self.task_read_only {
+            use gitterm_core::remote::client::{
+                DismissDelegationAction, HostAction, SendDelegationAction,
+            };
+            let Some(pane) = chat_pane(tab_id, cx) else {
+                return;
+            };
+            let session_uid = pane.read(cx).target().session_uid;
+            let action = match action {
+                A::SendDelegation { id, finding_ids } => {
+                    HostAction::SendDelegation(SendDelegationAction {
+                        session_uid,
+                        delegation_id: id,
+                        finding_ids,
+                    })
+                }
+                A::Dismiss(request) => HostAction::DismissDelegation(DismissDelegationAction {
+                    session_uid,
+                    delegation_id: request.id,
+                }),
+                _ => {
+                    self.card_notice(
+                        tab_id,
+                        "This task action is unavailable while the agent owns tasks".into(),
+                        cx,
+                    );
+                    return;
+                }
+            };
+            match self.mirror_action(action, cx) {
+                Ok(job) => {
+                    cx.spawn(async move |owner, cx| {
+                        if let Err(error) = job.await {
+                            let _ =
+                                owner.update(cx, |owner, cx| owner.card_notice(tab_id, error, cx));
+                        }
+                    })
+                    .detach();
+                }
+                Err(error) => self.card_notice(tab_id, error, cx),
+            }
+            return;
+        }
         if !self.is_live() || !self.delivers() {
             return;
         }

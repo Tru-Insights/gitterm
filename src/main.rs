@@ -14230,6 +14230,7 @@ impl App {
                 group: self.machine_group_key(ws),
                 work: ws.is_work(),
                 parked: ws.running_park.is_some(),
+                host_mirror: false,
             })
             .collect()
     }

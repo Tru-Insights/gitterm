@@ -239,6 +239,26 @@ fn close_copy_explains_real_counts_and_continuations_in_order() {
 }
 
 #[test]
+fn many_shared_repos_fold_into_one_line() {
+    let shared: Vec<(String, String)> = (0..4)
+        .map(|i| (format!("repo{i}"), "Other".to_string()))
+        .collect();
+    let model = WorkspaceSheet::open(
+        &state(),
+        1,
+        WorkspaceFacts {
+            terminals: 1,
+            shared_repos: &shared,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lines = model.lines();
+    assert!(lines.contains(&"4 repos stay open in other workspaces.".to_string()));
+    assert!(!lines.iter().any(|line| line.starts_with("repo0")));
+}
+
+#[test]
 fn all_workspace_outcomes_and_keyboard_defaults_match_iced() {
     let mut close = sheet(false);
     close.set_note("hidden edit".into());

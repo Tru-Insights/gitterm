@@ -14,3 +14,5 @@ pub mod mcp_proxy;
 pub mod worker_terminals;
 
 pub mod task_host;
+
+mod task_executor;

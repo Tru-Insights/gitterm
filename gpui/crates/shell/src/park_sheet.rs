@@ -27,6 +27,7 @@ use gpui_component::{
 #[path = "park_sheet_tests.rs"]
 mod tests;
 
+const MAX_SHARED_LINES: usize = 3;
 const ALTERNATIVE: &str = "Park keeps its tabs to come back to; Close removes it for good.";
 const STOP_DESCRIPTION: &str = "It leaves the bar and keeps its tabs. Its terminals and chats stop; Resume from ⏸ parked brings them back.";
 const RUN_DESCRIPTION: &str = "It leaves the bar and keeps its tabs. Its terminals and chats keep running; it comes back to the bar when a chat needs you, finishes or fails.";
@@ -218,12 +219,20 @@ impl WorkspaceSheet {
         if facts.others_have_chats {
             close_lines.push("Chats in other workspaces keep running.".into());
         }
-        close_lines.extend(
-            facts
-                .shared_repos
-                .iter()
-                .map(|(repo, ws)| format!("{repo} stays open in {ws}.")),
-        );
+        // A long list pushed the sheet's buttons off-screen (a 30-repo workspace).
+        if facts.shared_repos.len() > MAX_SHARED_LINES {
+            close_lines.push(format!(
+                "{} repos stay open in other workspaces.",
+                facts.shared_repos.len()
+            ));
+        } else {
+            close_lines.extend(
+                facts
+                    .shared_repos
+                    .iter()
+                    .map(|(repo, ws)| format!("{repo} stays open in {ws}.")),
+            );
+        }
         close_lines.push(ALTERNATIVE.into());
         Some(Self {
             target,

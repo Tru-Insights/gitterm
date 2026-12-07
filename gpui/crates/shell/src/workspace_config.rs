@@ -347,8 +347,10 @@ impl IcedCatalog {
             .map(|&index| (index, &self.workspaces[index]))
             .map(|(index, w)| BarChip {
                 group: iced_group(w),
-                work: gitterm_core::work::catalog::is_work(&w.chats, self.claims.contains(&index)),
+                work: crate::remote_workspaces::name(w).is_some()
+                    || gitterm_core::work::catalog::is_work(&w.chats, self.claims.contains(&index)),
                 parked: !w.active,
+                host_mirror: crate::remote_workspaces::name(w).is_some(),
             })
             .collect();
         let active = active

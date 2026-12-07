@@ -71,6 +71,7 @@ const LAUNCHER_SET: [&str; 7] = [
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalLaunched {
     pub focus: bool,
+    pub worker_attach: bool,
     pub session_id: String,
     pub title: String,
     pub cwd: PathBuf,
@@ -216,6 +217,29 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let label = "task_launch_session";
+        if self.task_read_only {
+            let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
+            let preset_name = preset_index
+                .map(|index| {
+                    settings
+                        .agent_presets
+                        .get(index)
+                        .map(|preset| preset.name.clone())
+                        .ok_or_else(|| "The selected agent preset is unavailable".to_string())
+                })
+                .transpose()?;
+            self.mirror_action(
+                gitterm_core::remote::client::HostAction::LaunchFromUi(
+                    gitterm_core::remote::client::LaunchFromUiAction {
+                        task_id: task_id.into(),
+                        preset_name,
+                    },
+                ),
+                cx,
+            )?
+            .detach();
+            return Ok(serde_json::json!({"task_id": task_id, "pending": true}));
+        }
         if !self.own_tasks.contains(task_id) {
             return Err(preview_notice(label));
         }
@@ -379,6 +403,8 @@ impl TaskHostOwner {
             .as_ref()
             .ok_or(SHUT_DOWN)?
             .task_mcp
+            .as_ref()
+            .ok_or(SHUT_DOWN)?
             .notify_endpoint();
         // A transcript lives where the fixture child's Claude writes it.
         let projects = runs::value_of(&env, "CLAUDE_CONFIG_DIR")
@@ -478,6 +504,7 @@ impl TaskHostOwner {
             .find(|session| session.task_session_id == session_id)
             .map_or("Terminal", |session| session.label.as_str());
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             title: format!("{label} · {}", task.title),
             session_id,
@@ -706,6 +733,8 @@ impl TaskHostOwner {
                 .as_ref()
                 .ok_or(SHUT_DOWN)?
                 .task_mcp
+                .as_ref()
+                .ok_or(SHUT_DOWN)?
                 .notify_endpoint();
             let command = match command {
                 Some(command) if backend == Some(HarnessConversationBackend::Codex) => {
@@ -898,6 +927,7 @@ impl TaskHostOwner {
             .and_then(|item| item.conversation.as_ref())
             .map(|conversation| conversation.session_id.clone());
         cx.emit(TerminalLaunched {
+            worker_attach: false,
             focus,
             session_id: session_id.clone(),
             title: format!("{child_label} · {}", task.title),
@@ -1145,6 +1175,12 @@ impl TaskHostOwner {
     }
     /// Whether launched session `session_id` shows Iced's input-needed attention.
     pub(crate) fn needs_input(&self, session_id: &str) -> bool {
+        if let Some(mirror) = &self.mirror {
+            return mirror
+                .workers
+                .iter()
+                .any(|worker| worker.task_session_id == session_id && worker.needs_input);
+        }
         self.launched
             .get(session_id)
             .is_some_and(|launched| launched.needs_input.load(Ordering::Relaxed))
@@ -1154,6 +1190,13 @@ impl TaskHostOwner {
     /// session is observably live (Iced's `task_live_state.is_some()`, the
     /// fact its close prompt reads).
     pub(crate) fn launched_live(&self, session_id: &str) -> Option<bool> {
+        if let Some(mirror) = &self.mirror {
+            return mirror
+                .workers
+                .iter()
+                .find(|worker| worker.task_session_id == session_id)
+                .map(|worker| worker.live);
+        }
         self.launched
             .get(session_id)
             .map(|launched| launched.live.is_some())
@@ -1400,6 +1443,7 @@ impl TaskHostOwner {
         self.host.issue_caller(&session_id);
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             session_id,
             title: "Remote".into(),
@@ -1421,6 +1465,9 @@ impl TaskHostOwner {
     ) -> Result<TerminalLaunched, String> {
         if !self.is_live() {
             return Err(preview_notice("Terminal"));
+        }
+        if self.task_read_only && tab.task_id.is_some() {
+            return self.open_mirror_worker_terminal(tab, cx);
         }
         // Iced's restore_task_tab: final worker sessions stay closed unless
         // their shutdown was refused, and missing worktrees never launch.
@@ -1510,7 +1557,11 @@ impl TaskHostOwner {
                     (Some(task), Some(session), Some(servers)) => {
                         gitterm_core::task_mcp::configure_codex_notify(
                             &command,
-                            &servers.task_mcp.notify_endpoint(),
+                            &servers
+                                .task_mcp
+                                .as_ref()
+                                .expect("hosting task MCP")
+                                .notify_endpoint(),
                             task,
                             session,
                         )
@@ -1603,6 +1654,7 @@ impl TaskHostOwner {
         }
         self.terminals.insert(session_id.clone(), terminal);
         Ok(TerminalLaunched {
+            worker_attach: false,
             focus: true,
             session_id,
             title: task
@@ -1668,6 +1720,8 @@ impl TaskHostOwner {
             env.extend(
                 servers
                     .task_mcp
+                    .as_ref()
+                    .ok_or(SHUT_DOWN)?
                     .terminal_environment(task_caller)
                     .map(|(k, v)| (k.into(), v.into())),
             );
@@ -2253,6 +2307,26 @@ impl TaskHostOwner {
         cx: &App,
     ) -> Option<gitterm_core::delegations::WorkerTab> {
         use gitterm_core::delegations::WorkerTab;
+        if let Some(mirror) = &self.mirror {
+            return Some(
+                mirror
+                    .workers
+                    .iter()
+                    .find(|worker| {
+                        worker.task_id == task
+                            && session.is_none_or(|session| session == worker.task_session_id)
+                    })
+                    .map_or(WorkerTab::Closed, |worker| {
+                        if worker.needs_input {
+                            WorkerTab::AwaitingInput
+                        } else if worker.live {
+                            WorkerTab::Working
+                        } else {
+                            WorkerTab::Idle
+                        }
+                    }),
+            );
+        }
         let launched = session
             .and_then(|id| self.launched.get(id))
             .filter(|launched| launched.task_id == task)?;

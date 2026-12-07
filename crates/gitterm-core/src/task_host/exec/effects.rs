@@ -378,6 +378,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .cloned()
             .ok_or_else(|| format!("Task {task_id} disappeared after updating its handoff"))?;
         if let Some(session_id) = hosted_session {
+            if status == HandoffStatus::Progress {
+                if let Some(worker) = self.workers.launched.get_mut(&session_id) {
+                    worker.prompt = Default::default();
+                }
+            }
             self.effects
                 .outbox
                 .push(ExecutorEffect::WorkerHandoff { session_id, status });

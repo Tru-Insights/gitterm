@@ -25,7 +25,7 @@ impl gpui::EventEmitter<StopTask> for TaskHostOwner {}
 
 impl TaskHostOwner {
     pub(crate) fn probe_task_delivery(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        if !self.is_live() || self.is_shut_down() {
+        if self.task_read_only || !self.is_live() || self.is_shut_down() {
             return;
         }
         let Some(task) = self.host.store().as_ref().and_then(|s| s.get(task_id)) else {
@@ -165,6 +165,46 @@ impl TaskHostOwner {
         task_id: String,
         cx: &mut Context<Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        if self.task_read_only {
+            use gitterm_core::task_mcp::{TaskControlOperation, TaskStoppingBoundary};
+            let link = self.mirror_link()?;
+            let request = CreateTaskRequest {
+                title: input.title,
+                objective: input.objective,
+                repository_path: input.repository_path,
+                workspace_name: input.workspace_name,
+                issue_key: input.issue_key,
+                base_reference: input.base_reference,
+                stopping_boundary: Some(match input.stopping_boundary {
+                    StoppingBoundary::PlanOnly => TaskStoppingBoundary::PlanOnly,
+                    StoppingBoundary::ImplementUntilTestsPass => {
+                        TaskStoppingBoundary::ImplementUntilTestsPass
+                    }
+                    StoppingBoundary::PrepareDraftPr => TaskStoppingBoundary::PrepareDraftPr,
+                }),
+            };
+            let operation_json = serde_json::to_string(&TaskControlOperation::Create(request))
+                .map_err(|error| error.to_string())?;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let (completed, result) = std::sync::mpsc::channel();
+            cx.background_spawn(async move {
+                let _ = completed.send(link.task_control(
+                    gitterm_core::remote::client::TaskControlRequest {
+                        caller: None,
+                        operation_json,
+                    },
+                ));
+            })
+            .detach();
+            cx.spawn(async move |_, cx| {
+                let result = mirror::receive(result, cx.background_executor().clone())
+                    .await
+                    .and_then(|result| result);
+                let _ = send.send(result);
+            })
+            .detach();
+            return Ok(receive);
+        }
         let action = TaskMutationAction::PrepareTask(input.clone());
         self.panel_authorize(&action)?;
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -220,6 +260,26 @@ impl TaskHostOwner {
         action: TaskMutationAction,
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
+        if self.task_read_only {
+            use gitterm_core::remote::client::{CloseWorkerAction, HostAction, StopTaskAction};
+            let action = match action {
+                TaskMutationAction::StopTask { task_id, .. } => {
+                    HostAction::StopTask(StopTaskAction { task_id })
+                }
+                TaskMutationAction::Session(session::Effect::Close(target)) => {
+                    HostAction::CloseWorker(CloseWorkerAction {
+                        task_id: target.task_id.ok_or("Task identity is missing")?,
+                        task_session_id: target
+                            .task_session_id
+                            .ok_or("Task session identity is missing")?,
+                    })
+                }
+                _ => {
+                    return Err("This task action is unavailable while the agent owns tasks".into());
+                }
+            };
+            return self.mirror_action(action, cx);
+        }
         self.panel_authorize(&action)?;
         let now = chrono::Utc::now().to_rfc3339();
         match action {
@@ -370,6 +430,8 @@ impl TaskHostOwner {
                             .as_ref()
                             .ok_or(SHUT_DOWN)?
                             .task_mcp
+                            .as_ref()
+                            .ok_or(SHUT_DOWN)?
                             .notify_endpoint(),
                         &task_id,
                         &session.task_session_id,

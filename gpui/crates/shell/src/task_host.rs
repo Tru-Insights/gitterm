@@ -95,6 +95,8 @@ pub(crate) type TerminalSpecHook =
 
 #[path = "task_host_agent.rs"]
 mod agent;
+#[path = "task_host_mirror.rs"]
+mod mirror;
 
 #[path = "task_host_delegate.rs"]
 mod delegate;
@@ -115,6 +117,8 @@ pub(crate) struct BrowserStopped(pub(crate) String);
 impl gpui::EventEmitter<BrowserStopped> for TaskHostOwner {}
 pub(crate) struct RunOutcomeRecorded;
 impl gpui::EventEmitter<RunOutcomeRecorded> for TaskHostOwner {}
+pub(crate) struct TaskNotice(pub(crate) String);
+impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
 #[path = "task_host_progress.rs"]
 mod progress;
 #[path = "task_host_watchdogs.rs"]
@@ -343,7 +347,7 @@ pub(crate) enum Reseed {
 }
 
 struct Servers {
-    task_mcp: TaskMcpConnection,
+    task_mcp: Option<TaskMcpConnection>,
     task_available: bool,
     browser: BrowserMcpConnection,
     browser_available: bool,
@@ -368,6 +372,11 @@ pub(crate) struct TaskPane {
 
 pub(crate) struct TaskHostOwner {
     host: TaskHost,
+    task_read_only: bool,
+    ephemeral_listeners: bool,
+    task_lock: Option<Arc<HostLock>>,
+    mirror: Option<mirror::Mirror>,
+    _mirror_poll: Option<Task<()>>,
     agent: agent::AgentHost,
     _agent_link: Option<Task<()>>,
     _agent_lifecycle: Option<Task<()>>,
@@ -465,7 +474,14 @@ impl TaskHostOwner {
     /// Lock, seed, bind, then create the entity. Startup errors fail closed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(config: HostConfig, cx: &mut App) -> Result<Entity<Self>> {
-        Self::start_with(config, Vec::new(), None, None, false, cx)
+        Self::start_with(
+            config,
+            Vec::new(),
+            None,
+            None,
+            mirror::Startup::default(),
+            cx,
+        )
     }
 
     pub(crate) fn start_locked(
@@ -473,7 +489,14 @@ impl TaskHostOwner {
         lock: Arc<HostLock>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        Self::start_with(config, Vec::new(), Some(lock), None, false, cx)
+        Self::start_with(
+            config,
+            Vec::new(),
+            Some(lock),
+            None,
+            mirror::Startup::default(),
+            cx,
+        )
     }
 
     pub(crate) fn start_live(
@@ -482,7 +505,22 @@ impl TaskHostOwner {
         services: Arc<ServiceContext>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        Self::start_with(config, Vec::new(), Some(lock), Some(services), false, cx)
+        let enabled = dirs::home_dir()
+            .map(|home| {
+                gitterm_core::remote::config::agent_owns_tasks(
+                    &home.join(".config/gitterm-v6-agent/config.json"),
+                )
+            })
+            .transpose()
+            .map_err(anyhow::Error::msg)?
+            .unwrap_or(false);
+        let startup = mirror::Startup::decide(
+            enabled,
+            false,
+            lock.root(),
+            Arc::new(crate::local_agent::SystemLink),
+        )?;
+        Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
     }
 
     /// Start live services in tests while keeping each local listener on an
@@ -494,7 +532,39 @@ impl TaskHostOwner {
         services: Arc<ServiceContext>,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        Self::start_with(config, Vec::new(), Some(lock), Some(services), true, cx)
+        Self::start_with(
+            config,
+            Vec::new(),
+            Some(lock),
+            Some(services),
+            mirror::Startup {
+                ephemeral: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_agent_tasks_for_test(
+        config: HostConfig,
+        lock: Arc<HostLock>,
+        services: Arc<ServiceContext>,
+        enabled: bool,
+        link: Arc<dyn crate::local_agent::LocalAgentLink>,
+        cx: &mut App,
+    ) -> Result<Entity<Self>> {
+        let startup = mirror::Startup::decide(enabled, true, lock.root(), link)?;
+        Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_mirror_state(&self) -> (bool, bool, bool, bool) {
+        (
+            self.mirror.is_some(),
+            self.task_read_only,
+            self._deliver.is_some(),
+            self._workers.is_some(),
+        )
     }
 
     pub(super) fn is_live(&self) -> bool {
@@ -523,7 +593,7 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         anyhow::ensure!(!fixtures.is_empty(), "fixture mode needs a fixture root");
-        Self::start_with(config, fixtures, None, None, false, cx)
+        Self::start_with(config, fixtures, None, None, mirror::Startup::default(), cx)
     }
 
     fn start_with(
@@ -531,9 +601,14 @@ impl TaskHostOwner {
         fixtures: Vec<PathBuf>,
         lock: Option<Arc<HostLock>>,
         live_services: Option<Arc<ServiceContext>>,
-        ephemeral_listeners: bool,
+        startup: mirror::Startup,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
+        let mirror::Startup {
+            ephemeral: ephemeral_listeners,
+            mut decision,
+        } = startup;
+        let mut task_read_only = decision.read_only();
         let HostConfig {
             roots,
             iced_config,
@@ -549,13 +624,13 @@ impl TaskHostOwner {
         } else {
             TaskStore::path_for_config_root(&iced_config)
         };
-        let (lock, store, stamp, services) = if let Some(services) = live_services {
+        let (lock, mut store, mut stamp, services) = if let Some(services) = live_services {
             let lock = lock.context("Live task host requires the admitted V6 lease")?;
             anyhow::ensure!(
                 lock.root() == services.state_root(),
                 "Live task host root differs from locked root"
             );
-            let store = if crate::safe_mode::active(cx) {
+            let store = if task_read_only || crate::safe_mode::active(cx) {
                 TaskStore::load(TaskStore::path_for_config_root(lock.root()))?
             } else {
                 direct_store(&lock)?
@@ -596,23 +671,6 @@ impl TaskHostOwner {
             .context("create GPUI task host runtime")?;
         let (sender, commands) = ingress.open();
         let html = gitterm_browser::browser_control::html_preview_runner_in(&services);
-        let (task_mcp, task_server) = if live && !ephemeral_listeners {
-            gitterm_core::task_mcp::prepare(
-                services.task_mcp().instance_id(),
-                sender.clone(),
-                html,
-                SERVER_VERSION,
-            )
-        } else {
-            gitterm_core::task_mcp::prepare_on(
-                ListenerBind::LoopbackEphemeral,
-                services.task_mcp().token().to_string(),
-                sender.clone(),
-                html,
-                SERVER_VERSION,
-            )
-        }
-        .context("bind GPUI task MCP")?;
         let (browser_admission, browser_requests) = std::sync::mpsc::channel::<(
             String,
             Option<u64>,
@@ -633,6 +691,50 @@ impl TaskHostOwner {
                 )
             }
             .context("bind GPUI browser MCP")?
+        };
+        let mut mirror_connection = None;
+        if let mirror::Decision::Mirror(link) = &decision {
+            let hello = mirror::hello(&browser);
+            match link.connect_mirror(hello) {
+                Ok(connection) => mirror_connection = Some(connection),
+                Err(crate::local_agent::LinkError::OwnershipChanged) => {
+                    // Re-check the kernel lock after the hello rejected stale ownership.
+                    decision =
+                        mirror::Decision::fallback(lock.root(), "Agent no longer owns tasks")?;
+                    task_read_only = decision.read_only();
+                    if !task_read_only {
+                        store = direct_store(&lock)?;
+                    }
+                }
+                Err(error) => {
+                    decision = mirror::Decision::ReadOnly(format!("Tasks are read-only: {error}"))
+                }
+            }
+            if task_read_only {
+                stamp = source_stamp(&iced_tasks)?;
+            }
+        }
+        let (task_mcp, task_server) = if task_read_only {
+            (None, None)
+        } else {
+            let (connection, server) = if live && !ephemeral_listeners {
+                gitterm_core::task_mcp::prepare(
+                    services.task_mcp().instance_id(),
+                    sender.clone(),
+                    html,
+                    SERVER_VERSION,
+                )
+            } else {
+                gitterm_core::task_mcp::prepare_on(
+                    ListenerBind::LoopbackEphemeral,
+                    services.task_mcp().token().to_string(),
+                    sender.clone(),
+                    html,
+                    SERVER_VERSION,
+                )
+            }
+            .context("bind GPUI task MCP")?;
+            (Some(connection), Some(server))
         };
         let browser_server =
             browser_server.with_caller_admission(Arc::new(move |uid, generation| {
@@ -690,20 +792,20 @@ impl TaskHostOwner {
         })?;
         let (task_stopped, task_result) = tokio::sync::oneshot::channel();
         let (browser_stopped, browser_result) = tokio::sync::oneshot::channel();
-        let jobs = vec![
-            log_job,
-            runtime.spawn(async move {
+        let mut jobs = vec![log_job];
+        if let Some(task_server) = task_server {
+            jobs.push(runtime.spawn(async move {
                 let result = task_server.run().await.map_err(|error| error.to_string());
                 _ = task_stopped.send(result);
-            }),
-            runtime.spawn(async move {
-                let result = browser_server
-                    .run()
-                    .await
-                    .map_err(|error| error.to_string());
-                _ = browser_stopped.send(result);
-            }),
-        ];
+            }));
+        }
+        jobs.push(runtime.spawn(async move {
+            let result = browser_server
+                .run()
+                .await
+                .map_err(|error| error.to_string());
+            _ = browser_stopped.send(result);
+        }));
         let (reap_reply, reaped) = std::sync::mpsc::channel();
         let barrier = cx.try_global::<crate::lifetime::Barrier>().cloned();
         let reaped = if let Some(barrier) = barrier {
@@ -726,13 +828,20 @@ impl TaskHostOwner {
             Default::default()
         };
         let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
-        if live && !crate::safe_mode::active(cx) {
+        if live && !task_read_only && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
-        let agent = agent::AgentHost::recover(&host)?;
+        let agent = if task_read_only {
+            agent::AgentHost::default()
+        } else {
+            agent::AgentHost::recover(&host)?
+        };
         Ok(cx.new(|cx| {
             let mut server_events = Vec::new();
             for (browser, result) in [(false, task_result), (true, browser_result)] {
+                if !browser && task_read_only {
+                    continue;
+                }
                 server_events.push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                     let result = result
                         .await
@@ -769,7 +878,7 @@ impl TaskHostOwner {
                     }
                 }
             });
-            let reseed = (!live && !crate::safe_mode::active(cx)).then(|| {
+            let reseed = ((!live || task_read_only) && !crate::safe_mode::active(cx)).then(|| {
                 cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                     loop {
                         cx.background_executor().timer(RESEED_POLL).await;
@@ -784,52 +893,20 @@ impl TaskHostOwner {
                     }
                 })
             });
-            let deliver = (live || !fixtures.is_empty()).then(|| {
-                cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(delivery::DELIVERY_POLL)
-                            .await;
-                        // Iced's Tick closes final workers after delivery,
-                        // and starts queued launches.
-                        if owner
-                            .update(cx, |owner, cx| {
-                                owner.deliver_results(cx);
-                                if !owner.is_live() {
-                                    owner.close_final_workers(cx);
-                                    owner.promote_queued_tasks(cx);
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-            });
-            let workers = live.then(|| {
-                cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
-                        if owner
-                            .update(cx, |owner, cx| owner.live_worker_tick(cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-            });
             // Synchronous: GPUI's quit timeout starts after the callbacks
             // return. Registered before the workspace owner's chat drain.
             let quit = cx.on_app_quit(|owner: &mut Self, cx| {
                 owner.quit(cx);
                 std::future::ready(())
             });
+            let notice = decision.notice();
             let mut owner = Self {
                 host,
+                task_read_only,
+                ephemeral_listeners,
+                task_lock: decision.take_lock(),
+                mirror: decision.into_mirror(),
+                _mirror_poll: None,
                 agent,
                 _agent_link: None,
                 _agent_lifecycle: None,
@@ -837,15 +914,15 @@ impl TaskHostOwner {
                 terminal_callers: Vec::new(),
                 folder_labels: std::collections::HashMap::new(),
                 roots,
-                plan_limits: live
+                plan_limits: (live && !task_read_only)
                     .then(|| gitterm_core::limits::PlanLimitsState::load(&iced_config)),
                 iced_config,
                 source: iced_tasks,
                 stamp,
-                notice: None,
+                notice,
                 servers: Some(Servers {
                     task_mcp,
-                    task_available: true,
+                    task_available: !task_read_only,
                     browser,
                     browser_available: true,
                     log,
@@ -891,12 +968,14 @@ impl TaskHostOwner {
                 _browser_admission: browser_admission,
                 server_events,
                 _reseed: reseed,
-                _deliver: deliver,
-                _workers: workers,
+                _deliver: None,
+                _workers: None,
                 unpublished_stops: Vec::new(),
                 _quit: quit,
             };
+            owner.start_task_ticks(cx);
             if owner.is_live()
+                && !owner.task_read_only
                 && !crate::safe_mode::active(cx)
                 && crate::local_agent::lifecycle::manages_root(
                     owner.host.services().state_root(),
@@ -905,10 +984,59 @@ impl TaskHostOwner {
             {
                 owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
             }
-            owner._agent_link =
-                owner.start_agent_link(Arc::new(crate::local_agent::SystemLink), cx);
+            if owner.task_read_only {
+                owner._mirror_poll = owner.start_mirror_poll(mirror_connection, cx);
+            } else {
+                owner._agent_link =
+                    owner.start_agent_link(Arc::new(crate::local_agent::SystemLink), cx);
+            }
             owner
         }))
+    }
+
+    fn start_task_ticks(&mut self, cx: &mut Context<Self>) {
+        if self.task_read_only {
+            return;
+        }
+        let live = self.is_live();
+        self._deliver = (live || !self.fixtures.is_empty()).then(|| {
+            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(delivery::DELIVERY_POLL)
+                        .await;
+                    // Iced's Tick closes final workers after delivery,
+                    // and starts queued launches.
+                    if owner
+                        .update(cx, |owner, cx| {
+                            owner.deliver_results(cx);
+                            if !owner.is_live() {
+                                owner.close_final_workers(cx);
+                                owner.promote_queued_tasks(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        self._workers = live.then(|| {
+            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if owner
+                        .update(cx, |owner, cx| owner.live_worker_tick(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
     }
 
     /// The task and browser servers for one native Claude chat, attributed
@@ -929,8 +1057,8 @@ impl TaskHostOwner {
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
             let mut tools = Vec::new();
-            if servers.task_available {
-                tools.push(servers.task_mcp.claude_mcp_server(Some(caller)));
+            if let Some(connection) = self.task_connection() {
+                tools.push(connection.claude_mcp_server(Some(caller)));
             }
             if servers.browser_available {
                 tools.push(servers.browser.claude_mcp_server(Some(caller)));
@@ -946,8 +1074,8 @@ impl TaskHostOwner {
         self.servers.as_ref().map_or_else(Vec::new, |servers| {
             self.host.issue_caller(caller);
             let mut tools = Vec::new();
-            if servers.task_available {
-                tools.push(servers.task_mcp.acp_mcp_server(Some(caller)));
+            if let Some(connection) = self.task_connection() {
+                tools.push(connection.acp_mcp_server(Some(caller)));
             }
             if servers.browser_available {
                 tools.push(servers.browser.acp_mcp_server(Some(caller)));
@@ -1048,7 +1176,12 @@ impl TaskHostOwner {
         self.servers
             .as_ref()
             .filter(|servers| servers.task_available)
-            .map(|servers| servers.task_mcp.endpoint().to_string())
+            .and_then(|servers| {
+                servers
+                    .task_mcp
+                    .as_ref()
+                    .map(|mcp| mcp.endpoint().to_string())
+            })
     }
     #[cfg(test)]
     pub(crate) fn server_tasks(&self) -> Vec<tokio::task::AbortHandle> {
@@ -1076,6 +1209,10 @@ impl TaskHostOwner {
     /// The gate resolves targets from the store and the calling pane: its
     /// task, and its directory for `merge_plan_set`.
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
+        if self.task_read_only {
+            self.mirror_control(envelope, cx);
+            return;
+        }
         let label = classify_operation(&envelope.operation).label;
         let caller = envelope.caller.as_deref().and_then(|uid| {
             self.caller_chats(cx)
@@ -1247,6 +1384,9 @@ impl TaskHostOwner {
     /// a swapped link cannot redirect the save, and marks it as the host's
     /// own so no re-seed discards a fixture write.
     fn writable_store(&mut self) -> Result<&mut TaskStore, String> {
+        if self.task_read_only {
+            return Err("Tasks are owned by the agent; this store is read-only".into());
+        }
         // The host lock is released at shutdown; nothing is saved after it.
         if self.is_shut_down() {
             return Err(SHUT_DOWN.to_string());
@@ -1992,11 +2132,20 @@ impl TaskHostOwner {
             // The stamp stays old, so the next poll retries.
             return Reseed::Deferred;
         }
-        match seed_copy(&self.roots, &self.source) {
+        let refreshed = if self.task_read_only {
+            TaskStore::load(&self.source)
+                .map(|store| (store, stamp))
+                .map_err(anyhow::Error::from)
+        } else {
+            seed_copy(&self.roots, &self.source)
+        };
+        match refreshed {
             Ok((store, stamp)) => {
                 self.host.replace_store(Some(store));
                 self.stamp = stamp;
-                self.notice = None;
+                if !self.task_read_only {
+                    self.notice = None;
+                }
                 cx.notify();
                 Reseed::Reseeded
             }
@@ -2040,6 +2189,9 @@ impl TaskHostOwner {
 
     fn raise(&mut self, notice: String, cx: &mut Context<Self>) {
         eprintln!("{notice}");
+        if self.task_read_only {
+            cx.emit(TaskNotice(notice.clone()));
+        }
         self.notice = Some(notice);
         cx.notify();
     }
@@ -2093,6 +2245,7 @@ impl TaskHostOwner {
     ) {
         // Cancel UI receivers before normal server teardown can wake them.
         self._agent_link = None;
+        self._mirror_poll = None;
         for uid in self.agent.registrations.keys() {
             self.host.revoke_caller(uid);
         }
@@ -2121,7 +2274,7 @@ impl TaskHostOwner {
         {
             drop(task_mcp);
             log.shutdown.notify_one();
-            let lock = self.lock.take();
+            let lock = (self.lock.take(), self.task_lock.take());
             let reply = self.reap_reply.take();
             let instance_dir = self.process_root().join(format!(
                 "instance-{}",

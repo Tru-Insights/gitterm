@@ -16,12 +16,12 @@ use gitterm_core::{
     preview::service::ServiceContext,
     session,
     state_lock::{StateLock, TASK_LOCK_FILE},
-    task_commands::{runtime::command_channel, TaskProjection},
-    task_host::{exec::*, HostEffect, TaskHost},
+    task_commands::runtime::command_channel,
+    task_host::{exec::*, TaskHost},
     task_mcp::{TaskControlOperation, TaskControlSender, TaskMcpConnection},
     tasks::TaskStore,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tonic::Status;
 
@@ -32,12 +32,13 @@ use super::{
     worker_terminals::AgentWorkerTerminals,
 };
 
-type AgentExecutor = Executor<AgentWorkerTerminals, AgentDeliverySink>;
+pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, AgentDeliverySink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
 pub struct AgentTaskHost {
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     commands: TaskControlSender,
+    actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
     lock: Mutex<Option<Arc<StateLock>>>,
     marker: PathBuf,
     store_revision: AtomicU64,
@@ -105,13 +106,14 @@ impl AgentTaskHost {
         let (commands, mut input) = command_channel();
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
-        let mut exits = terminals.take_exit_events()?;
-        let executor = Arc::new(tokio::sync::Mutex::new(Executor::new(
+        let mut executor = Executor::new(
             TaskHost::new(Some(store), services, commands.clone()),
             terminals,
             AgentDeliverySink(Arc::downgrade(local)),
             callers.clone(),
-        )));
+        );
+        executor.initialize_workers()?;
+        let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let (connection, mcp) = gitterm_core::task_mcp::prepare_on(
             gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
             token.clone(),
@@ -120,6 +122,10 @@ impl AgentTaskHost {
             super::config::AGENT_VERSION,
         )
         .map_err(|e| format!("start agent task MCP: {e}"))?;
+        let inputs = super::task_executor::LaunchInputs::new(root, &connection)?;
+        let (actions, mut action_rx) = mpsc::unbounded_channel();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        local.install_task_events(Some(events));
         let (snapshots, _) = watch::channel(WatchTasksEvent {
             revision: 1,
             workers: Vec::new(),
@@ -127,6 +133,7 @@ impl AgentTaskHost {
         let owner = Arc::new(Self {
             executor: executor.clone(),
             commands,
+            actions,
             lock: Mutex::new(Some(Arc::new(lock))),
             marker,
             store_revision: AtomicU64::new(0),
@@ -142,41 +149,45 @@ impl AgentTaskHost {
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
+            let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
+            let mut runs = super::task_executor::Runs::default();
             let mut awake = None;
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
                         let mut exec = executor.lock().await;
-                        // S1 integration: replace drive_effect with the executor's
-                        // effect/delegate/run driver once that slice lands.
-                        let facts = envelope.caller.as_deref().map(|uid| exec.callers.caller(uid)).transpose();
-                        match facts {
-                            Err(error) => envelope.reply.send(Err(error)),
-                            Ok(caller) => {
-                                if let Some(caller) = &envelope.caller { exec.host.issue_caller(caller); }
-                                if let Some(effect) = exec.host.dispatch_with_caller(envelope,
-                                    caller.as_ref().and_then(|c| c.target.task_id.as_deref()), caller.as_ref().map(|c| c.tab.cwd.as_path())) {
-                                    drive_effect(&mut exec, effect).await;
-                                }
-                            }
-                        }
+                        super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
                     }
-                    event = exits.recv() => {
-                        let Some(_event) = event else { break };
-                        // S2 integration: feed WorkerExit to the executor before
-                        // publishing its resulting durable/live snapshot.
+                    Some((action, reply)) = action_rx.recv() => {
+                        let mut exec = executor.lock().await;
+                        let result = super::task_executor::action(&mut exec, action, &inputs, &mut runs).await;
+                        let _ = reply.send(result);
+                    }
+                    Some(state) = event_rx.recv() => {
+                        let mut exec = executor.lock().await;
+                        super::task_executor::chat_state(&mut exec, state).await;
+                    }
+                    Some(event) = runs.events.recv() => {
+                        let mut exec = executor.lock().await;
+                        runs.event(&mut exec, event, &inputs).await;
                     }
                     _ = tick.tick() => {
-                        // S2/S3 integration: launch/watchdog and delivery ticks.
+                        let mut exec = executor.lock().await;
+                        super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
+                    }
+                    _ = delivery.tick() => {
+                        let mut exec = executor.lock().await;
+                        super::task_executor::deliver(&mut exec, &inputs).await;
                     }
                 }
                 let exec = executor.lock().await;
-                let running = exec
-                    .terminals
-                    .ids()
-                    .iter()
-                    .any(|id| exec.terminals.state(id) == Ok(WorkerState::Running));
+                let running = runs.is_running()
+                    || exec
+                        .terminals
+                        .ids()
+                        .iter()
+                        .any(|id| exec.terminals.state(id) == Ok(WorkerState::Running));
                 if running && awake.is_none() {
                     awake = KeepAwake::start();
                 }
@@ -191,6 +202,8 @@ impl AgentTaskHost {
             }
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
+            executor.lock().await.stop_effects();
+            runs.shutdown().await;
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
@@ -252,21 +265,11 @@ impl AgentTaskHost {
     }
 
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
-        use super::protocol::v6::host_action_request::Action;
-        let action = request.action.ok_or("HostAction requires an action")?;
-        let exec = self.executor.lock().await;
-        match &action {
-            Action::SendDelegation(a) => {
-                exec.callers.caller(&a.session_uid)?;
-            }
-            Action::DismissDelegation(a) => {
-                exec.callers.caller(&a.session_uid)?;
-            }
-            _ => {}
-        }
-        // S2 owns stop/close/launch; S3 owns send/dismiss. No fabricated success
-        // or alternate mutation path while those executor methods are absent.
-        Err("HostAction awaits the S2/S3 executor drivers".into())
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.actions
+            .send((request, reply))
+            .map_err(|_| "task host stopped")?;
+        result.await.map_err(|_| "task host stopped")?
     }
 
     fn publish(&self, exec: &AgentExecutor) {
@@ -281,13 +284,19 @@ impl AgentTaskHost {
                     task_id: task.task_id.clone(),
                     task_session_id: session.task_session_id.clone(),
                     workspace: task.workspace.name.clone(),
-                    live: false,
-                    needs_input: false,
-                    agent_session_id: String::new(),
+                    live: exec.workers.session_states().iter().any(|state| {
+                        state.target.task_session_id.as_deref() == Some(&session.task_session_id)
+                            && state.task_live
+                    }),
+                    needs_input: exec.workers.needs_input(&session.task_session_id),
+                    agent_session_id: exec
+                        .workers
+                        .worker_id(&session.task_session_id)
+                        .unwrap_or_default()
+                        .into(),
                 })
             })
             .collect();
-        // Until S2 lands, no persisted launch is reported as a live/adopted PTY.
         let revision = exec.host.store().as_ref().map_or(0, TaskStore::revision);
         let changed = self.store_revision.swap(revision, Ordering::Relaxed) != revision;
         self.snapshots.send_if_modified(|snapshot| {
@@ -306,6 +315,7 @@ impl AgentTaskHost {
         self.stopped.cancel();
         if let Some(local) = self.local.upgrade() {
             local.install_tasks(None);
+            local.install_task_events(None);
         }
         self.connection.lock().unwrap().take();
         let handles = std::mem::take(&mut *self.runtime.lock().unwrap());
@@ -336,6 +346,7 @@ impl Drop for AgentTaskHost {
         self.stopped.cancel();
         if let Some(local) = self.local.upgrade() {
             local.install_tasks(None);
+            local.install_task_events(None);
         }
         // Dropping handles detaches the driver: close above makes it drain its
         // current operation and reap workers while retaining its lock clone.
@@ -602,159 +613,6 @@ impl CallerFacts for AgentCallerFacts {
     }
 }
 
-async fn drive_effect(exec: &mut AgentExecutor, effect: HostEffect) {
-    match effect {
-        HostEffect::Read { reply, effect } => reply.send((|| {
-            let value = |task: &gitterm_core::tasks::TaskRecord| gitterm_core::task_host::task_control_value(task, &[]);
-            match effect.projection? {
-                TaskProjection::List(tasks) => Ok(json!({"tasks": tasks.iter().map(value).collect::<Result<Vec<_>, _>>()?, "available_presets": []})),
-                TaskProjection::Get(task) => value(&task),
-            }
-        })()),
-        HostEffect::Create { reply, caller, request } => {
-            reply.send(create(exec, caller.as_deref(), request).await);
-        }
-        HostEffect::DelegationRecord { reply, record, .. } => reply.send(Ok(record)),
-        HostEffect::PlanLimits { reply } => reply.send(Err("Plan limits awaits the S1 executor driver".into())),
-        HostEffect::HtmlRender { reply, .. } => reply.send(Err("HTML rendering requires the desktop".into())),
-        HostEffect::LaunchSession { reply, .. } | HostEffect::TurnEnded { reply, .. } => reply.send(Err("Worker lifecycle awaits the S2 executor driver".into())),
-        HostEffect::UpdateHandoff { reply, .. } | HostEffect::DelegateTask { reply, .. }
-        | HostEffect::RequestReview { reply, .. } | HostEffect::RequestConsult { reply, .. }
-        | HostEffect::MergePlanSet { reply, .. } | HostEffect::MergePlanGet { reply, .. } => reply.send(Err("Task effect awaits the S1 executor driver".into())),
-    }
-}
-
-/// Transitional create/read ingress until S1's effect driver is integrated.
-/// Use the same core reducer, metadata resolver, preparing write and completion
-/// as the shell; never claim a task exists before the store write succeeds.
-async fn create(
-    exec: &mut AgentExecutor,
-    caller: Option<&str>,
-    request: gitterm_core::task_mcp::CreateTaskRequest,
-) -> Result<Value, String> {
-    use gitterm_core::{task_commands::*, tasks::*};
-    exec.host.require_issued_caller(caller, "task_create")?;
-    let uid = caller.ok_or("task_create requires a caller")?;
-    let captured = exec.callers.caller(uid)?;
-    let input = TaskCreate {
-        title: request.title,
-        objective: request.objective,
-        repository_path: request.repository_path,
-        workspace_name: request.workspace_name,
-        issue_key: request.issue_key,
-        base_reference: request.base_reference,
-        stopping_boundary: gitterm_core::task_host::stopping_boundary_from_control(
-            request.stopping_boundary,
-        ),
-        origin: TaskCreateOrigin::Control,
-    };
-    let TaskMutationAction::PrepareTask(input) = exec
-        .host
-        .reduce_mutation(
-            TaskMutationCommand {
-                reply: None,
-                mutation: TaskMutation::Create(input),
-            },
-            &Default::default(),
-        )
-        .action?
-    else {
-        return Err("task_create reducer did not prepare".into());
-    };
-    let assembled =
-        gitterm_core::task_host::assemble_task_create(exec.host.store().as_ref(), input, |_| {
-            gitterm_core::task_host::saved_task_worktree_root(exec.host.services().state_root())
-        })?;
-    let request = assembled.request.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        gitterm_core::task_worktree::resolve_task_preparation_blocking(&request)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("resolve task preparation: {e}"))??;
-    if exec.callers.caller(uid)? != captured {
-        return Err("task_create caller changed during preparation".into());
-    }
-    let timestamp = chrono::Utc::now().to_rfc3339();
-    let mut record = TaskRecord::new_draft(
-        NewTaskRecord {
-            task_id: assembled.task_id.clone(),
-            title: assembled.title,
-            objective: assembled.objective,
-            workspace: WorkspaceIdentity {
-                name: assembled.workspace_name,
-                location: WorkspaceLocationIdentity::Local {
-                    directory: resolved.repository.top_level,
-                },
-            },
-            repository: resolved.repository.identity,
-            issue: assembled.issue_key.map(|key| IssueReference {
-                provider: IssueProvider::Linear,
-                key,
-                url: None,
-            }),
-            base: resolved.base,
-            branch: resolved.proposal.branch,
-            executor: ExecutorTarget::Local,
-            harness: None,
-            stopping_boundary: assembled.stopping_boundary,
-        },
-        timestamp.clone(),
-    );
-    record.created_by = Some(TaskCreator {
-        kind: TaskCreatorKind::Coordinator,
-        session_id: caller.map(str::to_owned),
-        harness_label: None,
-        created_at: timestamp.clone(),
-    });
-    record.lifecycle = TaskLifecycle::Preparing;
-    record.worktree.state = TaskWorktreeState::Preparing;
-    exec.host
-        .store_mut()
-        .as_mut()
-        .ok_or("task store unavailable")?
-        .insert(record)
-        .map_err(|e| e.to_string())?;
-    let request = assembled.request;
-    let prepared = tokio::task::spawn_blocking(move || {
-        gitterm_core::task_worktree::prepare_task_worktree_blocking(&request)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("prepare task worktree: {e}"))?;
-    let store = exec
-        .host
-        .store_mut()
-        .as_mut()
-        .ok_or("task store unavailable")?;
-    match prepared {
-        Ok(prepared) => store
-            .complete_worktree_preparation(
-                &assembled.task_id,
-                prepared.into(),
-                &chrono::Utc::now().to_rfc3339(),
-            )
-            .map_err(|e| e.to_string())?,
-        Err(error) => {
-            store
-                .fail_worktree_preparation(
-                    &assembled.task_id,
-                    error.clone(),
-                    Some(resolved.proposal.path),
-                    &timestamp,
-                )
-                .map_err(|e| e.to_string())?;
-            return Err(error);
-        }
-    }
-    gitterm_core::task_host::task_control_value(
-        store
-            .get(&assembled.task_id)
-            .ok_or("created task disappeared")?,
-        &[],
-    )
-}
-
 struct KeepAwake(std::process::Child);
 impl KeepAwake {
     fn start() -> Option<Self> {
@@ -834,3 +692,7 @@ mod tests {
             .is_some());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "task_executor_tests.rs"]
+mod runtime_tests;

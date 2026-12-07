@@ -1,0 +1,708 @@
+//! Opt-in task ownership: the desktop owns panes/browser; the agent owns tasks.
+use super::*;
+use crate::local_agent::{Connection, Hello, LinkError, LocalAgentLink};
+use gitterm_core::remote::{
+    client::{HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent},
+    task_host_link::{Command, PaneChat, PaneChats, PaneDeliveryResult},
+};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct Startup {
+    pub ephemeral: bool,
+    pub decision: Decision,
+}
+#[derive(Default)]
+pub(super) enum Decision {
+    #[default]
+    Legacy,
+    Host(Option<Arc<HostLock>>),
+    Mirror(Arc<dyn LocalAgentLink>),
+    ReadOnly(String),
+}
+impl Startup {
+    pub(super) fn decide(
+        enabled: bool,
+        ephemeral: bool,
+        root: &Path,
+        link: Arc<dyn LocalAgentLink>,
+    ) -> Result<Self> {
+        let decision = if !enabled {
+            Decision::Legacy
+        } else {
+            match link.handshake() {
+                Ok(hello)
+                    if hello.owns_tasks && hello.capabilities.iter().any(|c| c == "task_host") =>
+                {
+                    Decision::Mirror(link)
+                }
+                Ok(_) => Decision::fallback(root, "Agent is not hosting tasks")?,
+                Err(error) => Decision::fallback(root, &format!("Agent unavailable: {error}"))?,
+            }
+        };
+        Ok(Self {
+            ephemeral,
+            decision,
+        })
+    }
+}
+impl Decision {
+    pub(super) fn fallback(root: &Path, reason: &str) -> Result<Self> {
+        Ok(
+            match HostLock::try_acquire(root, gitterm_core::state_lock::TASK_LOCK_FILE)? {
+                Some(lock) => Self::Host(Some(Arc::new(lock))),
+                None => Self::ReadOnly(format!(
+                    "Tasks are read-only: {reason}; another process holds the task lock"
+                )),
+            },
+        )
+    }
+    pub(super) fn read_only(&self) -> bool {
+        matches!(self, Self::Mirror(_) | Self::ReadOnly(_))
+    }
+    pub(super) fn notice(&self) -> Option<String> {
+        if let Self::ReadOnly(error) = self {
+            Some(error.clone())
+        } else {
+            None
+        }
+    }
+    pub(super) fn take_lock(&mut self) -> Option<Arc<HostLock>> {
+        if let Self::Host(lock) = self {
+            lock.take()
+        } else {
+            None
+        }
+    }
+    pub(super) fn into_mirror(self) -> Option<Mirror> {
+        if let Self::Mirror(link) = self {
+            Some(Mirror {
+                link,
+                mcp: None,
+                workers: vec![],
+                revision: None,
+                panes: None,
+                receipts: HashMap::new(),
+                metadata: HashMap::new(),
+            })
+        } else {
+            None
+        }
+    }
+}
+pub(super) struct Mirror {
+    link: Arc<dyn LocalAgentLink>,
+    pub mcp: Option<TaskMcpConnection>,
+    pub workers: Vec<TaskWorkerRow>,
+    revision: Option<u64>,
+    panes: Option<PaneChats>,
+    metadata: HashMap<String, (String, bool)>,
+    // Terminal receipts survive reconnects: the agent retries the same UUID.
+    receipts: HashMap<String, PaneDeliveryResult>,
+}
+pub(super) fn hello(browser: &BrowserMcpConnection) -> Hello {
+    Hello {
+        task_mcp_url: String::new(),
+        task_mcp_token: String::new(),
+        browser_mcp_url: browser.endpoint().into(),
+        browser_mcp_token: browser.terminal_environment(None)[1].1.clone(),
+        app_pid: std::process::id(),
+        app_version: SERVER_VERSION.into(),
+    }
+}
+// Foreground wait: background/Tokio code owns only the std sender, never
+// a waiter that could retain or wake a GPUI entity across the Send boundary.
+pub(super) async fn receive<T>(
+    receiver: std::sync::mpsc::Receiver<T>,
+    executor: gpui::BackgroundExecutor,
+) -> Result<T, String> {
+    let mut poll = IngressPoll::default();
+    loop {
+        match receiver.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("Agent task request worker stopped".into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                executor.timer(poll.empty_poll(false)).await
+            }
+        }
+    }
+}
+impl TaskHostOwner {
+    pub(crate) fn tasks_read_only(&self) -> bool {
+        self.task_read_only
+    }
+
+    pub(super) fn task_connection(&self) -> Option<&TaskMcpConnection> {
+        if self.task_read_only {
+            self.mirror
+                .as_ref()
+                .and_then(|mirror| self.agent.linked().then_some(mirror.mcp.as_ref()).flatten())
+        } else {
+            self.servers
+                .as_ref()
+                .filter(|s| s.task_available)?
+                .task_mcp
+                .as_ref()
+        }
+    }
+    pub(super) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
+        if self.is_shut_down() || !self.agent.linked() {
+            return Err("Agent task connection is unavailable".into());
+        }
+        self.mirror
+            .as_ref()
+            .map(|mirror| mirror.link.clone())
+            .ok_or_else(|| self.notice.clone().unwrap_or("Tasks are read-only".into()))
+    }
+    pub(super) fn mirror_action(
+        &mut self,
+        action: HostAction,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<(), String>>, String> {
+        let link = self.mirror_link()?;
+        let (send, result) = std::sync::mpsc::channel();
+        cx.background_spawn(async move {
+            let _ = send.send(link.host_action(action).map(|_| ()));
+        })
+        .detach();
+        Ok(cx.spawn(async move |owner, cx| {
+            let result = receive(result, cx.background_executor().clone())
+                .await
+                .and_then(|result| result);
+            if let Err(error) = &result {
+                let _ = owner.update(cx, |owner, cx| owner.raise(error.clone(), cx));
+            }
+            result
+        }))
+    }
+    pub(super) fn mirror_control(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
+        let link = match self.mirror_link() {
+            Ok(link) => link,
+            Err(error) => {
+                envelope.reply.send(Err(error));
+                return;
+            }
+        };
+        let operation_json = match serde_json::to_string(&envelope.operation) {
+            Ok(json) => json,
+            Err(error) => {
+                envelope.reply.send(Err(error.to_string()));
+                return;
+            }
+        };
+        let request = TaskControlRequest {
+            caller: envelope.caller,
+            operation_json,
+        };
+        let (send, result) = std::sync::mpsc::channel();
+        cx.background_spawn(async move {
+            let _ = send.send(link.task_control(request));
+        })
+        .detach();
+        cx.spawn(async move |_, cx| {
+            let result = receive(result, cx.background_executor().clone())
+                .await
+                .and_then(|result| result);
+            envelope.reply.send(result);
+        })
+        .detach();
+    }
+    pub(super) fn start_mirror_poll(
+        &mut self,
+        first: Option<Connection>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let link = self.mirror.as_ref()?.link.clone();
+        let hello = hello(&self.servers.as_ref()?.browser);
+        Some(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+            let mut first = first;
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let transport = link.clone();
+                let greeting = hello.clone();
+                let connection = if let Some(connection) = first.take() {
+                    Ok(connection)
+                } else {
+                    cx.background_spawn(async move { transport.connect_mirror(greeting) })
+                        .await
+                };
+                let connection = match connection {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let changed = matches!(error, LinkError::OwnershipChanged);
+                        let _ = owner.update(cx, |owner, cx| {
+                            owner.raise(format!("Tasks are read-only: {error}"), cx);
+                        });
+                        if changed {
+                            let transport = link.clone();
+                            let _ = owner.update(cx, |owner, cx| {
+                                owner.mirror_ownership_changed(transport, cx)
+                            });
+                            break;
+                        }
+                        cx.background_executor().timer(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                };
+                let Ok((generation, mut events)) =
+                    owner.update(cx, |owner, cx| owner.agent_connected(connection, cx))
+                else {
+                    break;
+                };
+                let transport = link.clone();
+                let mut watch = match cx
+                    .background_spawn(async move { transport.watch_tasks() })
+                    .await
+                {
+                    Ok(watch) => Some(watch),
+                    Err(error) => {
+                        let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
+                        None
+                    }
+                };
+                let mut watch_retry = std::time::Instant::now();
+                let mut poll = IngressPoll::default();
+                let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    let mut activity = false;
+                    while let Ok(event) = events.try_recv() {
+                        activity = true;
+                        if owner
+                            .update(cx, |owner, cx| owner.agent_event(generation, event, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let Ok(ready) = owner.update(cx, |owner, cx| {
+                        if owner.is_shut_down() {
+                            return None;
+                        }
+                        owner.publish_pane_chats(cx);
+                        Some(owner.agent.linked())
+                    }) else {
+                        return;
+                    };
+                    let Some(ready) = ready else {
+                        return;
+                    };
+                    if ready {
+                        backoff = Duration::from_secs(1);
+                    }
+                    if events.is_closed() || (!ready && std::time::Instant::now() > ready_deadline)
+                    {
+                        break;
+                    }
+                    if let Some(events) = watch.as_ref() {
+                        match events.receiver.try_recv() {
+                            Ok(Ok(snapshot)) => {
+                                activity = true;
+                                let _ = owner
+                                    .update(cx, |owner, cx| owner.worker_snapshot(snapshot, cx));
+                            }
+                            Ok(Err(error)) => {
+                                let _ = owner.update(cx, |owner, cx| {
+                                    owner.clear_worker_snapshot();
+                                    owner.raise(error, cx);
+                                });
+                                watch = None;
+                                watch_retry = std::time::Instant::now() + Duration::from_secs(1);
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                watch = None;
+                                let _ = owner.update(cx, |owner, cx| {
+                                    owner.clear_worker_snapshot();
+                                    cx.notify();
+                                });
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        }
+                    } else if std::time::Instant::now() >= watch_retry {
+                        let transport = link.clone();
+                        watch = match cx
+                            .background_spawn(async move { transport.watch_tasks() })
+                            .await
+                        {
+                            Ok(watch) => Some(watch),
+                            Err(error) => {
+                                let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
+                                None
+                            }
+                        };
+                        watch_retry = std::time::Instant::now() + Duration::from_secs(1);
+                    }
+                    if activity {
+                        poll.activity();
+                    }
+                    cx.background_executor().timer(poll.empty_poll(false)).await;
+                }
+                drop(watch);
+                if owner
+                    .update(cx, |owner, cx| {
+                        owner.agent_disconnected(cx);
+                        owner.raise(
+                            "Agent disconnected; tasks are read-only until it reconnects".into(),
+                            cx,
+                        );
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(backoff).await;
+            }
+        }))
+    }
+    fn mirror_ownership_changed(&mut self, link: Arc<dyn LocalAgentLink>, cx: &mut Context<Self>) {
+        self.agent_disconnected(cx);
+        self.mirror = None;
+        let result = self.resume_task_host(cx);
+        match result {
+            Ok(()) => self._agent_link = self.start_agent_link(link, cx),
+            Err(error) => self.raise(format!("Tasks are read-only: {error:#}"), cx),
+        }
+    }
+    /// A rejected reconnect revokes mirror authority. Hosting is possible only
+    /// after acquiring the same task lock as a fresh startup, never from PID data.
+    fn resume_task_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let lock = HostLock::try_acquire(
+            self.process_root(),
+            gitterm_core::state_lock::TASK_LOCK_FILE,
+        )?
+        .context("another process holds the task lock")?;
+        let services = self.host.services().clone();
+        let html = gitterm_browser::browser_control::html_preview_runner_in(&services);
+        let sender = self.host.command_sender();
+        let (connection, server) = if self.ephemeral_listeners {
+            gitterm_core::task_mcp::prepare_on(
+                ListenerBind::LoopbackEphemeral,
+                services.task_mcp().token().to_owned(),
+                sender,
+                html,
+                SERVER_VERSION,
+            )
+        } else {
+            gitterm_core::task_mcp::prepare(
+                services.task_mcp().instance_id(),
+                sender,
+                html,
+                SERVER_VERSION,
+            )
+        }
+        .context("bind task MCP after ownership changed")?;
+        // The task lock is held before startup reconciliation can save anything.
+        let store = direct_store(self.lock.as_ref().context(SHUT_DOWN)?)?;
+        self.host.replace_store(Some(store));
+        launch::restore_task_launch_queue(&mut self.host, &self.iced_config)?;
+        self.agent = agent::AgentHost::recover(&self.host)?;
+        let servers = self.servers.as_mut().context(SHUT_DOWN)?;
+        let (send, receive) = std::sync::mpsc::channel();
+        servers.jobs.push(servers.runtime.spawn(async move {
+            let result = server.run().await.map_err(|error| error.to_string());
+            let _ = send.send(result);
+        }));
+        servers.task_mcp = Some(connection);
+        servers.task_available = true;
+        self.server_events
+            .push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let mut poll = IngressPoll::default();
+                loop {
+                    match receive.try_recv() {
+                        Ok(result) => {
+                            let _ = owner
+                                .update(cx, |owner, cx| owner.server_stopped(false, result, cx));
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let _ = owner.update(cx, |owner, cx| {
+                                owner.server_stopped(
+                                    false,
+                                    Err("Task MCP worker stopped".into()),
+                                    cx,
+                                )
+                            });
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor().timer(poll.empty_poll(false)).await
+                        }
+                    }
+                }
+            }));
+        self.task_lock = Some(Arc::new(lock));
+        self.task_read_only = false;
+        self.own_tasks = self
+            .host
+            .store()
+            .as_ref()
+            .map(|store| {
+                store
+                    .tasks()
+                    .iter()
+                    .map(|task| task.task_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.plan_limits = Some(gitterm_core::limits::PlanLimitsState::load(
+            &self.iced_config,
+        ));
+        self._reseed = None;
+        self.notice = None;
+        self.start_task_ticks(cx);
+        cx.notify();
+        Ok(())
+    }
+    pub(crate) fn mirrors_tasks(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    pub(crate) fn mirror_worker(&self, session: &str) -> Option<TaskWorkerRow> {
+        self.mirror
+            .as_ref()?
+            .workers
+            .iter()
+            .find(|worker| worker.task_session_id == session)
+            .cloned()
+    }
+
+    /// The PTY here owns only the bridge. It must never enter `launched`,
+    /// whose close/exit/quit paths manage locally owned workers.
+    pub(super) fn open_mirror_worker_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        let worker = tab
+            .task_session_id
+            .as_deref()
+            .and_then(|session| self.mirror_worker(session))
+            .filter(|worker| Some(&worker.task_id) == tab.task_id.as_ref())
+            .ok_or("Agent worker session is unavailable")?;
+        if worker.agent_session_id.is_empty() {
+            return Err("Agent worker has no attachable terminal".into());
+        }
+        let config = self.agent.config()?;
+        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+        let exe =
+            std::env::current_exe().map_err(|error| format!("Locate desktop binary: {error}"))?;
+        let binary = crate::local_agent::attach_binary(&exe, &home);
+        let command = gitterm_core::remote::launch::remote_session_attach_command(
+            &binary.to_string_lossy(),
+            config,
+            &worker.agent_session_id,
+        );
+        let cwd = PathBuf::from(&tab.dir);
+        let mut bridge = tab.clone();
+        bridge.startup_command = Some(command);
+        let mut launched = self.open_remote_terminal(&worker.workspace, &bridge, cwd, cx)?;
+        launched.target.task_id = tab.task_id.clone();
+        launched.target.task_session_id = tab.task_session_id.clone();
+        launched.worker_attach = true;
+        launched.title = self
+            .host
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(&worker.task_id))
+            .map_or_else(|| "Worker".into(), |task| task.title.clone());
+        Ok(launched)
+    }
+
+    pub(super) fn clear_worker_snapshot(&mut self) {
+        if let Some(mirror) = &mut self.mirror {
+            mirror.workers.clear();
+            mirror.revision = None;
+        }
+    }
+    pub(super) fn worker_snapshot(&mut self, snapshot: WatchTasksEvent, cx: &mut Context<Self>) {
+        let Some(mirror) = &mut self.mirror else {
+            return;
+        };
+        if mirror
+            .revision
+            .is_some_and(|revision| snapshot.revision <= revision)
+        {
+            return;
+        }
+        mirror.revision = Some(snapshot.revision);
+        mirror.workers = snapshot.workers;
+        cx.notify();
+    }
+    pub(super) fn mirror_disconnected(&mut self) {
+        self.clear_worker_snapshot();
+        if let Some(mirror) = &mut self.mirror {
+            mirror.mcp = None;
+            mirror.panes = None;
+        }
+    }
+    pub(crate) fn set_pane_chat_metadata(&mut self, panes: Vec<(String, String, bool)>, cx: &App) {
+        if let Some(mirror) = &mut self.mirror {
+            mirror.metadata = panes
+                .into_iter()
+                .map(|(uid, label, active)| (uid, (label, active)))
+                .collect();
+            self.publish_pane_chats(cx);
+        }
+    }
+    pub(super) fn publish_pane_chats(&mut self, cx: &App) {
+        if self.mirror.is_none() || !self.agent.linked() {
+            return;
+        }
+        let snapshot = self.pane_chat_snapshot(cx);
+        if self
+            .mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.panes.as_ref() == Some(&snapshot))
+        {
+            return;
+        }
+        if self.agent.send(Command::PaneChats(snapshot.clone())) {
+            self.mirror.as_mut().unwrap().panes = Some(snapshot);
+        }
+    }
+    pub(super) fn pane_chat_snapshot(&self, cx: &App) -> PaneChats {
+        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
+            return PaneChats { chats: vec![] };
+        };
+        let Some(owner) = source.owner.upgrade() else {
+            return PaneChats { chats: vec![] };
+        };
+        let owner = owner.read(cx);
+        let mut chats: Vec<_> = owner
+            .chats
+            .values()
+            .filter_map(|pane| {
+                let pane = pane.read(cx);
+                if pane.is_agent_local() || pane.host_delivery_closing() {
+                    return None;
+                }
+                let (workspace, session) = pane.tab_context()?;
+                let workspace_config = source
+                    .workspaces
+                    .get(workspace.0.checked_sub(1)? as usize)?;
+                let target = pane.target();
+                let cwd = pane.cwd().to_path_buf();
+                let home = PathBuf::from(workspace_config.home_dir());
+                let metadata = self
+                    .mirror
+                    .as_ref()
+                    .and_then(|mirror| mirror.metadata.get(&target.session_uid));
+                let label = metadata.map(|(label, _)| label.clone()).unwrap_or_else(|| {
+                    self.folder_labels
+                        .get(&cwd)
+                        .and_then(|label| label.clone())
+                        .unwrap_or_else(|| {
+                            cwd.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| workspace_config.name.clone())
+                        })
+                });
+                Some(PaneChat {
+                    session_uid: target.session_uid.clone(),
+                    busy: pane.is_working(),
+                    chat_session_id: pane.chat_session_id(),
+                    workspace: workspace_config.name.clone(),
+                    cwd,
+                    home: home.clone(),
+                    repos: workspace_config.repos.iter().map(PathBuf::from).collect(),
+                    remote: pane.is_remote()
+                        || workspace_config.is_legacy_remote()
+                        || crate::workspace_config::workspace_remote_id(workspace_config).is_some(),
+                    target: Some(target),
+                    workspace_uid: crate::layout::stable_path_hash(&home),
+                    label,
+                    active: metadata.map_or_else(
+                        || {
+                            owner.model.active() == Some(workspace)
+                                && owner.model.active_sessions.get(&workspace) == Some(&session)
+                        },
+                        |(_, active)| *active,
+                    ),
+                })
+            })
+            .collect();
+        chats.sort_by(|a, b| a.session_uid.cmp(&b.session_uid));
+        PaneChats { chats }
+    }
+    pub(super) fn deliver_to_pane(
+        &mut self,
+        delivery: gitterm_core::remote::task_host_link::DeliverToPane,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mirror.is_none() || !self.agent.linked() {
+            return;
+        }
+        if let Some(result) = self
+            .mirror
+            .as_ref()
+            .and_then(|mirror| mirror.receipts.get(&delivery.id))
+        {
+            self.agent.send(Command::PaneDeliveryResult(result.clone()));
+            return;
+        }
+        let pane = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .and_then(|source| source.owner.upgrade())
+            .and_then(|owner| {
+                owner
+                    .read(cx)
+                    .chats
+                    .values()
+                    .find(|pane| pane.read(cx).target().session_uid == delivery.session_uid)
+                    .cloned()
+            });
+        let mut terminal = false;
+        let (status, detail) = match pane {
+            None => ("held", "Pane is not open".into()),
+            Some(pane) if pane.read(cx).is_working() || pane.read(cx).host_delivery_closing() => {
+                ("held", "Pane is busy or closing".into())
+            }
+            Some(pane) if pane.read(cx).is_agent_local() || pane.read(cx).is_remote() => {
+                terminal = true;
+                (
+                    "failed",
+                    "Delivery target is not an app-owned local pane".into(),
+                )
+            }
+            Some(pane) => {
+                use gitterm_gpui_chat::adapter::ReceiptState;
+                let receipt = pane.update(cx, |pane, cx| {
+                    pane.submit_prompt_from_host(delivery.prompt, self, cx)
+                });
+                match receipt.state {
+                    ReceiptState::ChannelAccepted
+                    | ReceiptState::Written
+                    | ReceiptState::Resolved => {
+                        terminal = true;
+                        ("delivered", String::new())
+                    }
+                    ReceiptState::Rejected(error) => {
+                        terminal = true;
+                        ("failed", error)
+                    }
+                    // Unknown submission is retained too, so retries cannot duplicate it.
+                    state => {
+                        terminal = true;
+                        ("held", state.label())
+                    }
+                }
+            }
+        };
+        let result = PaneDeliveryResult {
+            id: delivery.id,
+            status: status.into(),
+            detail,
+        };
+        if terminal {
+            self.mirror
+                .as_mut()
+                .unwrap()
+                .receipts
+                .insert(result.id.clone(), result.clone());
+        }
+        self.agent.send(Command::PaneDeliveryResult(result));
+        self.publish_pane_chats(cx);
+    }
+}

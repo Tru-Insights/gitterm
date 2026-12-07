@@ -112,14 +112,17 @@ impl crate::Shell {
             return;
         };
         let pane_id = crate::session_pane_id(id);
-        let detach = self
-            .owner
-            .read(cx)
-            .iced_workspace(state.workspace.id)
-            .is_some_and(crate::remote_workspaces::detaches);
+        let worker_attach = state.panes[&pane_id].read(cx).worker_attach;
+        let detach = worker_attach
+            || self
+                .owner
+                .read(cx)
+                .iced_workspace(state.workspace.id)
+                .is_some_and(crate::remote_workspaces::detaches);
         let pane = &state.panes[&pane_id];
         // Iced's running-task prompt (`TaskTabClose` → Stop and close / Keep open).
         if !confirmed
+            && !worker_attach
             && crate::task_panel::close_needs_confirm(
                 pane.read(cx).session.as_ref().unwrap(),
                 requested,
@@ -238,7 +241,8 @@ impl crate::Shell {
             requested.task_session_id.as_deref(),
             cx.try_global::<crate::task_host::GpuiTaskHost>()
                 .map(|host| host.0.clone()),
-        ) {
+        ) && !worker_attach
+        {
             host.update(cx, |host, cx| host.session_closed(session, cx));
         }
         let pane = &state.panes[&pane_id];

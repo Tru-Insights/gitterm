@@ -1768,6 +1768,20 @@ impl TaskPanel {
                 _ => None,
             };
             let action = owner.update(cx, |o, cx| {
+                if o.tasks_read_only() {
+                    return match mutation {
+                        TaskMutation::Stop { task_id } => Ok(TaskMutationAction::StopTask {
+                            task_id,
+                            targets: vec![],
+                        }),
+                        TaskMutation::CloseSession { target, .. } => {
+                            Ok(TaskMutationAction::Session(session::Effect::Close(target)))
+                        }
+                        _ => {
+                            Err("This task action is unavailable while the agent owns tasks".into())
+                        }
+                    };
+                }
                 let mut facts = o.panel_facts(cx);
                 facts
                     .sessions
@@ -3524,10 +3538,16 @@ impl crate::Shell {
                 cx.notify();
             }
             None => {
-                let notice = format!(
-                    "Task session {} is no longer open",
-                    session.chars().take(8).collect::<String>()
-                );
+                let result = self.attach_worker_session(session, window, cx);
+                if matches!(result, Ok(true)) {
+                    return;
+                }
+                let notice = result.err().unwrap_or_else(|| {
+                    format!(
+                        "Task session {} is no longer open",
+                        session.chars().take(8).collect::<String>()
+                    )
+                });
                 if let Some(panel) = &self.task_panel {
                     panel.update(cx, |panel, cx| {
                         panel.notice = Some(notice);

@@ -276,6 +276,45 @@ fn worker(executor: &mut TestExecutor, task: &str, minutes: Option<u32>) -> Stri
 }
 
 #[tokio::test]
+async fn progress_handoff_resets_prompt_watch_without_releasing_the_worker() {
+    let (root, mut executor, settings) = fixture();
+    worker(&mut executor, "first", None);
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let at = Instant::now();
+    let screen = "Would you like to proceed?";
+    assert!(!executor
+        .workers
+        .launched
+        .get_mut(&session)
+        .unwrap()
+        .prompt
+        .observe(screen, at));
+    assert!(executor
+        .workers
+        .launched
+        .get_mut(&session)
+        .unwrap()
+        .prompt
+        .observe(screen, at + Duration::from_secs(60)));
+    let (commands, mut input) = command_channel::<()>();
+    let pending = commands.enqueue((), None).unwrap();
+    let reply = input.recv().await.unwrap().reply;
+    executor.execute_effect(crate::task_host::HostEffect::UpdateHandoff {
+        reply,
+        caller: Some(session.clone()),
+        request: serde_json::from_value(serde_json::json!({
+            "task_id":"first", "session_id":session, "summary":"Still working", "status":"progress"
+        })).unwrap(),
+    }, "task_update_handoff").await;
+    pending.await.unwrap();
+    let worker = executor.workers.launched.get_mut(&session).unwrap();
+    assert_eq!(worker.live, Some(TaskSessionLiveState::Working));
+    assert!(!worker.needs_input);
+    assert!(!worker.prompt.observe(screen, at + Duration::from_secs(60)));
+    assert_eq!(executor.worker_slot_holders(), vec!["first"]);
+}
+
+#[tokio::test]
 async fn launch_publishes_identical_session_and_identity_facts_and_exits_once() {
     let (root, mut executor, settings) = fixture();
     let session = launch(&mut executor, root.path(), &settings, "first").await;

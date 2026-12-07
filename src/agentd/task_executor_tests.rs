@@ -1,0 +1,523 @@
+//! Closed-app rehearsal: only scripted harnesses, isolated config and provider homes.
+use super::*;
+use gitterm_core::{plan_limits::*, tasks::*};
+use serde_json::{json, Value};
+use std::{os::unix::fs::PermissionsExt, time::Instant};
+
+const TEST: &str =
+    "agentd::task_host::runtime_tests::closed_app_delegation_and_consult_deliver_once";
+
+#[test]
+fn closed_app_delegation_and_consult_deliver_once() {
+    if let Some(root) = std::env::var_os("GITTERM_EXECUTOR_FIXTURE") {
+        unsafe {
+            libc::alarm(60);
+        }
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(rehearse(Path::new(&root)));
+        return;
+    }
+    // Environment changes stay in the child, never racing the parallel suite.
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["claude", "codex"] {
+        let path = bin.join(name);
+        std::fs::write(&path, FAKE).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env("GITTERM_EXECUTOR_FIXTURE", temp.path())
+        .env("HOME", &home)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+        )
+        .env("SHELL", "/bin/bash")
+        .env_remove("GITTERM_V6_TASK_MCP_URL")
+        .env_remove("GITTERM_V6_TASK_MCP_TOKEN")
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture failed: {status}");
+}
+fn git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+async fn wait(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "fixture condition timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+fn read(path: impl AsRef<Path>) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+async fn rehearse(root: &Path) {
+    let desktop = root.join("desktop");
+    let agent = root.join("agent");
+    let repo = root.join("repo");
+    for dir in [&desktop, &agent, &repo] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(agent.join("config.json"), r#"{"agent_owns_tasks":true}"#).unwrap();
+    assert!(gitterm_core::remote::config::agent_owns_tasks(&agent.join("config.json")).unwrap());
+    git(&repo, &["init", "--initial-branch=main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    let workspace = json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":repo,"repos":[repo],"color":"blue","tabs":[]}],"active_workspace":0});
+    std::fs::write(desktop.join("workspaces.json"), workspace.to_string()).unwrap();
+    std::fs::write(desktop.join("settings.json"), json!({"agent_presets":[{"name":"Codex","command":"codex"},{"name":"Claude","command":"claude"}],"delegations":{"auto_tell":true}}).to_string()).unwrap();
+    // One Codex is allowed, but its busy burst window holds another parallel run.
+    let now = chrono::Utc::now().timestamp();
+    let mut limits = PlanLimitsFile::default();
+    for provider in [Provider::Claude, Provider::Codex] {
+        limits.absorb(PlanLimits {
+            provider,
+            observed_at: now,
+            windows: vec![
+                LimitWindow {
+                    label: "7d".into(),
+                    used_percent: Some(10.0),
+                    resets_at: Some(now + 2 * 86400),
+                },
+                LimitWindow {
+                    label: "5h".into(),
+                    used_percent: Some(if provider == Provider::Codex {
+                        80.0
+                    } else {
+                        0.0
+                    }),
+                    resets_at: Some(now + 7200),
+                },
+            ],
+            alerts: vec![],
+            plan_type: None,
+            credits: None,
+            local: Some(true),
+        });
+    }
+    limits.pin = Some(RoutingPin {
+        provider: Provider::Codex,
+        until: now + 7200,
+    });
+    limits.save(&PlanLimitsFile::path_in(&desktop)).unwrap();
+    let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+    let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
+    chats.add_watcher(local.clone());
+    let owner = AgentTaskHost::start(
+        &desktop,
+        &agent,
+        Arc::new(SessionManager::default()),
+        &local,
+    )
+    .unwrap()
+    .unwrap();
+    let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
+    let attachment = local.start(start, None).unwrap();
+    let chat = chats.get(&attachment.opened.chat_id).unwrap();
+    chat.send(crate::harness::HarnessCommand::SendUserMessage(
+        "delegate".into(),
+    ))
+    .unwrap();
+    wait(|| repo.join("delegated.json").exists() && root.join("worker-started").exists()).await;
+    let delegated = read(repo.join("delegated.json"));
+    let task = delegated["task_id"].as_str().unwrap();
+    let session = delegated["task_session_id"].as_str().unwrap();
+    let worker_id = {
+        let exec = owner.executor.lock().await;
+        assert_eq!(exec.running_worker_count(Provider::Codex), 1);
+        exec.workers.worker_id(session).unwrap().to_string()
+    };
+    let snapshot = owner.snapshots.borrow().clone();
+    assert!(snapshot
+        .workers
+        .iter()
+        .any(|row| row.task_session_id == session
+            && row.live
+            && row.agent_session_id == worker_id));
+    chat.send(crate::harness::HarnessCommand::SendUserMessage(
+        "consult".into(),
+    ))
+    .unwrap();
+    wait(|| repo.join("consulted.json").exists()).await;
+    assert_eq!(read(repo.join("consulted.json"))["queued"], true);
+    assert!(!root.join("consult-ran").exists());
+    chat.send(crate::harness::HarnessCommand::SendUserMessage(
+        "hold".into(),
+    ))
+    .unwrap();
+    wait(|| root.join("parent-held").exists()).await;
+    let expected_path = root.join("shell-tasks.json");
+    std::fs::copy(desktop.join("tasks.json"), &expected_path).unwrap();
+    // The fake worker, not this test, posts the done handoff through its MCP URL.
+    std::fs::write(root.join("allow-done"), "done").unwrap();
+    wait(|| root.join("worker-reported").exists() && root.join("consult-ran").exists()).await;
+    wait(|| {
+        let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+        store.delegations().len() == 2
+            && store
+                .delegations()
+                .iter()
+                .all(|delegation| delegation.status == DelegationStatus::Completed)
+    })
+    .await;
+    assert_eq!(
+        read(agent.join("deliveries.json")),
+        json!([]),
+        "busy requester must hold results"
+    );
+    std::fs::write(root.join("release-parent"), "release").unwrap();
+    // The in-process turn-end event flushes before the five-second delivery poll.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wait(|| {
+            let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+            store
+                .delegations()
+                .iter()
+                .all(|delegation| delegation.is_delivered())
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let exec = owner.executor.lock().await;
+            if exec.workers.worker_id(session).is_none() {
+                break;
+            }
+            drop(exec);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut exec = owner.executor.lock().await;
+        assert_eq!(exec.running_worker_count(Provider::Codex), 0);
+        assert!(matches!(
+            exec.terminals.state(&worker_id).unwrap(),
+            WorkerState::Exited { .. }
+        ));
+        // Repeated polls and turn-end flushes must retain the P2 delivery ids.
+        for _ in 0..3 {
+            exec.deliver_results(true).await.unwrap();
+            exec.chat_turn_ended("10000000-0000-4000-8000-000000000001", true)
+                .await
+                .unwrap();
+        }
+    }
+    let log = read(agent.join("deliveries.json"));
+    let receipts = log.as_array().unwrap();
+    assert!(!receipts.is_empty());
+    assert!(receipts
+        .iter()
+        .all(|receipt| receipt["status"] == "delivered"));
+    let submissions = std::fs::read_to_string(repo.join("submissions.jsonl")).unwrap();
+    let rows: Vec<Value> = submissions
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows.len(),
+        3 + receipts.len(),
+        "requests plus one submission per durable delivery id"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.to_string().contains("worker finished fixture"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.to_string().contains("consult finished fixture"))
+            .count(),
+        1
+    );
+    let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    let saved = store.get(task).unwrap();
+    assert_eq!(saved.lifecycle, TaskLifecycle::Completed);
+    assert_eq!(saved.sessions.len(), 1);
+    assert_eq!(
+        saved.handoff.as_ref().unwrap().summary,
+        "worker finished fixture"
+    );
+    assert_eq!(
+        saved
+            .handoff
+            .as_ref()
+            .unwrap()
+            .updated_by_session_id
+            .as_deref(),
+        Some(session)
+    );
+    assert_eq!(
+        saved.attempts.last().unwrap().state,
+        AttemptState::Completed
+    );
+    assert!(store
+        .delegations()
+        .iter()
+        .all(|delegation| delegation.is_delivered()));
+    // Replay the shell's shared persistence operations from the launched snapshot.
+    let mut expected = TaskStore::load(expected_path).unwrap();
+    let handoff = saved.handoff.clone().unwrap();
+    gitterm_core::delegations::record_handoff(
+        &mut expected,
+        task,
+        handoff.clone(),
+        HandoffStatus::Done,
+        Some(session),
+        &handoff.updated_at,
+    )
+    .unwrap();
+    expected
+        .record_lifecycle_signal(task, TaskLifecycle::Completed, None, &handoff.updated_at)
+        .unwrap();
+    let mut actual = serde_json::to_value(saved).unwrap();
+    let mut expected = serde_json::to_value(expected.get(task).unwrap()).unwrap();
+    normalize_timestamps(&mut actual);
+    normalize_timestamps(&mut expected);
+    assert_eq!(
+        actual, expected,
+        "agent task shape differs from shell persistence"
+    );
+    exercise_actions(
+        &owner,
+        &repo,
+        read(repo.join("consulted.json"))["delegation_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .await;
+    let after_actions = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    assert_eq!(
+        serde_json::to_value(after_actions.get(task).unwrap()).unwrap(),
+        serde_json::to_value(saved).unwrap()
+    );
+    chat.send(crate::harness::HarnessCommand::Shutdown).unwrap();
+    owner.shutdown().await.unwrap();
+}
+
+async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
+    use super::super::protocol::v6::{host_action_request::Action, *};
+    use gitterm_core::task_mcp::CreateTaskRequest;
+    let uid = "10000000-0000-4000-8000-000000000001";
+    let task = owner
+        .control(
+            Some(uid.into()),
+            TaskControlOperation::Create(CreateTaskRequest {
+                title: "fixture actions".into(),
+                objective: "exercise user actions".into(),
+                repository_path: repo.into(),
+                workspace_name: Some("fixture".into()),
+                issue_key: Some("TRU-150".into()),
+                base_reference: Some("main".into()),
+                stopping_boundary: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let id = task["task_id"].as_str().unwrap();
+    let launch = || HostActionRequest {
+        action: Some(Action::LaunchFromUi(LaunchFromUiAction {
+            task_id: id.into(),
+            preset_name: None,
+        })),
+    };
+    let started = owner.action(launch()).await.unwrap();
+    let session = started["session_id"].as_str().unwrap();
+    assert!(owner
+        .action(HostActionRequest {
+            action: Some(Action::CloseWorker(CloseWorkerAction {
+                task_id: "wrong-task".into(),
+                task_session_id: session.into()
+            }))
+        })
+        .await
+        .is_err());
+    owner
+        .action(HostActionRequest {
+            action: Some(Action::CloseWorker(CloseWorkerAction {
+                task_id: id.into(),
+                task_session_id: session.into(),
+            })),
+        })
+        .await
+        .unwrap();
+    let started = owner.action(launch()).await.unwrap();
+    owner
+        .action(HostActionRequest {
+            action: Some(Action::StopTask(StopTaskAction { task_id: id.into() })),
+        })
+        .await
+        .unwrap();
+    let exec = owner.executor.lock().await;
+    assert!(exec
+        .workers
+        .worker_id(started["session_id"].as_str().unwrap())
+        .is_none());
+    assert_eq!(
+        exec.host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Stopped
+    );
+    drop(exec);
+    assert!(owner
+        .action(HostActionRequest {
+            action: Some(Action::SendDelegation(SendDelegationAction {
+                session_uid: uid.into(),
+                delegation_id: uuid::Uuid::new_v4().to_string(),
+                finding_ids: vec![]
+            }))
+        })
+        .await
+        .is_err());
+    owner
+        .action(HostActionRequest {
+            action: Some(Action::DismissDelegation(DismissDelegationAction {
+                session_uid: uid.into(),
+                delegation_id: consult.into(),
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(owner
+        .executor
+        .lock()
+        .await
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .delegation(consult)
+        .unwrap()
+        .dismissed_at
+        .is_some());
+}
+
+fn normalize_timestamps(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key.ends_with("_at") || key == "since" {
+                    *value = json!("timestamp");
+                } else {
+                    normalize_timestamps(value);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                normalize_timestamps(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+const FAKE: &str = r##"#!/usr/bin/python3
+import json,os,sys,time,signal,urllib.request,urllib.parse
+signal.alarm(45)
+root=os.environ.get('GITTERM_EXECUTOR_FIXTURE') or os.path.dirname(os.environ['HOME'])
+def save(name,value):
+    path=os.path.join(root,name)
+    with open(path+'.tmp','w') as out: json.dump(value,out)
+    os.rename(path+'.tmp',path)
+def mcp(url,token,name,args):
+    headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json, text/event-stream'}
+    def post(body):
+        response=urllib.request.urlopen(urllib.request.Request(url,json.dumps(body).encode(),headers),timeout=15)
+        if response.headers.get('mcp-session-id'): headers['mcp-session-id']=response.headers['mcp-session-id']
+        if response.status==202: return None
+        body=response.read().decode()
+        if any(line.startswith('data:') for line in body.splitlines()):
+            body=[line[5:].strip() for line in body.splitlines() if line.startswith('data:') and line[5:].strip()][-1]
+        return json.loads(body)
+    post({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'fixture','version':'1'}}})
+    post({'jsonrpc':'2.0','method':'notifications/initialized'})
+    reply=post({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':name,'arguments':args}})
+    assert 'error' not in reply,reply
+    value=reply['result']
+    assert not value.get('isError'),value
+    if value.get('structuredContent'): return value['structuredContent']
+    return json.loads(value['content'][0]['text'])
+if os.path.basename(sys.argv[0])=='codex':
+    if 'exec' in sys.argv:
+        sys.stdin.read()
+        save('consult-ran',True)
+        final='consult finished fixture'
+        with open(sys.argv[sys.argv.index('-o')+1],'w') as out: out.write(final)
+        print(json.dumps({'type':'thread.started','thread_id':'fixture-consult'}),flush=True)
+        print(json.dumps({'type':'turn.completed','usage':{}}),flush=True)
+    else:
+        url=os.environ['GITTERM_V6_TASK_MCP_URL']
+        uid=urllib.parse.parse_qs(urllib.parse.urlparse(url).query)['caller'][0]
+        brief=sys.argv[-1]
+        import re
+        task=re.search(r'Continue GitTerm task ([a-f0-9-]+)',brief)[1]
+        mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'progress','summary':'worker started fixture','decisions':[],'next_steps':[],'blockers':[]})
+        save('worker-started',True)
+        while not os.path.exists(os.path.join(root,'allow-done')): time.sleep(.01)
+        mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'done','summary':'worker finished fixture','decisions':[],'next_steps':[],'blockers':[]})
+        save('worker-reported',True)
+        while True: time.sleep(1)
+else:
+    servers=[json.loads(arg.split('=',1)[1])['mcpServers'] for arg in sys.argv if arg.startswith('--mcp-config=')]
+    server=next(server['gitterm_tasks'] for server in servers if 'gitterm_tasks' in server)
+    url=server['url'];token=os.environ['GITTERM_V6_AGENT_MCP_TOKEN']
+    for line in sys.stdin:
+        frame=json.loads(line)
+        if frame.get('type')=='control_request':
+            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{'current_permission_mode':'default','models':[],'commands':[]}}}),flush=True)
+            if frame['request']['subtype']=='initialize': print(json.dumps({'type':'system','subtype':'init','session_id':'fixture-parent','model':'fixture'}),flush=True)
+        elif frame.get('type')=='user':
+            with open('submissions.jsonl','a') as out: out.write(json.dumps(frame)+'\n')
+            text=frame['message']['content']
+            if isinstance(text,list): text=''.join(item.get('text','') for item in text)
+            if text=='delegate':
+                value=mcp(url,token,'delegate_task',{'title':'fixture worker','objective':'finish fixture','preset_name':'Codex','model':'fixture','issue_key':'TRU-150','workspace_name':'fixture'})
+                with open('delegated.json','w') as out: json.dump(value,out)
+            elif text=='hold':
+                save('parent-held',True)
+                while not os.path.exists(os.path.join(root,'release-parent')): time.sleep(.01)
+            elif text=='consult':
+                value=mcp(url,token,'consult_request',{'brief':'fixture question','model':'fixture'})
+                with open('consulted.json','w') as out: json.dump(value,out)
+            print(json.dumps({'type':'result','subtype':'success','is_error':False,'usage':{}}),flush=True)
+"##;
