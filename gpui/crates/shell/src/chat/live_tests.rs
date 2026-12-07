@@ -878,7 +878,7 @@ fn chat_facts_f5_resolution_context_matches_iced(cx: &mut gpui::TestAppContext) 
     let actual = load(&facts::facts_dir(&root.join("live")));
     let expected = load(&iced_dir);
     assert_eq!(actual.issue_keys, expected.issue_keys);
-    assert_eq!(actual.issue_keys, vec!["ACME-12"]);
+    assert!(actual.issue_keys.is_empty()); // A branch name is not a typed key.
     assert_eq!(actual.documents, expected.documents);
     assert_eq!(actual.documents, vec![repo.join("notes.md")]);
     assert_eq!(actual.repo_work, expected.repo_work);

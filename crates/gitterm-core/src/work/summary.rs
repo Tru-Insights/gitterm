@@ -498,6 +498,9 @@ fn key_prefix(key: &str) -> Option<&str> {
 fn plausible_key(key: &str) -> bool {
     key.split_once('-')
         .is_some_and(|(_, number)| !number.starts_with('0'))
+        && chat_facts::issue_keys_in_text(key)
+            .iter()
+            .any(|found| found == key)
 }
 
 // ---------------------------------------------------------------------------
