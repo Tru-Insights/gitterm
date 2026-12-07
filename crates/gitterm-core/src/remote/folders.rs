@@ -19,7 +19,10 @@ pub fn folder_workspace<'a>(
                 remote_id: id,
                 root,
                 ..
-            }) if id == remote_id && folder.starts_with(root) => {
+            }) if id == remote_id
+                && Path::new(root) != Path::new("/")
+                && folder.starts_with(root) =>
+            {
                 Some((index, Path::new(root).components().count()))
             }
             _ => None,
@@ -50,6 +53,7 @@ pub fn chat_workspace<'a>(
 ) -> ChatWorkspace {
     let contains = |id: &str, root: &str| {
         id == remote_id
+            && Path::new(root) != Path::new("/")
             && (cwd.starts_with(root) || repo_root.is_some_and(|path| path.starts_with(root)))
     };
     if let Some((index, _, _)) = open
@@ -144,7 +148,7 @@ impl WorkspacesFile {
         let closed = if create || existing.is_some() {
             None
         } else {
-            self.workspaces.iter().position(|w| !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. }) if id == remote_id && folder.starts_with(root)))
+            self.workspaces.iter().position(|w| !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. }) if id == remote_id && Path::new(root) != Path::new("/") && folder.starts_with(root)))
         };
         let index = if let Some(index) = existing {
             index
@@ -481,6 +485,55 @@ mod tests {
 #[cfg(test)]
 mod chat_tests {
     use super::*;
+
+    #[test]
+    fn root_browser_never_claims_chat_or_folder_ownership() {
+        let cwd = Path::new("/srv/project/topic");
+        for open in [true, false] {
+            let roots = [(0, "mini", "/")];
+            let (opened, closed) = if open {
+                (roots.to_vec(), vec![])
+            } else {
+                (vec![], roots.to_vec())
+            };
+            assert_eq!(
+                chat_workspace(opened, closed, "mini", cwd, None),
+                ChatWorkspace::Create
+            );
+            let mut file = WorkspacesFile::default();
+            file.open_remote_folder("mini", "Mini", "/", true, 0, &[])
+                .unwrap();
+            file.workspaces[0].active = open;
+            let root_location = file.workspaces[0].location.clone();
+            assert_eq!(
+                folder_workspace([(0, root_location.as_ref())], 0, "mini", cwd),
+                None
+            );
+            let owner = file
+                .open_remote_chat_workspace("mini", cwd, None, &[])
+                .unwrap();
+            assert_eq!(owner.dir, "/srv/project/topic");
+            assert_eq!(file.workspaces.len(), 2);
+            assert_eq!(
+                file.workspaces
+                    .iter()
+                    .find(|w| w.dir == "/")
+                    .unwrap()
+                    .location,
+                root_location
+            );
+        }
+        assert_eq!(
+            chat_workspace(
+                [(0, "mini", "/")],
+                [(1, "mini", "/srv/project")],
+                "mini",
+                cwd,
+                None
+            ),
+            ChatWorkspace::Closed(1)
+        );
+    }
 
     #[test]
     fn remote_chat_workspace_matches_iced_open_closed_and_create() {
