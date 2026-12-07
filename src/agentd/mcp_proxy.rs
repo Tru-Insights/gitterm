@@ -9,12 +9,19 @@ use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
 #[derive(Default)]
 pub struct AppLink {
     pub state: Mutex<AppConnection>,
+    pub tasks: Mutex<Option<OwnedTasks>>,
+}
+pub struct OwnedTasks {
+    pub url: String,
+    pub token: String,
+    pub callers: Arc<dyn gitterm_core::task_host::exec::CallerFacts>,
 }
 #[derive(Default)]
 pub struct AppConnection {
     pub hello: Option<TaskHostHello>,
     pub ready: bool,
     pub accepted: HashSet<String>,
+    pub panes: Vec<super::protocol::v6::PaneChat>,
 }
 
 pub struct McpProxy {
@@ -76,11 +83,18 @@ impl McpProxy {
 
 // Preserve the gRPC status code for the link RPC.
 #[allow(clippy::result_large_err)]
-pub fn validate_hello(hello: &TaskHostHello) -> Result<(), tonic::Status> {
-    for (url, token) in [
-        (&hello.task_mcp_url, &hello.task_mcp_token),
-        (&hello.browser_mcp_url, &hello.browser_mcp_token),
-    ] {
+pub fn validate_hello(hello: &TaskHostHello, agent_owns_tasks: bool) -> Result<(), tonic::Status> {
+    let mirror = hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty();
+    if mirror && !agent_owns_tasks {
+        return Err(tonic::Status::failed_precondition(
+            "the app serves no task MCP but this agent does not own tasks",
+        ));
+    }
+    let task = (!mirror).then_some((&hello.task_mcp_url, &hello.task_mcp_token));
+    for (url, token) in task
+        .into_iter()
+        .chain([(&hello.browser_mcp_url, &hello.browser_mcp_token)])
+    {
         let parsed = url::Url::parse(url)
             .map_err(|_| tonic::Status::invalid_argument("invalid MCP backend URL"))?;
         let loopback = parsed
@@ -135,7 +149,33 @@ async fn forward(
             "MCP supports POST, GET and DELETE",
         ));
     }
-    let backend = {
+    let owned = if request.uri().path() == "/tasks/mcp" {
+        let tasks = app.tasks.lock().expect("task MCP poisoned");
+        if let Some(tasks) = tasks.as_ref() {
+            let caller = request.uri().query().and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == "caller")
+                    .map(|(_, value)| value.into_owned())
+            });
+            if caller
+                .as_deref()
+                .is_none_or(|uid| tasks.callers.caller(uid).is_err())
+            {
+                return Ok(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unknown or closed task caller",
+                ));
+            }
+            Some((tasks.url.clone(), tasks.token.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let backend = if let Some(backend) = owned {
+        Some(Some(backend))
+    } else {
         let link = app.state.lock().expect("app link poisoned");
         if link.hello.is_some() {
             let caller = request.uri().query().and_then(|query| {
@@ -333,9 +373,26 @@ mod tests {
             "http://user@127.0.0.1/mcp",
             "http://127.0.0.1/mcp?caller=x",
         ] {
-            assert!(validate_hello(&hello(url)).is_err());
+            assert!(validate_hello(&hello(url), false).is_err());
         }
-        assert!(validate_hello(&hello("http://127.0.0.1:123/mcp")).is_ok());
+        assert!(validate_hello(&hello("http://127.0.0.1:123/mcp"), false).is_ok());
+    }
+
+    #[test]
+    fn mirror_hello_without_task_backend_needs_an_owning_agent() {
+        let mut mirror = hello("http://127.0.0.1:123/mcp");
+        mirror.task_mcp_url.clear();
+        mirror.task_mcp_token.clear();
+        assert_eq!(
+            validate_hello(&mirror, false).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(validate_hello(&mirror, true).is_ok());
+        mirror.browser_mcp_token.clear();
+        assert!(validate_hello(&mirror, true).is_err());
+        let mut half = hello("http://127.0.0.1:123/mcp");
+        half.task_mcp_token.clear();
+        assert!(validate_hello(&half, true).is_err());
     }
 
     fn task_backend() -> (

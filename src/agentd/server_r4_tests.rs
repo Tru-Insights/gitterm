@@ -6,6 +6,18 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
 
+// Tonic's interceptor API requires its unboxed Status as the error type.
+#[allow(clippy::result_large_err)]
+fn authorize_fixture(r: Request<()>) -> Result<Request<()>, Status> {
+    if is_authorized_metadata(r.metadata(), "remote-token")
+        || is_authorized_metadata(r.metadata(), "own-token")
+    {
+        Ok(r)
+    } else {
+        Err(Status::unauthenticated("bad token"))
+    }
+}
+
 struct NoSnapshots;
 impl SnapshotRecorder for NoSnapshots {
     fn observe(&mut self, _: &HarnessEvent) {}
@@ -151,6 +163,7 @@ for line in sys.stdin:
         phone: None,
         local: None,
         workspace_config_root: Some(config.clone()),
+        tasks: None,
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();
@@ -161,15 +174,7 @@ for line in sys.stdin:
         Server::builder()
             .add_service(GitTermAgentServer::with_interceptor(
                 service,
-                |r: Request<()>| {
-                    if is_authorized_metadata(r.metadata(), "remote-token")
-                        || is_authorized_metadata(r.metadata(), "own-token")
-                    {
-                        Ok(r)
-                    } else {
-                        Err(Status::unauthenticated("bad token"))
-                    }
-                },
+                authorize_fixture,
             ))
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await

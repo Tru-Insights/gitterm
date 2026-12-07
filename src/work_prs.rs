@@ -1074,6 +1074,10 @@ impl App {
         request: MergePlanSetRequest,
         reply: TaskControlReply,
     ) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            reply.send(Err(gitterm_core::task_host::TASKS_READ_ONLY_NOTICE.into()));
+            return Task::none();
+        }
         let prepared = self
             .merge_plan_root(caller, "merge_plan_set")
             .and_then(|root| Ok((root, merge_plan::validate_entries(request.entries)?)));

@@ -7,6 +7,8 @@ use std::{
 };
 
 pub const LOCK_FILE: &str = ".task-host.lock";
+/// Task files have a separate owner from desktop settings/layout.
+pub const TASK_LOCK_FILE: &str = ".agent-tasks.lock";
 
 #[derive(Debug)]
 pub enum LockError {
@@ -139,14 +141,51 @@ pub struct StateLock {
 }
 impl StateLock {
     pub fn acquire(root: &Path) -> Result<Self, LockError> {
-        Self::acquire_with(root, || {}, || {})
+        Self::acquire_named(root, LOCK_FILE)
     }
 
+    /// Acquire a permanent, kernel-owned lock file under the resolved root.
+    /// `name` must be one normal filename. Busy locks return immediately; PID
+    /// file contents never grant authority and the file is never removed/stolen.
+    pub fn acquire_named(root: &Path, name: &str) -> Result<Self, LockError> {
+        Self::acquire_named_with(root, name, || {}, || {})
+    }
+
+    /// Non-blocking probe for a named lock: `None` means another owner holds it.
+    /// All path/IO errors remain errors. Never replaces or unlinks a busy file.
+    pub fn try_acquire(root: &Path, name: &str) -> Result<Option<Self>, LockError> {
+        match Self::acquire_named(root, name) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(LockError::Busy { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
     fn acquire_with(
         root: &Path,
         after_open: impl FnOnce(),
         after_lock: impl FnOnce(),
     ) -> Result<Self, LockError> {
+        Self::acquire_named_with(root, LOCK_FILE, after_open, after_lock)
+    }
+
+    fn acquire_named_with(
+        root: &Path,
+        name: &str,
+        after_open: impl FnOnce(),
+        after_lock: impl FnOnce(),
+    ) -> Result<Self, LockError> {
+        let mut parts = Path::new(name).components();
+        if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+            return Err(LockError::Io {
+                root: root.into(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock name must be one filename",
+                ),
+            });
+        }
         let root = resolve_root(root).map_err(|source| LockError::Io {
             root: root.into(),
             source,
@@ -154,7 +193,7 @@ impl StateLock {
         let attempt = || -> io::Result<Self> {
             fs::create_dir_all(&root)?;
             let identity = directory_identity(&root)?;
-            let path = root.join(LOCK_FILE);
+            let path = root.join(name);
             // Refuse links and special files before opening them (a FIFO can
             // block). O_NOFOLLOW also closes the symlink-swap window on Unix.
             match fs::symlink_metadata(&path) {
@@ -368,6 +407,67 @@ mod tests {
                 let mut input = String::new();
                 io::stdin().read_line(&mut input).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn named_task_lock_is_exclusive_independent_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = StateLock::acquire(dir.path()).unwrap();
+        let tasks = StateLock::acquire_named(dir.path(), TASK_LOCK_FILE).unwrap();
+        assert_eq!(desktop.root(), tasks.root());
+        assert!(matches!(
+            StateLock::acquire_named(dir.path(), TASK_LOCK_FILE),
+            Err(LockError::Busy { .. })
+        ));
+        drop(tasks);
+        assert!(StateLock::acquire_named(dir.path(), TASK_LOCK_FILE).is_ok());
+        assert!(matches!(
+            StateLock::acquire(dir.path()),
+            Err(LockError::Busy { .. })
+        ));
+    }
+
+    #[test]
+    fn named_try_acquire_never_steals_or_rewrites_busy_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TASK_LOCK_FILE);
+        fs::write(&path, b"stale PID is not ownership").unwrap();
+        let lock = StateLock::try_acquire(dir.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .unwrap();
+        let before = fs::metadata(&path).unwrap();
+        assert!(StateLock::try_acquire(dir.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"stale PID is not ownership");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+        }
+        let _ = before;
+        drop(lock);
+        assert!(path.exists());
+        assert!(StateLock::try_acquire(dir.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn named_lock_rejects_path_escape_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["", ".", "..", "../outside", "/absolute", "nested/lock"] {
+            assert!(matches!(
+                StateLock::try_acquire(dir.path(), name),
+                Err(LockError::Io { .. })
+            ));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("target", dir.path().join(TASK_LOCK_FILE)).unwrap();
+            assert!(StateLock::acquire_named(dir.path(), TASK_LOCK_FILE).is_err());
+            assert!(!dir.path().join("target").exists());
         }
     }
 

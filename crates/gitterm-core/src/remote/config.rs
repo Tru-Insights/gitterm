@@ -105,3 +105,64 @@ mod tests {
         assert_eq!(configured_remote_agents(None, &saved).len(), 2);
     }
 }
+
+/// P3 per-Mac switch in `~/.config/gitterm-v6-agent/config.json` (the agent
+/// config root, never desktop settings). Missing file/field means off. This
+/// accessor performs no writes and confers no task-lock ownership by itself.
+/// No runtime behavior consumes it until the P3 host/mirror slices are installed.
+pub fn agent_owns_tasks(config_path: &std::path::Path) -> Result<bool, String> {
+    #[derive(Deserialize)]
+    struct TaskOwnership {
+        #[serde(default)]
+        agent_owns_tasks: bool,
+    }
+    let bytes = match std::fs::read(config_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "read agent config {}: {error}",
+                config_path.display()
+            ))
+        }
+    };
+    serde_json::from_slice::<TaskOwnership>(&bytes)
+        .map(|config| config.agent_owns_tasks)
+        .map_err(|error| {
+            format!(
+                "invalid agent config {} at {}:{}",
+                config_path.display(),
+                error.line(),
+                error.column()
+            )
+        })
+}
+
+#[cfg(test)]
+mod task_ownership_tests {
+    use super::*;
+    #[test]
+    fn ownership_is_off_by_default_and_invalid_config_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(!agent_owns_tasks(&path).unwrap());
+        for json in [
+            "{}",
+            r#"{"bind_addr":"127.0.0.1:8797"}"#,
+            r#"{"agent_owns_tasks":false}"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            assert!(!agent_owns_tasks(&path).unwrap());
+        }
+        std::fs::write(&path, r#"{"agent_owns_tasks":true}"#).unwrap();
+        assert!(agent_owns_tasks(&path).unwrap());
+        std::fs::write(&path, r#"{"agent_owns_tasks":"secret-input"}"#).unwrap();
+        assert!(!agent_owns_tasks(&path)
+            .unwrap_err()
+            .contains("secret-input"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"agent_owns_tasks":"secret-input"}"#
+        );
+    }
+}

@@ -323,6 +323,9 @@ impl TaskHostOwner {
                     self.resend_agent_deliveries(cx);
                 }
             }
+            // P3 is not enabled by the S0 contract. S6 installs pane delivery.
+            // Mirror mode (S6) consumes these; the hosting app ignores them.
+            Event::DeliverToPane(_) | Event::TaskMcp { .. } => return,
             Event::ReplayDone => {
                 if self.agent.ready {
                     return;

@@ -49,6 +49,7 @@ use tokio_stream::Stream;
 pub mod command;
 mod create;
 mod delivery;
+pub mod exec;
 mod final_worker;
 mod launch;
 mod live;
@@ -185,7 +186,11 @@ pub fn task_control_value(task: &TaskRecord, sessions: &[OpenSession]) -> Result
     Ok(value)
 }
 
+pub const TASKS_READ_ONLY_NOTICE: &str = "Tasks are run by the agent on this Mac; read-only here";
+
 pub struct TaskHost {
+    read_only: bool,
+    read_only_store: Option<TaskStore>,
     authority: TaskAuthority,
     services: ServiceContext,
     commands: TaskControlSender,
@@ -203,6 +208,8 @@ impl TaskHost {
         commands: TaskControlSender,
     ) -> Self {
         Self {
+            read_only: false,
+            read_only_store: None,
             authority: store.into(),
             services,
             commands,
@@ -210,6 +217,23 @@ impl TaskHost {
             delegations: Default::default(),
             issued_callers: Default::default(),
         }
+    }
+
+    /// An inert read projection for Iced while the agent owns task execution.
+    /// No store is installed in the mutable authority, and no ingress is served.
+    pub fn read_only(
+        store: Option<TaskStore>,
+        services: ServiceContext,
+        commands: TaskControlSender,
+    ) -> Self {
+        let mut view = Self::new(None, services, commands);
+        view.read_only = true;
+        view.read_only_store = store;
+        view
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn services(&self) -> &ServiceContext {
@@ -242,7 +266,11 @@ impl TaskHost {
 
     /// Transitional frontend seam (see [`TaskAuthority::store`]).
     pub fn store(&self) -> &Option<TaskStore> {
-        self.authority.store()
+        if self.read_only {
+            &self.read_only_store
+        } else {
+            self.authority.store()
+        }
     }
 
     pub fn store_mut(&mut self) -> &mut Option<TaskStore> {
@@ -253,7 +281,11 @@ impl TaskHost {
     /// to the store being replaced and are dropped with it. The launch queue
     /// and delegation state are kept, as before they moved here.
     pub fn replace_store(&mut self, store: Option<TaskStore>) {
-        self.authority = store.into();
+        if self.read_only {
+            self.read_only_store = store;
+        } else {
+            self.authority = store.into();
+        }
     }
 
     /// The same ingress used by MCP and native composer delegation requests.
@@ -270,6 +302,14 @@ impl TaskHost {
         command: TaskMutationCommand,
         facts: &TaskMutationFacts,
     ) -> TaskMutationEffect {
+        if self.read_only
+            && !matches!(&command.mutation, crate::task_commands::TaskMutation::CloseSession { target, .. } if target.task_id.is_none())
+        {
+            return TaskMutationEffect {
+                reply: command.reply,
+                action: Err(TASKS_READ_ONLY_NOTICE.into()),
+            };
+        }
         self.authority.reduce_mutation(command, facts)
     }
 
@@ -322,6 +362,10 @@ impl TaskHost {
             caller,
             reply,
         } = envelope;
+        if self.read_only {
+            reply.send(Err(TASKS_READ_ONLY_NOTICE.into()));
+            return None;
+        }
         let authorized = match self.write_targets(&operation, caller_task, caller_checkout) {
             Some(targets) if !targets.is_empty() => targets
                 .iter()

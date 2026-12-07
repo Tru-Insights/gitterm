@@ -1,0 +1,1144 @@
+use super::*;
+use crate::{
+    delegation_state::Caller,
+    preview::service::ServiceContext,
+    settings::{AgentPreset, WorkspaceColor},
+    task_commands::{runtime::command_channel, TaskLaunchOrigin},
+    tasks::{
+        Delegation, DelegationChild, DelegationKind, DelegationParent, DelegationStatus,
+        NewDelegation, TaskStore,
+    },
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+
+#[derive(Default)]
+struct FakeState {
+    receiver: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>>,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<WorkerExit>>,
+    screens: HashMap<String, String>,
+    identities: HashMap<String, LaunchIdentity>,
+    states: HashMap<String, WorkerState>,
+    commands: Vec<(TerminalCommand, String, String)>,
+    terminations: Vec<(String, LaunchIdentity)>,
+    exit_on_spawn: bool,
+    publication_block: Option<PathBuf>,
+    revoke_on_spawn: Option<Arc<AtomicBool>>,
+}
+#[derive(Default)]
+struct FakeTerminals(Mutex<FakeState>);
+impl WorkerTerminals for FakeTerminals {
+    fn take_exit_events(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>, String> {
+        let mut state = self.0.lock().unwrap();
+        if state.sender.is_some() {
+            return Err("exit receiver already taken".into());
+        }
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.sender = Some(sender);
+        state.receiver = Some(receiver);
+        Ok(state.receiver.take().unwrap())
+    }
+    fn spawn(&self, command: TerminalCommand, session: String) -> ExecFuture<'_, WorkerId> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            assert!(
+                state.sender.is_some(),
+                "receiver must be taken before spawn"
+            );
+            let id = format!("pty-{}", state.commands.len());
+            let identity = LaunchIdentity {
+                pid: 100 + state.commands.len() as u32,
+                birth: "fixture-birth".into(),
+            };
+            state.identities.insert(id.clone(), identity);
+            state.screens.insert(id.clone(), String::new());
+            let exited = state.exit_on_spawn;
+            state.states.insert(
+                id.clone(),
+                if exited {
+                    WorkerState::Exited { code: Some(0) }
+                } else {
+                    WorkerState::Running
+                },
+            );
+            state.commands.push((command, session.clone(), id.clone()));
+            if exited {
+                state
+                    .sender
+                    .as_ref()
+                    .unwrap()
+                    .send(WorkerExit {
+                        id: id.clone(),
+                        session_id: session,
+                        code: Some(0),
+                    })
+                    .unwrap();
+            }
+            if let Some(revoked) = &state.revoke_on_spawn {
+                revoked.store(true, Ordering::SeqCst);
+            }
+            if let Some(path) = &state.publication_block {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }
+            Ok(id)
+        })
+    }
+    fn screen_text(&self, id: &str) -> Result<String, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .screens
+            .get(id)
+            .cloned()
+            .ok_or("unknown worker".into())
+    }
+    fn state(&self, id: &str) -> Result<WorkerState, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .states
+            .get(id)
+            .cloned()
+            .ok_or("unknown worker".into())
+    }
+    fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String> {
+        Ok(self.0.lock().unwrap().identities.get(id).cloned())
+    }
+    fn paste<'a>(&'a self, _: &'a str, _: &'a str) -> ExecFuture<'a, ()> {
+        Box::pin(async { panic!("watchdogs must never write input") })
+    }
+    fn terminate<'a>(
+        &'a self,
+        id: &'a str,
+        expected: &'a LaunchIdentity,
+        _: Duration,
+    ) -> ExecFuture<'a, ()> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state.terminations.push((id.into(), expected.clone()));
+            if state.identities.get(id) != Some(expected) {
+                return Err("birth identity mismatch".into());
+            }
+            state
+                .states
+                .insert(id.into(), WorkerState::Exited { code: None });
+            Ok(())
+        })
+    }
+}
+struct Sink;
+impl DeliverySink for Sink {
+    fn chat_state(&self, _: &str) -> Result<Option<DeliveryChatState>, String> {
+        Ok(None)
+    }
+    fn receipt(&self, _: &str) -> Result<Option<DeliveryStatus>, String> {
+        Ok(None)
+    }
+    fn deliver(&self, _: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+        Box::pin(async { Ok(DeliveryStatus::Held) })
+    }
+}
+#[derive(Default)]
+struct Callers {
+    caller: Option<Caller>,
+    revoked: Arc<AtomicBool>,
+}
+impl CallerFacts for Callers {
+    fn caller(&self, _: &str) -> Result<Caller, String> {
+        self.caller
+            .clone()
+            .filter(|_| !self.revoked.load(Ordering::SeqCst))
+            .ok_or("calling chat closed".into())
+    }
+    fn chat_sessions(&self) -> Vec<session::State> {
+        Vec::new()
+    }
+}
+type TestExecutor = Executor<FakeTerminals, Sink>;
+fn fixture() -> (tempfile::TempDir, TestExecutor, DesktopSettings) {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    for id in ["first", "second", "third"] {
+        let mut task = crate::delegation_test_support::test_task(id, root.path());
+        task.branch = format!("task/TRU-150-{id}");
+        task.lifecycle = TaskLifecycle::Ready;
+        store.insert(task).unwrap();
+    }
+    let (commands, _receiver) = command_channel();
+    let host = TaskHost::new(
+        Some(store),
+        ServiceContext::production(root.path(), "worker-tests").unwrap(),
+        commands,
+    );
+    let mut executor = Executor::new(
+        host,
+        FakeTerminals::default(),
+        Sink,
+        Arc::new(Callers::default()),
+    );
+    executor.initialize_workers().unwrap();
+    let settings = DesktopSettings {
+        max_concurrent_local_tasks: 1,
+        agent_presets: vec![AgentPreset {
+            name: "Worker".into(),
+            command: "fixture-worker".into(),
+            resume_command: None,
+            icon: String::new(),
+            color: WorkspaceColor::Blue,
+        }],
+        ..Default::default()
+    };
+    (root, executor, settings)
+}
+fn context<'a>(
+    root: &'a Path,
+    settings: &'a DesktopSettings,
+    env: &'a [(String, String)],
+) -> LaunchContext<'a> {
+    LaunchContext {
+        settings,
+        env,
+        notify_endpoint: "",
+        home: root,
+        caller: None,
+        codex_runs: 0,
+        configure_browser: |command, _| command.to_string(),
+    }
+}
+fn request(task: &str) -> SessionLaunch {
+    SessionLaunch {
+        task_id: task.into(),
+        preset_name: Some("Worker".into()),
+        origin: TaskLaunchOrigin::Agent,
+        user_model_choice: false,
+    }
+}
+async fn launch(
+    executor: &mut TestExecutor,
+    root: &Path,
+    settings: &DesktopSettings,
+    task: &str,
+) -> String {
+    let env = [("HOME".into(), root.to_string_lossy().into_owned())];
+    match executor
+        .launch_worker(&request(task), &context(root, settings, &env))
+        .await
+        .unwrap()
+    {
+        Started::Session(value) => value["session_id"].as_str().unwrap().into(),
+        Started::Queued(_) => panic!("expected session"),
+    }
+}
+fn worker(executor: &mut TestExecutor, task: &str, minutes: Option<u32>) -> String {
+    let root = executor.host.services().state_root().to_path_buf();
+    let delegation = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: "parent".into(),
+                chat_session_id: None,
+                workspace: "GitTerm".into(),
+                cwd: root,
+            },
+            child: DelegationChild::TaskSession {
+                task_id: task.into(),
+                task_session_id: None,
+                conversation: None,
+                preset_name: Some("Worker".into()),
+                model: None,
+                role: None,
+            },
+            brief: "Run fixture".into(),
+            target: None,
+            previous: None,
+            options: crate::tasks::DelegationRunOptions {
+                time_limit_minutes: minutes,
+                ..Default::default()
+            },
+        },
+        chrono::Utc::now().to_rfc3339(),
+    );
+    let id = delegation.delegation_id.clone();
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .insert_delegation(delegation)
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn launch_publishes_identical_session_and_identity_facts_and_exits_once() {
+    let (root, mut executor, settings) = fixture();
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let id = executor.workers.worker_id(&session).unwrap().to_string();
+    let store = executor.host.store().as_ref().unwrap();
+    let saved = store.get("first").unwrap();
+    assert_eq!(saved.lifecycle, TaskLifecycle::Running);
+    assert_eq!(saved.sessions.len(), 1);
+    assert_eq!(
+        saved.sessions[0].launch_identity,
+        executor.terminals.child_identity(&id).unwrap()
+    );
+    assert_eq!(executor.workers.working_sessions(), vec![session.clone()]);
+    assert!(executor.workers.session_states()[0].task_live);
+    let persisted = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap(),
+        serde_json::to_value(persisted.get("first").unwrap()).unwrap()
+    );
+    let event = WorkerExit {
+        id,
+        session_id: session.clone(),
+        code: Some(1),
+    };
+    let sender = executor.terminals.0.lock().unwrap().sender.clone().unwrap();
+    sender.send(event.clone()).unwrap();
+    sender.send(event).unwrap();
+    assert_eq!(executor.drain_worker_exits().unwrap(), 1);
+    let revision = executor.host.store().as_ref().unwrap().revision();
+    assert_eq!(executor.drain_worker_exits().unwrap(), 0);
+    assert_eq!(executor.host.store().as_ref().unwrap().revision(), revision);
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Stopped
+    );
+    assert!(!executor.workers.session_states()[0].task_live);
+    assert!(executor.workers.working_sessions().is_empty());
+    assert!(executor
+        .host
+        .require_issued_caller(Some(&session), "worker")
+        .is_err());
+}
+
+#[tokio::test]
+async fn early_exit_before_spawn_returns_is_saved_and_consumed() {
+    let (root, mut executor, settings) = fixture();
+    executor.terminals.0.lock().unwrap().exit_on_spawn = true;
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    assert!(executor.workers.launched[&session].exited);
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Stopped
+    );
+    assert_eq!(executor.drain_worker_exits().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits() {
+    let (root, mut executor, settings) = fixture();
+    let first = launch(&mut executor, root.path(), &settings, "first").await;
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    let ctx = context(root.path(), &settings, &env);
+    for (task, position) in [("second", 1), ("third", 2)] {
+        assert!(
+            matches!(executor.launch_worker(&request(task), &ctx).await.unwrap(), Started::Queued(index) if index == position)
+        );
+    }
+    assert_eq!(executor.terminals.0.lock().unwrap().commands.len(), 1);
+    executor.promote_worker_queue(&ctx).await.unwrap();
+    assert_eq!(executor.host.launch_queue().len(), 2);
+    executor.workers.worker_reported_live(&first, false);
+    executor.promote_worker_queue(&ctx).await.unwrap();
+    assert_eq!(executor.terminals.0.lock().unwrap().commands.len(), 2);
+    assert_eq!(executor.host.launch_queue()[0].task_id, "third");
+    let second = executor
+        .workers
+        .launched
+        .iter()
+        .find(|(_, worker)| worker.task_id == "second")
+        .unwrap()
+        .0
+        .clone();
+    executor.workers.worker_reported_live(&second, true);
+    // Change the preset's provider while queued, exactly as current settings
+    // are re-read by the shell, so the newest policy must be enforced.
+    let mut codex = settings.clone();
+    codex.agent_presets[0].command = "codex".into();
+    let now = chrono::Utc::now().timestamp();
+    executor.update_worker_plan_limits(crate::limits::PlanLimitsEvent::CodexRead(Some(Box::new(
+        crate::plan_limits::PlanLimits {
+            provider: Provider::Codex,
+            observed_at: now,
+            local: Some(true),
+            windows: vec![crate::plan_limits::LimitWindow {
+                label: "7d".into(),
+                used_percent: Some(99.0),
+                resets_at: Some(now + 86_400),
+            }],
+            alerts: vec![],
+            plan_type: None,
+            credits: None,
+        },
+    ))));
+    executor
+        .promote_worker_queue(&context(root.path(), &codex, &env))
+        .await
+        .unwrap();
+    assert_eq!(executor.terminals.0.lock().unwrap().commands.len(), 2);
+    assert_eq!(executor.host.launch_queue()[0].task_id, "third");
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("third")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Queued
+    );
+}
+
+#[tokio::test]
+async fn terminate_uses_original_identity_and_refuses_replacement() {
+    let (root, mut executor, settings) = fixture();
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let worker = &executor.workers.launched[&session];
+    let identity = worker.identity.clone().unwrap();
+    let id = worker.id.clone();
+    executor
+        .terminals
+        .0
+        .lock()
+        .unwrap()
+        .identities
+        .get_mut(&id)
+        .unwrap()
+        .birth = "reused".into();
+    assert!(executor
+        .stop_worker(&session)
+        .await
+        .unwrap_err()
+        .contains("identity mismatch"));
+    assert_eq!(
+        executor.terminals.0.lock().unwrap().terminations,
+        vec![(id, identity)]
+    );
+    assert!(executor.workers.launched[&session].shutdown_refused);
+    assert!(!executor.workers.launched[&session].closing);
+}
+
+#[tokio::test]
+async fn startup_timeout_reports_once_without_input() {
+    let (root, mut executor, settings) = fixture();
+    let delegation = worker(&mut executor, "first", None);
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let now = chrono::Utc::now();
+    let mut record = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions[0]
+        .clone();
+    record.objective_delivery = ObjectiveDeliveryState::Pending;
+    record.created_at = (now - chrono::Duration::seconds(31)).to_rfc3339();
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .upsert_session("first", record, &now.to_rfc3339())
+        .unwrap();
+    executor.workers.launched.get_mut(&session).unwrap().backend =
+        Some(HarnessConversationBackend::Codex);
+    let at = Instant::now();
+    executor
+        .poll_task_watchdogs_at(root.path(), at, now)
+        .await
+        .unwrap();
+    let store = executor.host.store().as_ref().unwrap();
+    assert_eq!(
+        store.delegation(&delegation).unwrap().status,
+        DelegationStatus::Blocked
+    );
+    assert!(store
+        .delegation(&delegation)
+        .unwrap()
+        .result
+        .as_ref()
+        .unwrap()
+        .handoff
+        .as_ref()
+        .unwrap()
+        .summary
+        .contains("stuck at startup"));
+    let revision = store.revision();
+    executor
+        .poll_task_watchdogs_at(root.path(), at + Duration::from_secs(5), now)
+        .await
+        .unwrap();
+    assert_eq!(executor.host.store().as_ref().unwrap().revision(), revision);
+    assert!(executor.workers.needs_input(&session));
+}
+
+#[tokio::test]
+async fn stable_prompt_blocks_at_sixty_seconds_without_sending_input() {
+    let (root, mut executor, settings) = fixture();
+    let delegation = worker(&mut executor, "first", None);
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let id = executor.workers.worker_id(&session).unwrap().to_string();
+    executor
+        .terminals
+        .0
+        .lock()
+        .unwrap()
+        .screens
+        .insert(id, "Would you like to proceed?".into());
+    let at = Instant::now();
+    let now = chrono::Utc::now();
+    executor
+        .poll_task_watchdogs_at(root.path(), at, now)
+        .await
+        .unwrap();
+    executor
+        .poll_task_watchdogs_at(root.path(), at + Duration::from_secs(59), now)
+        .await
+        .unwrap();
+    assert_ne!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .delegation(&delegation)
+            .unwrap()
+            .status,
+        DelegationStatus::Blocked
+    );
+    executor
+        .poll_task_watchdogs_at(root.path(), at + Duration::from_secs(64), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .delegation(&delegation)
+            .unwrap()
+            .status,
+        DelegationStatus::Blocked
+    );
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::WaitingForInput
+    );
+    assert!(executor.workers.working_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn time_limit_fails_and_closes_worker_with_recorded_identity() {
+    let (root, mut executor, settings) = fixture();
+    let delegation = worker(&mut executor, "first", Some(1));
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    executor
+        .expire_worker_limits_at(chrono::Utc::now() + chrono::Duration::minutes(2))
+        .unwrap();
+    let ready = executor.host.final_workers_ready(&[], true);
+    executor.close_final_workers(&ready).await.unwrap();
+    assert!(executor.workers.worker_id(&session).is_none());
+    let store = executor.host.store().as_ref().unwrap();
+    assert!(store
+        .delegation(&delegation)
+        .unwrap()
+        .time_limit_reached_at
+        .is_some());
+    assert_eq!(
+        store.get("first").unwrap().lifecycle,
+        TaskLifecycle::Stopped
+    );
+    assert_eq!(executor.terminals.0.lock().unwrap().terminations.len(), 1);
+}
+
+#[tokio::test]
+async fn confirmed_startup_saves_conversation_and_objective_delivery() {
+    let (root, mut executor, settings) = fixture();
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let mut record = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions[0]
+        .clone();
+    record.objective_delivery = ObjectiveDeliveryState::Pending;
+    let now = chrono::Utc::now();
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .upsert_session("first", record, &now.to_rfc3339())
+        .unwrap();
+    executor
+        .task_startup_checked(
+            "first",
+            &session,
+            Ok(Some(HarnessConversationRef {
+                backend: HarnessConversationBackend::Codex,
+                session_id: "conversation".into(),
+            })),
+            now,
+        )
+        .unwrap();
+    let store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let record = &store.get("first").unwrap().sessions[0];
+    assert_eq!(record.objective_delivery, ObjectiveDeliveryState::Delivered);
+    assert_eq!(
+        record.conversation.as_ref().unwrap().session_id,
+        "conversation"
+    );
+}
+
+#[tokio::test]
+async fn revoked_caller_after_spawn_stops_unpublished_worker_and_saves_nothing() {
+    let (root, mut executor, settings) = fixture();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let caller = Caller {
+        tab: crate::delegations::CallerTab {
+            session_uid: "parent".into(),
+            chat_session_id: None,
+            workspace: "GitTerm".into(),
+            cwd: root.path().into(),
+            remote: false,
+            home: root.path().into(),
+            repos: vec![],
+        },
+        target: session::Target {
+            tab_id: 8,
+            session_uid: "parent".into(),
+            task_id: None,
+            task_session_id: None,
+        },
+        workspace_uid: 1,
+        local_root: Some(root.path().into()),
+    };
+    executor.callers = Arc::new(Callers {
+        caller: Some(caller),
+        revoked: revoked.clone(),
+    });
+    executor.terminals.0.lock().unwrap().revoke_on_spawn = Some(revoked);
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    let mut ctx = context(root.path(), &settings, &env);
+    ctx.caller = Some("parent");
+    assert!(executor
+        .launch_worker(&request("first"), &ctx)
+        .await
+        .unwrap_err()
+        .contains("chat closed"));
+    assert!(executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions
+        .is_empty());
+    assert!(executor.workers.session_states().is_empty());
+    let state = executor.terminals.0.lock().unwrap();
+    assert_eq!(state.terminations.len(), 1);
+    assert_eq!(
+        state.terminations[0].1,
+        state.identities[&state.terminations[0].0]
+    );
+}
+
+#[tokio::test]
+async fn stale_exit_does_not_change_an_owned_session() {
+    let (root, mut executor, settings) = fixture();
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let revision = executor.host.store().as_ref().unwrap().revision();
+    executor
+        .terminals
+        .0
+        .lock()
+        .unwrap()
+        .sender
+        .as_ref()
+        .unwrap()
+        .send(WorkerExit {
+            id: "another-pty".into(),
+            session_id: session.clone(),
+            code: None,
+        })
+        .unwrap();
+    assert_eq!(executor.drain_worker_exits().unwrap(), 0);
+    assert_eq!(executor.host.store().as_ref().unwrap().revision(), revision);
+    assert_eq!(executor.workers.working_sessions(), vec![session]);
+}
+
+#[tokio::test]
+async fn exit_store_failure_retains_event_for_one_successful_retry() {
+    let (root, mut executor, settings) = fixture();
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let id = executor.workers.worker_id(&session).unwrap().to_string();
+    let path = root.path().join("tasks.json");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    executor
+        .terminals
+        .0
+        .lock()
+        .unwrap()
+        .sender
+        .as_ref()
+        .unwrap()
+        .send(WorkerExit {
+            id,
+            session_id: session.clone(),
+            code: None,
+        })
+        .unwrap();
+    assert!(executor.drain_worker_exits().is_err());
+    assert!(!executor.workers.launched[&session].exited);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(executor.drain_worker_exits().unwrap(), 1);
+    assert_eq!(executor.drain_worker_exits().unwrap(), 0);
+    assert_eq!(
+        executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .lifecycle,
+        TaskLifecycle::Stopped
+    );
+}
+
+#[tokio::test]
+async fn plain_terminal_saves_no_worker_identity_or_running_signal() {
+    let (root, mut executor, settings) = fixture();
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    let mut launch = request("first");
+    launch.preset_name = None;
+    assert!(matches!(
+        executor
+            .launch_worker(&launch, &context(root.path(), &settings, &env))
+            .await
+            .unwrap(),
+        Started::Session(_)
+    ));
+    let store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let task = store.get("first").unwrap();
+    assert_eq!(task.lifecycle, TaskLifecycle::Ready);
+    assert_eq!(task.sessions[0].label, "Terminal");
+    assert!(task.sessions[0].harness.is_none());
+    assert!(task.sessions[0].launch_identity.is_none());
+    assert_eq!(
+        task.sessions[0].objective_delivery,
+        ObjectiveDeliveryState::NotDelivered
+    );
+    assert!(executor.worker_slot_holders().is_empty());
+    assert!(executor.workers.working_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn codex_startup_probe_requires_the_launched_cwd_marker_and_current_session() {
+    let (root, mut executor, settings) = fixture();
+    worker(&mut executor, "first", None);
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    let mut record = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions[0]
+        .clone();
+    record.objective_delivery = ObjectiveDeliveryState::Pending;
+    let now = chrono::Utc::now();
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .upsert_session("first", record.clone(), &now.to_rfc3339())
+        .unwrap();
+    executor.workers.launched.get_mut(&session).unwrap().backend =
+        Some(HarnessConversationBackend::Codex);
+    let day = root
+        .path()
+        .join(".codex/sessions")
+        .join(chrono::Local::now().format("%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&day).unwrap();
+    let transcript = |cwd: &Path, marker: &str| {
+        [
+        serde_json::json!({"timestamp":record.created_at,"type":"session_meta","payload":{"id":"fixture-conversation","cwd":cwd,"originator":"codex_cli_rs"}}),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("GitTerm task session: {marker}")}]}}),
+    ].iter().map(|value| value.to_string()).collect::<Vec<_>>().join("\n")
+    };
+    let file = day.join("rollout-fixture.jsonl");
+    let at = Instant::now();
+    std::fs::write(&file, transcript(root.path(), "another-session")).unwrap();
+    executor
+        .poll_task_watchdogs_at(root.path(), at, now)
+        .await
+        .unwrap();
+    assert!(executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions[0]
+        .conversation
+        .is_none());
+    std::fs::write(&file, transcript(root.path(), &session)).unwrap();
+    // The task's prepared path may change; the probe must still use the
+    // launched worker's cwd, as the shell does.
+    let mut task = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .clone();
+    task.worktree.path = Some(root.path().join("different-checkout"));
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .replace(task)
+        .unwrap();
+    executor
+        .poll_task_watchdogs_at(root.path(), at + Duration::from_secs(5), now)
+        .await
+        .unwrap();
+    let store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let confirmed = &store.get("first").unwrap().sessions[0];
+    assert_eq!(
+        confirmed.objective_delivery,
+        ObjectiveDeliveryState::Delivered
+    );
+    assert_eq!(
+        confirmed.conversation.as_ref().unwrap().session_id,
+        "fixture-conversation"
+    );
+}
+
+#[tokio::test]
+async fn publication_failure_stops_unpublished_child_with_its_recorded_identity() {
+    let (root, mut executor, settings) = fixture();
+    executor.terminals.0.lock().unwrap().publication_block = Some(root.path().join("tasks.json"));
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    assert!(executor
+        .launch_worker(&request("first"), &context(root.path(), &settings, &env))
+        .await
+        .is_err());
+    assert!(executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions
+        .is_empty());
+    assert!(executor.workers.session_states().is_empty());
+    let state = executor.terminals.0.lock().unwrap();
+    assert_eq!(state.terminations.len(), 1);
+    assert_eq!(
+        state.terminations[0].1,
+        state.identities[&state.terminations[0].0]
+    );
+}
+
+/// Compare the complete persisted document with the shell's host sequence,
+/// ignoring only generated UUIDs and wall-clock timestamps.
+#[tokio::test]
+async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
+    fn normalize(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    normalize(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    normalize(value);
+                }
+            }
+            serde_json::Value::String(value) if uuid::Uuid::parse_str(value).is_ok() => {
+                *value = "<uuid>".into()
+            }
+            serde_json::Value::String(value)
+                if chrono::DateTime::parse_from_rfc3339(value).is_ok() =>
+            {
+                *value = "<timestamp>".into()
+            }
+            _ => {}
+        }
+    }
+    for agent in [false, true] {
+        let (root, mut executor, settings) = fixture();
+        if agent {
+            worker(&mut executor, "first", Some(2));
+        }
+        let reference = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            root.path().join("tasks.json"),
+            reference.path().join("tasks.json"),
+        )
+        .unwrap();
+        let store = TaskStore::load(reference.path().join("tasks.json")).unwrap();
+        let (commands, _receiver) = command_channel();
+        let mut host = TaskHost::new(
+            Some(store),
+            ServiceContext::production(reference.path(), "reference-host").unwrap(),
+            commands,
+        );
+        let facts = executor.worker_launch_facts(&settings);
+        let mut launch = request("first");
+        if !agent {
+            launch.preset_name = None;
+        }
+        let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+        executor
+            .launch_worker(&launch, &context(root.path(), &settings, &env))
+            .await
+            .unwrap();
+        let actual_session = &executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .sessions[0];
+        let harness = agent.then(|| HarnessSelection {
+            kind: HarnessKind::TerminalPreset {
+                preset_name: "Worker".into(),
+            },
+            model: None,
+        });
+        let awaiting = agent.then(|| {
+            host.worker_awaiting_launch("first", "Worker", |_| false)
+                .unwrap()
+        });
+        let evaluation = crate::plan_limits::evaluate_policy(
+            &crate::plan_limits::PlanLimitsFile::default(),
+            chrono::Utc::now().timestamp(),
+        );
+        let admitted = host
+            .admit_launch(
+                LaunchRequest {
+                    task_id: "first".into(),
+                    preset_idx: agent.then_some(0),
+                    preset_name: agent.then(|| "Worker".into()),
+                    origin: launch.origin,
+                    user_model_choice: false,
+                    worker: awaiting,
+                    provider: None,
+                    harness: harness.clone(),
+                    launched_agent: agent,
+                    worktree: root.path().into(),
+                },
+                LaunchPolicy {
+                    reason: evaluation.report.routing.reason.clone(),
+                    evaluation,
+                    running_workers: 0,
+                    codex_runs: 0,
+                },
+                facts,
+            )
+            .unwrap();
+        let LaunchAdmission::Open(ticket) = admitted else {
+            panic!("reference launch unexpectedly queued");
+        };
+        let reference_id = ticket.session_id().to_string();
+        host.publish_launch(
+            ticket,
+            LaunchedSession {
+                label: if agent { "Worker" } else { "Terminal" }.into(),
+                harness,
+                conversation: None,
+                objective_delivery: ObjectiveDeliveryState::NotDelivered,
+                timestamp: actual_session.created_at.clone(),
+            },
+            (),
+        )
+        .unwrap();
+        if agent {
+            let store = host.store_mut().as_mut().unwrap();
+            store
+                .record_lifecycle_signal(
+                    "first",
+                    TaskLifecycle::Running,
+                    None,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .unwrap();
+            crate::worker_process::persist_identity_record(
+                store,
+                "first",
+                &reference_id,
+                &LaunchIdentity {
+                    pid: 100,
+                    birth: "fixture-birth".into(),
+                },
+            )
+            .unwrap();
+        }
+        let mut actual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("tasks.json")).unwrap())
+                .unwrap();
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(reference.path().join("tasks.json")).unwrap())
+                .unwrap();
+        normalize(&mut actual);
+        normalize(&mut expected);
+        assert_eq!(actual, expected, "agent={agent}");
+    }
+}
+
+#[cfg(feature = "codex-trust")]
+#[tokio::test]
+async fn provider_launches_embed_briefs_and_preassign_only_claude_conversations() {
+    for (command, backend) in [
+        ("codex", HarnessConversationBackend::Codex),
+        ("claude", HarnessConversationBackend::Claude),
+    ] {
+        let (root, mut executor, mut settings) = fixture();
+        settings.agent_presets[0].command = command.into();
+        git2::Repository::init(root.path()).unwrap();
+        worker(&mut executor, "first", None);
+        let session = launch(&mut executor, root.path(), &settings, "first").await;
+        let saved = &executor
+            .host
+            .store()
+            .as_ref()
+            .unwrap()
+            .get("first")
+            .unwrap()
+            .sessions[0];
+        assert_eq!(saved.objective_delivery, ObjectiveDeliveryState::Pending);
+        if backend == HarnessConversationBackend::Claude {
+            assert_eq!(saved.conversation.as_ref().unwrap().backend, backend);
+            assert!(
+                uuid::Uuid::parse_str(&saved.conversation.as_ref().unwrap().session_id).is_ok()
+            );
+        } else {
+            assert!(saved.conversation.is_none());
+        }
+        let brief = root
+            .path()
+            .join("task-briefs")
+            .join(format!("{session}.md"));
+        assert!(std::fs::read_to_string(&brief)
+            .unwrap()
+            .contains(&format!("GitTerm task session: {session}")));
+        let state = executor.terminals.0.lock().unwrap();
+        let terminal = &state.commands[0].0;
+        assert_eq!(terminal.env["HOME"], root.path().to_string_lossy());
+        assert!(terminal.env["GITTERM_STARTUP_CMD"].contains(&brief.to_string_lossy().to_string()));
+        assert!(!terminal
+            .env
+            .contains_key(crate::worker_process::PID_FILE_ENV));
+    }
+}
+
+#[tokio::test]
+async fn final_lifecycle_save_failure_still_terminates_and_reaps_the_worker() {
+    let (root, mut executor, settings) = fixture();
+    worker(&mut executor, "first", Some(1));
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    executor
+        .expire_worker_limits_at(chrono::Utc::now() + chrono::Duration::minutes(2))
+        .unwrap();
+    let ready = executor.host.final_workers_ready(&[], true);
+    let path = root.path().join("tasks.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(path).unwrap();
+    assert!(executor
+        .close_final_workers(&ready)
+        .await
+        .unwrap_err()
+        .contains("finalize worker task first"));
+    assert!(executor.workers.worker_id(&session).is_none());
+    assert_eq!(executor.terminals.0.lock().unwrap().terminations.len(), 1);
+}
+
+#[tokio::test]
+async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_names() {
+    let (root, mut executor, mut settings) = fixture();
+    let mut second = settings.agent_presets[0].clone();
+    second.command = "fixture-second".into();
+    settings.agent_presets.push(second);
+    executor
+        .host
+        .store_mut()
+        .as_mut()
+        .unwrap()
+        .record_lifecycle_signal(
+            "first",
+            TaskLifecycle::Queued,
+            None,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    executor
+        .host
+        .launch_queue_mut()
+        .push(crate::task_host::QueuedTaskLaunch {
+            task_id: "first".into(),
+            preset_idx: Some(1),
+            origin: TaskLaunchOrigin::Agent,
+            user_model_choice: false,
+        });
+    let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];
+    executor
+        .promote_worker_queue(&context(root.path(), &settings, &env))
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.terminals.0.lock().unwrap().commands[0].0.env["GITTERM_STARTUP_CMD"],
+        "fixture-second"
+    );
+    assert!(executor.host.launch_queue().is_empty());
+}

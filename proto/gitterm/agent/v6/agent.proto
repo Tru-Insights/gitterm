@@ -7,6 +7,10 @@ service GitTermAgent {
   rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
   // Enabled local host workspaces, capability "workspaces".
   rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+  // P3 contracts, capability "task_host" (not advertised until implemented).
+  rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
+  rpc HostAction(HostActionRequest) returns (HostActionResponse);
+  rpc WatchTasks(WatchTasksRequest) returns (stream WatchTasksEvent);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
@@ -55,6 +59,8 @@ message HandshakeResponse {
   // The agent user's $HOME, so pickers can start there. Empty from agents
   // that predate it.
   string home_dir = 5;
+  // True only while this agent holds the desktop root's task lock.
+  bool owns_tasks = 6;
 }
 
 message ListDirRequest {
@@ -427,9 +433,13 @@ message TaskHostRequest {
     TaskHostReady ready = 3;
     TaskHostAck ack = 4;
     TaskHostReject reject = 5;
+    PaneDeliveryResult pane_delivery_result = 6;
+    PaneChats pane_chats = 7;
   }
 }
 message TaskHostHello {
+  // Both empty when the app mirrors an agent that owns tasks (it then serves
+  // no task MCP); accepted only while the agent holds the task lock.
   string task_mcp_url = 1;
   string task_mcp_token = 2;
   string browser_mcp_url = 3;
@@ -449,8 +459,14 @@ message TaskHostEvent {
     ChatState chat_state = 3;
     DeliveryResult delivery_result = 4;
     ReplayDone replay_done = 5;
+    DeliverToPane deliver_to_pane = 6;
+    TaskMcp task_mcp = 7;
   }
 }
+// Agent -> app, before ReplayDone on every link while the agent owns tasks:
+// its loopback task MCP endpoint and bearer, for the app's pane descriptors.
+// A new link (reconnect or agent restart) always carries the current value.
+message TaskMcp { string url = 1; string token = 2; }
 message ChatRegistered {
   string session_uid = 1;
   string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
@@ -488,4 +504,75 @@ message AgentWorkspace {
 }
 message ListWorkspacesResponse {
   repeated AgentWorkspace workspaces = 1;
+}
+
+// caller is a session_uid issued by the host, never a tab index. JSON is
+// serde's tagged TaskControlOperation (operation + request) in gitterm-core.
+message TaskControlRequest { optional string caller = 1; string operation_json = 2; }
+message TaskControlResponse { string result_json = 1; }
+
+// Trusted UI ingress; card actions must still be authorized for session_uid.
+message HostActionRequest {
+  oneof action {
+    StopTaskAction stop_task = 1;
+    CloseWorkerAction close_worker = 2;
+    SendDelegationAction send_delegation = 3;
+    DismissDelegationAction dismiss_delegation = 4;
+    LaunchFromUiAction launch_from_ui = 5;
+  }
+}
+message StopTaskAction { string task_id = 1; }
+message CloseWorkerAction { string task_id = 1; string task_session_id = 2; }
+message SendDelegationAction {
+  string session_uid = 1;
+  string delegation_id = 2;
+  repeated string finding_ids = 3;
+}
+message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
+message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
+message HostActionResponse { string result_json = 1; }
+
+message WatchTasksRequest {}
+// Full snapshot on subscription and each change; revision is monotonic within
+// an agent lifetime. Reconnect replaces the snapshot (revision may reset).
+message WatchTasksEvent { uint64 revision = 1; repeated TaskWorkerRow workers = 2; }
+message TaskWorkerRow {
+  string task_id = 1;
+  string task_session_id = 2;
+  string workspace = 3;
+  bool live = 4;
+  bool needs_input = 5;
+  // Opaque agent PTY id accepted by the existing attach bridge; empty until spawned.
+  string agent_session_id = 6;
+}
+
+// Agent -> app. UUID id is stable across retries; session_uid is never a tab id.
+message DeliverToPane { string id = 1; string session_uid = 2; string prompt = 3; }
+// App -> agent. delivered/failed are terminal, held is retryable. failed means
+// nothing was submitted. Link loss is unknown: retry the SAME id after Ready.
+message PaneDeliveryResult { string id = 1; string status = 2; string detail = 3; }
+// App -> agent, after Ready. Full replacement snapshot, including empty to clear.
+// These are app-owned pane chats only; stale streams confer no caller authority.
+message PaneChats { repeated PaneChat chats = 1; }
+message PaneChat {
+  string session_uid = 1;
+  bool busy = 2;
+  optional string chat_session_id = 3;
+  string workspace = 4;
+  string cwd = 5;
+  string home = 6;
+  repeated string repos = 7;
+  bool remote = 8;
+  PaneChatTarget target = 9;
+  // The pane's label as the task tools list it (folder name once read, else
+  // title) and whether the app shows it as the active pane.
+  string label = 10;
+  bool active = 11;
+}
+// Runtime incarnation and task bindings; absent facts confer no authority.
+message PaneChatTarget {
+  uint64 tab_id = 1;
+  uint64 workspace_uid = 2;
+  optional string task_id = 3;
+  optional string task_session_id = 4;
 }

@@ -32,6 +32,7 @@ impl RemoteChatTransport for Transport {
     }
     async fn handshake(&self) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
         Ok(RemoteAgentHandshake {
+            owns_tasks: false,
             remote_id: self.config.remote_id.clone(),
             endpoint: self.config.endpoint.clone(),
             agent_name: "fixture".into(),

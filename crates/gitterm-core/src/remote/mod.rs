@@ -23,3 +23,12 @@ pub mod phone;
 
 #[cfg(feature = "runtime")]
 pub mod task_host_link;
+
+#[cfg(all(test, feature = "runtime"))]
+mod task_contract_tests;
+
+#[cfg(all(test, feature = "runtime"))]
+use self::protocol::v6 as wire;
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../../../../tests/support/remote_fixture.rs"]
+mod test_fixture;

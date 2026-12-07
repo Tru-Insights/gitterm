@@ -132,6 +132,17 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
     }
 }
 
+/// P3 task API DTOs. JSON responses retain the task MCP result shape.
+/// These contracts are available before the agent advertises `task_host`.
+pub use super::protocol::v6::{
+    host_action_request::Action as HostAction, CloseWorkerAction, DismissDelegationAction,
+    HostActionRequest, HostActionResponse, LaunchFromUiAction, SendDelegationAction,
+    StopTaskAction, TaskControlRequest, TaskControlResponse, TaskWorkerRow, WatchTasksEvent,
+    WatchTasksRequest,
+};
+
+pub const TASK_HOST_CAPABILITY: &str = "task_host";
+
 pub use super::state::RemoteAgentHandshake;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +365,7 @@ impl RemoteAgentBackend {
             protocol_version: response.protocol_version,
             capabilities: response.capabilities,
             home_dir: response.home_dir,
+            owns_tasks: response.owns_tasks,
         })
     }
 
@@ -596,6 +608,56 @@ impl RemoteAgentBackend {
                 .collect(),
             message_count: response.message_count,
         })
+    }
+
+    /// Task MCP ingress. Caller is a host-issued session uid; the server must
+    /// validate provenance and deserialize operation_json as TaskControlOperation.
+    /// Requires `task_host`; S0 servers return UNIMPLEMENTED.
+    pub async fn task_control(
+        &self,
+        request: TaskControlRequest,
+    ) -> Result<TaskControlResponse, RemoteAgentClientError> {
+        let mut request = Request::new(request);
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .task_control(request)
+            .await
+            .map(|r| r.into_inner())
+            .map_err(|err| rpc_failed("task_control", err))
+    }
+
+    /// Trusted UI action ingress; the agent still checks target ownership and
+    /// card recipient authorization. Requires `task_host`.
+    pub async fn host_action(
+        &self,
+        action: HostAction,
+    ) -> Result<HostActionResponse, RemoteAgentClientError> {
+        let mut request = Request::new(HostActionRequest {
+            action: Some(action),
+        });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .host_action(request)
+            .await
+            .map(|r| r.into_inner())
+            .map_err(|err| rpc_failed("host_action", err))
+    }
+
+    /// Full worker snapshots; on reconnect replace all rows and reset revision
+    /// tracking. An ended stream invalidates live state. Requires `task_host`.
+    pub async fn watch_tasks(
+        &self,
+    ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(WatchTasksRequest {});
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .watch_tasks(request)
+            .await
+            .map(|r| r.into_inner())
+            .map_err(|err| rpc_failed("watch_tasks", err))
     }
 
     /// Requires the additive `workspaces` handshake capability.

@@ -2951,6 +2951,16 @@
   const BASE_SOURCES = { task: "this task's base", 'agent-workflow': 'agent-workflow.config.json', inferred: 'inferred from the repository' };
   const review = { available: false, ctx: null, form: null, kind: 'review', reviewer: null };
   let reviewSubmitBtn = null;
+  const reviewButtonTitle = reviewBtn.title;
+  let tasksReadOnly = false;
+  const tasksReadOnlyNotice = 'Tasks are run by the agent on this Mac; read-only here';
+  window.__setTasksReadOnly = function (on) {
+    tasksReadOnly = !!on;
+    reviewBtn.disabled = tasksReadOnly;
+    reviewBtn.title = tasksReadOnly ? tasksReadOnlyNotice : reviewButtonTitle;
+    if (tasksReadOnly) closeReview();
+    for (const card of cards.values()) renderCard(card);
+  };
   function setReviewAvailable(on) {
     review.available = !!on;
     reviewWrapEl.classList.toggle('visible', review.available);
@@ -3343,6 +3353,12 @@
     }
     actions.appendChild(el('span', 'dlg-note', d.delegation_id.slice(0, 8)));
     refreshCardSend(card);
+    if (tasksReadOnly) {
+      for (const button of actions.querySelectorAll('button')) {
+        button.disabled = true;
+        button.title = tasksReadOnlyNotice;
+      }
+    }
   }
   function renderResult(card, body) {
     const d = card.data;
@@ -3406,8 +3422,9 @@
     if (!btn || !d || d.delivered || d.delivered_at || card.held) return;
     const f = findingsOf(d);
     const none = f && f.findings.length > 0 && card.selected && card.selected.size === 0;
-    btn.disabled = !!none;
-    if (none) btn.title = 'Select at least one finding';
+    btn.disabled = tasksReadOnly || !!none;
+    if (tasksReadOnly) btn.title = tasksReadOnlyNotice;
+    else if (none) btn.title = 'Select at least one finding';
     else btn.title = busy ? 'Claude is working; it is sent when this turn ends' : 'Send the selected findings as a message';
   }
   function sendCard(card) {

@@ -48,6 +48,7 @@ impl RemoteClient for FakeRemote {
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String> {
         self.record(format!("handshake {}", remote.id));
         Ok(RemoteAgentHandshake {
+            owns_tasks: false,
             remote_id: remote.id.clone(),
             endpoint: remote.endpoint.clone(),
             agent_name: "fixture-agent".into(),

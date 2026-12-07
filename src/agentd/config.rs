@@ -14,6 +14,9 @@ pub const AGENT_TOKEN_SERVICE: &str = "gitterm-v6-agent";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentConfigFile {
+    /// P3 opt-in. S0 defines storage only; ownership still requires the task lock.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_owns_tasks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +28,10 @@ pub struct AgentConfigFile {
 }
 
 pub use gitterm_core::remote::phone::ApnsConfig;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 impl AgentConfigFile {
     pub fn file_path() -> PathBuf {
@@ -89,6 +96,20 @@ mod tests {
         assert!(!AgentConfigFile::load_from_path(&path)
             .unwrap_err()
             .contains("private credential input"));
+    }
+
+    #[test]
+    fn task_ownership_defaults_off_and_survives_config_save() {
+        let config: AgentConfigFile = serde_json::from_str("{}").unwrap();
+        assert!(!config.agent_owns_tasks);
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("agent_owns_tasks")
+            .is_none());
+        let config: AgentConfigFile = serde_json::from_str(r#"{"agent_owns_tasks":true}"#).unwrap();
+        assert!(serde_json::to_value(config).unwrap()["agent_owns_tasks"]
+            .as_bool()
+            .unwrap());
     }
 
     #[test]
