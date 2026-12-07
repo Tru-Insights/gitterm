@@ -1349,7 +1349,7 @@ mod tests {
             file["remote_agents"] = serde_json::json!([remote()]);
             let mut workspaces = (0..9).map(|i| serde_json::json!({"name":format!("Local {i}"),"abbrev":"L","dir":"/fixture/local","color":"blue","tabs":[]})).collect::<Vec<_>>();
             for (name, dir, active) in [
-                ("Alexa", "/host/work", true),
+                ("Garden", "/host/work", true),
                 ("Chores", "/host/chores", false),
             ] {
                 workspaces.push(serde_json::json!({"name":format!("{name} · Mac Mini"),"abbrev":"M","dir":dir,"color":"blue","active":active,"agent_workspace":name,"location":{"kind":"remote_agent","remote_id":"mini","workspace_id":name,"root":dir},"tabs":[],"parked": if active { serde_json::Value::Null } else { serde_json::json!({"note":"","parked_at":"2026-12-01T00:00:00Z"}) }}));
@@ -1411,7 +1411,7 @@ mod tests {
                     .iter()
                     .map(|r| r.name.as_str())
                     .collect::<Vec<_>>(),
-                ["Alexa · Mac Mini", "Chores · Mac Mini", "Local study"]
+                ["Garden · Mac Mini", "Chores · Mac Mini", "Local study"]
             );
             assert!(matches!(
                 group.rows[0].action,
