@@ -104,6 +104,38 @@ Windows CI exists.
 - **Theme**: Catppuccin Mocha (dark) / Latte (light) via
   `theme::AppTheme::{Dark, Light}` and `markdown::ThemeColors`.
 
+### Performance (R4 review trigger)
+
+Speed is part of "fully works". GitTerm runs with dozens of panes, long chats
+and thousands of task records; code that passes its tests but keeps the idle
+app busy, or redraws the whole window for a local change, is not done. Size
+every change for that load, not for a test fixture.
+
+A change that touches any of these is R4 (consequential behaviour): the
+performance reviewer (Fable) reviews the plan before coding and the diff after.
+
+- Work on the UI/main thread that runs per chat event, terminal output, timer
+  tick, poll or frame.
+- Change-notification or redraw wiring: `notify`, `observe`, `subscribe`,
+  `refresh_windows`, cache invalidation.
+- Timers, polling and file watchers.
+- Reading or cloning a whole store: tasks and delegations, transcripts, the
+  chat index, PR lists.
+- Anything whose cost grows with the number of panes, chats, records or the
+  length of a chat.
+
+Rules for that code:
+
+- Notify only the views whose output changed, and only when it changed. No
+  app-wide or all-pane notification for local state; an animation tick
+  redraws only what animates.
+- Per-event work is proportional to what changed, not to the whole
+  conversation or store.
+- Hidden views do no work until they are shown.
+- I/O, git, parsing and serialisation of large data run off the main thread.
+- The plan states the cost: per event, at 70 panes and a 10,000-event chat,
+  and what redraws as a result.
+
 ### Persistence
 
 - Settings: `~/.config/gitterm-v6/settings.json`, shared by every instance and
