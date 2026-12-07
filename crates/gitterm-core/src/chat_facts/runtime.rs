@@ -5201,7 +5201,11 @@ branch refs/heads/tracey/tru-12-thing
         assert_eq!(facts.checkouts.len(), 2);
         assert_eq!(facts.checkouts[1].dir, canonical_linked);
         assert_eq!(facts.checkouts[1].branch.as_deref(), Some("prj-7-thing"));
-        assert_eq!(facts.issue_keys, vec!["PRJ-6"], "typed key kept; the branch-name key is not provenance");
+        assert_eq!(
+            facts.issue_keys,
+            vec!["PRJ-6"],
+            "typed key kept; the branch-name key is not provenance"
+        );
         assert_eq!(
             facts.fan_out_line().as_deref(),
             Some("1 subagent · 1 review")
