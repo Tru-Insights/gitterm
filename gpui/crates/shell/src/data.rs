@@ -1250,15 +1250,15 @@ impl IcedWorkData {
             data.branches = result.branches;
             data.errors.extend(result.errors);
         }
+        if !measure_branches {
+            data.retain_repos(previous);
+        }
         eprintln!(
             "[work-sidebar] finished {} (workspace {id}): {} branches in {:?}",
             config.display(),
             data.branches.len(),
             started.elapsed()
         );
-        if !measure_branches {
-            data.retain_repos(previous);
-        }
         Ok(data)
     }
 
@@ -1272,6 +1272,7 @@ impl IcedWorkData {
             self.facts.running_by_repo = previous.facts.running_by_repo.clone();
             self.summary.repos = previous.summary.repos.clone();
             self.branches = previous.branches.clone();
+            self.pull_requests = previous.pull_requests.clone();
         }
     }
 
@@ -1689,8 +1690,7 @@ mod work_index_tests {
             |data| {
                 data.apply(&mut state);
                 assert!(state.pane(1).unwrap().summary.coordinators.is_empty());
-                assert_eq!(data.pull_requests.len(), 1);
-                assert_eq!(data.pull_requests[0].root, "never-indexed-chat");
+                assert_eq!(data.pull_requests, first.pull_requests);
             },
         )
         .unwrap();

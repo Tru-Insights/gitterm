@@ -329,6 +329,7 @@ pub(crate) struct MirrorWorkers {
 
 pub struct WorkSidebar {
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
+    scroll: gpui::ScrollHandle,
     /// Task/worker projections have no clock or disclosure inputs. Replaced
     /// only when authoritative tasks/workers or workspace identity change.
     task_rows_cache: RefCell<Option<Vec<Row>>>,
@@ -451,6 +452,7 @@ impl WorkSidebar {
     pub fn new(workspace: WorkspaceFacts, state: Rc<RefCell<State>>) -> Self {
         Self {
             read_cache: Default::default(),
+            scroll: Default::default(),
             task_rows_cache: RefCell::new(None),
             editor_name: "VS Code".into(),
             workspace,
@@ -2919,6 +2921,7 @@ impl Render for WorkSidebar {
             .size_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .gap_1()
@@ -3480,7 +3483,9 @@ impl crate::Shell {
             sidebar.update(cx, |sidebar, cx| {
                 sidebar.catalog_generation += 1;
                 sidebar.source = Some(source.clone());
-                sidebar.previous_data = None;
+                // Invalidate the read, not the displayed snapshot. The quick
+                // pass has no branch discovery, just like Iced's summary rebuild.
+                // The completed full read replaces these retained rows.
                 sidebar.loaded_at = None;
                 sidebar.loading = false;
                 if let Some(saved) = source

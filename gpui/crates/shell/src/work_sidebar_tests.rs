@@ -4917,3 +4917,194 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
     });
     store.drain().wait().unwrap();
 }
+
+#[gpui::test]
+fn catalog_refresh_quick_pass_keeps_full_pane_branches(cx: &mut gpui::TestAppContext) {
+    catalog_refresh_quick_pass(cx, false);
+}
+
+#[gpui::test]
+fn catalog_refresh_quick_pass_keeps_shell_rows(cx: &mut gpui::TestAppContext) {
+    catalog_refresh_quick_pass(cx, true);
+}
+
+fn catalog_refresh_quick_pass(cx: &mut gpui::TestAppContext, compare_rows: bool) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let fixture = IcedFixture::new();
+    let facts_path = gitterm_core::chat_facts::facts_path(
+        &gitterm_core::chat_facts::facts_dir(&fixture.config),
+        ChatBackend::Claude,
+        "root-chat",
+    )
+    .unwrap();
+    let mut facts = gitterm_core::chat_facts::load_facts(&facts_path)
+        .unwrap()
+        .unwrap();
+    facts.prs.push(gitterm_core::chat_facts::PrRef {
+        extra: Default::default(),
+        repo: "example/project".into(),
+        number: 42,
+        url: "https://github.com/example/project/pull/42".into(),
+    });
+    std::fs::write(&facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
+    let home = fixture.root.path().join("harness-home");
+    indexed_transcript(
+        &home,
+        "root-chat",
+        std::path::Path::new(&fixture.workspace.dir),
+        "Root title",
+        "Request",
+        "2026-11-20T12:00:00Z",
+    );
+    let full = crate::data::IcedWorkData::read_with_home(
+        &fixture.config,
+        Some(&home),
+        1,
+        &fixture.workspace,
+        Focus::Latest,
+    )
+    .unwrap();
+    assert_eq!(full.pull_requests.len(), 1);
+    facts.prs.clear();
+    std::fs::write(&facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
+    let mut full_state = State::default();
+    full.apply(&mut full_state);
+    let branch_count = full_state.pane(1).unwrap().branches.len();
+    assert!(branch_count > 0);
+    let (_root, shell, cx) = crate::h6_tests::sample(cx);
+    let sidebar = cx.new(|_| {
+        let mut sidebar =
+            WorkSidebar::new(full.facts.clone(), Rc::new(RefCell::new(State::default())));
+        h8_install(&mut sidebar, full.clone());
+        sidebar.pull_requests = full.pull_requests.clone();
+        sidebar.open.insert(Fold::Repo(fixture.repo.clone()));
+        sidebar
+    });
+    cx.update(|_, cx| {
+        cx.set_global(IcedWorkSource {
+            config: fixture.config.clone(),
+            workspaces: vec![fixture.workspace.clone()],
+            repos: vec![],
+            owner: shell.read(cx).owner.downgrade(),
+        });
+    });
+    let rows = |sidebar: &WorkSidebar| {
+        sidebar
+            .rows()
+            .iter()
+            .map(|row| {
+                (
+                    row.label.clone(),
+                    row.badges.clone(),
+                    row.details.clone(),
+                    row.expanded,
+                    row.heading,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = sidebar.read_with(cx, |sidebar, _| rows(sidebar));
+    shell.update(cx, |shell, cx| {
+        shell
+            .work_sidebars
+            .insert(crate::WorkspaceId(1), sidebar.clone());
+        shell.work_catalog_saved(cx);
+    });
+    let previous = sidebar.read_with(cx, |sidebar, _| sidebar.previous_data.clone());
+    crate::data::IcedWorkData::read_with_progress(
+        &fixture.config,
+        &crate::data::TaskSource::iced(&fixture.config),
+        None,
+        1,
+        &fixture.workspace,
+        Focus::Latest,
+        previous.as_ref(),
+        false,
+        |partial| {
+            sidebar.update(cx, |sidebar, _| {
+                partial.apply(&mut sidebar.state.borrow_mut());
+                sidebar.workspace = partial.facts.clone();
+                sidebar.pull_requests = partial.pull_requests.clone();
+                if compare_rows {
+                    assert_eq!(
+                        rows(sidebar),
+                        before,
+                        "quick publication must preserve rendered rows"
+                    );
+                } else {
+                    assert_eq!(
+                        sidebar.state.borrow().pane(1).unwrap().branches.len(),
+                        branch_count
+                    );
+                }
+                assert_eq!(partial.pull_requests, full.pull_requests);
+            });
+        },
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+fn unchanged_quick_pass_preserves_sidebar_scroll(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::apply_settings(&crate::workspace_config::IcedSettings::default(), None, cx);
+    });
+    let fixture = IcedFixture::new();
+    let home = fixture.root.path().join("harness-home");
+    indexed_transcript(
+        &home,
+        "root-chat",
+        std::path::Path::new(&fixture.workspace.dir),
+        "Root title",
+        "Request",
+        "2026-11-20T12:00:00Z",
+    );
+    let full = crate::data::IcedWorkData::read_with_home(
+        &fixture.config,
+        Some(&home),
+        1,
+        &fixture.workspace,
+        Focus::Latest,
+    )
+    .unwrap();
+    let (sidebar, cx) = cx.add_window_view(|_, _| {
+        let mut sidebar =
+            WorkSidebar::new(full.facts.clone(), Rc::new(RefCell::new(State::default())));
+        h8_install(&mut sidebar, full.clone());
+        sidebar.open.insert(Fold::Repo(fixture.repo.clone()));
+        sidebar
+    });
+    cx.simulate_resize(gpui::size(px(320.), px(150.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll = sidebar.read_with(cx, |sidebar, _| sidebar.scroll.clone());
+    scroll.set_offset(gpui::point(px(0.), px(-80.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = scroll.offset();
+    assert!(before.y < px(0.), "fixture must actually scroll");
+    let mut apply = |data: &crate::data::IcedWorkData| {
+        sidebar.update(cx, |sidebar, cx| {
+            data.apply(&mut sidebar.state.borrow_mut());
+            sidebar.workspace = data.facts.clone();
+            sidebar.pull_requests = data.pull_requests.clone();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(scroll.offset(), before);
+    };
+    let quick = crate::data::IcedWorkData::read_with_progress(
+        &fixture.config,
+        &crate::data::TaskSource::iced(&fixture.config),
+        None,
+        1,
+        &fixture.workspace,
+        Focus::Latest,
+        Some(&full),
+        false,
+        &mut apply,
+    )
+    .unwrap();
+    apply(&quick);
+}
