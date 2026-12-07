@@ -1098,6 +1098,7 @@ async fn connect_long_lived_channel(endpoint: &str) -> Result<Channel, RemoteAge
 pub struct RemoteAgentClientError {
     message: String,
     not_found: bool,
+    failed_precondition: bool,
 }
 
 /// What an older agent answers a V6 desktop with: its gRPC router has no
@@ -1116,7 +1117,9 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
             status.message()
         ));
     }
-    RemoteAgentClientError::new(format!("{operation} failed: {status:?}"))
+    let mut error = RemoteAgentClientError::new(format!("{operation} failed: {status:?}"));
+    error.failed_precondition = status.code() == tonic::Code::FailedPrecondition;
+    error
 }
 
 impl RemoteAgentClientError {
@@ -1124,6 +1127,7 @@ impl RemoteAgentClientError {
         Self {
             message: message.into(),
             not_found: false,
+            failed_precondition: false,
         }
     }
 
@@ -1131,7 +1135,13 @@ impl RemoteAgentClientError {
         Self {
             message: message.into(),
             not_found: true,
+            failed_precondition: false,
         }
+    }
+
+    /// The server rejected the current ownership/state precondition.
+    pub fn is_failed_precondition(&self) -> bool {
+        self.failed_precondition
     }
 
     /// The agent answered, and what was asked for does not exist there
@@ -1148,3 +1158,22 @@ impl fmt::Display for RemoteAgentClientError {
 }
 
 impl Error for RemoteAgentClientError {}
+
+#[cfg(test)]
+mod ownership_error_tests {
+    use super::*;
+
+    #[test]
+    fn local_task_owner_precondition_is_typed() {
+        let error = rpc_failed(
+            "task_host_link",
+            tonic::Status::failed_precondition("ownership changed"),
+        );
+        assert!(error.is_failed_precondition());
+        assert!(error.to_string().contains("ownership changed"));
+        assert!(
+            !rpc_failed("task_host_link", tonic::Status::unavailable("offline"))
+                .is_failed_precondition()
+        );
+    }
+}

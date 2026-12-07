@@ -471,6 +471,7 @@ struct DeferredLive {
 
 pub(crate) struct ChatPane {
     controller: Controller,
+    host_delivery_closing: bool,
     /// Runtime UI tab ownership survives provider/chat identity resets.
     tab_context: Option<(crate::WorkspaceId, crate::data::SessionId)>,
     pub(crate) notification_attention: crate::notifications::ChatAttention,
@@ -647,6 +648,7 @@ impl ChatPane {
         };
         let mut pane = Self {
             controller,
+            host_delivery_closing: false,
             tab_context: None,
             deferred_live,
             remote: None,
@@ -1151,6 +1153,7 @@ impl ChatPane {
         let review_subscription = Self::handle_review(&view, saved.cwd.clone(), window, cx);
         Self {
             controller,
+            host_delivery_closing: false,
             tab_context: None,
             deferred_live: None,
             remote: None,
@@ -1326,7 +1329,11 @@ impl ChatPane {
         self.controller.target.task_id = Some(task_id.into());
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
+    pub(crate) fn host_delivery_closing(&self) -> bool {
+        self.host_delivery_closing
+    }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.host_delivery_closing = true;
         if self.is_agent_local() || self.remote.as_ref().is_some_and(|r| r.detach_on_close) {
             self.quit_runtime(cx);
             return;
@@ -1335,6 +1342,7 @@ impl ChatPane {
             runtime.close_turn_snapshots();
         }
         if !self.stop_runtime(cx) {
+            self.host_delivery_closing = false;
             return;
         }
         self.cleanup_turn_snapshots(cx);
@@ -2192,7 +2200,7 @@ fn live_mcp_servers(
         host.claude_mcp_tools(caller)
     };
     anyhow::ensure!(
-        servers.len() == 2,
+        (host.tasks_read_only() && !host.is_shut_down()) || servers.len() == 2,
         "Live Claude task/browser host has shut down"
     );
     Ok(servers)

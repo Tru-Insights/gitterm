@@ -11,7 +11,10 @@ use std::collections::HashMap;
 
 impl TaskHostOwner {
     pub(crate) fn acknowledge_task_attention(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.is_live() || self.host.store().as_ref().and_then(|s| s.get(id)).is_none() {
+        if self.task_read_only
+            || !self.is_live()
+            || self.host.store().as_ref().and_then(|s| s.get(id)).is_none()
+        {
             return;
         }
         // shortcut: synchronous task-store write on the UI thread, as v6's other task-store writers and Iced; move all writers to one background path together if tasks.json grows large.
@@ -32,7 +35,7 @@ impl TaskHostOwner {
         open: &HashMap<String, (String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_live() || self.is_shut_down() {
+        if self.task_read_only || !self.is_live() || self.is_shut_down() {
             return;
         }
         let mut grouped: HashMap<&Path, Vec<&ChatIndexEntry>> = HashMap::new();

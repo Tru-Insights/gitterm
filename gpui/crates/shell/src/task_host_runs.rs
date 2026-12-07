@@ -697,6 +697,8 @@ impl TaskHostOwner {
             pinned.extend(
                 servers
                     .task_mcp
+                    .as_ref()
+                    .ok_or(SHUT_DOWN)?
                     .terminal_environment(mcp_caller)
                     .map(|(name, value)| (name.into(), value.into())),
             );

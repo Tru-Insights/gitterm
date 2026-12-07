@@ -91,7 +91,52 @@ pub(crate) struct Connection {
 }
 /// A connection owns its event stream; dropping it unregisters the app.
 /// The production implementation validates loopback before reading the token.
+pub(crate) enum LinkError {
+    OwnershipChanged,
+    Other(String),
+}
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnershipChanged => f.write_str("Agent no longer owns tasks"),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+pub(crate) struct WorkerEvents {
+    pub receiver:
+        std::sync::mpsc::Receiver<Result<gitterm_core::remote::client::WatchTasksEvent, String>>,
+    pub alive: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for WorkerEvents {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 pub(crate) trait LocalAgentLink: Send + Sync {
+    fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
+        Err("Agent handshake unavailable".into())
+    }
+    fn connect_mirror(&self, hello: Hello) -> Result<Connection, LinkError> {
+        self.connect(hello).map_err(LinkError::Other)
+    }
+    fn host_action(
+        &self,
+        _action: gitterm_core::remote::client::HostAction,
+    ) -> Result<serde_json::Value, String> {
+        Err("Agent task actions unavailable".into())
+    }
+    fn task_control(
+        &self,
+        _request: gitterm_core::remote::client::TaskControlRequest,
+    ) -> Result<serde_json::Value, String> {
+        Err("Agent task control unavailable".into())
+    }
+    fn watch_tasks(&self) -> Result<WorkerEvents, String> {
+        Err("Agent task watch unavailable".into())
+    }
+
     fn connect(&self, hello: Hello) -> Result<Connection, String>;
 }
 
@@ -188,13 +233,149 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
     })
 }
 pub(crate) struct SystemLink;
+// Tests install their own link. The automatic connector must never read the
+// user's agent credentials or supersede a fake connection's generation.
+#[cfg(test)]
 impl LocalAgentLink for SystemLink {
-    fn connect(&self, hello: Hello) -> Result<Connection, String> {
-        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
-        connect_system(agent_under(&home)?, hello)
+    fn connect(&self, _hello: Hello) -> Result<Connection, String> {
+        Err("System agent link is disabled in tests; install a fake link".into())
     }
 }
-fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, String> {
+#[cfg(not(test))]
+impl LocalAgentLink for SystemLink {
+    fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
+        system_call(|backend| {
+            Box::pin(async move { backend.handshake().await.map_err(|e| e.to_string()) })
+        })
+    }
+    fn connect_mirror(&self, hello: Hello) -> Result<Connection, LinkError> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| LinkError::Other("Local agent home is unavailable".into()))?;
+        connect_system(agent_under(&home).map_err(LinkError::Other)?, hello)
+    }
+    fn host_action(
+        &self,
+        action: gitterm_core::remote::client::HostAction,
+    ) -> Result<serde_json::Value, String> {
+        system_call(move |backend| {
+            Box::pin(async move {
+                let result = backend
+                    .host_action(action)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_str(&result.result_json)
+                    .map_err(|e| format!("Decode agent task action: {e}"))
+            })
+        })
+    }
+    fn task_control(
+        &self,
+        request: gitterm_core::remote::client::TaskControlRequest,
+    ) -> Result<serde_json::Value, String> {
+        system_call(move |backend| {
+            Box::pin(async move {
+                let result = backend
+                    .task_control(request)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_str(&result.result_json)
+                    .map_err(|e| format!("Decode agent task control: {e}"))
+            })
+        })
+    }
+    fn watch_tasks(&self) -> Result<WorkerEvents, String> {
+        let backend = system_backend()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let running = alive.clone();
+        std::thread::Builder::new()
+            .name("gitterm-task-watch".into())
+            .spawn(move || {
+                let result = (|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    runtime.block_on(async {
+                        let mut stream = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            backend.watch_tasks(),
+                        )
+                        .await
+                        .map_err(|_| "Watch tasks timed out".to_string())?
+                        .map_err(|e| e.to_string())?;
+                        while running.load(std::sync::atomic::Ordering::Relaxed) {
+                            // Poll receiver lifetime even when the stream is idle.
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(1),
+                                stream.message(),
+                            )
+                            .await
+                            {
+                                Err(_) => {}
+                                Ok(Ok(Some(event))) => {
+                                    if send.send(Ok(event)).is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                Ok(Ok(None)) => return Err("Agent task watch ended".into()),
+                                Ok(Err(error)) => return Err(format!("Watch tasks: {error}")),
+                            }
+                        }
+                        Ok(())
+                    })
+                })();
+                if let Err(error) = result {
+                    let _ = send.send(Err(error));
+                }
+            })
+            .map_err(|e| format!("Start task watch: {e}"))?;
+        Ok(WorkerEvents {
+            receiver: receive,
+            alive,
+        })
+    }
+    fn connect(&self, hello: Hello) -> Result<Connection, String> {
+        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+        connect_system(agent_under(&home)?, hello).map_err(|e| e.to_string())
+    }
+}
+#[cfg(not(test))]
+fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+    Ok(crate::remote_client::PreviewSourceHost::backend_local(
+        agent_under(&home)?,
+    ))
+}
+// These synchronous transport methods run on background workers (startup is
+// before publishing the UI). No GPUI handle enters a Tokio runtime.
+#[cfg(not(test))]
+fn system_call<T: Send + 'static>(
+    call: impl FnOnce(
+        gitterm_core::remote::client::RemoteAgentBackend,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>
+    + Send
+    + 'static,
+) -> Result<T, String> {
+    let backend = system_backend()?;
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), call(backend))
+                .await
+                .map_err(|_| "Local agent request timed out".to_string())?
+        })
+    })
+    .join()
+    .map_err(|_| "Local agent request thread stopped".to_string())?
+}
+
+#[cfg(not(test))]
+fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, LinkError> {
     let (started, result) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("gitterm-local-agent-link".into())
@@ -205,7 +386,9 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    let _ = started.send(Err(format!("Start local agent runtime: {error}")));
+                    let _ = started.send(Err(LinkError::Other(format!(
+                        "Start local agent runtime: {error}"
+                    ))));
                     return;
                 }
             };
@@ -232,18 +415,23 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                         }
                     }
                     Ok(Err(error)) => {
-                        let _ = started.send(Err(error.to_string()));
+                        let _ = started.send(Err(if error.is_failed_precondition() {
+                            LinkError::OwnershipChanged
+                        } else {
+                            LinkError::Other(error.to_string())
+                        }));
                     }
                     Err(_) => {
-                        let _ = started.send(Err("Local agent link timed out".into()));
+                        let _ = started
+                            .send(Err(LinkError::Other("Local agent link timed out".into())));
                     }
                 }
             });
         })
-        .map_err(|error| format!("Start local agent thread: {error}"))?;
+        .map_err(|error| LinkError::Other(format!("Start local agent thread: {error}")))?;
     result
         .recv()
-        .map_err(|_| "Local agent link stopped during startup".to_string())?
+        .map_err(|_| LinkError::Other("Local agent link stopped during startup".to_string()))?
 }
 
 pub(crate) fn new_binding(
