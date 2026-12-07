@@ -121,6 +121,11 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     ReplayDone,
+    /// The agent owns tasks: pane chats use this task MCP endpoint + bearer.
+    TaskMcp {
+        url: String,
+        token: String,
+    },
     DeliverToPane(DeliverToPane),
     Registered {
         session_uid: String,
@@ -265,6 +270,10 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
     Some(match event.message? {
         Message::DeliverToPane(delivery) => Event::DeliverToPane(delivery),
         Message::ReplayDone(_) => Event::ReplayDone,
+        Message::TaskMcp(m) => Event::TaskMcp {
+            url: m.url,
+            token: m.token,
+        },
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,
             agent_chat_id: r.agent_chat_id,

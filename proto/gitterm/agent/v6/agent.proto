@@ -438,6 +438,8 @@ message TaskHostRequest {
   }
 }
 message TaskHostHello {
+  // Both empty when the app mirrors an agent that owns tasks (it then serves
+  // no task MCP); accepted only while the agent holds the task lock.
   string task_mcp_url = 1;
   string task_mcp_token = 2;
   string browser_mcp_url = 3;
@@ -458,8 +460,13 @@ message TaskHostEvent {
     DeliveryResult delivery_result = 4;
     ReplayDone replay_done = 5;
     DeliverToPane deliver_to_pane = 6;
+    TaskMcp task_mcp = 7;
   }
 }
+// Agent -> app, before ReplayDone on every link while the agent owns tasks:
+// its loopback task MCP endpoint and bearer, for the app's pane descriptors.
+// A new link (reconnect or agent restart) always carries the current value.
+message TaskMcp { string url = 1; string token = 2; }
 message ChatRegistered {
   string session_uid = 1;
   string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
