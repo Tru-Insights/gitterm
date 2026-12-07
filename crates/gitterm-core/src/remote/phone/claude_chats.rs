@@ -557,6 +557,10 @@ impl Chat {
         &self.chat_id
     }
 
+    pub fn workspace(&self) -> &str {
+        &self.metadata.workspace
+    }
+
     pub fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
         self.process.set_launch_allowed(allowed, without_tools);
     }
@@ -569,11 +573,53 @@ impl Chat {
     /// any that attaches later and replays it, shows it too. It is
     /// recorded before the process gets it, so the echo always comes ahead
     /// of the message's lifecycle events and the turn it starts.
-    pub fn send(&self, mut command: HarnessCommand) -> Result<(), String> {
+    pub fn send(&self, command: HarnessCommand) -> Result<(), String> {
+        self.send_inner(command, None)
+    }
+
+    /// Capture the occurrence, not only the reusable wire request id, before
+    /// asynchronous phone admission. The command gate rechecks it at execution.
+    pub(super) fn phone_request_instance(&self, command: &HarnessCommand) -> Option<u64> {
+        let HarnessCommand::Answer { request_id, .. } = command else {
+            return None;
+        };
+        self.lock()
+            .standing
+            .requests
+            .iter()
+            .rev()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, event)| event.seq)
+    }
+
+    pub(super) fn send_phone(
+        &self,
+        command: HarnessCommand,
+        request: Option<u64>,
+    ) -> Result<(), String> {
+        self.send_inner(command, Some(request))
+    }
+
+    fn send_inner(
+        &self,
+        mut command: HarnessCommand,
+        phone_request: Option<Option<u64>>,
+    ) -> Result<(), String> {
         let _gate = self
             .command_gate
             .lock()
             .expect("chat command gate poisoned");
+        if phone_request.is_some() {
+            let state = self.lock();
+            if state.exited || state.stopping {
+                return Err("chat is stopped".into());
+            }
+            if matches!(command, HarnessCommand::SendUserMessage(_))
+                && !state.standing.requests.is_empty()
+            {
+                return Err("Answer the pending request before sending".into());
+            }
+        }
         if matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
             let watcher = self.watcher.lock().expect("chat watcher poisoned").clone();
             if let Some(watcher) = watcher {
@@ -588,7 +634,17 @@ impl Chat {
         }
         if let HarnessCommand::Answer { request_id, .. } = &command {
             let mut state = self.lock();
-            if !state
+            if phone_request.is_some_and(|expected| {
+                expected.is_none()
+                    || state
+                        .standing
+                        .requests
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| id == request_id)
+                        .map(|(_, event)| event.seq)
+                        != expected
+            }) || !state
                 .standing
                 .requests
                 .iter()
@@ -1759,6 +1815,94 @@ mod tests {
             .redelivered
             .iter()
             .all(|event| !matches!(decode(event), HarnessEvent::UserMessageEcho { .. })));
+    }
+
+    #[tokio::test]
+    async fn phone_admission_rechecks_request_occurrence_and_reserves_answers() {
+        use super::super::PhoneHost;
+        struct Host;
+        impl PhoneHost for Host {
+            fn list_chats(
+                &self,
+            ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+                unreachable!()
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<serde_json::Value>>, String> {
+                unreachable!()
+            }
+            fn attach(&self, _: &str, _: Option<u64>) -> Option<ChatAttachment> {
+                unreachable!()
+            }
+        }
+        let h = Harness::new(ChatLimits::default());
+        let attachment = h.registry.start_or_attach(config(Some("session")), None);
+        let chat = attachment.chat.clone();
+        let answer = HarnessCommand::Answer {
+            request_id: "permission".into(),
+            decision: crate::chat::types::RuntimeDecision::Deny {
+                message: "No".into(),
+            },
+        };
+        chat.ingest(&request("permission"));
+        let stale = Host.command(chat.clone(), answer.clone());
+        chat.ingest(&HarnessEvent::RuntimeRequestResolved {
+            request_id: "permission".into(),
+        });
+        chat.ingest(&request("permission"));
+        assert_eq!(stale.await, Err("that prompt was already answered".into()));
+        assert!(Host
+            .command(
+                chat.clone(),
+                HarnessCommand::SendUserMessage(crate::chat::types::UserPrompt {
+                    text: "Next".into(),
+                    images: vec![],
+                    id: None
+                })
+            )
+            .await
+            .is_err());
+        Host.command(chat.clone(), answer.clone()).await.unwrap();
+        assert_eq!(
+            Host.command(chat.clone(), answer).await,
+            Err("that prompt was already answered".into())
+        );
+        assert_eq!(h.commands(0).len(), 1);
+        chat.ingest(&HarnessEvent::ProcessExited { code: None });
+        for command in [
+            HarnessCommand::Interrupt,
+            HarnessCommand::SendUserMessage(crate::chat::types::UserPrompt {
+                text: "After exit".into(),
+                images: vec![],
+                id: None,
+            }),
+        ] {
+            assert_eq!(
+                Host.command(chat.clone(), command).await,
+                Err("chat is stopped".into())
+            );
+        }
+        assert!(h.commands(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn persisted_workspace_chats_are_not_idle_reaped_or_launched() {
+        let h = Harness::new(ChatLimits::default());
+        h.registry
+            .restore_lazy(
+                "saved".into(),
+                config(Some("saved-session")),
+                ChatMetadata {
+                    workspace: "Example".into(),
+                    session_uid: "saved-uid".into(),
+                    persist: true,
+                },
+                false,
+            )
+            .unwrap();
+        h.advance(DEFAULT_IDLE_TIMEOUT * 2);
+        assert!(h.registry.reap_idle().is_empty());
+        assert_eq!(h.registry.list()[0].chat_id, "saved");
+        assert_eq!(h.spawn_count(), 0);
     }
 
     #[tokio::test]

@@ -36,5 +36,6 @@ security-framework = "3"
 rustls-native-certs = "0.8"
 
 [dev-dependencies]
+gitterm-core = { path = "../gitterm-core", features = ["runtime"] }
 tempfile = "3"
 warp = "0.3"

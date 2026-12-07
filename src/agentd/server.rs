@@ -111,43 +111,28 @@ impl GitTermAgentService {
 
     #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        use gitterm_core::remote::config::WorkspaceLocationConfig;
         let root = match &self.workspace_config_root {
             Some(root) => root.as_path(),
             None => gitterm_core::config_paths::desktop_config_dir()
                 .map_err(|e| Status::internal(format!("resolve workspace config root: {e}")))?,
         };
-        let path = root.join("workspaces.json");
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Status::internal(format!("read {}: {e}", path.display()))),
-        };
-        let file: gitterm_core::workspace_config::WorkspacesFile<String> =
-            serde_json::from_slice(&bytes)
-                .map_err(|e| Status::internal(format!("parse {}: {e}", path.display())))?;
-        Ok(file
-            .workspaces
-            .into_iter()
-            .filter(|workspace| {
-                workspace.remote_session.is_none()
-                    && matches!(
-                        workspace.location,
-                        None | Some(WorkspaceLocationConfig::Local { .. })
-                    )
-            })
-            .map(|workspace| super::protocol::v6::AgentWorkspace {
-                agent_enabled: workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                name: workspace.name,
-                dir: workspace.dir,
-                repos: workspace.repos,
-                color: workspace.color,
-            })
-            .collect())
+        Ok(
+            gitterm_core::remote::phone::agent_host::local_workspaces(root)
+                .map_err(Status::internal)?
+                .into_iter()
+                .map(|workspace| super::protocol::v6::AgentWorkspace {
+                    agent_enabled: workspace
+                        .extra
+                        .get("run_chats_in_agent")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                    name: workspace.name,
+                    dir: workspace.dir,
+                    repos: workspace.repos,
+                    color: workspace.color,
+                })
+                .collect(),
+        )
     }
 
     #[allow(clippy::result_large_err)]
@@ -1694,9 +1679,13 @@ fn start_phone_server(
     let state = PhoneState::new(
         agent_name.to_string(),
         phones.clone(),
-        Arc::new(super::phone_http::AgentPhoneHost(
-            claude_chats.clone(),
+        Arc::new(super::phone_http::AgentPhoneHost::new(
+            (**claude_chats).clone(),
             recordings,
+            gitterm_core::config_paths::desktop_config_dir()
+                .map_err(|e| format!("resolve workspace config root: {e}"))?
+                .to_path_buf(),
+            dirs::home_dir().ok_or("resolve transcript home directory")?,
         )),
     )?;
     let sender = config

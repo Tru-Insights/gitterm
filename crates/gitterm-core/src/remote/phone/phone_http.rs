@@ -58,7 +58,7 @@ pub struct PhoneServerConfig {
 }
 
 /// Recent conversations listed beside the running chats.
-const RECENT_CHATS: usize = 30;
+pub(super) const RECENT_CHATS: usize = 30;
 /// A socket must say hello this soon after it opens.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pings keep mobile networks from dropping an idle socket and find
@@ -552,6 +552,7 @@ async fn handle_action(
                     .unwrap_or("command failed")
                     .to_string();
                 match frame["type"].as_str() {
+                    Some("not_running") => Err(ApiError::NotFound("chat is not running".into())),
                     Some("refused") if action == "answer" => Err(ApiError::Conflict(message)),
                     Some("refused") => Err(ApiError::Forbidden(message)),
                     Some("invalid") => Err(ApiError::BadRequest(message)),
@@ -672,6 +673,14 @@ async fn handle_chats(
 pub fn chats_listing(running: Vec<super::claude_chats::ChatInfo>) -> (Vec<Value>, Vec<Value>) {
     let index =
         crate::find::build_local_index(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    chats_listing_from_index(running, &index)
+}
+
+/// Project a host-authorized index, without broadening its history scope.
+pub fn chats_listing_from_index(
+    running: Vec<super::claude_chats::ChatInfo>,
+    index: &[crate::chats::ChatIndexEntry],
+) -> (Vec<Value>, Vec<Value>) {
     let by_session = |session: &str| index.iter().find(|entry| entry.id == session);
     let mut running_rows: Vec<(u64, Value)> = running
         .into_iter()
@@ -925,9 +934,13 @@ pub fn history_events(session_id: &str) -> Result<Option<Vec<Value>>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let entries = crate::chat::history::load_claude_history(&path)
+    history_events_from_path(&path).map(Some)
+}
+
+pub(super) fn history_events_from_path(path: &std::path::Path) -> Result<Vec<Value>, String> {
+    let entries = crate::chat::history::load_claude_history(path)
         .map_err(|err| format!("could not read transcript {}: {err}", path.display()))?;
-    Ok(Some(crate::chat::history::history_payloads(entries)))
+    Ok(crate::chat::history::history_payloads(entries))
 }
 
 /// A socket's first message.
@@ -1050,6 +1063,15 @@ async fn phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
     )
     .await
     {
+        Ok(Ended::NotRunning) => {
+            close_with(
+                &mut sink,
+                json!({"type": "not_running", "chat_id": chat_id}),
+                CLOSE_NOT_RUNNING,
+                "not running",
+            )
+            .await;
+        }
         Ok(Ended::Exited) => {
             let _ = send_json(&mut sink, json!({"type": "exited"})).await;
             let _ = sink.send(Message::close_with(1000u16, "chat exited")).await;
@@ -1079,6 +1101,7 @@ async fn phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
 }
 
 enum Ended {
+    NotRunning,
     Exited,
     Revoked,
     Gap,
@@ -1096,6 +1119,9 @@ async fn relay(
 ) -> Result<Ended, String> {
     let gone = |_| "the phone went away".to_string();
     let opened = attachment.opened.clone();
+    if !state.host.chat_available(&attachment.chat) {
+        return Ok(Ended::NotRunning);
+    }
     send_json(
         sink,
         json!({
@@ -1142,18 +1168,27 @@ async fn relay(
                 None => Vec::new(),
             }
         };
+        if !state.host.chat_available(&attachment.chat) {
+            return Ok(Ended::NotRunning);
+        }
         send_json(sink, json!({"type": "history", "events": events}))
             .await
             .map_err(gone)?;
     }
 
     for event in std::mem::take(&mut attachment.redelivered) {
+        if !state.host.chat_available(&attachment.chat) {
+            return Ok(Ended::NotRunning);
+        }
         send(sink, Message::text(event_frame(&event, true)))
             .await
             .map_err(gone)?;
     }
     let mut position = 0;
     for event in std::mem::take(&mut attachment.replay) {
+        if !state.host.chat_available(&attachment.chat) {
+            return Ok(Ended::NotRunning);
+        }
         position = event.seq;
         send(sink, Message::text(event_frame(&event, false)))
             .await
@@ -1171,6 +1206,9 @@ async fn relay(
             _ = state.shutdown.cancelled() => return Ok(Ended::Exited),
             _ = revoked.cancelled() => return Ok(Ended::Revoked),
             _ = ping.tick() => {
+                if !state.host.chat_available(&attachment.chat) {
+                    return Ok(Ended::NotRunning);
+                }
                 send(sink, Message::ping(Vec::new())).await.map_err(gone)?;
             }
             incoming = stream.next() => {
@@ -1181,6 +1219,9 @@ async fn relay(
                 };
                 if message.is_close() {
                     return Ok(Ended::PhoneLeft);
+                }
+                if !state.host.chat_available(&attachment.chat) {
+                    return Ok(Ended::NotRunning);
                 }
                 if message.is_ping() || message.is_pong() {
                     continue;
@@ -1195,6 +1236,9 @@ async fn relay(
                 if let Some(reply) = reply { send_json(sink, reply).await.map_err(gone)?; }
             }
             live = attachment.live.recv() => {
+                if !state.host.chat_available(&attachment.chat) {
+                    return Ok(Ended::NotRunning);
+                }
                 let events = match live {
                     Ok(event) => vec![event],
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1210,6 +1254,9 @@ async fn relay(
                 for event in events {
                     if event.seq <= position {
                         continue;
+                    }
+                    if !state.host.chat_available(&attachment.chat) {
+                        return Ok(Ended::NotRunning);
                     }
                     position = event.seq;
                     send(sink, Message::text(event_frame(&event, false)))
@@ -1343,6 +1390,9 @@ async fn act(
     message: &Message,
     host: &dyn super::PhoneHost,
 ) -> Option<Value> {
+    if !host.chat_available(chat) {
+        return Some(json!({"type": "not_running", "chat_id": chat.chat_id()}));
+    }
     let command = match phone_command(phone, chat, message) {
         Ok(command) => command,
         Err(frame) => {
@@ -1400,6 +1450,9 @@ async fn act(
     };
     match host.command(chat.clone(), harness_command).await {
         Ok(()) => None,
+        Err(err) if err == "chat is not running" => {
+            Some(json!({"type": "not_running", "chat_id": chat.chat_id()}))
+        }
         Err(err) => {
             eprintln!(
                 "[phone] {}: chat {} could not take a {kind}: {err}",
@@ -1483,6 +1536,10 @@ mod tests {
 
     /// A phone app over a registry running one fake chat.
     fn fixture() -> Fixture {
+        fixture_with_workspace(None)
+    }
+
+    fn fixture_with_workspace(workspace: Option<&str>) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let phones = PhoneRegistry::load(dir.path()).unwrap();
         let fakes: Arc<Mutex<Vec<FakeChannels>>> = Arc::default();
@@ -1511,22 +1568,34 @@ mod tests {
                 Arc::new(std::time::SystemTime::now),
             )
         };
-        let desktop = chats.start_or_attach(
-            ClaudeSessionConfig {
-                snapshot_facts_dir: None,
-                cwd: dir.path().to_path_buf(),
-                model: None,
-                permission_mode: "default".into(),
-                effort: None,
-                resume: None,
-                wire_log_dir: None,
-                mcp_servers: Vec::new(),
-                chrome: false,
-                guidelines_file: None,
-                guidelines_content: None,
-            },
-            None,
-        );
+        let config = ClaudeSessionConfig {
+            snapshot_facts_dir: None,
+            cwd: dir.path().to_path_buf(),
+            model: None,
+            permission_mode: "default".into(),
+            effort: None,
+            resume: None,
+            wire_log_dir: None,
+            mcp_servers: Vec::new(),
+            chrome: false,
+            guidelines_file: None,
+            guidelines_content: None,
+        };
+        let desktop = match workspace {
+            Some(workspace) => chats
+                .start_local(
+                    config,
+                    super::super::claude_chats::ChatMetadata {
+                        workspace: workspace.into(),
+                        session_uid: "fixture-chat".into(),
+                        persist: true,
+                    },
+                    None,
+                    true,
+                )
+                .unwrap(),
+            None => chats.start_or_attach(config, None),
+        };
         let (events, commands) = fakes.lock().unwrap().pop().unwrap();
         let state = PhoneState::new(
             "test-agent".into(),
@@ -1605,6 +1674,230 @@ mod tests {
                 suggestions: vec![],
                 decision_reason: None,
             },
+        }
+    }
+
+    fn agent_workspace(fx: &Fixture, enabled: bool) {
+        std::fs::write(
+            fx._dir.path().join("workspaces.json"),
+            json!({"active_workspace":0, "workspaces":[{
+                "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
+                "run_chats_in_agent":enabled, "tabs":[]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn agent_fixture() -> Fixture {
+        let mut fx = fixture_with_workspace(Some("fixture"));
+        agent_workspace(&fx, true);
+        let project = fx._dir.path().join(".claude/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("fixture-session.jsonl"),
+            json!({"type":"user", "cwd":fx._dir.path(), "message":{"role":"user", "content":"fixture history"}})
+                .to_string(),
+        )
+        .unwrap();
+        fx._desktop.chat.ingest(&HarnessEvent::Ready {
+            session_id: Some("fixture-session".into()),
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        });
+        fx.state.host = Arc::new(super::super::agent_host::AgentPhoneHost::new(
+            fx.chats.clone(),
+            fx._dir.path().join("recordings"),
+            fx._dir.path().into(),
+            fx._dir.path().into(),
+        ));
+        fx
+    }
+
+    #[tokio::test]
+    async fn agent_workspace_exclusion_matches_unknown_chat_on_all_routes() {
+        let mut fx = agent_fixture();
+        agent_workspace(&fx, false);
+        // Buffered content must not make an excluded chat discoverable.
+        fx._desktop
+            .chat
+            .ingest(&HarnessEvent::TextDelta("private".into()));
+        let filters = routes(fx.state.clone());
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let unknown = "00000000-0000-0000-0000-000000000000";
+        for action in ["send", "answer", "stop", "interrupt"] {
+            let mut replies = vec![];
+            for chat in [&fx.chat_id, unknown] {
+                let response = warp::test::request().method("POST")
+                    .path(&format!("/api/chats/{chat}/{action}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .json(&json!({"text":"blocked", "request_id":"private-request", "decision":{"kind":"allow"}}))
+                    .reply(&filters).await;
+                assert_eq!(response.status(), 404, "{action}");
+                replies.push(response.into_body());
+            }
+            assert_eq!(replies[0], replies[1], "{action}");
+        }
+        for id in [&fx.chat_id, "fixture-session", unknown] {
+            let response = warp::test::request()
+                .path(&format!("/api/history?session={id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .reply(&filters)
+                .await;
+            assert_eq!(response.status(), 404);
+            assert_eq!(
+                serde_json::from_slice::<Value>(response.body()).unwrap(),
+                json!({"error":format!("no transcript for Claude session {id}")})
+            );
+        }
+        assert!(fx.commands.try_recv().is_err());
+        assert_eq!(fx.chats.list()[0].attached_clients, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_workspace_exclusion_refuses_websocket_replay() {
+        let fx = agent_fixture();
+        agent_workspace(&fx, false);
+        fx._desktop
+            .chat
+            .ingest(&HarnessEvent::TextDelta("private".into()));
+        fx._desktop.chat.ingest(&request("private-request"));
+        let filters = routes(fx.state.clone());
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        for chat in [&fx.chat_id, "00000000-0000-0000-0000-000000000000"] {
+            let mut client = warp::test::ws()
+                .path("/api/ws")
+                .handshake(filters.clone())
+                .await
+                .unwrap();
+            client
+                .send_text(
+                    json!({"type":"hello", "token":token,
+                "chat_id":chat, "after_seq":0})
+                    .to_string(),
+                )
+                .await;
+            assert_eq!(
+                recv_json(&mut client).await,
+                json!({"type":"not_running", "chat_id":chat})
+            );
+            let closed = client.recv().await;
+            assert!(closed.is_err() || closed.unwrap().is_close());
+        }
+        assert_eq!(fx.chats.list()[0].attached_clients, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_listed_chat_allows_history_send_answer_and_interrupt() {
+        let mut fx = agent_fixture();
+        let mut client = open_socket(&fx, PhoneScope::Act).await;
+        assert_eq!(next_event(&mut client).await["type"], "ready");
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let filters = routes(fx.state.clone());
+        for id in [&fx.chat_id, "fixture-session"] {
+            let response = warp::test::request()
+                .path(&format!("/api/history?session={id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .reply(&filters)
+                .await;
+            assert_eq!(response.status(), 200);
+            assert!(
+                !serde_json::from_slice::<Value>(response.body()).unwrap()["events"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let response = warp::test::request()
+            .method("POST")
+            .path(&format!("/api/chats/{}/send", fx.chat_id))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"text":"allowed"}))
+            .reply(&filters)
+            .await;
+        assert_eq!(response.status(), 200);
+        assert!(matches!(
+            next_command(&mut fx).await,
+            HarnessCommand::SendUserMessage(_)
+        ));
+        fx._desktop.chat.ingest(&request("allowed-request"));
+        let response = warp::test::request()
+            .method("POST")
+            .path(&format!("/api/chats/{}/answer", fx.chat_id))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"request_id":"allowed-request", "decision":{"kind":"allow"}}))
+            .reply(&filters)
+            .await;
+        assert_eq!(response.status(), 200);
+        assert!(matches!(
+            next_command(&mut fx).await,
+            HarnessCommand::Answer { .. }
+        ));
+        client
+            .send_text(json!({"type":"interrupt"}).to_string())
+            .await;
+        assert!(matches!(
+            next_command(&mut fx).await,
+            HarnessCommand::Interrupt
+        ));
+        fx._desktop
+            .chat
+            .ingest(&HarnessEvent::ProcessExited { code: Some(0) });
+        while next_event(&mut client).await["type"] != "process_exited" {}
+        assert_eq!(recv_json(&mut client).await, json!({"type":"exited"}));
+    }
+
+    #[tokio::test]
+    async fn agent_workspace_removal_blocks_retained_commands_and_live_events() {
+        for incoming_command in [false, true] {
+            let mut fx = agent_fixture();
+            let mut client = open_socket(&fx, PhoneScope::Act).await;
+            assert_eq!(next_event(&mut client).await["type"], "ready");
+            // Keep an attachment captured while the workspace was authorized.
+            let retained = fx.state.host.attach(&fx.chat_id, None).unwrap();
+            agent_workspace(&fx, false);
+            for command in [
+                HarnessCommand::Interrupt,
+                HarnessCommand::SendUserMessage(UserPrompt {
+                    text: "blocked".into(),
+                    images: vec![],
+                    id: None,
+                }),
+                HarnessCommand::Answer {
+                    request_id: "private-request".into(),
+                    decision: RuntimeDecision::Allow {
+                        updated_input: None,
+                        remember: None,
+                    },
+                },
+            ] {
+                assert_eq!(
+                    fx.state
+                        .host
+                        .command(retained.chat.clone(), command)
+                        .await
+                        .unwrap_err(),
+                    "chat is not running"
+                );
+            }
+            if incoming_command {
+                client
+                    .send_text(json!({"type":"interrupt"}).to_string())
+                    .await;
+            } else {
+                fx._desktop
+                    .chat
+                    .ingest(&HarnessEvent::TextDelta("private after removal".into()));
+            }
+            assert_eq!(
+                recv_json(&mut client).await,
+                json!({"type":"not_running", "chat_id":fx.chat_id})
+            );
+            let closed = client.recv().await;
+            assert!(closed.is_err() || closed.unwrap().is_close());
+            assert!(fx.commands.try_recv().is_err());
         }
     }
 
