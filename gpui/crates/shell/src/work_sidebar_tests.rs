@@ -1773,6 +1773,47 @@ fn tru274_work_list_includes_task_from_non_primary_repo() {
 }
 
 #[test]
+fn tru274_local_work_omits_tasks_and_workers_but_keeps_attention_and_roster() {
+    let fixture = IcedFixture::new();
+    let before = tree_snapshot(fixture.root.path());
+    let roster = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
+    assert_eq!(roster.workers.len(), 1);
+    let expected_roster =
+        crate::chat::RosterProjection::new(&roster.tasks, &roster.workers, |_| {
+            gitterm_core::delegations::WorkerTab::Closed
+        });
+    assert!(!expected_roster.rows.is_empty());
+    let data = fixture.load();
+    assert_eq!(data.tasks.len(), 1);
+    assert_eq!(crate::tasks::switcher_rows(&data.tasks).len(), 1);
+    let state = Rc::new(RefCell::new(State::default()));
+    data.apply(&mut state.borrow_mut());
+    let mut sidebar = WorkSidebar::new(data.facts, state);
+    sidebar.tasks = data.tasks;
+    let rows = sidebar.rows();
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.heading && matches!(r.label.as_str(), "Tasks" | "Workers"))
+    );
+    assert!(!rows.iter().any(|r| r.label == "Implement fixture"));
+    assert!(rows.iter().any(|r| r.heading && r.label == "Needs you"));
+    assert!(rows.iter().any(|r| r.label.contains("Fixture task")
+        && r.action
+            == Some(Action::Emit(WorkSidebarOutcome::OpenTask {
+                task: "task-1".into()
+            }))));
+    let after = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
+    assert_eq!(
+        crate::chat::RosterProjection::new(&after.tasks, &after.workers, |_| {
+            gitterm_core::delegations::WorkerTab::Closed
+        }),
+        expected_roster
+    );
+    assert_eq!(tree_snapshot(fixture.root.path()), before);
+}
+
+#[test]
 fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mtimes() {
     let fixture = IcedFixture::new();
     let home = fixture.root.path().join("harness-home");
@@ -1797,7 +1838,6 @@ fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mt
     let before = tree_snapshot(fixture.root.path());
     let data = load();
     assert_eq!(data.tasks.len(), 1);
-    assert_eq!(data.workers.len(), 1);
     assert_eq!(
         data.facts.repos.iter().map(|r| &r.dir).collect::<Vec<_>>(),
         [
@@ -1815,7 +1855,6 @@ fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mt
     data.apply(&mut state.borrow_mut());
     let mut sidebar = WorkSidebar::new(data.facts, state);
     sidebar.tasks = data.tasks;
-    sidebar.workers = data.workers;
     assert_eq!(
         sidebar
             .rows()
@@ -1823,29 +1862,13 @@ fn iced_work_fixture_has_real_rows_in_order_and_never_changes_source_bytes_or_mt
             .filter(|r| r.heading)
             .map(|r| r.label.as_str())
             .collect::<Vec<_>>(),
-        [
-            "Work fixture",
-            "Repos",
-            "Chats",
-            "Documents",
-            "Tasks",
-            "Workers",
-            "Needs you"
-        ]
+        ["Work fixture", "Repos", "Chats", "Documents", "Needs you"]
     );
     assert!(!sidebar.rows().iter().any(|r| r.label == "Work note"));
     sidebar.open.insert(Fold::Documents);
     sidebar.open.insert(Fold::Repo(fixture.repo.clone()));
     let rows = sidebar.rows();
-    for label in [
-        "api",
-        "Fixture task",
-        "Implement fixture",
-        "Work note",
-        "Repo plan",
-        "Decisions",
-        "main",
-    ] {
+    for label in ["api", "Work note", "Repo plan", "Decisions", "main"] {
         assert!(rows.iter().any(|r| r.label == label), "missing {label}");
     }
     assert!(!rows.iter().any(|r| r.label == "Not listed"));
@@ -2294,7 +2317,6 @@ pub(crate) fn h8_install(sidebar: &mut WorkSidebar, data: crate::data::IcedWorkD
     sidebar.previous_data = Some(data.clone());
     sidebar.workspace = data.facts;
     sidebar.tasks = data.tasks;
-    sidebar.workers = data.workers;
     sidebar.repo_recency = data.repo_recency;
     sidebar.loaded_at = Some(Instant::now());
 }
@@ -3196,7 +3218,7 @@ pub(crate) fn stop_preview_host(
 #[derive(Debug, PartialEq)]
 struct PaneRows {
     work_tasks: Vec<(String, String)>,
-    work_workers: Vec<String>,
+    roster_workers: Vec<String>,
     running: Vec<String>,
     attention: Vec<(crate::WorkspaceId, usize)>,
     roster_tasks: Vec<String>,
@@ -3240,7 +3262,7 @@ impl IcedFixture {
                 .iter()
                 .map(|t| (t.task_id.clone(), t.title.clone()))
                 .collect(),
-            work_workers: work
+            roster_workers: roster
                 .workers
                 .iter()
                 .map(|w| w.delegation_id.clone())
@@ -3289,7 +3311,7 @@ fn work_find_counts_match_host(cx: &mut gpui::TestAppContext) {
         rows.work_tasks,
         [("task-1".to_string(), "Fixture task".to_string())]
     );
-    assert_eq!(rows.work_workers, ["worker-1"]);
+    assert_eq!(rows.roster_workers, ["worker-1"]);
     assert_eq!(rows.cards.len(), 1);
     stop_preview_host(&owner, cx);
 }
@@ -3350,7 +3372,7 @@ fn panes_fall_back_to_iced_file_when_host_down(cx: &mut gpui::TestAppContext) {
     assert!(lines[0].contains("task host is not running"));
     let before = tree_snapshot(fixture.root.path());
     let rows = fixture.rows(&iced);
-    assert_eq!(rows.work_workers, ["worker-1"]);
+    assert_eq!(rows.roster_workers, ["worker-1"]);
     assert_eq!(rows.cards.len(), 1);
     assert_eq!(
         tree_snapshot(fixture.root.path()),
@@ -4788,13 +4810,14 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
                 "Local work",
                 "task/local",
             )];
-            sidebar.task_rows_cache.replace(None);
         });
     });
     let local_before = shell.read_with(cx, |s, cx| {
         let mut rows = vec![];
-        s.work_sidebars[&local_id].read(cx).task_rows(&mut rows);
-        assert!(rows.iter().any(|r| r.action.is_some()));
+        s.work_sidebars[&local_id]
+            .read(cx)
+            .mirror_worker_rows(&mut rows);
+        assert!(rows.is_empty());
         rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>()
     });
     shell.update_in(cx, |s, window, cx| {
@@ -4827,7 +4850,7 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
     let check = |shell: &crate::Shell, cx: &gpui::App, offline: bool| {
         let sidebar = shell.work_sidebars[&mirror_id].read(cx);
         let mut rows = vec![];
-        sidebar.task_rows(&mut rows);
+        sidebar.mirror_worker_rows(&mut rows);
         assert_eq!(
             rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
             [
@@ -4846,8 +4869,8 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
         let local = shell.work_sidebars[&local_id].read(cx);
         assert!(local.mirror_workers.is_none());
         let mut local_rows = vec![];
-        local.task_rows(&mut local_rows);
-        assert!(local_rows.iter().any(|r| r.action.is_some()));
+        local.mirror_worker_rows(&mut local_rows);
+        assert!(local_rows.is_empty());
         assert_eq!(
             local_rows
                 .iter()

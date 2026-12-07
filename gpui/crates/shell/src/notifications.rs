@@ -233,7 +233,6 @@ impl Shell {
             .unwrap_or_default();
         let workers = live_store
             .map(|s| s.delegations())
-            .or_else(|| sidebar.map(|s| s.workers()))
             .or_else(|| self.roster_facts.as_ref().map(|f| f.workers.as_slice()))
             .unwrap_or_default();
         let target = state

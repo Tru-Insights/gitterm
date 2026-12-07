@@ -6727,26 +6727,13 @@ impl Shell {
 
     fn roster_inputs_for_view(
         &self,
-        workspace: WorkspaceId,
         view: &Entity<chat::ChatPane>,
         cx: &App,
     ) -> chat::RosterInputs {
         let Some(facts) = &self.roster_facts else {
-            // An imported chat waits for the first authoritative store read.
-            if self.owner.read(cx).iced_catalog().is_some() {
-                return chat::RosterInputs::default();
-            }
-            // Sample/test hosts have no Iced catalog.
-            return self
-                .work_sidebars
-                .get(&workspace)
-                .map(|sidebar| {
-                    let sidebar = sidebar.read(cx);
-                    chat::RosterInputs::new(sidebar.tasks(), sidebar.workers(), |worker| {
-                        self.worker_tab(worker, cx)
-                    })
-                })
-                .unwrap_or_default();
+            // Imported chats wait for the authoritative store; sample hosts
+            // have no durable workers.
+            return chat::RosterInputs::default();
         };
         let chats: Vec<_> = self
             .workspaces
@@ -6836,20 +6823,18 @@ impl Shell {
                 w.panes
                     .values()
                     .filter_map(|pane| match &pane.read(cx).content {
-                        pane::PaneContent::PreviewChat(view) => {
-                            Some((w.workspace.id, view.clone()))
-                        }
+                        pane::PaneContent::PreviewChat(view) => Some(view.clone()),
                         _ => None,
                     })
             })
             .collect();
         self.roster_inputs_seen
-            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
+            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
         self.roster_projections_seen
-            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
-        for (workspace, view) in chats {
+            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
+        for view in chats {
             let id = view.entity_id();
-            let inputs = self.roster_inputs_for_view(workspace, &view, cx);
+            let inputs = self.roster_inputs_for_view(&view, cx);
             if self.roster_inputs_seen.get(&id) == Some(&inputs) {
                 continue;
             }
@@ -6997,11 +6982,6 @@ impl Shell {
             .roster_facts
             .iter()
             .flat_map(|facts| facts.workers.iter())
-            .chain(
-                self.work_sidebars
-                    .values()
-                    .flat_map(|s| s.read(cx).workers()),
-            )
             .find(|w| w.delegation_id == id.trim_start_matches("dlg:"))
             .cloned();
         let Some(worker) = worker else {
