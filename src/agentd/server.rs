@@ -1541,21 +1541,23 @@ mod tests {
     use tokio_stream::wrappers::TcpListenerStream;
 
     fn workspace_fixture(root: &Path, entries: &[serde_json::Value]) {
-        let mut file = gitterm_core::workspace_config::WorkspacesFile::<String>::default();
-        file.workspaces = entries
-            .iter()
-            .map(|entry| {
-                let mut workspace = serde_json::json!({
-                    "name":"fixture", "abbrev":"fx", "dir":root, "color":"Blue", "tabs":[],
-                    "repos":[root], "run_chats_in_agent":true
-                });
-                workspace
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(entry.as_object().unwrap().clone());
-                serde_json::from_value(workspace).unwrap()
-            })
-            .collect();
+        let file = gitterm_core::workspace_config::WorkspacesFile::<String> {
+            workspaces: entries
+                .iter()
+                .map(|entry| {
+                    let mut workspace = serde_json::json!({
+                        "name":"fixture", "abbrev":"fx", "dir":root, "color":"Blue", "tabs":[],
+                        "repos":[root], "run_chats_in_agent":true
+                    });
+                    workspace
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(entry.as_object().unwrap().clone());
+                    serde_json::from_value(workspace).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
         std::fs::write(
             root.join("workspaces.json"),
             serde_json::to_vec(&file).unwrap(),

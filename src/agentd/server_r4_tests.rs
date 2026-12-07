@@ -88,6 +88,7 @@ async fn proxy(host: &super::super::local_host::LocalHost, uid: &str) -> hyper::
         .unwrap()
         .status()
 }
+#[allow(clippy::result_large_err)] // Tonic interceptors return `Status` directly in test services.
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_tools_loopback_real_agent_fake_claude_and_app_link() {
