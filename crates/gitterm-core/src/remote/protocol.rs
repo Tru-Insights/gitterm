@@ -7,3 +7,40 @@
 pub mod v6 {
     tonic::include_proto!("gitterm.agent.v6");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::v6::{ListWorkerSummariesRequest, ListWorkerSummariesResponse, WorkerSummary};
+    use prost::Message;
+
+    #[test]
+    fn worker_summary_wire_roundtrip() {
+        let request = ListWorkerSummariesRequest {
+            workspace: "Orchard".into(),
+        };
+        assert_eq!(
+            ListWorkerSummariesRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+            request
+        );
+        let response = ListWorkerSummariesResponse {
+            workers: vec![WorkerSummary {
+                task_id: "task".into(),
+                title: "Prune orchard".into(),
+                issue_key: "TRU-150".into(),
+                state: "waiting_for_input".into(),
+                attention: true,
+                needs_input: true,
+                branch: "task/orchard".into(),
+                handoff_summary: "Waiting for a decision".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                delegation_id: "delegation".into(),
+                delegation_kind: "implement".into(),
+                delegation_status: "blocked".into(),
+            }],
+        };
+        assert_eq!(
+            ListWorkerSummariesResponse::decode(response.encode_to_vec().as_slice()).unwrap(),
+            response
+        );
+    }
+}

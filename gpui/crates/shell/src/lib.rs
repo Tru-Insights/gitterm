@@ -8251,6 +8251,7 @@ impl Shell {
             content.sync_covers(window, cx);
         });
         self.ensure_work_sidebars(window, cx);
+        self.sync_mirror_workers(cx);
         self.sync_review_selection(cx);
         self.ensure_rosters(window, cx);
         for (id, sidebar) in &self.work_sidebars {

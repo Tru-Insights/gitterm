@@ -29,6 +29,9 @@ use super::sessions::{SessionManager, SessionOutput};
 use crate::harness::claude::{ClaudeSessionConfig, RemoteClaudeChatStart};
 use crate::harness::{HarnessCommand, HarnessEvent};
 
+#[path = "worker_summaries.rs"]
+mod worker_summaries;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Handshake capability of an agent that owns its Claude chats (TRU-152):
@@ -425,6 +428,7 @@ impl GitTermAgent for GitTermAgentService {
         let mut capabilities = vec![
             "handshake".to_string(),
             "workspaces".to_string(),
+            "worker_summaries".to_string(),
             "list_dir".to_string(),
             "read_file".to_string(),
             "git_status".to_string(),
@@ -462,6 +466,23 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(super::protocol::v6::ListWorkspacesResponse {
             workspaces: self.host_workspaces()?,
         }))
+    }
+
+    #[allow(clippy::result_large_err)] // Tonic's RPC/helper contract returns Status by value.
+    async fn list_worker_summaries(
+        &self,
+        request: Request<super::protocol::v6::ListWorkerSummariesRequest>,
+    ) -> Result<Response<super::protocol::v6::ListWorkerSummariesResponse>, Status> {
+        let service = self.clone();
+        let workspace = request.into_inner().workspace;
+        // The file may be owned by either the host app or the agent. Read a
+        // snapshot off the RPC executor without acquiring either writer's lock.
+        let workers = tokio::task::spawn_blocking(move || service.worker_summaries(&workspace))
+            .await
+            .map_err(|_| Status::internal("worker summary read failed"))??;
+        Ok(Response::new(
+            super::protocol::v6::ListWorkerSummariesResponse { workers },
+        ))
     }
 
     async fn list_dir(

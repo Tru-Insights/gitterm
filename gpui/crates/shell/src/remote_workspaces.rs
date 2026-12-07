@@ -26,6 +26,8 @@ const SUPPRESSED: &str = "suppressed_agent_chats";
 pub(crate) struct State {
     pub catalogs: HashMap<String, Result<Vec<AgentWorkspace>, String>>,
     pending: HashSet<String>,
+    workers: HashMap<(String, String), Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
+    worker_errors: HashSet<(String, String)>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl State {
@@ -449,6 +451,7 @@ impl Shell {
             {
                 continue;
             }
+            let summaries_supported = matches!(self.remote.connections.get(&remote.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|c| c == "worker_summaries"));
             let client = self.remote.client.clone();
             let store = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone());
             let request = remote.clone();
@@ -460,17 +463,40 @@ impl Shell {
                     .map(|store| store.snapshot().wait())
                     .transpose()?
                     .map(|snapshot| snapshot.workspaces.loaded);
-                let known = match known {
-                    Some(gitterm_core::desktop_store::LoadState::Valid(file)) => file
-                        .workspaces
-                        .into_iter()
-                        .filter(|w| remote_id(w) == Some(&request.id))
-                        .map(|w| (name(&w).unwrap_or(&w.name).to_owned(), suppression_ids(&w)))
-                        .collect::<HashMap<_, _>>(),
-                    _ => HashMap::new(),
+                let (known, mirrored) = match known {
+                    Some(gitterm_core::desktop_store::LoadState::Valid(file)) => {
+                        let mirrored = file
+                            .workspaces
+                            .iter()
+                            .filter(|w| remote_id(w) == Some(&request.id))
+                            .filter_map(name)
+                            .map(str::to_owned)
+                            .collect::<HashSet<_>>();
+                        let known = file
+                            .workspaces
+                            .into_iter()
+                            .filter(|w| remote_id(w) == Some(&request.id))
+                            .map(|w| (name(&w).unwrap_or(&w.name).to_owned(), suppression_ids(&w)))
+                            .collect::<HashMap<_, _>>();
+                        (known, mirrored)
+                    }
+                    _ => (HashMap::new(), HashSet::new()),
                 };
                 let catalog = client.list_workspaces(&request)?;
                 let chats = client.overview_running_chats(&request)?;
+                let workers = mirrored
+                    .into_iter()
+                    .map(|name| {
+                        let rows = if summaries_supported
+                            && unique(&catalog, &name).is_ok_and(|w| w.agent_enabled)
+                        {
+                            client.list_worker_summaries(&request, name.clone())
+                        } else {
+                            Ok(vec![])
+                        };
+                        (name, rows)
+                    })
+                    .collect::<Vec<_>>();
                 let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
                 let copy = catalog.clone();
                 let id = request.id.clone();
@@ -527,7 +553,7 @@ impl Shell {
                 } else {
                     vec![]
                 };
-                Ok::<_, String>((catalog, updates))
+                Ok::<_, String>((catalog, updates, workers))
             });
             cx.spawn_in(window, async move |shell, cx| {
                 let result = job.await;
@@ -549,7 +575,23 @@ impl Shell {
                         }
                         let error_prefix = format!("Host workspaces {}: ", remote.name);
                         match result {
-                            Ok((catalog, updates)) => {
+                            Ok((catalog, updates, workers)) => {
+                                for (name, result) in workers {
+                                    let key = (remote.id.clone(), name);
+                                    match result {
+                                        Ok(rows) => {
+                                            s.remote.mirrors.worker_errors.remove(&key);
+                                            s.remote.mirrors.workers.insert(key, rows);
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "List workers for {} on {}: {error}",
+                                                key.1, remote.name
+                                            );
+                                            s.remote.mirrors.worker_errors.insert(key);
+                                        }
+                                    }
+                                }
                                 s.owner.update(cx, |o, _| {
                                     if o.error
                                         .as_ref()
@@ -595,11 +637,43 @@ impl Shell {
                                 s.remote.mirrors.catalogs.insert(remote.id, Err(error));
                             }
                         }
+                        s.sync_mirror_workers(cx);
                         s.refresh_find(window, cx);
                         cx.notify();
                     });
             })
             .detach();
+        }
+    }
+    pub(crate) fn sync_mirror_workers(&self, cx: &mut Context<Self>) {
+        for (id, sidebar) in &self.work_sidebars {
+            let projection = self.owner.read(cx).iced_workspace(*id).and_then(|w| {
+                let key = (remote_id(w)?.to_owned(), name(w)?.to_owned());
+                let machine = self
+                    .remote
+                    .remotes
+                    .iter()
+                    .find(|r| r.id == key.0)?
+                    .name
+                    .clone();
+                let offline = !matches!(
+                    self.remote.connections.get(&key.0),
+                    Some(crate::remote_shell::Connection::Connected { .. })
+                ) || matches!(self.remote.mirrors.catalogs.get(&key.0), Some(Err(_)))
+                    || self.remote.mirrors.worker_errors.contains(&key);
+                Some(crate::work_sidebar::MirrorWorkers {
+                    machine,
+                    rows: self
+                        .remote
+                        .mirrors
+                        .workers
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    offline,
+                })
+            });
+            sidebar.update(cx, |sidebar, cx| sidebar.set_mirror_workers(projection, cx));
         }
     }
     pub(crate) fn mirror_root(&self, workspace: WorkspaceId, cx: &gpui::App) -> Option<String> {

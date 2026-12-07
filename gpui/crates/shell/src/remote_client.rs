@@ -33,6 +33,13 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         Err("Host workspace listing unavailable".into())
     }
+    fn list_worker_summaries(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _workspace: String,
+    ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
+        Err("Host worker summaries unavailable".into())
+    }
     fn source_list(
         &self,
         _source: &source::Spec,
@@ -367,6 +374,19 @@ impl RemoteClient for AgentClient {
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
         block_on(async { backend.list_workspaces().await.map_err(|e| e.to_string()) })?
+    }
+    fn list_worker_summaries(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspace: String,
+    ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async {
+            backend
+                .list_worker_summaries(workspace)
+                .await
+                .map_err(|e| e.to_string())
+        })?
     }
     fn overview_running_chats(
         &self,
