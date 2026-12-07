@@ -5,6 +5,8 @@ package gitterm.agent.v6;
 service GitTermAgent {
   // Local app registration and delivery, capability "local_host".
   rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
+  // Enabled local host workspaces, capability "workspaces".
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
@@ -475,3 +477,15 @@ message ReplayDone {}
 message TaskHostReady {}
 message TaskHostAck { string session_uid = 1; }
 message TaskHostReject { string session_uid = 1; string reason = 2; }
+
+message ListWorkspacesRequest {}
+message AgentWorkspace {
+  bool agent_enabled = 5;
+  string name = 1;
+  string dir = 2;
+  repeated string repos = 3;
+  string color = 4;
+}
+message ListWorkspacesResponse {
+  repeated AgentWorkspace workspaces = 1;
+}

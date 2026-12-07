@@ -122,12 +122,12 @@ fn chat_write_owner_failure_reaches_caller_and_drain_without_changing_file() {
     let store = DesktopStore::open(root.path()).unwrap();
     std::fs::write(&path, &original).unwrap();
     let shutdown = RuntimeShutdown::new();
-    let (reply, saved) = tokio::sync::oneshot::channel();
+    let (reply, saved) = std::sync::mpsc::channel();
     shutdown
         .sender
         .send(ShutdownCommand::Persist(live.submit(&store), reply))
         .unwrap();
-    let error = saved.blocking_recv().unwrap().unwrap_err();
+    let error = saved.recv().unwrap().unwrap_err();
     assert!(error.contains("Save confirmed Claude session"), "{error}");
     assert!(
         error.contains("parse") && error.contains("workspaces.json"),
@@ -156,7 +156,7 @@ fn quit_drain_waits_for_pending_chat_write_on_the_live_owner() {
     });
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     let shutdown = RuntimeShutdown::new();
-    let (reply, saved) = tokio::sync::oneshot::channel();
+    let (reply, saved) = std::sync::mpsc::channel();
     shutdown
         .sender
         .send(ShutdownCommand::Persist(live.submit(&store), reply))
@@ -179,7 +179,7 @@ fn quit_drain_waits_for_pending_chat_write_on_the_live_owner() {
         Err(error) => panic!("quit drain disconnected: {error}"),
     };
     result.unwrap();
-    saved.blocking_recv().unwrap().unwrap();
+    saved.recv().unwrap().unwrap();
     quitting.join().unwrap();
     let gitterm_core::desktop_store::LoadState::Valid(document) =
         store.snapshot().wait().unwrap().workspaces.loaded
@@ -236,12 +236,12 @@ fn failed_chat_atomic_save_keeps_file_and_owner_snapshot_intact() {
     let permissions = std::fs::metadata(root.path()).unwrap().permissions();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let shutdown = RuntimeShutdown::new();
-    let (reply, saved) = tokio::sync::oneshot::channel();
+    let (reply, saved) = std::sync::mpsc::channel();
     shutdown
         .sender
         .send(ShutdownCommand::Persist(live.submit(&store), reply))
         .unwrap();
-    let result = saved.blocking_recv().unwrap();
+    let result = saved.recv().unwrap();
     std::fs::set_permissions(root.path(), permissions).unwrap();
     let error = result.unwrap_err();
     assert!(
@@ -364,7 +364,7 @@ fn live_unsent_save_is_not_reordered_after_close_by_a_blocked_shutdown_queue() {
     let shutdown = RuntimeShutdown::new();
     let (release, gate) = std::sync::mpsc::channel();
     shutdown.sender.send(ShutdownCommand::Wait(gate)).unwrap();
-    let (reply, _saved) = tokio::sync::oneshot::channel();
+    let (reply, _saved) = std::sync::mpsc::channel();
     shutdown
         .sender
         .send(ShutdownCommand::Persist(live.submit(&store), reply))
@@ -411,4 +411,34 @@ fn tru274_w6a_bg20_confirmed_chat_keeps_its_other_workspace_owner() {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(saved.workspaces[0].chats, ["earlier-id"]);
     assert_eq!(saved.workspaces[1].chats, ["confirmed-id"]);
+}
+
+#[test]
+fn ended_host_observation_fences_a_delayed_attach_handle_save() {
+    let (root, mut live, _) = fixture();
+    let store = DesktopStore::open(root.path()).unwrap();
+    live.tab
+        .extra
+        .insert(crate::local_agent::CHAT_ID.into(), "obsolete-handle".into());
+    store
+        .transact_workspaces(|file| {
+            file.workspaces[0].tabs[0]
+                .extra
+                .insert("agent_chat_ended".into(), true.into());
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    live.persist(&store).unwrap();
+    let gitterm_core::desktop_store::LoadState::Valid(file) =
+        store.snapshot().wait().unwrap().workspaces.loaded
+    else {
+        panic!("saved workspace missing");
+    };
+    assert!(
+        !file.workspaces[0].tabs[0]
+            .extra
+            .contains_key(crate::local_agent::CHAT_ID)
+    );
+    assert_eq!(file.workspaces[0].tabs[0].extra["agent_chat_ended"], true);
 }

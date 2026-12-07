@@ -1327,7 +1327,7 @@ impl ChatPane {
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.is_agent_local() {
+        if self.is_agent_local() || self.remote.as_ref().is_some_and(|r| r.detach_on_close) {
             self.quit_runtime(cx);
             return;
         }
@@ -1843,7 +1843,7 @@ enum ShutdownCommand {
     StopRemote(Box<remote::PendingStop>),
     Persist(
         gitterm_core::desktop_store::Receipt<()>,
-        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+        std::sync::mpsc::Sender<std::result::Result<(), String>>,
     ),
     #[cfg(test)]
     Wait(std::sync::mpsc::Receiver<()>),

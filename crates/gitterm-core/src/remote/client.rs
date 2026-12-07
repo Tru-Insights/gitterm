@@ -25,6 +25,16 @@ use super::protocol::v6::{CreatePhonePairingRequest, ListPhonesRequest, RevokePh
 /// V6 wire protocol version, pinned against the host server in fixture tests.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A local workspace on the agent's own Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWorkspace {
+    pub agent_enabled: bool,
+    pub name: String,
+    pub dir: String,
+    pub repos: Vec<String>,
+    pub color: String,
+}
+
 /// The agent's side of a remote Claude chat: one harness event as JSON
 /// per item, in order (TRU-152).
 pub type ClaudeChatEventStream = std::pin::Pin<
@@ -586,6 +596,29 @@ impl RemoteAgentBackend {
                 .collect(),
             message_count: response.message_count,
         })
+    }
+
+    /// Requires the additive `workspaces` handshake capability.
+    pub async fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::ListWorkspacesRequest {});
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        let response = GitTermAgentClient::new(channel)
+            .list_workspaces(request)
+            .await
+            .map_err(|err| rpc_failed("list_workspaces", err))?
+            .into_inner();
+        Ok(response
+            .workspaces
+            .into_iter()
+            .map(|workspace| AgentWorkspace {
+                agent_enabled: workspace.agent_enabled,
+                name: workspace.name,
+                dir: workspace.dir,
+                repos: workspace.repos,
+                color: workspace.color,
+            })
+            .collect())
     }
 
     pub async fn list_sessions(

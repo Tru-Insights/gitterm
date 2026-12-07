@@ -34,6 +34,13 @@ impl git_term_agent_server::GitTermAgent for Fixture {
         Err(Status::unimplemented("fixture has no local host"))
     }
 
+    async fn list_workspaces(
+        &self,
+        _: Request<ListWorkspacesRequest>,
+    ) -> Result<Response<ListWorkspacesResponse>, Status> {
+        Err(Status::unimplemented("fixture predates workspaces"))
+    }
+
     async fn handshake(
         &self,
         request: Request<HandshakeRequest>,

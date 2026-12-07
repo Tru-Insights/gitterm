@@ -204,6 +204,8 @@ impl TaskHostOwner {
         self.agent.commands = Some(connection.commands);
         self.agent.binding = Some(crate::chat::remote::Binding {
             agent_local: true,
+            tools_workspace: None,
+            detach_on_close: false,
             agent: connection.agent,
             client: connection.client,
             running_chats: Default::default(),
@@ -294,6 +296,9 @@ impl TaskHostOwner {
                         claude_session_id: claude_session_id.clone(),
                     },
                 );
+                if let Some(recipient) = self.agent.identities.get(&session_uid) {
+                    crate::remote_workspaces::adopt_registered(recipient, cx);
+                }
                 self.agent.registrations.insert(
                     session_uid.clone(),
                     Registered {

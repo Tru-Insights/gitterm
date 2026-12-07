@@ -55,6 +55,8 @@ fn fixture(
     });
     let binding = remote::Binding {
         agent_local: true,
+        tools_workspace: None,
+        detach_on_close: false,
         agent: agent.clone(),
         client: Arc::new(Client(fake.clone())),
         running_chats: Default::default(),
