@@ -41,14 +41,26 @@ impl DeliverySink for Sink {
         Box::pin(async { Ok(DeliveryStatus::Held) })
     }
 }
+struct Callers;
+impl CallerFacts for Callers {
+    fn caller(&self, uid: &str) -> Result<Caller, String> {
+        Err(format!("no open chat {uid}"))
+    }
+    fn chat_sessions(&self) -> Vec<session::State> {
+        Vec::new()
+    }
+}
 #[test]
 fn adapters_and_executor_are_implementable_without_a_frontend() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Terminals>();
     assert_send_sync::<Sink>();
     // Type-check the constructor without opening an ingress or creating a host.
-    let _: fn(TaskHost, Terminals, Sink) -> Executor<Terminals, Sink> = Executor::new;
+    assert_send_sync::<Callers>();
+    let _: fn(TaskHost, Terminals, Sink, Arc<dyn CallerFacts>) -> Executor<Terminals, Sink> =
+        Executor::new;
     // Both traits remain object-safe for a host's adapter boundary.
     let _: &dyn WorkerTerminals = &Terminals;
     let _: &dyn DeliverySink = &Sink;
+    let _: &dyn CallerFacts = &Callers;
 }

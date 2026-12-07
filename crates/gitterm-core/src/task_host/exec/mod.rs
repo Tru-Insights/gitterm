@@ -1,9 +1,11 @@
 //! GPUI-free task executor contracts (P3 S0). No timers, ingress, or processes
 //! start here. S1/S2/S3 add inherent `Executor` impls in their own modules and
 //! extend their own state files; only module registration belongs in this file.
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use super::{command::TerminalCommand, TaskHost};
+use crate::delegation_state::Caller;
+use crate::session;
 use crate::tasks::model::LaunchIdentity;
 
 mod delivery_state;
@@ -111,6 +113,24 @@ pub trait DeliverySink: Send + Sync {
     fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus>;
 }
 
+/// Fresh caller facts: the only source of delegation/worker authority for the
+/// executor (the shell reads these from its open panes). S5 implements it over
+/// the agent's live chat registry (agent chats in-process) plus the chats the
+/// app reports on the Ready-fenced link (PaneChat gains the CallerTab fields
+/// additively in S5/S6). Every call is a new snapshot, never a cache: the
+/// executor calls `caller` before and after each async check, exactly where
+/// the shell re-resolves its pane, and a closed, revoked or re-incarnated chat
+/// must then fail or return a different `Caller` (workspace_uid / target).
+/// No facts are ever derived from a persisted session uid alone.
+pub trait CallerFacts: Send + Sync {
+    /// Catalog facts for an open calling chat. Unknown, closed, app-not-Ready
+    /// or remote-unsupported is an error carrying the reason.
+    fn caller(&self, session_uid: &str) -> Result<Caller, String>;
+    /// `session::State` of every open non-worker chat (agent chats and
+    /// app-reported pane chats). Worker sessions come from `WorkersState`.
+    fn chat_sessions(&self) -> Vec<session::State>;
+}
+
 /// Shared authority and independent slice state. Constructing this value has no
 /// side effects; S5 owns the task lock, runtime, shutdown barrier and ingress.
 /// Slice modules extend these states in separate files, without restructuring
@@ -119,16 +139,18 @@ pub struct Executor<W: WorkerTerminals, D: DeliverySink> {
     pub host: TaskHost,
     pub terminals: W,
     pub sink: D,
+    pub callers: Arc<dyn CallerFacts>,
     pub effects: EffectsState,
     pub workers: WorkersState,
     pub delivery: DeliveryState,
 }
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
-    pub fn new(host: TaskHost, terminals: W, sink: D) -> Self {
+    pub fn new(host: TaskHost, terminals: W, sink: D, callers: Arc<dyn CallerFacts>) -> Self {
         Self {
             host,
             terminals,
             sink,
+            callers,
             effects: EffectsState::default(),
             workers: WorkersState::default(),
             delivery: DeliveryState::default(),
