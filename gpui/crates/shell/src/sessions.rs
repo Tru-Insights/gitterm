@@ -801,11 +801,17 @@ impl crate::Shell {
             .iced_catalog()
             .map(|c| c.ordered_indices())
             .unwrap_or_default();
+        let machines: Vec<_> = saved
+            .iter()
+            .map(crate::workspace_config::iced_group)
+            .collect();
         let open: Vec<_> = order
             .iter()
             .map(|&i| (i, &saved[i]))
             .filter(|(i, _)| self.workspaces[*i].parked.as_ref().is_none_or(|p| !p.done))
             .map(|(i, w)| OpenWork {
+                machine: &machines[i],
+                parked_at: w.parked.as_ref().map(|p| p.parked_at.as_str()),
                 uid: i as u64 + 1,
                 name: &w.name,
                 dir: &w.dir,
@@ -818,16 +824,23 @@ impl crate::Shell {
             .iced_catalog()
             .map(|c| c.closed.as_slice())
             .unwrap_or_default();
+        let closed_machines: Vec<_> = closed
+            .iter()
+            .map(crate::workspace_config::iced_group)
+            .collect();
         let closed: Vec<_> = closed
             .iter()
-            .filter(|w| {
+            .zip(&closed_machines)
+            .filter(|(w, machine)| {
                 !saved.iter().enumerate().any(|(i, open)| {
-                    open.name == w.name
+                    machines[i] == **machine
+                        && open.name == w.name
                         && open.dir == w.dir
                         && self.workspaces[i].parked.as_ref().is_none_or(|p| !p.done)
                 })
             })
-            .map(|w| gitterm_core::work::catalog::ClosedWork {
+            .map(|(w, machine)| gitterm_core::work::catalog::ClosedWork {
+                machine,
                 name: &w.name,
                 dir: &w.dir,
                 chats: &w.chats,

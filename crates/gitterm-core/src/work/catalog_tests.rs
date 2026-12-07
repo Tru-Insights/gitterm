@@ -95,6 +95,8 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
     let chats = vec!["chat".into()];
     let open = [
         OpenWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            parked_at: Some("2026-10-31T12:00:00Z"),
             uid: 1,
             name: "running",
             dir: "/run",
@@ -103,6 +105,8 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             running_park: true,
         },
         OpenWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            parked_at: Some("2026-11-01T12:00:00Z"),
             uid: 2,
             name: "fresh",
             dir: "/fresh",
@@ -111,6 +115,8 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             running_park: false,
         },
         OpenWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            parked_at: Some("2026-11-01T12:00:00Z"),
             uid: 3,
             name: "folder",
             dir: "/folder",
@@ -121,6 +127,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
     ];
     let closed = [
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "old",
             dir: "/old",
             chats: &chats,
@@ -129,6 +136,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: None,
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "new",
             dir: "/new",
             chats: &chats,
@@ -137,6 +145,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: None,
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "same",
             dir: "/same",
             chats: &chats,
@@ -145,6 +154,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: None,
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "invalid",
             dir: "/invalid",
             chats: &chats,
@@ -153,6 +163,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: None,
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "done invalid",
             dir: "/di",
             chats: &chats,
@@ -161,6 +172,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: Some("bad"),
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "done new",
             dir: "/dn",
             chats: &chats,
@@ -169,6 +181,7 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             done_at: Some("2026-11-02T00:00:00Z"),
         },
         ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
             name: "empty",
             dir: "/empty",
             chats: &[],
@@ -184,27 +197,46 @@ fn catalog_preserves_host_order_running_park_and_timestamp_rules() {
             .map(|w| (w.name.as_str(), w.status))
             .collect::<Vec<_>>(),
         [
-            ("running", Parked),
             ("fresh", Open),
+            ("folder", Open),
             ("new", Parked),
             ("same", Parked),
+            ("running", Parked),
             ("old", Parked),
             ("invalid", Parked),
+            ("empty", Parked),
             ("done new", Done),
             ("done invalid", Done)
         ]
     );
-    assert_eq!(work[1].action, Some(ExistingWorkAction::Switch(2)));
-    assert!(matches!(&work[0].action, Some(ExistingWorkAction::Resume(key)) if key.dir == "/run"));
-    assert!(matches!(&work[6].action, Some(ExistingWorkAction::Reopen(key)) if key.dir == "/dn"));
+    assert_eq!(work[0].action, Some(ExistingWorkAction::Switch(2)));
+    assert!(matches!(&work[4].action, Some(ExistingWorkAction::Resume(key)) if key.dir == "/run"));
+    assert!(matches!(&work[8].action, Some(ExistingWorkAction::Reopen(key)) if key.dir == "/dn"));
     assert_eq!(
         existing_work_matches(&work, " ")
             .iter()
             .map(|w| w.name.as_str())
             .collect::<Vec<_>>(),
-        ["fresh", "running", "new", "same", "old"]
+        [
+            "fresh",
+            "folder",
+            "new",
+            "same",
+            "running",
+            "old",
+            "invalid",
+            "empty",
+            "done new",
+            "done invalid"
+        ]
     );
     assert_eq!(existing_work_matches(&work, "DONE").len(), 2);
+    assert!(work
+        .iter()
+        .all(|row| row.machine == crate::workspace::LOCAL_GROUP));
+    assert!(
+        matches!(&work[7].action, Some(ExistingWorkAction::Resume(key)) if key.dir == "/empty")
+    );
 }
 
 #[test]
@@ -326,4 +358,64 @@ fn bar_order_reuses_core_with_menu_sections_and_active_remote_pin() {
     assert_eq!(shown.sections[0].workspaces, [0, 4]);
     assert_eq!(shown.sections[1].workspaces, [1]);
     assert_eq!(visible_order(&bar_layout(&chips, 1, false)), [2, 1]);
+}
+
+#[test]
+fn full_catalog_keeps_every_open_parked_and_done_machine_identity() {
+    let open: Vec<_> = (0..6)
+        .map(|uid| OpenWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            parked_at: None,
+            uid,
+            name: "Open",
+            dir: "/open",
+            chats: &[],
+            claims_new_chats: false,
+            running_park: false,
+        })
+        .collect();
+    let closed = [
+        ClosedWork {
+            machine: "agent:mini",
+            name: "Chatless parked",
+            dir: "/parked",
+            chats: &[],
+            active: false,
+            parked_at: Some("2026-11-02T00:00:00Z"),
+            done_at: None,
+        },
+        ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            name: "Chatless done",
+            dir: "/done",
+            chats: &[],
+            active: false,
+            parked_at: None,
+            done_at: Some("2026-11-03T00:00:00Z"),
+        },
+        ClosedWork {
+            machine: crate::workspace::LOCAL_GROUP,
+            name: "Active duplicate",
+            dir: "/open",
+            chats: &[],
+            active: true,
+            parked_at: None,
+            done_at: None,
+        },
+    ];
+    let work = existing_work(&open, &closed);
+    let rows = existing_work_matches(&work, "");
+    assert_eq!(rows.len(), 8);
+    assert!(rows[..6]
+        .iter()
+        .all(|row| row.status == ExistingWorkStatus::Open));
+    assert_eq!(
+        (rows[6].machine.as_str(), rows[6].status),
+        ("agent:mini", ExistingWorkStatus::Parked)
+    );
+    assert_eq!(rows[7].status, ExistingWorkStatus::Done);
+    assert_eq!(
+        existing_work_matches(&work, "  CHATLESS   PARKED "),
+        [rows[6]]
+    );
 }

@@ -860,7 +860,7 @@ impl Input {
     }
     /// The outcome a repo-menu action emits; None is a preview notice.
     fn repo_action_outcome(&self, machine: &Machine, label: &str) -> Option<Outcome> {
-        if label == "New workspace…" && machine.key == workspace::LOCAL_GROUP {
+        if label == "Open a workspace…" && machine.key == workspace::LOCAL_GROUP {
             // The bar `+` opens the same sheet.
             Some(Outcome::NewWork)
         } else if machine.key == workspace::LOCAL_GROUP
@@ -893,7 +893,7 @@ impl Input {
     fn repo_actions(&self, machine: &Machine, has_workspaces: bool) -> Vec<String> {
         let mut entries = vec![];
         if machine.key == workspace::LOCAL_GROUP {
-            entries.push("New workspace…".into());
+            entries.push("Open a workspace…".into());
             if let Some(workspace) = self.workspaces.iter().find(|workspace| {
                 Some(workspace.id) == self.active
                     && workspace.placement.group == workspace::LOCAL_GROUP
@@ -1950,7 +1950,7 @@ pub(crate) mod tests {
         assert_eq!(
             i.repo_actions(&machines[0], true),
             [
-                "New workspace…",
+                "Open a workspace…",
                 "Add a repo to Docs and the release…",
                 "Open a repo…",
                 "Show repos on the bar too",
@@ -1959,7 +1959,7 @@ pub(crate) mod tests {
             ]
         );
         assert!(matches!(
-            i.repo_action_outcome(&machines[0], "New workspace…"),
+            i.repo_action_outcome(&machines[0], "Open a workspace…"),
             Some(Outcome::NewWork)
         ));
         i.repos_on_bar = true;

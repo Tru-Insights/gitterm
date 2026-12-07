@@ -373,7 +373,7 @@ impl IcedCatalog {
             .collect()
     }
 }
-fn iced_group(w: &gitterm_core::workspace_config::WorkspaceConfig) -> String {
+pub(crate) fn iced_group(w: &gitterm_core::workspace_config::WorkspaceConfig) -> String {
     match &w.location {
         Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
             remote_id,

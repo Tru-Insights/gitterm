@@ -309,7 +309,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
     });
     click(cx, "workspace-sheet-cancel");
     click(cx, "pstrip-new-work");
-    click(cx, "workspace-sheet-existing-0");
+    click(cx, "workspace-sheet-existing-1");
     cx.read(|cx| {
         let s = shell.read(cx);
         assert_eq!(s.active_workspace(cx), Some(WorkspaceId(2)));
@@ -319,7 +319,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
 }
 
 #[gpui::test]
-fn a12b_new_workspace_menu_entry_opens_the_bar_plus_sheet(cx: &mut TestAppContext) {
+fn a12b_open_workspace_menu_entry_opens_the_bar_plus_sheet(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = fixture(cx);
     click(cx, "pstrip-repos");
