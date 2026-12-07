@@ -520,13 +520,13 @@ mod tests {
                 .join(format!("Library/LaunchAgents/{AGENT_SERVICE_LABEL}.plist"));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             let args = if shell {
-                vec!["/bin/zsh", "-lc", "export PATH=/opt/homebrew/bin:$PATH; exec /old/agent serve --addr 100.100.151.63:7777 --name 'Mac Mini' --phone-addr off"]
+                vec!["/bin/zsh", "-lc", "export PATH=/opt/homebrew/bin:$PATH; exec /old/agent serve --addr 100.64.1.2:7777 --name 'Mac Mini' --phone-addr off"]
             } else {
                 vec![
                     "/old/agent",
                     "serve",
                     "--addr",
-                    "100.100.151.63:7777",
+                    "100.64.1.2:7777",
                     "--name",
                     "Mac Mini",
                     "--phone-addr",
@@ -545,7 +545,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(config.bind_addr.as_deref(), Some("100.100.151.63:7777"));
+            assert_eq!(config.bind_addr.as_deref(), Some("100.64.1.2:7777"));
             assert_eq!(config.agent_name.as_deref(), Some("Mac Mini"));
             assert_eq!(config.phone_addr.as_deref(), Some("off"));
         }
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn unsupported_shell_exports_and_storage_overrides_leave_existing_installation_untouched() {
         for program in [
-            vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_ADDR=100.100.151.63:7777; exec /old/agent serve --phone-addr off"],
+            vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_ADDR=100.64.1.2:7777; exec /old/agent serve --phone-addr off"],
             vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_TOKEN=existing-secret; exec /old/agent serve --phone-addr off"],
             vec!["/bin/zsh", "-lc", "export GITTERM_V6_AGENT_CONFIG_DIR=/old/storage; exec /old/agent serve --phone-addr off"],
             vec!["/usr/bin/env", "GITTERM_V6_AGENT_CONFIG_DIR=/old/storage", "/old/agent", "serve", "--phone-addr", "off"],
