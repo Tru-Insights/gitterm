@@ -88,7 +88,6 @@ async fn proxy(host: &super::super::local_host::LocalHost, uid: &str) -> hyper::
         .unwrap()
         .status()
 }
-#[allow(clippy::result_large_err)] // Tonic interceptors return `Status` directly in test services.
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::result_large_err)] // Tonic interceptors require Status by value.
