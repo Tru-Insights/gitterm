@@ -24,8 +24,14 @@ fi
 BUILD_VERSION="$BUILD_VERSION+$(date -u +%Y%m%dT%H%M%SZ)"
 export CARGO_BUILD_JOBS=4
 nice -n 19 "$SCRIPT_DIR/cargo.sh" build --manifest-path "$PROJECT_DIR/gpui/Cargo.toml" --release --locked --features stt
+# Build from this checkout into its own root target, never a shared worker target.
+AGENT_TARGET_DIR="$PROJECT_DIR/target"
+AGENT_VERSION=$(awk '/^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+GITTERM_V6_AGENT_BUILD_VERSION="$AGENT_VERSION+$(git show -s --format=%ct HEAD).$(git rev-parse --short HEAD)" \
+    CARGO_TARGET_DIR="$AGENT_TARGET_DIR" nice -n 19 "$SCRIPT_DIR/cargo.sh" build --release --locked --bin gitterm-v6-agent -j 4
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$TARGET_DIR/release/gitterm-gpui" "$APP_DIR/Contents/MacOS/gitterm-gpui"
+cp "$AGENT_TARGET_DIR/release/gitterm-v6-agent" "$APP_DIR/Contents/MacOS/gitterm-v6-agent"
 cp "$PROJECT_DIR/assets/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 # The native standard About panel reads these same two version keys.
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST

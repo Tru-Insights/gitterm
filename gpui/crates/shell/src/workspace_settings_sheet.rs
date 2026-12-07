@@ -268,6 +268,8 @@ impl WorkspaceSettingsSheet {
             let SelectEvent::Confirm(dir) = event;
             this.edit("Decisions repo", Edit::Decisions(dir.clone().flatten()), cx);
         }));
+        subscriptions
+            .push(cx.observe_global::<crate::local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -790,6 +792,7 @@ impl Render for WorkspaceSettingsSheet {
             .child(chrome)
             .child(spacer(16.))
             .child(agent_chats)
+            .children(crate::local_agent::lifecycle::panel(cx, true))
             .child(spacer(16.))
             .child(decisions)
             .child(spacer(16.))

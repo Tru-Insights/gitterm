@@ -664,6 +664,7 @@ impl Shell {
                 }
             },
         ));
+        subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
             chrome,
@@ -5730,6 +5731,7 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .children(safe_mode::banner(cx))
+                        .children(local_agent::lifecycle::panel(cx, false))
                         .child(self.chrome.session_strip())
                         .child(
                             div()
@@ -5764,6 +5766,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .children(safe_mode::banner(cx))
+            .children(local_agent::lifecycle::panel(cx, false))
             .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));

@@ -228,7 +228,7 @@ impl GitTermAgent for GitTermAgentService {
         }
         Ok(Response::new(HandshakeResponse {
             agent_name: self.agent_name.clone(),
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_version: super::config::AGENT_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             capabilities,
             home_dir,
