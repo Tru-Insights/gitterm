@@ -3138,7 +3138,10 @@ impl crate::Shell {
                 }
             },
         );
-        let observe = cx.observe(&panel, |_, _, cx| cx.notify());
+        let observe = cx.observe(&panel, |shell, _, cx| {
+            shell.chrome.invalidate_task_rail(cx);
+            cx.notify();
+        });
         self._subscriptions.extend([subscription, observe]);
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
             self._subscriptions
@@ -3571,6 +3574,9 @@ impl crate::Shell {
 
     /// Called at construction and on state notifications, before any frame.
     pub(crate) fn sync_task_directories(&mut self, cx: &App) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::DIRECTORY_SCANS
+            .set(crate::idle_redraw_tests::DIRECTORY_SCANS.get() + 1);
         let store = host(cx).and_then(|host| host.store().as_ref());
         let revision = store.map(TaskStore::revision);
         let mut paths = Vec::new();
@@ -3804,7 +3810,11 @@ impl crate::Shell {
                                 .collect(),
                             cx,
                         );
-                        shell.rail_worktrees = Some((root, rows));
+                        let next = Some((root, rows));
+                        if shell.rail_worktrees != next {
+                            shell.rail_worktrees = next;
+                            shell.chrome.invalidate_task_rail(cx);
+                        }
                     }
                     Err(error) => eprintln!(
                         "Read task rail worktrees for workspace {}: {error}",

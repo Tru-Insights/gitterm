@@ -24,6 +24,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A phase change has no owner, pane, task or roster state to publish.
+pub(crate) struct AttentionPulse;
+impl gpui::EventEmitter<AttentionPulse> for WorkspaceOwner {}
+
 /// Iced's native tab attention, reduced before the view renders. A worker's
 /// report replaces the prior reason; visiting acknowledges delegation results.
 #[derive(Default)]
@@ -303,6 +307,9 @@ impl Shell {
     /// Selection/catalog facts only; live attention is read on the owner's
     /// poll, including hidden panes whose render loop does not run.
     pub(crate) fn sync_notification_panes(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::NOTIFICATION_SYNCS
+            .set(crate::idle_redraw_tests::NOTIFICATION_SYNCS.get() + 1);
         if self.owner.read(cx).notifications.is_none() {
             return;
         }
@@ -310,6 +317,7 @@ impl Shell {
         let active_task = self.active_task_context(cx);
         let mut panes = Vec::new();
         for state in &self.workspaces {
+            let repo_title = self.data.repository(state.workspace.id, cx);
             for session in &state.sessions {
                 let Some(pane) = state.panes.get(&crate::session_pane_id(session.id)) else {
                     continue;
@@ -333,7 +341,7 @@ impl Shell {
                     id: session.id.0,
                     _attention: attention,
                     pane: pane.downgrade(),
-                    repo_title: self.data.status(state.workspace.id, cx).repository,
+                    repo_title: repo_title.clone(),
                     front: active == Some(state.workspace.id)
                         && state.active_session == Some(session.id),
                 });
@@ -374,34 +382,49 @@ impl Shell {
 }
 
 impl WorkspaceOwner {
-    fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
-        let active = self.notifications.as_ref().is_some_and(|state| {
+    fn has_input_attention(&self, cx: &App) -> bool {
+        self.notifications.as_ref().is_some_and(|state| {
             state.panes.iter().any(|entry| {
                 entry.pane.upgrade().is_some_and(|pane| {
                     live_attention(pane.read(cx), cx).reason
                         == Some(AttentionReason::HumanInputRequired)
                 })
             })
-        });
+        })
+    }
+    pub(super) fn sync_attention_pulse(&mut self, cx: &mut Context<Self>) {
+        let active = self.has_input_attention(cx);
         let Some(state) = self.notifications.as_mut() else {
             return;
         };
         if !active {
-            state.pulse_task = None;
+            if state.pulse_task.take().is_some() {
+                cx.emit(AttentionPulse);
+            }
         } else if state.pulse_task.is_none() {
             // Like Iced's conditional subscription, the first edge starts a
             // full 500ms interval, and resolving the last request cancels it.
             state.pulse_task = Some(cx.spawn(async move |owner, cx| {
                 loop {
                     cx.background_executor().timer(PULSE_INTERVAL).await;
-                    if owner
+                    if !owner
                         .update(cx, |owner, cx| {
+                            // Host terminal titles can clear attention without
+                            // notifying the host or Shell. Stop on that edge too.
+                            if !owner.has_input_attention(cx) {
+                                if let Some(state) = &mut owner.notifications {
+                                    state.pulse_task = None;
+                                }
+                                cx.emit(AttentionPulse);
+                                return false;
+                            }
                             if let Some(state) = &mut owner.notifications {
                                 state.pulse_bright = !state.pulse_bright;
-                                cx.notify();
+                                cx.emit(AttentionPulse);
                             }
+                            true
                         })
-                        .is_err()
+                        .unwrap_or(false)
                     {
                         break;
                     }
@@ -1026,12 +1049,16 @@ mod chrome_tests {
         let owner = cx.read(|cx| shell.read(cx).owner.clone());
         let _task = owner.update(cx, |_, cx| start(cx));
         cx.run_until_parked();
+        let owner_notifies = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = owner_notifies.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(&owner, move |_, _| count.set(count.get() + 1)));
         let bright = |cx: &mut VisualTestContext| {
             cx.read(|cx| {
                 let s = shell.read(cx);
                 let values = [
                     s.strip_input(cx).pulse_bright,
-                    s.bar_input(cx).pulse_bright,
+                    s.chrome.bar_input(s, cx).pulse_bright,
                     s.spine_input(cx).pulse_bright,
                 ];
                 assert!(values.iter().all(|v| *v == values[0]));
@@ -1048,6 +1075,11 @@ mod chrome_tests {
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         assert!(!bright(cx));
+        assert_eq!(
+            owner_notifies.get(),
+            0,
+            "phase changes use the dedicated event"
+        );
         event(
             &chat,
             HarnessEvent::RuntimeRequestResolved {
@@ -1073,6 +1105,44 @@ mod chrome_tests {
         assert!(
             bright(cx),
             "failed indicators leave the phase static like Iced"
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_attention_edges_start_and_stop_the_dedicated_pulse(cx: &mut TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, _chat, cx) = fixture(cx);
+        let pane = shell.update(cx, |shell, cx| {
+            let state = &shell.workspaces[1];
+            let pane = state.panes[&crate::session_pane_id(state.sessions[0].id)].clone();
+            pane.update(cx, |pane, cx| {
+                pane.content = PaneContent::Terminal(cx.new(|cx| {
+                    gitterm_terminal::TerminalView::new_deferred(
+                        Default::default(),
+                        Default::default(),
+                        cx,
+                    )
+                }));
+                pane.terminal_title = Some("✳ Fixture".into());
+                cx.notify();
+            });
+            pane
+        });
+        cx.run_until_parked();
+        assert!(!shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)));
+        pane.update(cx, |pane, cx| {
+            pane.terminal_title = Some("◐ Fixture".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.attention_pulse(cx)),
+            "the stopped pulse retains its last phase"
         );
     }
 

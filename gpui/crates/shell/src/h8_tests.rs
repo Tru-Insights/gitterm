@@ -551,7 +551,7 @@ fn tru274_restored_gpui_parent_keeps_saved_uid_and_delegations(cx: &mut TestAppC
             "status":{"state":"running"}, "created_at":"2026-11-20T12:00:00Z", "updated_at":"2026-11-20T12:01:00Z"
         })).unwrap();
         let tabs = shell.owner.read(cx).iced_workspace(WorkspaceId(2)).unwrap().tabs.clone();
-        shell.roster_facts = Some(data::RosterFacts { workers: vec![consult, worker], tabs, ..Default::default() });
+        shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts { workers: vec![consult, worker], tabs, ..Default::default() }));
         shell.sync_rosters(cx);
         assert_eq!(chat.read(cx).test_cards().len(), 2);
         assert!(chat.read(cx).test_cards().iter().any(|card| card.worker.is_some()));

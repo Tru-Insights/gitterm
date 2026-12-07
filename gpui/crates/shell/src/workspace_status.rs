@@ -160,6 +160,15 @@ impl WorkspaceStatus {
     pub fn folders(&self) -> Vec<PathBuf> {
         self.workspaces.iter().map(|w| w.folder.clone()).collect()
     }
+    pub fn repository(&self, id: WorkspaceId) -> &str {
+        &self
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .expect("owned workspace")
+            .status
+            .repo_name
+    }
     pub fn status_view(&self, id: WorkspaceId) -> GitStatus {
         let workspace = self
             .workspaces

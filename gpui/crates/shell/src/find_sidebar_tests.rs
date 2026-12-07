@@ -96,6 +96,66 @@ fn fixture() -> (State, FindFacts) {
     )
 }
 
+#[gpui::test]
+fn open_find_sidebar_follows_live_chat_changes(cx: &mut TestAppContext) {
+    use gitterm_core::chat::{runtime::RuntimeEvent, types::HarnessEvent};
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = crate::h4_tests::fixture_records(cx, vec![]);
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(crate::notifications::Notifications::new(Instant::now()));
+        });
+        shell.sync_notification_panes(cx);
+    });
+    let chat = shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("chat")
+        };
+        chat.clone()
+    });
+    let event = |event, cx: &mut VisualTestContext| {
+        chat.update(cx, |chat, cx| {
+            let source = chat.runtime_source();
+            chat.receive_runtime_event(&source, RuntimeEvent::Harness(event), cx);
+        });
+        cx.run_until_parked();
+    };
+    event(
+        HarnessEvent::TurnStarted {
+            session_id: Some("first".into()),
+            model: None,
+        },
+        cx,
+    );
+    shell.update_in(cx, |shell, window, cx| shell.open_find_sidebar(window, cx));
+    crate::workspace_navigation::settle_slide(cx, 0);
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.find_views[&shell.find_owner(cx)].sidebar.clone()
+    });
+    let before = sidebar.read_with(cx, |sidebar, _| sidebar.facts.overview.clone());
+    event(
+        HarnessEvent::ItemStarted {
+            id: "live-find-tool".into(),
+            kind: gitterm_core::chat::types::ItemKind::ToolCall {
+                name: "Bash".into(),
+                input: serde_json::json!({"command":"echo live-find-result"}),
+            },
+        },
+        cx,
+    );
+    let after = sidebar.read_with(cx, |sidebar, _| sidebar.facts.overview.clone());
+    assert_ne!(
+        after, before,
+        "the mounted Find sidebar must receive the new live step"
+    );
+    assert!(after.chats.iter().any(|chat| {
+        chat.step
+            .as_deref()
+            .is_some_and(|step| step.contains("live-find-result"))
+    }));
+}
+
 #[test]
 fn find_sidebar_workspace_scope_shows_owned_chat_outside_workspace_folder() {
     let mut state = State::default();

@@ -586,6 +586,9 @@ impl Panel for Pane {
 }
 impl Render for Pane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::idle_redraw_tests::PANE_RENDERS
+            .with_borrow_mut(|counts| *counts.entry(cx.entity_id()).or_default() += 1);
         let p = Palette::current(cx);
         let body = div()
             .id("pane-body")

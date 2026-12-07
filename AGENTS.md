@@ -18,6 +18,14 @@ These add to the kit's change guidelines below.
 - Do not run destructive production, data, git, or filesystem operations without
   explicit approval and a clear statement of what will be affected.
 
+## Performance (R4 review trigger)
+
+Notify only views whose output changed, only when it changed. Per-event work must
+be proportional to the change; hidden views do no work; heavy work stays off the
+main thread. Changes to this wiring require plan and diff review (R4).
+
+- Standing budget check: `idle_redraw_tests::big_workspace_attention_pulse_budget` (71 panes, ten idle seconds; 20 attention pulses, 2 base clock ticks, up to 22 raw spine renders).
+
 ## Pull Request Guidelines
 
 PRs should include:
