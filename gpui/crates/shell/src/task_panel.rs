@@ -236,10 +236,21 @@ pub(crate) fn host(cx: &App) -> Option<&TaskHost> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DirectorySnapshot {
     revision: Option<u64>,
+    task_paths: Vec<PathBuf>,
+    extra_paths: Vec<PathBuf>,
     paths: HashMap<PathBuf, PathBuf>,
     missing_worktrees: HashSet<String>,
 }
 impl DirectorySnapshot {
+    pub(crate) fn repo_key(&self, dir: &Path) -> gitterm_core::workspace_config::RepoKey {
+        gitterm_core::workspace_config::RepoKey::Local(
+            self.paths
+                .get(dir)
+                .cloned()
+                .unwrap_or_else(|| dir.to_owned()),
+        )
+    }
+
     fn resolve(revision: Option<u64>, paths: Vec<PathBuf>) -> Self {
         let paths = paths
             .into_iter()
@@ -250,6 +261,8 @@ impl DirectorySnapshot {
             .collect();
         Self {
             revision,
+            task_paths: Vec::new(),
+            extra_paths: Vec::new(),
             paths,
             missing_worktrees: HashSet::new(),
         }
@@ -3580,14 +3593,6 @@ impl crate::Shell {
         let store = host(cx).and_then(|host| host.store().as_ref());
         let revision = store.map(TaskStore::revision);
         let mut paths = Vec::new();
-        if let Some(store) = store {
-            for task in store.tasks() {
-                if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location {
-                    paths.push(directory.clone());
-                }
-                paths.extend(task.worktree.path.clone());
-            }
-        }
         for workspace in self.data.workspaces(cx) {
             paths.extend(self.data.terminal_cwd(workspace.id, cx));
             if let Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) =
@@ -3605,13 +3610,33 @@ impl crate::Shell {
         }
         paths.sort();
         paths.dedup();
-        if self.task_directories.revision != revision
-            || paths.len() != self.task_directories.paths.len()
-            || paths
-                .iter()
-                .any(|path| !self.task_directories.paths.contains_key(path))
+        if self.task_directories.revision != revision || paths != self.task_directories.extra_paths
         {
-            let mut snapshot = DirectorySnapshot::resolve(revision, paths);
+            let task_paths = if self.task_directories.revision == revision {
+                self.task_directories.task_paths.clone()
+            } else {
+                #[cfg(test)]
+                crate::typing_redraw_tests::TASK_PATH_REBUILDS
+                    .set(crate::typing_redraw_tests::TASK_PATH_REBUILDS.get() + 1);
+                let mut paths = Vec::new();
+                for task in store.into_iter().flat_map(|s| s.tasks()) {
+                    if let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
+                    {
+                        paths.push(directory.clone());
+                    }
+                    paths.extend(task.worktree.path.clone());
+                }
+                paths.sort();
+                paths.dedup();
+                paths
+            };
+            let mut all = task_paths.clone();
+            all.extend(paths.iter().cloned());
+            all.sort();
+            all.dedup();
+            let mut snapshot = DirectorySnapshot::resolve(revision, all);
+            snapshot.task_paths = task_paths;
+            snapshot.extra_paths = paths;
             snapshot.missing_worktrees = missing_task_worktrees(store);
             self.task_directories = Rc::new(snapshot);
         }

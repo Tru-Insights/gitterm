@@ -203,10 +203,20 @@ impl Input {
 }
 /// Durable task attention uses Iced's reason/age presentation without opening
 /// a store or discovering a process. The caller resolves workspace identity.
+#[cfg(test)]
 pub(crate) fn task_rows<'a>(
     workspace: WorkspaceId,
     tasks: impl Iterator<Item = &'a gitterm_core::tasks::TaskRecord>,
     now: std::time::SystemTime,
+) -> Vec<AttentionRow> {
+    task_rows_with_dates(workspace, tasks, now, &mut std::collections::HashMap::new())
+}
+
+pub(crate) fn task_rows_with_dates<'a>(
+    workspace: WorkspaceId,
+    tasks: impl Iterator<Item = &'a gitterm_core::tasks::TaskRecord>,
+    now: std::time::SystemTime,
+    dates: &mut std::collections::HashMap<String, Duration>,
 ) -> Vec<AttentionRow> {
     use gitterm_core::tasks::{TaskAttentionReason as R, TaskLifecycle};
     use objc2_foundation::{NSISO8601DateFormatOptions as O, NSISO8601DateFormatter, NSString};
@@ -224,28 +234,30 @@ pub(crate) fn task_rows<'a>(
                 R::CompletedUnread | R::ReadyForReview => (3, "✓", "Ready to review"),
             };
             let raised = task.attention.since.as_deref().unwrap_or(&task.updated_at);
-            let options = O::WithInternetDateTime
-                | if raised.contains('.') {
-                    O::WithFractionalSeconds
-                } else {
-                    O::empty()
-                };
-            formatter.setFormatOptions(options);
-            // Iced also gives malformed/future timestamps age zero; saved records
-            // predating `since` use updated_at above.
-            let waiting = formatter
-                .dateFromString(&NSString::from_str(raised))
-                .and_then(|date| {
-                    now.duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .and_then(|now| {
-                            Duration::try_from_secs_f64(
-                                now.as_secs_f64() - date.timeIntervalSince1970(),
-                            )
+            let waiting = *dates.entry(raised.to_owned()).or_insert_with(|| {
+                let options = O::WithInternetDateTime
+                    | if raised.contains('.') {
+                        O::WithFractionalSeconds
+                    } else {
+                        O::empty()
+                    };
+                formatter.setFormatOptions(options);
+                // Iced also gives malformed/future timestamps age zero; saved records
+                // predating `since` use updated_at above.
+                formatter
+                    .dateFromString(&NSString::from_str(raised))
+                    .and_then(|date| {
+                        now.duration_since(std::time::UNIX_EPOCH)
                             .ok()
-                        })
-                })
-                .unwrap_or_default();
+                            .and_then(|now| {
+                                Duration::try_from_secs_f64(
+                                    now.as_secs_f64() - date.timeIntervalSince1970(),
+                                )
+                                .ok()
+                            })
+                    })
+                    .unwrap_or_default()
+            });
             Some(AttentionRow {
                 workspace,
                 target: Target::Task(task.task_id.clone()),

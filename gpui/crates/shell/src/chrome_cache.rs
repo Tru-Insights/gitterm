@@ -60,6 +60,7 @@ pub(super) struct Chrome {
     strip: Entity<ChromeView>,
     bar: Entity<ChromeView>,
     task_rail: Entity<ChromeView>,
+    attention: RefCell<Option<Rc<notifications::AttentionSnapshot>>>,
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
     task_input: RefCell<Option<Rc<task_panel::Inputs>>>,
     task_rail_visible: std::cell::Cell<bool>,
@@ -78,6 +79,7 @@ impl Chrome {
             strip: view(Region::Strip),
             bar: view(Region::Bar),
             task_rail: view(Region::TaskRail),
+            attention: RefCell::new(None),
             bar_input: RefCell::new(None),
             task_input: RefCell::new(None),
             task_rail_visible: std::cell::Cell::new(false),
@@ -92,6 +94,7 @@ impl Chrome {
     /// Only these three views read the attention phase. Navigation shares the
     /// bar input, so discard it even if the bar has not painted yet.
     pub(super) fn invalidate_pulse(&self, cx: &mut App) {
+        self.attention.borrow_mut().take();
         self.bar_input.borrow_mut().take();
         for view in [&self.spine, &self.strip, &self.bar] {
             view.update(cx, |_, cx| cx.notify());
@@ -108,10 +111,22 @@ impl Chrome {
             self.invalidate_task_rail(cx);
         }
     }
+    pub(super) fn attention(
+        &self,
+        shell: &Shell,
+        cx: &App,
+    ) -> Rc<notifications::AttentionSnapshot> {
+        self.attention
+            .borrow_mut()
+            .get_or_insert_with(|| Rc::new(shell.attention_snapshot(cx)))
+            .clone()
+    }
     pub(super) fn bar_input(&self, shell: &Shell, cx: &App) -> Rc<workspace_bar::Input> {
         self.bar_input
             .borrow_mut()
-            .get_or_insert_with(|| Rc::new(shell.bar_input(cx)))
+            .get_or_insert_with(|| {
+                Rc::new(shell.bar_input_with_attention(cx, &self.attention(shell, cx)))
+            })
             .clone()
     }
     fn task_input(&self, shell: &Shell, cx: &App) -> Rc<task_panel::Inputs> {
@@ -121,6 +136,7 @@ impl Chrome {
             .clone()
     }
     pub(super) fn tick(&self, cx: &mut App) {
+        self.attention.borrow_mut().take();
         #[cfg(test)]
         crate::idle_redraw_tests::SPINE_CLOCK_TICKS
             .set(crate::idle_redraw_tests::SPINE_CLOCK_TICKS.get() + 1);
@@ -154,5 +170,188 @@ impl Chrome {
                 .h(px(layout::WORKSPACE_BAR_HEIGHT))
                 .flex_none(),
         )
+    }
+}
+
+/// Catalog-scoped identities and run settings, resolved alongside saved facts
+/// on the background executor. Render and run creation share these keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RepoSnapshot {
+    pub workspaces: HashMap<WorkspaceId, Vec<ResolvedRepo>>,
+    pub homes: HashMap<WorkspaceId, gitterm_core::workspace_config::RepoKey>,
+    pub env: HashMap<gitterm_core::workspace_config::RepoKey, HashMap<String, String>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedRepo {
+    pub key: gitterm_core::workspace_config::RepoKey,
+    pub name: String,
+    pub command: Option<String>,
+}
+impl RepoSnapshot {
+    pub(super) fn resolve(catalog: &workspace_config::IcedCatalog) -> Self {
+        use gitterm_core::{remote::config::WorkspaceLocationConfig, workspace_config::RepoKey};
+        let mut keys = HashMap::new();
+        let mut resolve = |dir: &str, location: Option<&WorkspaceLocationConfig>| {
+            let machine = match location {
+                Some(WorkspaceLocationConfig::RemoteAgent { remote_id, .. }) => {
+                    Some(remote_id.clone())
+                }
+                _ => None,
+            };
+            keys.entry((machine, dir.to_owned()))
+                .or_insert_with(|| {
+                    #[cfg(test)]
+                    crate::typing_redraw_tests::REPO_KEY_RESOLVES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    RepoKey::of_config(dir, location)
+                })
+                .clone()
+        };
+        let mut result = Self::default();
+        let mut repos = HashMap::new();
+        // Preserve catalog's first match when aliases have the same key.
+        for repo in &catalog.repos {
+            let key = resolve(&repo.dir, repo.location.as_ref());
+            repos.entry(key.clone()).or_insert(repo);
+            result.env.entry(key).or_insert_with(|| repo.env.clone());
+        }
+        for (index, saved) in catalog.workspaces.iter().enumerate() {
+            let workspace = WorkspaceId(index as u64 + 1);
+            if saved.is_legacy_remote() {
+                continue;
+            }
+            let home = resolve(saved.home_dir(), saved.location.as_ref());
+            result.homes.insert(workspace, home.clone());
+            let dirs = if saved.repos.is_empty() {
+                vec![saved.home_dir().to_owned()]
+            } else {
+                saved.repos.clone()
+            };
+            let rows = dirs
+                .iter()
+                .map(|dir| {
+                    let key = resolve(dir, saved.location.as_ref());
+                    let command = repos
+                        .get(&key)
+                        .map(|r| r.run_command.clone())
+                        .unwrap_or_else(|| {
+                            (key == home).then(|| saved.run_command.clone()).flatten()
+                        });
+                    ResolvedRepo {
+                        key,
+                        name: Path::new(dir)
+                            .file_name()
+                            .unwrap_or(Path::new(dir).as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                        command,
+                    }
+                })
+                .collect();
+            result.workspaces.insert(workspace, rows);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod repo_tests {
+    use super::*;
+    use gitterm_core::{
+        run::{self, BottomTerminalFact, RunTabAction, RunTabFact},
+        workspace_config::{RepoKey, WorkspacesFile},
+    };
+
+    #[test]
+    fn repo_snapshot_matches_legacy_keys_settings_and_run_actions() {
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let repo = root.path().join("repo");
+        let other = root.path().join("other");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let alias = root.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(&alias).unwrap();
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace":0,
+            "repos":[{"dir":repo,"run_command":"shared run","env":{"SOURCE":"repo"}}],
+            "workspaces":[
+                {"name":"Local fixture","abbrev":"L","dir":alias,"home":alias,"repos":[alias,other],"run_command":"home run","color":"blue","tabs":[]},
+                {"name":"Remote fixture","abbrev":"R","dir":"/remote","repos":["/remote"],"location":{"kind":"remote_agent","remote_id":"fixture-agent","workspace_id":"fixture-workspace","root":"/remote"},"color":"blue","tabs":[]},
+                {"name":"Legacy fixture","abbrev":"S","dir":"/legacy","remote_session":{"session_name":"fixture","label":"Fixture","host_name":"fixture.invalid","ssh_target":"fixture.invalid","identity_file":"","remote_dir":"/remote"},"color":"blue","tabs":[]}
+            ]
+        })).unwrap();
+        let catalog = workspace_config::IcedCatalog::from_document(root.path(), file);
+        let snapshot = RepoSnapshot::resolve(&catalog);
+        for (i, saved) in catalog.workspaces.iter().enumerate() {
+            let home = saved.own_home_repo();
+            let dirs = if saved.repos.is_empty() {
+                vec![saved.home_dir().to_owned()]
+            } else {
+                saved.repos.clone()
+            };
+            let old: Vec<_> = dirs
+                .iter()
+                .filter_map(|dir| {
+                    let key = saved.repo_key(dir)?;
+                    let command = catalog
+                        .repos
+                        .iter()
+                        .find(|r| r.key() == key)
+                        .or_else(|| (home.key() == key).then_some(&home))
+                        .and_then(|r| r.run_command.clone());
+                    Some((key, command))
+                })
+                .collect();
+            let new: Vec<_> = snapshot
+                .workspaces
+                .get(&WorkspaceId(i as u64 + 1))
+                .into_iter()
+                .flatten()
+                .map(|r| (r.key.clone(), r.command.clone()))
+                .collect();
+            assert_eq!(new, old);
+        }
+        let key = &snapshot.workspaces[&WorkspaceId(1)][0].key;
+        assert_eq!(key, &RepoKey::local(&alias));
+        assert_eq!(snapshot.env.get(key), catalog.repos.first().map(|r| &r.env));
+        let facts = |running| {
+            vec![BottomTerminalFact {
+                run: Some(RunTabFact {
+                    repo: key,
+                    command: "shared run",
+                    detected_url: None,
+                }),
+                alive: running,
+            }]
+        };
+        assert_eq!(
+            run::run_tab_action(facts(true), key, "shared run"),
+            RunTabAction::Focus(0)
+        );
+        assert_eq!(
+            run::run_tab_action(facts(false), key, "shared run"),
+            RunTabAction::Restart(0)
+        );
+        assert_eq!(
+            run::run_tab_action(facts(true), key, "changed command"),
+            RunTabAction::Restart(0)
+        );
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&other, &alias).unwrap();
+            assert_eq!(
+                snapshot.workspaces[&WorkspaceId(1)][0].key,
+                RepoKey::local(&repo)
+            );
+            let refreshed = RepoSnapshot::resolve(&catalog);
+            assert_eq!(
+                refreshed.workspaces[&WorkspaceId(1)][0].key,
+                RepoKey::local(&other)
+            );
+        }
     }
 }
