@@ -25,7 +25,7 @@ pub(crate) struct Snapshot {
     pub groups: HashMap<String, Vec<crate::work_sidebar::PullRequestGroup>>,
     pub found: HashMap<String, Vec<PrRef>>,
     pub index: Arc<Vec<gitterm_core::chats::ChatIndexEntry>>,
-    pub links: Vec<chat_facts::ChildLink>,
+    pub links: Arc<Vec<chat_facts::ChildLink>>,
     pub error: Option<String>,
     watch_dirty: bool,
     open_prs: HashSet<String>,
@@ -343,7 +343,15 @@ impl LivePrs {
             // Commit discovery with its published snapshot. If a later step
             // fails before publication, the next pass must rediscover too.
             *discovery_cache = None;
-            Some(self.discover(&mut snapshot, explicit_refresh)?)
+            match self.discover(&mut snapshot, explicit_refresh) {
+                Ok(discovered) => Some(discovered),
+                Err(error) => {
+                    if explicit_refresh {
+                        self.refresh_requested.store(true, Ordering::SeqCst);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -353,9 +361,11 @@ impl LivePrs {
             .expect("discovery initialized above");
         let branches = &discovery.branches;
         let branch_set: HashSet<_> = branches.iter().map(|(_, branch)| branch).collect();
-        snapshot
-            .branch_reads
-            .retain(|branch, _| branch_set.contains(branch));
+        if discovered.is_some() {
+            snapshot
+                .branch_reads
+                .retain(|branch, _| branch_set.contains(branch));
+        }
         for id in crate::lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
             if let Some(pr) = snapshot.watch.prs.get_mut(&id)
                 && !pr.done()
@@ -371,7 +381,9 @@ impl LivePrs {
             // Keep requests outside the published snapshot: a completion while
             // gh is running must survive publication of that older snapshot.
             let mut pending = crate::lock(&self.branches_pending, "Access pending PR branches")?;
-            pending.retain(|branch| branch_set.contains(branch));
+            if discovered.is_some() {
+                pending.retain(|branch| branch_set.contains(branch));
+            }
             if !self.branches_started.swap(true, Ordering::SeqCst) || explicit_refresh {
                 for (_, branch) in branches {
                     if !pending.contains(branch) {
@@ -553,7 +565,7 @@ impl LivePrs {
         );
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
-        snapshot.links = links;
+        snapshot.links = Arc::new(links);
         snapshot.index = Arc::new(index);
         let uid_to_chat = workspaces
             .iter()
@@ -739,6 +751,7 @@ impl LivePrs {
         let Ok(mut snapshot) = crate::lock(&self.snapshot, "Access PR snapshot") else {
             return;
         };
+        self.discovery_dirty.store(true, Ordering::SeqCst);
         if let Some((stamp, _)) = snapshot.branch_reads.get_mut(branch) {
             stamp.clear();
         }
@@ -932,7 +945,7 @@ impl LivePrs {
             serde_json::to_vec_pretty(&facts).map_err(|e| format!("Encode PR facts: {e}"))?;
         merge_plan::write_atomically(&path, &bytes)?;
         let mut snapshot = crate::lock(&self.snapshot, "Access PR snapshot")?;
-        let root = chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
+        let root = chat_facts::root_chat_of(&snapshot.index, chat, || (*snapshot.links).clone());
         let found = snapshot.found.entry(root).or_default();
         for pr in prs {
             if !found
@@ -1035,10 +1048,10 @@ impl LivePrs {
         links: &[chat_facts::ChildLink],
     ) -> serde_json::Value {
         let mut snapshot = self.snapshot();
-        snapshot.links = links.to_vec();
+        snapshot.links = Arc::new(links.to_vec());
         snapshot.index = Arc::new(self.current_tree(links));
         let root =
-            chat_facts::root_chat_of(&snapshot.index, conversation, || snapshot.links.clone());
+            chat_facts::root_chat_of(&snapshot.index, conversation, || (*snapshot.links).clone());
         let saved = chat_facts::load_root_prs(
             &chat_facts::facts_dir(&self.root),
             &snapshot.index,
@@ -2433,7 +2446,7 @@ impl LivePrs {
                 stamp.clear();
             }
         }
-        snapshot.links = links;
+        snapshot.links = Arc::new(links);
         snapshot.index = Arc::new(index);
         for id in crate::lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
             if let Some(pr) = snapshot.watch.prs.get_mut(&id)
@@ -2546,7 +2559,7 @@ impl LivePrs {
                 .filter_map(|t| t.chat_session_id.as_deref())
             {
                 let root =
-                    chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
+                    chat_facts::root_chat_of(&snapshot.index, chat, || (*snapshot.links).clone());
                 if !roots.iter().any(|(id, _)| *id == root) {
                     roots.push((root.clone(), root.chars().take(8).collect()));
                 }
@@ -2573,7 +2586,7 @@ impl LivePrs {
                     .iter()
                     .filter(|(origin, _)| {
                         chat_facts::root_chat_of(&snapshot.index, &origin.chat, || {
-                            snapshot.links.clone()
+                            (*snapshot.links).clone()
                         }) == root
                     })
                     .flat_map(|(origin, branch)| {
@@ -2742,6 +2755,130 @@ mod discovery_tests {
             Arc::new(move || Ok(Box::new(client.clone()))),
         );
         (root, live, polls)
+    }
+
+    fn add_task_delegation(root: &std::path::Path, chat: &str, branch: &str) {
+        use gitterm_core::tasks::*;
+        let now = chrono::Utc::now().to_rfc3339();
+        let task = TaskRecord::new_draft(
+            NewTaskRecord {
+                task_id: "fixture-task".into(),
+                title: "Fixture task".into(),
+                objective: "Fixture".into(),
+                workspace: WorkspaceIdentity {
+                    name: "Fixture".into(),
+                    location: WorkspaceLocationIdentity::Local {
+                        directory: root.to_path_buf(),
+                    },
+                },
+                repository: RepositoryIdentity {
+                    common_dir: root.join(".git"),
+                    remote_url: Some("https://github.com/example/fixture.git".into()),
+                },
+                issue: None,
+                base: GitBase {
+                    reference: "main".into(),
+                    commit: "fixture-sha".into(),
+                },
+                branch: branch.into(),
+                executor: ExecutorTarget::Local,
+                harness: None,
+                stopping_boundary: StoppingBoundary::ImplementUntilTestsPass,
+            },
+            now.clone(),
+        );
+        let delegation = Delegation::new_requested(
+            NewDelegation {
+                kind: DelegationKind::Implement,
+                parent: DelegationParent {
+                    session_uid: "fixture-tab".into(),
+                    chat_session_id: Some(chat.into()),
+                    workspace: "Fixture".into(),
+                    cwd: root.into(),
+                },
+                child: DelegationChild::TaskSession {
+                    task_id: "fixture-task".into(),
+                    task_session_id: None,
+                    conversation: None,
+                    preset_name: None,
+                    model: None,
+                    role: None,
+                },
+                brief: "Fixture".into(),
+                target: None,
+                previous: None,
+                options: Default::default(),
+            },
+            now,
+        );
+        let document = TaskStoreDocument {
+            tasks: vec![task],
+            delegations: vec![delegation],
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn requested_branch_survives_fast_pass_before_discovery() {
+        let (root, mut live, _) = fixture(2, 2);
+        live.refresh().unwrap(); // Cache discovery without the new task branch.
+        let branch = gitterm_core::work::pr_discovery::TaskBranch {
+            repo: "example/fixture".into(),
+            branch: "TRU-274-fixture".into(),
+        };
+        add_task_delegation(root.path(), "chat-0", &branch.branch);
+        #[derive(Clone)]
+        struct RequestOnFetch(LivePrs, gitterm_core::work::pr_discovery::TaskBranch);
+        impl Github for RequestOnFetch {
+            type Credential = String;
+            fn identity(&mut self, _: Option<&str>) -> Result<(String, String), String> {
+                Ok(("fixture-token".into(), "fixture-login".into()))
+            }
+            fn fetch(
+                &mut self,
+                _: &PrKey,
+                _: &PrSnapshot,
+                _: &BTreeMap<String, String>,
+                _: &String,
+            ) -> Result<Fetched, String> {
+                self.0.request_task_branch(&self.1);
+                Ok(Fetched {
+                    snapshot: Default::default(),
+                    etags: Default::default(),
+                })
+            }
+            fn run(&mut self, _: &RunPrAction, _: &str, _: &String) -> Result<String, String> {
+                panic!("read-only fixture")
+            }
+        }
+        let request_live = live.clone();
+        let request_branch = branch.clone();
+        live.client = Arc::new(move || {
+            Ok(Box::new(RequestOnFetch(
+                request_live.clone(),
+                request_branch.clone(),
+            )))
+        });
+        if let Ok(mut snapshot) = live.snapshot.lock() {
+            for watched in snapshot.watch.prs.values_mut() {
+                watched.checked_at = None;
+            }
+            snapshot.watch_dirty = true;
+        }
+        // The request arrives while poll_and_save is in flight, after this
+        // fast pass has already selected its discovery snapshot.
+        live.discovery_dirty.store(false, Ordering::SeqCst);
+        live.refresh().unwrap();
+        assert!(live.branches_pending.lock().unwrap().contains(&branch));
+
+        live.wake();
+        live.refresh().unwrap();
+        assert!(live.snapshot().branch_reads.contains_key(&branch));
     }
 
     #[test]
@@ -2934,6 +3071,52 @@ mod discovery_tests {
     }
 
     #[test]
+    fn refresh_retries_after_discovery_error() {
+        let (root, live, polls) = fixture(2, 2);
+        live.refresh().unwrap();
+        let branch = gitterm_core::work::pr_discovery::TaskBranch {
+            repo: "example/fixture".into(),
+            branch: "TRU-274-fixture".into(),
+        };
+        live.read_cache
+            .scope(|| {
+                let mut snapshot = live.snapshot.lock().unwrap();
+                for watched in snapshot.watch.prs.values_mut() {
+                    watched.checked_at = Some(chrono::Utc::now().to_rfc3339());
+                }
+                snapshot
+                    .branch_reads
+                    .insert(branch.clone(), ("read".into(), Vec::new()));
+                Ok::<_, String>(())
+            })
+            .unwrap();
+        let poll_count = polls.0.lock().unwrap().len();
+        live.refresh_requested.store(true, Ordering::SeqCst);
+        std::fs::write(root.path().join("tasks.json"), b"invalid tasks").unwrap();
+        assert!(live.refresh().is_err());
+        assert!(live.refresh_requested.load(Ordering::SeqCst));
+        assert!(
+            live.snapshot()
+                .watch
+                .prs
+                .values()
+                .all(|pr| pr.checked_at.is_some())
+        );
+
+        add_task_delegation(root.path(), "chat-0", &branch.branch);
+        live.refresh().unwrap();
+        assert!(!live.refresh_requested.load(Ordering::SeqCst));
+        assert!(live.snapshot().branch_reads.contains_key(&branch));
+        assert!(polls.0.lock().unwrap().len() > poll_count);
+        assert!(live.local_chat_index.lock().unwrap().counts().git_calls > 0);
+        assert!(
+            live.snapshot().watch.prs["example/fixture#1"]
+                .checked_at
+                .is_some()
+        );
+    }
+
+    #[test]
     fn split_discovery_snapshot_equals_pre_split_path() {
         let (root, live, _) = fixture(8, 8);
         let path = root.path().join("workspaces.json");
@@ -2947,13 +3130,35 @@ mod discovery_tests {
                 "chats":["chat-0", "chat-1"], "tabs":[]
             }));
         std::fs::write(path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        catalog["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name":"Coordinators", "dir":root.path(), "abbrev":"C", "color":"blue",
+                "chats":[], "tabs":[]
+            }));
+        std::fs::write(
+            root.path().join("workspaces.json"),
+            serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+        add_task_delegation(root.path(), "chat-0", "TRU-274-fixture");
         let plan = serde_json::from_value(serde_json::json!({"root_chat_id":"chat-0", "entries":[
             {"repo":"EXAMPLE/fixture", "number":1, "step":1},
             {"repo":"example/plan-only", "number":100, "step":2}
         ]}))
         .unwrap();
         merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+        live.branches_started.store(true, Ordering::SeqCst);
         live.refresh().unwrap();
+        let branch = gitterm_core::work::pr_discovery::TaskBranch {
+            repo: "example/fixture".into(),
+            branch: "TRU-274-fixture".into(),
+        };
+        live.request_task_branch(&branch);
+        live.discovery_dirty.store(false, Ordering::SeqCst);
+        live.refresh().unwrap(); // Branch lookup merges on a fast pass.
+        assert!(live.snapshot().branch_reads.contains_key(&branch));
         let expected = live.snapshot();
         live.read_cache
             .scope(|| live.legacy_refresh_cached())
