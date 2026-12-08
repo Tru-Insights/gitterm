@@ -1055,6 +1055,17 @@ fn event_frame(event: &SeqEvent, redelivered: bool) -> String {
 /// the redelivered standing events, any replay, and live events, until
 /// the chat exits, the phone goes, or the phone is revoked.
 async fn phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
+    let shutdown = state.shutdown.clone();
+    // Warp detaches upgrades from the HTTP executor. Guard the entire lifecycle,
+    // including hello, history/replay and pending sends, and drop without a notice.
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {},
+        _ = serve_phone_socket(state, socket, ip) => {},
+    }
+}
+
+async fn serve_phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
     let (mut sink, mut stream) = socket.split();
 
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, stream.next()).await {
@@ -1094,9 +1105,6 @@ async fn phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
         )
         .await;
     };
-    if state.shutdown.is_cancelled() {
-        return;
-    }
     let revoked = state.phones.revocation(&phone.id);
     let who = format!("{} ({})", phone.name, phone.id);
 
@@ -1271,7 +1279,6 @@ async fn relay(
     ping.tick().await;
     loop {
         tokio::select! {
-            _ = state.shutdown.cancelled() => return Ok(Ended::Exited),
             _ = revoked.cancelled() => return Ok(Ended::Revoked),
             _ = ping.tick() => {
                 if !state.host.chat_available(&attachment.chat) {
@@ -1298,7 +1305,6 @@ async fn relay(
                 let reply = tokio::select! {
                     biased;
                     _ = revoked.cancelled() => return Ok(Ended::Revoked),
-                    _ = state.shutdown.cancelled() => return Ok(Ended::Exited),
                     reply = act(phone, &attachment.chat, &message, state.host.as_ref()) => reply,
                 };
                 if let Some(reply) = reply { send_json(sink, reply).await.map_err(gone)?; }
@@ -2883,12 +2889,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_an_owned_host_closes_its_attached_sockets() {
+    async fn handoff_closes_sockets_still_waiting_for_hello() {
+        let fx = fixture();
+        let server =
+            spawn_owned(fx.state.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let mut client = warp::test::ws()
+            .path("/api/ws")
+            .handshake(routes(fx.state.clone()))
+            .await
+            .unwrap();
+        drop(server);
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("shutdown closes a socket before its hello timeout");
+        assert!(closed.is_err() || closed.is_ok_and(|message| message.is_close()));
+    }
+
+    #[tokio::test]
+    async fn handoff_during_history_sends_no_history_replay_or_live_frames() {
+        struct PausedHistoryHost {
+            chats: Arc<ClaudeChatRegistry>,
+            started: tokio::sync::Notify,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl super::super::PhoneHost for PausedHistoryHost {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                self.started.notify_one();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Ok(Some(vec![json!({"type":"user_prompt","text":"history"})]))
+            }
+            fn attach(&self, id: &str, after: Option<u64>) -> Option<ChatAttachment> {
+                let mut attachment = self.chats.attach(id, after)?;
+                attachment.opened.claude_session_id = Some("fixture-session".into());
+                Some(attachment)
+            }
+        }
+        let mut fx = fixture();
+        let (release, receiver) = std::sync::mpsc::channel();
+        let host = Arc::new(PausedHistoryHost {
+            chats: fx.chats.clone(),
+            started: tokio::sync::Notify::new(),
+            release: Mutex::new(receiver),
+        });
+        fx.state.host = host.clone();
+        fx.events
+            .send(HarnessEvent::TextDelta("replay".into()))
+            .unwrap();
+        fx._desktop.live.recv().await.unwrap();
+        let server =
+            spawn_owned(fx.state.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+        let mut client = warp::test::ws()
+            .path("/api/ws")
+            .handshake(routes(fx.state.clone()))
+            .await
+            .unwrap();
+        client
+            .send_text(json!({"type":"hello","token":token,"chat_id":fx.chat_id}).to_string())
+            .await;
+        assert_eq!(recv_json(&mut client).await["type"], "opened");
+        tokio::time::timeout(Duration::from_secs(5), host.started.notified())
+            .await
+            .unwrap();
+        drop(server);
+        fx.events
+            .send(HarnessEvent::TextDelta("live".into()))
+            .unwrap();
+        release.send(()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("shutdown closes a socket while history is loading");
+        assert!(closed.is_err() || closed.is_ok_and(|message| message.is_close()));
+    }
+
+    #[tokio::test]
+    async fn handoff_closes_live_sockets_without_sending_more_frames() {
         let fx = fixture();
         let server = spawn_owned(fx.state.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let mut client = open_socket(&fx, PhoneScope::View).await;
         drop(server);
-        assert_eq!(recv_json(&mut client).await["type"], "exited");
+        fx.events
+            .send(HarnessEvent::TextDelta("after shutdown".into()))
+            .unwrap();
         let closed = tokio::time::timeout(Duration::from_secs(5), client.recv())
             .await
             .unwrap();
