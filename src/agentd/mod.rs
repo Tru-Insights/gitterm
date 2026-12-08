@@ -14,6 +14,7 @@ pub mod mcp_proxy;
 pub mod worker_terminals;
 
 mod browser_host;
+mod keep_awake;
 mod pr_watch;
 pub mod task_host;
 

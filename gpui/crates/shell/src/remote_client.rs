@@ -134,6 +134,19 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
         Err("Remote running chats unavailable".into())
     }
+    fn chat_snapshot(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<
+        (
+            Vec<gitterm_core::remote::client::RunningClaudeChat>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        self.overview_running_chats(remote)
+            .map(|chats| (chats, vec![]))
+    }
     /// Iced's picker source: the remote's whole filesystem (root "/").
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing;
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String>;
@@ -394,6 +407,24 @@ impl RemoteClient for AgentClient {
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
         block_on(async { backend.list_claude_chats().await.map_err(|e| e.to_string()) })?
+    }
+    fn chat_snapshot(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<
+        (
+            Vec<gitterm_core::remote::client::RunningClaudeChat>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async {
+            backend
+                .claude_chat_snapshot()
+                .await
+                .map_err(|e| e.to_string())
+        })?
     }
     fn running_chats(&self, remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());

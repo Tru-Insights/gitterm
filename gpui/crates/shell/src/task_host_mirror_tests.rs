@@ -788,10 +788,10 @@ done
         owner.read_with(cx, |owner, _| owner.mirror_worker("child").is_some())
     });
     shell.update_in(vcx, |shell, window, cx| {
-        shell.roster_facts = Some(crate::data::RosterFacts {
+        shell.roster_facts = Some(std::sync::Arc::new(crate::data::RosterFacts {
             workers: vec![delegation.clone()],
             ..Default::default()
-        });
+        }));
         assert_eq!(shell.open_worker_tab("row", window, cx), None);
     });
     let read = |name: &str| std::fs::read_to_string(trace.path().join(name)).ok();
@@ -853,10 +853,10 @@ done
     });
     shell.update_in(vcx, |shell, window, cx| {
         // Refresh the synthetic roster after the shell's background refresh.
-        shell.roster_facts = Some(crate::data::RosterFacts {
+        shell.roster_facts = Some(std::sync::Arc::new(crate::data::RosterFacts {
             workers: vec![delegation.clone()],
             ..Default::default()
-        });
+        }));
         // Selecting the same row must not start another bridge.
         assert_eq!(shell.open_worker_tab("row", window, cx), None);
         shell.close_target(&target, window, cx);

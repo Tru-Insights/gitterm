@@ -267,6 +267,7 @@ fn tru150_startup_history_and_selection_keep_one_receiver(cx: &mut TestAppContex
     let stream = call(&f, cx);
     assert_eq!(f.fake.local_opens.lock().unwrap().len(), 2);
     assert!(matches!(stream.open, ClaudeChatOpen::Chat { .. }));
+    opened(&stream, 0, false);
     pane.update(cx, |p, cx| p.close(cx));
     drop(stream);
     f.shutdown.drain().unwrap();

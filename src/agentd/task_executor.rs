@@ -101,10 +101,6 @@ impl Default for Runs {
     }
 }
 impl Runs {
-    pub fn is_running(&self) -> bool {
-        !self.jobs.is_empty()
-    }
-
     async fn drive(
         &mut self,
         exec: &mut AgentExecutor,

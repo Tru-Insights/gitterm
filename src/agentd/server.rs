@@ -111,43 +111,28 @@ impl GitTermAgentService {
 
     #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        use gitterm_core::remote::config::WorkspaceLocationConfig;
         let root = match &self.workspace_config_root {
             Some(root) => root.as_path(),
             None => gitterm_core::config_paths::desktop_config_dir()
                 .map_err(|e| Status::internal(format!("resolve workspace config root: {e}")))?,
         };
-        let path = root.join("workspaces.json");
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Status::internal(format!("read {}: {e}", path.display()))),
-        };
-        let file: gitterm_core::workspace_config::WorkspacesFile<String> =
-            serde_json::from_slice(&bytes)
-                .map_err(|e| Status::internal(format!("parse {}: {e}", path.display())))?;
-        Ok(file
-            .workspaces
-            .into_iter()
-            .filter(|workspace| {
-                workspace.remote_session.is_none()
-                    && matches!(
-                        workspace.location,
-                        None | Some(WorkspaceLocationConfig::Local { .. })
-                    )
-            })
-            .map(|workspace| super::protocol::v6::AgentWorkspace {
-                agent_enabled: workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                name: workspace.name,
-                dir: workspace.dir,
-                repos: workspace.repos,
-                color: workspace.color,
-            })
-            .collect())
+        Ok(
+            gitterm_core::remote::phone::agent_host::local_workspaces(root)
+                .map_err(Status::internal)?
+                .into_iter()
+                .map(|workspace| super::protocol::v6::AgentWorkspace {
+                    agent_enabled: workspace
+                        .extra
+                        .get("run_chats_in_agent")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                    name: workspace.name,
+                    dir: workspace.dir,
+                    repos: workspace.repos,
+                    color: workspace.color,
+                })
+                .collect(),
+        )
     }
 
     #[allow(clippy::result_large_err)]
@@ -457,6 +442,10 @@ impl GitTermAgent for GitTermAgentService {
             capabilities,
             home_dir,
             owns_tasks,
+            task_activity: match &self.tasks {
+                Some(tasks) if owns_tasks => tasks.task_activity().await,
+                _ => 0,
+            },
         }))
     }
 
@@ -957,8 +946,21 @@ impl GitTermAgent for GitTermAgentService {
             .list()
             .into_iter()
             .map(proto_claude_chat)
+            .collect::<Vec<_>>();
+        let closed_session_uids = self
+            .local
+            .as_ref()
+            .map(|(host, _)| host.closed_session_uids())
+            .unwrap_or_default();
+        // Shutdown may still be reaping the process after registry removal.
+        let chats = chats
+            .into_iter()
+            .filter(|chat: &ClaudeChatInfo| !closed_session_uids.contains(&chat.session_uid))
             .collect();
-        Ok(Response::new(ListClaudeChatsResponse { chats }))
+        Ok(Response::new(ListClaudeChatsResponse {
+            chats,
+            closed_session_uids,
+        }))
     }
 
     async fn create_phone_pairing(
@@ -1590,6 +1592,11 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         }
     });
     let tasks = service.tasks.clone();
+    let awake_chats = service.claude_chats.clone();
+    let phone_serving = service.phone.is_some();
+    let awake_tasks = tasks.clone();
+    let keep_awake = super::keep_awake::maintain(awake_chats, awake_tasks, phone_serving);
+    tokio::pin!(keep_awake);
     let remote = serve_address(
         service.clone(),
         expected_token.clone(),
@@ -1607,13 +1614,10 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             tokio::select! { result = remote => result, result = local => result }
         }
     };
-    let served = if tasks.is_some() {
-        tokio::select! {
-            result = serving => result.map_err(|e| e.to_string()),
-            result = task_shutdown_signal() => result,
-        }
-    } else {
-        serving.await.map_err(|e| e.to_string())
+    let served = tokio::select! {
+        result = serving => result.map_err(|e| e.to_string()),
+        result = task_shutdown_signal() => result,
+        () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
     if let Some(tasks) = tasks {
@@ -1676,9 +1680,13 @@ fn start_phone_server(
     let state = PhoneState::new(
         agent_name.to_string(),
         phones.clone(),
-        Arc::new(super::phone_http::AgentPhoneHost(
-            claude_chats.clone(),
+        Arc::new(super::phone_http::AgentPhoneHost::new(
+            (**claude_chats).clone(),
             recordings,
+            gitterm_core::config_paths::desktop_config_dir()
+                .map_err(|e| format!("resolve workspace config root: {e}"))?
+                .to_path_buf(),
+            dirs::home_dir().ok_or("resolve transcript home directory")?,
         )),
     )?;
     let sender = config

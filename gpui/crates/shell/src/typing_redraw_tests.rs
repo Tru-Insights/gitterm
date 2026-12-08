@@ -104,11 +104,11 @@ fn cached_spine_updates_task_attention_and_ages_on_iced_tick(cx: &mut TestAppCon
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_059),
     ));
     shell.update(cx, |shell, cx| {
-        shell.roster_facts = Some(data::RosterFacts {
+        shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts {
             workspace_tasks: [(1, [task.task_id.clone()].into())].into(),
             tasks: vec![task],
             ..Default::default()
-        });
+        }));
         cx.notify();
     });
     h2_tests::draw(cx);
@@ -118,7 +118,7 @@ fn cached_spine_updates_task_attention_and_ages_on_iced_tick(cx: &mut TestAppCon
         assert_eq!(spine::age(rows[0].waiting), "now");
     });
     shell.update(cx, |shell, cx| {
-        shell.roster_facts.as_mut().unwrap().tasks[0]
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap()).tasks[0]
             .attention
             .reason = Some(gitterm_core::tasks::TaskAttentionReason::ExecutionFailed);
         cx.notify();
@@ -177,4 +177,45 @@ fn native_chat_attention_invalidates_cached_spine(cx: &mut TestAppContext) {
                     == gitterm_core::attention::AttentionReason::AgentFailed.label())
         )
     });
+}
+
+#[gpui::test]
+fn hidden_task_rail_invalidations_wait_until_visible(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
+    workspace_navigation::settle_slide(cx, 0);
+    shell.update(cx, |shell, cx| {
+        shell.update_regions(
+            |regions| {
+                regions.sidebar_mode = SidebarMode::Tasks;
+                regions.sidebar_collapsed = false;
+            },
+            cx,
+        );
+    });
+    h2_tests::draw(cx);
+    assert!(TASK_INPUTS.get() > 0, "prime the visible rail input");
+    shell.update(cx, |shell, cx| {
+        shell.update_regions(|regions| regions.sidebar_mode = SidebarMode::Work, cx);
+    });
+    h2_tests::draw(cx);
+    TASK_INPUTS.set(0);
+    idle_redraw_tests::SHELL_RENDERS.set(0);
+    shell.update(cx, |shell, cx| shell.chrome.invalidate_task_rail(cx));
+    cx.run_until_parked();
+    assert_eq!(TASK_INPUTS.get(), 0);
+    assert_eq!(
+        idle_redraw_tests::SHELL_RENDERS.get(),
+        0,
+        "hidden rail does not demand a frame"
+    );
+    shell.update(cx, |shell, cx| {
+        shell.update_regions(|regions| regions.sidebar_mode = SidebarMode::Tasks, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        TASK_INPUTS.get(),
+        1,
+        "showing consumes the invalidated input once"
+    );
 }

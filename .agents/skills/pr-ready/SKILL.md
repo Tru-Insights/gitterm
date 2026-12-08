@@ -2,7 +2,7 @@
 name: pr-ready
 description: "Check that the current branch is ready for review against v6."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:ad8306f6e6b50cbac13d7d0fb80d810063fab27f09203fe7bf9189bcb11c4ca1 -->
+<!-- agent-kit:managed v0.2.2 sha256:ad8306f6e6b50cbac13d7d0fb80d810063fab27f09203fe7bf9189bcb11c4ca1 -->
 # PR ready
 
 Run before opening a pull request for review or marking one ready.

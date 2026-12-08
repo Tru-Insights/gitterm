@@ -139,6 +139,7 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
         .unwrap()
         .into_inner();
     assert!(handshake.owns_tasks);
+    assert_eq!(handshake.task_activity, 0);
     assert!(handshake.capabilities.contains(&"task_host".into()));
     assert_eq!(
         service
@@ -210,6 +211,7 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
         .unwrap()
         .into_inner();
     assert!(!handshake.owns_tasks);
+    assert_eq!(handshake.task_activity, 0);
     assert!(!handshake.capabilities.contains(&"task_host".into()));
 }
 

@@ -4,12 +4,21 @@ use gpui::App;
 /// Read-only roster facts from the resolved Iced catalog, never the preview's
 /// own config directory. Keep tasks outside the chat's home workspace too:
 /// workers can run in another repository or worktree.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct RosterFacts {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
     pub workspace_tasks: std::collections::HashMap<u64, std::collections::HashSet<String>>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
+}
+impl PartialEq for RosterFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.tasks == other.tasks
+            && self.workspace_tasks == other.workspace_tasks
+            && self.workers == other.workers
+            && serde_json::to_value(&self.tabs).expect("serialize roster tabs")
+                == serde_json::to_value(&other.tabs).expect("serialize roster tabs")
+    }
 }
 impl RosterFacts {
     #[cfg(test)]
@@ -228,6 +237,9 @@ pub trait ShellData {
         None
     }
     fn status(&self, workspace: WorkspaceId, cx: &App) -> GitStatus;
+    fn repository(&self, workspace: WorkspaceId, cx: &App) -> String {
+        self.status(workspace, cx).repository
+    }
     fn files(&self, workspace: WorkspaceId, cx: &App) -> Vec<FileNode>;
     /// Folder new terminals start in; `None` means the user's home folder.
     fn terminal_cwd(&self, _workspace: WorkspaceId, _cx: &App) -> Option<std::path::PathBuf> {
@@ -457,6 +469,9 @@ impl ShellData for LocalData {
     fn status(&self, workspace: WorkspaceId, cx: &App) -> GitStatus {
         self.0.read(cx).model.status_view(workspace)
     }
+    fn repository(&self, workspace: WorkspaceId, cx: &App) -> String {
+        self.0.read(cx).model.repository(workspace).to_owned()
+    }
     fn files(&self, _: WorkspaceId, _: &App) -> Vec<FileNode> {
         vec![]
     }
@@ -544,7 +559,6 @@ pub(crate) fn iced_active_tab(saved: &gitterm_core::workspace_config::WorkspaceC
 pub(crate) struct IcedWorkData {
     pub facts: crate::work_sidebar::WorkspaceFacts,
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
-    pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub running_task_ids: std::collections::HashSet<String>,
     pub repo_recency: Vec<(std::path::PathBuf, std::time::SystemTime)>,
     pub pull_requests: Vec<crate::work_sidebar::PullRequestGroup>,
@@ -683,7 +697,6 @@ impl IcedWorkData {
                 selected_checkout: None,
             },
             tasks: vec![],
-            workers: vec![],
             running_task_ids: HashSet::new(),
             repo_recency: Vec::<(PathBuf, SystemTime)>::new(),
             pull_requests: vec![],
@@ -853,24 +866,6 @@ impl IcedWorkData {
                 .cmp(&crate::tasks::sort_bucket(b))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
-        let workers = store
-            .delegations()
-            .iter()
-            .rev()
-            .filter(|d| {
-                d.dismissed_at.is_none()
-                    && (saved
-                        .tabs
-                        .iter()
-                        .any(|t| t.session_uid.as_deref() == Some(&d.parent.session_uid))
-                        || d.parent
-                            .chat_session_id
-                            .as_ref()
-                            .is_some_and(|id| saved.chats.contains(id))
-                        || (local && equal(&d.parent.cwd, Path::new(&saved.dir))))
-            })
-            .cloned()
-            .collect();
         let mut errors = vec![];
         let mut entries = if local {
             home.map(|home| {
@@ -1196,7 +1191,6 @@ impl IcedWorkData {
         let mut data = Self {
             facts,
             tasks,
-            workers,
             running_task_ids: store
                 .tasks()
                 .iter()
@@ -1261,15 +1255,15 @@ impl IcedWorkData {
             data.branches = result.branches;
             data.errors.extend(result.errors);
         }
+        if !measure_branches {
+            data.retain_repos(previous);
+        }
         eprintln!(
             "[work-sidebar] finished {} (workspace {id}): {} branches in {:?}",
             config.display(),
             data.branches.len(),
             started.elapsed()
         );
-        if !measure_branches {
-            data.retain_repos(previous);
-        }
         Ok(data)
     }
 
@@ -1283,6 +1277,7 @@ impl IcedWorkData {
             self.facts.running_by_repo = previous.facts.running_by_repo.clone();
             self.summary.repos = previous.summary.repos.clone();
             self.branches = previous.branches.clone();
+            self.pull_requests = previous.pull_requests.clone();
         }
     }
 
@@ -1436,6 +1431,40 @@ impl WorkGit {
     }
 }
 
+// One owner for all local GPUI readers. Lock only on blocking workers; facts
+// and links remain caller projections and are refreshed even on metadata hits.
+pub(crate) type LocalChatIndexOwner =
+    std::sync::Arc<std::sync::Mutex<gitterm_core::find::index::LocalIndex>>;
+static LOCAL_CHAT_INDEX: std::sync::LazyLock<LocalChatIndexOwner> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
+
+pub(crate) fn local_chat_index_owner() -> LocalChatIndexOwner {
+    LOCAL_CHAT_INDEX.clone()
+}
+
+pub(crate) fn read_local_chat_index(
+    home: &std::path::Path,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    read_local_chat_index_with(&LOCAL_CHAT_INDEX, home)
+}
+
+pub(crate) fn read_local_chat_index_with(
+    owner: &LocalChatIndexOwner,
+    home: &std::path::Path,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    owner
+        .lock()
+        .expect("Local chat index lock poisoned")
+        .refresh(home)
+}
+
+pub(crate) fn clear_local_chat_repo_roots(owner: &LocalChatIndexOwner) {
+    owner
+        .lock()
+        .expect("Local chat index lock poisoned")
+        .clear_repo_roots();
+}
+
 /// Each Live local-index load catches PR creates missed while a chat had no
 /// native writer. Preview keeps using the read-only index adapter.
 pub(crate) fn read_live_chat_index(
@@ -1443,7 +1472,7 @@ pub(crate) fn read_live_chat_index(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
     home: &std::path::Path,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    let mut entries = gitterm_core::find::build_local_index(home);
+    let mut entries = read_local_chat_index(home);
     catch_up_workspace_index(config, workspaces, home, &mut entries);
     entries
 }
@@ -1700,8 +1729,7 @@ mod work_index_tests {
             |data| {
                 data.apply(&mut state);
                 assert!(state.pane(1).unwrap().summary.coordinators.is_empty());
-                assert_eq!(data.pull_requests.len(), 1);
-                assert_eq!(data.pull_requests[0].root, "never-indexed-chat");
+                assert_eq!(data.pull_requests, first.pull_requests);
             },
         )
         .unwrap();

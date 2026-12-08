@@ -403,6 +403,8 @@ pub enum HarnessCommand {
     /// when a running chat moves to another workspace.
     SetWorkspaceContext(Option<String>),
     Shutdown,
+    /// Explicit tab close; the agent records and broadcasts tab removal.
+    CloseTab,
 }
 
 /// How the chat view shows a GitTerm-sent prompt: its first line as the
@@ -787,6 +789,7 @@ mod tests {
             HarnessCommand::SetEffort(None),
             HarnessCommand::SetEffort(Some("high".into())),
             HarnessCommand::Shutdown,
+            HarnessCommand::CloseTab,
         ];
         for command in commands {
             let json = serde_json::to_string(&command).unwrap();

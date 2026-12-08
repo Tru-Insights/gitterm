@@ -58,6 +58,81 @@ fn emit(shell: &Entity<Shell>, outcome: bottom_panel::Outcome, cx: &mut VisualTe
 }
 
 #[gpui::test]
+fn run_url_poll_notify_discovers_terminal_output(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    emit(
+        &shell,
+        bottom_panel::Outcome::AddTerminal { repo: None },
+        cx,
+    );
+    let backend = gitterm_terminal::Backend::new(gitterm_terminal::BackendSettings {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "read -r ready; printf 'http://localhost:4567\\n'; read -r done".into(),
+        ],
+        working_directory: Some(root.path().into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let terminal =
+        cx.new(|cx| gitterm_terminal::TerminalView::new(backend, Default::default(), cx));
+    let id = shell.update(cx, |shell, cx| {
+        let state = shell.active(cx);
+        let id = bottom_pane_ids(state, cx)[0].clone();
+        state.panes[&id].update(cx, |pane, _| {
+            // No terminal-to-Shell output observer: exercise the poll's bare notify.
+            pane.content = pane::PaneContent::Terminal(terminal.clone());
+        });
+        shell.run_tabs.insert(
+            id.clone(),
+            bottom_panel::RunTab {
+                repo: gitterm_core::workspace_config::RepoKey::Local(root.path().join("work")),
+                command: "fixture server".into(),
+                detected_url: None,
+                next_url_scan: Instant::now() + std::time::Duration::from_secs(60),
+            },
+        );
+        cx.notify();
+        id
+    });
+    workspace_navigation::settle_slide(cx, 0);
+    assert!(terminal.read_with(cx, |view, _| view.write_input_bytes(b"ready\n")));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !terminal.read_with(cx, |view, _| {
+        view.backend()
+            .get_all_text()
+            .is_some_and(|text| text.contains("http://localhost:4567"))
+    }) {
+        assert!(Instant::now() < deadline, "fixture terminal output");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    shell.update(cx, |shell, _| {
+        assert!(shell.run_tabs[&id].detected_url.is_none());
+        shell.run_tabs.get_mut(&id).unwrap().next_url_scan = Instant::now();
+    });
+    // run_url_poll only calls notify; it does not mark any tracked inputs dirty.
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let detected = shell.read_with(cx, |shell, cx| {
+        (
+            shell.run_tabs[&id].detected_url.clone(),
+            shell.bottom.read(cx).input.repos[0].url.clone(),
+        )
+    });
+    terminal.update(cx, |terminal, _| terminal.backend_mut().cancel());
+    assert_eq!(
+        detected,
+        (
+            Some("http://localhost:4567".into()),
+            Some("http://localhost:4567".into())
+        )
+    );
+}
+
+#[gpui::test]
 fn explicit_bottom_toggle_add_select_last_close_and_restore(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = fixture(cx);

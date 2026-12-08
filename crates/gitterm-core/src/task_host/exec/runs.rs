@@ -609,6 +609,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         crate::workers::validate_codex_trust_home(&home, &readable, |_| None)?;
         Ok(env)
     }
+    /// Includes admitted runs until their runtime completion has been joined.
+    pub fn active_run_count(&self) -> usize {
+        self.effects.runs.len()
+    }
+
     fn running_runs(&self) -> HashSet<String> {
         self.effects.runs.keys().cloned().collect()
     }

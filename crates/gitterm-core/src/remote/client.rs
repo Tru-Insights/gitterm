@@ -328,6 +328,16 @@ impl RemoteAgentBackend {
     }
 
     pub async fn handshake(&self) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        self.handshake_with_task_activity()
+            .await
+            .map(|(handshake, _)| handshake)
+    }
+
+    /// Service-maintenance health includes task activity without changing the
+    /// connection-authority DTO used by chat and workspace consumers.
+    pub async fn handshake_with_task_activity(
+        &self,
+    ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let mut client = GitTermAgentClient::new(channel);
@@ -357,16 +367,19 @@ impl RemoteAgentBackend {
             })?
             .into_inner();
 
-        Ok(RemoteAgentHandshake {
-            remote_id: self.config.remote_id.clone(),
-            endpoint: self.config.endpoint.clone(),
-            agent_name: response.agent_name,
-            agent_version: response.agent_version,
-            protocol_version: response.protocol_version,
-            capabilities: response.capabilities,
-            home_dir: response.home_dir,
-            owns_tasks: response.owns_tasks,
-        })
+        Ok((
+            RemoteAgentHandshake {
+                remote_id: self.config.remote_id.clone(),
+                endpoint: self.config.endpoint.clone(),
+                agent_name: response.agent_name,
+                agent_version: response.agent_version,
+                protocol_version: response.protocol_version,
+                capabilities: response.capabilities,
+                home_dir: response.home_dir,
+                owns_tasks: response.owns_tasks,
+            },
+            response.task_activity,
+        ))
     }
 
     pub async fn list_dir(
@@ -970,6 +983,12 @@ impl RemoteAgentBackend {
     pub async fn list_claude_chats(
         &self,
     ) -> Result<Vec<RunningClaudeChat>, RemoteAgentClientError> {
+        self.claude_chat_snapshot().await.map(|(chats, _)| chats)
+    }
+
+    pub async fn claude_chat_snapshot(
+        &self,
+    ) -> Result<(Vec<RunningClaudeChat>, Vec<String>), RemoteAgentClientError> {
         let mut request = Request::new(ListClaudeChatsRequest {});
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
@@ -978,7 +997,7 @@ impl RemoteAgentBackend {
             .await
             .map_err(|err| rpc_failed("list_claude_chats", err))?
             .into_inner();
-        response
+        let chats = response
             .chats
             .into_iter()
             .map(|chat| {
@@ -1005,7 +1024,8 @@ impl RemoteAgentBackend {
                     session_uid: chat.session_uid,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((chats, response.closed_session_uids))
     }
 
     /// A Claude session's timeline from its transcript on the agent's

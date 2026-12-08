@@ -34,6 +34,71 @@ fn request(id: &str, question: bool) -> AgentEvent {
         },
     })
 }
+
+#[test]
+fn later_records_only_mutate_the_last_serialized_conversation_event() {
+    let mut state = State::default();
+    let records = [
+        (AgentEvent::user_prompt("first"), Some(100)),
+        (
+            AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }),
+            Some(110),
+        ),
+        (
+            AgentEvent::Harness(HarnessEvent::TextDelta("one".into())),
+            None,
+        ),
+        (
+            AgentEvent::Harness(HarnessEvent::TextDelta(" two".into())),
+            None,
+        ),
+        (
+            AgentEvent::Harness(HarnessEvent::SubagentEvent {
+                parent_tool_use_id: "worker".into(),
+                event: Box::new(HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                }),
+            }),
+            Some(140),
+        ),
+        (AgentEvent::Other(json!({"kind":"mixed_marker"})), None),
+        (
+            AgentEvent::Other(json!({"type":"user_prompt", "text":"queued", "queued":true})),
+            Some(150),
+        ),
+    ];
+    let mut previous = Vec::<Vec<u8>>::new();
+    for (event, now_ms) in records {
+        state.reduce(Intent::Record { event, now_ms });
+        let serialized: Vec<_> = state
+            .conversation
+            .iter()
+            .map(|event| {
+                serde_json::to_vec(
+                    &event
+                        .webview_payload()
+                        .unwrap_or_else(|| json!({"debug": format!("{event:?}")})),
+                )
+                .unwrap()
+            })
+            .collect();
+        for (index, bytes) in previous
+            .iter()
+            .take(previous.len().saturating_sub(1))
+            .enumerate()
+        {
+            assert_eq!(
+                serialized[index], *bytes,
+                "record changed prior event {index}"
+            );
+        }
+        previous = serialized;
+    }
+}
 fn load(state: &mut State) -> HistoryTicket {
     assert!(
         matches!(state.reduce(Intent::BeginHistory(config())), Effect::LoadHistory(id) if id == "synthetic-session")

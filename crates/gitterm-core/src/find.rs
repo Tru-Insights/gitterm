@@ -265,7 +265,7 @@ pub fn filter_chat_entries<'a>(
 pub use index::{build_local_index, codex_subagent_conversations_under, resolve_repo_root};
 
 #[cfg(feature = "runtime")]
-mod index {
+pub mod index {
     use super::*;
     use crate::plan_limits::jsonl_files_under;
     use std::collections::{HashMap, HashSet};
@@ -771,47 +771,318 @@ mod index {
         subagents
     }
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct RefreshCounts {
+        pub transcripts_parsed: usize,
+        pub git_calls: usize,
+    }
+
+    struct Transcript {
+        stamp: crate::file_read_cache::Stamp,
+        entry: Option<ChatIndexEntry>,
+    }
+    struct Cwd {
+        exists: bool,
+        resolved: Option<(PathBuf, bool)>,
+        checked: std::time::Instant,
+    }
+
+    /// Incremental transcript metadata, without facts or frontend-owned tree links.
+    /// Use on a blocking worker. Each refresh walks/stats the source paths, parses
+    /// only changed files, checks each unique cwd once, and sorts in walker order.
+    #[derive(Default)]
+    pub struct LocalIndex {
+        home: Option<PathBuf>,
+        paths: HashMap<PathBuf, Transcript>,
+        cwds: HashMap<PathBuf, Cwd>,
+        counts: RefreshCounts,
+    }
+    impl LocalIndex {
+        /// Clear transcript metadata and repository resolutions.
+        pub fn clear(&mut self) {
+            *self = Self::default();
+        }
+        /// Explicit Refresh re-resolves cwd repository roots without reparsing transcripts.
+        pub fn clear_repo_roots(&mut self) {
+            self.cwds.clear();
+        }
+        pub fn counts(&self) -> RefreshCounts {
+            self.counts
+        }
+        pub fn refresh(&mut self, home: &Path) -> Vec<ChatIndexEntry> {
+            if self.home.as_deref() != Some(home) {
+                self.clear();
+                self.home = Some(home.to_owned());
+            }
+            self.counts = RefreshCounts::default();
+            let mut entries = Vec::new();
+            let mut seen = HashSet::new();
+            for (dir, depth, backend) in [
+                (home.join(".claude/projects"), 1, ChatBackend::Claude),
+                (home.join(".codex/sessions"), 3, ChatBackend::Codex),
+                (home.join(".pi/agent/sessions"), 1, ChatBackend::Pi),
+            ] {
+                for path in jsonl_files_under(&dir, depth) {
+                    seen.insert(path.clone());
+                    let before = crate::file_read_cache::stamp(&path).ok().flatten();
+                    let hit = before.as_ref().is_some_and(|stamp| {
+                        self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
+                    });
+                    let entry = if hit {
+                        self.paths[&path].entry.clone()
+                    } else {
+                        self.paths.remove(&path);
+                        self.counts.transcripts_parsed += 1;
+                        let entry = match backend {
+                            ChatBackend::Claude => index_transcript(&path, backend),
+                            ChatBackend::Codex => index_codex_transcript(&path),
+                            ChatBackend::Pi => index_pi_transcript(&path),
+                        };
+                        // A concurrent append/replacement or stat error must retry next pass.
+                        if let Some(stamp) = before {
+                            if crate::file_read_cache::stamp(&path).ok().flatten().as_ref()
+                                == Some(&stamp)
+                            {
+                                self.paths.insert(
+                                    path.clone(),
+                                    Transcript {
+                                        stamp,
+                                        entry: entry.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        entry
+                    };
+                    if let Some(entry) = entry {
+                        entries.push(entry);
+                    }
+                }
+            }
+            self.paths.retain(|path, _| seen.contains(path));
+            let now = std::time::Instant::now();
+            let mut seen_cwds = HashSet::new();
+            for entry in &mut entries {
+                if seen_cwds.insert(entry.cwd.clone()) {
+                    let exists = entry.cwd.exists();
+                    let stale = self.cwds.get(&entry.cwd).is_none_or(|old| {
+                        old.exists != exists
+                            || (exists
+                                && old.resolved.is_none()
+                                && now.duration_since(old.checked)
+                                    >= std::time::Duration::from_secs(30))
+                    });
+                    if stale {
+                        let resolved = if exists {
+                            self.counts.git_calls += 1;
+                            resolve_repo_root(&entry.cwd)
+                        } else {
+                            None
+                        };
+                        self.cwds.insert(
+                            entry.cwd.clone(),
+                            Cwd {
+                                exists,
+                                resolved,
+                                checked: now,
+                            },
+                        );
+                    }
+                }
+                let cwd = &self.cwds[&entry.cwd];
+                entry.dead_cwd = !cwd.exists;
+                entry.repo_root = cwd.resolved.as_ref().map(|(root, _)| root.clone());
+                entry.is_worktree = cwd.resolved.as_ref().is_some_and(|(_, worktree)| *worktree);
+            }
+            self.cwds.retain(|cwd, _| seen_cwds.contains(cwd));
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
+            entries
+        }
+    }
+
     /// Build the local index under the supplied harness home, without ambient discovery.
     pub fn build_local_index(home: &Path) -> Vec<ChatIndexEntry> {
-        let mut entries = Vec::new();
-        for path in jsonl_files_under(&home.join(".claude").join("projects"), 1) {
-            if let Some(entry) = index_transcript(&path, ChatBackend::Claude) {
-                entries.push(entry);
-            }
-        }
-        for path in jsonl_files_under(&home.join(".codex").join("sessions"), 3) {
-            if let Some(entry) = index_codex_transcript(&path) {
-                entries.push(entry);
-            }
-        }
-        for path in jsonl_files_under(&home.join(".pi").join("agent").join("sessions"), 1) {
-            if let Some(entry) = index_pi_transcript(&path) {
-                entries.push(entry);
-            }
-        }
-
-        // One git resolution per unique live cwd, shared across entries.
-        let mut roots: HashMap<PathBuf, Option<(PathBuf, bool)>> = HashMap::new();
-        for entry in &mut entries {
-            if entry.dead_cwd {
-                continue;
-            }
-            let resolved = roots
-                .entry(entry.cwd.clone())
-                .or_insert_with(|| resolve_repo_root(&entry.cwd));
-            if let Some((root, is_worktree)) = resolved {
-                entry.repo_root = Some(root.clone());
-                entry.is_worktree = *is_worktree;
-            }
-        }
-
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
-        entries
+        LocalIndex::default().refresh(home)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn write_chat(path: &Path, cwd: &Path, title: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, user_line(cwd.to_str().unwrap(), "main", title)).unwrap();
+        }
+        fn git_init(cwd: &Path) {
+            std::fs::create_dir_all(cwd).unwrap();
+            assert!(crate::git_status::git_command()
+                .args(["init", "--quiet"])
+                .current_dir(cwd)
+                .status()
+                .unwrap()
+                .success());
+        }
+        fn assert_fresh(
+            index: &mut LocalIndex,
+            home: &Path,
+            parses: usize,
+            git: usize,
+        ) -> Vec<ChatIndexEntry> {
+            let result = index.refresh(home);
+            assert_eq!(
+                index.counts(),
+                RefreshCounts {
+                    transcripts_parsed: parses,
+                    git_calls: git
+                }
+            );
+            assert_eq!(result, build_local_index(home));
+            result
+        }
+
+        #[test]
+        fn incremental_index_mutations_match_fresh_build() {
+            use std::io::Write;
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let cwd = temp.path().join("repo");
+            git_init(&cwd);
+            let first = home.join(".claude/projects/example/first.jsonl");
+            let second = first.with_file_name("second.jsonl");
+            let empty = first.with_file_name("empty.jsonl");
+            write_chat(&first, &cwd, "First");
+            write_chat(&second, &cwd, "Second");
+            std::fs::write(&empty, "").unwrap();
+            let headless = home.join(".codex/sessions/2026/01/02/headless.jsonl");
+            std::fs::create_dir_all(headless.parent().unwrap()).unwrap();
+            std::fs::write(
+                &headless,
+                format!(
+                    "{}\n{}",
+                    codex_meta_line("headless", cwd.to_str().unwrap(), "main", "codex_exec"),
+                    codex_user_line("Hidden")
+                ),
+            )
+            .unwrap();
+            let mut index = LocalIndex::default();
+            assert_fresh(&mut index, &home, 4, 1);
+            assert_fresh(&mut index, &home, 0, 0);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&first)
+                .unwrap()
+                .write_all(b"\n{\"type\":\"summary\",\"summary\":\"Updated\"}\n")
+                .unwrap();
+            assert_fresh(&mut index, &home, 1, 0);
+            std::fs::remove_file(&second).unwrap();
+            assert_fresh(&mut index, &home, 0, 0);
+            assert!(!index.paths.contains_key(&second));
+            let stamp = std::fs::metadata(&first).unwrap().modified().unwrap();
+            let replacement = first.with_extension("replacement");
+            write_chat(&replacement, &cwd, "Replaced with a different length");
+            std::fs::File::options()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            std::fs::rename(&replacement, &first).unwrap();
+            assert_fresh(&mut index, &home, 1, 0);
+            // Same mtime AND length: inode/ctime still invalidate on Unix.
+            #[cfg(unix)]
+            {
+                let old = std::fs::read_to_string(&first).unwrap();
+                std::fs::write(&replacement, old.replace("Replaced", "Modified")).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap()
+                    .set_modified(stamp)
+                    .unwrap();
+                std::fs::rename(&replacement, &first).unwrap();
+                assert_fresh(&mut index, &home, 1, 0);
+            }
+            let new_cwd = temp.path().join("new-repo");
+            git_init(&new_cwd);
+            write_chat(&second, &new_cwd, "New cwd");
+            assert_fresh(&mut index, &home, 1, 1);
+            std::fs::remove_dir_all(&new_cwd).unwrap();
+            assert!(
+                assert_fresh(&mut index, &home, 0, 0)
+                    .iter()
+                    .find(|e| e.path == second)
+                    .unwrap()
+                    .dead_cwd
+            );
+            git_init(&new_cwd);
+            assert_fresh(&mut index, &home, 0, 1);
+            // Empty/negative entries become visible when their file changes.
+            write_chat(&empty, &cwd, "Now visible");
+            assert_fresh(&mut index, &home, 1, 0);
+            index.clear();
+            assert_fresh(&mut index, &home, 4, 2);
+        }
+
+        #[test]
+        fn incremental_non_repo_retries_after_thirty_seconds_and_home_is_scoped() {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let cwd = temp.path().join("cwd");
+            std::fs::create_dir(&cwd).unwrap();
+            let path = home.join(".claude/projects/example/chat.jsonl");
+            write_chat(&path, &cwd, "Example");
+            let mut index = LocalIndex::default();
+            assert_fresh(&mut index, &home, 1, 1);
+            assert_fresh(&mut index, &home, 0, 0);
+            git_init(&cwd);
+            index.cwds.get_mut(&cwd).unwrap().checked -= std::time::Duration::from_secs(30);
+            assert!(assert_fresh(&mut index, &home, 0, 1)[0].repo_root.is_some());
+            assert!(index.refresh(&temp.path().join("other-home")).is_empty());
+            assert_fresh(&mut index, &home, 1, 1);
+        }
+
+        #[test]
+        fn incremental_index_three_thousand_transcript_budget() {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let cwds: Vec<_> = (0..150)
+                .map(|i| {
+                    let cwd = temp.path().join(format!("cwd-{i}"));
+                    std::fs::create_dir(&cwd).unwrap();
+                    cwd
+                })
+                .collect();
+            for i in 0..3000 {
+                write_chat(
+                    &home.join(format!(".claude/projects/example/chat-{i}.jsonl")),
+                    &cwds[i % 150],
+                    "Budget fixture",
+                );
+            }
+            let mut index = LocalIndex::default();
+            assert_eq!(index.refresh(&home).len(), 3000);
+            assert_eq!(
+                index.counts(),
+                RefreshCounts {
+                    transcripts_parsed: 3000,
+                    git_calls: 150
+                }
+            );
+            let start = std::time::Instant::now();
+            assert_eq!(index.refresh(&home).len(), 3000);
+            let elapsed = start.elapsed();
+            assert_eq!(index.counts(), RefreshCounts::default());
+            eprintln!("3000 transcripts / 150 cwds: warm refresh {elapsed:?}; parses=0 git=0");
+            index.clear_repo_roots();
+            assert_eq!(index.refresh(&home).len(), 3000);
+            assert_eq!(
+                index.counts(),
+                RefreshCounts {
+                    transcripts_parsed: 0,
+                    git_calls: 150,
+                }
+            );
+        }
 
         #[test]
         fn fixture_index_uses_only_selected_home_and_never_changes_sources() {

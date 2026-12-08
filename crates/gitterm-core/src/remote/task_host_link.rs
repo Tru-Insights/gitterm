@@ -140,6 +140,9 @@ pub enum Event {
     Unregistered {
         session_uid: String,
     },
+    Closed {
+        session_uid: String,
+    },
     State {
         session_uid: String,
         busy: bool,
@@ -290,6 +293,9 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         Message::ChatUnregistered(r) => Event::Unregistered {
             session_uid: r.session_uid,
         },
+        Message::ChatClosed(r) => Event::Closed {
+            session_uid: r.session_uid,
+        },
         Message::ChatState(s) => Event::State {
             session_uid: s.session_uid,
             busy: s.busy,
@@ -307,6 +313,24 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requested_close_roundtrips_separately_from_unregister() {
+        use prost::Message;
+        let event = wire::TaskHostEvent {
+            message: Some(wire::task_host_event::Message::ChatClosed(
+                wire::ChatClosed {
+                    session_uid: "10000000-0000-4000-8000-000000000001".into(),
+                },
+            )),
+        };
+        assert_eq!(
+            decode(wire::TaskHostEvent::decode(event.encode_to_vec().as_slice()).unwrap()),
+            Some(Event::Closed {
+                session_uid: "10000000-0000-4000-8000-000000000001".into()
+            })
+        );
+    }
+
     #[test]
     fn task_mcp_browser_endpoint_roundtrips_through_client_codec() {
         use prost::Message;

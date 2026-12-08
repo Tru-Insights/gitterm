@@ -1318,6 +1318,29 @@ impl ChatPane {
             gitterm_core::chat::types::AgentSessionState::Streaming
         )
     }
+    pub(crate) fn close_is_working(&self, cx: &gpui::App) -> bool {
+        if self.is_working() {
+            return true;
+        }
+        if self.remote.as_ref().is_some_and(|r| !r.agent_local) {
+            return false;
+        }
+        if self.is_agent_local()
+            && cx
+                .try_global::<crate::task_host::GpuiTaskHost>()
+                .is_some_and(|host| host.0.read(cx).agent_chat_busy(&self.target().session_uid))
+        {
+            return true;
+        }
+        crate::task_panel::host(cx)
+            .and_then(|host| host.store().as_ref())
+            .is_some_and(|store| {
+                store
+                    .delegations_for_parent(&self.target().session_uid)
+                    .iter()
+                    .any(|d| !d.status.is_final())
+            })
+    }
     /// The provider chat id Iced keys its turn snapshots by.
     pub(crate) fn chat_session_id(&self) -> Option<String> {
         self.saved.session_id.clone()
@@ -1348,10 +1371,6 @@ impl ChatPane {
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.host_delivery_closing = true;
-        if self.is_agent_local() || self.remote.as_ref().is_some_and(|r| r.detach_on_close) {
-            self.quit_runtime(cx);
-            return;
-        }
         if let Some(runtime) = &self.controller.runtime {
             runtime.close_turn_snapshots();
         }
@@ -1424,7 +1443,12 @@ impl ChatPane {
             if self.controller.remote {
                 // Iced sends Stop then drops the handle. Closing the port lets
                 // core bound delivery on a lost connection instead of reaping forever.
-                let _ = runtime.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
+                let command = if self.host_delivery_closing {
+                    gitterm_core::chat::types::HarnessCommand::CloseTab
+                } else {
+                    gitterm_core::chat::types::HarnessCommand::Shutdown
+                };
+                let _ = runtime.send(command);
                 runtime.request_shutdown();
             }
             if let Err(runtime) = self.shutdown.enqueue(runtime) {

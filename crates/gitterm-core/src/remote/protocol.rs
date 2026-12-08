@@ -42,6 +42,7 @@ mod tests {
                 delegation_id: "delegation".into(),
                 delegation_kind: "implement".into(),
                 delegation_status: "blocked".into(),
+                parent_session_uid: "10000000-0000-4000-8000-000000000001".into(),
             }],
         };
         assert_eq!(

@@ -142,7 +142,7 @@ fn issue_keys_unversioned(version: &u32) -> bool {
     *version == 0
 }
 
-pub const ISSUE_KEYS_VERSION: u32 = 1;
+pub const ISSUE_KEYS_VERSION: u32 = 2;
 pub const CREATED_PRS_VERSION: u32 = 1;
 
 /// Whether `path` names a markdown file (`.md` / `.markdown`, any case).
@@ -286,9 +286,8 @@ impl ChatFacts {
         }
     }
 
-    /// Counts one touch of `resolved` at `at` (RFC 3339). The branch and
-    /// checkout folder name contribute issue keys for an edit, or for any
-    /// touch of a linked worktree.
+    /// Counts one touch of `resolved` at `at` (RFC 3339).
+    /// Checkout evidence does not establish that a user typed an issue key.
     pub fn record_touch(&mut self, resolved: &Resolved, kind: TouchKind, at: &str) {
         let edit = u64::from(kind == TouchKind::Edit);
         match self
@@ -325,22 +324,6 @@ impl ChatFacts {
                 edits: edit,
                 last: at.to_string(),
             }),
-        }
-        // A main checkout's branch is whatever it has checked out now; it
-        // names this chat's work only when the chat edits there. A linked
-        // worktree is made for one piece of work, so it always counts.
-        if edit == 0 && resolved.checkout == resolved.repo {
-            return;
-        }
-        let names = resolved
-            .branch
-            .iter()
-            .map(String::as_str)
-            .chain(resolved.checkout.file_name().and_then(|name| name.to_str()));
-        for name in names {
-            for key in issue_keys_in_name(name) {
-                self.add_issue_key(&key);
-            }
         }
     }
 
