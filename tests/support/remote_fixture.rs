@@ -251,6 +251,13 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<ListPhonesResponse>, Status> {
         Err(Status::unimplemented("fixture"))
     }
+    async fn phone_host(
+        &self,
+        _: Request<PhoneHostRequest>,
+    ) -> Result<Response<PhoneHostResponse>, Status> {
+        Err(Status::unimplemented("fixture does not own phone host"))
+    }
+
     async fn revoke_phone(
         &self,
         _request: Request<RevokePhoneRequest>,

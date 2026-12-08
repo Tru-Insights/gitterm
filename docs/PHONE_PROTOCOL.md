@@ -1,14 +1,30 @@
 # Phone server protocol 1 (TRU-296)
 
-The agent serves the phone web app and native API on the phone port (by default,
-the agent port plus one: 8798). `--phone-addr HOST:PORT` overrides it and
-`--phone-addr off` disables it. Pairing is unchanged: redeem a one-time code via
+The agent phone listener is off by default (`phone_addr` absent or `"off"`).
+To move this Mac's phone service from GPUI to the per-user agent, set
+`"phone_addr": "app"` in the agent configuration and restart the agent. It uses
+GPUI's `phone-host.json` enabled flag and port and the same assigned Tailscale
+IPv4 address. The additive `phone_host` capability transfers ownership even
+while access is off or waiting for Tailscale. GPUI releases its listener and
+routes its phone panel through the agent. Bind failures retry with backoff
+(1 second to 30 seconds), logging once while waiting.
+
+The agent copies desktop pairings once into its private `phones.json`, merging
+by phone id with existing agent records winning. Device tokens do not change.
+The source file is untouched for rollback; the durable import marker prevents
+revoked phones from being imported again. Rollback is `"phone_addr": "off"`
+and an agent restart; GPUI resumes local serving after the next handshake.
+Pairing/revocation changes made on the agent do not update the rollback file.
+The agent serves its own Claude chats only, within enabled local workspaces;
+app-hosted chats and other Macs' mirrors are excluded.
+
+`--phone-addr HOST:PORT` remains available for an explicit address (for example,
+an isolated loopback test). Pairing is unchanged: redeem a one-time code via
 `POST /api/pair`, then send `Authorization: Bearer <device token>` on API calls.
 The WebSocket at `/api/ws` receives the token in its first `hello` frame.
 Never put a device token in a URL. View pairings may read; act pairings may also
 send, answer, and interrupt a turn. A `full` pairing currently grants the same
-chat actions as `act`; future host-management routes will require `full`. Agent
-pairing continues to offer only `view` and `act`.
+chat actions as `act`; future host-management routes will require `full`. The local phone panel offers `view`, `act`, and `full`.
 
 `GET /api/chats` includes `"protocol": 1` alongside the existing `agent`, `phone`,
 `running`, and `recent` fields. The socket `opened` frame also includes
@@ -29,7 +45,10 @@ in the current workspace-bar order. Each running/recent entry includes
 in the core catalog (not inferred from its working directory). IDs are GPUI's
 runtime workspace IDs and names follow renames; clients must refresh after a
 host restart. A recent chat may belong to a workspace currently off the bar.
-The agent (mini) omits both `workspaces` and per-entry `workspace` fields.
+The agent also includes workspace metadata, using its local workspace names as
+IDs. It excludes remote workspaces, ambiguous names and workspaces without
+`run_chats_in_agent`. Saved history additionally requires an `agent_local`
+Claude tab; running chats must belong to the agent registry.
 
 In GPUI Live mode, use **This Mac → Pair a phone… → Phone access**. Access is
 off by default. GPUI stores the flag and port in `phone-host.json`, and paired

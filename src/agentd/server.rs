@@ -10,7 +10,7 @@ use tonic::{Request, Response, Status};
 use super::claude_chats::{
     ChatActivity, ChatAttachment, ChatInfo, ChatLimits, ClaudeChatRegistry, Gap, SeqEvent,
 };
-use super::phone_http::{PhoneServerConfig, PhoneState};
+use super::phone_http::PhoneServerConfig;
 use super::phones::{PhoneRegistry, PhoneScope};
 use super::protocol::v6::git_term_agent_server::{GitTermAgent, GitTermAgentServer};
 use super::protocol::v6::{
@@ -81,6 +81,7 @@ pub struct GitTermAgentService {
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
+    phone_host: Option<Arc<super::phone_http::AgentPhoneController>>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
     tasks: Option<Arc<super::task_host::AgentTaskHost>>,
@@ -97,6 +98,7 @@ impl GitTermAgentService {
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
+            phone_host: None,
             local: None,
             workspace_config_root: None,
             tasks: None,
@@ -228,8 +230,19 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn phone_access(&self) -> Result<&PhoneAccess, Status> {
-        self.phone.as_ref().ok_or_else(|| {
+    fn phone_access(&self) -> Result<PhoneAccess, Status> {
+        if let Some(host) = &self.phone_host {
+            let status = host.status(None).map_err(Status::internal)?;
+            return Ok(PhoneAccess {
+                phones: host.phones.clone(),
+                base_url: if status.address.is_empty() {
+                    String::new()
+                } else {
+                    format!("http://{}", status.address)
+                },
+            });
+        }
+        self.phone.clone().ok_or_else(|| {
             Status::failed_precondition("phone access is off on this agent (--phone-addr off)")
         })
     }
@@ -432,7 +445,10 @@ impl GitTermAgent for GitTermAgentService {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
         }
-        if self.phone.is_some() {
+        if self.phone_host.is_some() {
+            capabilities.push(super::phone_http::PHONE_HOST_CAPABILITY.into());
+        }
+        if self.phone.is_some() || self.phone_host.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());
         }
         Ok(Response::new(HandshakeResponse {
@@ -963,17 +979,40 @@ impl GitTermAgent for GitTermAgentService {
         }))
     }
 
+    async fn phone_host(
+        &self,
+        request: Request<super::protocol::v6::PhoneHostRequest>,
+    ) -> Result<Response<super::protocol::v6::PhoneHostResponse>, Status> {
+        if request.get_ref().enabled.is_some() && !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "phone host changes require the local operator",
+            ));
+        }
+        let host = self
+            .phone_host
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("agent does not own the phone host"))?;
+        Ok(Response::new(
+            host.status(request.into_inner().enabled)
+                .map_err(Status::internal)?,
+        ))
+    }
+
     async fn create_phone_pairing(
         &self,
         request: Request<CreatePhonePairingRequest>,
     ) -> Result<Response<CreatePhonePairingResponse>, Status> {
         let phone = self.phone_access()?;
+        let local = self.is_local(&request);
         let request = request.into_inner();
         let requested = PhoneScope::parse(&request.scope).map_err(Status::invalid_argument)?;
-        if requested == PhoneScope::Full {
+        if requested == PhoneScope::Full && (self.phone_host.is_none() || !local) {
             return Err(Status::invalid_argument(
                 "agent pairing supports view or act",
             ));
+        }
+        if phone.base_url.is_empty() {
+            return Err(Status::failed_precondition("phone listener is not ready"));
         }
         let pairing = phone
             .phones
@@ -1573,16 +1612,32 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             .as_ref()
             .map(|host| host.recordings_dir())
             .unwrap_or_else(|| phone_config.store_dir.join("recordings"));
-        match start_phone_server(phone_config, &config.agent_name, service.claude_chats(), recordings) {
-            Ok(access) => service = service.with_phone_access(access),
-            Err(err) if phone_config.required => {
-                return Err(format!("phone access: {err}").into());
-            }
-            Err(err) => eprintln!(
-                "[phone] {err}; phone access is off (pass --phone-addr HOST:PORT to choose another address)"
-            ),
+        let root = match &phone_config.app_config_root {
+            Some(root) => root.clone(),
+            None => gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
+        };
+        let host = Arc::new(super::phone_http::AgentPhoneHost::new(
+            (*service.claude_chats()).clone(),
+            recordings,
+            root.clone(),
+            dirs::home_dir().ok_or("resolve transcript home directory")?,
+        ));
+        let controller = super::phone_http::AgentPhoneController::new(
+            phone_config,
+            root,
+            config.agent_name.clone(),
+            host,
+        )?;
+        if let Some(apns) = &phone_config.apns {
+            let sender = super::phone_push::ApnsSender::new(apns.clone())?;
+            service.claude_chats.add_watcher(super::phone_push::start(
+                controller.phones.clone(),
+                Arc::new(sender),
+            ));
         }
+        service.phone_host = Some(controller);
     }
+
     let claude_chats = service.claude_chats.clone();
     let reaper = tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLAUDE_CHAT_REAP_INTERVAL);
@@ -1593,7 +1648,15 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     });
     let tasks = service.tasks.clone();
     let awake_chats = service.claude_chats.clone();
-    let phone_serving = service.phone.is_some();
+    let phone_serving = service.phone_host.as_ref().map(|host| host.serving.clone());
+    let phone_host = service.phone_host.clone();
+    let phone_server = async {
+        match phone_host {
+            Some(host) => host.run().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(phone_server);
     let awake_tasks = tasks.clone();
     let keep_awake = super::keep_awake::maintain(awake_chats, awake_tasks, phone_serving);
     tokio::pin!(keep_awake);
@@ -1617,6 +1680,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     let served = tokio::select! {
         result = serving => result.map_err(|e| e.to_string()),
         result = task_shutdown_signal() => result,
+        () = &mut phone_server => unreachable!("phone monitor runs until server stops"),
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
@@ -1667,54 +1731,6 @@ async fn serve_address(
         .add_service(authenticated_service)
         .serve(address)
         .await
-}
-
-/// Load the paired phones and start the phone web app.
-fn start_phone_server(
-    config: &PhoneServerConfig,
-    agent_name: &str,
-    claude_chats: Arc<ClaudeChatRegistry>,
-    recordings: PathBuf,
-) -> Result<PhoneAccess, String> {
-    let phones = PhoneRegistry::load(&config.store_dir)?;
-    let state = PhoneState::new(
-        agent_name.to_string(),
-        phones.clone(),
-        Arc::new(super::phone_http::AgentPhoneHost::new(
-            (**claude_chats).clone(),
-            recordings,
-            gitterm_core::config_paths::desktop_config_dir()
-                .map_err(|e| format!("resolve workspace config root: {e}"))?
-                .to_path_buf(),
-            dirs::home_dir().ok_or("resolve transcript home directory")?,
-        )),
-    )?;
-    let sender = config
-        .apns
-        .clone()
-        .map(super::phone_push::ApnsSender::new)
-        .transpose()?;
-    let addr = super::phone_http::spawn(state, config.bind_addr)?;
-    match sender {
-        Some(sender) => {
-            claude_chats.add_watcher(super::phone_push::start(phones.clone(), Arc::new(sender)))
-        }
-        None => eprintln!("[phone] APNs is unconfigured; push notifications disabled"),
-    }
-    if addr.ip().is_unspecified() {
-        eprintln!(
-            "[phone] listening on {addr}, a wildcard address: pairing links will name it as is; bind a specific address for links a phone can open"
-        );
-    }
-    eprintln!(
-        "[phone] serving the phone app on http://{addr} ({} paired phone(s), {})",
-        phones.list().len(),
-        phones.path().display()
-    );
-    Ok(PhoneAccess {
-        phones,
-        base_url: format!("http://{addr}"),
-    })
 }
 
 pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> bool {
@@ -2404,6 +2420,7 @@ mod tests {
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry.clone(),
             phone: None,
+            phone_host: None,
             local: None,
             workspace_config_root: None,
             tasks: None,
@@ -2742,6 +2759,142 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn phone_host_capability_and_local_panel_rpcs_work_while_disabled() {
+        use super::super::protocol::v6::PhoneHostRequest;
+        fn local_request<T>(value: T, token: &str) -> Request<T> {
+            let mut request = Request::new(value);
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some("127.0.0.1:1".parse().unwrap()),
+                });
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            request
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        let config = PhoneServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            store_dir: dir.path().join("agent"),
+            required: true,
+            apns: None,
+            app_config_root: None,
+        };
+        std::fs::create_dir_all(&config.store_dir).unwrap();
+        let mut service = GitTermAgentService::new("fixture".into())
+            .with_local_host(&config.store_dir, "own-token".into())
+            .unwrap();
+        let host = Arc::new(super::super::phone_http::AgentPhoneHost::new(
+            (**service.claude_chats()).clone(),
+            dir.path().join("recordings"),
+            desktop.clone(),
+            dir.path().join("home"),
+        ));
+        let controller = super::super::phone_http::AgentPhoneController::new(
+            &config,
+            desktop,
+            "fixture".into(),
+            host,
+        )
+        .unwrap();
+        service.phone_host = Some(controller.clone());
+        assert!(capabilities_of(&service)
+            .await
+            .iter()
+            .any(|c| c == super::super::phone_http::PHONE_HOST_CAPABILITY));
+        let pairing = service
+            .create_phone_pairing(local_request(
+                CreatePhonePairingRequest {
+                    device_name: "fixture".into(),
+                    scope: "full".into(),
+                },
+                "own-token",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(pairing.pairing_url.starts_with("http://127.0.0.1:"));
+        let paired = controller.phones.redeem(&pairing.code).unwrap();
+        let request = local_request(
+            PhoneHostRequest {
+                enabled: Some(false),
+            },
+            "remote-token",
+        );
+        assert_eq!(
+            service.phone_host(request).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let request = local_request(
+            PhoneHostRequest {
+                enabled: Some(false),
+            },
+            "own-token",
+        );
+        assert!(
+            !service
+                .phone_host(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .enabled
+        );
+        assert!(capabilities_of(&service)
+            .await
+            .iter()
+            .any(|c| c == super::super::phone_http::PHONE_HOST_CAPABILITY));
+        assert_eq!(
+            service
+                .list_phones(Request::new(ListPhonesRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .phones
+                .len(),
+            1
+        );
+        assert!(
+            service
+                .revoke_phone(Request::new(RevokePhoneRequest {
+                    id: paired.phone.id
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .revoked
+        );
+        assert!(controller.phones.authenticate(&paired.token).is_none());
+        assert_eq!(
+            service
+                .create_phone_pairing(Request::new(CreatePhonePairingRequest {
+                    device_name: "fixture".into(),
+                    scope: "view".into()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        let request = local_request(
+            PhoneHostRequest {
+                enabled: Some(true),
+            },
+            "own-token",
+        );
+        assert!(
+            service
+                .phone_host(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .enabled
+        );
     }
 
     #[tokio::test]

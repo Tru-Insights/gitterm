@@ -43,6 +43,8 @@ service GitTermAgent {
   // redeems there for a device token.
   rpc CreatePhonePairing(CreatePhonePairingRequest) returns (CreatePhonePairingResponse);
   rpc ListPhones(ListPhonesRequest) returns (ListPhonesResponse);
+  // Agent ownership is advertised even while disabled or waiting for the interface.
+  rpc PhoneHost(PhoneHostRequest) returns (PhoneHostResponse);
   // Forget a paired phone: its token stops working and its open sockets
   // close at once.
   rpc RevokePhone(RevokePhoneRequest) returns (RevokePhoneResponse);
@@ -625,3 +627,11 @@ message WorkerSummary {
   string parent_session_uid = 13;
 }
 message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }
+
+// Absent enabled reads current state. Only the local operator can change it.
+message PhoneHostRequest { optional bool enabled = 1; }
+message PhoneHostResponse {
+  bool enabled = 1;
+  string address = 2;
+  string status = 3;
+}

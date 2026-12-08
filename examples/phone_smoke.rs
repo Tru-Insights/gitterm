@@ -229,6 +229,7 @@ async fn main() {
         agent_name: "phone-smoke".into(),
         claude_chat_limits: Default::default(),
         phone: Some(PhoneServerConfig {
+            app_config_root: None,
             bind_addr: phone_addr,
             store_dir: store.path().to_path_buf(),
             required: true,
