@@ -1,19 +1,16 @@
 [
   {
-    "forwarded": {
-      "data": {
-        "id": "00000000-0000-4000-8000-000000000001",
-        "images": [],
-        "text": "Synthetic hello"
-      },
-      "type": "send_user_message"
-    },
+    "forwarded": null,
     "input": {
       "id": "00000000-0000-4000-8000-000000000001",
       "text": "Synthetic hello",
       "type": "send"
     },
-    "reply": null
+    "reply": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "message": "the chat could not take that: Answer the pending request before sending",
+      "type": "failed"
+    }
   },
   {
     "forwarded": {

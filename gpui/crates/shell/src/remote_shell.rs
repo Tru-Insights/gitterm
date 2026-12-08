@@ -1446,11 +1446,6 @@ impl Shell {
                 .iced_workspace(workspace)
                 .and_then(crate::remote_workspaces::name)
                 .map(str::to_owned),
-            detach_on_close: self
-                .owner
-                .read(cx)
-                .iced_workspace(workspace)
-                .is_some_and(crate::remote_workspaces::detaches),
             agent,
             client: self.remote.client.clone(),
             running_chats: self.remote.running_chats.clone(),

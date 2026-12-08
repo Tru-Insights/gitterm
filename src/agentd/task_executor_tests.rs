@@ -166,6 +166,11 @@ async fn rehearse(root: &Path) {
         assert_eq!(exec.running_worker_count(Provider::Codex), 1);
         exec.workers.worker_id(session).unwrap().to_string()
     };
+    assert_eq!(
+        owner.task_activity().await,
+        2,
+        "live worker plus open delegation"
+    );
     let snapshot = owner.snapshots.borrow().clone();
     assert!(snapshot
         .workers
@@ -180,6 +185,11 @@ async fn rehearse(root: &Path) {
     wait(|| repo.join("consulted.json").exists()).await;
     assert_eq!(read(repo.join("consulted.json"))["queued"], true);
     assert!(!root.join("consult-ran").exists());
+    assert_eq!(
+        owner.task_activity().await,
+        3,
+        "live worker plus two open delegations"
+    );
     chat.send(crate::harness::HarnessCommand::SendUserMessage(
         "hold".into(),
     ))
@@ -190,6 +200,12 @@ async fn rehearse(root: &Path) {
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
     wait(|| root.join("worker-reported").exists() && root.join("consult-ran").exists()).await;
+    assert_eq!(owner.executor.lock().await.active_run_count(), 1);
+    assert!(
+        owner.task_activity().await >= 2,
+        "active run plus its non-terminal delegation"
+    );
+    std::fs::write(root.join("allow-consult-done"), "done").unwrap();
     wait(|| {
         let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
         store.delegations().len() == 2
@@ -245,6 +261,7 @@ async fn rehearse(root: &Path) {
                 .unwrap();
         }
     }
+    assert_eq!(owner.task_activity().await, 0);
     let log = read(agent.join("deliveries.json"));
     let receipts = log.as_array().unwrap();
     assert!(!receipts.is_empty());
@@ -490,6 +507,7 @@ if os.path.basename(sys.argv[0])=='codex':
     if 'exec' in sys.argv:
         sys.stdin.read()
         save('consult-ran',True)
+        while not os.path.exists(os.path.join(root,'allow-consult-done')): time.sleep(.01)
         final='consult finished fixture'
         with open(sys.argv[sys.argv.index('-o')+1],'w') as out: out.write(final)
         print(json.dumps({'type':'thread.started','thread_id':'fixture-consult'}),flush=True)

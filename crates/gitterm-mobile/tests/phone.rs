@@ -8,8 +8,128 @@ use std::sync::{
 use tokio::sync::{broadcast, mpsc};
 use warp::Filter;
 
-// The server's test module is private and runtime-gated; reuse its canonical
-// history fixture with an in-process wire server, without enabling core/runtime.
+#[tokio::test]
+async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
+    use gitterm_core::{
+        harness::claude::ClaudeSessionConfig,
+        remote::phone::{
+            agent_host::AgentPhoneHost,
+            claude_chats::{ChatMetadata, ClaudeChatRegistry},
+            phone_http::{routes, PhoneState},
+            phones::{PhoneRegistry, PhoneScope},
+        },
+    };
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    for id in ["owned", "unrelated"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), format!("{}\n{}\n", json!({"type":"user", "cwd":root.path(), "message":{"role":"user","content":"Fixture prompt"}}), json!({"type":"assistant", "message":{"role":"assistant","content":[{"type":"text","text":"Workspace reply"}]}}))).unwrap();
+    }
+    std::fs::write(root.path().join("workspaces.json"), json!({"active_workspace":0, "workspaces":[
+        {"name":"Example", "abbrev":"E", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
+        {"name":"Empty", "abbrev":"M", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]}
+    ]}).to_string()).unwrap();
+    let registry = ClaudeChatRegistry::with_parts(
+        Default::default(),
+        Arc::new(|_| panic!("must remain lazy")),
+        Arc::new(std::time::SystemTime::now),
+    );
+    registry
+        .restore_lazy(
+            "chat-owned".into(),
+            ClaudeSessionConfig {
+                cwd: root.path().into(),
+                resume: Some("owned".into()),
+                snapshot_facts_dir: None,
+                model: None,
+                permission_mode: "default".into(),
+                effort: None,
+                wire_log_dir: None,
+                mcp_servers: vec![],
+                chrome: false,
+                guidelines_file: None,
+                guidelines_content: None,
+            },
+            ChatMetadata {
+                workspace: "Example".into(),
+                session_uid: "uid".into(),
+                persist: true,
+            },
+            false,
+        )
+        .unwrap();
+    let phones = PhoneRegistry::load(root.path()).unwrap();
+    let pairing = phones
+        .create_pairing("Fixture phone", PhoneScope::Act)
+        .unwrap();
+    let recordings = root.path().join("task-recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    std::fs::write(
+        recordings.join("0123456789abcdef.mp4"),
+        b"fixture recording",
+    )
+    .unwrap();
+    let host = AgentPhoneHost::new(registry, recordings, root.path().into(), root.path().into());
+    let state = PhoneState::new("Configured agent".into(), phones, Arc::new(host)).unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let (address, server) = warp::serve(routes(state)).bind_with_graceful_shutdown(
+        (std::net::Ipv4Addr::LOCALHOST, 0),
+        async {
+            let _ = stop.await;
+        },
+    );
+    tokio::spawn(server);
+    let address = format!("http://{address}");
+    let paired = pair(address.clone(), pairing.code, "Fixture phone".into())
+        .await
+        .unwrap();
+    assert_eq!(paired.agent_name, "Configured agent");
+    let request = hyper::Request::builder()
+        .uri(format!("{address}/api/recordings/0123456789abcdef"))
+        .header("authorization", format!("Bearer {}", paired.token))
+        .body(hyper::Body::empty())
+        .unwrap();
+    let recording = hyper::Client::new().request(request).await.unwrap();
+    assert_eq!(recording.status(), 200);
+    assert_eq!(
+        hyper::body::to_bytes(recording.into_body())
+            .await
+            .unwrap()
+            .as_ref(),
+        b"fixture recording"
+    );
+    let client = Client::with_agent_name(address, paired.token, paired.agent_name).unwrap();
+    let groups = client.list_workspaces().await.unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| (&*g.id, &*g.name))
+            .collect::<Vec<_>>(),
+        [("Example", "Example"), ("Empty", "Empty")]
+    );
+    assert_eq!(groups[0].open.len(), 1);
+    assert!(groups[1].open.is_empty());
+    assert!(groups[1].recent.is_empty());
+    let chats = client.list_chats().await.unwrap();
+    assert_eq!(chats.len(), 1); // Recent and runtime rows describe one session.
+    let (listener, mut updates) = listener();
+    let handle = client
+        .open_chat("chat-owned".into(), listener)
+        .await
+        .unwrap();
+    until(&mut updates, |snapshot| {
+        snapshot
+            .rows
+            .iter()
+            .any(|row| row.markdown == "Workspace reply")
+    })
+    .await;
+    handle.close();
+    let _ = shutdown.send(());
+}
+
+// A wire-only fixture for exercising client transitions independently of the
+// host, using the server's canonical transcript projection.
 struct Fixture {
     address: String,
     frames: broadcast::Sender<Value>,

@@ -355,7 +355,7 @@ async fn run_agent_session(
             open_requests: std::collections::HashSet::new(),
             queued: VecDeque::new(),
             handle_dropped: false,
-            shutdown_requested: false,
+            shutdown_requested: None,
             disconnected: false,
             backoff: RECONNECT_FIRST_DELAY,
         }
@@ -414,7 +414,7 @@ struct RemoteChatLink<B> {
     /// Commands not yet handed to a stream (sent while connecting).
     queued: VecDeque<HarnessCommand>,
     handle_dropped: bool,
-    shutdown_requested: bool,
+    shutdown_requested: Option<HarnessCommand>,
     /// A `RemoteDisconnected` notice is showing.
     disconnected: bool,
     backoff: Duration,
@@ -425,14 +425,15 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         let mut shutdown_deadline: Option<tokio::time::Instant> = None;
         loop {
             if self.handle_dropped {
-                if !self.shutdown_requested {
+                if self.shutdown_requested.is_none() {
                     remote_log(&format!("{}: handle dropped; detached", self.remote));
                     return;
                 }
                 // The connection may have taken the Shutdown with it;
                 // sending it again is harmless.
-                if !self.queued.contains(&HarnessCommand::Shutdown) {
-                    self.queued.push_back(HarnessCommand::Shutdown);
+                let command = self.shutdown_requested.clone().expect("shutdown requested");
+                if !self.queued.contains(&command) {
+                    self.queued.push_back(command);
                 }
                 let deadline = *shutdown_deadline
                     .get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_DELIVERY_WINDOW);
@@ -485,7 +486,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     e.to_string()
                 }
             };
-            if self.handle_dropped && !self.shutdown_requested {
+            if self.handle_dropped && self.shutdown_requested.is_none() {
                 remote_log(&format!(
                     "{}: connection lost ({error}) after the handle was dropped; detached",
                     self.remote
@@ -517,6 +518,14 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         }
     }
 
+    fn remember_shutdown(&mut self, command: &HarnessCommand) {
+        if matches!(command, HarnessCommand::CloseTab)
+            || (self.shutdown_requested.is_none() && matches!(command, HarnessCommand::Shutdown))
+        {
+            self.shutdown_requested = Some(command.clone());
+        }
+    }
+
     /// Sleep out the backoff, queueing commands meanwhile. `false` when
     /// the handle was dropped with nothing left to deliver.
     async fn wait_to_retry(&mut self) -> bool {
@@ -526,12 +535,12 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                 _ = tokio::time::sleep_until(wake) => return true,
                 cmd = self.commands.recv(), if !self.handle_dropped => match cmd {
                     Some(cmd) => {
-                        self.shutdown_requested |= cmd == HarnessCommand::Shutdown;
+                        self.remember_shutdown(&cmd);
                         self.queued.push_back(cmd);
                     }
                     None => {
                         self.handle_dropped = true;
-                        if !self.shutdown_requested {
+                        if self.shutdown_requested.is_none() {
                             remote_log(&format!(
                                 "{}: handle dropped while reconnecting; detached",
                                 self.remote
@@ -550,7 +559,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         out_tx: &mpsc::UnboundedSender<String>,
         cmd: HarnessCommand,
     ) -> bool {
-        self.shutdown_requested |= cmd == HarnessCommand::Shutdown;
+        self.remember_shutdown(&cmd);
         match serde_json::to_string(&cmd) {
             Ok(json) => {
                 if out_tx.send(json).is_err() {
@@ -589,7 +598,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                             self.send_command(&tx, cmd);
                         }
                         None => {
-                            self.shutdown_requested |= cmd == HarnessCommand::Shutdown;
+                            self.remember_shutdown(&cmd);
                             self.queued.push_back(cmd);
                         }
                     },

@@ -444,7 +444,8 @@ impl WorkspaceOwner {
                     .filter(|&at| at < saved.tabs.len())
             });
         let detach = crate::remote_workspaces::detaches(saved);
-        if at.is_none() && !detach {
+        let chat = self.chats.contains_key(&target.session_uid);
+        if at.is_none() && !detach && !chat {
             return Ok(None);
         }
         let desktop = cx
@@ -461,8 +462,11 @@ impl WorkspaceOwner {
             .map(|i| serde_json::to_value(&saved.tabs[i]))
             .transpose()
             .map_err(|e| e.to_string())?;
-        let uid = at
-            .and_then(|i| saved.tabs[i].session_uid.clone())
+        // Resume can mint a new caller before its save is published here.
+        // The mounted chat's exact identity remains authoritative for close.
+        let uid = chat
+            .then(|| target.session_uid.clone())
+            .or_else(|| at.and_then(|i| saved.tabs[i].session_uid.clone()))
             .or_else(|| detach.then(|| target.session_uid.clone()));
         Ok(Some(desktop.transact_workspaces(move |file| {
             let mut matches = file.workspaces.iter_mut().filter(|w| key.matches(w) && w.location == location);
@@ -477,13 +481,13 @@ impl WorkspaceOwner {
             };
             if let Some(index) = index {
                 let removed = workspace.tabs.remove(index);
-                crate::remote_workspaces::suppress(workspace, &removed);
+                crate::remote_workspaces::clear_suppression(workspace, removed.session_uid.as_deref().unwrap_or_default());
                 // Iced selects the right sibling, or the last tab when closing it.
                 workspace.active_tab = workspace.active_tab.and_then(|active| {
                     (!workspace.tabs.is_empty()).then(|| if active > index { active - 1 } else { active.min(workspace.tabs.len() - 1) })
                 });
-            } else if detach {
-                crate::remote_workspaces::suppress_uid(workspace, uid.as_deref().ok_or("Closing remote chat has no identity")?);
+            } else if detach || chat {
+                crate::remote_workspaces::clear_suppression(workspace, uid.as_deref().ok_or("Closing remote chat has no identity")?);
             } else { return Err("Saved terminal changed before close; terminal was kept open".into()); }
             Ok(crate::workspace_config::LiveWorkspaceSaved {
                 workspace: workspace.clone(), repos: file.repos.clone(),

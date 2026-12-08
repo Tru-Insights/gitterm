@@ -11131,7 +11131,7 @@ impl App {
     /// Closing a remote Claude chat tab stops its chat on that machine
     /// (TRU-152). Dropping the handle alone only detaches, which is what
     /// quitting GitTerm or losing the network does.
-    fn stop_remote_chat_for_closing_tab(&mut self, tab_id: usize) {
+    fn stop_remote_chat_for_closing_tab(&mut self, tab_id: usize, command: HarnessCommand) {
         let Some(remote_id) = self.tab_remote_id(tab_id) else {
             return;
         };
@@ -11147,7 +11147,7 @@ impl App {
         let session_id = session.session_id.clone();
         if let Some(claude) = session.harness.as_ref() {
             eprintln!("[remote-chat] tab {tab_id}: closing; stopping its chat on {remote_id}");
-            if let Err(e) = claude.send(HarnessCommand::Shutdown) {
+            if let Err(e) = claude.send(command) {
                 eprintln!("[remote-chat] tab {tab_id}: could not ask {remote_id} to stop it: {e}");
             }
         }
@@ -14881,7 +14881,7 @@ impl App {
             .map(TabState::session_target)
             .collect();
         for tab in targets {
-            self.stop_remote_chat_for_closing_tab(tab.tab_id);
+            self.stop_remote_chat_for_closing_tab(tab.tab_id, HarnessCommand::Shutdown);
         }
         // Its repos stop unless another open workspace lists them.
         remove_workspace_overview_presentation(&mut self.workspace_overview_presentations, uid);
@@ -25065,7 +25065,7 @@ impl App {
                     {
                         close_turn_snapshots(tab);
                     }
-                    self.stop_remote_chat_for_closing_tab(tab_id);
+                    self.stop_remote_chat_for_closing_tab(tab_id, HarnessCommand::CloseTab);
                 }
                 if let Some(ws) = self.active_workspace_mut() {
                     if let Some(idx) =

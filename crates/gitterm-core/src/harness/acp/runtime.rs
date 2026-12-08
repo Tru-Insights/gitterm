@@ -731,7 +731,7 @@ impl Session {
             HarnessCommand::SetWorkspaceContext(_) => {
                 Err("Workspace SessionStart context is only supported by Claude".into())
             }
-            HarnessCommand::Shutdown => {
+            HarnessCommand::Shutdown | HarnessCommand::CloseTab => {
                 acp_log(&format!("shutdown requested (pid {})", self.pid));
                 self.stdin = None;
                 Ok(())

@@ -455,7 +455,6 @@ fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &m
     let binding = crate::chat::remote::Binding {
         agent_local: true,
         tools_workspace: None,
-        detach_on_close: false,
         agent: crate::local_agent::agent_under(&runs.fixture.iced).unwrap(),
         client: Arc::new(crate::remote_client::Offline),
         running_chats: Default::default(),

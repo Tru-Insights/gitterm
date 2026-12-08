@@ -1000,7 +1000,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                     continue;
                 };
                 let RuntimeCommand { command, correlation } = cmd.into();
-                let writes_stdin = !matches!(&command, HarnessCommand::SetWorkspaceContext(_) | HarnessCommand::Shutdown);
+                let writes_stdin = !matches!(&command, HarnessCommand::SetWorkspaceContext(_) | HarnessCommand::Shutdown | HarnessCommand::CloseTab);
                 let result = match command {
                     HarnessCommand::SendUserMessage(prompt) => {
                         harness_log(&format!(
@@ -1068,7 +1068,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         workspace_instructions = context;
                         Ok(())
                     }
-                    HarnessCommand::Shutdown => {
+                    HarnessCommand::Shutdown | HarnessCommand::CloseTab => {
                         harness_log(&format!("shutdown requested (pid {pid})"));
                         shutting_down = true;
                         shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_GRACE);

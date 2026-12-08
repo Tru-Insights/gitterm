@@ -60,6 +60,7 @@ impl GitTermAgentService {
                 state: delegation.status.label().into(),
                 ..Default::default()
             });
+            row.parent_session_uid = delegation.parent.session_uid.clone();
             row.delegation_id = safe_text(&delegation.delegation_id);
             row.delegation_kind = delegation.kind.label().into();
             row.delegation_status = delegation.status.label().into();
@@ -317,6 +318,9 @@ mod tests {
         assert_eq!(rows[1].delegation_status, "requested");
         assert_eq!(rows[2].title, "consult");
         assert!(rows[2].task_id.is_empty());
+        assert_eq!(rows[1].parent_session_uid, "parent");
+        assert_eq!(rows[2].parent_session_uid, "parent");
+        assert!(rows[0].parent_session_uid.is_empty());
         let wire = ListWorkerSummariesResponse { workers: rows }.encode_to_vec();
         let wire = String::from_utf8_lossy(&wire);
         for private in [
