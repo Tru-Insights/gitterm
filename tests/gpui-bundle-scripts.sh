@@ -69,6 +69,8 @@ make_app() {
 PLIST
     echo 'fixture, never executed' > "$app/Contents/MacOS/gitterm-gpui"
     chmod +x "$app/Contents/MacOS/gitterm-gpui"
+    echo 'fixture, never executed' > "$app/Contents/MacOS/gitterm-v6-agent"
+    chmod +x "$app/Contents/MacOS/gitterm-v6-agent"
     echo icon > "$app/Contents/Resources/AppIcon.icns"
     touch "$app/signed" "$app/Contents/MacOS/arm64" "$app/Contents/MacOS/stt"
 }
@@ -149,7 +151,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
     expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
     rm -rf "$TEST_ROOT/bad.app"
 done
-for missing in signed Contents/MacOS/gitterm-gpui Contents/MacOS/arm64 Contents/MacOS/stt Contents/Resources/AppIcon.icns; do
+for missing in signed Contents/MacOS/gitterm-gpui Contents/MacOS/gitterm-v6-agent Contents/MacOS/arm64 Contents/MacOS/stt Contents/Resources/AppIcon.icns; do
     /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
     rm "$TEST_ROOT/bad.app/$missing"
     expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
@@ -167,6 +169,7 @@ REPO="$TEST_ROOT/repo"
 mkdir -p "$REPO/scripts" "$REPO/gpui" "$REPO/assets"
 cp "$SCRIPT_DIR/bundle-gpui.sh" "$SCRIPT_DIR/verify-gpui-bundle.sh" "$REPO/scripts/"
 printf '[package]\nversion = "0.1.0"\n' > "$REPO/gpui/Cargo.toml"
+printf '[package]\nversion = "6.0.0"\n' > "$REPO/Cargo.toml"
 echo icon > "$REPO/assets/icon.icns"
 cat > "$REPO/scripts/cargo.sh" <<'CARGO'
 #!/bin/bash
@@ -174,8 +177,13 @@ set -eu
 [[ " $* " = *' --release '* && " $* " = *' --locked '* && " $* " = *' --features stt '* ]]
 [ "$CARGO_BUILD_JOBS" = 4 ]
 mkdir -p "$CARGO_TARGET_DIR/release"
-echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-gpui"
-chmod +x "$CARGO_TARGET_DIR/release/gitterm-gpui"
+if [[ " $* " = *' --bin gitterm-v6-agent '* ]]; then
+    echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
+    chmod +x "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
+else
+    echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-gpui"
+    chmod +x "$CARGO_TARGET_DIR/release/gitterm-gpui"
+fi
 mkdir -p "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS"
 touch "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS/arm64" "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS/stt"
 CARGO
