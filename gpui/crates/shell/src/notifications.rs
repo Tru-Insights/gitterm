@@ -40,6 +40,10 @@ pub(crate) struct ChatAttention {
 }
 impl ChatAttention {
     #[cfg(test)]
+    pub(crate) fn test_waiting_since(&mut self, since: Instant) {
+        self.since = Some(since);
+    }
+    #[cfg(test)]
     pub(crate) fn test_reason(&self) -> Option<AttentionReason> {
         self.reason
     }
@@ -249,12 +253,14 @@ impl Shell {
             .map(|s| s.tasks())
             .or_else(|| self.roster_facts.as_ref().map(|f| f.tasks.as_slice()))
             .unwrap_or_default();
-        let index = |tasks: &[gitterm_core::tasks::TaskRecord]| {
+        fn index(
+            tasks: &[gitterm_core::tasks::TaskRecord],
+        ) -> HashMap<&str, &gitterm_core::tasks::TaskAttention> {
             tasks
                 .iter()
-                .map(|t| (t.task_id.clone(), t.attention.clone()))
+                .map(|t| (t.task_id.as_str(), &t.attention))
                 .collect::<HashMap<_, _>>()
-        };
+        }
         let common_tasks = index(common_tasks);
         let mut snapshot = AttentionSnapshot::default();
         for state in &self.workspaces {
@@ -298,7 +304,7 @@ impl Shell {
                     .and_then(|t| t.session_uid.as_deref())
                     .or_else(|| target.as_ref().map(|t| t.session_uid.as_str()));
                 let task_kind = crate::session_strip::attention(
-                    task_id.and_then(|id| tasks.get(id)),
+                    task_id.and_then(|id| tasks.get(id).copied()),
                     &[],
                     None,
                 );

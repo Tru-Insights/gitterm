@@ -271,6 +271,7 @@ pub struct Shell {
     saved_facts_error: Option<workspace_bar::News>,
     saved_facts_catalog_key: Option<String>,
     repo_snapshot: chrome_cache::RepoSnapshot,
+    repo_snapshot_key: Option<String>,
     saved_facts_generation: u64,
     bar_menu: Option<workspace_bar::Menu>,
     browser: browser::State,
@@ -790,6 +791,7 @@ impl Shell {
             saved_facts_error: None,
             saved_facts_catalog_key: None,
             repo_snapshot: Default::default(),
+            repo_snapshot_key: None,
             saved_facts_generation: 0,
             bar_menu: None,
             browser: browser::State::new(cx),
@@ -849,6 +851,7 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
             shell.refresh_saved_facts(cx);
         }
@@ -861,6 +864,7 @@ impl Shell {
                 if weak
                     .update(cx, |shell, cx| {
                         if !safe_mode::active(cx) {
+                            shell.refresh_repo_snapshot_in_background(cx);
                             shell.refresh_saved_facts(cx);
                         }
                     })
@@ -3119,6 +3123,7 @@ impl Shell {
         }
     }
     fn refresh_saved_facts_if_catalog_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_repo_snapshot(cx);
         if safe_mode::active(cx) {
             return;
         }
@@ -3134,6 +3139,51 @@ impl Shell {
             self.refresh_saved_facts(cx);
         }
     }
+    fn sync_repo_snapshot(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.owner.read(cx).iced_catalog();
+        let key = catalog.map(chrome_cache::RepoSnapshot::catalog_key);
+        if key != self.repo_snapshot_key {
+            self.repo_snapshot = catalog
+                .map(chrome_cache::RepoSnapshot::resolve)
+                .unwrap_or_default();
+            self.repo_snapshot_key = key;
+        }
+    }
+    fn apply_repo_snapshot(
+        &mut self,
+        key: &str,
+        snapshot: chrome_cache::RepoSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        // Facts generations also change for host events and navigation. Only a
+        // repo edit can make a resolved repo identity/settings result stale.
+        let current_key = self
+            .owner
+            .read(cx)
+            .iced_catalog()
+            .map(chrome_cache::RepoSnapshot::catalog_key);
+        if current_key.as_deref() == Some(key) && self.repo_snapshot != snapshot {
+            self.repo_snapshot = snapshot;
+            self.repo_snapshot_key = current_key;
+            cx.notify();
+        }
+    }
+    fn refresh_repo_snapshot_in_background(&mut self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.owner.read(cx).iced_catalog().cloned() else {
+            return;
+        };
+        let key = chrome_cache::RepoSnapshot::catalog_key(&catalog);
+        cx.spawn(async move |shell, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { chrome_cache::RepoSnapshot::resolve(&catalog) })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.apply_repo_snapshot(&key, snapshot, cx)
+            });
+        })
+        .detach();
+    }
     fn saved_facts_catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
         format!(
             "{}:{}",
@@ -3142,13 +3192,11 @@ impl Shell {
         )
     }
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
+        self.sync_repo_snapshot(cx);
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
             self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
             self.saved_facts_catalog_key = None;
-            let repos_changed = self.repo_snapshot != chrome_cache::RepoSnapshot::default();
-            self.repo_snapshot = Default::default();
-            let changed = repos_changed
-                || self.roster_facts.is_some()
+            let changed = self.roster_facts.is_some()
                 || self.roster_facts_error.is_some()
                 || self.saved_facts_error.is_some()
                 || *self.saved_facts.shared_snapshot() != workspace_bar::SavedFacts::default();
@@ -3166,14 +3214,8 @@ impl Shell {
             return;
         };
         let source = catalog.source.clone();
-        let repo_catalog = catalog.clone();
         let workspaces = catalog.workspaces.clone();
         let key = Self::saved_facts_catalog_key(catalog);
-        // Never offer a previous catalog's local command after a repo/location
-        // edit. The existing facts completion publishes the resolved replacement.
-        if self.saved_facts_catalog_key.as_ref() != Some(&key) {
-            self.repo_snapshot = Default::default();
-        }
         self.saved_facts_catalog_key = Some(key);
         self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
         let generation = self.saved_facts_generation;
@@ -3202,7 +3244,6 @@ impl Shell {
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let tasks = data::TaskSource::resolve(&source, cx);
         let cache = self.read_cache.clone();
-        let previous_repos = self.repo_snapshot.clone();
         let previous_facts = self.saved_facts.shared_snapshot();
         let previous_roster = self.roster_facts.clone();
         let previous_error = self.saved_facts_error.clone();
@@ -3212,7 +3253,6 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
-                        let repos = chrome_cache::RepoSnapshot::resolve(&repo_catalog);
                         let facts = workspace_bar::SavedFacts::read_from(
                             &source,
                             &workspaces,
@@ -3241,7 +3281,6 @@ impl Shell {
                             roster_error,
                             facts_changed,
                             roster_changed,
-                            repos,
                         )
                     })
                 })
@@ -3262,9 +3301,7 @@ impl Shell {
                 if result.0.is_ok() {
                     shell.connect_remotes(cx);
                 }
-                let repos_changed = result.6 != previous_repos;
-                shell.repo_snapshot = result.6;
-                if !result.4 && !result.5 && !repos_changed {
+                if !result.4 && !result.5 {
                     return;
                 }
                 if result.5 {

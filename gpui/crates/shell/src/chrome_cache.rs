@@ -173,8 +173,8 @@ impl Chrome {
     }
 }
 
-/// Catalog-scoped identities and run settings, resolved alongside saved facts
-/// on the background executor. Render and run creation share these keys.
+/// Repo-scoped identities and run settings. Resolve at startup/on repo edits,
+/// then refresh in the background. Render and run creation share these keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RepoSnapshot {
     pub workspaces: HashMap<WorkspaceId, Vec<ResolvedRepo>>,
@@ -188,6 +188,24 @@ pub(super) struct ResolvedRepo {
     pub command: Option<String>,
 }
 impl RepoSnapshot {
+    pub(super) fn catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
+        let workspaces: Vec<_> = catalog
+            .workspaces
+            .iter()
+            .map(|w| {
+                (
+                    &w.dir,
+                    &w.home,
+                    &w.repos,
+                    &w.location,
+                    &w.remote_session,
+                    &w.run_command,
+                )
+            })
+            .collect();
+        serde_json::to_string(&(&catalog.source, workspaces, &catalog.repos))
+            .expect("repo catalog inputs serialize")
+    }
     pub(super) fn resolve(catalog: &workspace_config::IcedCatalog) -> Self {
         use gitterm_core::{remote::config::WorkspaceLocationConfig, workspace_config::RepoKey};
         let mut keys = HashMap::new();
@@ -202,7 +220,7 @@ impl RepoSnapshot {
                 .or_insert_with(|| {
                     #[cfg(test)]
                     crate::typing_redraw_tests::REPO_KEY_RESOLVES
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        .set(crate::typing_redraw_tests::REPO_KEY_RESOLVES.get() + 1);
                     RepoKey::of_config(dir, location)
                 })
                 .clone()
