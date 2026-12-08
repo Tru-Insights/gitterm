@@ -48,8 +48,8 @@ pub fn load_claude_session(
     load_claude_session_with_delegations(projects, session_id, cwd, &[])
 }
 
-/// Read a saved session with Iced's delegation anchors restored before replay.
-/// The original loader keeps its anchor-free output for existing callers.
+/// Read a saved session with delegation anchors restored before replay.
+/// Roster metadata also places cards requested outside the transcript.
 pub fn load_claude_session_with_delegations(
     projects: &Path,
     session_id: &str,
@@ -565,12 +565,16 @@ const REQUEST_TOOLS: [&str; 3] = ["review_request", "consult_request", "delegate
 /// for from the page (Review…, Re-run) goes before the first entry written
 /// after its `created_at`. One placed by neither is left out, and its card
 /// goes at the end. `delegations` are (id, created_at), oldest first.
+/// Request results supply their own ids, even when the agent's roster has not
+/// arrived yet; the roster supplies creation times for requests from the page.
 pub fn history_anchor_positions(
     entries: &[TimedEntry],
     delegations: &[(String, String)],
 ) -> Vec<(usize, String)> {
     let mut request_calls: HashSet<&str> = HashSet::new();
     let mut request_results: Vec<(usize, &str)> = Vec::new();
+    let mut discovered = Vec::new();
+    let mut seen = HashSet::new();
     for (index, timed) in entries.iter().enumerate() {
         match &timed.entry {
             TranscriptEntry::Harness(HarnessEvent::ItemStarted {
@@ -583,17 +587,34 @@ pub fn history_anchor_positions(
                 id,
                 output,
                 is_error: false,
-            }) if request_calls.contains(id.as_str()) => request_results.push((index, output)),
+            }) if request_calls.contains(id.as_str()) => {
+                request_results.push((index, output));
+                if let Some(id) = delegation_result_id(output) {
+                    if seen.insert(id.clone()) {
+                        discovered.push((index + 1, id));
+                    }
+                }
+            }
             _ => {}
         }
     }
+    let requested: HashMap<_, _> = discovered
+        .iter()
+        .map(|(index, id)| (id.as_str(), *index))
+        .collect();
+    let mut placed = HashSet::new();
     let mut positions: Vec<(usize, String)> = delegations
         .iter()
         .filter_map(|(id, created_at)| {
-            let after_result = request_results
-                .iter()
-                .find(|(_, output)| output.contains(id.as_str()))
-                .map(|(index, _)| index + 1);
+            if !placed.insert(id.as_str()) {
+                return None;
+            }
+            let after_result = requested.get(id.as_str()).copied().or_else(|| {
+                request_results
+                    .iter()
+                    .find(|(_, output)| output.contains(id.as_str()))
+                    .map(|(index, _)| index + 1)
+            });
             let by_time = || {
                 let created = parse_time(created_at)?;
                 Some(
@@ -614,9 +635,49 @@ pub fn history_anchor_positions(
                 .map(|index| (index, id.clone()))
         })
         .collect();
+    positions.extend(
+        discovered
+            .iter()
+            .filter(|(_, id)| !placed.contains(id.as_str()))
+            .cloned(),
+    );
     // Stable: delegations at one index keep their oldest-first order.
     positions.sort_by_key(|(index, _)| *index);
     positions
+}
+
+/// Task MCP replies are JSON, either flattened text or the MCP content envelope.
+/// Only the result's own id counts: quoted briefs and nested task records can
+/// mention unrelated delegations.
+fn delegation_result_id(output: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(output).ok()?;
+    if value.get("isError").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let id = |value: &Value| {
+        value
+            .get("delegation_id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    id(&value)
+        .or_else(|| value.get("structuredContent").and_then(id))
+        .or_else(|| {
+            value
+                .get("content")
+                .unwrap_or(&value)
+                .as_array()?
+                .iter()
+                .find_map(|block| {
+                    if block.get("type").and_then(Value::as_str) != Some("text") {
+                        return None;
+                    }
+                    let text = block.get("text")?.as_str()?;
+                    let result: Value = serde_json::from_str(text).ok()?;
+                    id(&result)
+                })
+        })
 }
 
 /// A Claude tool name for one of `REQUEST_TOOLS` on GitTerm's task server
