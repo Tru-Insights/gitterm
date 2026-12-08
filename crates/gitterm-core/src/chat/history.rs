@@ -823,6 +823,11 @@ pub fn history_timeline(
             HistoryEvent::Harness(HarnessEvent::TurnCompleted { .. })
         );
         let started = history_subagent_started(&event).map(str::to_string);
+        if let Some(at_ms) = at_ms {
+            timeline.push(HistoryEvent::Other(serde_json::json!({
+                "kind": "history_timestamp", "at_ms": at_ms, "at": timed.at
+            })));
+        }
         if is_turn_end {
             if let Some(at_ms) = at_ms {
                 timeline.push(HistoryEvent::Other(turn_timing(None, Some(at_ms))));

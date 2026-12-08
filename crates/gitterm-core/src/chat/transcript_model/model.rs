@@ -1,6 +1,10 @@
 #[path = "roster.rs"]
 pub mod roster;
 
+#[path = "placement.rs"]
+mod placement;
+pub use placement::{DelegationSummary, RowInsertion};
+
 use crate::chat::transcript_model::events::*;
 use serde_json::Value;
 use std::{
@@ -418,6 +422,13 @@ pub struct ChatModel {
     turn_end: HashMap<String, u64>,
     next_id: u64,
     recorded_time: Option<u64>,
+    recorded_source_time: Option<placement::SourceTime>,
+    delegation_rows: HashMap<String, usize>,
+    history_positions: Vec<placement::HistoryPosition>,
+    /// Structural insertions since the view last refreshed, in final row order.
+    pub insertions: Vec<RowInsertion>,
+    /// New text row id -> retained prefix id, for folds and find occurrences.
+    pub split_rows: Vec<(u64, u64)>,
     /// The harness, for Iced's `harnessName()` and `isAcp()` in notes.
     pub backend: Option<gitterm_core::chat::types::AgentBackend>,
     /// Ids of tool rows whose result arrived since the view last drained
@@ -595,6 +606,9 @@ impl ChatModel {
         }
     }
     fn note(&mut self, kind: RowKind, scope: &str, text: String) -> usize {
+        // Later deltas must not merge across a visible source event: a late
+        // delegation can belong between this note and that later output.
+        self.streams.remove(scope);
         let body = if kind == RowKind::Error {
             preformatted(&text)
         } else {
@@ -711,6 +725,8 @@ impl ChatModel {
         model.reopened.clear();
         model.live = false;
         model.replaying = false;
+        model.insertions.clear();
+        model.split_rows.clear();
         model
     }
     /// Rows are a disposable projection of core State::conversation.
@@ -732,12 +748,20 @@ impl ChatModel {
         model.reopened.clear();
         model.live = false;
         model.replaying = false;
+        model.insertions.clear();
+        model.split_rows.clear();
         model
     }
     pub fn apply_agent(&mut self, event: &gitterm_core::chat::state::AgentEvent) -> Vec<usize> {
         use gitterm_core::chat::state::AgentEvent;
+        let source_time = self.recorded_source_time.take();
         self.live = true;
         let entry = match event {
+            AgentEvent::Other(value) if value["kind"] == "history_timestamp" => {
+                self.recorded_time = value["at_ms"].as_u64();
+                self.recorded_source_time = value["at"].as_str().and_then(placement::timestamp);
+                return vec![];
+            }
             AgentEvent::Harness(event) => Entry::Harness(event.clone()),
             AgentEvent::Other(value) if value["kind"] == "turn_timing" => Entry::TurnTiming {
                 start_ms: value["start_ms"].as_u64(),
@@ -811,11 +835,7 @@ impl ChatModel {
                     return vec![];
                 };
                 let key = format!("dlg:{id}");
-                if self
-                    .rows
-                    .iter()
-                    .any(|row| row.roster_id.as_deref() == Some(&key))
-                {
+                if self.delegation_rows.contains_key(id) {
                     return vec![];
                 }
                 // Iced's newCard ends the current text/thinking segment.
@@ -827,6 +847,7 @@ impl ChatModel {
                     String::new(),
                 );
                 self.rows[index].roster_id = Some(key);
+                self.delegation_rows.insert(id.into(), index);
                 return vec![index];
             }
             // Iced's `legacyEvent`: what no other entry point takes (pi).
@@ -863,6 +884,7 @@ impl ChatModel {
             _ => None,
         };
         let at_ms = self.recorded_time.take();
+        self.recorded_source_time = source_time;
         let changed = self.apply(&Record { at_ms, entry });
         if let Some(images) = images {
             if let Some(&index) = changed.first() {
@@ -899,29 +921,7 @@ impl ChatModel {
         &mut self,
         card: crate::chat::transcript_model::delegation::DelegationCard,
     ) -> Vec<usize> {
-        let key = format!("dlg:{}", card.delegation.delegation_id);
-        let index = self
-            .rows
-            .iter()
-            .position(|row| row.roster_id.as_deref() == Some(&key))
-            .unwrap_or_else(|| {
-                self.streams.remove("");
-                self.push(RowKind::Delegation, "", String::new(), String::new())
-            });
-        let row = &mut self.rows[index];
-        if row.delegation.as_ref() == Some(&card) {
-            return vec![];
-        }
-        row.title = format!(
-            "{} · {} · {}",
-            card.header(),
-            card.target(),
-            card.state_text(crate::chat::transcript_model::composer::now_ms())
-        );
-        row.body = card.body();
-        row.roster_id = Some(key);
-        row.delegation = Some(card);
-        vec![index]
+        self.upsert_delegations(vec![card])
     }
     /// Iced's `turn` once live: the first row of the turn in flight.
     pub fn live_turn_start(&self) -> Option<usize> {
@@ -933,6 +933,7 @@ impl ChatModel {
     /// Returns changed row indexes so UI text state can update without scanning history.
     pub fn apply(&mut self, record: &Record) -> Vec<usize> {
         self.live = true;
+        self.record_history_position(record);
         let mut changed = vec![];
         self.entry(&record.entry, record.at_ms, "", &mut changed);
         changed.sort_unstable();
@@ -1026,6 +1027,7 @@ impl ChatModel {
                     literal(body),
                 );
                 self.rows[index].roster_id = Some(format!("dlg:{id}"));
+                self.delegation_rows.insert(id.clone(), index);
                 changed.push(index);
             }
         }

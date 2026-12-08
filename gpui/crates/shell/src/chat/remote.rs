@@ -84,6 +84,30 @@ impl PendingStop {
     }
 }
 impl ChatPane {
+    pub(crate) fn set_remote_workers(
+        &mut self,
+        remote: &RemoteAgentConfig,
+        workspace: &str,
+        workers: &[gitterm_core::remote::protocol::v6::WorkerSummary],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(binding) = &self.remote else { return };
+        if crate::remote_workspaces::worker_key(&binding.agent, workspace)
+            != crate::remote_workspaces::worker_key(remote, workspace)
+            || binding.tools_workspace.as_deref() != Some(workspace)
+        {
+            return;
+        }
+        let uid = &self.controller.target.session_uid;
+        let summaries = workers
+            .iter()
+            .filter(|worker| !worker.delegation_id.is_empty() && worker.parent_session_uid == *uid)
+            .map(gitterm_gpui_chat::model::DelegationSummary::from)
+            .collect();
+        self.view
+            .update(cx, |view, cx| view.set_delegation_summaries(summaries, cx));
+    }
+
     pub(super) fn stop_restoring_remote(&self) -> Result<()> {
         if (!self.history_loading && self.deferred_history.is_none())
             || self.controller.runtime.is_some()

@@ -7075,6 +7075,7 @@ impl Shell {
                     continue;
                 }
                 let view = view.clone();
+                self.sync_remote_chat_roster(w.workspace.id, &view, cx);
                 let subscription = cx.subscribe_in(
                     &view,
                     window,

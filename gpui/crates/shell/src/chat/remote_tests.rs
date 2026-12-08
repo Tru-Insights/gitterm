@@ -400,6 +400,86 @@ fn detach(pane: &Entity<ChatPane>, call: Call, f: &Fixture, cx: &mut gpui::Visua
 }
 
 #[gpui::test]
+fn remote_reopen_places_late_owner_summary_and_rejects_other_owners(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat::history::{
+        HistoryEvent, history_timeline, parse_claude_transcript_timed,
+    };
+    use gitterm_core::remote::protocol::v6::WorkerSummary;
+    let f = Fixture::new(cx, true);
+    let source = [
+        serde_json::json!({"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"content":"prompt"}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:01:00Z","message":{"content":[{"type":"text","text":"before"}]}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:03:00Z","message":{"content":[{"type":"text","text":"after"}]}}),
+        serde_json::json!({"type":"user","timestamp":"2026-12-01T10:04:00Z","message":{"content":"last prompt"}}),
+    ].into_iter().map(|line|line.to_string()+"\n").collect::<String>();
+    *f.fake.history.lock().unwrap() = history_timeline(parse_claude_transcript_timed(&source), &[])
+        .into_iter()
+        .map(|event| match event {
+            HistoryEvent::Harness(event) => AgentEvent::Harness(event),
+            HistoryEvent::Other(value) => AgentEvent::Other(value),
+        })
+        .collect();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        let mut pane = f.pane(Some("placeholder-session"), window, cx);
+        pane.remote.as_mut().unwrap().tools_workspace = Some("Fixture".into());
+        pane
+    });
+    wait(cx, |cx| pane.read_with(cx, |pane, _| !pane.history_loading));
+    crate::workspace_bar::tests::draw(cx);
+    let worker = WorkerSummary {
+        delegation_id: "remote-page-review".into(),
+        parent_session_uid: "placeholder-caller".into(),
+        delegation_kind: "review".into(),
+        delegation_status: "completed".into(),
+        title: "Fixture review".into(),
+        created_at: "2026-12-01T10:02:00Z".into(),
+        ..Default::default()
+    };
+    let view = pane.read_with(cx, |pane, _| pane.view.clone());
+    let count = view.read_with(cx, |view, cx| view.scroller().read(cx).item_count());
+    pane.update(cx, |pane, cx| {
+        assert!(crate::task_panel::host(cx).is_none());
+        let mut other = worker.clone();
+        other.parent_session_uid = "another-parent".into();
+        pane.set_remote_workers(&f.agent, "Fixture", &[other], cx);
+        pane.set_remote_workers(&f.agent, "Other", std::slice::from_ref(&worker), cx);
+        let mut other = f.agent.clone();
+        other.endpoint = "http://another.invalid:1".into();
+        pane.set_remote_workers(&other, "Fixture", std::slice::from_ref(&worker), cx);
+    });
+    crate::workspace_bar::tests::draw(cx);
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.scroller().read(cx).item_count()),
+        count
+    );
+    pane.update(cx, |pane, cx| {
+        pane.set_remote_workers(&f.agent, "Fixture", std::slice::from_ref(&worker), cx)
+    });
+    crate::workspace_bar::tests::draw(cx);
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.scroller().read(cx).item_count()),
+        count + 2
+    );
+    let prefix = cx.debug_bounds("transcript-row-1").unwrap();
+    let card = cx.debug_bounds("transcript-row-3").unwrap();
+    let suffix = cx.debug_bounds("transcript-row-4").unwrap();
+    let last = cx.debug_bounds("transcript-row-2").unwrap();
+    assert!(prefix.top() < card.top() && card.top() < suffix.top() && suffix.top() < last.top());
+    pane.update(cx, |pane, cx| {
+        pane.set_remote_workers(&f.agent, "Fixture", vec![worker].as_slice(), cx)
+    });
+    crate::workspace_bar::tests::draw(cx);
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.scroller().read(cx).item_count()),
+        count + 2
+    );
+    assert!(
+        f.calls.try_recv().is_err(),
+        "history and summaries must not launch a runtime"
+    );
+}
+
+#[gpui::test]
 fn golive20b_remote_start_permission_close_and_legacy(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, false);
     let (pane, cx) = cx.add_window_view(|window, cx| f.pane(None, window, cx));

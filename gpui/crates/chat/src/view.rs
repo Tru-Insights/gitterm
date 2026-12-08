@@ -183,6 +183,9 @@ pub struct ChatView {
     pub(crate) review: review_ui::ReviewComposer,
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
+    pending_delegations: Option<Vec<crate::delegation::DelegationCard>>,
+    delegation_summaries: Vec<crate::model::DelegationSummary>,
+    summaries_pending: bool,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
@@ -368,6 +371,9 @@ impl ChatView {
             review: review_ui::ReviewComposer::new(window, cx),
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
+            pending_delegations: None,
+            delegation_summaries: vec![],
+            summaries_pending: false,
             roster_clocks: HashMap::new(),
             transcript_surface,
             visual_placements: Default::default(),
@@ -501,18 +507,62 @@ impl ChatView {
 
     pub fn set_delegations(
         &mut self,
+        mut cards: Vec<crate::delegation::DelegationCard>,
+        cx: &mut Context<Self>,
+    ) {
+        for card in &mut cards {
+            card.checkout_head = self.checkout_head.clone();
+        }
+        if self.pending_delegations.is_none() && self.model.delegations_match(&cards) {
+            return;
+        }
+        if self.pending_delegations.as_ref() != Some(&cards) {
+            self.pending_delegations = Some(cards);
+            Self::notify_transcript(cx);
+        }
+    }
+
+    fn apply_delegations(
+        &mut self,
         cards: Vec<crate::delegation::DelegationCard>,
         cx: &mut Context<Self>,
     ) {
         let count = self.model.rows.len();
         let following = self.scroller.read(cx).is_following_tail();
-        let mut changed = Vec::new();
-        // Registry order is newest-first for the roster; new transcript cards
-        // arrive oldest-first when replay has no stored anchor for them.
-        for mut card in cards.into_iter().rev() {
-            card.checkout_head = self.checkout_head.clone();
-            changed.extend(self.model.upsert_delegation(card));
+        // Registry order is newest-first; equal-time cards keep appearance order.
+        let cards = cards
+            .into_iter()
+            .rev()
+            .map(|mut card| {
+                card.checkout_head = self.checkout_head.clone();
+                card
+            })
+            .collect();
+        let changed = self.model.upsert_delegations(cards);
+        if !changed.is_empty() {
+            self.refresh_rows(count, following, changed, cx);
         }
+    }
+
+    /// Remote owner summaries are display-only; no local task or action is invented.
+    pub fn set_delegation_summaries(
+        &mut self,
+        summaries: Vec<crate::model::DelegationSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.delegation_summaries != summaries {
+            self.delegation_summaries = summaries;
+            self.summaries_pending = true;
+            Self::notify_transcript(cx);
+        }
+    }
+
+    fn apply_delegation_summaries(&mut self, cx: &mut Context<Self>) {
+        let count = self.model.rows.len();
+        let following = self.scroller.read(cx).is_following_tail();
+        let changed = self
+            .model
+            .upsert_delegation_summaries(self.delegation_summaries.clone());
         if !changed.is_empty() {
             self.refresh_rows(count, following, changed, cx);
         }
@@ -1290,6 +1340,7 @@ impl ChatView {
         self.sync_activity_tick(cx);
         match update.presentation {
             Some(Presentation::Replay) => {
+                self.summaries_pending = true;
                 self.derived = derived::Cache::default();
                 self.model = ChatModel::from_conversation_for(
                     &state.conversation,
@@ -1874,14 +1925,72 @@ impl ChatView {
         changed: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
+        let insertions = std::mem::take(&mut self.model.insertions);
+        let split_rows = std::mem::take(&mut self.model.split_rows);
+        let inserted: usize = insertions.iter().map(|insertion| insertion.count).sum();
+        if !insertions.is_empty() {
+            let mut old = std::mem::take(&mut self.row_views).into_iter();
+            let mut shifts = Vec::with_capacity(insertions.len());
+            let mut total = 0;
+            for insertion in &insertions {
+                let before = insertion.index - self.row_views.len();
+                self.row_views.extend(old.by_ref().take(before));
+                self.row_views
+                    .extend(std::iter::repeat_n(None, insertion.count));
+                shifts.push((insertion.index - total, total + insertion.count));
+                total += insertion.count;
+            }
+            self.row_views.extend(old);
+            let remap = |index: usize| {
+                let at = shifts.partition_point(|(before, _)| *before <= index);
+                index + at.checked_sub(1).map_or(0, |at| shifts[at].1)
+            };
+            for (index, _) in &mut self.recent_rows {
+                *index = remap(*index);
+            }
+            self.history_start = remap(self.history_start);
+            for found in &mut self.find.matches {
+                found.row = remap(found.row);
+            }
+        }
+        for insertion in &insertions {
+            let index = insertion.index;
+            let count = insertion.count;
+            self.scroller
+                .update(cx, |state, cx| state.insert(index, count, cx));
+            if let Some(saved) = &self.find.saved_scroller {
+                saved.update(cx, |state, cx| state.insert(index, count, cx));
+            }
+        }
+        if let Some(first) = insertions.first() {
+            for (index, view) in self.row_views.iter().enumerate().skip(first.index) {
+                if let Some(view) = view {
+                    view.update(cx, |view, _| view.index = index);
+                }
+            }
+        }
         self.refresh_external_roster();
         self.sync_activity_tick(cx);
         self.derived.invalidate();
         self.row_views.resize(self.model.rows.len(), None);
         // Iced opens a live thinking block (a replayed one starts closed)...
-        for row in &self.model.rows[count..] {
+        let appended_start = count + inserted;
+        let new_rows: Vec<_> = insertions
+            .iter()
+            .flat_map(|insertion| insertion.index..insertion.index + insertion.count)
+            .chain(appended_start..self.model.rows.len())
+            .collect();
+        for &index in &new_rows {
+            let row = &self.model.rows[index];
             if row.kind == RowKind::Thinking {
                 self.folded.insert(row.id, true);
+            }
+        }
+        for &(id, source) in &split_rows {
+            if let Some(&open) = self.folded.get(&source) {
+                self.folded.insert(id, open);
+            } else {
+                self.folded.remove(&id);
             }
         }
         // ...and closes a tool card when its result arrives, even one opened by hand.
@@ -1918,12 +2027,12 @@ impl ChatView {
         if !changed.is_empty() && !following {
             self.new_messages = true;
         }
-        let prompt = self.model.rows[count..]
+        let prompt = new_rows
             .iter()
-            .any(|row| row.kind == RowKind::User);
+            .any(|&index| self.model.rows[index].kind == RowKind::User);
         let output = self.model.rows.len() > count || !changed.is_empty();
         self.scroller.update(cx, |state, cx| {
-            state.append(self.model.rows.len() - count, cx);
+            state.append(self.model.rows.len() - count - inserted, cx);
             for &index in &changed {
                 state.remeasure_items(index..index + 1, cx);
             }
@@ -1952,7 +2061,7 @@ impl ChatView {
         self.sync_runs(cx);
         self.sync_queued(cx);
         if self.find_open && !self.find.query.is_empty() {
-            self.find.refresh(&self.model, &changed);
+            self.find.refresh(&self.model, &changed, &split_rows);
             for index in 0..self.row_views.len() {
                 self.update_row_find(index, cx);
             }
@@ -1968,6 +2077,14 @@ impl Focusable for ChatView {
 }
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A hidden chat retains the owner's latest projection and does no
+        // placement or row work until the transcript is shown.
+        if let Some(cards) = self.pending_delegations.take() {
+            self.apply_delegations(cards, cx);
+        }
+        if std::mem::take(&mut self.summaries_pending) {
+            self.apply_delegation_summaries(cx);
+        }
         self.frame += 1;
         let palette = self.appearance.palette();
         // `set_read_only` has no window; the placeholder follows it here.

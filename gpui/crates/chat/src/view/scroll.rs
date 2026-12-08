@@ -165,6 +165,13 @@ impl TranscriptScrollerState {
         cx.notify();
         true
     }
+    pub(super) fn insert(&mut self, index: usize, count: usize, cx: &mut Context<Self>) {
+        self.list.splice(index..index, count);
+        if index > 0 {
+            self.list.remeasure_items(index - 1..index);
+        }
+        cx.notify();
+    }
     pub fn remeasure(&mut self, cx: &mut Context<Self>) {
         self.list.remeasure();
         cx.notify();

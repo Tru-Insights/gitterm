@@ -28,6 +28,177 @@ pub(super) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn late_page_card_preserves_retained_views_find_and_scroll(cx: &mut TestAppContext) {
+    let records = vec![
+        Record {
+            at_ms: Some(0),
+            entry: Entry::UserPrompt("prompt".into()),
+        },
+        Record {
+            at_ms: Some(100),
+            entry: Entry::Harness(HarnessEvent::TextDelta("before".into())),
+        },
+        Record {
+            at_ms: Some(1000),
+            entry: Entry::Harness(HarnessEvent::ThinkingDelta("thinking".into())),
+        },
+        Record {
+            at_ms: Some(2000),
+            entry: Entry::Harness(HarnessEvent::ItemStarted {
+                id: "retained".into(),
+                kind: ItemKind::ToolCall {
+                    name: "Bash".into(),
+                    input: serde_json::json!({}),
+                },
+            }),
+        },
+        Record {
+            at_ms: Some(3000),
+            entry: Entry::UserPrompt("needle".into()),
+        },
+    ];
+    let (chat, cx) = setup(records, cx);
+    draw(cx);
+    let retained = chat.update_in(cx, |view, window, cx| {
+        let retained = view.row(3, window, cx);
+        view.folded.insert(view.model.rows[3].id, true);
+        view.open_find(&Find, window, cx);
+        view.change_find("needle".into(), window, cx);
+        retained
+    });
+    let summary = crate::model::DelegationSummary {
+        id: "late-page".into(),
+        created_at: "1970-01-01T00:00:00.500Z".into(),
+        title: "Review · completed".into(),
+        body: "summary".into(),
+    };
+    chat.update(cx, |view, cx| {
+        view.set_delegation_summaries(vec![summary.clone()], cx)
+    });
+    draw(cx);
+    chat.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.model.rows[2].roster_id.as_deref(),
+            Some("dlg:late-page")
+        );
+        assert_eq!(
+            view.row_views[4].as_ref().unwrap().entity_id(),
+            retained.entity_id()
+        );
+        assert_eq!(retained.read(cx).index, 4);
+        assert_eq!(retained.read(cx).row.id, view.model.rows[4].id);
+        assert_eq!(view.folded.get(&view.model.rows[4].id), Some(&true));
+        assert_eq!(view.find.active().unwrap().row, 5);
+        assert_eq!(view.scroller.read(cx).item_count(), 6);
+        assert_eq!(
+            view.find
+                .saved_scroller
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .item_count(),
+            6
+        );
+    });
+    let revision = chat.read_with(cx, |view, _| view.replay_position);
+    chat.update(cx, |view, cx| {
+        view.set_delegation_summaries(vec![summary], cx)
+    });
+    draw(cx);
+    assert_eq!(chat.read_with(cx, |view, _| view.replay_position), revision);
+}
+
+#[gpui::test]
+fn late_page_card_keeps_the_readers_logical_scroll_anchor(cx: &mut TestAppContext) {
+    let records = (0..200)
+        .map(|n| Record {
+            at_ms: Some(n * 1000),
+            entry: Entry::UserPrompt(format!("prompt {n}\n{}", "a line\n".repeat(8))),
+        })
+        .collect();
+    let (chat, cx) = setup(records, cx);
+    draw(cx);
+    chat.update(cx, |view, cx| {
+        view.history_start = 0;
+        view.scroller.update(cx, |state, cx| {
+            state.scroll_to_offset(
+                gpui::ListOffset {
+                    item_ix: 120,
+                    offset_in_item: px(5.),
+                },
+                cx,
+            )
+        });
+    });
+    draw(cx);
+    let before = chat.read_with(cx, |view, cx| {
+        let top = view.scroller.read(cx).logical_scroll_top();
+        (view.model.rows[top.item_ix].id, top.offset_in_item)
+    });
+    chat.update(cx, |view, cx| {
+        view.set_delegation_summaries(
+            vec![crate::model::DelegationSummary {
+                id: "late-page".into(),
+                created_at: "1970-01-01T00:00:00.500Z".into(),
+                title: "Review".into(),
+                body: String::new(),
+            }],
+            cx,
+        );
+        // Placement waits for rendering, including while the view is hidden.
+        assert_eq!(view.model.rows.len(), 200);
+    });
+    draw(cx);
+    chat.read_with(cx, |view, cx| {
+        let top = view.scroller.read(cx).logical_scroll_top();
+        assert_eq!(
+            (view.model.rows[top.item_ix].id, top.offset_in_item),
+            before
+        );
+        assert_eq!(view.model.rows.len(), 201);
+    });
+}
+
+#[gpui::test]
+fn late_page_card_keeps_the_selected_find_occurrence_in_the_suffix(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(
+        vec![
+            Record {
+                at_ms: Some(100),
+                entry: Entry::Harness(HarnessEvent::TextDelta("needle first\n\n".into())),
+            },
+            Record {
+                at_ms: Some(1000),
+                entry: Entry::Harness(HarnessEvent::TextDelta("needle second".into())),
+            },
+        ],
+        cx,
+    );
+    draw(cx);
+    chat.update_in(cx, |view, window, cx| {
+        view.open_find(&Find, window, cx);
+        view.change_find("needle".into(), window, cx);
+        view.find.current = Some(1);
+        view.set_delegation_summaries(
+            vec![crate::model::DelegationSummary {
+                id: "late-page".into(),
+                created_at: "1970-01-01T00:00:00.500Z".into(),
+                title: "Review".into(),
+                body: String::new(),
+            }],
+            cx,
+        );
+    });
+    draw(cx);
+    chat.read_with(cx, |view, _| {
+        let active = view.find.active().unwrap();
+        assert_eq!(view.model.rows[active.row].body, "needle second");
+        assert_eq!(active.occurrence, 0);
+        assert_eq!(view.find.matches.len(), 2);
+    });
+}
+
 struct ChatPair([Entity<ChatView>; 2]);
 impl Render for ChatPair {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

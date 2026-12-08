@@ -43,11 +43,19 @@ mod tests {
                 delegation_kind: "implement".into(),
                 delegation_status: "blocked".into(),
                 parent_session_uid: "10000000-0000-4000-8000-000000000001".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
             }],
         };
         assert_eq!(
             ListWorkerSummariesResponse::decode(response.encode_to_vec().as_slice()).unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn older_worker_summary_has_unknown_creation_time() {
+        let row = WorkerSummary::decode(b"\x52\x06review".as_slice()).unwrap();
+        assert_eq!(row.delegation_id, "review");
+        assert!(row.created_at.is_empty());
     }
 }

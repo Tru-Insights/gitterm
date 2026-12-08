@@ -627,6 +627,8 @@ message WorkerSummary {
   string delegation_status = 12;
   // Opaque chat identity, used to warn before closing a worker's parent.
   string parent_session_uid = 13;
+  // Owner creation time (RFC3339); absent on older agents means unknown.
+  string created_at = 14;
 }
 message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }
 
