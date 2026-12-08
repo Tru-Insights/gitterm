@@ -1023,3 +1023,51 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
     host.update(vcx, |host, cx| host.quit(cx));
 }
+
+#[gpui::test]
+fn tru150_mirror_disconnect_logs_cause_once(cx: &mut TestAppContext) {
+    if child("tru150_mirror_disconnect_logs_cause_once") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    for cause in [Some("event stream error (invalid argument): fixture rejection"), None] {
+        let fake = Arc::new(MirrorFake::default());
+        let peer = mirror_peer(&fake, &fixture);
+        let (owner, _) = start_mirror(&fixture, fake, true, cx);
+        drop(peer.commands);
+        if let Some(cause) = cause {
+            peer.events.send(MirrorEvent::Disconnected { reason: cause.into() }).unwrap();
+        }
+        drop(peer.events);
+        mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| owner.notice.as_ref().is_some_and(|n| n.starts_with("Agent disconnected ("))));
+        let expected = cause.unwrap_or("event stream closed without a terminal cause");
+        owner.read_with(cx, |owner, _| {
+            assert_eq!(owner.notice.as_deref(), Some(format!("Agent disconnected ({expected}); tasks are read-only until it reconnects").as_str()));
+            assert!(!owner.chat_mcp_ready());
+        });
+        owner.update(cx, |owner, _| owner.shutdown());
+    }
+}
+
+#[gpui::test]
+fn tru150_mirror_readiness_timeout_logs_once(cx: &mut TestAppContext) {
+    if child("tru150_mirror_readiness_timeout_logs_once") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    // Keep both halves alive without ReplayDone: only the readiness deadline
+    // may end this connection, rather than an EOF or a transport error.
+    let _peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if owner.read_with(cx, |owner, _| owner.notice.as_ref().is_some_and(|n| n.contains("not ready within 15 seconds"))) { break; }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        cx.executor().advance_clock(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() >= Duration::from_secs(15));
+    owner.update(cx, |owner, _| owner.shutdown());
+}

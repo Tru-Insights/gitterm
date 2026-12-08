@@ -2794,3 +2794,7 @@ mod live_tests {
         assert_eq!(std::fs::read(&seed).unwrap(), b"keep old preview seed");
     }
 }
+
+#[cfg(test)]
+#[path = "task_host_link_scale_tests.rs"]
+mod link_scale_tests;

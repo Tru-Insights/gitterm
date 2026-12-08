@@ -3143,6 +3143,29 @@ mod live_writes {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if name == "tru150_mirror_readiness_timeout_logs_once" {
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                log.matches("Agent disconnected (not ready within 15 seconds);")
+                    .count(),
+                1,
+                "{log}"
+            );
+        }
+        if name == "tru150_mirror_disconnect_logs_cause_once" {
+            let log = String::from_utf8_lossy(&output.stderr);
+            for cause in [
+                "event stream error (invalid argument): fixture rejection",
+                "event stream closed without a terminal cause",
+            ] {
+                assert_eq!(
+                    log.matches(&format!("Agent disconnected ({cause});"))
+                        .count(),
+                    1,
+                    "{log}"
+                );
+            }
+        }
         if name == "tru274_w6a_bg116_quit_logs_surviving_children" {
             let log = String::from_utf8_lossy(&output.stderr);
             assert!(

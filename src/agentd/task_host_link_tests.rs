@@ -498,6 +498,28 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
         let mut link = reconnect(&backend, &hello).await;
         assert_eq!(next(&mut link).await, Event::ReplayDone);
         link.commands.send(Command::Ready).unwrap();
+        link.commands
+            .send(Command::Deliver(Deliver {
+                id: "invalid".into(),
+                session_uid: "invalid".into(),
+                prompt: String::new(),
+            }))
+            .unwrap();
+        let Event::Disconnected { reason } = next(&mut link).await else {
+            panic!("expected terminal stream cause");
+        };
+        assert!(
+            reason.contains("InvalidArgument") || reason.contains("invalid argument"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Deliver requires UUID id, UUID session_uid and prompt"),
+            "{reason}"
+        );
+        assert!(
+            link.events.recv().await.is_none(),
+            "one terminal event only"
+        );
         drop(link.events);
         drop(link.commands);
         link.completed.await.unwrap();

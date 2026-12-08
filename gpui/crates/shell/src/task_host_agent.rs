@@ -255,6 +255,7 @@ impl TaskHostOwner {
             return;
         }
         match event {
+            Event::Disconnected { .. } => return,
             Event::Registered {
                 session_uid,
                 agent_chat_id,

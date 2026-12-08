@@ -136,6 +136,11 @@ pub(super) async fn receive<T>(
         }
     }
 }
+
+fn disconnect_notice(cause: &str) -> String {
+    format!("Agent disconnected ({cause}); tasks are read-only until it reconnects")
+}
+
 impl TaskHostOwner {
     #[cfg(test)]
     pub(crate) fn test_restart_pane_recipient(&mut self) {
@@ -288,9 +293,20 @@ impl TaskHostOwner {
                 let mut watch_retry = std::time::Instant::now();
                 let mut poll = IngressPoll::default();
                 let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
-                loop {
+                let cause = 'connection: loop {
                     let mut activity = false;
-                    while let Ok(event) = events.try_recv() {
+                    loop {
+                        let event = match events.try_recv() {
+                            Ok(event) => event,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                break 'connection "event stream closed without a terminal cause"
+                                    .into();
+                            }
+                        };
+                        if let crate::local_agent::Event::Disconnected { reason } = event {
+                            break 'connection reason;
+                        }
                         activity = true;
                         if owner
                             .update(cx, |owner, cx| owner.agent_event(generation, event, cx))
@@ -314,9 +330,8 @@ impl TaskHostOwner {
                     if ready {
                         backoff = Duration::from_secs(1);
                     }
-                    if events.is_closed() || (!ready && std::time::Instant::now() > ready_deadline)
-                    {
-                        break;
+                    if !ready && std::time::Instant::now() > ready_deadline {
+                        break "not ready within 15 seconds".into();
                     }
                     if let Some(events) = watch.as_ref() {
                         match events.receiver.try_recv() {
@@ -360,15 +375,12 @@ impl TaskHostOwner {
                         poll.activity();
                     }
                     cx.background_executor().timer(poll.empty_poll(false)).await;
-                }
+                };
                 drop(watch);
                 if owner
                     .update(cx, |owner, cx| {
                         owner.agent_disconnected(cx);
-                        owner.raise(
-                            "Agent disconnected; tasks are read-only until it reconnects".into(),
-                            cx,
-                        );
+                        owner.raise(disconnect_notice(&cause), cx);
                     })
                     .is_err()
                 {

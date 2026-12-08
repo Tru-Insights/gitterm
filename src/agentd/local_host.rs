@@ -87,6 +87,8 @@ fn write_closed(path: &Path, closed: &HashMap<String, u64>) -> Result<(), String
     atomic_write(path, &bytes)
 }
 
+use gitterm_core::session::valid_task_host_uid;
+
 pub struct LocalHost {
     chats: Weak<ClaudeChatRegistry>,
     pub proxy: McpProxy,
@@ -423,10 +425,9 @@ impl LocalHost {
         }
         let mut seen = HashSet::new();
         for pane in &panes.chats {
-            if uuid::Uuid::parse_str(&pane.session_uid).is_err() || !seen.insert(&pane.session_uid)
-            {
+            if !valid_task_host_uid(&pane.session_uid) || !seen.insert(&pane.session_uid) {
                 return Err(Status::invalid_argument(
-                    "PaneChats requires unique UUID session_uids",
+                    "PaneChats requires unique valid pane session_uids",
                 ));
             }
         }
@@ -2766,6 +2767,84 @@ mod tests {
         host.set_pane_chats(PaneChats { chats: vec![pane] })
             .unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn pane_caller_identity_accepts_gpui_and_uuid_without_accepting_arbitrary_keys() {
+        assert!(valid_task_host_uid(&uuid::Uuid::new_v4().to_string()));
+        assert!(valid_task_host_uid("gpui-42-7"));
+        for invalid in [
+            "",
+            "caller",
+            "gpui-0-7",
+            "gpui-42-0",
+            "gpui-42-7-extra",
+            "gpui-+42-7",
+            "gpui-42-7\n",
+            "gpui-999999999999-7",
+        ] {
+            assert!(!valid_task_host_uid(invalid), "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gpui_pane_identity_survives_snapshot_delivery_and_receipt() {
+        use super::super::protocol::v6::{PaneChat, PaneChats, PaneDeliveryResult};
+        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let pane = PaneChat {
+            session_uid: "gpui-42-7".into(),
+            ..Default::default()
+        };
+        host.set_pane_chats(PaneChats {
+            chats: vec![pane.clone()],
+        })
+        .unwrap();
+        // Rejected replacements cannot discard the last admitted snapshot.
+        assert!(host
+            .set_pane_chats(PaneChats {
+                chats: vec![pane.clone(), pane]
+            })
+            .is_err());
+        assert_eq!(host.pane_chats().len(), 1);
+        let sink = super::super::task_host::AgentDeliverySink(Arc::downgrade(&host));
+        let request = DeliveryRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_uid: "gpui-42-7".into(),
+            prompt: "result".into(),
+        };
+        assert_eq!(
+            sink.deliver(request.clone()).await.unwrap(),
+            DeliveryStatus::Held
+        );
+        let mut deliveries = 0;
+        while let Ok(Ok(event)) = events.try_recv() {
+            if let Some(task_host_event::Message::DeliverToPane(delivery)) = event.message {
+                assert_eq!(delivery.session_uid, request.session_uid);
+                deliveries += 1;
+            }
+        }
+        assert_eq!(deliveries, 1);
+        host.pane_delivery_result(PaneDeliveryResult {
+            id: request.id.clone(),
+            status: "delivered".into(),
+            detail: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            sink.deliver(request).await.unwrap(),
+            DeliveryStatus::Delivered
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "receipt retry must not resubmit"
+        );
     }
 
     #[test]
