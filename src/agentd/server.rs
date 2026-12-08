@@ -85,6 +85,7 @@ pub struct GitTermAgentService {
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
     tasks: Option<Arc<super::task_host::AgentTaskHost>>,
+    task_host_error: String,
 }
 
 impl GitTermAgentService {
@@ -102,6 +103,7 @@ impl GitTermAgentService {
             local: None,
             workspace_config_root: None,
             tasks: None,
+            task_host_error: String::new(),
         }
     }
 
@@ -203,7 +205,13 @@ impl GitTermAgentService {
             local,
         ) {
             Ok(owner) => self.tasks = owner,
-            Err(error) => eprintln!("[agent] task ownership refused: {error}"),
+            Err(error) => {
+                eprintln!("[agent] task ownership refused: {error}");
+                if let super::task_host::TaskHostStartError::McpStartup(cause) = error {
+                    local.set_task_host_error(cause.clone());
+                    self.task_host_error = cause;
+                }
+            }
         }
         Ok(self)
     }
@@ -458,6 +466,7 @@ impl GitTermAgent for GitTermAgentService {
             capabilities,
             home_dir,
             owns_tasks,
+            task_host_error: self.task_host_error.clone(),
             task_activity: match &self.tasks {
                 Some(tasks) if owns_tasks => tasks.task_activity().await,
                 _ => 0,
@@ -2424,6 +2433,7 @@ mod tests {
             local: None,
             workspace_config_root: None,
             tasks: None,
+            task_host_error: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

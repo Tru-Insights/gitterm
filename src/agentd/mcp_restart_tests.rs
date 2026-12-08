@@ -1,0 +1,225 @@
+use super::*;
+use std::net::TcpListener;
+
+fn addresses(agent: &Path) -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let task = TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addresses = (task.local_addr().unwrap(), browser.local_addr().unwrap());
+    std::fs::write(
+        agent.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "agent_owns_tasks": true,
+            "task_mcp_bind_addr": addresses.0.to_string(),
+            "browser_mcp_bind_addr": addresses.1.to_string(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    addresses
+}
+
+fn local(agent: &Path) -> Arc<LocalHost> {
+    let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+    LocalHost::new(&chats, agent, "fixture".into()).unwrap()
+}
+
+fn endpoints(owner: &AgentTaskHost) -> (String, String, String, String) {
+    let connection = owner.connection.lock().unwrap();
+    let task = connection.as_ref().unwrap();
+    (
+        task.endpoint().into(),
+        task.terminal_environment(None)[1].1.clone(),
+        owner.browser.connection.endpoint().into(),
+        owner.browser.connection.terminal_environment(None)[1]
+            .1
+            .clone(),
+    )
+}
+
+async fn post(
+    url: &str,
+    token: &str,
+    body: Value,
+    session: Option<&str>,
+) -> (hyper::StatusCode, hyper::HeaderMap, Value) {
+    let mut request = hyper::Request::post(url)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    let response = hyper::Client::new()
+        .request(request.body(hyper::Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = hyper::body::to_bytes(response).await.unwrap();
+    // rmcp's stateful path returns SSE even with json_response enabled.
+    let value = serde_json::from_slice(&bytes)
+        .ok()
+        .or_else(|| {
+            std::str::from_utf8(&bytes)
+                .ok()?
+                .lines()
+                .find_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok())
+        })
+        .unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+fn initialize() -> Value {
+    serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+    }})
+}
+
+#[tokio::test]
+async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    addresses(agent.path());
+    let local = local(agent.path());
+    let start = || {
+        AgentTaskHost::start(
+            root.path(),
+            agent.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = start();
+    let before = endpoints(&first);
+    assert!(before.1 != before.3);
+    let init = post(&before.0, &before.1, initialize(), None).await;
+    assert_eq!(init.0, hyper::StatusCode::OK);
+    let old_session = init
+        .1
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    post(
+        &before.0,
+        &before.1,
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        Some(&old_session),
+    )
+    .await;
+    first.shutdown().await.unwrap();
+    drop(first);
+    // Browser cancellation closes its listener on the next runtime poll.
+    tokio::task::yield_now().await;
+    let second = start();
+    assert!(before == endpoints(&second));
+    let list = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+    assert_eq!(
+        post(&before.0, &before.1, list.clone(), Some(&old_session))
+            .await
+            .0,
+        hyper::StatusCode::NOT_FOUND
+    );
+    // This is the re-initialization sequence observed in both real CLI probes.
+    let init = post(&before.0, &before.1, initialize(), None).await;
+    let new_session = init.1.get("mcp-session-id").unwrap().to_str().unwrap();
+    post(
+        &before.0,
+        &before.1,
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        Some(new_session),
+    )
+    .await;
+    let result = post(&before.0, &before.1, list, Some(new_session)).await;
+    assert_eq!(result.0, hyper::StatusCode::OK);
+    assert!(result.2["result"]["tools"].is_array(), "{:?}", result.2);
+    assert_eq!(
+        post(&before.0, &before.3, initialize(), None).await.0,
+        hyper::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&before.2, &before.1, initialize(), None).await.0,
+        hyper::StatusCode::UNAUTHORIZED
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _link = local
+        .register(
+            super::super::protocol::v6::TaskHostHello {
+                app_pid: std::process::id(),
+                app_version: "fixture".into(),
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap();
+    local.snapshot();
+    let event = rx.recv().await.unwrap().unwrap();
+    let Some(super::super::protocol::v6::task_host_event::Message::TaskMcp(mcp)) = event.message
+    else {
+        panic!("expected endpoints")
+    };
+    local.ready().unwrap();
+    local
+        .set_browser_callers(&["closed".into()], &mcp.link_generation)
+        .unwrap();
+    assert!(local.browser_terminal_caller("closed"));
+    local
+        .set_browser_callers(&[], &mcp.link_generation)
+        .unwrap();
+    for caller in ["unregistered", "closed"] {
+        let browser_url = format!("{}?caller={caller}", before.2);
+        let init = post(&browser_url, &before.3, initialize(), None).await;
+        let session = init.1.get("mcp-session-id").unwrap().to_str().unwrap();
+        post(
+            &browser_url,
+            &before.3,
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            Some(session),
+        )
+        .await;
+        let denied = post(&browser_url, &before.3, serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_status","arguments":{}}}), Some(session)).await;
+        assert_eq!(denied.2["result"]["isError"], true);
+    }
+    second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server() {
+    for browser_busy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let (task, browser) = addresses(agent.path());
+        let busy_addr = if browser_busy { browser } else { task };
+        let busy = TcpListener::bind(busy_addr).unwrap();
+        let os_error = TcpListener::bind(busy_addr).unwrap_err().to_string();
+        let local = local(agent.path());
+        let start = || {
+            AgentTaskHost::start(
+                root.path(),
+                agent.path(),
+                Arc::new(SessionManager::default()),
+                &local,
+            )
+        };
+        let error = start().err().unwrap().to_string();
+        assert!(error.contains(&busy_addr.to_string()), "{error}");
+        assert!(error.contains(&os_error), "{error}");
+        assert!(!local.owns_tasks());
+        assert!(!agent.path().join(CRASH_MARKER).exists());
+        assert!(!root.path().join("tasks.json").exists());
+        assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
+            .unwrap()
+            .is_some());
+        if browser_busy {
+            assert!(TcpListener::bind(task).is_ok());
+        }
+        drop(busy);
+        let retry = start().unwrap().unwrap();
+        assert_eq!(endpoints(&retry).0, format!("http://{task}/mcp"));
+        assert_eq!(endpoints(&retry).2, format!("http://{browser}/mcp"));
+        retry.shutdown().await.unwrap();
+    }
+}

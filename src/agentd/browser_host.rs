@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use gitterm_browser::browser_mcp::{BrowserCallerAdmission, BrowserMcpConnection};
+use gitterm_browser::browser_mcp::{
+    BrowserCallerAdmission, BrowserMcpConnection, BrowserMcpServer,
+};
 use gitterm_core::{preview::service::ServiceContext, task_host::exec::CallerFacts};
 
 use super::{local_host::LocalHost, task_host::AgentExecutor};
@@ -23,23 +25,12 @@ impl BrowserHost {
         executor: Weak<tokio::sync::Mutex<AgentExecutor>>,
         callers: Arc<dyn CallerFacts>,
         local: Weak<LocalHost>,
+        prepared: (BrowserMcpConnection, BrowserMcpServer),
     ) -> Result<Self, String> {
         let recordings = services.state_root().join("recordings");
         let active = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
         let grants = active.clone();
-        let (connection, server) = if cfg!(test) {
-            gitterm_browser::browser_mcp::prepare_scoped(
-                services,
-                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-                super::config::AGENT_VERSION,
-            )
-        } else {
-            gitterm_browser::browser_mcp::prepare_production_scoped(
-                services,
-                super::config::AGENT_VERSION,
-            )
-        }
-        .map_err(|e| format!("bind agent browser MCP: {e}"))?;
+        let (connection, server) = prepared;
         let admission: BrowserCallerAdmission = Arc::new(move |uid, expected| {
             let grants = grants.clone();
             let (executor, callers, local) = (executor.clone(), callers.clone(), local.clone());

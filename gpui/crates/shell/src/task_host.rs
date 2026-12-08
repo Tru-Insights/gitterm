@@ -394,6 +394,7 @@ pub(crate) struct TaskHostOwner {
     stamp: Stamp,
     /// The latest seed problem, shown until a seed succeeds.
     pub(crate) notice: Option<String>,
+    pub(super) agent_task_failure: Option<String>,
     servers: Option<Servers>,
     /// Dropped after the servers and their runtime on quit.
     lock: Option<Arc<HostLock>>,
@@ -607,6 +608,7 @@ impl TaskHostOwner {
         let mirror::Startup {
             ephemeral: ephemeral_listeners,
             mut decision,
+            agent_task_failure,
         } = startup;
         let mut task_read_only = decision.read_only();
         let HostConfig {
@@ -905,7 +907,7 @@ impl TaskHostOwner {
                 owner.quit(cx);
                 std::future::ready(())
             });
-            let notice = decision.notice();
+            let notice = agent_task_failure.clone().or_else(|| decision.notice());
             let mut owner = Self {
                 host,
                 task_read_only,
@@ -926,6 +928,7 @@ impl TaskHostOwner {
                 source: iced_tasks,
                 stamp,
                 notice,
+                agent_task_failure,
                 servers: Some(Servers {
                     task_mcp,
                     task_available: !task_read_only,
@@ -2179,7 +2182,7 @@ impl TaskHostOwner {
                 self.host.replace_store(Some(store));
                 self.stamp = stamp;
                 if !self.task_read_only {
-                    self.notice = None;
+                    self.notice = self.agent_task_failure.clone();
                 }
                 cx.notify();
                 Reseed::Reseeded
@@ -2224,7 +2227,7 @@ impl TaskHostOwner {
 
     fn raise(&mut self, notice: String, cx: &mut Context<Self>) {
         eprintln!("{notice}");
-        if self.task_read_only {
+        if self.task_read_only || self.agent_task_failure.is_some() {
             cx.emit(TaskNotice(notice.clone()));
         }
         self.notice = Some(notice);

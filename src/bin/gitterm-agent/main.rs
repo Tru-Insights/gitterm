@@ -248,6 +248,124 @@ Config:
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn tru150_serve_invalid_mcp_config_child() {
+        let Ok(key) = std::env::var("GITTERM_TRU150_MCP_CONFIG_KEY") else {
+            return;
+        };
+        use gitterm::agentd::{
+            protocol::v6::{git_term_agent_server::GitTermAgent, HandshakeRequest},
+            server::GitTermAgentService,
+        };
+        let config = parse_serve_config(Vec::new()).unwrap();
+        assert_eq!(config.bind_addr.to_string(), "127.0.0.1:9001");
+        assert_eq!(config.agent_name, "fixture");
+        assert_eq!(config.auth_token, "file-secret");
+        assert!(config.phone.is_none());
+        let path = config.store_dir.join("config.json");
+        let before = std::fs::read(&path).unwrap();
+        let enabled = AgentConfigFile::load_from_path(&path)
+            .unwrap()
+            .unwrap()
+            .agent_owns_tasks;
+        let desktop = gitterm_core::config_paths::desktop_config_dir().unwrap();
+        let service = GitTermAgentService::new(config.agent_name)
+            .with_workspace_config_root(desktop.to_path_buf())
+            .with_local_host(&config.store_dir, config.auth_token)
+            .unwrap()
+            .with_task_host(&config.store_dir)
+            .unwrap();
+        let hello = service
+            .handshake(tonic::Request::new(HandshakeRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!hello.owns_tasks);
+        assert!(hello.capabilities.iter().any(|c| c == "local_host"));
+        if enabled {
+            assert!(
+                hello.task_host_error.contains(&key),
+                "{}",
+                hello.task_host_error
+            );
+        } else {
+            assert!(hello.task_host_error.is_empty());
+            assert!(!desktop
+                .join(gitterm_core::state_lock::TASK_LOCK_FILE)
+                .exists());
+        }
+        assert_eq!(before, std::fs::read(path).unwrap());
+        assert!(!desktop.join("tasks.json").exists());
+        assert!(!config.store_dir.join(".task-host-running").exists());
+        assert!(!config.store_dir.join("mcp-tokens.json").exists());
+    }
+
+    #[test]
+    fn tru150_serve_defers_only_mcp_bind_validation_to_recoverable_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("agent");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("token"), "file-secret\n").unwrap();
+        for enabled in [false, true] {
+            for key in ["task_mcp_bind_addr", "browser_mcp_bind_addr"] {
+                for value in [
+                    serde_json::json!(8798),
+                    serde_json::json!("0.0.0.0:8798"),
+                    serde_json::json!("127.0.0.1:0"),
+                    serde_json::json!("unparsable"),
+                ] {
+                    std::fs::write(root.join("config.json"), serde_json::json!({
+                        "agent_owns_tasks": enabled, key: value,
+                        "bind_addr": "127.0.0.1:9001", "agent_name": "fixture", "phone_addr": "off"
+                    }).to_string()).unwrap();
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "tests::tru150_serve_invalid_mcp_config_child",
+                            "--nocapture",
+                        ])
+                        .env("GITTERM_TRU150_MCP_CONFIG_KEY", key)
+                        .env("HOME", temp.path().join("home"))
+                        .env(AGENT_CONFIG_DIR_ENV, &root)
+                        .env(
+                            gitterm_core::config_paths::CONFIG_DIR_ENV,
+                            temp.path().join("desktop"),
+                        )
+                        .env_remove(AGENT_ADDR_ENV)
+                        .env_remove(AGENT_NAME_ENV)
+                        .env_remove(AGENT_TOKEN_ENV)
+                        .env_remove(AGENT_PHONE_ADDR_ENV)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "key={key}, enabled={enabled}, value={value}\n{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
+        // The rest of the config keeps its existing strict deserialization.
+        for key in [
+            "agent_owns_tasks",
+            "bind_addr",
+            "agent_name",
+            "phone_addr",
+            "apns",
+        ] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({key:8798}).to_string(),
+            )
+            .unwrap();
+            assert!(
+                AgentConfigFile::load_from_path(&root.join("config.json")).is_err(),
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn serve_config_file_child() {
         if std::env::var_os("GITTERM_SERVE_FILE_TEST").is_none() {

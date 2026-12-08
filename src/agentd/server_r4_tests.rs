@@ -165,6 +165,7 @@ for line in sys.stdin:
         local: None,
         workspace_config_root: Some(config.clone()),
         tasks: None,
+        task_host_error: String::new(),
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();

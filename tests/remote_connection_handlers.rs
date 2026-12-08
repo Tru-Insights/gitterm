@@ -23,6 +23,7 @@ mod remote_connection_baseline {
     fn reply(capabilities: &[&str]) -> RemoteAgentHandshake {
         RemoteAgentHandshake {
             owns_tasks: false,
+            task_host_error: String::new(),
             remote_id: "fixture".into(),
             endpoint: agent().endpoint,
             agent_name: "fixture-agent".into(),

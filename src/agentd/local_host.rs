@@ -101,6 +101,7 @@ pub struct LocalHost {
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     browser_generation: std::sync::atomic::AtomicU64,
+    task_host_error: Mutex<String>,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -230,6 +231,7 @@ impl LocalHost {
             closed: Mutex::new(closed),
             task_events: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
+            task_host_error: Mutex::new(String::new()),
         });
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
@@ -325,6 +327,13 @@ impl LocalHost {
     pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
         *self.app.browser.lock().expect("browser MCP poisoned") = browser;
         self.emit_ready_endpoints();
+    }
+
+    pub(super) fn set_task_host_error(&self, error: String) {
+        *self
+            .task_host_error
+            .lock()
+            .expect("task host status poisoned") = error;
     }
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
@@ -750,7 +759,13 @@ impl LocalHost {
         if let Some(sender) = &link.sender {
             let _ = sender.send(Ok(TaskHostEvent {
                 message: Some(task_host_event::Message::ReplayDone(
-                    super::protocol::v6::ReplayDone {},
+                    super::protocol::v6::ReplayDone {
+                        task_host_error: self
+                            .task_host_error
+                            .lock()
+                            .expect("task host status poisoned")
+                            .clone(),
+                    },
                 )),
             }));
         }

@@ -86,7 +86,13 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
         });
         if ready_before_shell {
             host.update(cx, |host, cx| {
-                host.agent_event(generation, local_agent::Event::ReplayDone, cx)
+                host.agent_event(
+                    generation,
+                    local_agent::Event::ReplayDone {
+                        task_host_error: String::new(),
+                    },
+                    cx,
+                )
             });
             assert_eq!(output.try_recv().unwrap(), local_agent::Command::Ready);
         }
@@ -107,7 +113,13 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
     if !ready_before_shell {
         assert!(fake.local_opens.lock().unwrap().is_empty());
         host.update(cx, |host, cx| {
-            host.agent_event(generation, local_agent::Event::ReplayDone, cx)
+            host.agent_event(
+                generation,
+                local_agent::Event::ReplayDone {
+                    task_host_error: String::new(),
+                },
+                cx,
+            )
         });
         assert_eq!(output.try_recv().unwrap(), local_agent::Command::Ready);
     }
@@ -173,7 +185,13 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
                 cx,
             )
             .0;
-        host.agent_event(generation, local_agent::Event::ReplayDone, cx);
+        host.agent_event(
+            generation,
+            local_agent::Event::ReplayDone {
+                task_host_error: String::new(),
+            },
+            cx,
+        );
     });
     assert_eq!(
         reconnected_output.try_recv().unwrap(),

@@ -1303,6 +1303,7 @@ mod tests {
         fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
             Ok(gitterm_core::remote::client::RemoteAgentHandshake {
                 owns_tasks: false,
+                task_host_error: String::new(),
                 remote_id: "fixture".into(),
                 endpoint: "http://127.0.0.1:8797".into(),
                 agent_name: "fixture".into(),

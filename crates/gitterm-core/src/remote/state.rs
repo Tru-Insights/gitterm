@@ -17,6 +17,7 @@ use crate::content::source::SourcePath;
 pub struct RemoteAgentHandshake {
     /// True only with task_host capability and a currently held task lock.
     pub owns_tasks: bool,
+    pub task_host_error: String,
     pub remote_id: String,
     pub endpoint: String,
     pub agent_name: String,

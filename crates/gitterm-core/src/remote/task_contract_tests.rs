@@ -100,6 +100,7 @@ fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
         protocol_version: PROTOCOL_VERSION,
         capabilities: vec![TASK_HOST_CAPABILITY.into()],
         owns_tasks: true,
+        task_host_error: String::new(),
         task_activity: 3,
         ..Default::default()
     });

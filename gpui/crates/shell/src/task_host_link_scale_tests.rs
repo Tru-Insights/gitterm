@@ -27,7 +27,7 @@ impl LocalAgentLink for ProbeLink {
                     Ok(event) => {
                         count += 1;
                         bytes += format!("{event:?}").len();
-                        if matches!(event, crate::local_agent::Event::ReplayDone) {
+                        if matches!(event, crate::local_agent::Event::ReplayDone { .. }) {
                             eprintln!(
                                 "PROBE replay attempt={attempt} events={count} debug_bytes={bytes} elapsed_ms={}",
                                 start.elapsed().as_millis()

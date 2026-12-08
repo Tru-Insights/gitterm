@@ -626,6 +626,22 @@ fn prepare_scoped_listener(
     listener: std::net::TcpListener,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+    prepare_scoped_with_token(services, listener, fresh_token(), version)
+}
+
+/// A host-reserved loopback listener and persisted bearer, used by the agent.
+pub fn prepare_scoped_with_token(
+    services: Arc<ServiceContext>,
+    listener: std::net::TcpListener,
+    token: String,
+    version: &'static str,
+) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+    if !listener.local_addr()?.ip().is_loopback() || token.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "browser MCP requires loopback and a bearer token",
+        ));
+    }
     let default_target = if services.browser_read_only() {
         DefaultTarget::Never
     } else {
@@ -638,7 +654,7 @@ fn prepare_scoped_listener(
     } else {
         BrowserEngine::from_shared_config(services.state_root(), browser.clone())
     };
-    serve_on(listener, browser, engine, Some(services), version)
+    serve_on_with_token(listener, browser, engine, Some(services), token, version)
 }
 
 fn prepare_listener(
@@ -660,11 +676,25 @@ fn serve_on(
     services: Option<Arc<ServiceContext>>,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+    serve_on_with_token(listener, browser, engine, services, fresh_token(), version)
+}
+
+fn fresh_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn serve_on_with_token(
+    listener: std::net::TcpListener,
+    browser: BrowserControlService,
+    engine: BrowserEngine,
+    services: Option<Arc<ServiceContext>>,
+    token: String,
+    version: &'static str,
+) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
     listener.set_nonblocking(true)?;
     // A V4 loopback address prints as 127.0.0.1:port; a V6 one as [::1]:port.
     let address = listener.local_addr()?;
     let endpoint = format!("http://{address}/mcp");
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let cancellation = CancellationToken::new();
     let requests = Arc::new(Requests::default());
     eprintln!("GitTerm V6 browser engine: {}", engine.describe());
