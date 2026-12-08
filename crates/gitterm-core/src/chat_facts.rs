@@ -659,7 +659,207 @@ pub struct ChildLink {
     pub child: ChatChild,
 }
 
+/// Lookup tables shared by all root reads in one discovery pass. Entries and
+/// links retain their input order, including duplicate ids from different backends.
+/// Facts loaded while traversing an unindexed subtree stay local to that root.
+pub struct RootPrsLoader<'a> {
+    entries: HashMap<&'a str, Vec<&'a ChatIndexEntry>>,
+    under: HashMap<&'a str, Vec<&'a ChatIndexEntry>>,
+    parents: HashMap<&'a str, &'a str>,
+    links: HashMap<&'a str, Vec<&'a str>>,
+    link_parents: HashMap<&'a str, &'a str>,
+}
+impl<'a> RootPrsLoader<'a> {
+    pub fn new(index: &'a [ChatIndexEntry], links: &'a [ChildLink]) -> Self {
+        let mut this = Self {
+            entries: HashMap::new(),
+            under: HashMap::new(),
+            parents: HashMap::new(),
+            links: HashMap::new(),
+            link_parents: HashMap::new(),
+        };
+        for entry in index {
+            this.entries.entry(&entry.id).or_default().push(entry);
+            this.under.entry(&entry.id).or_default().push(entry);
+            if let Some(root) = entry.root_id.as_deref().filter(|root| *root != entry.id) {
+                this.under.entry(root).or_default().push(entry);
+            }
+            for child in entry.facts.iter().flat_map(|facts| &facts.children) {
+                if child.session_id != entry.id {
+                    this.parents.entry(&child.session_id).or_insert(&entry.id);
+                }
+            }
+        }
+        for link in links {
+            this.link_parents
+                .entry(&link.child.session_id)
+                .or_insert(&link.parent);
+            this.links
+                .entry(&link.parent)
+                .or_default()
+                .push(&link.child.session_id);
+            if link.child.session_id != link.parent {
+                this.parents
+                    .entry(&link.child.session_id)
+                    .or_insert(&link.parent);
+            }
+        }
+        this
+    }
+
+    /// First indexed entry for an id, matching the existing linear readers.
+    pub fn entry(&self, id: &str) -> Option<&'a ChatIndexEntry> {
+        self.entries.get(id)?.first().copied()
+    }
+
+    /// Indexed ancestry, else raw link ancestry, as [`root_chat_of`].
+    pub fn root_chat_of(&self, chat: &str) -> String {
+        if let Some(entry) = self.entry(chat) {
+            return entry.root_id.clone().unwrap_or_else(|| chat.to_string());
+        }
+        let mut current = chat;
+        let mut seen = HashSet::from([current]);
+        while let Some(&parent) = self.link_parents.get(current) {
+            if !seen.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+        current.to_string()
+    }
+
+    fn saved_chat_root<'b>(
+        &'b self,
+        chat: &'b str,
+        discovered: &'b HashMap<String, String>,
+        root: &str,
+    ) -> Option<&'b str> {
+        let mut current = chat;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            if current == root {
+                return Some(current);
+            }
+            let parent = self
+                .parents
+                .get(current)
+                .copied()
+                .or_else(|| discovered.get(current).map(String::as_str))
+                .or_else(|| self.entries.get(current)?.first()?.root_id.as_deref());
+            let Some(parent) = parent else {
+                return Some(current);
+            };
+            current = parent;
+        }
+        None
+    }
+
+    /// Same traversal and raw PR ordering as [`load_root_prs`], without rebuilding
+    /// the parent map or scanning the index and link list for every visited chat.
+    pub fn load_root_prs(&self, dir: &Path, root: &str, mut log: impl FnMut(&str)) -> Vec<PrRef> {
+        let mut parents = HashMap::new();
+        let mut pending = vec![root.to_string()];
+        pending.extend(
+            self.under
+                .get(root)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.id.clone()),
+        );
+        let mut seen = HashSet::new();
+        let mut prs = Vec::new();
+        while let Some(chat) = pending.pop() {
+            if !seen.insert(chat.clone()) {
+                continue;
+            }
+            if chat != root
+                && self
+                    .saved_chat_root(&chat, &parents, root)
+                    .is_some_and(|owner| owner != root)
+            {
+                continue;
+            }
+            pending.extend(
+                self.links
+                    .get(chat.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|child| child.to_string()),
+            );
+            for entry in self.entries.get(chat.as_str()).into_iter().flatten() {
+                if let Some(facts) = &entry.facts {
+                    prs.extend(facts.prs.iter().cloned());
+                    pending.extend(facts.children.iter().map(|child| child.session_id.clone()));
+                }
+            }
+            for backend in ChatBackend::ALL {
+                let path = match facts_path(dir, backend, &chat) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        log(&format!(
+                            "[pr-watch] facts for chat {chat:?} in {}: {error}",
+                            dir.display()
+                        ));
+                        break;
+                    }
+                };
+                match load_facts(&path) {
+                    Ok(Some(facts)) => {
+                        prs.extend(facts.prs);
+                        for child in facts.children {
+                            if child.session_id != chat
+                                && !self.parents.contains_key(child.session_id.as_str())
+                            {
+                                parents
+                                    .entry(child.session_id.clone())
+                                    .or_insert_with(|| chat.clone());
+                            }
+                            pending.push(child.session_id);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => log(&format!(
+                        "[pr-watch] facts for chat {chat:?} at {}: {error}",
+                        path.display()
+                    )),
+                }
+            }
+        }
+        prs
+    }
+
+    /// Indexed PRs first, then additional saved/branch PRs, first identity wins.
+    pub fn root_prs<'b>(&self, root: &str, more: impl IntoIterator<Item = &'b PrRef>) -> Vec<PrRef>
+    where
+        'a: 'b,
+    {
+        let mut seen = HashSet::new();
+        self.under
+            .get(root)
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry.facts.iter().flat_map(|facts| &facts.prs))
+            .chain(more)
+            .filter(|pr| seen.insert((pr.repo.to_ascii_lowercase(), pr.number)))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Read saved facts by id, including descendants absent from the index.
+/// Iced calls it when PR homes rebuild, never from a view.
+pub fn load_root_prs(
+    dir: &Path,
+    index: &[ChatIndexEntry],
+    links: &[ChildLink],
+    root: &str,
+    log: impl FnMut(&str),
+) -> Vec<PrRef> {
+    RootPrsLoader::new(index, links).load_root_prs(dir, root, log)
+}
+
 /// Follow direct parents so flattened indexed ancestry cannot skip an owned root.
+#[cfg(test)]
 fn saved_chat_root<'a>(
     chat: &'a str,
     index: &'a [ChatIndexEntry],
@@ -688,7 +888,8 @@ fn saved_chat_root<'a>(
 
 /// Read saved facts by id, including descendants absent from the index.
 /// Iced calls it when PR homes rebuild, never from a view.
-pub fn load_root_prs(
+#[cfg(test)]
+fn legacy_load_root_prs(
     dir: &Path,
     index: &[ChatIndexEntry],
     links: &[ChildLink],
@@ -887,12 +1088,13 @@ pub fn saved_facts_index(
         )),
     }
     entries.sort_by(|a, b| (&a.id, a.backend.label()).cmp(&(&b.id, b.backend.label())));
+    let mut ids: HashSet<_> = entries.iter().map(|entry| entry.id.clone()).collect();
     for link in links {
         // Parents and children both get an entry, so a chat resolves the same
         // way whether or not it has a facts file. Links carry no backend;
         // nothing that reads roots uses it.
         for id in [&link.parent, &link.child.session_id] {
-            if !entries.iter().any(|entry| &entry.id == id) {
+            if ids.insert(id.clone()) {
                 entries.push(stand_in(id.clone(), ChatBackend::Claude, PathBuf::new()));
             }
         }
@@ -1020,6 +1222,111 @@ pub use runtime::{record_worker_prs, tool_result_text, write_facts};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_root_loader_matches_legacy_for_cycles_and_unindexed_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        let pr =
+            |n| serde_json::json!({"repo":"Example/Repo", "number":n, "url":format!("pr-{n}")});
+        let child = |id| serde_json::json!({"session_id":id, "kind":"worker"});
+        for (backend, id, facts) in [
+            (
+                ChatBackend::Claude,
+                "root",
+                serde_json::json!({"prs":[pr(1)], "children":[child("indexed"), child("unindexed")]}),
+            ),
+            (
+                ChatBackend::Claude,
+                "indexed",
+                serde_json::json!({"prs":[pr(2)], "children":[child("root")]}),
+            ),
+            (
+                ChatBackend::Codex,
+                "indexed",
+                serde_json::json!({"prs":[pr(3)]}),
+            ),
+            (
+                ChatBackend::Claude,
+                "unindexed",
+                serde_json::json!({"prs":[pr(4)], "children":[child("deep")]}),
+            ),
+            (
+                ChatBackend::Codex,
+                "deep",
+                serde_json::json!({"prs":[pr(5)], "children":[child("unindexed")]}),
+            ),
+            (
+                ChatBackend::Claude,
+                "cycle-a",
+                serde_json::json!({"prs":[pr(6)], "children":[child("cycle-b")]}),
+            ),
+            (
+                ChatBackend::Claude,
+                "cycle-b",
+                serde_json::json!({"prs":[pr(7)], "children":[child("cycle-a")]}),
+            ),
+            (
+                ChatBackend::Claude,
+                "other",
+                serde_json::json!({"prs":[pr(8)], "children":[child("indexed")]}),
+            ),
+        ] {
+            std::fs::write(
+                facts_path(temp.path(), backend, id).unwrap(),
+                serde_json::to_vec(&facts).unwrap(),
+            )
+            .unwrap();
+        }
+        let links = vec![
+            ChildLink {
+                parent: "root".into(),
+                child: serde_json::from_value(child("linked")).unwrap(),
+            },
+            ChildLink {
+                parent: "linked".into(),
+                child: serde_json::from_value(child("unindexed")).unwrap(),
+            },
+        ];
+        let mut index = saved_facts_index(temp.path(), &[], |_| {});
+        // Saved files can lead to descendants with no transcript/index entry.
+        index.retain(|entry| !["unindexed", "deep"].contains(&entry.id.as_str()));
+        resolve_tree(&mut index, &links);
+        let loader = RootPrsLoader::new(&index, &links);
+        for root in [
+            "root",
+            "cycle-a",
+            "cycle-b",
+            "other",
+            "linked",
+            "unindexed",
+            "missing",
+            "../invalid",
+            "root",
+        ] {
+            assert_eq!(
+                loader.root_chat_of(root),
+                root_chat_of(&index, root, || links.clone())
+            );
+            let mut old_log = Vec::new();
+            let old = legacy_load_root_prs(temp.path(), &index, &links, root, |m| {
+                old_log.push(m.to_string())
+            });
+            let mut new_log = Vec::new();
+            let new = loader.load_root_prs(temp.path(), root, |m| new_log.push(m.to_string()));
+            assert_eq!(new, old, "raw traversal for {root}");
+            assert_eq!(new_log, old_log, "diagnostics for {root}");
+            assert_eq!(
+                loader.root_prs(root, &new),
+                root_prs(&index, root, &old),
+                "dedup/order for {root}"
+            );
+            assert_eq!(
+                load_root_prs(temp.path(), &index, &links, root, |_| {}),
+                old,
+                "Iced wrapper for {root}"
+            );
+        }
+    }
 
     #[test]
     fn names_give_their_first_issue_key_and_never_a_uuid_piece() {

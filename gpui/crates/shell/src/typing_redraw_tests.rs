@@ -1,4 +1,4 @@
-//! Synthetic input through the real Shell; no processes or saved user chats.
+//! Input through the real Shell with isolated homes and fixture processes.
 use super::*;
 use gpui::TestAppContext;
 use std::{
@@ -7,6 +7,13 @@ use std::{
 };
 
 thread_local! {
+    // Count on each test's GPUI thread, isolated from parallel test threads.
+    pub(super) static REPO_KEY_RESOLVES: Cell<usize> = const { Cell::new(0) };
+    pub(super) static LEGACY_PROJECTION: Cell<bool> = const { Cell::new(false) };
+    pub(super) static DELEGATION_SCANS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static TASK_PATH_REBUILDS: Cell<usize> = const { Cell::new(0) };
+
+
     pub(super) static ATTENTION: Cell<usize> = const { Cell::new(0) };
     pub(super) static TASK_INPUTS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PREPARES: Cell<usize> = const { Cell::new(0) };
@@ -218,4 +225,640 @@ fn hidden_task_rail_invalidations_wait_until_visible(cx: &mut TestAppContext) {
         1,
         "showing consumes the invalidated input once"
     );
+}
+
+/// Exercise all chrome consumers after real chat notifications, with enough
+/// records to expose task × session and session × delegation projections.
+#[gpui::test]
+fn chat_notify_projection_budget_and_legacy_inputs(cx: &mut TestAppContext) {
+    use gitterm_core::{
+        preview::{Preview, ProtectedRoots},
+        tasks::*,
+    };
+    use std::sync::Arc;
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) =
+        h2_tests::fixture_with(cx, false, |file| {
+            file["workspaces"] =
+                serde_json::json!((0..7).map(|w| serde_json::json!({
+            "name":format!("Workspace {w}"),"abbrev":"W","color":"blue",
+            "dir":format!("/fixture/work-{w}"),"active_tab":0,
+            "tabs":(0..if w == 0 {11} else {10}).map(|s| serde_json::json!({
+                "dir":format!("/fixture/work-{w}"),"task_id":format!("task-{}",w*10+s),
+                "session_uid":format!("session-{w}-{s}")
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>());
+        });
+    let tasks: Vec<_> = (0..600)
+        .map(|i| {
+            let mut task =
+                crate::tasks::fixture_task(&format!("task-{i}"), "Fixture task", "task/fixture");
+            task.workspace.location = WorkspaceLocationIdentity::Local {
+                directory: format!("/fixture/work-{}", i % 7).into(),
+            };
+            task.worktree.path = Some(root.path().join(format!("worktree-{i}")));
+            task.worktree.state = TaskWorktreeState::Ready;
+            task.attention.reason = Some(match i % 6 {
+                0 => TaskAttentionReason::RequiresInput,
+                1 => TaskAttentionReason::ExecutionFailed,
+                2 => TaskAttentionReason::Interrupted,
+                3 => TaskAttentionReason::ReadyForReview,
+                4 => TaskAttentionReason::RemoteUnavailable,
+                _ => TaskAttentionReason::CompletedUnread,
+            });
+            task.updated_at = "2026-01-01T00:00:00Z".into();
+            task
+        })
+        .collect();
+    let workers: Vec<Delegation> = (0..200).map(|i| serde_json::from_value(serde_json::json!({
+        "delegation_id":format!("worker-{i}"),"kind":"implement",
+        "parent":{"session_uid":format!("session-{}-{}",i%7,i%10),"cwd":"/fixture","workspace":"Fixture"},
+        "child":{"runner":"task_session","task_id":format!("task-{}",i%600),"task_session_id":"child","preset_name":"Codex"},
+        "result": if i%5==0 || i%5==2 {Some(serde_json::json!({"handoff":{"summary":"Fixture result","updated_at":"2026-01-01T00:00:00Z"}}))} else {None},
+        "brief":"fixture","status":{"message":"fixture failure", "state":match i%5 {0=>"blocked",1=>"failed",2=>"completed",3=>"running",_=>"cancelled"}},
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
+        "dismissed_at": if i%10==0 {Some("2026-01-01T00:00:00Z")} else {None}
+    })).unwrap()).collect();
+    let source = root.path().join("iced");
+    std::fs::write(
+        source.join("tasks.json"),
+        serde_json::to_vec(&TaskStoreDocument {
+            tasks: tasks.clone(),
+            delegations: workers.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    // A plain preview host seeds the real TaskStore (revision and task paths)
+    // without starting workers or reading the user's home.
+    let roots = Arc::new(
+        Preview::validate(
+            &root.path().join("task-preview"),
+            ProtectedRoots::new(&root.path().join("home"), [source.clone()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let (sender, receiver) = gitterm_core::task_commands::runtime::command_channel();
+    let host = cx
+        .update(|_, cx| {
+            task_host::TaskHostOwner::start(
+                task_host::HostConfig {
+                    roots,
+                    iced_config: source.clone(),
+                    ingress: task_host::Ingress::Channel(sender, receiver),
+                },
+                cx,
+            )
+        })
+        .unwrap();
+    cx.update(|_, cx| cx.set_global(task_host::GpuiTaskHost(host.clone())));
+    NOW.set(Some(
+        std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600),
+    ));
+    let chat = shell.update_in(cx, |shell, window, cx| {
+        shell.roster_facts = Some(Arc::new(data::RosterFacts {
+            workspace_tasks: (1..=7)
+                .map(|w| (w, tasks.iter().map(|t| t.task_id.clone()).collect()))
+                .collect(),
+            tasks,
+            workers,
+            ..Default::default()
+        }));
+        let state = &shell.workspaces[0];
+        let session = &state.sessions[0];
+        let chat = cx.new(|cx| {
+            chat::ChatPane::history(
+                shell.owner.read(cx).chat_shutdown.clone(),
+                chat::SavedChat {
+                    uid: "fixture-chat".into(),
+                    cwd: root.path().into(),
+                    provider: root.path().join("provider"),
+                    session_id: None,
+                    records: (0..10_000)
+                        .map(|_| gitterm_gpui_chat::events::Record {
+                            at_ms: None,
+                            entry: gitterm_gpui_chat::events::Entry::UserPrompt(
+                                "fixture history".into(),
+                            ),
+                        })
+                        .collect(),
+                },
+                window,
+                cx,
+            )
+        });
+        state.panes[&session_pane_id(session.id)].update(cx, |pane, _| {
+            pane.content = pane::PaneContent::PreviewChat(chat.clone())
+        });
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(notifications::Notifications::new(Instant::now()))
+        });
+        shell.sync_notification_panes(cx);
+        cx.notify();
+        chat
+    });
+    workspace_navigation::settle_slide(cx, 0);
+    h2_tests::draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell
+                .workspaces
+                .iter()
+                .map(|w| w.sessions.len())
+                .sum::<usize>(),
+            71
+        );
+        let fresh = shell.attention_snapshot(cx);
+        for state in &shell.workspaces {
+            for session in &state.sessions {
+                let old = shell.session_attention(state, session.id, cx);
+                let cached = shell.chrome.attention(shell, cx);
+                assert_eq!(
+                    fresh.sessions[&session.id], old,
+                    "fresh snapshot session {:?}",
+                    session.id
+                );
+                assert_eq!(
+                    cached.sessions[&session.id], old,
+                    "cached snapshot session {:?}",
+                    session.id
+                );
+            }
+        }
+        let modern = (
+            format!("{:?}", shell.spine_input(cx)),
+            format!("{:?}", shell.bar_input(cx)),
+            format!("{:?}", shell.strip_input(cx)),
+        );
+        let legacy_scans_before = DELEGATION_SCANS.get();
+        LEGACY_PROJECTION.set(true);
+        let legacy_attention = notifications::AttentionSnapshot::default();
+        let legacy = (
+            format!(
+                "{:?}",
+                shell.spine_input_with_attention(cx, &legacy_attention)
+            ),
+            format!(
+                "{:?}",
+                shell.bar_input_with_attention(cx, &legacy_attention)
+            ),
+            format!(
+                "{:?}",
+                shell.strip_input_with_attention(cx, &legacy_attention)
+            ),
+        );
+        LEGACY_PROJECTION.set(false);
+        eprintln!(
+            "legacy delegation scans for three Inputs: {}",
+            DELEGATION_SCANS.get() - legacy_scans_before
+        );
+        assert_eq!(
+            modern, legacy,
+            "all three chrome Inputs match the old projection"
+        );
+    });
+    DELEGATION_SCANS.set(0);
+    TASK_PATH_REBUILDS.set(0);
+    idle_redraw_tests::DIRECTORY_SCANS.set(0);
+    ATTENTION.set(0);
+    let resolves = REPO_KEY_RESOLVES.get();
+    for _ in 0..100 {
+        chat.update(cx, |_, cx| cx.notify());
+        h2_tests::draw(cx);
+        // Demand every consumer even if a headless frame clips a region.
+        shell.read_with(cx, |shell, cx| {
+            let attention = shell.chrome.attention(shell, cx);
+            let _ = shell.spine_input_with_attention(cx, &attention);
+            let _ = shell.strip_input_with_attention(cx, &attention);
+            let _ = shell.chrome.bar_input(shell, cx);
+            let _ = shell.bottom_repos(cx);
+        });
+    }
+    assert_eq!(
+        DELEGATION_SCANS.get(),
+        100,
+        "one delegation pass per invalidation"
+    );
+    assert_eq!(
+        ATTENTION.get(),
+        7100,
+        "one live attention projection per pane per invalidation"
+    );
+    assert_eq!(TASK_PATH_REBUILDS.get(), 0, "unchanged store revision");
+    assert_eq!(
+        REPO_KEY_RESOLVES.get(),
+        resolves,
+        "render never resolves repo keys"
+    );
+    assert_eq!(
+        idle_redraw_tests::DIRECTORY_SCANS.get(),
+        100,
+        "retain the notification counter"
+    );
+    eprintln!(
+        "100 chat notifies: delegation_scans={}, live_attention={}, task_path_rebuilds={}, repo_key_resolves={}, directory_scans={}",
+        DELEGATION_SCANS.get(),
+        ATTENTION.get(),
+        TASK_PATH_REBUILDS.get(),
+        REPO_KEY_RESOLVES.get() - resolves,
+        idle_redraw_tests::DIRECTORY_SCANS.get()
+    );
+    // A real store revision must rebuild task identities; a rail-only path
+    // change reuses those task inputs but still resolves the changed path set.
+    std::fs::create_dir(root.path().join("new-directory")).unwrap();
+    let changed_path = root.path().join("new-directory/..");
+    host.update(cx, |host, _| {
+        let store = host.host_mut().store_mut().as_mut().unwrap();
+        let mut task = store.tasks()[0].clone();
+        task.workspace.location = WorkspaceLocationIdentity::Local {
+            directory: changed_path.clone(),
+        };
+        store.replace(task).unwrap();
+    });
+    shell.update(cx, |shell, cx| {
+        shell.sync_task_directories(cx);
+        assert_eq!(TASK_PATH_REBUILDS.get(), 1);
+        assert_eq!(
+            shell.task_directories.repo_key(&changed_path),
+            gitterm_core::workspace_config::RepoKey::local(root.path())
+        );
+        let old = shell.task_directories.clone();
+        shell.rail_worktrees = Some((root.path().join("new-directory"), vec![]));
+        shell.sync_task_directories(cx);
+        assert!(!Rc::ptr_eq(&old, &shell.task_directories));
+        assert_eq!(TASK_PATH_REBUILDS.get(), 1, "rail changes reuse task paths");
+    });
+    NOW.set(None);
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn repo_catalog_edits_discard_old_run_settings_before_refresh(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h5_tests::fixture(cx);
+    shell.update(cx, |shell, cx| {
+        assert!(!shell.bottom_repos(cx).is_empty());
+        shell.owner.update(cx, |owner, _| {
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            workspaces[0].dir = "/fixture/changed-repo".into();
+            workspaces[0].home = Some("/fixture/changed-repo".into());
+            workspaces[0].repos = vec!["/fixture/changed-repo".into()];
+            workspaces[0].run_command = Some("fixture changed command".into());
+            owner.set_iced_workspaces_for_test(workspaces, 0);
+        });
+        shell.refresh_saved_facts(cx);
+        assert!(
+            !shell.bottom_repos(cx).is_empty(),
+            "repo edits replace settings synchronously without a blank frame"
+        );
+    });
+    h2_tests::draw(cx);
+    shell.update(cx, |shell, cx| {
+        assert_eq!(
+            shell.bottom_repos(cx)[0].command.as_deref(),
+            Some("fixture changed command")
+        );
+        let old = shell.repo_snapshot.clone();
+        shell.refresh_saved_facts(cx);
+        assert_eq!(
+            shell.repo_snapshot, old,
+            "periodic refresh retains the same catalog's keys until replacement"
+        );
+    });
+}
+
+#[gpui::test]
+fn tab_only_catalog_edits_reuse_repo_snapshot(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
+    for edit in 0..3 {
+        shell.update(cx, |shell, cx| {
+            let before = format!("{:?}", shell.bottom_repos(cx));
+            let key = shell.repo_snapshot_key.clone();
+            let resolves = REPO_KEY_RESOLVES.get();
+            shell.owner.update(cx, |owner, cx| {
+                let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+                match edit {
+                    0 => {
+                        let tab = workspaces[0].tabs[0].clone();
+                        workspaces[0].tabs.push(tab);
+                    }
+                    1 => workspaces[0].active_tab = Some(1),
+                    _ => {
+                        workspaces[0].tabs.pop();
+                        workspaces[0].chats.push("fixture-chat".into());
+                    }
+                }
+                owner.set_iced_workspaces_for_test(workspaces, 0);
+                cx.notify();
+            });
+            shell.refresh_saved_facts_if_catalog_changed(cx);
+            assert_eq!(shell.repo_snapshot_key, key);
+            assert_eq!(format!("{:?}", shell.bottom_repos(cx)), before);
+            assert_eq!(
+                REPO_KEY_RESOLVES.get(),
+                resolves,
+                "tab edits never resolve repo keys"
+            );
+        });
+        h2_tests::draw(cx);
+    }
+}
+
+#[gpui::test]
+fn safe_mode_construction_populates_repo_snapshot(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.update(|cx| cx.set_global(safe_mode::SafeMode(true)));
+    let (_root, shell, cx) = h7_tests::fixture(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert!(safe_mode::active(cx));
+        assert_eq!(
+            shell.bottom_repos(cx)[0].command.as_deref(),
+            Some("printf x >> h7-run.txt")
+        );
+        assert!(
+            shell
+                .repo_snapshot
+                .homes
+                .contains_key(&shell.active_workspace(cx).unwrap())
+        );
+    });
+}
+
+#[gpui::test]
+fn repo_edit_immediately_preserves_run_focus_restart_and_shortcut(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = h7_tests::fixture(cx);
+    let changed = root.path().join("changed");
+    std::fs::create_dir(&changed).unwrap();
+    shell.update(cx, |shell, cx| {
+        let resolves = REPO_KEY_RESOLVES.get();
+        shell.owner.update(cx, |owner, cx| {
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            workspaces[0].dir = changed.to_string_lossy().into();
+            workspaces[0].home = Some(changed.to_string_lossy().into());
+            workspaces[0].repos = vec![changed.to_string_lossy().into()];
+            workspaces[0].run_command = Some("printf x >> changed-run.txt".into());
+            owner.set_iced_workspaces_for_test(workspaces, 0);
+            cx.notify();
+        });
+        shell.refresh_saved_facts_if_catalog_changed(cx);
+        let repos = shell.bottom_repos(cx);
+        assert_eq!(
+            repos[0].key,
+            gitterm_core::workspace_config::RepoKey::local(&changed)
+        );
+        assert_eq!(
+            repos[0].command.as_deref(),
+            Some("printf x >> changed-run.txt")
+        );
+        assert_eq!(repos[0].run_state, bottom_panel::RunState::Run);
+        assert_eq!(
+            REPO_KEY_RESOLVES.get() - resolves,
+            3,
+            "one resolve per distinct dir, including shared catalog repo"
+        );
+    });
+    h2_tests::draw(cx);
+    cx.update(|window, cx| window.dispatch_action(Box::new(app_menus::RunRepoCommand), cx));
+    let path = changed.join("changed-run.txt");
+    let wait = |expected: &str, cx: &mut gpui::VisualTestContext| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&path).ok().as_deref() != Some(expected) {
+            assert!(Instant::now() < deadline, "fixture run output");
+            std::thread::sleep(Duration::from_millis(10));
+            h2_tests::draw(cx);
+        }
+        h2_tests::draw(cx);
+    };
+    wait("x", cx);
+    let terminal = shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.bottom_repos(cx)[0].run_state,
+            bottom_panel::RunState::Focus
+        );
+        let state = shell.active(cx);
+        let id = bottom_pane_ids(state, cx)[0].clone();
+        let pane::PaneContent::Terminal(view) = &state.panes[&id].read(cx).content else {
+            panic!("terminal");
+        };
+        view.clone()
+    });
+    cx.update(|window, cx| window.dispatch_action(Box::new(app_menus::RunRepoCommand), cx));
+    h2_tests::draw(cx);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "x",
+        "shortcut focuses existing run"
+    );
+    terminal.update(cx, |view, _| view.backend_mut().cancel());
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.bottom_repos(cx)[0].run_state,
+            bottom_panel::RunState::Restart
+        )
+    });
+    cx.update(|window, cx| window.dispatch_action(Box::new(app_menus::RunRepoCommand), cx));
+    wait("xx", cx);
+}
+
+// Demand the actual cached inputs, rather than the fresh action projections.
+fn cached_attention_inputs(shell: &Shell, cx: &App) -> (String, String, String) {
+    let attention = shell.chrome.attention(shell, cx);
+    (
+        format!("{:?}", shell.spine_input_with_attention(cx, &attention)),
+        format!("{:?}", shell.strip_input_with_attention(cx, &attention)),
+        format!("{:?}", shell.chrome.bar_input(shell, cx)),
+    )
+}
+
+#[gpui::test]
+fn cached_attention_inputs_follow_delegation_completion(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"][0]["tabs"][0]["session_uid"] = "fixture-parent".into();
+    });
+    let worker = serde_json::from_value(serde_json::json!({
+        "delegation_id":"fixture-worker","kind":"implement",
+        "parent":{"session_uid":"fixture-parent","cwd":"/fixture","workspace":"Fixture"},
+        "child":{"runner":"task_session","task_id":"fixture-task","task_session_id":"fixture-child","preset_name":"Codex"},
+        "brief":"fixture","status":{"state":"running"},
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"
+    })).unwrap();
+    shell.update(cx, |shell, cx| {
+        shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts {
+            workers: vec![worker],
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    h2_tests::draw(cx);
+    let before = shell.read_with(cx, cached_attention_inputs);
+    shell.update(cx, |shell, cx| {
+        std::sync::Arc::make_mut(shell.roster_facts.as_mut().unwrap()).workers[0].status =
+            gitterm_core::tasks::DelegationStatus::Completed;
+        assert_eq!(
+            cached_attention_inputs(shell, cx),
+            before,
+            "cache primed before notify"
+        );
+        cx.notify();
+    });
+    h2_tests::draw(cx);
+    let after = shell.read_with(cx, cached_attention_inputs);
+    assert_ne!(after.0, before.0, "spine");
+    assert_ne!(after.1, before.1, "strip");
+    assert_ne!(after.2, before.2, "bar");
+}
+
+#[gpui::test]
+fn cached_live_waiting_age_changes_only_after_tick(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h2_tests::fixture_catalog(cx, false);
+    h2_tests::click(cx, "pstrip-workspace-2");
+    workspace_navigation::settle_slide(cx, 0);
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(notifications::Notifications::new(Instant::now()));
+        });
+        shell.sync_notification_panes(cx);
+    });
+    let chat = shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("chat");
+        };
+        chat.clone()
+    });
+    chat.update(cx, |chat, cx| {
+        chat.notification_attention.event(
+            &gitterm_core::chat::types::HarnessEvent::Error("fixture failure".into()),
+            false,
+        );
+        chat.notification_attention
+            .test_waiting_since(Instant::now() - Duration::from_secs(59));
+        cx.notify();
+    });
+    h2_tests::draw(cx);
+    let before = shell.read_with(cx, cached_attention_inputs);
+    shell.read_with(cx, |shell, cx| {
+        let attention = shell.chrome.attention(shell, cx);
+        let rows = shell.spine_input_with_attention(cx, &attention).attention;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(spine::age(rows[0].waiting), "now");
+    });
+    chat.update(cx, |chat, _| {
+        chat.notification_attention
+            .test_waiting_since(Instant::now() - Duration::from_secs(64))
+    });
+    shell.update(cx, |shell, cx| {
+        assert_eq!(cached_attention_inputs(shell, cx), before);
+        shell.chrome.tick(cx);
+        let after = cached_attention_inputs(shell, cx);
+        assert_ne!(
+            after.0, before.0,
+            "tick must discard cached session waiting ages"
+        );
+        let attention = shell.chrome.attention(shell, cx);
+        assert!(
+            shell
+                .spine_input_with_attention(cx, &attention)
+                .attention
+                .iter()
+                .any(|row| spine::age(row.waiting) == "1m")
+        );
+    });
+}
+
+#[gpui::test]
+fn cached_attention_inputs_follow_terminal_input_flip(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h5_tests::fixture(cx);
+    cx.update(|window, cx| shell.update(cx, |shell, cx| shell.new_terminal(window, cx)));
+    h2_tests::draw(cx);
+    let pane = shell.read_with(cx, |shell, cx| {
+        let state = shell.active(cx);
+        state.panes[&session_pane_id(state.active_session.unwrap())].clone()
+    });
+    let before = shell.read_with(cx, cached_attention_inputs);
+    pane.update(cx, |pane, cx| {
+        pane.terminal_title_changed("✳ Fixture question", cx);
+        cx.notify();
+    });
+    h2_tests::draw(cx);
+    let needs_input = shell.read_with(cx, cached_attention_inputs);
+    assert_ne!(needs_input.0, before.0);
+    assert_ne!(needs_input.1, before.1);
+    assert_ne!(needs_input.2, before.2);
+    pane.update(cx, |pane, cx| {
+        pane.terminal_input(cx);
+    });
+    h2_tests::draw(cx);
+    let answered = shell.read_with(cx, cached_attention_inputs);
+    assert_ne!(answered.0, needs_input.0);
+    assert_ne!(answered.1, needs_input.1);
+    assert_ne!(answered.2, needs_input.2);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn background_repo_refresh_uses_only_repo_key(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = h5_tests::fixture(cx);
+    let first = root.path().join("work");
+    let second = root.path().join("second");
+    let alias = root.path().join("alias");
+    std::fs::create_dir(&second).unwrap();
+    std::os::unix::fs::symlink(&first, &alias).unwrap();
+    let (key, old) = shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            workspaces[0].dir = alias.to_string_lossy().into();
+            workspaces[0].home = Some(alias.to_string_lossy().into());
+            workspaces[0].repos = vec![alias.to_string_lossy().into()];
+            owner.set_iced_workspaces_for_test(workspaces, 0);
+        });
+        shell.sync_repo_snapshot(cx);
+        (
+            shell.repo_snapshot_key.clone().unwrap(),
+            shell.repo_snapshot.clone(),
+        )
+    });
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&second, &alias).unwrap();
+    shell.update(cx, |shell, cx| {
+        shell.refresh_repo_snapshot_in_background(cx);
+        // Host/run outcomes and tab-only saves may obsolete facts, but do not
+        // obsolete a repo refresh. Do this before the background job completes.
+        shell.saved_facts_generation = shell.saved_facts_generation.wrapping_add(1);
+        shell.owner.update(cx, |owner, _| {
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            workspaces[0].chats.push("fixture-chat".into());
+            owner.set_iced_workspaces_for_test(workspaces, 0);
+        });
+        assert_eq!(
+            shell.repo_snapshot, old,
+            "keep old snapshot while resolving"
+        );
+    });
+    h2_tests::draw(cx);
+    shell.update(cx, |shell, cx| {
+        assert_eq!(
+            shell.bottom_repos(cx)[0].key,
+            gitterm_core::workspace_config::RepoKey::local(&second)
+        );
+        shell.owner.update(cx, |owner, _| {
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            workspaces[0].run_command = Some("new command".into());
+            owner.set_iced_workspaces_for_test(workspaces, 0);
+        });
+        shell.sync_repo_snapshot(cx);
+        let current = shell.repo_snapshot.clone();
+        shell.apply_repo_snapshot(&key, old, cx);
+        assert_eq!(
+            shell.repo_snapshot, current,
+            "old repo key cannot replace edited settings"
+        );
+    });
 }

@@ -270,6 +270,8 @@ pub struct Shell {
     saved_facts: workspace_bar::SavedFactsCache,
     saved_facts_error: Option<workspace_bar::News>,
     saved_facts_catalog_key: Option<String>,
+    repo_snapshot: chrome_cache::RepoSnapshot,
+    repo_snapshot_key: Option<String>,
     saved_facts_generation: u64,
     bar_menu: Option<workspace_bar::Menu>,
     browser: browser::State,
@@ -788,6 +790,8 @@ impl Shell {
             saved_facts: workspace_bar::SavedFactsCache::default(),
             saved_facts_error: None,
             saved_facts_catalog_key: None,
+            repo_snapshot: Default::default(),
+            repo_snapshot_key: None,
             saved_facts_generation: 0,
             bar_menu: None,
             browser: browser::State::new(cx),
@@ -847,6 +851,7 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
             shell.refresh_saved_facts(cx);
         }
@@ -859,6 +864,7 @@ impl Shell {
                 if weak
                     .update(cx, |shell, cx| {
                         if !safe_mode::active(cx) {
+                            shell.refresh_repo_snapshot_in_background(cx);
                             shell.refresh_saved_facts(cx);
                         }
                     })
@@ -2937,7 +2943,15 @@ impl Shell {
             .map(|(i, _)| i)
             .collect()
     }
+    #[cfg(test)]
     fn chrome_workspaces(&self, cx: &App) -> Vec<workspace_bar::Workspace> {
+        self.chrome_workspaces_with_attention(cx, &self.attention_snapshot(cx))
+    }
+    fn chrome_workspaces_with_attention(
+        &self,
+        cx: &App,
+        attention: &notifications::AttentionSnapshot,
+    ) -> Vec<workspace_bar::Workspace> {
         let mut workspaces: Vec<_> = self
             .workspaces
             .iter()
@@ -2956,7 +2970,10 @@ impl Shell {
                 let attention: Vec<_> = state
                     .sessions
                     .iter()
-                    .filter_map(|session| self.session_attention(state, session.id, cx).kind)
+                    .filter_map(|session| {
+                        self.projected_session_attention(state, session.id, cx, attention)
+                            .kind
+                    })
                     .collect();
                 workspace_bar::Workspace {
                     id: state.workspace.id,
@@ -3020,12 +3037,19 @@ impl Shell {
             .is_none_or(|c| c.repos_on_bar)
     }
     fn bar_input(&self, cx: &App) -> workspace_bar::Input {
+        self.bar_input_with_attention(cx, &self.attention_snapshot(cx))
+    }
+    fn bar_input_with_attention(
+        &self,
+        cx: &App,
+        attention: &notifications::AttentionSnapshot,
+    ) -> workspace_bar::Input {
         let active = self
             .workspaces
             .iter()
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx));
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
-        let mut workspaces = self.chrome_workspaces(cx);
+        let mut workspaces = self.chrome_workspaces_with_attention(cx, attention);
         let facts = self.connected_facts(self.saved_facts.snapshot(), colors);
         let mut machine_news = facts.machines.clone();
         if let Some(error) = &self.saved_facts_error {
@@ -3099,6 +3123,7 @@ impl Shell {
         }
     }
     fn refresh_saved_facts_if_catalog_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_repo_snapshot(cx);
         if safe_mode::active(cx) {
             return;
         }
@@ -3114,14 +3139,60 @@ impl Shell {
             self.refresh_saved_facts(cx);
         }
     }
+    fn sync_repo_snapshot(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.owner.read(cx).iced_catalog();
+        let key = catalog.map(chrome_cache::RepoSnapshot::catalog_key);
+        if key != self.repo_snapshot_key {
+            self.repo_snapshot = catalog
+                .map(chrome_cache::RepoSnapshot::resolve)
+                .unwrap_or_default();
+            self.repo_snapshot_key = key;
+        }
+    }
+    fn apply_repo_snapshot(
+        &mut self,
+        key: &str,
+        snapshot: chrome_cache::RepoSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        // Facts generations also change for host events and navigation. Only a
+        // repo edit can make a resolved repo identity/settings result stale.
+        let current_key = self
+            .owner
+            .read(cx)
+            .iced_catalog()
+            .map(chrome_cache::RepoSnapshot::catalog_key);
+        if current_key.as_deref() == Some(key) && self.repo_snapshot != snapshot {
+            self.repo_snapshot = snapshot;
+            self.repo_snapshot_key = current_key;
+            cx.notify();
+        }
+    }
+    fn refresh_repo_snapshot_in_background(&mut self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.owner.read(cx).iced_catalog().cloned() else {
+            return;
+        };
+        let key = chrome_cache::RepoSnapshot::catalog_key(&catalog);
+        cx.spawn(async move |shell, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { chrome_cache::RepoSnapshot::resolve(&catalog) })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.apply_repo_snapshot(&key, snapshot, cx)
+            });
+        })
+        .detach();
+    }
     fn saved_facts_catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
         format!(
             "{}:{}",
             catalog.source.display(),
-            serde_json::to_string(&catalog.workspaces).unwrap_or_default()
+            serde_json::to_string(&(&catalog.workspaces, &catalog.repos)).unwrap_or_default()
         )
     }
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
+        self.sync_repo_snapshot(cx);
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
             self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
             self.saved_facts_catalog_key = None;
@@ -3261,13 +3332,22 @@ impl Shell {
         })
         .detach();
     }
+    #[cfg(test)]
     fn spine_input(&self, cx: &App) -> spine::Input {
+        self.spine_input_with_attention(cx, &self.attention_snapshot(cx))
+    }
+    fn spine_input_with_attention(
+        &self,
+        cx: &App,
+        attention: &notifications::AttentionSnapshot,
+    ) -> spine::Input {
+        let dates = RefCell::new(HashMap::new());
         let tab_attention: Vec<_> = self
             .workspaces
             .iter()
             .flat_map(|state| {
                 state.sessions.iter().filter_map(|session| {
-                    let facts = self.session_attention(state, session.id, cx);
+                    let facts = self.projected_session_attention(state, session.id, cx, attention);
                     let kind = facts.kind?;
                     Some(spine::AttentionRow {
                         workspace: state.workspace.id,
@@ -3321,28 +3401,36 @@ impl Shell {
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
         );
         let input = spine::Input {
-            workspaces: self.chrome_workspaces(cx),
+            workspaces: self.chrome_workspaces_with_attention(cx, attention),
             active: self.active_workspace(cx),
             repos_on_bar: self.repos_on_bar(cx),
             attention: tab_attention
                 .into_iter()
                 .chain(self.workspaces.iter().flat_map(|state| {
                     let root = self.data.terminal_cwd(state.workspace.id, cx);
-                    spine::task_rows(
+                    spine::task_rows_with_dates(
                         state.workspace.id,
                         self.workspace_tasks(state.workspace.id, cx)
                             .into_iter()
                             .filter(|task| {
-                                if self.workspaces.iter().any(|state| {
-                                    state.sessions.iter().any(|session| {
-                                        self.session_task(session.id, cx).as_deref()
-                                            == Some(&task.task_id)
-                                            && self
-                                                .session_attention(state, session.id, cx)
-                                                .kind
-                                                .is_some()
+                                #[cfg(test)]
+                                let suppressed = if typing_redraw_tests::LEGACY_PROJECTION.get() {
+                                    self.workspaces.iter().any(|state| {
+                                        state.sessions.iter().any(|session| {
+                                            self.session_task(session.id, cx).as_deref()
+                                                == Some(&task.task_id)
+                                                && self
+                                                    .session_attention(state, session.id, cx)
+                                                    .kind
+                                                    .is_some()
+                                        })
                                     })
-                                }) {
+                                } else {
+                                    attention.task_sessions.contains(&task.task_id)
+                                };
+                                #[cfg(not(test))]
+                                let suppressed = attention.task_sessions.contains(&task.task_id);
+                                if suppressed {
                                     return false;
                                 }
                                 match &task.workspace.location {
@@ -3361,6 +3449,7 @@ impl Shell {
                             let now = std::time::SystemTime::now();
                             now
                         },
+                        &mut dates.borrow_mut(),
                     )
                 }))
                 .collect(),
@@ -3377,7 +3466,7 @@ impl Shell {
                 .iter()
                 .flat_map(|state| {
                     state.sessions.iter().filter_map(|session| {
-                        self.session_attention(state, session.id, cx)
+                        self.projected_session_attention(state, session.id, cx, attention)
                             .running
                             .then_some((state.workspace.id, spine::Target::Tab(session.id.0)))
                     })
@@ -3393,6 +3482,13 @@ impl Shell {
         input
     }
     fn strip_input(&self, cx: &App) -> session_strip::Input {
+        self.strip_input_with_attention(cx, &self.attention_snapshot(cx))
+    }
+    fn strip_input_with_attention(
+        &self,
+        cx: &App,
+        attention: &notifications::AttentionSnapshot,
+    ) -> session_strip::Input {
         let state = self
             .workspaces
             .iter()
@@ -3432,7 +3528,7 @@ impl Shell {
                     let task = tab
                         .and_then(|tab| tab.task_id.as_ref())
                         .and_then(|id| tasks.iter().find(|task| &task.task_id == id));
-                    let attention = self.session_attention(state.unwrap(), s.id, cx);
+                    let attention = self.projected_session_attention(state.unwrap(), s.id, cx, attention);
                     session_strip::Session {
                         id: s.id,
                         kind: s.kind,
@@ -3490,7 +3586,7 @@ impl Shell {
         typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let weak = cx.weak_entity();
         spine::render(
-            &self.spine_input(cx),
+            &self.spine_input_with_attention(cx, &self.chrome.attention(self, cx)),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| match outcome {
@@ -3551,7 +3647,7 @@ impl Shell {
         typing_redraw_tests::STRIPS.set(typing_redraw_tests::STRIPS.get() + 1);
         let weak = cx.weak_entity();
         session_strip::render(
-            &self.strip_input(cx),
+            &self.strip_input_with_attention(cx, &self.chrome.attention(self, cx)),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| match outcome {
@@ -3971,22 +4067,16 @@ impl Shell {
     fn bottom_repos(&self, cx: &App) -> Vec<bottom_panel::Repo> {
         let state = self.active(cx);
         let owner = self.owner.read(cx);
-        if let Some(saved) = owner.iced_workspace(state.workspace.id) {
-            let dirs = if saved.repos.is_empty() {
-                vec![saved.home_dir().to_owned()]
-            } else {
-                saved.repos.clone()
-            };
-            return dirs
-                .iter()
-                .filter_map(|dir| {
-                    let key = saved.repo_key(dir)?;
-                    let home = saved.own_home_repo();
-                    let repo = owner
-                        .iced_catalog()
-                        .and_then(|catalog| catalog.repos.iter().find(|repo| repo.key() == key))
-                        .or_else(|| (home.key() == key).then_some(&home));
-                    let command = repo.and_then(|repo| repo.run_command.clone());
+        if owner.iced_workspace(state.workspace.id).is_some() {
+            return self
+                .repo_snapshot
+                .workspaces
+                .get(&state.workspace.id)
+                .into_iter()
+                .flatten()
+                .map(|repo| {
+                    let key = repo.key.clone();
+                    let command = repo.command.clone();
                     let action = command.as_deref().map(|command| {
                         gitterm_core::run::run_tab_action(self.bottom_facts(cx), &key, command)
                     });
@@ -4004,17 +4094,13 @@ impl Shell {
                         .values()
                         .find(|run| run.repo == key)
                         .and_then(|run| run.detected_url.clone());
-                    Some(bottom_panel::Repo {
+                    bottom_panel::Repo {
                         key,
-                        name: Path::new(dir)
-                            .file_name()
-                            .unwrap_or(Path::new(dir).as_os_str())
-                            .to_string_lossy()
-                            .into_owned(),
+                        name: repo.name.clone(),
                         command,
                         run_state,
                         url,
-                    })
+                    }
                 })
                 .collect();
         }
@@ -4022,7 +4108,7 @@ impl Shell {
             .terminal_cwd(state.workspace.id, cx)
             .into_iter()
             .map(|dir| bottom_panel::Repo {
-                key: gitterm_core::workspace_config::RepoKey::local(&dir),
+                key: self.task_directories.repo_key(&dir),
                 name: state.workspace.name.clone(),
                 command: None,
                 run_state: bottom_panel::RunState::Run,
@@ -4287,10 +4373,11 @@ impl Shell {
             return;
         };
         let owner = self.owner.read(cx);
-        let env = owner
-            .iced_catalog()
-            .and_then(|catalog| catalog.repos.iter().find(|repo| repo.key() == key))
-            .map(|repo| repo.env.clone())
+        let env = self
+            .repo_snapshot
+            .env
+            .get(&key)
+            .cloned()
             .unwrap_or_default();
         let overrides = owner
             .iced_workspace(self.active(cx).workspace.id)
@@ -5053,10 +5140,10 @@ impl Shell {
                 this.toggle_usage(w, cx)
             }))
             .on_action(Self::background(cx, |this, _: &RunRepoCommand, w, cx| {
-                if let Some(saved) = this
+                if let Some(repo) = this
                     .active_workspace(cx)
-                    .and_then(|id| this.owner.read(cx).iced_workspace(id))
-                    && let Some(repo) = saved.repo_key(saved.home_dir())
+                    .and_then(|id| this.repo_snapshot.homes.get(&id))
+                    .cloned()
                 {
                     this.run_repo(repo, w, cx);
                 }

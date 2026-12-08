@@ -20,7 +20,7 @@ use gitterm_core::{
 };
 use gpui::{App, Context, Subscription, WeakEntity};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -39,6 +39,10 @@ pub(crate) struct ChatAttention {
     pub(crate) wake: Option<WakeReason>,
 }
 impl ChatAttention {
+    #[cfg(test)]
+    pub(crate) fn test_waiting_since(&mut self, since: Instant) {
+        self.since = Some(since);
+    }
     #[cfg(test)]
     pub(crate) fn test_reason(&self) -> Option<AttentionReason> {
         self.reason
@@ -140,13 +144,26 @@ impl Notifications {
 }
 
 /// One session projection feeds the strip, workspace chips, rail and keyboard jump.
-#[derive(Default)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct SessionAttention {
     pub kind: Option<AttentionKind>,
     pub pending: usize,
     pub running: bool,
     pub reason: Option<AttentionReason>,
     pub waiting: Duration,
+}
+/// Lives for one chrome invalidation; actions continue to read fresh state.
+#[derive(Default)]
+pub(crate) struct AttentionSnapshot {
+    pub sessions: HashMap<SessionId, SessionAttention>,
+    pub task_sessions: HashSet<String>,
+}
+fn attention_priority(kind: AttentionKind) -> u8 {
+    match kind {
+        AttentionKind::NeedsYou => 0,
+        AttentionKind::Failed => 1,
+        AttentionKind::Review => 3,
+    }
 }
 fn kind(reason: AttentionReason) -> AttentionKind {
     match reason.priority() {
@@ -189,6 +206,136 @@ fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
     }
 }
 impl Shell {
+    pub(crate) fn projected_session_attention(
+        &self,
+        state: &WorkspaceDock,
+        id: SessionId,
+        cx: &App,
+        snapshot: &AttentionSnapshot,
+    ) -> SessionAttention {
+        #[cfg(test)]
+        if crate::typing_redraw_tests::LEGACY_PROJECTION.get() {
+            return self.session_attention(state, id, cx);
+        }
+        #[cfg(not(test))]
+        let _ = (state, cx);
+        snapshot.sessions.get(&id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn attention_snapshot(&self, cx: &App) -> AttentionSnapshot {
+        #[cfg(test)]
+        crate::typing_redraw_tests::DELEGATION_SCANS
+            .set(crate::typing_redraw_tests::DELEGATION_SCANS.get() + 1);
+        let owner = self.owner.read(cx);
+        let live_store = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|h| h.0.read(cx))
+            .filter(|host| !host.host().services().is_preview())
+            .and_then(|host| host.host().store().as_ref());
+        let workers = live_store
+            .map(|s| s.delegations())
+            .or_else(|| self.roster_facts.as_ref().map(|f| f.workers.as_slice()))
+            .unwrap_or_default();
+        let mut worker_attention = HashMap::new();
+        for worker in workers {
+            let uid = worker.parent.session_uid.as_str();
+            if let Some(kind) =
+                crate::session_strip::attention(None, std::slice::from_ref(worker), Some(uid))
+            {
+                let prior = worker_attention.entry(uid).or_insert(kind);
+                *prior = std::iter::once(*prior)
+                    .chain(Some(kind))
+                    .min_by_key(|k| attention_priority(*k))
+                    .unwrap();
+            }
+        }
+        let common_tasks = live_store
+            .map(|s| s.tasks())
+            .or_else(|| self.roster_facts.as_ref().map(|f| f.tasks.as_slice()))
+            .unwrap_or_default();
+        fn index(
+            tasks: &[gitterm_core::tasks::TaskRecord],
+        ) -> HashMap<&str, &gitterm_core::tasks::TaskAttention> {
+            tasks
+                .iter()
+                .map(|t| (t.task_id.as_str(), &t.attention))
+                .collect::<HashMap<_, _>>()
+        }
+        let common_tasks = index(common_tasks);
+        let mut snapshot = AttentionSnapshot::default();
+        for state in &self.workspaces {
+            let sidebar_tasks = (live_store.is_none())
+                .then(|| self.work_sidebars.get(&state.workspace.id))
+                .flatten()
+                .map(|s| index(s.read(cx).tasks()));
+            let tasks = sidebar_tasks.as_ref().unwrap_or(&common_tasks);
+            let tabs: HashMap<_, _> = owner
+                .iced_workspace(state.workspace.id)
+                .map(|saved| {
+                    owner
+                        .iced_sessions(saved)
+                        .into_iter()
+                        .zip(&saved.tabs)
+                        .map(|(s, t)| (s.id, t))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for session in &state.sessions {
+                #[cfg(test)]
+                crate::typing_redraw_tests::ATTENTION
+                    .set(crate::typing_redraw_tests::ATTENTION.get() + 1);
+                let pane = state
+                    .panes
+                    .get(&crate::session_pane_id(session.id))
+                    .map(|p| p.read(cx));
+                let mut live = pane.map(|p| live_attention(p, cx)).unwrap_or_default();
+                if pane.is_some_and(|p| p.needs_input(cx)) {
+                    live.kind = Some(AttentionKind::NeedsYou);
+                }
+                let tab = tabs.get(&session.id).copied();
+                let target = pane.and_then(|p| match &p.content {
+                    PaneContent::PreviewChat(view) => Some(view.read(cx).target()),
+                    _ => p.session.clone(),
+                });
+                let task_id = tab
+                    .and_then(|t| t.task_id.as_deref())
+                    .or_else(|| target.as_ref().and_then(|t| t.task_id.as_deref()));
+                let uid = tab
+                    .and_then(|t| t.session_uid.as_deref())
+                    .or_else(|| target.as_ref().map(|t| t.session_uid.as_str()));
+                let task_kind = crate::session_strip::attention(
+                    task_id.and_then(|id| tasks.get(id).copied()),
+                    &[],
+                    None,
+                );
+                let durable = task_kind
+                    .into_iter()
+                    .chain(uid.and_then(|uid| worker_attention.get(uid).copied()))
+                    .min_by_key(|k| attention_priority(*k));
+                let live_kind = live.kind;
+                live.kind = live
+                    .kind
+                    .into_iter()
+                    .chain(durable)
+                    .min_by_key(|k| attention_priority(*k));
+                if live.kind != live_kind {
+                    live.reason = None;
+                    live.waiting = Duration::ZERO;
+                }
+                // Match session_task: pane identity, rather than the chat target,
+                // is the fallback used to suppress a duplicate task row.
+                if live.kind.is_some()
+                    && let Some(id) = tab
+                        .and_then(|t| t.task_id.as_ref())
+                        .or_else(|| pane.and_then(|p| p.session.as_ref()?.task_id.as_ref()))
+                {
+                    snapshot.task_sessions.insert(id.clone());
+                }
+                snapshot.sessions.insert(session.id, live);
+            }
+        }
+        snapshot
+    }
     pub(crate) fn attention_pulse(&self, cx: &App) -> bool {
         self.owner
             .read(cx)
@@ -204,6 +351,9 @@ impl Shell {
     ) -> SessionAttention {
         #[cfg(test)]
         crate::typing_redraw_tests::ATTENTION.set(crate::typing_redraw_tests::ATTENTION.get() + 1);
+        #[cfg(test)]
+        crate::typing_redraw_tests::DELEGATION_SCANS
+            .set(crate::typing_redraw_tests::DELEGATION_SCANS.get() + 1);
         let mut live = state
             .panes
             .get(&crate::session_pane_id(id))
