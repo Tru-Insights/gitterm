@@ -303,8 +303,8 @@ impl CodexStop {
         if let Some(group) = group.as_ref().and_then(std::sync::Weak::upgrade) {
             kill_group(&group);
         }
-        #[cfg(not(unix))]
-        let _ = group;
+        // Hold the lock through the cancel on every platform.
+        drop(group);
     }
 
     fn is_stopped(&self) -> bool {
