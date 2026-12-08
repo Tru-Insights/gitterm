@@ -1553,38 +1553,18 @@ impl WorkGit {
     }
 }
 
-// One owner for all local GPUI readers. Lock only on blocking workers; facts
-// and links remain caller projections and are refreshed even on metadata hits.
-pub(crate) type LocalChatIndexOwner =
-    std::sync::Arc<std::sync::Mutex<gitterm_core::find::index::LocalIndex>>;
-static LOCAL_CHAT_INDEX: std::sync::LazyLock<LocalChatIndexOwner> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
-
-pub(crate) fn local_chat_index_owner() -> LocalChatIndexOwner {
-    LOCAL_CHAT_INDEX.clone()
-}
-
+// All local readers use core's per-home process owner, on blocking workers.
 pub(crate) fn read_local_chat_index(
     home: &std::path::Path,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    read_local_chat_index_with(&LOCAL_CHAT_INDEX, home)
+    gitterm_core::find::shared_local_index(home)
+        .refresh()
+        .entries
+        .as_ref()
+        .clone()
 }
-
-pub(crate) fn read_local_chat_index_with(
-    owner: &LocalChatIndexOwner,
-    home: &std::path::Path,
-) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    owner
-        .lock()
-        .expect("Local chat index lock poisoned")
-        .refresh(home)
-}
-
-pub(crate) fn clear_local_chat_repo_roots(owner: &LocalChatIndexOwner) {
-    owner
-        .lock()
-        .expect("Local chat index lock poisoned")
-        .clear_repo_roots();
+pub(crate) fn clear_local_chat_repo_roots(home: &std::path::Path) {
+    gitterm_core::find::shared_local_index(home).clear_repo_roots();
 }
 
 /// Each Live local-index load catches PR creates missed while a chat had no

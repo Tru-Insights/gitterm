@@ -55,7 +55,7 @@ pub struct TaskStore {
     /// See [`TaskStore::revision`].
     revision: u64,
     #[cfg(test)]
-    write_count: std::cell::Cell<usize>,
+    write_count: std::sync::atomic::AtomicUsize,
 }
 
 /// Process-wide, so a reloaded store never repeats an earlier store's value.
@@ -72,27 +72,40 @@ impl TaskStore {
 
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, TaskStoreError> {
         let path = path.into();
-        let document = crate::file_read_cache::read(&path, || {
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TaskStoreDocument::default())
-                }
-                Err(error) => return Err(TaskStoreError::new("read", &path, error.to_string())),
-            };
-            let document: TaskStoreDocument = serde_json::from_slice(&bytes)
-                .map_err(|error| TaskStoreError::new("decode", &path, error.to_string()))?;
-            validate_document(&document)
-                .map_err(|detail| TaskStoreError::new("validate", &path, detail))?;
-            Ok(document)
-        })?;
-        Ok(Self {
+        let document = crate::file_read_cache::read(&path, || Self::read_document(&path))?;
+        Ok(Self::from_document(path, document))
+    }
+    fn read_document(path: &Path) -> Result<TaskStoreDocument, TaskStoreError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(TaskStoreDocument::default())
+            }
+            Err(error) => return Err(TaskStoreError::new("read", path, error.to_string())),
+        };
+        let document: TaskStoreDocument = serde_json::from_slice(&bytes)
+            .map_err(|error| TaskStoreError::new("decode", path, error.to_string()))?;
+        validate_document(&document)
+            .map_err(|detail| TaskStoreError::new("validate", path, detail))?;
+        Ok(document)
+    }
+    fn from_document(path: PathBuf, document: TaskStoreDocument) -> Self {
+        Self {
             path,
             document,
             delivery_ack_pending: false,
             revision: next_revision(),
             #[cfg(test)]
-            write_count: std::cell::Cell::new(0),
+            write_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    /// Read-only background consumers share the complete store on cache hits.
+    /// Mutating callers keep using `load`, with its existing independent value.
+    pub fn load_shared(path: impl Into<PathBuf>) -> Result<std::sync::Arc<Self>, TaskStoreError> {
+        let path = path.into();
+        crate::file_read_cache::read(&path, || {
+            Self::read_document(&path)
+                .map(|document| std::sync::Arc::new(Self::from_document(path.clone(), document)))
         })
     }
 
@@ -1520,7 +1533,8 @@ impl TaskStore {
         F: FnOnce(&Path, &Path) -> io::Result<()>,
     {
         #[cfg(test)]
-        self.write_count.set(self.write_count.get() + 1);
+        self.write_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut encoded = serde_json::to_vec_pretty(document)
             .map_err(|error| TaskStoreError::new("serialize", &self.path, error.to_string()))?;
         encoded.push(b'\n');

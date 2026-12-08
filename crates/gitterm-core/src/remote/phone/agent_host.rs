@@ -123,14 +123,70 @@ impl AgentPhoneHost {
     }
 
     fn index(&self, catalog: &Catalog) -> Vec<ChatIndexEntry> {
-        crate::find::build_local_index(&self.transcript_home)
-            .into_iter()
+        let entries: Vec<_> = crate::find::shared_local_index(&self.transcript_home)
+            .refresh()
+            .entries
+            .iter()
             .filter(|entry| {
                 entry.backend == crate::chats::ChatBackend::Claude
                     && catalog.by_session.contains_key(&entry.id)
             })
-            .collect()
+            .cloned()
+            .collect();
+        for entry in entries.iter().rev() {
+            self.chats
+                .record_transcript_path(&entry.id, entry.path.clone());
+        }
+        entries
     }
+}
+
+// Filename-matched fallback for a running session not resolved by an index yet.
+// Parse only candidates, preserving the index's message-recency ordering.
+fn locate_transcript(home: &Path, session: &str) -> Result<Option<PathBuf>, String> {
+    if session.is_empty()
+        || !session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid session id".into());
+    }
+    let projects = home.join(".claude/projects");
+    let dirs = match std::fs::read_dir(&projects) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read transcript projects: {e}")),
+    };
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        let dir = dir
+            .map_err(|e| format!("read transcript project: {e}"))?
+            .path();
+        if dir.is_dir() {
+            candidates.push(dir.join(format!("{session}.jsonl")));
+        }
+    }
+    candidates.reverse();
+    candidates.insert(0, projects.join(format!("{session}.jsonl")));
+    let mut newest = None;
+    for path in candidates {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                if let Some(entry) = crate::find::index::claude_session_entry(&path) {
+                    if newest
+                        .as_ref()
+                        .is_none_or(|(mtime, _)| entry.mtime > *mtime)
+                    {
+                        newest = Some((entry.mtime, path));
+                    }
+                }
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("stat transcript: {e}")),
+        }
+    }
+    Ok(newest.map(|(_, path)| path))
 }
 
 impl PhoneHost for AgentPhoneHost {
@@ -170,7 +226,6 @@ impl PhoneHost for AgentPhoneHost {
 
     fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
         let catalog = self.catalog()?;
-        let index = self.index(&catalog);
         let runtime = catalog
             .running
             .iter()
@@ -178,15 +233,29 @@ impl PhoneHost for AgentPhoneHost {
         let session = runtime
             .and_then(|chat| chat.claude_session_id.as_deref())
             .unwrap_or(id);
+        if runtime.is_some() {
+            let owner = crate::find::shared_local_index(&self.transcript_home);
+            // A published index path takes precedence over an older registry
+            // entry, including duplicate IDs whose newest transcript changed.
+            let path = owner
+                .claude_session_path(session)
+                .or_else(|| self.chats.transcript_path(session));
+            let path = match path {
+                Some(path) if path.is_file() => Some(path),
+                _ => locate_transcript(&self.transcript_home, session)?,
+            };
+            if let Some(path) = path {
+                self.chats.record_transcript_path(session, path.clone());
+                return phone_http::history_events_from_path(&path).map(Some);
+            }
+            return Ok(None);
+        }
+        let index = self.index(&catalog);
         // Match the app's bounded recent authority, while keeping running
         // sessions readable even when they are older than the recent window.
         let entry = index
             .iter()
-            .take(if runtime.is_some() {
-                usize::MAX
-            } else {
-                phone_http::RECENT_CHATS
-            })
+            .take(phone_http::RECENT_CHATS)
             .find(|entry| entry.id == session);
         let Some(entry) = entry else {
             return Ok(None);
@@ -215,6 +284,41 @@ mod tests {
     use super::super::claude_chats::ChatMetadata;
     use super::*;
     use crate::{chat::types::HarnessCommand, harness::claude::ClaudeSessionConfig};
+
+    #[test]
+    fn running_locator_chooses_newest_duplicate_and_rejects_traversal() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join(".claude/projects/old/session.jsonl");
+        let new = home.path().join(".claude/projects/new/session.jsonl");
+        for path in [&old, &new] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json!({"type":"user","cwd":home.path(),"message":{"role":"user","content":"fixture"}}).to_string()).unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            locate_transcript(home.path(), "session").unwrap(),
+            Some(new.clone())
+        );
+        assert!(locate_transcript(home.path(), "../session").is_err());
+        // Filesystem recency can differ from the index's message recency.
+        for (path, timestamp) in [
+            (&old, "2026-02-01T00:00:00Z"),
+            (&new, "2026-01-01T00:00:00Z"),
+        ] {
+            std::fs::write(path, json!({"type":"user","cwd":home.path(),"timestamp":timestamp,"message":{"role":"user","content":"fixture"}}).to_string()).unwrap();
+        }
+        let snapshot = crate::find::shared_local_index(home.path()).refresh();
+        assert_eq!(
+            locate_transcript(home.path(), "session").unwrap().as_ref(),
+            Some(&snapshot.entries[0].path)
+        );
+        assert_eq!(snapshot.entries[0].path, old);
+    }
 
     #[tokio::test]
     async fn workspace_catalog_scopes_recent_and_history_by_session_ownership() {
@@ -287,12 +391,12 @@ mod tests {
                 )
                 .unwrap();
         }
-        let host = AgentPhoneHost::new(
+        let host = Arc::new(AgentPhoneHost::new(
             registry.clone(),
             root.path().join("recordings"),
             root.path().into(),
             root.path().into(),
-        );
+        ));
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],
@@ -309,7 +413,44 @@ mod tests {
             .iter()
             .any(|r| r["session_id"] == "running" && r["workspace"]["id"] == "Second"));
         assert!(host.history("saved").unwrap().is_some());
-        assert!(host.history("running").unwrap().is_some());
+        let owner = crate::find::shared_local_index(root.path());
+        let before = owner.refresh().generation;
+        let full = host.history("running").unwrap().unwrap();
+        let expected =
+            phone_http::history_events_from_path(&project.join("running.jsonl")).unwrap();
+        assert_eq!(
+            full, expected,
+            "running history retains the full wire payload"
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow = owner.clone();
+        let walking = std::thread::spawn(move || slow.test_refresh_paused(started_tx, release_rx));
+        started_rx.recv().unwrap();
+        let passes = owner.passes_started();
+        let reader = host.clone();
+        let (history_tx, history_rx) = std::sync::mpsc::channel();
+        let history =
+            std::thread::spawn(move || history_tx.send(reader.history("running")).unwrap());
+        let result = history_rx.recv_timeout(std::time::Duration::from_secs(1));
+        // Always release the fixture worker, including on a regression.
+        release_tx.send(()).unwrap();
+        walking.join().unwrap();
+        history.join().unwrap();
+        assert_eq!(
+            result
+                .expect("known running history must not wait for an unrelated walk")
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            owner.passes_started(),
+            passes,
+            "history starts no index pass"
+        );
+        assert!(registry.transcript_path("running").is_some());
+        assert_eq!(owner.refresh().generation, before);
         for id in [
             "terminal",
             "disabled",

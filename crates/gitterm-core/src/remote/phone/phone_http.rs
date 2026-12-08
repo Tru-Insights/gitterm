@@ -740,7 +740,11 @@ async fn handle_chats(
 /// chats index, and the most recent Claude conversations. Blocking.
 pub fn chats_listing(running: Vec<super::claude_chats::ChatInfo>) -> (Vec<Value>, Vec<Value>) {
     let index =
-        crate::find::build_local_index(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+        crate::find::shared_local_index(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+            .refresh()
+            .entries
+            .as_ref()
+            .clone();
     chats_listing_from_index(running, &index)
 }
 

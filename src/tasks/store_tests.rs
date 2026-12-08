@@ -20,9 +20,12 @@ fn batch_replacements_write_once_and_match_individual_replacements() {
             task
         })
         .collect::<Vec<_>>();
-    let before = batch.write_count.get();
+    let before = batch.write_count.load(std::sync::atomic::Ordering::Relaxed);
     batch.replace_many(changed.clone()).unwrap();
-    assert_eq!(batch.write_count.get() - before, 1);
+    assert_eq!(
+        batch.write_count.load(std::sync::atomic::Ordering::Relaxed) - before,
+        1
+    );
     for task in changed {
         individual.replace(task).unwrap();
     }
@@ -31,9 +34,12 @@ fn batch_replacements_write_once_and_match_individual_replacements() {
         TaskStore::load(batch.path()).unwrap().document,
         batch.document
     );
-    let before = batch.write_count.get();
+    let before = batch.write_count.load(std::sync::atomic::Ordering::Relaxed);
     batch.replace_many(Vec::new()).unwrap();
-    assert_eq!(batch.write_count.get(), before);
+    assert_eq!(
+        batch.write_count.load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
 }
 
 #[test]
@@ -101,4 +107,24 @@ fn rejects_running_task_without_an_active_attempt() {
     task.lifecycle = TaskLifecycle::Running;
     let error = validate_task(&task).unwrap_err();
     assert!(error.contains("without an active attempt"));
+}
+
+#[test]
+fn tru150_shared_read_store_reuses_arc_and_observes_committed_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.json");
+    let cache = std::sync::Arc::new(crate::file_read_cache::ReadCache::default());
+    let first = cache.scope(|| TaskStore::load_shared(&path)).unwrap();
+    let second = cache.scope(|| TaskStore::load_shared(&path)).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let mut writer = TaskStore::load(&path).unwrap();
+    writer.insert(sample_task("changed")).unwrap();
+    let changed = cache.scope(|| TaskStore::load_shared(&path)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+    assert!(changed.get("changed").is_some());
+    assert!(
+        first.tasks().is_empty(),
+        "previous read snapshot remains immutable"
+    );
+    assert_eq!(cache.counts()[&path].parses, 1); // missing file is not a parse
 }

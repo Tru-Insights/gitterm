@@ -3281,7 +3281,7 @@ impl crate::Shell {
             let result = cx.background_executor().spawn(async move {
                 use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
                 let home = home.ok_or_else(|| "Cannot locate local transcript source".to_string())?;
-                let targets = gitterm_core::find::build_local_index(&home).into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
+                let targets = gitterm_core::find::shared_local_index(&home).refresh().entries.as_ref().clone().into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
                 let task_store = tasks.load().map_err(|error| error.to_string())?;
                 let links = crate::data::iced_chat_links(&catalog.workspaces, &task_store);
                 let repos: Vec<_> = catalog.repos.iter().filter(|r| r.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|r| std::path::PathBuf::from(&r.dir)).collect();
