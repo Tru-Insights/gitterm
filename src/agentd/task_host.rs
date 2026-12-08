@@ -37,6 +37,7 @@ const CRASH_MARKER: &str = ".task-host-running";
 
 pub struct AgentTaskHost {
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
+    prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
     commands: TaskControlSender,
     actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
     lock: Mutex<Option<Arc<StateLock>>>,
@@ -157,6 +158,7 @@ impl AgentTaskHost {
         });
         let owner = Arc::new(Self {
             executor: executor.clone(),
+            prs: prs.clone(),
             commands,
             actions,
             lock: Mutex::new(Some(Arc::new(lock))),
@@ -349,6 +351,17 @@ impl AgentTaskHost {
     }
 
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
+        if let Some(super::protocol::v6::host_action_request::Action::PrWatch(action)) =
+            &request.action
+        {
+            let command = serde_json::from_str(&action.command_json)
+                .map_err(|e| format!("Read PR watch command: {e}"))?;
+            let prs = self.prs.clone();
+            return tokio::task::spawn_blocking(move || prs.command(command))
+                .await
+                .map_err(|e| format!("PR action worker: {e}"))?;
+        }
+
         let (reply, result) = tokio::sync::oneshot::channel();
         self.actions
             .send((request, reply))

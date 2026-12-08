@@ -78,25 +78,7 @@ impl Snapshot {
 }
 // Only this worker owns discovery. Fast follow-ups reuse it; wakeups mark it
 // dirty independently so a request arriving during a read survives publication.
-struct Discovery {
-    at: Instant,
-    branches: Vec<(
-        gitterm_core::work::pr_discovery::TaskPrOrigin,
-        gitterm_core::work::pr_discovery::TaskBranch,
-    )>,
-    workspaces: Vec<DiscoveredWorkspace>,
-}
-struct DiscoveredWorkspace {
-    key: String,
-    active: bool,
-    roots: Vec<DiscoveredRoot>,
-}
-struct DiscoveredRoot {
-    id: String,
-    title: String,
-    found: Vec<PrRef>,
-    branches: Vec<usize>,
-}
+use gitterm_core::work::pr_discovery::Discovery;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DiscoveryCounts {
@@ -198,20 +180,7 @@ impl LivePrs {
         let mirror_commands = mirror
             .as_ref()
             .and_then(|link| link.as_ref().ok())
-            .map(|link| {
-                let link = link.clone();
-                let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
-                cx.background_executor()
-                    .spawn(async move {
-                        while let Some(command) = commands.recv().await {
-                            if let Err(error) = mirror_command(&link, command) {
-                                eprintln!("[pr-watch] {error}");
-                            }
-                        }
-                    })
-                    .detach();
-                sender
-            });
+            .map(|link| command_sender(link.clone(), cx.background_executor().clone()));
         let this = Self {
             mirror,
             mirror_commands,
@@ -620,91 +589,16 @@ impl LivePrs {
             counts.parents_map_builds += 1;
             counts
         });
-        let loader = chat_facts::RootPrsLoader::new(&snapshot.index, &snapshot.links);
-        let mut branches_by_root: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, (origin, _)) in branches.iter().enumerate() {
-            branches_by_root
-                .entry(loader.root_chat_of(&origin.chat))
-                .or_default()
-                .push(i);
-        }
-        let mut found_by_root: HashMap<String, Vec<PrRef>> = HashMap::new();
-        let mut discovered_workspaces = Vec::new();
-        for workspace in &workspaces {
-            if workspace.is_legacy_remote()
-                || matches!(
-                    workspace.location,
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-                )
-                || (!workspace.active && !workspace.is_parked())
-            {
-                continue;
-            }
-            let mut roots: Vec<_> = if workspace.chats.is_empty() {
-                let chats = gitterm_core::work::summary::work_chats(
-                    &snapshot.index,
-                    std::path::Path::new(&workspace.dir),
-                );
-                gitterm_core::work::summary::coordinators(
-                    &chats,
-                    &snapshot.index,
-                    std::time::SystemTime::now(),
-                )
-                .into_iter()
-                .filter(|c| c.recent)
-                .map(|c| (c.id, c.title))
-                .collect()
-            } else {
-                workspace
-                    .chats
-                    .iter()
-                    .map(|id| {
-                        (
-                            id.clone(),
-                            loader
-                                .entry(id)
-                                .map(|e| e.title.clone())
-                                .unwrap_or_else(|| id.chars().take(8).collect()),
-                        )
-                    })
-                    .collect()
-            };
-            let mut root_ids: HashSet<_> = roots.iter().map(|(id, _)| id.clone()).collect();
-            for chat in workspace
-                .tabs
-                .iter()
-                .filter_map(|t| t.chat_session_id.as_deref())
-            {
-                let root = loader.root_chat_of(chat);
-                if root_ids.insert(root.clone()) {
-                    roots.push((root.clone(), root.chars().take(8).collect()));
-                }
-            }
-            let mut discovered_roots = Vec::new();
-            for (root, title) in roots {
-                let found = found_by_root.entry(root.clone()).or_insert_with(|| {
-                    let saved = loader.load_root_prs(&facts, &root, |m| eprintln!("{m}"));
-                    loader.root_prs(&root, &saved)
-                });
-                discovered_roots.push(DiscoveredRoot {
-                    branches: branches_by_root.get(&root).cloned().unwrap_or_default(),
-                    found: found.clone(),
-                    id: root,
-                    title,
-                });
-            }
-            discovered_workspaces.push(DiscoveredWorkspace {
-                key: crate::workspace_config::iced_layout_key(workspace),
-                active: workspace.active,
-                roots: discovered_roots,
-            });
-        }
-        Ok(Discovery {
-            at: Instant::now(),
+        Ok(gitterm_core::work::pr_discovery::discover_roots(
+            &workspaces,
+            &snapshot.index,
+            &snapshot.links,
+            &facts,
             branches,
-            workspaces: discovered_workspaces,
-        })
+            crate::workspace_config::iced_layout_key,
+        ))
     }
+
     pub fn confirm(
         &self,
         guard: &Guard,
@@ -2521,6 +2415,90 @@ fn mirror_command(
         serde_json::to_string(&command).map_err(|e| format!("Encode PR command: {e}"))?;
     link.host_action(HostAction::PrWatch(PrWatchAction { command_json }))
 }
+fn command_sender(
+    link: Arc<dyn crate::local_agent::LocalAgentLink>,
+    executor: gpui::BackgroundExecutor,
+) -> tokio::sync::mpsc::UnboundedSender<gitterm_core::work::pr_watch::Command> {
+    let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let requests = executor.clone();
+    executor
+        .spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let link = link.clone();
+                requests
+                    .spawn(async move {
+                        if let Err(error) = mirror_command(&link, command) {
+                            eprintln!("[pr-watch] {error}");
+                        }
+                    })
+                    .detach();
+            }
+        })
+        .detach();
+    sender
+}
+
+#[test]
+fn slow_forwarded_pr_command_does_not_delay_unrelated_command() {
+    struct Link {
+        entered: std::sync::mpsc::Sender<()>,
+        completed: std::sync::mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl crate::local_agent::LocalAgentLink for Link {
+        fn connect(
+            &self,
+            _: crate::local_agent::Hello,
+        ) -> Result<crate::local_agent::Connection, String> {
+            Err("unused".into())
+        }
+        fn host_action(
+            &self,
+            action: gitterm_core::remote::client::HostAction,
+        ) -> Result<serde_json::Value, String> {
+            let gitterm_core::remote::client::HostAction::PrWatch(action) = action else {
+                panic!("expected PR action");
+            };
+            if matches!(
+                serde_json::from_str(&action.command_json).unwrap(),
+                gitterm_core::work::pr_watch::Command::Wake
+            ) {
+                self.entered.send(()).unwrap();
+                let (mutex, ready) = &*self.release;
+                let _done = ready
+                    .wait_while(mutex.lock().unwrap(), |done| !*done)
+                    .unwrap();
+            } else {
+                self.completed.send(()).unwrap();
+            }
+            Ok(serde_json::json!({"ok":true}))
+        }
+    }
+    let (entered, started) = std::sync::mpsc::channel();
+    let (completed, finished) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let executor = gpui::BackgroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()));
+    let sender = command_sender(
+        Arc::new(Link {
+            entered,
+            completed,
+            release: release.clone(),
+        }),
+        executor,
+    );
+    sender
+        .send(gitterm_core::work::pr_watch::Command::Wake)
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    sender
+        .send(gitterm_core::work::pr_watch::Command::WindowFocused)
+        .unwrap();
+    let responsive = finished.recv_timeout(Duration::from_millis(500));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    responsive.expect("forwarding queue serialized unrelated commands");
+}
+
 impl LivePrs {
     pub(crate) fn local_fact_writes(cx: &App) -> bool {
         cx.try_global::<Self>().is_none_or(|live| !live.is_mirror())

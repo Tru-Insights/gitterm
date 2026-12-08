@@ -466,3 +466,219 @@ async fn held_pr_events_retry_independently_when_one_is_dismissed() {
     assert!(live.snapshot().watch.prs["owner/repo#53"].news[1].told);
     assert!(!live.snapshot().watch.prs["owner/repo#53"].news[0].told);
 }
+
+#[test]
+fn slow_github_refresh_does_not_block_commands_or_snapshot_and_keeps_local_edits() {
+    let (_dir, mut live) = fixture();
+    live.refresh().unwrap();
+    news(&live, "local-news");
+    let (entered, started) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate = release.clone();
+    live.client = Arc::new(move || {
+        entered.send(()).unwrap();
+        let (mutex, ready) = &*gate;
+        let _done = ready
+            .wait_while(mutex.lock().unwrap(), |done| !*done)
+            .unwrap();
+        Ok(Box::new(FakeGh))
+    });
+    live.request_refresh();
+    let refreshing = live.clone();
+    let refresh = std::thread::spawn(move || refreshing.refresh());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let commands = live.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let ingress = std::thread::spawn(move || {
+        let snapshot = commands.snapshot();
+        assert!(snapshot.watch.prs.contains_key("owner/repo#53"));
+        commands.command(Command::WindowFocused).unwrap();
+        commands
+            .command(Command::FlushFacts {
+                chat: "other-chat".into(),
+                pending: Box::default(),
+                children: vec![],
+                transcript: None,
+                home: None,
+                repos: vec![],
+            })
+            .unwrap();
+        commands
+            .mark_told(&[("owner/repo#53".into(), "local-news".into())])
+            .unwrap();
+        commands
+            .command(Command::Control(
+                crate::work::pr_actions::LocalControl::DismissNews {
+                    pr: "owner/repo#53".into(),
+                    news: "local-news".into(),
+                },
+            ))
+            .unwrap();
+        send.send(()).unwrap();
+    });
+    let responsive = receive.recv_timeout(Duration::from_millis(500));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    refresh.join().unwrap().unwrap();
+    ingress.join().unwrap();
+    responsive.expect("command/snapshot waited behind GitHub");
+    let snapshot = live.snapshot();
+    let item = snapshot.watch.prs["owner/repo#53"]
+        .news
+        .iter()
+        .find(|n| n.key == "local-news")
+        .unwrap();
+    assert!(
+        item.told && item.dismissed,
+        "refresh lost local acknowledgements"
+    );
+    assert_eq!(
+        prs::WatchFile::load(&prs::WatchFile::path_in(&live.root)),
+        snapshot.watch
+    );
+}
+
+#[test]
+fn fast_passes_reuse_discovery_and_facts_refresh_invalidates_it() {
+    let (_dir, live) = fixture();
+    live.refresh().unwrap();
+    let path = live.root.join("workspaces.json");
+    let catalog = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "invalid catalog").unwrap();
+    live.refresh().expect("fast pass should reuse discovery");
+    live.command(Command::Wake).unwrap();
+    assert!(live.refresh().unwrap_err().contains("PR workspaces"));
+    std::fs::write(&path, &catalog).unwrap();
+    live.refresh().unwrap();
+    std::fs::write(&path, "invalid catalog").unwrap();
+    live.command(Command::FlushFacts {
+        chat: "other-chat".into(),
+        pending: Box::default(),
+        children: vec![],
+        transcript: None,
+        home: None,
+        repos: vec![],
+    })
+    .unwrap();
+    assert!(live.refresh().unwrap_err().contains("PR workspaces"));
+    std::fs::write(&path, catalog).unwrap();
+    live.refresh().unwrap();
+    live.discovery.lock().unwrap().as_mut().unwrap().at = Instant::now() - Duration::from_secs(6);
+    std::fs::write(&path, "invalid catalog").unwrap();
+    assert!(
+        live.refresh().unwrap_err().contains("PR workspaces"),
+        "five-second discovery bound"
+    );
+}
+
+#[test]
+fn slow_confirmation_does_not_block_another_action_or_lose_its_receipt() {
+    use crate::work::pr_actions::{ActionKind, PrActionConfirm};
+    struct Writer {
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl Github for Writer {
+        type Credential = String;
+        fn identity(&mut self, a: Option<&str>) -> Result<(String, String), String> {
+            FakeGh.identity(a)
+        }
+        fn fetch(
+            &mut self,
+            k: &PrKey,
+            p: &PrSnapshot,
+            e: &BTreeMap<String, String>,
+            c: &String,
+        ) -> Result<Fetched, String> {
+            FakeGh.fetch(k, p, e, c)
+        }
+        fn run(&mut self, _: &RunPrAction, _: &str, _: &String) -> Result<String, String> {
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                let (mutex, ready) = &*self.release;
+                let _done = ready
+                    .wait_while(mutex.lock().unwrap(), |done| !*done)
+                    .unwrap();
+            }
+            Ok("approved".into())
+        }
+    }
+    let (_dir, live) = fixture();
+    live.refresh().unwrap();
+    let watched = live.snapshot().watch.prs["owner/repo#53"].clone();
+    let mut other = watched.clone();
+    other.key.number = 54;
+    let guard = Guard::capture(Some(&watched), Some("reviewer")).unwrap();
+    let other_guard = Guard::capture(Some(&other), Some("reviewer")).unwrap();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (entered, started) = std::sync::mpsc::channel();
+    let slow_live = live.clone();
+    let gate = release.clone();
+    let slow = std::thread::spawn(move || {
+        slow_live.execute(
+            &guard,
+            &mut PrActionConfirm::open(watched.key, ActionKind::Approve, [], &BTreeMap::new()),
+            &mut Writer {
+                entered: Some(entered),
+                release: gate,
+            },
+        )
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (completed, done) = std::sync::mpsc::channel();
+    let fast_live = live.clone();
+    let gate = release.clone();
+    let fast = std::thread::spawn(move || {
+        completed
+            .send(fast_live.execute(
+                &other_guard,
+                &mut PrActionConfirm::open(other.key, ActionKind::Approve, [], &BTreeMap::new()),
+                &mut Writer {
+                    entered: None,
+                    release: gate,
+                },
+            ))
+            .unwrap();
+    });
+    let responsive = done.recv_timeout(Duration::from_millis(500));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    slow.join().unwrap().unwrap();
+    fast.join().unwrap();
+    responsive
+        .expect("second confirmation waited behind GitHub")
+        .unwrap();
+    let receipts: BTreeMap<String, ActionReceipt> =
+        serde_json::from_slice(&std::fs::read(live.root.join("pr-actions.json")).unwrap()).unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts
+        .values()
+        .all(|r| r.result == Some(Ok("approved".into()))));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_local_save_retains_dirty_acknowledgement_until_refresh_can_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, live) = fixture();
+    live.refresh().unwrap();
+    news(&live, "unsaved-news");
+    let original = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = live.mark_told(&[("owner/repo#53".into(), "unsaved-news".into())]);
+    std::fs::set_permissions(dir.path(), original).unwrap();
+    assert!(failed.is_err(), "fixture did not reject the save");
+    assert!(live.snapshot().watch_dirty);
+    assert!(live.snapshot().watch.prs["owner/repo#53"]
+        .news
+        .iter()
+        .any(|n| n.key == "unsaved-news" && n.told));
+    live.refresh().unwrap();
+    assert!(!live.snapshot().watch_dirty);
+    assert!(
+        prs::WatchFile::load(&prs::WatchFile::path_in(dir.path())).prs["owner/repo#53"]
+            .news
+            .iter()
+            .any(|n| n.key == "unsaved-news" && n.told)
+    );
+}

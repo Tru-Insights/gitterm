@@ -322,10 +322,59 @@ impl LocalHost {
 
     pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
         *self.app.browser.lock().expect("browser MCP poisoned") = browser;
+        self.emit_ready_endpoints();
     }
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
         *self.app.tasks.lock().expect("task MCP poisoned") = tasks;
+        self.emit_ready_endpoints();
+    }
+
+    fn emit_ready_endpoints(&self) {
+        let link = self.link.lock().expect("task link poisoned");
+        if link.replay_done {
+            self.send_endpoints(&link);
+        }
+    }
+
+    // Caller holds the replay gate, so readiness cannot overtake replay or be
+    // lost between the replay's endpoint read and ReplayDone.
+    fn send_endpoints(&self, link: &LinkState) {
+        let Some(sender) = &link.sender else {
+            return;
+        };
+        let tasks = self.app.tasks.lock().expect("task MCP poisoned");
+        let Some(tasks) = tasks.as_ref() else {
+            return;
+        };
+        // The desktop accepts the task/browser pair together. Defer a partial
+        // installation until both endpoints can pass its validation.
+        let Some(browser) = self
+            .app
+            .browser
+            .lock()
+            .expect("browser MCP poisoned")
+            .clone()
+        else {
+            return;
+        };
+        let _ = sender.send(Ok(TaskHostEvent {
+            message: Some(task_host_event::Message::TaskMcp(
+                super::protocol::v6::TaskMcp {
+                    url: tasks.url.clone(),
+                    token: tasks.token.clone(),
+                    browser_url: browser.0,
+                    browser_token: browser.1,
+                    link_generation: self
+                        .app
+                        .state
+                        .lock()
+                        .expect("app link poisoned")
+                        .link_generation
+                        .clone(),
+                },
+            )),
+        }));
     }
 
     pub(super) fn install_task_events(&self, sender: Option<mpsc::UnboundedSender<ChatState>>) {
@@ -694,42 +743,10 @@ impl LocalHost {
         for id in ids {
             self.registered(&id);
         }
-        let owned = self
-            .app
-            .tasks
-            .lock()
-            .expect("task MCP poisoned")
-            .as_ref()
-            .map(|t| (t.url.clone(), t.token.clone()));
-        let browser = self
-            .app
-            .browser
-            .lock()
-            .expect("browser MCP poisoned")
-            .clone()
-            .unwrap_or_default();
         let mut link = self.link.lock().expect("task link poisoned");
+        self.send_endpoints(&link);
         link.replay_done = true;
         if let Some(sender) = &link.sender {
-            if let Some((url, token)) = owned {
-                let _ = sender.send(Ok(TaskHostEvent {
-                    message: Some(task_host_event::Message::TaskMcp(
-                        super::protocol::v6::TaskMcp {
-                            url,
-                            token,
-                            browser_url: browser.0.clone(),
-                            browser_token: browser.1.clone(),
-                            link_generation: self
-                                .app
-                                .state
-                                .lock()
-                                .expect("app link poisoned")
-                                .link_generation
-                                .clone(),
-                        },
-                    )),
-                }));
-            }
             let _ = sender.send(Ok(TaskHostEvent {
                 message: Some(task_host_event::Message::ReplayDone(
                     super::protocol::v6::ReplayDone {},
@@ -2417,6 +2434,59 @@ mod tests {
             Some(task_host_event::Message::ReplayDone(_))
         ));
         host.ready().unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoints_installed_after_link_reemit_after_replay_in_both_orders() {
+        struct NoCallers;
+        impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
+            fn caller(&self, _: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
+                Err("no caller".into())
+            }
+            fn chat_sessions(&self) -> Vec<gitterm_core::session::State> {
+                vec![]
+            }
+        }
+        for tasks_first in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let state = Arc::new(Mutex::new(Spawned::default()));
+            let chats = registry(&state);
+            let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let _guard = host.register(hello(), tx).unwrap();
+            host.snapshot();
+            assert!(matches!(
+                rx.recv().await.unwrap().unwrap().message,
+                Some(task_host_event::Message::ReplayDone(_))
+            ));
+            let tasks = Some(super::super::mcp_proxy::OwnedTasks {
+                url: "tasks-endpoint".into(),
+                token: "tasks-token".into(),
+                callers: Arc::new(NoCallers),
+            });
+            let browser = Some(("browser-endpoint".into(), "browser-token".into()));
+            if tasks_first {
+                host.install_tasks(tasks);
+                assert!(rx.try_recv().is_err(), "partial endpoints must wait");
+                host.install_browser(browser);
+            } else {
+                host.install_browser(browser);
+                assert!(rx.try_recv().is_err());
+                host.install_tasks(tasks);
+            }
+            let Some(task_host_event::Message::TaskMcp(ready)) =
+                rx.recv().await.unwrap().unwrap().message
+            else {
+                panic!("missing endpoint update");
+            };
+            assert_eq!(ready.url, "tasks-endpoint");
+            assert_eq!(ready.browser_url, "browser-endpoint");
+            assert_eq!(ready.token, "tasks-token");
+            assert_eq!(ready.browser_token, "browser-token");
+            assert!(!ready.link_generation.is_empty());
+            host.ready().unwrap();
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

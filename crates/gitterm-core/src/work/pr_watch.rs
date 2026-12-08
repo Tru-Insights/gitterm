@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -70,7 +70,13 @@ pub struct LivePrs {
     pub root: PathBuf,
     pub services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
+    // Refreshes serialize only with each other, never with ingress.
+    refresh_serial: Arc<Mutex<()>>,
+    ingress: Arc<RwLock<()>>,
     pub(crate) serial: Arc<Mutex<()>>,
+    action_serial: Arc<Mutex<()>>,
+    discovery: Arc<Mutex<Option<crate::work::pr_discovery::Discovery>>>,
+    discovery_dirty: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     client: ClientFactory,
     wake: Arc<tokio::sync::Notify>,
@@ -109,6 +115,11 @@ impl LivePrs {
             read_cache: Default::default(),
             snapshot: Default::default(),
             serial: Default::default(),
+            refresh_serial: Default::default(),
+            ingress: Default::default(),
+            action_serial: Default::default(),
+            discovery: Default::default(),
+            discovery_dirty: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
             refresh_requested: Default::default(),
@@ -192,32 +203,21 @@ impl LivePrs {
         self.read_cache.scope(|| self.refresh_cached())
     }
     fn refresh_cached(&self) -> Result<(), String> {
-        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let _refresh = lock(&self.refresh_serial, "Refresh PR watch")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        drop(lock(&self.snapshot, "Read PR snapshot")?);
-        let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
-            .map_err(|e| e.to_string())?;
-        let workspaces: Vec<_> = catalog
-            .workspaces
-            .iter()
-            .chain(&catalog.closed)
-            .cloned()
-            .collect();
-        let links = chat_links(&workspaces, &store);
-        if let Some(home) = self.home.as_ref() {
-            self.scan_workers(&store, &workspaces, home, chrono::Utc::now());
-        }
-        let facts = chat_facts::facts_dir(&self.root);
-        let home = self.home.clone();
-        let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
         let mut snapshot = self.try_snapshot()?;
-        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
-        snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
-        snapshot.accounts = read_accounts(&self.root)?;
+        // Dirty state is authoritative until its next successful save. Otherwise
+        // an atomic file read needs no command gate.
+        if !snapshot.watch_dirty {
+            snapshot.watch = prs::WatchFile::load(&prs::WatchFile::path_in(&self.root));
+        }
+        let before = snapshot.watch.clone();
+        let before_found = snapshot.found.clone();
+        let before_plans = snapshot.plans.clone();
         let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
+        let dirty = self.discovery_dirty.swap(false, Ordering::SeqCst);
         if explicit_refresh {
             for pr in snapshot.watch.prs.values_mut() {
                 if !pr.done() {
@@ -228,8 +228,36 @@ impl LivePrs {
                 stamp.clear();
             }
         }
-        snapshot.links = links;
-        snapshot.index = index;
+        let mut discovery_cache = lock(&self.discovery, "Access PR discovery")?;
+        let discovered = if explicit_refresh
+            || dirty
+            || discovery_cache
+                .as_ref()
+                .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5))
+        {
+            *discovery_cache = None;
+            match self.discover(&mut snapshot) {
+                Ok(discovered) => Some(discovered),
+                Err(error) => {
+                    self.discovery_dirty.store(true, Ordering::SeqCst);
+                    if explicit_refresh {
+                        self.refresh_requested.store(true, Ordering::SeqCst);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let discovery = discovered
+            .as_ref()
+            .or(discovery_cache.as_ref())
+            .expect("discovery initialized");
+        let branches = &discovery.branches;
+        let branch_set: HashSet<_> = branches.iter().map(|(_, b)| b).collect();
+        if discovered.is_some() {
+            snapshot.branch_reads.retain(|b, _| branch_set.contains(b));
+        }
         for id in lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
             if let Some(pr) = snapshot.watch.prs.get_mut(&id).filter(|pr| !pr.done()) {
                 pr.checked_at = None;
@@ -238,24 +266,16 @@ impl LivePrs {
         snapshot.open_prs.clear();
         snapshot.groups.clear();
         snapshot.found.clear();
-        let uid_to_chat = workspaces
-            .iter()
-            .flat_map(|w| &w.tabs)
-            .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
-            .collect();
-        let branches =
-            crate::work::pr_discovery::task_branches(&store, chrono::Utc::now(), &uid_to_chat);
-        snapshot
-            .branch_reads
-            .retain(|branch, _| branches.iter().any(|(_, wanted)| branch == wanted));
         let mut client = (self.client)()?;
         let next_branch = {
             // Keep requests outside the published snapshot: a completion while
             // gh is running must survive publication of that older snapshot.
             let mut pending = lock(&self.branches_pending, "Access pending PR branches")?;
-            pending.retain(|branch| branches.iter().any(|(_, b)| b == branch));
+            if discovered.is_some() {
+                pending.retain(|branch| branch_set.contains(branch));
+            }
             if !self.branches_started.swap(true, Ordering::SeqCst) || explicit_refresh {
-                for (_, branch) in &branches {
+                for (_, branch) in branches {
                     if !pending.contains(branch) {
                         pending.push_back(branch.clone());
                     }
@@ -289,106 +309,54 @@ impl LivePrs {
             snapshot.branch_reads.insert(branch, ("read".into(), found));
         }
         let mut wanted = Vec::new();
-        for workspace in &workspaces {
-            if workspace.is_legacy_remote()
-                || matches!(
-                    workspace.location,
-                    Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-                )
-                || (!workspace.active && !workspace.is_parked())
-            {
-                continue;
-            }
-            let mut roots: Vec<_> = if workspace.chats.is_empty() {
-                let chats = crate::work::summary::work_chats(
-                    &snapshot.index,
-                    std::path::Path::new(&workspace.dir),
-                );
-                crate::work::summary::coordinators(
-                    &chats,
-                    &snapshot.index,
-                    std::time::SystemTime::now(),
-                )
-                .into_iter()
-                .filter(|c| c.recent)
-                .map(|c| (c.id, c.title))
-                .collect()
-            } else {
-                workspace
-                    .chats
-                    .iter()
-                    .map(|id| {
-                        (
-                            id.clone(),
-                            snapshot
-                                .index
-                                .iter()
-                                .find(|e| e.id == *id)
-                                .map(|e| e.title.clone())
-                                .unwrap_or_else(|| id.chars().take(8).collect()),
-                        )
-                    })
-                    .collect()
-            };
-            for chat in workspace
-                .tabs
-                .iter()
-                .filter_map(|t| t.chat_session_id.as_deref())
-            {
-                let root =
-                    chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
-                if !roots.iter().any(|(id, _)| *id == root) {
-                    roots.push((root.clone(), root.chars().take(8).collect()));
-                }
-            }
+        for workspace in &discovery.workspaces {
             let interval = if workspace.active {
                 prs::OPEN_INTERVAL
             } else {
                 prs::PARKED_INTERVAL
             };
             let mut groups = Vec::new();
-            for (root, title) in roots {
-                let saved = chat_facts::load_root_prs(
-                    &facts,
-                    &snapshot.index,
-                    &snapshot.links,
-                    &root,
-                    |m| eprintln!("{m}"),
-                );
-                let branch_prs = branches
+            for root in &workspace.roots {
+                let mut found = root.found.clone();
+                let mut seen: HashSet<_> = found
                     .iter()
-                    .filter(|(origin, _)| {
-                        chat_facts::root_chat_of(&snapshot.index, &origin.chat, || {
-                            snapshot.links.clone()
-                        }) == root
-                    })
-                    .flat_map(|(origin, branch)| {
-                        snapshot
-                            .branch_reads
-                            .get(branch)
-                            .into_iter()
-                            .flat_map(|(_, prs)| prs)
-                            .filter(move |found| {
-                                found.created_at >= origin.started_at
-                                    && origin.before.is_none_or(|before| found.created_at < before)
-                            })
-                            .map(|found| &found.pr)
-                    });
-                let found =
-                    chat_facts::root_prs(&snapshot.index, &root, saved.iter().chain(branch_prs));
+                    .map(|pr| (pr.repo.to_ascii_lowercase(), pr.number))
+                    .collect();
+                for &i in &root.branches {
+                    let (origin, branch) = &branches[i];
+                    for pr in snapshot
+                        .branch_reads
+                        .get(branch)
+                        .into_iter()
+                        .flat_map(|(_, prs)| prs)
+                        .filter(|pr| {
+                            pr.created_at >= origin.started_at
+                                && origin.before.is_none_or(|before| pr.created_at < before)
+                        })
+                        .map(|found| &found.pr)
+                    {
+                        if seen.insert((pr.repo.to_ascii_lowercase(), pr.number)) {
+                            found.push(pr.clone());
+                        }
+                    }
+                }
                 let mut keys: Vec<_> = snapshot
                     .plans
-                    .get(&root)
+                    .get(&root.id)
                     .into_iter()
                     .flat_map(|p| &p.entries)
                     .map(|e| e.key())
                     .collect();
+                let mut key_ids: HashSet<_> = keys
+                    .iter()
+                    .map(|key| (key.repo.to_ascii_lowercase(), key.number))
+                    .collect();
                 for pr in &found {
-                    if !keys.iter().any(|k| k.id() == pr.key().id()) {
+                    if key_ids.insert((pr.repo.to_ascii_lowercase(), pr.number)) {
                         keys.push(pr.key());
                     }
                 }
-                snapshot.found.insert(root.clone(), found);
+                snapshot.found.insert(root.id.clone(), found);
                 if workspace.active {
                     snapshot.open_prs.extend(keys.iter().map(|k| k.id()));
                 }
@@ -404,39 +372,160 @@ impl LivePrs {
                             .unwrap_or_else(|| prs::WatchedPr::new(key))
                     })
                     .collect();
-                groups.push(PullRequestGroup { root, title, prs });
+                groups.push(PullRequestGroup {
+                    root: root.id.clone(),
+                    title: root.title.clone(),
+                    prs,
+                });
             }
-            snapshot.groups.insert(layout_key(workspace), groups);
+            snapshot.groups.insert(workspace.key.clone(), groups);
         }
         prune_unlisted(
             &mut snapshot.watch,
             &wanted.iter().map(|(key, _)| key.id()).collect(),
             chrono::Utc::now(),
         );
-        let result = crate::work::pr_live::poll_and_save(
+        let result = crate::work::pr_live::poll_reads(
             &mut snapshot.watch,
             wanted,
             &snapshot.accounts,
-            &prs::WatchFile::path_in(&self.root),
             &mut *client,
         );
-        snapshot.watch_dirty = result.is_err();
-        if let Ok(logins) = &result {
+        if let Ok((logins, _)) = &result {
             snapshot.logins.extend(logins.clone());
         }
-        for groups in snapshot.groups.values_mut() {
-            for group in groups {
-                for pr in &mut group.prs {
-                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id()) {
-                        *pr = watched.clone();
+        snapshot.error = result.as_ref().err().cloned();
+        // Prepare persistence outside the command gate. A local acknowledgement
+        // arriving during IO rebases the prepared result, never gets overwritten.
+        let polled = snapshot.watch.clone();
+        let plans = snapshot.plans.clone();
+        let saved = loop {
+            let current = self.try_snapshot()?;
+            snapshot.watch = polled.clone();
+            merge_local_watch(&before, &current.watch, &mut snapshot.watch);
+            snapshot.plans = if current.plans != before_plans {
+                current.plans.clone()
+            } else {
+                plans.clone()
+            };
+            let prepared = if result.as_ref().is_ok_and(|(_, changed)| *changed)
+                || snapshot.watch_dirty
+                || current.watch_dirty
+            {
+                let path = prs::WatchFile::path_in(&self.root);
+                Some(
+                    serde_json::to_vec_pretty(&snapshot.watch)
+                        .map_err(|e| format!("Encode PR watch: {e}"))
+                        .and_then(|bytes| crate::atomic_file::PreparedWrite::new(&path, &bytes)),
+                )
+            } else {
+                None
+            };
+            let _swap = lock(&self.serial, "Publish PR watch")?;
+            let mut published = lock(&self.snapshot, "Access PR snapshot")?;
+            if published.watch != current.watch || published.plans != current.plans {
+                // Drop locks before discarding/preparing sibling files again.
+                drop(published);
+                drop(_swap);
+                continue;
+            }
+            let saved = match prepared {
+                Some(write) => write.and_then(|p| p.commit()),
+                None => Ok(()),
+            };
+            snapshot.watch_dirty = saved.is_err();
+            for pr in snapshot
+                .groups
+                .values_mut()
+                .flatten()
+                .flat_map(|g| &mut g.prs)
+            {
+                if let Some(latest) = snapshot.watch.prs.get(&pr.key.id()) {
+                    *pr = latest.clone();
+                }
+            }
+            for (root, found) in &published.found {
+                let next = snapshot.found.entry(root.clone()).or_default();
+                for pr in found {
+                    if before_found
+                        .get(root)
+                        .is_some_and(|old| old.iter().any(|p| p.key() == pr.key()))
+                    {
+                        continue;
+                    }
+                    if !next.iter().any(|p| p.key() == pr.key()) {
+                        next.push(pr.clone());
                     }
                 }
             }
+            *published = snapshot;
+            break saved;
+        };
+        if let Some(discovered) = discovered {
+            *discovery_cache = Some(discovered);
         }
-        snapshot.error = result.as_ref().err().cloned();
-        let mut published = lock(&self.snapshot, "Access PR snapshot")?;
-        *published = snapshot;
-        result.map(|_| ())
+        result?;
+        saved
+    }
+    fn discover(
+        &self,
+        snapshot: &mut Snapshot,
+    ) -> Result<crate::work::pr_discovery::Discovery, String> {
+        let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
+        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
+            .map_err(|e| e.to_string())?;
+        let workspaces: Vec<_> = catalog
+            .workspaces
+            .into_iter()
+            .chain(catalog.closed)
+            .collect();
+        let links = chat_links(&workspaces, &store);
+        if let Some(home) = &self.home {
+            self.scan_workers(&store, &workspaces, home, chrono::Utc::now());
+        }
+        snapshot.index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
+        snapshot.links = links;
+        snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
+        snapshot.accounts = read_accounts(&self.root)?;
+        let uid_to_chat = workspaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
+            .collect();
+        let branches =
+            crate::work::pr_discovery::task_branches(&store, chrono::Utc::now(), &uid_to_chat);
+        Ok(crate::work::pr_discovery::discover_roots(
+            &workspaces,
+            &snapshot.index,
+            &snapshot.links,
+            &chat_facts::facts_dir(&self.root),
+            branches,
+            layout_key,
+        ))
+    }
+    fn publish_watch(&self, snapshot: Snapshot) -> Result<(), String> {
+        let mut current = lock(&self.snapshot, "Publish PR watch command")?;
+        current.watch = snapshot.watch;
+        current.watch_dirty = snapshot.watch_dirty;
+        current.plans = snapshot.plans;
+        let watch = current.watch.clone();
+        for pr in current
+            .groups
+            .values_mut()
+            .flatten()
+            .flat_map(|g| &mut g.prs)
+        {
+            if let Some(saved) = watch.prs.get(&pr.key.id()) {
+                *pr = saved.clone();
+            }
+        }
+        Ok(())
+    }
+    fn save_publish_watch(&self, mut snapshot: Snapshot) -> Result<(), String> {
+        let saved = snapshot.save_watch(&prs::WatchFile::path_in(&self.root));
+        // Retain the dirty local edit for retry even when persistence failed.
+        self.publish_watch(snapshot)?;
+        saved
     }
     pub fn confirm(
         &self,
@@ -451,7 +540,7 @@ impl LivePrs {
         confirm: &mut crate::work::pr_actions::PrActionConfirm,
         github: &mut (impl Github + ?Sized),
     ) -> Result<String, String> {
-        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        let reservation = lock(&self.action_serial, "Reserve PR action")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -499,7 +588,7 @@ impl LivePrs {
         receipts.insert(
             confirm.action_id.clone(),
             ActionReceipt {
-                request,
+                request: request.clone(),
                 result: None,
             },
         );
@@ -508,24 +597,41 @@ impl LivePrs {
             &serde_json::to_vec_pretty(&receipts)
                 .map_err(|e| format!("Encode PR action receipts: {e}"))?,
         )?;
+        drop(reservation);
         let result = guard.execute(confirm, github);
-        receipts
+        let completion = lock(&self.action_serial, "Record PR action")?;
+        // Other confirmations may have reserved/completed during the network call.
+        let mut receipts: BTreeMap<String, ActionReceipt> = serde_json::from_slice(
+            &std::fs::read(&path).map_err(|e| format!("Read PR action receipts: {e}"))?,
+        )
+        .map_err(|e| format!("Read PR action receipts: {e}"))?;
+        let receipt = receipts
             .get_mut(&confirm.action_id)
-            .expect("reserved action")
-            .result = Some(result.clone());
+            .ok_or("PR action reservation disappeared; inspect GitHub before retrying")?;
+        if receipt.request != request {
+            return Err("PR action reservation changed; inspect GitHub before retrying".into());
+        }
+        receipt.result = Some(result.clone());
         merge_plan::write_atomically(
             &path,
             &serde_json::to_vec_pretty(&receipts)
                 .map_err(|e| format!("Encode PR action receipts: {e}"))?,
         )?;
+        drop(completion);
         // An action success or failure requests the next read, like Iced.
         // Read the whole saved document even if startup's first poll failed.
-        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let _write = lock(&self.serial, "Save action PR watch")?;
+        let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         if let Some(pr) = snapshot.watch.prs.get_mut(&confirm.key.id()) {
             pr.checked_at = None;
         }
-        snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        self.save_publish_watch(snapshot)?;
+        // This request survives even when checked_at was already None in the
+        // refresh's starting snapshot, so an older poll cannot consume it.
+        lock(&self.focused, "Refresh action PR")?
+            .due
+            .insert(confirm.key.id());
         self.wake.notify_one();
         result
     }
@@ -537,7 +643,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
-        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let mut snapshot = self.try_snapshot()?;
         let path = prs::WatchFile::path_in(&self.root);
         if snapshot.watch_dirty {
             snapshot.save_watch(&path)?;
@@ -545,14 +651,7 @@ impl LivePrs {
         control.save(&self.root, &chat_facts::runtime::now_stamp())?;
         snapshot.reload_watch(&path)?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
-        let watch = snapshot.watch.clone();
-        for group in snapshot.groups.values_mut().flatten() {
-            for pr in &mut group.prs {
-                if let Some(saved) = watch.prs.get(&pr.key.id()) {
-                    *pr = saved.clone();
-                }
-            }
-        }
+        self.publish_watch(snapshot)?;
         self.wake();
         Ok(())
     }
@@ -570,9 +669,10 @@ impl LivePrs {
         };
         pending.retain(|queued| queued != branch);
         pending.push_front(branch.clone());
-        self.wake.notify_one();
+        self.wake();
     }
     pub fn wake(&self) {
+        self.discovery_dirty.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
     pub fn row_opened(&self, id: String, now: Instant) {
@@ -632,8 +732,13 @@ impl LivePrs {
                     .or_insert_with(|| chat.clone());
             }
         }
-        let Ok(mut scans) = lock(&self.worker_scans, "Scan worker PRs") else {
-            return false;
+        let mut scans = match self.worker_scans.try_lock() {
+            Ok(scans) => scans,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                self.publish_error("Scan worker PRs: lock poisoned".into());
+                return false;
+            }
         };
         if self.stopped.load(Ordering::SeqCst) {
             return false;
@@ -692,7 +797,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         for (pr, news) in items {
             if let Some(item) = snapshot
@@ -704,7 +809,7 @@ impl LivePrs {
                 item.told = true;
             }
         }
-        snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        self.save_publish_watch(snapshot)?;
         Ok(())
     }
     pub fn request_refresh(&self) {
@@ -712,7 +817,6 @@ impl LivePrs {
         self.wake.notify_one();
     }
     pub fn note_live_prs(&self, chat: &str, prs: &[PrRef]) -> Result<(), String> {
-        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
@@ -740,7 +844,7 @@ impl LivePrs {
                 found.push(pr.clone());
             }
         }
-        self.wake.notify_one();
+        self.wake();
         Ok(())
     }
     pub fn review(&self, key: &merge_plan::PrKey) -> Result<(), String> {
@@ -748,12 +852,13 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
-        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         if crate::work::pr_actions::take_unseen_comments(&mut snapshot.watch, key) {
-            snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+            self.save_publish_watch(snapshot)
+        } else {
+            self.publish_watch(snapshot)
         }
-        Ok(())
     }
     fn current_tree(&self, links: &[chat_facts::ChildLink]) -> Vec<crate::chats::ChatIndexEntry> {
         let mut index =
@@ -769,6 +874,12 @@ impl LivePrs {
     /// The runtime joins both polling loops before releasing task ownership.
     pub fn finish(&self) -> Result<(), String> {
         self.stopped.store(true, Ordering::SeqCst);
+        let _ingress = self
+            .ingress
+            .write()
+            .map_err(|_| "PR ingress lock poisoned")?;
+        let _refresh = lock(&self.refresh_serial, "Finish PR refresh")?;
+        let _action = lock(&self.action_serial, "Finish PR actions")?;
         let _serial = lock(&self.serial, "Finish PR watch")?;
         Ok(())
     }
@@ -803,6 +914,43 @@ impl LivePrs {
         prs::merge_plan_value(&root, plans.get(&root), &snapshot.watch, found)
     }
 }
+// Refresh owns remote observations; commands own local acknowledgement fields.
+// Rebase just the fields changed since the read, preserving new remote news.
+fn merge_local_watch(before: &prs::WatchFile, current: &prs::WatchFile, next: &mut prs::WatchFile) {
+    for (id, local) in &current.prs {
+        let Some(base) = before.prs.get(id) else {
+            next.prs.entry(id.clone()).or_insert_with(|| local.clone());
+            continue;
+        };
+        if local == base {
+            continue;
+        }
+        let Some(fresh) = next.prs.get_mut(id) else {
+            continue;
+        };
+        if local.checked_at != base.checked_at {
+            fresh.checked_at = local.checked_at.clone();
+        }
+        if local.unseen_comments != base.unseen_comments {
+            fresh.unseen_comments = fresh
+                .unseen_comments
+                .saturating_sub(base.unseen_comments)
+                .saturating_add(local.unseen_comments);
+        }
+        for item in &mut fresh.news {
+            if let Some(changed) = local.news.iter().find(|n| n.key == item.key) {
+                let old = base.news.iter().find(|n| n.key == item.key);
+                if old.is_none_or(|n| n.told != changed.told) {
+                    item.told = changed.told;
+                }
+                if old.is_none_or(|n| n.dismissed != changed.dismissed) {
+                    item.dismissed = changed.dismissed;
+                }
+            }
+        }
+    }
+}
+
 pub fn read_accounts(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
     let path = root.join("github-accounts.json");
     crate::file_read_cache::read(&path, || match std::fs::read(&path) {
@@ -1022,10 +1170,11 @@ fn read_pr_index(
         home,
     );
     chat_facts::attach_facts(&mut entries, &chat_facts::facts_dir(config));
+    let mut ids: HashSet<_> = entries.iter().map(|e| e.id.clone()).collect();
     for saved in
         chat_facts::saved_facts_index(&chat_facts::facts_dir(config), links, |m| eprintln!("{m}"))
     {
-        if !entries.iter().any(|e| e.id == saved.id) {
+        if ids.insert(saved.id.clone()) {
             entries.push(saved);
         }
     }
@@ -1078,6 +1227,14 @@ pub enum Command {
 }
 impl LivePrs {
     pub fn command(&self, command: Command) -> Result<serde_json::Value, String> {
+        let _ingress = self
+            .ingress
+            .read()
+            .map_err(|_| "PR ingress lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+
         match command {
             Command::Refresh => self.request_refresh(),
             Command::Wake => self.wake(),
@@ -1101,7 +1258,6 @@ impl LivePrs {
                 home,
                 repos,
             } => {
-                let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
                 if self.stopped.load(Ordering::SeqCst) {
                     return Err("PR watch is shutting down".into());
                 }

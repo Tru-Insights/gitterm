@@ -7,6 +7,7 @@ use gitterm_core::{
     task_mcp::{CreateTaskRequest, GetTaskRequest, TaskControlOperation},
     tasks::*,
 };
+use std::time::Duration;
 use tokio_stream::StreamExt;
 
 fn request<T>(value: T) -> Request<T> {
@@ -496,4 +497,84 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
             is_active: true,
         }]
     );
+}
+
+#[tokio::test]
+async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let service = service(root.path(), agent.path(), true);
+    let path = gitterm_core::chat_facts::facts_path(
+        &gitterm_core::chat_facts::facts_dir(root.path()),
+        gitterm_core::chats::ChatBackend::Claude,
+        "slow-chat",
+    )
+    .unwrap();
+    let mutex = gitterm_core::chat_facts::runtime::facts_write_lock(&path);
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _held = mutex.lock().unwrap();
+        locked.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let slow = service.host_action(request(HostActionRequest {
+        action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+            command_json: serde_json::to_string(
+                &gitterm_core::work::pr_watch::Command::FlushFacts {
+                    chat: "slow-chat".into(),
+                    pending: Box::default(),
+                    children: vec![],
+                    transcript: None,
+                    home: None,
+                    repos: vec![],
+                },
+            )
+            .unwrap(),
+        })),
+    }));
+    let was_slow = tokio::time::timeout(Duration::from_millis(50), slow)
+        .await
+        .is_err();
+    let fast = tokio::time::timeout(Duration::from_millis(500), async {
+        service
+            .handshake(Request::new(HandshakeRequest::default()))
+            .await
+            .unwrap();
+        let mut stream = service
+            .watch_tasks(request(WatchTasksRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        stream.next().await.unwrap().unwrap();
+        service
+            .host_action(request(HostActionRequest {
+                action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+                    command_json: serde_json::to_string(
+                        &gitterm_core::work::pr_watch::Command::WindowFocused,
+                    )
+                    .unwrap(),
+                })),
+            }))
+            .await
+            .unwrap();
+        let result = service
+            .host_action(request(HostActionRequest {
+                action: Some(host_action_request::Action::CloseWorker(
+                    CloseWorkerAction {
+                        task_id: "unknown".into(),
+                        task_session_id: "unknown".into(),
+                    },
+                )),
+            }))
+            .await;
+        assert!(result.unwrap_err().message().contains("no owned worker"));
+    })
+    .await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    service.tasks.as_ref().unwrap().shutdown().await.unwrap();
+    assert!(was_slow, "fixture did not hold the first action");
+    fast.expect("unrelated calls waited behind the slow HostAction");
 }

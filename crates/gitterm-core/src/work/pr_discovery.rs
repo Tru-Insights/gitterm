@@ -87,3 +87,111 @@ pub fn task_branch(
         },
     ))
 }
+
+// Shared by the desktop and agent; one parent map and one facts read per root.
+pub struct Discovery {
+    pub at: std::time::Instant,
+    pub branches: Vec<(TaskPrOrigin, TaskBranch)>,
+    pub workspaces: Vec<DiscoveredWorkspace>,
+}
+pub struct DiscoveredWorkspace {
+    pub key: String,
+    pub active: bool,
+    pub roots: Vec<DiscoveredRoot>,
+}
+pub struct DiscoveredRoot {
+    pub id: String,
+    pub title: String,
+    pub found: Vec<crate::merge_plan::PrRef>,
+    pub branches: Vec<usize>,
+}
+
+pub fn discover_roots(
+    workspaces: &[crate::workspace_config::WorkspaceConfig],
+    index: &[crate::chats::ChatIndexEntry],
+    links: &[crate::chat_facts::ChildLink],
+    facts: &std::path::Path,
+    branches: Vec<(TaskPrOrigin, TaskBranch)>,
+    layout_key: impl Fn(&crate::workspace_config::WorkspaceConfig) -> String,
+) -> Discovery {
+    use crate::{chat_facts, merge_plan::PrRef};
+    use std::collections::HashSet;
+    let loader = chat_facts::RootPrsLoader::new(index, links);
+    let mut branches_by_root: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (origin, _)) in branches.iter().enumerate() {
+        branches_by_root
+            .entry(loader.root_chat_of(&origin.chat))
+            .or_default()
+            .push(i);
+    }
+    let mut found_by_root: HashMap<String, Vec<PrRef>> = HashMap::new();
+    let mut discovered_workspaces = Vec::new();
+    for workspace in workspaces {
+        if workspace.is_legacy_remote()
+            || matches!(
+                workspace.location,
+                Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+            )
+            || (!workspace.active && !workspace.is_parked())
+        {
+            continue;
+        }
+        let mut roots: Vec<_> = if workspace.chats.is_empty() {
+            let chats =
+                crate::work::summary::work_chats(index, std::path::Path::new(&workspace.dir));
+            crate::work::summary::coordinators(&chats, index, std::time::SystemTime::now())
+                .into_iter()
+                .filter(|c| c.recent)
+                .map(|c| (c.id, c.title))
+                .collect()
+        } else {
+            workspace
+                .chats
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        loader
+                            .entry(id)
+                            .map(|e| e.title.clone())
+                            .unwrap_or_else(|| id.chars().take(8).collect()),
+                    )
+                })
+                .collect()
+        };
+        let mut root_ids: HashSet<_> = roots.iter().map(|(id, _)| id.clone()).collect();
+        for chat in workspace
+            .tabs
+            .iter()
+            .filter_map(|t| t.chat_session_id.as_deref())
+        {
+            let root = loader.root_chat_of(chat);
+            if root_ids.insert(root.clone()) {
+                roots.push((root.clone(), root.chars().take(8).collect()));
+            }
+        }
+        let mut discovered_roots = Vec::new();
+        for (root, title) in roots {
+            let found = found_by_root.entry(root.clone()).or_insert_with(|| {
+                let saved = loader.load_root_prs(facts, &root, |m| eprintln!("{m}"));
+                loader.root_prs(&root, &saved)
+            });
+            discovered_roots.push(DiscoveredRoot {
+                branches: branches_by_root.get(&root).cloned().unwrap_or_default(),
+                found: found.clone(),
+                id: root,
+                title,
+            });
+        }
+        discovered_workspaces.push(DiscoveredWorkspace {
+            key: layout_key(workspace),
+            active: workspace.active,
+            roots: discovered_roots,
+        });
+    }
+    Discovery {
+        at: std::time::Instant::now(),
+        branches,
+        workspaces: discovered_workspaces,
+    }
+}

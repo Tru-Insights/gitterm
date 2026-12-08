@@ -2,24 +2,50 @@
 use std::{fs, io, path::Path};
 
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no file name", path.display()))?;
-    let temporary = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&temporary, bytes)
-        .and_then(|()| replace_file_atomically(&temporary, path))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("cannot write {}: {error}", path.display())
-        })
+    PreparedWrite::new(path, bytes)?.commit()
+}
+
+/// Prepare bytes without a publication lock; commit only swaps sibling files.
+/// Dropping an obsolete preparation removes its temporary file.
+pub(crate) struct PreparedWrite {
+    temporary: Option<std::path::PathBuf>,
+    destination: std::path::PathBuf,
+}
+impl PreparedWrite {
+    pub(crate) fn new(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{} has no file name", path.display()))?;
+        let temporary = parent.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let prepared = Self {
+            temporary: Some(temporary),
+            destination: path.into(),
+        };
+        std::fs::write(prepared.temporary.as_ref().unwrap(), bytes)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        Ok(prepared)
+    }
+    pub(crate) fn commit(mut self) -> Result<(), String> {
+        replace_file_atomically(self.temporary.as_ref().unwrap(), &self.destination)
+            .map_err(|error| format!("cannot write {}: {error}", self.destination.display()))?;
+        self.temporary = None;
+        Ok(())
+    }
+}
+impl Drop for PreparedWrite {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temporary {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -75,5 +101,26 @@ pub fn replace_file_atomically(temporary: &Path, destination: &Path) -> io::Resu
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prepared_write_swaps_only_on_commit_and_cleans_abandoned_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("watch.json");
+        fs::write(&path, "old").unwrap();
+        let pending = PreparedWrite::new(&path, b"next").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(pending);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        PreparedWrite::new(&path, b"next")
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
