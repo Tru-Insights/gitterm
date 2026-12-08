@@ -179,6 +179,9 @@ impl PhoneState {
 
     /// The phone a request's bearer token belongs to.
     fn authorize(&self, authorization: Option<&str>, ip: IpAddr) -> Result<PhoneInfo, ApiError> {
+        if self.shutdown.is_cancelled() {
+            return Err(ApiError::Unauthorized("Phone access stopped"));
+        }
         if let Err(wait) = self.throttled(ip) {
             return Err(ApiError::Throttled(wait));
         }
@@ -336,8 +339,18 @@ fn client_ip(remote: Option<SocketAddr>) -> IpAddr {
 pub fn routes(
     state: PhoneState,
 ) -> impl Filter<Extract = (Response<Body>,), Error = warp::Rejection> + Clone {
+    routes_with_remote(state, warp::addr::remote())
+}
+
+fn routes_with_remote(
+    state: PhoneState,
+    remote: impl Filter<Extract = (Option<SocketAddr>,), Error = Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+) -> impl Filter<Extract = (Response<Body>,), Error = warp::Rejection> + Clone {
     let with_state = warp::any().map(move || state.clone());
-    let remote = warp::addr::remote();
     let auth = warp::header::optional::<String>("authorization");
 
     let index = warp::get()
@@ -375,27 +388,27 @@ pub fn routes(
         .and(warp::path!("api" / "pair"))
         .and(warp::body::content_length_limit(MAX_PAIR_BODY_BYTES))
         .and(warp::body::bytes())
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_pair);
     let chats = warp::get()
         .and(warp::path!("api" / "chats"))
         .and(auth)
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_chats);
     let history = warp::get()
         .and(warp::path!("api" / "history"))
         .and(warp::query::<HistoryQuery>())
         .and(auth)
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_history);
     let recording = warp::get()
         .and(warp::path!("api" / "recordings" / String))
         .and(warp::header::optional::<String>("range"))
         .and(auth)
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_recording);
     let push = warp::post()
@@ -403,7 +416,7 @@ pub fn routes(
         .and(warp::body::content_length_limit(MAX_PAIR_BODY_BYTES))
         .and(warp::body::bytes())
         .and(auth)
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_push);
     let action = warp::post()
@@ -413,7 +426,7 @@ pub fn routes(
         ))
         .and(warp::body::bytes())
         .and(auth)
-        .and(remote)
+        .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_action);
     let socket = warp::path!("api" / "ws")
@@ -478,15 +491,64 @@ impl Drop for Server {
     }
 }
 pub fn spawn_owned(state: PhoneState, bind_addr: SocketAddr) -> Result<Server, String> {
-    let shutdown = state.shutdown.clone();
-    let (address, server) = warp::serve(routes(state))
-        .try_bind_ephemeral(bind_addr)
+    let listener = std::net::TcpListener::bind(bind_addr)
         .map_err(|error| format!("could not listen on {bind_addr}: {error}"))?;
+    spawn_owned_on_listener(state, listener)
+}
+
+/// The caller may finalize credentials after acquiring the port, before serving.
+pub fn spawn_owned_on_listener(
+    state: PhoneState,
+    listener: std::net::TcpListener,
+) -> Result<Server, String> {
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    let shutdown = state.shutdown.clone();
+    let service = warp::hyper::service::make_service_fn(
+        move |connection: &warp::hyper::server::conn::AddrStream| {
+            let remote = connection.remote_addr();
+            let service = warp::service(routes_with_remote(
+                state.clone(),
+                warp::any().map(move || Some(remote)),
+            ));
+            async move { Ok::<_, Infallible>(service) }
+        },
+    );
+    let server = warp::hyper::Server::from_tcp(listener)
+        .map_err(|error| format!("could not listen on {address}: {error}"))?
+        .executor(PhoneExecutor(shutdown.clone()))
+        .serve(service);
     Ok(Server {
         address,
         shutdown,
-        task: tokio::spawn(server),
+        task: tokio::spawn(async move {
+            if let Err(error) = server.await {
+                eprintln!("[phone] HTTP server stopped: {error}");
+            }
+        }),
     })
+}
+
+#[derive(Clone)]
+struct PhoneExecutor(tokio_util::sync::CancellationToken);
+impl<F> warp::hyper::rt::Executor<F> for PhoneExecutor
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        let shutdown = self.0.clone();
+        tokio::spawn(async move {
+            // Hyper otherwise detaches accepted HTTP keep-alive connections from
+            // the listener, letting the old registry survive an ownership handoff.
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {},
+                _ = future => {},
+            }
+        });
+    }
 }
 
 async fn handle_push(
@@ -2777,6 +2839,47 @@ mod tests {
             .await;
         assert_eq!(recv_json(&mut client).await["type"], "opened");
         assert_eq!(recv_json(&mut client).await["events"][0]["text"], "frozen");
+    }
+
+    #[tokio::test]
+    async fn handoff_closes_keep_alive_and_refuses_the_old_registry() {
+        let fx = fixture();
+        let (token, _) = paired_token(&fx.phones, PhoneScope::View);
+        let server = spawn_owned(fx.state.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = server.address;
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) = warp::hyper::client::conn::handshake(stream).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let request = || {
+            warp::hyper::Request::builder()
+                .uri("/api/chats")
+                .header("host", address.to_string())
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = sender.send_request(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        warp::hyper::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        drop(server);
+        let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request()))
+            .await
+            .unwrap();
+        assert!(response.is_err() || response.is_ok_and(|r| r.status() != StatusCode::OK));
+        tokio::time::timeout(Duration::from_secs(5), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok();
+        // Even a retained in-process route cannot authorize against the old list.
+        assert!(fx
+            .state
+            .authorize(Some(&format!("Bearer {token}")), address.ip())
+            .is_err());
+        assert!(fx.phones.authenticate(&token).is_some());
+        assert!(std::net::TcpListener::bind(address).is_ok());
     }
 
     #[tokio::test]

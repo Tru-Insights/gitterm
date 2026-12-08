@@ -5,7 +5,7 @@ pub use gitterm_core::remote::phone::{
 };
 use gitterm_core::remote::phone::{
     host_config::{interface_addresses, Config},
-    phone_http::{spawn_owned, Server},
+    phone_http::{spawn_owned_on_listener, Server},
     phones::PhoneRegistry,
     PhoneHost,
 };
@@ -57,8 +57,6 @@ impl AgentPhoneController {
             }
         };
         let phones = PhoneRegistry::load(&config.store_dir)?;
-        // Fail closed on malformed source state. Never change the rollback file.
-        phones.import_desktop(&root)?;
         Ok(Arc::new(Self {
             phones,
             serving: Arc::new(AtomicBool::new(false)),
@@ -120,12 +118,17 @@ impl AgentPhoneController {
                 Some(address) => address,
                 None => state.config.address(interface_addresses()?)?,
             };
+            let listener = std::net::TcpListener::bind(address)
+                .map_err(|error| format!("could not listen on {address}: {error}"))?;
+            // A successful bind means NativeHost has relinquished the port and
+            // its registry is final. Fail closed without changing the source.
+            self.phones.import_desktop(&self.root)?;
             let phone = PhoneState::new(
                 self.agent_name.clone(),
                 self.phones.clone(),
                 self.host.clone(),
             )?;
-            spawn_owned(phone, address)
+            spawn_owned_on_listener(phone, listener)
         })();
         match result {
             Ok(server) => {
@@ -212,6 +215,38 @@ mod tests {
         // Dropping the server aborts its accept task; yield so it releases the fd.
         tokio::task::yield_now().await;
         assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[tokio::test]
+    async fn first_bind_imports_the_final_desktop_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        let phones = PhoneRegistry::load(&desktop).unwrap();
+        let pairing = phones.create_pairing("revoked", PhoneScope::Act).unwrap();
+        let revoked = phones.redeem(&pairing.code).unwrap();
+        let pairing = phones.create_pairing("late", PhoneScope::View).unwrap();
+        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = occupied.local_addr().unwrap();
+        let controller = controller(dir.path(), address);
+        assert!(controller.status(None).unwrap().address.is_empty());
+        phones.revoke(&revoked.phone.id).unwrap();
+        let late = phones.redeem(&pairing.code).unwrap();
+        let before = std::fs::read(phones.path()).unwrap();
+        drop(occupied);
+        controller.state.lock().unwrap().next_attempt = Instant::now();
+        assert_eq!(
+            controller.status(None).unwrap().address,
+            address.to_string()
+        );
+        assert!(controller.phones.authenticate(&revoked.token).is_none());
+        assert!(controller.phones.authenticate(&late.token).is_some());
+        assert_eq!(std::fs::read(phones.path()).unwrap(), before);
+        // The successful snapshot remains one-shot after disable/re-enable.
+        controller.phones.revoke(&late.phone.id).unwrap();
+        controller.status(Some(false)).unwrap();
+        tokio::task::yield_now().await;
+        controller.status(Some(true)).unwrap();
+        assert!(controller.phones.authenticate(&late.token).is_none());
     }
 
     #[tokio::test]

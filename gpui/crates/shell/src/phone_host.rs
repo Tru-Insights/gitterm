@@ -403,14 +403,23 @@ impl Service {
         .then(|| {
             Arc::new(crate::local_agent::SystemLink) as Arc<dyn crate::local_agent::LocalAgentLink>
         });
-        Self::install_with_link(root, link, cx)
+        let agent_config = link.as_ref().and_then(|_| {
+            dirs::home_dir().map(|home| home.join(".config/gitterm-v6-agent/config.json"))
+        });
+        Self::install_with_link(root, link, agent_config, cx)
     }
 
     fn install_with_link(
         root: PathBuf,
         link: Option<Arc<dyn crate::local_agent::LocalAgentLink>>,
+        agent_config: Option<PathBuf>,
         cx: &mut App,
     ) -> Result<(), String> {
+        let configured_owner = agent_config
+            .as_deref()
+            .map(gitterm_core::remote::config::agent_owns_phone_host)
+            .transpose()?
+            .unwrap_or(false);
         let executor = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -440,7 +449,7 @@ impl Service {
             generation: 0,
             valid,
             awake: None,
-            agent: None,
+            agent: link.clone().filter(|_| configured_owner),
             monitoring: link.is_some(),
         });
         cx.set_global(PhoneAccess(service.clone()));
@@ -454,13 +463,20 @@ impl Service {
                 cx.spawn(async move |service, cx| {
                     loop {
                         let transport = link.clone();
+                        let agent_config = agent_config.clone();
                         let result = cx
                             .background_executor()
                             .spawn(async move {
+                                let configured_owner = agent_config
+                                    .as_deref()
+                                    .map(gitterm_core::remote::config::agent_owns_phone_host)
+                                    .transpose()?
+                                    .unwrap_or(false);
                                 let handshake = transport.handshake()?;
-                                let owns = handshake.capabilities.iter().any(|c| {
-                                    c == gitterm_core::remote::client::PHONE_HOST_CAPABILITY
-                                });
+                                let owns = configured_owner
+                                    || handshake.capabilities.iter().any(|c| {
+                                        c == gitterm_core::remote::client::PHONE_HOST_CAPABILITY
+                                    });
                                 let status = if owns {
                                     Some(transport.phone_host(None))
                                 } else {
@@ -1089,6 +1105,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn configured_agent_unreachable_never_starts_native_host(cx: &mut gpui::TestAppContext) {
+        struct Unreachable;
+        impl crate::local_agent::LocalAgentLink for Unreachable {
+            fn handshake(
+                &self,
+            ) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
+                Err("fixture agent unavailable".into())
+            }
+            fn connect(
+                &self,
+                _: crate::local_agent::Hello,
+            ) -> Result<crate::local_agent::Connection, String> {
+                Err("fixture agent unavailable".into())
+            }
+        }
+        use crate::remote_shell_tests::{draw, fixture};
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let (f, cx) = fixture(cx);
+        let root = f.root.path().join("phone");
+        Config {
+            enabled: true,
+            port: 17778,
+        }
+        .save(&root)
+        .unwrap();
+        let config_path = f.root.path().join("agent.json");
+        std::fs::write(&config_path, r#"{"phone_addr":"app"}"#).unwrap();
+        cx.update(|_, cx| {
+            Service::install_with_link(
+                root.clone(),
+                Some(Arc::new(Unreachable)),
+                Some(config_path),
+                cx,
+            )
+            .unwrap()
+        });
+        let service = cx.read(|cx| cx.global::<PhoneAccess>().0.clone());
+        // Ownership is known even before the first failed handshake returns.
+        assert!(service.read_with(cx, |s, _| s.agent.is_some()));
+        draw(cx);
+        service.update(cx, |s, cx| {
+            assert!(s.agent.is_some());
+            assert!(s.server_is_stopped());
+            assert_eq!(s.status, "fixture agent unavailable");
+            s.finish_start(s.generation, Ok("127.0.0.1:0".parse().unwrap()), cx);
+            assert!(s.server_is_stopped());
+            s.set_enabled(false, cx);
+        });
+        draw(cx);
+        assert_eq!(
+            service.read_with(cx, |s, _| s.status.clone()),
+            "Agent phone host unavailable"
+        );
+        assert!(Config::load(&root).unwrap().enabled);
+        f.shell.update_in(cx, |shell, window, cx| {
+            shell.open_local_phone_panel(window, cx)
+        });
+        draw(cx);
+        cx.read(|cx| {
+            let panel = f.shell.read(cx).phone_panel().unwrap().read(cx);
+            assert!(panel.panel.phones.as_ref().is_some_and(Vec::is_empty));
+            assert!(
+                panel
+                    .panel
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("unavailable"))
+            );
+        });
+        assert!(!root.join("phones.json").exists());
+    }
+
+    #[gpui::test]
     fn initial_phone_host_capability_prevents_native_start(cx: &mut gpui::TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
         let dir = tempfile::tempdir().unwrap();
@@ -1100,7 +1189,7 @@ mod tests {
         .unwrap();
         let agent = Arc::new(PhoneAgent::default());
         cx.update(|cx| {
-            Service::install_with_link(dir.path().into(), Some(agent.clone()), cx).unwrap()
+            Service::install_with_link(dir.path().into(), Some(agent.clone()), None, cx).unwrap()
         });
         cx.run_until_parked();
         cx.read_global::<PhoneAccess, _>(|access, cx| {
