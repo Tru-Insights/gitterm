@@ -1017,7 +1017,7 @@ fn catch_up_from_transcript(
 /// transcripts (`<session>/subagents/*.jsonl`), the files
 /// [`scan_claude_transcript`] reads. `None` (logged) when the transcript
 /// cannot be read.
-fn transcript_inputs_modified(transcript: &Path) -> Option<SystemTime> {
+pub(crate) fn transcript_inputs_modified(transcript: &Path) -> Option<SystemTime> {
     let mut newest = match std::fs::metadata(transcript).and_then(|meta| meta.modified()) {
         Ok(modified) => modified,
         Err(error) => {

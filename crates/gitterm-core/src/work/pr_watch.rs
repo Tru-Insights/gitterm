@@ -92,9 +92,16 @@ pub struct LivePrs {
 struct DiscoveryInputs {
     generation: u64,
     files: BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
+    // Exactly the Claude chats catch_up_workspace_prs reads, including their
+    // direct subagent files. Reuse ownership until the catalog/index changes.
+    transcripts: BTreeMap<PathBuf, Option<std::time::SystemTime>>,
 }
 impl DiscoveryInputs {
-    fn read(root: &std::path::Path, generation: u64) -> Result<Self, String> {
+    fn read(
+        root: &std::path::Path,
+        generation: u64,
+        transcripts: &[PathBuf],
+    ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         for path in [
             root.join("tasks.json"),
@@ -125,15 +132,32 @@ impl DiscoveryInputs {
                 }
             }
         }
-        Ok(Self { generation, files })
+        Ok(Self {
+            generation,
+            files,
+            transcripts: transcripts
+                .iter()
+                .map(|path| {
+                    (
+                        path.clone(),
+                        chat_facts::runtime::transcript_inputs_modified(path),
+                    )
+                })
+                .collect(),
+        })
     }
 }
 fn discovery_expired(
     discovery: &crate::work::pr_discovery::Discovery,
     index: &[crate::chats::ChatIndexEntry],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let now = chrono::Utc::now();
-    let before = now - chrono::Duration::from_std(discovery.at.elapsed()).unwrap_or_default();
+    let before = discovery.derived_at;
+    // Instant schedules polling, but stops during macOS sleep. Age-based
+    // projections must use the wall time actually passed to their derivation.
+    if now < before {
+        return true;
+    }
     discovery.branches.iter().any(|(origin, _)| {
         let expiry = origin.started_at + chrono::Duration::days(14);
         expiry >= before && expiry < now
@@ -258,9 +282,10 @@ impl LivePrs {
         Ok(lock(&self.snapshot, "Read PR snapshot")?.clone())
     }
     pub fn refresh(&self) -> Result<(), String> {
-        self.read_cache.scope(|| self.refresh_cached())
+        self.read_cache
+            .scope(|| self.refresh_cached(chrono::Utc::now()))
     }
-    fn refresh_cached(&self) -> Result<(), String> {
+    fn refresh_cached(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
         let _refresh = lock(&self.refresh_serial, "Refresh PR watch")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
@@ -307,22 +332,27 @@ impl LivePrs {
                     owner.refresh()
                 })
                 .unwrap_or_default();
-            let inputs = DiscoveryInputs::read(&self.root, index.generation).inspect_err(|_| {
-                self.discovery_dirty.store(true, Ordering::SeqCst);
-                if explicit_refresh {
-                    self.refresh_requested.store(true, Ordering::SeqCst);
-                }
-            })?;
+            let transcripts: Vec<_> = lock(&self.discovery_inputs, "Read PR transcript inputs")?
+                .iter()
+                .flat_map(|inputs| inputs.transcripts.keys().cloned())
+                .collect();
+            let mut inputs = DiscoveryInputs::read(&self.root, index.generation, &transcripts)
+                .inspect_err(|_| {
+                    self.discovery_dirty.store(true, Ordering::SeqCst);
+                    if explicit_refresh {
+                        self.refresh_requested.store(true, Ordering::SeqCst);
+                    }
+                })?;
             let unchanged =
                 lock(&self.discovery_inputs, "Read PR discovery inputs")?.as_ref() == Some(&inputs);
             let expired = discovery_cache
                 .as_ref()
-                .is_some_and(|d| discovery_expired(d, &snapshot.index));
+                .is_some_and(|d| discovery_expired(d, &snapshot.index, now));
             if !explicit_refresh && !dirty && !expired && unchanged && discovery_cache.is_some() {
                 discovery_cache.as_mut().unwrap().at = Instant::now();
                 None
             } else {
-                match self.discover(&mut snapshot, &index.entries) {
+                match self.discover(&mut snapshot, &index.entries, &mut inputs, now) {
                     Ok(discovered) => {
                         next_inputs = Some(inputs);
                         Some(discovered)
@@ -562,6 +592,8 @@ impl LivePrs {
         &self,
         snapshot: &mut Snapshot,
         index: &[crate::chats::ChatIndexEntry],
+        inputs: &mut DiscoveryInputs,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::work::pr_discovery::Discovery, String> {
         let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
         let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
@@ -572,8 +604,23 @@ impl LivePrs {
             .chain(catalog.closed)
             .collect();
         let links = chat_links(&workspaces, &store);
+        let owned = owned_chats(&workspaces);
+        // Capture before catch-up so a concurrent subagent write stays pending
+        // for the next pass, rather than being acknowledged without a scan.
+        inputs.transcripts = index
+            .iter()
+            .filter(|entry| {
+                entry.backend == crate::chats::ChatBackend::Claude && owned.contains(&entry.id)
+            })
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    chat_facts::runtime::transcript_inputs_modified(&entry.path),
+                )
+            })
+            .collect();
         if let Some(home) = &self.home {
-            self.scan_workers(&store, &workspaces, home, chrono::Utc::now());
+            self.scan_workers(&store, &workspaces, home, now);
         }
         snapshot.index =
             read_pr_index(&self.root, &workspaces, &links, self.home.as_deref(), index);
@@ -585,8 +632,7 @@ impl LivePrs {
             .flat_map(|w| &w.tabs)
             .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
             .collect();
-        let branches =
-            crate::work::pr_discovery::task_branches(&store, chrono::Utc::now(), &uid_to_chat);
+        let branches = crate::work::pr_discovery::task_branches(&store, now, &uid_to_chat);
         Ok(crate::work::pr_discovery::discover_roots(
             &workspaces,
             &snapshot.index,
@@ -594,6 +640,7 @@ impl LivePrs {
             &chat_facts::facts_dir(&self.root),
             branches,
             layout_key,
+            now,
         ))
     }
     fn publish_watch(&self, snapshot: Snapshot) -> Result<(), String> {
@@ -1235,15 +1282,8 @@ fn chat_links(
     crate::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
 }
 
-fn read_pr_index(
-    config: &std::path::Path,
-    workspaces: &[crate::workspace_config::WorkspaceConfig],
-    links: &[chat_facts::ChildLink],
-    home: Option<&std::path::Path>,
-    index: &[crate::chats::ChatIndexEntry],
-) -> Vec<crate::chats::ChatIndexEntry> {
-    let mut entries = index.to_vec();
-    let owned = workspaces
+fn owned_chats(workspaces: &[crate::workspace_config::WorkspaceConfig]) -> HashSet<String> {
+    workspaces
         .iter()
         .filter(|w| {
             !w.is_legacy_remote()
@@ -1253,7 +1293,18 @@ fn read_pr_index(
                 )
         })
         .flat_map(|w| w.chats.iter().cloned())
-        .collect();
+        .collect()
+}
+
+fn read_pr_index(
+    config: &std::path::Path,
+    workspaces: &[crate::workspace_config::WorkspaceConfig],
+    links: &[chat_facts::ChildLink],
+    home: Option<&std::path::Path>,
+    index: &[crate::chats::ChatIndexEntry],
+) -> Vec<crate::chats::ChatIndexEntry> {
+    let mut entries = index.to_vec();
+    let owned = owned_chats(workspaces);
     // The agent owns catch-up too, including app pane transcripts. Live fact
     // writes and catch-up use the same per-chat lock in chat_facts::runtime.
     chat_facts::runtime::catch_up_workspace_prs(

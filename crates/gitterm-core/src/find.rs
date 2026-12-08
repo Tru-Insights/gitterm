@@ -1183,14 +1183,16 @@ pub mod index {
             assert_fresh(&mut index, &home, 1, 1);
             assert_fresh(&mut index, &home, 0, 0);
             git_init(&nested);
+            // git reports physical paths; the temp dir may sit under a
+            // symlink (macOS /var -> /private/var).
             assert_eq!(
                 assert_fresh(&mut index, &home, 0, 1)[0].repo_root,
-                Some(nested.clone())
+                Some(nested.canonicalize().unwrap())
             );
             std::fs::remove_dir_all(nested.join(".git")).unwrap();
             assert_eq!(
                 assert_fresh(&mut index, &home, 0, 1)[0].repo_root,
-                Some(outer.clone())
+                Some(outer.canonicalize().unwrap())
             );
             let other = temp.path().join("other");
             git_init(&other);

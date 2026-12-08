@@ -570,11 +570,8 @@ impl LivePrs {
             .flat_map(|w| &w.tabs)
             .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
             .collect();
-        let branches = gitterm_core::work::pr_discovery::task_branches(
-            &store,
-            chrono::Utc::now(),
-            &uid_to_chat,
-        );
+        let now = chrono::Utc::now();
+        let branches = gitterm_core::work::pr_discovery::task_branches(&store, now, &uid_to_chat);
         #[cfg(test)]
         DISCOVERY_COUNTS.update(|mut counts| {
             counts.parents_map_builds += 1;
@@ -587,6 +584,7 @@ impl LivePrs {
             &facts,
             branches,
             crate::workspace_config::iced_layout_key,
+            now,
         ))
     }
 

@@ -91,6 +91,7 @@ pub fn task_branch(
 // Shared by the desktop and agent; one parent map and one facts read per root.
 pub struct Discovery {
     pub at: std::time::Instant,
+    pub derived_at: chrono::DateTime<chrono::Utc>,
     pub branches: Vec<(TaskPrOrigin, TaskBranch)>,
     pub workspaces: Vec<DiscoveredWorkspace>,
 }
@@ -113,6 +114,7 @@ pub fn discover_roots(
     facts: &std::path::Path,
     branches: Vec<(TaskPrOrigin, TaskBranch)>,
     layout_key: impl Fn(&crate::workspace_config::WorkspaceConfig) -> String,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Discovery {
     use crate::{chat_facts, merge_plan::PrRef};
     use std::collections::HashSet;
@@ -139,7 +141,7 @@ pub fn discover_roots(
         let mut roots: Vec<_> = if workspace.chats.is_empty() {
             let chats =
                 crate::work::summary::work_chats(index, std::path::Path::new(&workspace.dir));
-            crate::work::summary::coordinators(&chats, index, std::time::SystemTime::now())
+            crate::work::summary::coordinators(&chats, index, now.into())
                 .into_iter()
                 .filter(|c| c.recent)
                 .map(|c| (c.id, c.title))
@@ -191,6 +193,7 @@ pub fn discover_roots(
     }
     Discovery {
         at: std::time::Instant::now(),
+        derived_at: now,
         branches,
         workspaces: discovered_workspaces,
     }
