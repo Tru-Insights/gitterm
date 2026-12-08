@@ -26,6 +26,38 @@ BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 [ -f "$BINARY" ] && [ -x "$BINARY" ] || die "Missing executable: $BINARY"
 lipo "$BINARY" -verify_arch arm64 || die "Executable must contain arm64: $BINARY"
 [ -x "$APP/Contents/MacOS/gitterm-v6-agent" ] || die "Missing bundled agent: $APP"
+# Inspect every Mach-O image without running it. Absolute non-system links are
+# rejected; dyld-relative links must resolve to a file inside this bundle.
+while IFS= read -r -d '' image; do
+    description=$(file -b "$image")
+    case "$description" in *Mach-O*) ;; *) continue ;; esac
+    deps=$(otool -L "$image") || die "Could not inspect linked libraries: $image"
+    while IFS= read -r dependency; do
+        dependency=${dependency#"$image:"}
+        dependency=${dependency#"$(basename "$image"):"}
+        dependency=$(printf '%s\n' "$dependency" | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')
+        [ -n "$dependency" ] || continue
+        case "$dependency" in
+            /usr/lib/*|/System/Library/*) ;;
+            "$APP"/*) [ -e "$dependency" ] || die "Missing bundled library $dependency (linked by $image)" ;;
+            @loader_path/*)
+                resolved="$(dirname "$image")/${dependency#@loader_path/}"
+                [ -e "$resolved" ] || die "Library escapes bundle or is missing: $dependency (linked by $image)"
+                ;;
+            @executable_path/*)
+                resolved="$APP/Contents/MacOS/${dependency#@executable_path/}"
+                [ -e "$resolved" ] || die "Library escapes bundle or is missing: $dependency (linked by $image)"
+                ;;
+            @rpath/*)
+                suffix=${dependency#@rpath/}
+                if ! find "$APP" -type f -path "*/$suffix" -print -quit | grep -q .; then
+                    die "Library does not resolve inside bundle: $dependency (linked by $image)"
+                fi
+                ;;
+            *) die "External linked library: $dependency (linked by $image)" ;;
+        esac
+    done < <(printf '%s\n' "$deps" | tail -n +2)
+done < <(find "$APP" -type f -print0)
 ICON=$(read_key CFBundleIconFile)
 case "$ICON" in */*|.|..) die "Invalid icon name: $ICON" ;; esac
 case "$ICON" in *.icns) ;; *) ICON="$ICON.icns" ;; esac
