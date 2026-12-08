@@ -95,7 +95,13 @@ impl Peer {
         );
     }
     fn ready(&mut self, owner: &Entity<TaskHostOwner>, cx: &mut TestAppContext) {
-        self.event(Event::ReplayDone, owner, cx);
+        self.event(
+            Event::ReplayDone {
+                task_host_error: String::new(),
+            },
+            owner,
+            cx,
+        );
         assert_eq!(self.commands.try_recv().unwrap(), Command::Ready);
     }
     fn delivery(&mut self) -> Deliver {
@@ -275,7 +281,13 @@ fn tru150_lost_ack_replays_same_uuid_once_and_held_stays_pending(cx: &mut TestAp
     );
     // Even buffered old events cannot Ready a replacement stream.
     runs.owner.update(cx, |owner, cx| {
-        owner.agent_event(peer.generation, Event::ReplayDone, cx)
+        owner.agent_event(
+            peer.generation,
+            Event::ReplayDone {
+                task_host_error: String::new(),
+            },
+            cx,
+        )
     });
     let mut replacement = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
     replacement.ready(&runs.owner, cx);

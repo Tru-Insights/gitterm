@@ -15,6 +15,7 @@ pub mod worker_terminals;
 
 mod browser_host;
 mod keep_awake;
+mod mcp_credentials;
 mod pr_watch;
 pub mod task_host;
 

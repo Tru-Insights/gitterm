@@ -106,7 +106,13 @@ fn fixture(
                         cx,
                     )
                     .0;
-                host.agent_event(generation, local_agent::Event::ReplayDone, cx);
+                host.agent_event(
+                    generation,
+                    local_agent::Event::ReplayDone {
+                        task_host_error: String::new(),
+                    },
+                    cx,
+                );
                 assert_eq!(output.try_recv().unwrap(), local_agent::Command::Ready);
                 generation
             })

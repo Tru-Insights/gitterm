@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub(super) struct Startup {
     pub ephemeral: bool,
     pub decision: Decision,
+    pub agent_task_failure: Option<String>,
 }
 #[derive(Default)]
 pub(super) enum Decision {
@@ -27,6 +28,7 @@ impl Startup {
         root: &Path,
         link: Arc<dyn LocalAgentLink>,
     ) -> Result<Self> {
+        let mut agent_task_failure = None;
         let decision = if !enabled {
             Decision::Legacy
         } else {
@@ -42,13 +44,17 @@ impl Startup {
                         )
                     }
                 }
-                Ok(_) => Decision::fallback(root, "Agent is not hosting tasks")?,
+                Ok(hello) => {
+                    agent_task_failure = startup_failure(&hello.task_host_error);
+                    Decision::fallback(root, "Agent is not hosting tasks")?
+                }
                 Err(error) => Decision::fallback(root, &format!("Agent unavailable: {error}"))?,
             }
         };
         Ok(Self {
             ephemeral,
             decision,
+            agent_task_failure,
         })
     }
 }
@@ -135,6 +141,10 @@ pub(super) async fn receive<T>(
             }
         }
     }
+}
+
+pub(super) fn startup_failure(cause: &str) -> Option<String> {
+    (!cause.is_empty()).then(|| format!("Agent task tools could not start: {cause}. Chats opened before this failure need a restart."))
 }
 
 fn disconnect_notice(cause: &str) -> String {
@@ -497,7 +507,7 @@ impl TaskHostOwner {
             &self.iced_config,
         ));
         self._reseed = None;
-        self.notice = None;
+        self.notice = self.agent_task_failure.clone();
         self.start_task_ticks(cx);
         cx.notify();
         Ok(())

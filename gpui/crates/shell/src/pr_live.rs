@@ -97,7 +97,6 @@ pub(crate) struct LivePrs {
     mirror_commands:
         Option<tokio::sync::mpsc::UnboundedSender<gitterm_core::work::pr_watch::Command>>,
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
-    local_chat_index: crate::data::LocalChatIndexOwner,
     pub root: PathBuf,
     home: Option<PathBuf>,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
@@ -127,7 +126,6 @@ fn read_pr_index(
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
     links: &[chat_facts::ChildLink],
     home: Option<&std::path::Path>,
-    local_chat_index: &crate::data::LocalChatIndexOwner,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
     // The Live reader already catches up unhosted chats and attaches facts.
     // A second catch-up with an empty hosted set rescans active conversations
@@ -139,7 +137,7 @@ fn read_pr_index(
                 counts.index_refreshes += 1;
                 counts
             });
-            let mut entries = crate::data::read_local_chat_index_with(local_chat_index, home);
+            let mut entries = crate::data::read_local_chat_index(home);
             crate::data::catch_up_workspace_index(config, workspaces, home, &mut entries);
             entries
         })
@@ -185,7 +183,6 @@ impl LivePrs {
             mirror,
             mirror_commands,
             read_cache: Default::default(),
-            local_chat_index: crate::data::local_chat_index_owner(),
             root: services.state_root().into(),
             #[cfg(not(test))]
             home: dirs::home_dir(),
@@ -560,16 +557,10 @@ impl LivePrs {
             self.scan_workers(&store, &workspaces, &home, chrono::Utc::now());
         }
         let facts = chat_facts::facts_dir(&self.root);
-        if explicit_refresh {
-            crate::data::clear_local_chat_repo_roots(&self.local_chat_index);
+        if explicit_refresh && let Some(home) = &self.home {
+            crate::data::clear_local_chat_repo_roots(home);
         }
-        let index = read_pr_index(
-            &self.root,
-            &workspaces,
-            &links,
-            self.home.as_deref(),
-            &self.local_chat_index,
-        );
+        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
         snapshot.links = Arc::new(links);
@@ -579,11 +570,8 @@ impl LivePrs {
             .flat_map(|w| &w.tabs)
             .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
             .collect();
-        let branches = gitterm_core::work::pr_discovery::task_branches(
-            &store,
-            chrono::Utc::now(),
-            &uid_to_chat,
-        );
+        let now = chrono::Utc::now();
+        let branches = gitterm_core::work::pr_discovery::task_branches(&store, now, &uid_to_chat);
         #[cfg(test)]
         DISCOVERY_COUNTS.update(|mut counts| {
             counts.parents_map_builds += 1;
@@ -596,6 +584,7 @@ impl LivePrs {
             &facts,
             branches,
             crate::workspace_config::iced_layout_key,
+            now,
         ))
     }
 
@@ -1011,7 +1000,6 @@ impl LivePrs {
             mirror: None,
             mirror_commands: None,
             read_cache: Default::default(),
-            local_chat_index: Arc::new(Mutex::new(Default::default())),
             root: root.into(),
             home: Some(root.join("home")),
             services: Arc::new(
@@ -1291,6 +1279,7 @@ pub(crate) mod tests {
     #[test]
     fn incremental_fixture_home_refresh_skips_parses_and_index_only_redraw() {
         let (dir, live, _) = fixture();
+        git2::Repository::init(dir.path()).unwrap();
         std::fs::write(
             dir.path().join("workspaces.json"),
             r#"{"active_workspace":0,"workspaces":[]}"#,
@@ -1311,9 +1300,7 @@ pub(crate) mod tests {
         live.refresh_for_publish();
         assert_eq!(live.snapshot().index.len(), 1);
         assert_eq!(
-            live.local_chat_index
-                .lock()
-                .unwrap()
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap())
                 .counts()
                 .transcripts_parsed,
             1
@@ -1324,12 +1311,12 @@ pub(crate) mod tests {
         for _ in 0..5 {
             assert!(!live.refresh_for_publish());
             assert_eq!(
-                live.local_chat_index.lock().unwrap().counts(),
+                gitterm_core::find::shared_local_index(live.home.as_deref().unwrap()).counts(),
                 Default::default()
             );
         }
         assert_eq!(
-            live.local_chat_index.lock().unwrap().counts(),
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap()).counts(),
             Default::default()
         );
         let old = std::fs::metadata(&transcript).unwrap().modified().unwrap();
@@ -1346,9 +1333,7 @@ pub(crate) mod tests {
         assert_ne!(before.index, after.index);
         assert!(before.rendered_eq(&after));
         assert_eq!(
-            live.local_chat_index
-                .lock()
-                .unwrap()
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap())
                 .counts()
                 .transcripts_parsed,
             1
@@ -1389,14 +1374,17 @@ pub(crate) mod tests {
         live.request_refresh();
         live.refresh_for_publish();
         assert_eq!(
-            live.local_chat_index
-                .lock()
-                .unwrap()
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap())
                 .counts()
                 .transcripts_parsed,
             0
         );
-        assert_eq!(live.local_chat_index.lock().unwrap().counts().git_calls, 1);
+        assert_eq!(
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap())
+                .counts()
+                .git_calls,
+            1
+        );
     }
 
     #[test]
@@ -1429,15 +1417,14 @@ pub(crate) mod tests {
             "placeholder-chat",
         )
         .unwrap();
-        let owner = crate::data::local_chat_index_owner();
-        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home), &owner);
+        let index = read_pr_index(root.path(), &[workspace.clone()], &[], Some(&home));
         assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
         assert!(
             !facts.exists(),
             "hosted chat must not be caught up a second time"
         );
         workspace.tabs.clear();
-        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home), &owner);
+        let index = read_pr_index(root.path(), &[workspace], &[], Some(&home));
         assert!(index.iter().any(|entry| entry.id == "placeholder-chat"));
         let saved = chat_facts::load_facts(&facts).unwrap().unwrap();
         assert_eq!(saved.prs.len(), 1);
@@ -2581,16 +2568,10 @@ impl LivePrs {
         }
         let facts = chat_facts::facts_dir(&self.root);
         let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
-        if explicit_refresh {
-            crate::data::clear_local_chat_repo_roots(&self.local_chat_index);
+        if explicit_refresh && let Some(home) = &self.home {
+            crate::data::clear_local_chat_repo_roots(home);
         }
-        let index = read_pr_index(
-            &self.root,
-            &workspaces,
-            &links,
-            self.home.as_deref(),
-            &self.local_chat_index,
-        );
+        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
         let mut snapshot = self.try_snapshot()?;
         snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
@@ -3232,6 +3213,7 @@ mod discovery_tests {
     #[test]
     fn refresh_retries_after_discovery_error() {
         let (root, live, polls) = fixture(2, 2);
+        git2::Repository::init(root.path()).unwrap();
         live.refresh().unwrap();
         let branch = gitterm_core::work::pr_discovery::TaskBranch {
             repo: "example/fixture".into(),
@@ -3267,7 +3249,12 @@ mod discovery_tests {
         assert!(!live.refresh_requested.load(Ordering::SeqCst));
         assert!(live.snapshot().branch_reads.contains_key(&branch));
         assert!(polls.0.lock().unwrap().len() > poll_count);
-        assert!(live.local_chat_index.lock().unwrap().counts().git_calls > 0);
+        assert!(
+            gitterm_core::find::shared_local_index(live.home.as_deref().unwrap())
+                .counts()
+                .git_calls
+                > 0
+        );
         assert!(
             live.snapshot().watch.prs["example/fixture#1"]
                 .checked_at

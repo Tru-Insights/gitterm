@@ -682,3 +682,333 @@ fn failed_local_save_retains_dirty_acknowledgement_until_refresh_can_retry() {
             .any(|n| n.key == "unsaved-news" && n.told)
     );
 }
+
+#[test]
+fn tru150_discovery_reuses_unchanged_inputs_and_shared_tasks_reparse_changes() {
+    let (dir, live) = fixture();
+    let path = dir.path().join("tasks.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&crate::tasks::TaskStoreDocument::default()).unwrap(),
+    )
+    .unwrap();
+    live.refresh().unwrap();
+    let first = live
+        .read_cache
+        .scope(|| crate::tasks::TaskStore::load_shared(&path))
+        .unwrap();
+    let discovery_rows = live
+        .discovery
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspaces
+        .as_ptr();
+    let generation = live
+        .discovery_inputs
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .generation;
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    live.refresh().unwrap();
+    live.poll_worker_jobs().unwrap();
+    let second = live
+        .read_cache
+        .scope(|| crate::tasks::TaskStore::load_shared(&path))
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "no whole-document clone on a hit"
+    );
+    assert_eq!(live.read_cache.counts()[&path].parses, 1);
+    assert_eq!(
+        live.discovery
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .as_ptr(),
+        discovery_rows,
+        "unchanged inputs reuse Discovery"
+    );
+    assert_eq!(
+        live.discovery_inputs
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation,
+        generation
+    );
+    // A changed file must replace the shared value. The task-store regression
+    // separately verifies that a committed new task is visible.
+    let mut document = serde_json::to_value(crate::tasks::TaskStoreDocument::default()).unwrap();
+    document["fixture_change"] = serde_json::json!(true);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    live.refresh().unwrap();
+    let changed = live
+        .read_cache
+        .scope(|| crate::tasks::TaskStore::load_shared(&path))
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &changed));
+    assert_eq!(live.read_cache.counts()[&path].parses, 2);
+    assert_eq!(
+        changed.tasks(),
+        crate::tasks::TaskStore::load(&path).unwrap().tasks()
+    );
+    // Every discovery input has an independent stamp, including directory membership.
+    for path in [
+        dir.path().join("github-accounts.json"),
+        dir.path().join("workspaces.json"),
+        chat_facts::facts_dir(dir.path()).join("fixture.json"),
+        merge_plan::plans_dir(dir.path()).join("fixture.json"),
+    ] {
+        let inputs = DiscoveryInputs::read(dir.path(), generation, &[]).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert!(DiscoveryInputs::read(dir.path(), generation, &[]).unwrap() != inputs);
+    }
+}
+
+#[test]
+#[ignore = "60-second idle budget; run explicitly on a blocking test worker"]
+fn tru150_agent_idle_sixty_second_budget() {
+    let (dir, mut live) = fixture();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    for i in 0..1700 {
+        std::fs::write(project.join(format!("chat-{i}.jsonl")), serde_json::json!({"type":"user","cwd":dir.path(),"message":{"role":"user","content":"Budget fixture"}}).to_string()).unwrap();
+    }
+    let tasks_path = dir.path().join("tasks.json");
+    std::fs::write(
+        &tasks_path,
+        serde_json::to_vec(&crate::tasks::TaskStoreDocument::default()).unwrap(),
+    )
+    .unwrap();
+    live.home = Some(home.clone());
+    live.refresh().unwrap();
+    live.poll_worker_jobs().unwrap();
+    // Catch-up can write facts on its first pass; establish that final stamp.
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    live.refresh().unwrap();
+    let initial_store = live
+        .read_cache
+        .scope(|| crate::tasks::TaskStore::load_shared(&tasks_path))
+        .unwrap();
+    let counts = live.read_cache.counts()[&tasks_path];
+    let mut blocking = Duration::ZERO;
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_secs(5));
+        let start = Instant::now();
+        live.refresh().unwrap();
+        live.poll_worker_jobs().unwrap();
+        blocking += start.elapsed();
+        assert_eq!(
+            crate::find::shared_local_index(&home).counts(),
+            Default::default()
+        );
+        assert_eq!(
+            live.read_cache.counts()[&tasks_path],
+            counts,
+            "no tasks parse on idle"
+        );
+        let store = live
+            .read_cache
+            .scope(|| crate::tasks::TaskStore::load_shared(&tasks_path))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&initial_store, &store),
+            "no whole-document clone on idle"
+        );
+    }
+    eprintln!("TRU150 idle 60s / 1700 transcripts: parses=0 git=0 tasks_parses=0 document_clones=0 blocking_ms={:.3} per_5s_ms={:.3}", blocking.as_secs_f64()*1000., blocking.as_secs_f64()*1000./12.);
+    assert!(
+        blocking < Duration::from_millis(1500),
+        "idle blocking ceiling 1500 ms/min: {blocking:?}"
+    );
+}
+
+#[test]
+fn tru150_discovery_expires_task_attribution_without_file_changes() {
+    use crate::work::pr_discovery::{Discovery, TaskBranch, TaskPrOrigin};
+    let mut discovery = Discovery {
+        at: Instant::now() - Duration::from_secs(5),
+        derived_at: chrono::Utc::now() - chrono::Duration::seconds(5),
+        branches: vec![],
+        workspaces: vec![],
+    };
+    assert!(!discovery_expired(&discovery, &[], chrono::Utc::now()));
+    discovery.branches.push((
+        TaskPrOrigin {
+            chat: "fixture".into(),
+            started_at: chrono::Utc::now()
+                - chrono::Duration::days(14)
+                - chrono::Duration::seconds(1),
+            before: None,
+        },
+        TaskBranch {
+            repo: "example/fixture".into(),
+            branch: "fixture".into(),
+        },
+    ));
+    assert!(discovery_expired(&discovery, &[], chrono::Utc::now()));
+    discovery.derived_at = chrono::Utc::now();
+    assert!(
+        !discovery_expired(&discovery, &[], chrono::Utc::now()),
+        "an already-expired branch does not force every later pass"
+    );
+}
+
+#[test]
+fn tru150_subagent_only_append_invalidates_discovery() {
+    use std::io::Write;
+    let (dir, mut live) = fixture();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/fixture");
+    let subagents = project.join("root/subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let parent = project.join("root.jsonl");
+    std::fs::write(&parent, serde_json::json!({"type":"user","cwd":dir.path(),"message":{"role":"user","content":"Running coordinator"}}).to_string()).unwrap();
+    let child = subagents.join("agent-fixture.jsonl");
+    std::fs::write(&child, "{}\n").unwrap();
+    live.home = Some(home.clone());
+    live.refresh().unwrap();
+    // Settle any facts created by the first discovery without changing inputs.
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    live.refresh().unwrap();
+    let generation = crate::find::shared_local_index(&home).refresh().generation;
+    let parent_stamp = crate::file_read_cache::stamp(&parent).unwrap();
+    let numbers = || {
+        live.snapshot()
+            .found
+            .values()
+            .flatten()
+            .map(|pr| pr.number)
+            .collect::<Vec<_>>()
+    };
+    assert!(!numbers().contains(&82));
+    let lines = [
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"gh pr create --fill"}}]}}),
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/owner/repo/pull/82"}]}}),
+    ];
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&child)
+        .unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    live.refresh().unwrap();
+    assert_eq!(
+        crate::file_read_cache::stamp(&parent).unwrap(),
+        parent_stamp
+    );
+    assert_eq!(
+        crate::find::shared_local_index(&home).refresh().generation,
+        generation
+    );
+    assert!(
+        numbers().contains(&82),
+        "next pass must discover a PR added only by a subagent"
+    );
+}
+
+#[test]
+fn tru150_discovery_expires_across_system_sleep() {
+    use crate::work::pr_discovery::{Discovery, TaskBranch, TaskPrOrigin};
+    let now = chrono::Utc::now();
+    let discovery = Discovery {
+        // A day of wall time can pass while macOS's Instant barely advances.
+        at: Instant::now() - Duration::from_millis(100),
+        derived_at: now - chrono::Duration::days(1),
+        branches: vec![(
+            TaskPrOrigin {
+                chat: "fixture".into(),
+                started_at: now - chrono::Duration::days(14) - chrono::Duration::hours(1),
+                before: None,
+            },
+            TaskBranch {
+                repo: "owner/repo".into(),
+                branch: "fixture".into(),
+            },
+        )],
+        workspaces: vec![],
+    };
+    assert!(
+        discovery_expired(&discovery, &[], now),
+        "wall-clock expiry must survive system sleep"
+    );
+}
+
+#[test]
+fn tru150_next_pass_applies_recency_expiry_after_sleep() {
+    let (dir, mut live) = fixture();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = chrono::Utc::now();
+    let last_message = now - chrono::Duration::days(7) + chrono::Duration::hours(1);
+    std::fs::write(project.join("root.jsonl"), serde_json::json!({"type":"user","cwd":dir.path(),"timestamp":last_message.to_rfc3339(),"message":{"role":"user","content":"Recent root"}}).to_string()).unwrap();
+    std::fs::write(dir.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":dir.path(),"abbrev":"E","color":"blue","tabs":[],"chats":[]}]}).to_string()).unwrap();
+    live.home = Some(home);
+    let refresh = |at| live.read_cache.scope(|| live.refresh_cached(at)).unwrap();
+    refresh(now);
+    let roots = || {
+        live.discovery.lock().unwrap().as_ref().unwrap().workspaces[0]
+            .roots
+            .iter()
+            .map(|root| root.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(roots(), vec!["root"]);
+    let generation = live
+        .discovery_inputs
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .generation;
+    let first_derived_at = live.discovery.lock().unwrap().as_ref().unwrap().derived_at;
+    assert_eq!(first_derived_at, now);
+    // Reusing a discovery updates only the monotonic polling deadline; its
+    // wall-clock derivation must stay at the original instant.
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    refresh(now + chrono::Duration::minutes(1));
+    assert_eq!(
+        live.discovery.lock().unwrap().as_ref().unwrap().derived_at,
+        now
+    );
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    let after_sleep = now + chrono::Duration::days(1);
+    refresh(after_sleep);
+    assert!(
+        roots().is_empty(),
+        "next pass expires roots with unchanged files"
+    );
+    assert_eq!(
+        live.discovery.lock().unwrap().as_ref().unwrap().derived_at,
+        after_sleep
+    );
+    assert_eq!(
+        live.discovery_inputs
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation,
+        generation
+    );
+    // A wall-clock rollback also recomputes the projection.
+    live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
+    refresh(now);
+    assert_eq!(roots(), vec!["root"]);
+}

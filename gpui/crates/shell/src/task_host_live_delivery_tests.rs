@@ -927,7 +927,7 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
         matches!(outputs[0].try_recv(), Ok(Command::Ack { .. }))
     });
     assert!(dispatch_as(cx, &d.sender, TaskControlOperation::PlanLimits, Some(&uid)).is_err());
-    events[0].send(Event::ReplayDone).unwrap();
+    events[0].send(Event::ReplayDone { task_host_error: String::new() }).unwrap();
     wait_until(cx, |cx| {
         cx.executor().advance_clock(Duration::from_millis(20));
         matches!(outputs[0].try_recv(), Ok(Command::Ready))
@@ -946,7 +946,7 @@ fn tru150_live_link_hello_readiness_drop_and_reconnect(cx: &mut TestAppContext) 
         link.hellos.lock().unwrap().len() >= 2
     });
     events[0].send(registration).unwrap();
-    events[0].send(Event::ReplayDone).unwrap();
+    events[0].send(Event::ReplayDone { task_host_error: String::new() }).unwrap();
     wait_until(cx, |cx| {
         cx.executor().advance_clock(Duration::from_millis(20));
         matches!(outputs[1].try_recv(), Ok(Command::Ready))
@@ -1066,7 +1066,7 @@ fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut Test
                 cx,
             );
             owner.agent_event(generation, registration.clone(), cx);
-            owner.agent_event(generation, Event::ReplayDone, cx);
+            owner.agent_event(generation, Event::ReplayDone { task_host_error: String::new() }, cx);
             generation
         });
         (generation, output)

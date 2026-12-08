@@ -71,7 +71,7 @@ async fn replay(link: &mut task_host_link::Connection, uid: &str) {
                 registered = true;
                 link.commands.send(Command::Ack { session_uid }).unwrap();
             }
-            Event::ReplayDone => break,
+            Event::ReplayDone { .. } => break,
             Event::State { .. } => {}
             event => panic!("unexpected replay event: {event:?}"),
         }
@@ -496,7 +496,12 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
             app_version: "fixture".into(),
         };
         let mut link = reconnect(&backend, &hello).await;
-        assert_eq!(next(&mut link).await, Event::ReplayDone);
+        assert_eq!(
+            next(&mut link).await,
+            Event::ReplayDone {
+                task_host_error: String::new()
+            }
+        );
         link.commands.send(Command::Ready).unwrap();
         link.commands
             .send(Command::Deliver(Deliver {

@@ -69,6 +69,8 @@ message HandshakeResponse {
   // Live workers + active Codex runs + non-terminal delegations. Zero when
   // this agent does not own tasks; absent (zero) on older agents.
   uint64 task_activity = 7;
+  // Empty for intentional switch-off or busy ownership. No credentials.
+  string task_host_error = 8;
 }
 
 message ListDirRequest {
@@ -508,7 +510,7 @@ message DeliveryResult {
   string detail = 3;
 }
 
-message ReplayDone {}
+message ReplayDone { string task_host_error = 1; }
 message TaskHostReady {}
 message TaskHostAck { string session_uid = 1; }
 message TaskHostReject { string session_uid = 1; string reason = 2; }

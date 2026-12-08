@@ -265,6 +265,12 @@ pub fn filter_chat_entries<'a>(
 pub use index::{build_local_index, codex_subagent_conversations_under, resolve_repo_root};
 
 #[cfg(feature = "runtime")]
+#[path = "find_index.rs"]
+mod shared_index;
+#[cfg(feature = "runtime")]
+pub use shared_index::{shared_local_index, IndexSnapshot, SharedLocalIndex};
+
+#[cfg(feature = "runtime")]
 pub mod index {
     use super::*;
     use crate::plan_limits::jsonl_files_under;
@@ -528,6 +534,12 @@ pub mod index {
         })
     }
 
+    /// Resolve only a filename-matched running-session candidate. This retains
+    /// the index's title/admission and message-recency ordering for duplicates.
+    pub(crate) fn claude_session_entry(path: &Path) -> Option<ChatIndexEntry> {
+        index_transcript(path, ChatBackend::Claude)
+    }
+
     /// Scan one transcript into an index entry. Returns None for sessions
     /// with no real user message (empty shells from aborted launches).
     fn index_transcript(path: &Path, backend: ChatBackend) -> Option<ChatIndexEntry> {
@@ -782,9 +794,115 @@ pub mod index {
         entry: Option<ChatIndexEntry>,
     }
     struct Cwd {
+        proof: Option<GitProof>,
         exists: bool,
         resolved: Option<(PathBuf, bool)>,
         checked: std::time::Instant,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Identity {
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(not(unix))]
+        created: Option<SystemTime>,
+    }
+    fn identity(path: &Path) -> std::io::Result<Option<Identity>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(Identity {
+                    #[cfg(unix)]
+                    dev: meta.dev(),
+                    #[cfg(unix)]
+                    ino: meta.ino(),
+                    #[cfg(not(unix))]
+                    created: meta.created().ok(),
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Marker {
+        identity: Identity,
+        // Directory contents change on every commit. Only files need a stamp.
+        file: Option<crate::file_read_cache::Stamp>,
+        target: Option<Identity>,
+        common_file: Option<crate::file_read_cache::Stamp>,
+        common: Option<Identity>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct GitProof {
+        cwd: Option<Identity>,
+        ancestors: Vec<(PathBuf, Option<Marker>)>,
+        has_git: bool,
+    }
+    #[derive(Default)]
+    struct ProofStats {
+        markers: HashMap<PathBuf, Option<Marker>>,
+    }
+    impl ProofStats {
+        fn marker(&mut self, path: &Path) -> std::io::Result<Option<Marker>> {
+            if let Some(marker) = self.markers.get(path) {
+                return Ok(marker.clone());
+            }
+            let marker = if let Some(id) = identity(path)? {
+                let mut marker = Marker {
+                    identity: id,
+                    file: None,
+                    target: None,
+                    common_file: None,
+                    common: None,
+                };
+                if std::fs::metadata(path)?.is_file() {
+                    marker.file = crate::file_read_cache::stamp(path)?;
+                    let text = std::fs::read_to_string(path)?;
+                    if let Some(target) = text.trim().strip_prefix("gitdir: ") {
+                        let target = path.parent().unwrap_or(Path::new(".")).join(target);
+                        marker.target = identity(&target)?;
+                        let common_file = target.join("commondir");
+                        marker.common_file = crate::file_read_cache::stamp(&common_file)?;
+                        let common = match std::fs::read_to_string(&common_file) {
+                            Ok(text) => target.join(text.trim()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => target,
+                            Err(e) => return Err(e),
+                        };
+                        marker.common = identity(&common)?;
+                    }
+                }
+                Some(marker)
+            } else {
+                None
+            };
+            self.markers.insert(path.to_owned(), marker.clone());
+            Ok(marker)
+        }
+        fn proof(&mut self, cwd: &Path) -> Option<GitProof> {
+            let mut proof = GitProof {
+                cwd: identity(cwd).ok()?,
+                ancestors: Vec::new(),
+                has_git: false,
+            };
+            // Checking all ancestors also proves a negative result and detects a
+            // new nested repository. Shared ancestors are statted once per pass.
+            let physical = if proof.cwd.is_some() {
+                std::fs::canonicalize(cwd).ok()?
+            } else {
+                cwd.to_owned()
+            };
+            for ancestor in physical.ancestors() {
+                let path = ancestor.join(".git");
+                let marker = self.marker(&path).ok()?;
+                proof.has_git |= marker.is_some();
+                proof.ancestors.push((path, marker));
+            }
+            Some(proof)
+        }
     }
 
     /// Incremental transcript metadata, without facts or frontend-owned tree links.
@@ -861,19 +979,24 @@ pub mod index {
             }
             self.paths.retain(|path, _| seen.contains(path));
             let now = std::time::Instant::now();
+            let mut proofs = ProofStats::default();
             let mut seen_cwds = HashSet::new();
             for entry in &mut entries {
                 if seen_cwds.insert(entry.cwd.clone()) {
                     let exists = entry.cwd.exists();
+                    let proof = proofs.proof(&entry.cwd);
                     let stale = self.cwds.get(&entry.cwd).is_none_or(|old| {
                         old.exists != exists
+                            || proof.is_none()
+                            || old.proof != proof
                             || (exists
                                 && old.resolved.is_none()
+                                && proof.as_ref().is_some_and(|p| p.has_git)
                                 && now.duration_since(old.checked)
                                     >= std::time::Duration::from_secs(30))
                     });
                     if stale {
-                        let resolved = if exists {
+                        let resolved = if exists && proof.as_ref().is_none_or(|p| p.has_git) {
                             self.counts.git_calls += 1;
                             resolve_repo_root(&entry.cwd)
                         } else {
@@ -882,6 +1005,7 @@ pub mod index {
                         self.cwds.insert(
                             entry.cwd.clone(),
                             Cwd {
+                                proof,
                                 exists,
                                 resolved,
                                 checked: now,
@@ -900,7 +1024,8 @@ pub mod index {
         }
     }
 
-    /// Build the local index under the supplied harness home, without ambient discovery.
+    /// Explicitly uncached reference builder. Production readers use `shared_local_index`.
+    /// Uses only the supplied harness home, without ambient discovery.
     pub fn build_local_index(home: &Path) -> Vec<ChatIndexEntry> {
         LocalIndex::default().refresh(home)
     }
@@ -1024,7 +1149,7 @@ pub mod index {
         }
 
         #[test]
-        fn incremental_non_repo_retries_after_thirty_seconds_and_home_is_scoped() {
+        fn incremental_non_repo_proof_detects_git_init_and_home_is_scoped() {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().join("home");
             let cwd = temp.path().join("cwd");
@@ -1032,13 +1157,88 @@ pub mod index {
             let path = home.join(".claude/projects/example/chat.jsonl");
             write_chat(&path, &cwd, "Example");
             let mut index = LocalIndex::default();
-            assert_fresh(&mut index, &home, 1, 1);
+            assert_fresh(&mut index, &home, 1, 0);
+            index.cwds.get_mut(&cwd).unwrap().checked -= std::time::Duration::from_secs(31);
             assert_fresh(&mut index, &home, 0, 0);
             git_init(&cwd);
-            index.cwds.get_mut(&cwd).unwrap().checked -= std::time::Duration::from_secs(30);
             assert!(assert_fresh(&mut index, &home, 0, 1)[0].repo_root.is_some());
             assert!(index.refresh(&temp.path().join("other-home")).is_empty());
             assert_fresh(&mut index, &home, 1, 1);
+        }
+
+        #[test]
+        fn incremental_git_proof_detects_nested_and_retargeted_gitfile() {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let outer = temp.path().join("outer");
+            let nested = outer.join("nested");
+            git_init(&outer);
+            std::fs::create_dir(&nested).unwrap();
+            write_chat(
+                &home.join(".claude/projects/fixture/chat.jsonl"),
+                &nested,
+                "Example",
+            );
+            let mut index = LocalIndex::default();
+            assert_fresh(&mut index, &home, 1, 1);
+            assert_fresh(&mut index, &home, 0, 0);
+            git_init(&nested);
+            // git reports physical paths; the temp dir may sit under a
+            // symlink (macOS /var -> /private/var).
+            assert_eq!(
+                assert_fresh(&mut index, &home, 0, 1)[0].repo_root,
+                Some(nested.canonicalize().unwrap())
+            );
+            std::fs::remove_dir_all(nested.join(".git")).unwrap();
+            assert_eq!(
+                assert_fresh(&mut index, &home, 0, 1)[0].repo_root,
+                Some(outer.canonicalize().unwrap())
+            );
+            let other = temp.path().join("other");
+            git_init(&other);
+            let marker = nested.join(".git");
+            std::fs::write(&marker, format!("gitdir: {}", other.join(".git").display())).unwrap();
+            assert_fresh(&mut index, &home, 0, 1);
+            assert_fresh(&mut index, &home, 0, 0);
+            std::fs::write(&marker, format!("gitdir: {}", outer.join(".git").display())).unwrap();
+            assert_fresh(&mut index, &home, 0, 1);
+            // Routine git-directory writes do not invalidate its identity.
+            std::fs::write(outer.join(".git/fixture"), "changed").unwrap();
+            assert_fresh(&mut index, &home, 0, 0);
+        }
+
+        #[test]
+        fn git_proof_tracks_linked_common_directory_and_cwd_identity() {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().join("cwd");
+            let gitdir = dir.path().join("gitdir");
+            let common = dir.path().join("common");
+            for path in [&cwd, &gitdir, &common] {
+                std::fs::create_dir(path).unwrap();
+            }
+            std::fs::write(cwd.join(".git"), "gitdir: ../gitdir").unwrap();
+            std::fs::write(gitdir.join("commondir"), "../common").unwrap();
+            let proof = || ProofStats::default().proof(&cwd).unwrap();
+            let first = proof();
+            std::fs::rename(&common, dir.path().join("old-common")).unwrap();
+            std::fs::create_dir(&common).unwrap();
+            assert_ne!(
+                first,
+                proof(),
+                "common-dir identity invalidates a linked worktree"
+            );
+            let second = proof();
+            std::fs::write(gitdir.join("commondir"), "../old-common").unwrap();
+            assert_ne!(
+                second,
+                proof(),
+                "commondir content stamp invalidates a target change"
+            );
+            let third = proof();
+            std::fs::rename(&cwd, dir.path().join("old-cwd")).unwrap();
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::copy(dir.path().join("old-cwd/.git"), cwd.join(".git")).unwrap();
+            assert_ne!(third, proof(), "recreated cwd has a different identity");
         }
 
         #[test]
@@ -1065,7 +1265,7 @@ pub mod index {
                 index.counts(),
                 RefreshCounts {
                     transcripts_parsed: 3000,
-                    git_calls: 150
+                    git_calls: 0
                 }
             );
             let start = std::time::Instant::now();
@@ -1079,7 +1279,7 @@ pub mod index {
                 index.counts(),
                 RefreshCounts {
                     transcripts_parsed: 0,
-                    git_calls: 150,
+                    git_calls: 0,
                 }
             );
         }
