@@ -63,6 +63,7 @@ impl RosterFacts {
         let catalog = crate::workspace_config::IcedCatalog::read(source)?;
         // Resolve path aliases on the existing background read, never during
         // rendering/navigation. Membership shares this roster snapshot's life.
+        let mut paths = CanonicalPathMemo::default();
         let workspace_tasks = catalog
             .workspaces
             .iter()
@@ -73,7 +74,7 @@ impl RosterFacts {
                     store
                         .tasks()
                         .iter()
-                        .filter(|task| task_in_workspace(task, workspace))
+                        .filter(|task| task_in_workspace(task, workspace, &mut paths))
                         .map(|task| task.task_id.clone())
                         .collect(),
                 )
@@ -565,19 +566,40 @@ pub(crate) struct IcedWorkData {
     errors: Vec<String>,
 }
 
+#[derive(Default)]
+struct CanonicalPathMemo {
+    paths: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    #[cfg(test)]
+    calls: usize,
+}
+
+impl CanonicalPathMemo {
+    fn canonicalized(&mut self, path: &std::path::Path) -> std::path::PathBuf {
+        if let Some(canonical) = self.paths.get(path) {
+            return canonical.clone();
+        }
+        #[cfg(test)]
+        {
+            self.calls += 1;
+        }
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        self.paths.insert(path.to_owned(), canonical.clone());
+        canonical
+    }
+}
+
 fn task_in_workspace(
     task: &gitterm_core::tasks::TaskRecord,
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
+    paths: &mut CanonicalPathMemo,
 ) -> bool {
     use gitterm_core::tasks::{TaskLifecycle, WorkspaceLocationIdentity};
     use std::path::Path;
     if task.lifecycle == TaskLifecycle::Archived {
         return false;
     }
-    let equal = |a: &Path, b: &Path| {
-        a == b
-            || a.canonicalize().unwrap_or_else(|_| a.to_owned())
-                == b.canonicalize().unwrap_or_else(|_| b.to_owned())
+    let equal = |a: &Path, b: &Path, paths: &mut CanonicalPathMemo| {
+        a == b || paths.canonicalized(a) == paths.canonicalized(b)
     };
     match (&task.workspace.location, &saved.location) {
         (WorkspaceLocationIdentity::Local { directory }, _)
@@ -589,7 +611,7 @@ fn task_in_workspace(
                 }
                 _ => Path::new(&saved.dir),
             };
-            equal(directory, Path::new(&saved.dir)) || equal(directory, root)
+            equal(directory, Path::new(&saved.dir), paths) || equal(directory, root, paths)
         }
         (
             WorkspaceLocationIdentity::RemoteAgent {
@@ -605,6 +627,102 @@ fn task_in_workspace(
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod canonical_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn task_at(id: &str, path: &Path) -> gitterm_core::tasks::TaskRecord {
+        let mut task = crate::tasks::fixture_task(id, id, id);
+        let gitterm_core::tasks::WorkspaceLocationIdentity::Local { directory } =
+            &mut task.workspace.location
+        else {
+            unreachable!()
+        };
+        *directory = path.to_owned();
+        task
+    }
+
+    fn workspace_at(path: &Path) -> gitterm_core::workspace_config::WorkspaceConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "Fixture",
+            "dir": path,
+            "abbrev": "F",
+            "color": "blue",
+            "tabs": []
+        }))
+        .unwrap()
+    }
+
+    fn old_equal(a: &Path, b: &Path) -> bool {
+        a == b
+            || a.canonicalize().unwrap_or_else(|_| a.to_owned())
+                == b.canonicalize().unwrap_or_else(|_| b.to_owned())
+    }
+
+    #[test]
+    fn roster_path_memo_canonicalizes_each_distinct_path_once_for_large_fixture() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_paths: Vec<_> = (0..600)
+            .map(|i| temp.path().join(format!("task-{i}")))
+            .collect();
+        let workspace_paths: Vec<_> = (0..70)
+            .map(|i| temp.path().join(format!("workspace-{i}")))
+            .collect();
+        let tasks: Vec<_> = task_paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| task_at(&format!("task-{i}"), path))
+            .collect();
+        let workspaces: Vec<_> = workspace_paths
+            .iter()
+            .map(|path| workspace_at(path))
+            .collect();
+
+        let mut memo = CanonicalPathMemo::default();
+        for workspace in &workspaces {
+            for task in &tasks {
+                let _ = task_in_workspace(task, workspace, &mut memo);
+            }
+        }
+
+        let distinct_paths: std::collections::HashSet<_> =
+            task_paths.iter().chain(&workspace_paths).cloned().collect();
+        assert_eq!(memo.calls, memo.paths.len());
+        assert!(memo.calls <= distinct_paths.len());
+        assert_eq!(memo.calls, 670);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn roster_path_memo_matches_old_pair_logic_for_symlinks_and_missing_paths() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, &alias).unwrap();
+        let missing = temp.path().join("missing");
+        let pairs = [
+            (target.clone(), alias.clone()),
+            (missing.clone(), missing.clone()),
+            (missing.clone(), temp.path().join("other-missing")),
+            (alias.clone(), temp.path().join("other")),
+        ];
+        let mut memo = CanonicalPathMemo::default();
+        for (a, b) in pairs {
+            assert_eq!(
+                a == b || memo.canonicalized(&a) == memo.canonicalized(&b),
+                old_equal(&a, &b)
+            );
+        }
+        assert!(memo.paths.contains_key(&missing));
+        assert_eq!(memo.paths[&missing], missing);
+    }
+}
+
 impl IcedWorkData {
     /// Mirrored Work reads only host RPCs. The laptop's task store never participates.
     pub(crate) fn read_remote(
@@ -835,6 +953,7 @@ impl IcedWorkData {
             selected_checkout: None,
         };
         let store = task_source.load()?;
+        let mut paths = CanonicalPathMemo::default();
         let equal = |a: &Path, b: &Path| {
             a.canonicalize().unwrap_or_else(|_| a.to_owned())
                 == b.canonicalize().unwrap_or_else(|_| b.to_owned())
@@ -843,7 +962,7 @@ impl IcedWorkData {
             .tasks()
             .iter()
             .filter(|task| {
-                task_in_workspace(task, saved)
+                task_in_workspace(task, saved, &mut paths)
                     // Work lists activity across its repos; Iced's task rail
                     // and switcher retain the workspace's root-only scope.
                     || (local
