@@ -13,6 +13,7 @@ use std::{collections::VecDeque as MirrorQueue, sync::Mutex as MirrorMutex};
 #[derive(Default)]
 struct MirrorFake {
     offline: bool,
+    not_owner: bool,
     task_host_error: String,
     no_pr_watch: bool,
     reject: bool,
@@ -33,7 +34,7 @@ impl MirrorLink for MirrorFake {
             return Err("fixture offline".into());
         }
         Ok(MirrorHandshake {
-            owns_tasks: self.task_host_error.is_empty(),
+            owns_tasks: !self.not_owner && self.task_host_error.is_empty(),
             task_host_error: self.task_host_error.clone(),
             remote_id: "fixture".into(),
             endpoint: "http://127.0.0.1:8797".into(),
@@ -1072,6 +1073,26 @@ fn tru150_mirror_readiness_timeout_logs_once(cx: &mut TestAppContext) {
     }
     assert!(start.elapsed() >= Duration::from_secs(15));
     owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_ownership_refusal_has_no_mcp_failure_warning(cx: &mut TestAppContext) {
+    if child("tru150_ownership_refusal_has_no_mcp_failure_warning") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let task_lock = HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap().unwrap();
+    let fake = Arc::new(MirrorFake { not_owner: true, ..Default::default() });
+    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    owner.read_with(cx, |owner, _| {
+        assert!(owner.agent_task_failure.is_none());
+        let notice = owner.notice.as_ref().unwrap();
+        assert!(notice.contains("read-only"));
+        assert!(!notice.contains("need a restart"));
+        assert!(!notice.contains("could not start"));
+    });
+    owner.update(cx, |owner, _| owner.shutdown());
+    drop(task_lock);
 }
 
 #[gpui::test]

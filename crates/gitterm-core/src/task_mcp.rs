@@ -10,6 +10,7 @@ use crate::delegation_request as input;
 use crate::harness::acp::AcpMcpServer;
 use crate::harness::claude::ClaudeMcpServer;
 use crate::loopback::ListenerBind;
+use crate::task_commands::mcp_protocol::BROWSER_MCP_TOKEN_ENV;
 use axum::{
     body::Body,
     extract::State,
@@ -1334,9 +1335,10 @@ pub fn configure_codex_notify(
     // Codex appends the JSON payload as the program's last argument;
     // with `sh -c` and one placeholder arg it lands in `$1`.
     // printf is a shell builtin; curl reads its bearer header from stdin,
-    // so shell expansion never puts the secret in a subprocess argv.
+    // so shell expansion never puts the secret in a subprocess argv. The
+    // subshell also removes both MCP credentials from curl's environment.
     let script = format!(
-        "printf \"Authorization: Bearer %s\\n\" \"${TASK_MCP_TOKEN_ENV}\" | curl -fsS -m 5 -X POST -H @- -H \"Content-Type: application/json\" --data-binary \"$1\" \"{url}\" >/dev/null 2>&1 || true"
+        "printf \"Authorization: Bearer %s\\n\" \"${TASK_MCP_TOKEN_ENV}\" | (unset {TASK_MCP_TOKEN_ENV} {BROWSER_MCP_TOKEN_ENV}; curl -fsS -m 5 -X POST -H @- -H \"Content-Type: application/json\" --data-binary \"$1\" \"{url}\") >/dev/null 2>&1 || true"
     );
     // JSON string escaping is valid TOML basic-string escaping for this
     // character set; the single quotes keep the value one shell word.
@@ -1857,17 +1859,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn tru150_notify_executes_curl_without_bearer_in_argv() {
+    fn tru150_notify_executes_curl_without_bearers_in_argv_or_environment() {
         use std::{
             io::{BufRead, Read, Write},
             os::unix::fs::PermissionsExt,
         };
         let root = tempfile::tempdir().unwrap();
         let argv = root.path().join("argv");
+        let environment = root.path().join("environment");
         let curl = root.path().join("curl");
         std::fs::write(
             &curl,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_CAPTURE\"\nexec /usr/bin/curl \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_CAPTURE\"\n/usr/bin/env > \"$ENV_CAPTURE\"\nexec /usr/bin/curl \"$@\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1904,20 +1907,33 @@ mod tests {
         let notify: Vec<String> =
             serde_json::from_str(command[2].strip_prefix("notify=").unwrap()).unwrap();
         let sentinel = "tru150-private-bearer-sentinel";
+        let browser_sentinel = "tru150-private-browser-bearer-sentinel";
         let payload = r#"{"type":"agent-turn-complete"}"#;
         let status = std::process::Command::new(&notify[0])
             .args(&notify[1..])
             .arg(payload)
             .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
             .env("ARGV_CAPTURE", &argv)
+            .env("ENV_CAPTURE", &environment)
             .env(TASK_MCP_TOKEN_ENV, sentinel)
+            .env(BROWSER_MCP_TOKEN_ENV, browser_sentinel)
             .status()
             .unwrap();
         assert!(status.success());
         // The shim records the actual argv and then execs the real curl unchanged.
         let actual = std::fs::read_to_string(argv).unwrap();
         assert!(!actual.contains(sentinel));
+        assert!(!actual.contains(browser_sentinel));
         assert!(actual.contains("@-"));
+        let actual = std::fs::read_to_string(environment).unwrap();
+        for secret in [
+            sentinel,
+            browser_sentinel,
+            TASK_MCP_TOKEN_ENV,
+            BROWSER_MCP_TOKEN_ENV,
+        ] {
+            assert!(!actual.contains(secret));
+        }
         let (headers, body) = server.join().unwrap();
         assert!(headers.contains(&format!("Authorization: Bearer {sentinel}")));
         assert_eq!(body, payload.as_bytes());

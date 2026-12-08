@@ -207,8 +207,10 @@ impl GitTermAgentService {
             Ok(owner) => self.tasks = owner,
             Err(error) => {
                 eprintln!("[agent] task ownership refused: {error}");
-                local.set_task_host_error(error.clone());
-                self.task_host_error = error;
+                if let super::task_host::TaskHostStartError::McpStartup(cause) = error {
+                    local.set_task_host_error(cause.clone());
+                    self.task_host_error = cause;
+                }
             }
         }
         Ok(self)

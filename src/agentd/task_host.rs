@@ -35,6 +35,28 @@ use super::{
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, AgentDeliverySink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
+#[derive(Debug)]
+pub enum TaskHostStartError {
+    Ownership(String),
+    McpStartup(String),
+}
+
+impl From<String> for TaskHostStartError {
+    fn from(error: String) -> Self {
+        Self::Ownership(error)
+    }
+}
+
+impl std::fmt::Display for TaskHostStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ownership(error) | Self::McpStartup(error) => f.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for TaskHostStartError {}
+
 pub struct AgentTaskHost {
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
@@ -59,7 +81,7 @@ impl AgentTaskHost {
         agent_root: &Path,
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
-    ) -> Result<Option<Arc<Self>>, String> {
+    ) -> Result<Option<Arc<Self>>, TaskHostStartError> {
         gitterm_core::state_lock::separate_agent_root(agent_root, root)
             .map_err(|e| e.to_string())?;
         let path = TaskStore::path_for_config_root(root);
@@ -74,9 +96,12 @@ impl AgentTaskHost {
         std::fs::create_dir_all(agent_root)
             .map_err(|e| format!("create task agent directory: {e}"))?;
         let config =
-            super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))?
+            super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
+                .map_err(TaskHostStartError::McpStartup)?
                 .unwrap_or_default();
-        let (task, browser) = config.mcp_addresses()?;
+        let (task, browser) = config
+            .mcp_addresses()
+            .map_err(TaskHostStartError::McpStartup)?;
         #[cfg(test)]
         let binds = if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none()
         {
@@ -95,11 +120,12 @@ impl AgentTaskHost {
             gitterm_core::loopback::ListenerBind::Addr(task),
             gitterm_core::loopback::ListenerBind::Addr(browser),
         );
-        let tokens = super::mcp_credentials::Tokens::load_or_create(agent_root)?;
+        let tokens = super::mcp_credentials::Tokens::load_or_create(agent_root)
+            .map_err(TaskHostStartError::McpStartup)?;
         let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
-            address
-                .bind()
-                .map_err(|e| format!("bind agent {kind} MCP {address:?}: {e}"))
+            address.bind().map_err(|e| {
+                TaskHostStartError::McpStartup(format!("bind agent {kind} MCP {address:?}: {e}"))
+            })
         };
         let task_listener = bind("task", binds.0)?;
         let browser_listener = bind("browser", binds.1)?;
@@ -114,7 +140,7 @@ impl AgentTaskHost {
             gitterm_browser::browser_control::html_preview_runner_in(&services),
             super::config::AGENT_VERSION,
         )
-        .map_err(|e| format!("prepare agent task MCP: {e}"))?;
+        .map_err(|e| TaskHostStartError::McpStartup(format!("prepare agent task MCP: {e}")))?;
         let services = Arc::new(services);
         let prepared_browser = gitterm_browser::browser_mcp::prepare_scoped_with_token(
             services.clone(),
@@ -122,7 +148,7 @@ impl AgentTaskHost {
             tokens.browser,
             super::config::AGENT_VERSION,
         )
-        .map_err(|e| format!("prepare agent browser MCP: {e}"))?;
+        .map_err(|e| TaskHostStartError::McpStartup(format!("prepare agent browser MCP: {e}")))?;
         let marker = agent_root.join(CRASH_MARKER);
         if marker
             .try_exists()

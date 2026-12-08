@@ -221,7 +221,7 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn refuses_live_identity_before_backup_or_restore() {
+async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_restore() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     let mut task = TaskRecord::new_draft(
@@ -268,13 +268,37 @@ async fn refuses_live_identity_before_backup_or_restore() {
         .insert(task)
         .unwrap();
     let before = std::fs::read(root.path().join("tasks.json")).unwrap();
-    let service = service(root.path(), agent.path(), true);
-    assert!(service.tasks.is_none());
-    assert_eq!(
-        before,
-        std::fs::read(root.path().join("tasks.json")).unwrap()
-    );
-    assert!(!agent.path().join(".task-host-running").exists());
+    // Refuse the live launch both with and without an app holding the lock.
+    let mut lock = StateLock::try_acquire(root.path(), TASK_LOCK_FILE).unwrap();
+    for busy in [true, false] {
+        if !busy {
+            drop(lock.take());
+        }
+        let service = service(root.path(), agent.path(), true);
+        assert!(service.tasks.is_none());
+        let response = service
+            .handshake(Request::new(HandshakeRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!response.owns_tasks);
+        assert!(response.task_host_error.is_empty());
+        let local = &service.local.as_ref().unwrap().0;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _guard = local.register(hello(), tx).unwrap();
+        local.snapshot();
+        let event = rx.recv().await.unwrap().unwrap();
+        let Some(task_host_event::Message::ReplayDone(replay)) = event.message else {
+            panic!("expected refusal replay")
+        };
+        assert!(replay.task_host_error.is_empty());
+        assert_eq!(
+            before,
+            std::fs::read(root.path().join("tasks.json")).unwrap()
+        );
+        assert!(!agent.path().join(".task-host-running").exists());
+        assert!(!agent.path().join("mcp-tokens.json").exists());
+    }
     assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
         .unwrap()
         .is_some());

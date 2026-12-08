@@ -20,9 +20,10 @@ pub struct AgentConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_mcp_bind_addr: Option<String>,
+    // Validate MCP settings only when starting the recoverable task host.
+    pub task_mcp_bind_addr: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_mcp_bind_addr: Option<String>,
+    pub browser_mcp_bind_addr: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,11 +46,16 @@ impl AgentConfigFile {
     ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), String> {
         fn parse(
             key: &str,
-            value: Option<&str>,
+            value: Option<&serde_json::Value>,
             default: &str,
         ) -> Result<std::net::SocketAddr, String> {
+            let value = match value {
+                Some(value) => value.as_str().ok_or_else(|| {
+                    format!("invalid agent {key}: expected a loopback socket address string")
+                })?,
+                None => default,
+            };
             let address: std::net::SocketAddr = value
-                .unwrap_or(default)
                 .parse()
                 .map_err(|_| format!("invalid agent {key}: expected a loopback socket address"))?;
             if !address.ip().is_loopback() || address.port() == 0 {
@@ -62,12 +68,12 @@ impl AgentConfigFile {
         Ok((
             parse(
                 "task_mcp_bind_addr",
-                self.task_mcp_bind_addr.as_deref(),
+                self.task_mcp_bind_addr.as_ref(),
                 "127.0.0.1:8798",
             )?,
             parse(
                 "browser_mcp_bind_addr",
-                self.browser_mcp_bind_addr.as_deref(),
+                self.browser_mcp_bind_addr.as_ref(),
                 "127.0.0.1:8799",
             )?,
         ))
