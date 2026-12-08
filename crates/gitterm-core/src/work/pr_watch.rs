@@ -77,6 +77,7 @@ pub struct LivePrs {
     action_serial: Arc<Mutex<()>>,
     discovery: Arc<Mutex<Option<crate::work::pr_discovery::Discovery>>>,
     discovery_dirty: Arc<AtomicBool>,
+    discovery_inputs: Arc<Mutex<Option<DiscoveryInputs>>>,
     stopped: Arc<AtomicBool>,
     client: ClientFactory,
     wake: Arc<tokio::sync::Notify>,
@@ -87,6 +88,62 @@ pub struct LivePrs {
     worker_scans: Arc<Mutex<crate::worker_prs::Scans>>,
     home: Option<PathBuf>,
 }
+#[derive(PartialEq, Eq)]
+struct DiscoveryInputs {
+    generation: u64,
+    files: BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
+}
+impl DiscoveryInputs {
+    fn read(root: &std::path::Path, generation: u64) -> Result<Self, String> {
+        let mut files = BTreeMap::new();
+        for path in [
+            root.join("tasks.json"),
+            root.join("workspaces.json"),
+            root.join("github-accounts.json"),
+        ] {
+            let stamp = crate::file_read_cache::stamp(&path)
+                .map_err(|e| format!("Stat PR discovery input {}: {e}", path.display()))?;
+            files.insert(path, stamp);
+        }
+        for dir in [chat_facts::facts_dir(root), merge_plan::plans_dir(root)] {
+            files.insert(
+                dir.clone(),
+                crate::file_read_cache::stamp(&dir)
+                    .map_err(|e| format!("Stat PR directory {}: {e}", dir.display()))?,
+            );
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Read PR directory {}: {e}", dir.display())),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| format!("Read PR input: {e}"))?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let stamp = crate::file_read_cache::stamp(&path)
+                        .map_err(|e| format!("Stat PR input {}: {e}", path.display()))?;
+                    files.insert(path, stamp);
+                }
+            }
+        }
+        Ok(Self { generation, files })
+    }
+}
+fn discovery_expired(
+    discovery: &crate::work::pr_discovery::Discovery,
+    index: &[crate::chats::ChatIndexEntry],
+) -> bool {
+    let now = chrono::Utc::now();
+    let before = now - chrono::Duration::from_std(discovery.at.elapsed()).unwrap_or_default();
+    discovery.branches.iter().any(|(origin, _)| {
+        let expiry = origin.started_at + chrono::Duration::days(14);
+        expiry >= before && expiry < now
+    }) || index.iter().any(|entry| {
+        let expiry: chrono::DateTime<chrono::Utc> =
+            (entry.mtime + crate::work::summary::RECENT_WINDOW).into();
+        expiry >= before && expiry < now
+    })
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ActionReceipt {
     request: serde_json::Value,
@@ -120,6 +177,7 @@ impl LivePrs {
             action_serial: Default::default(),
             discovery: Default::default(),
             discovery_dirty: Default::default(),
+            discovery_inputs: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
             refresh_requested: Default::default(),
@@ -229,21 +287,53 @@ impl LivePrs {
             }
         }
         let mut discovery_cache = lock(&self.discovery, "Access PR discovery")?;
-        let discovered = if explicit_refresh
+        let check_inputs = explicit_refresh
             || dirty
             || discovery_cache
                 .as_ref()
-                .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5))
-        {
-            *discovery_cache = None;
-            match self.discover(&mut snapshot) {
-                Ok(discovered) => Some(discovered),
-                Err(error) => {
-                    self.discovery_dirty.store(true, Ordering::SeqCst);
+                .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5));
+        let mut next_inputs = None;
+        let discovered = if check_inputs {
+            // Each pass still walks metadata until stage 2's watcher. Derivation,
+            // facts catch-up, and task parsing are skipped when inputs agree.
+            let index = self
+                .home
+                .as_deref()
+                .map(|home| {
+                    let owner = crate::find::shared_local_index(home);
                     if explicit_refresh {
-                        self.refresh_requested.store(true, Ordering::SeqCst);
+                        owner.clear_repo_roots();
                     }
-                    return Err(error);
+                    owner.refresh()
+                })
+                .unwrap_or_default();
+            let inputs = DiscoveryInputs::read(&self.root, index.generation).inspect_err(|_| {
+                self.discovery_dirty.store(true, Ordering::SeqCst);
+                if explicit_refresh {
+                    self.refresh_requested.store(true, Ordering::SeqCst);
+                }
+            })?;
+            let unchanged =
+                lock(&self.discovery_inputs, "Read PR discovery inputs")?.as_ref() == Some(&inputs);
+            let expired = discovery_cache
+                .as_ref()
+                .is_some_and(|d| discovery_expired(d, &snapshot.index));
+            if !explicit_refresh && !dirty && !expired && unchanged && discovery_cache.is_some() {
+                discovery_cache.as_mut().unwrap().at = Instant::now();
+                None
+            } else {
+                match self.discover(&mut snapshot, &index.entries) {
+                    Ok(discovered) => {
+                        next_inputs = Some(inputs);
+                        Some(discovered)
+                    }
+                    Err(error) => {
+                        self.discovery_dirty.store(true, Ordering::SeqCst);
+                        if explicit_refresh {
+                            self.refresh_requested.store(true, Ordering::SeqCst);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         } else {
@@ -463,6 +553,7 @@ impl LivePrs {
         };
         if let Some(discovered) = discovered {
             *discovery_cache = Some(discovered);
+            *lock(&self.discovery_inputs, "Publish PR discovery inputs")? = next_inputs;
         }
         result?;
         saved
@@ -470,9 +561,10 @@ impl LivePrs {
     fn discover(
         &self,
         snapshot: &mut Snapshot,
+        index: &[crate::chats::ChatIndexEntry],
     ) -> Result<crate::work::pr_discovery::Discovery, String> {
         let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces
@@ -483,7 +575,8 @@ impl LivePrs {
         if let Some(home) = &self.home {
             self.scan_workers(&store, &workspaces, home, chrono::Utc::now());
         }
-        snapshot.index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
+        snapshot.index =
+            read_pr_index(&self.root, &workspaces, &links, self.home.as_deref(), index);
         snapshot.links = links;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
@@ -697,7 +790,7 @@ impl LivePrs {
             return Ok(());
         }
         let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
-        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
             .workspaces
@@ -1147,8 +1240,9 @@ fn read_pr_index(
     workspaces: &[crate::workspace_config::WorkspaceConfig],
     links: &[chat_facts::ChildLink],
     home: Option<&std::path::Path>,
+    index: &[crate::chats::ChatIndexEntry],
 ) -> Vec<crate::chats::ChatIndexEntry> {
-    let mut entries = home.map(crate::find::build_local_index).unwrap_or_default();
+    let mut entries = index.to_vec();
     let owned = workspaces
         .iter()
         .filter(|w| {

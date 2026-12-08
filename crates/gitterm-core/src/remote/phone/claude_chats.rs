@@ -939,6 +939,7 @@ type Watcher = Arc<Mutex<Option<Arc<dyn ChatEventWatcher>>>>;
 /// Every chat the agent is running.
 pub struct ClaudeChatRegistry {
     chats: Mutex<HashMap<String, Arc<Chat>>>,
+    transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
     limits: ChatLimits,
     spawner: ChatSpawner,
     clock: ChatClock,
@@ -949,6 +950,7 @@ impl ClaudeChatRegistry {
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
         Arc::new(Self {
             chats: Mutex::new(HashMap::new()),
+            transcript_paths: Default::default(),
             limits,
             spawner,
             clock,
@@ -985,6 +987,20 @@ impl ClaudeChatRegistry {
             Some(old) => Arc::new(Pair(old, watcher)),
             None => watcher,
         });
+    }
+
+    pub(super) fn record_transcript_path(&self, session: &str, path: std::path::PathBuf) {
+        self.transcript_paths
+            .lock()
+            .expect("Record transcript path: lock poisoned")
+            .insert(session.to_owned(), path);
+    }
+    pub(super) fn transcript_path(&self, session: &str) -> Option<std::path::PathBuf> {
+        self.transcript_paths
+            .lock()
+            .expect("Read transcript path: lock poisoned")
+            .get(session)
+            .cloned()
     }
 
     pub fn limits(&self) -> ChatLimits {
