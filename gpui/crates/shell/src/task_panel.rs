@@ -2167,7 +2167,10 @@ pub(crate) fn rail_view(
                 }),
         );
     }
-    if let Some(notice) = &state.notice {
+    let agent_failure = cx
+        .try_global::<GpuiTaskHost>()
+        .and_then(|host| host.0.read(cx).agent_task_failure.as_ref());
+    if let Some(notice) = agent_failure.or(state.notice.as_ref()) {
         content = content.child(
             div()
                 .id("task-rail-notice")

@@ -567,7 +567,7 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
-            if host.read(cx).tasks_read_only()
+            if (host.read(cx).tasks_read_only() || host.read(cx).agent_task_failure.is_some())
                 && let Some(notice) = host.read(cx).notice.clone()
             {
                 owner.update(cx, |owner, cx| {

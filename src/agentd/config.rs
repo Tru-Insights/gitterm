@@ -20,6 +20,10 @@ pub struct AgentConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_mcp_bind_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_mcp_bind_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Off by default. "app" takes over the desktop phone listener; an explicit
@@ -36,6 +40,39 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl AgentConfigFile {
+    pub(super) fn mcp_addresses(
+        &self,
+    ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), String> {
+        fn parse(
+            key: &str,
+            value: Option<&str>,
+            default: &str,
+        ) -> Result<std::net::SocketAddr, String> {
+            let address: std::net::SocketAddr = value
+                .unwrap_or(default)
+                .parse()
+                .map_err(|_| format!("invalid agent {key}: expected a loopback socket address"))?;
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err(format!(
+                    "invalid agent {key}: expected loopback with a nonzero port"
+                ));
+            }
+            Ok(address)
+        }
+        Ok((
+            parse(
+                "task_mcp_bind_addr",
+                self.task_mcp_bind_addr.as_deref(),
+                "127.0.0.1:8798",
+            )?,
+            parse(
+                "browser_mcp_bind_addr",
+                self.browser_mcp_bind_addr.as_deref(),
+                "127.0.0.1:8799",
+            )?,
+        ))
+    }
+
     pub fn file_path() -> PathBuf {
         Self::file_path_under(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
     }
@@ -84,6 +121,22 @@ impl AgentConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tru150_mcp_addresses_require_loopback_and_nonzero_ports() {
+        let defaults = AgentConfigFile::default().mcp_addresses().unwrap();
+        assert_eq!(defaults.0.to_string(), "127.0.0.1:8798");
+        assert_eq!(defaults.1.to_string(), "127.0.0.1:8799");
+        for key in ["task_mcp_bind_addr", "browser_mcp_bind_addr"] {
+            for value in ["0.0.0.0:8798", "[::]:8799", "127.0.0.1:0", "invalid"] {
+                let config: AgentConfigFile =
+                    serde_json::from_value(serde_json::json!({key:value})).unwrap();
+                let error = config.mcp_addresses().unwrap_err();
+                assert!(error.contains(key));
+                assert!(!error.contains("invalid agent invalid"));
+            }
+        }
+    }
 
     #[test]
     fn incomplete_apns_configuration_fails_instead_of_being_disabled_silently() {

@@ -361,6 +361,7 @@ impl TaskHostOwner {
                         });
                     match connections {
                         Ok((task, browser)) => {
+                            self.agent_task_failure = None;
                             mirror.mcp = Some(task);
                             mirror.browser = Some(browser);
                             mirror.link_generation = link_generation;
@@ -370,7 +371,11 @@ impl TaskHostOwner {
                 }
                 return;
             }
-            Event::ReplayDone => {
+            Event::ReplayDone { task_host_error } => {
+                if let Some(failure) = super::mirror::startup_failure(&task_host_error) {
+                    self.agent_task_failure = Some(failure.clone());
+                    self.raise(failure, cx);
+                }
                 if self.agent.ready {
                     return;
                 }
@@ -390,7 +395,7 @@ impl TaskHostOwner {
                     ));
                 }
                 if self.mirror.is_some() {
-                    self.notice = None;
+                    self.notice = self.agent_task_failure.clone();
                     self.publish_pane_chats(cx);
                 }
                 self.resend_agent_deliveries(cx);

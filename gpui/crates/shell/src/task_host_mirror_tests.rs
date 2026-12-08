@@ -13,6 +13,7 @@ use std::{collections::VecDeque as MirrorQueue, sync::Mutex as MirrorMutex};
 #[derive(Default)]
 struct MirrorFake {
     offline: bool,
+    task_host_error: String,
     no_pr_watch: bool,
     reject: bool,
     reject_later: std::sync::atomic::AtomicBool,
@@ -32,7 +33,8 @@ impl MirrorLink for MirrorFake {
             return Err("fixture offline".into());
         }
         Ok(MirrorHandshake {
-            owns_tasks: true,
+            owns_tasks: self.task_host_error.is_empty(),
+            task_host_error: self.task_host_error.clone(),
             remote_id: "fixture".into(),
             endpoint: "http://127.0.0.1:8797".into(),
             agent_name: "fixture".into(),
@@ -219,7 +221,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
             token: "fixture-agent-bearer".into(),
         })
         .unwrap();
-    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     assert_eq!(
         mirror_command(&mut peer, cx),
@@ -495,7 +497,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
             token: "first-bearer".into(),
         })
         .unwrap();
-    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     let MirrorCommand::PaneChats(snapshot) = mirror_command(&mut peer, cx) else {
         panic!("missing pane snapshot")
@@ -660,7 +662,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
             token: "second-bearer".into(),
         })
         .unwrap();
-    next.events.send(MirrorEvent::ReplayDone).unwrap();
+    next.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
     assert_eq!(mirror_command(&mut next, cx), MirrorCommand::Ready);
     assert!(
         matches!(mirror_command(&mut next, cx), MirrorCommand::PaneChats(snapshot) if snapshot.chats.is_empty())
@@ -700,7 +702,7 @@ fn tru150_s6_rejected_reconnect_rechecks_task_lock(cx: &mut TestAppContext) {
         let fake = Arc::new(MirrorFake::default());
         let mut peer = mirror_peer(&fake, &fixture);
         let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
-        peer.events.send(MirrorEvent::ReplayDone).unwrap();
+        peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
         assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
         fake.reject_later
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -766,7 +768,7 @@ done
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
     let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
-    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     let (shell, vcx) = caller_shell(&fixture, &owner, cx);
     let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
@@ -932,7 +934,7 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
         let link = owner.read(cx).pr_watch_link();
         crate::pr_live::LivePrs::install(services, true, link, cx);
     });
-    peer.events.send(MirrorEvent::ReplayDone).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
     mirror_until(&mut peer, cx, |c| matches!(c, MirrorCommand::Ready));
     let mut snapshot = gitterm_core::work::pr_watch::Snapshot::default();
     let key = gitterm_core::merge_plan::PrKey::new("owner/repo", 53);
@@ -1069,5 +1071,33 @@ fn tru150_mirror_readiness_timeout_logs_once(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(start.elapsed() >= Duration::from_secs(15));
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext) {
+    if child("tru150_startup_failure_warning_survives_app_fallback") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let cause = "bind agent task MCP 127.0.0.1:8798: address in use";
+    let fake = Arc::new(MirrorFake { task_host_error: cause.into(), ..Default::default() });
+    let _peer = mirror_peer(&fake, &fixture);
+    let connection = fake.connections.lock().unwrap().pop_front().unwrap();
+    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    owner.read_with(cx, |owner, _| {
+        assert_eq!(owner.test_mirror_state(), (false, false, true, true));
+        assert!(owner.task_endpoint().is_some());
+        assert!(owner.notice.as_ref().unwrap().contains(cause));
+        assert!(owner.notice.as_ref().unwrap().contains("need a restart"));
+        assert_eq!(owner.notice, owner.agent_task_failure);
+    });
+    // Replay after a reconnect must retain the warning despite successful app tools.
+    owner.update(cx, |owner, cx| {
+        let (generation, _events) = owner.agent_connected(connection, cx);
+        owner.agent_event(generation, MirrorEvent::ReplayDone { task_host_error: cause.into() }, cx);
+        assert!(owner.agent_task_failure.as_ref().unwrap().contains(cause));
+        assert!(owner.notice.as_ref().unwrap().contains(cause));
+    });
     owner.update(cx, |owner, _| owner.shutdown());
 }

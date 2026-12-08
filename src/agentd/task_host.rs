@@ -73,6 +73,56 @@ impl AgentTaskHost {
         refuse_live_launches(&TaskStore::load(&path).map_err(|e| e.to_string())?)?;
         std::fs::create_dir_all(agent_root)
             .map_err(|e| format!("create task agent directory: {e}"))?;
+        let config =
+            super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))?
+                .unwrap_or_default();
+        let (task, browser) = config.mcp_addresses()?;
+        #[cfg(test)]
+        let binds = if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none()
+        {
+            (
+                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+            )
+        } else {
+            (
+                gitterm_core::loopback::ListenerBind::Addr(task),
+                gitterm_core::loopback::ListenerBind::Addr(browser),
+            )
+        };
+        #[cfg(not(test))]
+        let binds = (
+            gitterm_core::loopback::ListenerBind::Addr(task),
+            gitterm_core::loopback::ListenerBind::Addr(browser),
+        );
+        let tokens = super::mcp_credentials::Tokens::load_or_create(agent_root)?;
+        let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
+            address
+                .bind()
+                .map_err(|e| format!("bind agent {kind} MCP {address:?}: {e}"))
+        };
+        let task_listener = bind("task", binds.0)?;
+        let browser_listener = bind("browser", binds.1)?;
+        let services = ServiceContext::production(root, format!("agent-{}", std::process::id()))
+            .map_err(|e| e.to_string())?;
+        let (commands, mut input) = command_channel();
+        let token = tokens.task;
+        let (connection, mcp) = gitterm_core::task_mcp::prepare_listener(
+            task_listener,
+            token.clone(),
+            commands.clone(),
+            gitterm_browser::browser_control::html_preview_runner_in(&services),
+            super::config::AGENT_VERSION,
+        )
+        .map_err(|e| format!("prepare agent task MCP: {e}"))?;
+        let services = Arc::new(services);
+        let prepared_browser = gitterm_browser::browser_mcp::prepare_scoped_with_token(
+            services.clone(),
+            browser_listener,
+            tokens.browser,
+            super::config::AGENT_VERSION,
+        )
+        .map_err(|e| format!("prepare agent browser MCP: {e}"))?;
         let marker = agent_root.join(CRASH_MARKER);
         if marker
             .try_exists()
@@ -102,14 +152,10 @@ impl AgentTaskHost {
             &chrono::Utc::now().to_rfc3339(),
         )
         .map_err(|e| e.to_string())?;
-        let services = ServiceContext::production(root, format!("agent-{}", std::process::id()))
-            .map_err(|e| e.to_string())?;
-        let token = services.task_mcp().token().to_owned();
-        let (commands, mut input) = command_channel();
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
         let mut executor = Executor::new(
-            TaskHost::new(Some(store), services.clone(), commands.clone()),
+            TaskHost::new(Some(store), services.as_ref().clone(), commands.clone()),
             terminals,
             AgentDeliverySink(Arc::downgrade(local)),
             callers.clone(),
@@ -126,25 +172,18 @@ impl AgentTaskHost {
         #[cfg(test)]
         let pr_home = None;
         let prs = Arc::new(gitterm_core::work::pr_watch::LivePrs::new(
-            Arc::new(services.clone()),
+            services.clone(),
             pr_home,
             pr_client,
         ));
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
-        let (connection, mcp) = gitterm_core::task_mcp::prepare_on(
-            gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-            token.clone(),
-            commands.clone(),
-            gitterm_browser::browser_control::html_preview_runner_in(&services),
-            super::config::AGENT_VERSION,
-        )
-        .map_err(|e| format!("start agent task MCP: {e}"))?;
         let browser = super::browser_host::BrowserHost::start(
-            Arc::new(services),
+            services,
             Arc::downgrade(&executor),
             callers.clone(),
             Arc::downgrade(local),
+            prepared_browser,
         )?;
         let inputs =
             super::task_executor::LaunchInputs::new(root, &connection, &browser.connection)?;
@@ -824,3 +863,7 @@ mod tests {
 #[cfg(all(test, unix))]
 #[path = "task_executor_tests.rs"]
 mod runtime_tests;
+
+#[cfg(test)]
+#[path = "mcp_restart_tests.rs"]
+mod mcp_restart_tests;

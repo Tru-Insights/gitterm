@@ -605,13 +605,20 @@ pub fn prepare_on(
     prepare_listener(listener, token, commands, html_preview, server_version)
 }
 
-fn prepare_listener(
+/// Finish preparing a host-reserved loopback listener.
+pub fn prepare_listener(
     listener: std::net::TcpListener,
     token: String,
     commands: TaskControlSender,
     html_preview: HtmlPreviewRunner,
     server_version: &'static str,
 ) -> io::Result<(TaskMcpConnection, TaskMcpServer)> {
+    if !listener.local_addr()?.ip().is_loopback() || token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "task MCP requires loopback and a bearer token",
+        ));
+    }
     listener.set_nonblocking(true)?;
     // A V4 loopback address prints as 127.0.0.1:port; a V6 one as [::1]:port.
     let address = listener.local_addr()?;
@@ -1326,8 +1333,10 @@ pub fn configure_codex_notify(
     let url = format!("{notify_endpoint}?task_id={task_id}&session_id={session_id}");
     // Codex appends the JSON payload as the program's last argument;
     // with `sh -c` and one placeholder arg it lands in `$1`.
+    // printf is a shell builtin; curl reads its bearer header from stdin,
+    // so shell expansion never puts the secret in a subprocess argv.
     let script = format!(
-        "curl -fsS -m 5 -X POST -H \"Authorization: Bearer ${TASK_MCP_TOKEN_ENV}\" -H \"Content-Type: application/json\" --data-binary \"$1\" \"{url}\" >/dev/null 2>&1 || true"
+        "printf \"Authorization: Bearer %s\\n\" \"${TASK_MCP_TOKEN_ENV}\" | curl -fsS -m 5 -X POST -H @- -H \"Content-Type: application/json\" --data-binary \"$1\" \"{url}\" >/dev/null 2>&1 || true"
     );
     // JSON string escaping is valid TOML basic-string escaping for this
     // character set; the single quotes keep the value one shell word.
@@ -1844,6 +1853,74 @@ mod tests {
             "s"
         )
         .starts_with("/opt/homebrew/bin/codex --config 'notify=["));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tru150_notify_executes_curl_without_bearer_in_argv() {
+        use std::{
+            io::{BufRead, Read, Write},
+            os::unix::fs::PermissionsExt,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let argv = root.path().join("argv");
+        let curl = root.path().join("curl");
+        std::fs::write(
+            &curl,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_CAPTURE\"\nexec /usr/bin/curl \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/notify", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(input.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            input.read_exact(&mut body).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (headers, body)
+        });
+        let configured = configure_codex_notify("codex", &endpoint, "task", "session");
+        let command = shell_words::split(&configured).unwrap();
+        let notify: Vec<String> =
+            serde_json::from_str(command[2].strip_prefix("notify=").unwrap()).unwrap();
+        let sentinel = "tru150-private-bearer-sentinel";
+        let payload = r#"{"type":"agent-turn-complete"}"#;
+        let status = std::process::Command::new(&notify[0])
+            .args(&notify[1..])
+            .arg(payload)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .env("ARGV_CAPTURE", &argv)
+            .env(TASK_MCP_TOKEN_ENV, sentinel)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The shim records the actual argv and then execs the real curl unchanged.
+        let actual = std::fs::read_to_string(argv).unwrap();
+        assert!(!actual.contains(sentinel));
+        assert!(actual.contains("@-"));
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.contains(&format!("Authorization: Bearer {sentinel}")));
+        assert_eq!(body, payload.as_bytes());
     }
 
     #[tokio::test]

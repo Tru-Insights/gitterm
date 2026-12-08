@@ -104,6 +104,7 @@ async fn off_preserves_handshake_and_does_not_touch_tasks() {
     );
     assert!(!root.path().join(TASK_LOCK_FILE).exists());
     assert!(!agent.path().join(".task-host-running").exists());
+    assert!(!agent.path().join("mcp-tokens.json").exists());
     assert_eq!(
         std::fs::read_to_string(root.path().join("tasks.json")).unwrap(),
         "malformed; never read while off"
@@ -127,6 +128,8 @@ async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
     let second = self::service(root.path(), second_agent.path(), true);
     assert!(second.tasks.is_none());
     assert!(!second_agent.path().join(".task-host-running").exists());
+    assert!(!second_agent.path().join("mcp-tokens.json").exists());
+    assert!(second.task_host_error.is_empty());
     let backups: Vec<_> = std::fs::read_dir(agent.path())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -577,4 +580,95 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
     service.tasks.as_ref().unwrap().shutdown().await.unwrap();
     assert!(was_slow, "fixture did not hold the first action");
     fast.expect("unrelated calls waited behind the slow HostAction");
+}
+
+#[tokio::test]
+async fn tru150_startup_failure_is_in_handshake_and_replay_while_agent_stays_up() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = busy.local_addr().unwrap();
+    std::fs::write(
+        agent.path().join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "agent_owns_tasks":true, "task_mcp_bind_addr":address.to_string()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(root.path().into())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap()
+        .with_task_host(agent.path())
+        .unwrap();
+    assert!(service.tasks.is_none());
+    let response = service
+        .handshake(Request::new(HandshakeRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!response.owns_tasks);
+    assert!(response.task_host_error.contains(&address.to_string()));
+    assert!(response.capabilities.contains(&"local_host".into()));
+    let local = &service.local.as_ref().unwrap().0;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _guard = local.register(hello(), tx).unwrap();
+    local.snapshot();
+    let event = rx.recv().await.unwrap().unwrap();
+    let Some(task_host_event::Message::ReplayDone(replay)) = event.message else {
+        panic!("expected failure replay")
+    };
+    assert_eq!(replay.task_host_error, response.task_host_error);
+    assert!(!root.path().join("tasks.json").exists());
+}
+
+#[tokio::test]
+async fn tru150_invalid_mcp_config_and_bad_credentials_do_not_stop_agent_or_reconcile() {
+    for malformed_credentials in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let config = if malformed_credentials {
+            serde_json::json!({"agent_owns_tasks":true})
+        } else {
+            serde_json::json!({"agent_owns_tasks":true,"browser_mcp_bind_addr":"0.0.0.0:8799"})
+        };
+        std::fs::write(
+            agent.path().join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let path = agent.path().join("mcp-tokens.json");
+        if malformed_credentials {
+            std::fs::write(&path, "credential-sentinel").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into())
+            .with_local_host(agent.path(), "owner-token".into())
+            .unwrap()
+            .with_task_host(agent.path())
+            .unwrap();
+        let hello = service
+            .handshake(Request::new(HandshakeRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!hello.owns_tasks);
+        assert!(!hello.task_host_error.is_empty());
+        assert!(!hello.task_host_error.contains("credential-sentinel"));
+        assert!(!agent.path().join(".task-host-running").exists());
+        assert!(!root.path().join("tasks.json").exists());
+        if malformed_credentials {
+            assert!(hello.task_host_error.contains(path.to_str().unwrap()));
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                "credential-sentinel"
+            );
+        }
+    }
 }

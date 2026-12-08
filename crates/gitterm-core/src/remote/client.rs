@@ -394,6 +394,7 @@ impl RemoteAgentBackend {
                 capabilities: response.capabilities,
                 home_dir: response.home_dir,
                 owns_tasks: response.owns_tasks,
+                task_host_error: response.task_host_error,
             },
             response.task_activity,
         ))

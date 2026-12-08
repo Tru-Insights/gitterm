@@ -50,7 +50,7 @@ async fn main() {
                             )
                             .await?;
                             while let Some(event) = connection.events.recv().await {
-                                if event == Event::ReplayDone {
+                                if matches!(event, Event::ReplayDone { .. }) {
                                     return Ok(());
                                 }
                             }

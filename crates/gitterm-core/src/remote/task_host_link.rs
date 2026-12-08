@@ -124,7 +124,9 @@ pub enum Event {
     Disconnected {
         reason: String,
     },
-    ReplayDone,
+    ReplayDone {
+        task_host_error: String,
+    },
     /// The agent owns tasks: pane chats use this task MCP endpoint + bearer.
     TaskMcp {
         url: String,
@@ -281,7 +283,9 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
     use wire::task_host_event::Message;
     Some(match event.message? {
         Message::DeliverToPane(delivery) => Event::DeliverToPane(delivery),
-        Message::ReplayDone(_) => Event::ReplayDone,
+        Message::ReplayDone(m) => Event::ReplayDone {
+            task_host_error: m.task_host_error,
+        },
         Message::TaskMcp(m) => Event::TaskMcp {
             url: m.url,
             token: m.token,
