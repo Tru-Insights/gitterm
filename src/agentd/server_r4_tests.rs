@@ -161,6 +161,7 @@ for line in sys.stdin:
         sessions: Arc::new(SessionManager::default()),
         claude_chats: chats.clone(),
         phone: None,
+        phone_host: None,
         local: None,
         workspace_config_root: Some(config.clone()),
         tasks: None,

@@ -236,7 +236,7 @@ impl ChildKind {
 }
 
 /// How a tool call touched a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TouchKind {
     /// A file edit (Edit, Write, MultiEdit, NotebookEdit).
     Edit,
@@ -652,7 +652,7 @@ pub fn load_facts(path: &Path) -> Result<Option<ChatFacts>, String> {
 }
 
 /// A child session named by GitTerm's own records (delegations, tasks).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildLink {
     /// Session id of the parent chat.
     pub parent: String,

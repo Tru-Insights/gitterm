@@ -39,6 +39,9 @@ fn task_control_json_and_response_roundtrip() {
 #[test]
 fn every_host_action_roundtrips() {
     for action in [
+        HostAction::PrWatch(PrWatchAction {
+            command_json: serde_json::to_string(&crate::work::pr_watch::Command::Refresh).unwrap(),
+        }),
         HostAction::StopTask(StopTaskAction {
             task_id: "task".into(),
         }),
@@ -77,6 +80,7 @@ fn every_host_action_roundtrips() {
 fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
     roundtrip(WatchTasksRequest {});
     roundtrip(WatchTasksEvent {
+        pr_watch_json: Some(r#"{"watch":{"prs":{}}}"#.into()),
         revision: 42,
         workers: vec![TaskWorkerRow {
             task_id: "task".into(),
@@ -88,6 +92,7 @@ fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
         }],
     });
     roundtrip(WatchTasksEvent {
+        pr_watch_json: None,
         revision: 43,
         workers: vec![],
     });
@@ -178,6 +183,7 @@ async fn task_client_methods_roundtrip_over_loopback() {
     assert_eq!(
         stream.message().await.unwrap(),
         Some(WatchTasksEvent {
+            pr_watch_json: None,
             revision: 1,
             workers: vec![]
         })

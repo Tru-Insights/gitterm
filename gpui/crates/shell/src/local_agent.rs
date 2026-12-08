@@ -115,6 +115,19 @@ impl Drop for WorkerEvents {
     }
 }
 pub(crate) trait LocalAgentLink: Send + Sync {
+    fn phone_host(
+        &self,
+        _enabled: Option<bool>,
+    ) -> Result<gitterm_core::remote::client::PhoneHostResponse, String> {
+        Err("Agent phone host unavailable".into())
+    }
+    fn phone_call(
+        &self,
+        _request: gitterm_core::remote::phone_panel::PhoneRequest,
+    ) -> crate::phone_host::PhoneReply {
+        crate::phone_host::PhoneReply::List(Err("Agent phone calls unavailable".into()))
+    }
+
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
         Err("Agent handshake unavailable".into())
     }
@@ -258,6 +271,38 @@ impl LocalAgentLink for SystemLink {
 }
 #[cfg(not(test))]
 impl LocalAgentLink for SystemLink {
+    fn phone_host(
+        &self,
+        enabled: Option<bool>,
+    ) -> Result<gitterm_core::remote::client::PhoneHostResponse, String> {
+        system_call(move |backend| {
+            Box::pin(async move { backend.phone_host(enabled).await.map_err(|e| e.to_string()) })
+        })
+    }
+    fn phone_call(
+        &self,
+        request: gitterm_core::remote::phone_panel::PhoneRequest,
+    ) -> crate::phone_host::PhoneReply {
+        use crate::phone_host::PhoneReply;
+        use gitterm_core::remote::phone_panel::PhoneRequest;
+        match request {
+            PhoneRequest::List => PhoneReply::List(system_call(|b| {
+                Box::pin(async move { b.list_phones().await.map_err(|e| e.to_string()) })
+            })),
+            PhoneRequest::Create { device_name, scope } => {
+                PhoneReply::Pair(system_call(move |b| {
+                    Box::pin(async move {
+                        b.create_phone_pairing(device_name, scope.into())
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                }))
+            }
+            PhoneRequest::Revoke { id } => PhoneReply::Revoke(system_call(move |b| {
+                Box::pin(async move { b.revoke_phone(id).await.map_err(|e| e.to_string()) })
+            })),
+        }
+    }
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
         system_call(|backend| {
             Box::pin(async move { backend.handshake().await.map_err(|e| e.to_string()) })

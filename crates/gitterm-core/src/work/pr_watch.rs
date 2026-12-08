@@ -1,0 +1,1129 @@
+//! Agent-owned PR watch. Polling and row reducers retain the desktop schedules and files.
+use crate::{
+    chat_facts,
+    merge_plan::{self, PrRef},
+    prs,
+    work::pr_live::{Github, Guard},
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    pub watch: prs::WatchFile,
+    pub plans: HashMap<String, merge_plan::MergePlan>,
+    pub accounts: BTreeMap<String, String>,
+    #[serde(with = "login_pairs")]
+    pub logins: BTreeMap<Option<String>, String>,
+    pub groups: HashMap<String, Vec<PullRequestGroup>>,
+    pub found: HashMap<String, Vec<PrRef>>,
+    pub index: Vec<crate::chats::ChatIndexEntry>,
+    pub links: Vec<chat_facts::ChildLink>,
+    pub error: Option<String>,
+    watch_dirty: bool,
+    open_prs: HashSet<String>,
+    // Iced's task-branch lookup state: scoped to this admitted root, forgotten
+    // outside the 14-day attribution window; refreshed on completion or Refresh.
+    #[serde(skip)]
+    pub branch_reads: HashMap<crate::work::pr_discovery::TaskBranch, (String, Vec<prs::BranchPr>)>,
+}
+impl Snapshot {
+    pub fn poll_due(&self) -> bool {
+        let now = chrono::Utc::now();
+        self.groups
+            .values()
+            .flatten()
+            .flat_map(|group| &group.prs)
+            .any(|pr| {
+                let interval = if self.open_prs.contains(&pr.key.id()) {
+                    prs::OPEN_INTERVAL
+                } else {
+                    prs::PARKED_INTERVAL
+                };
+                pr.due(pr.interval_for(interval), now)
+            })
+    }
+    fn reload_watch(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.watch_dirty {
+            self.save_watch(path)?;
+        } else {
+            self.watch = prs::WatchFile::load(path);
+        }
+        Ok(())
+    }
+    fn save_watch(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let result = self.watch.save(path);
+        self.watch_dirty = result.is_err();
+        result
+    }
+}
+#[derive(Clone)]
+pub struct LivePrs {
+    read_cache: Arc<crate::file_read_cache::ReadCache>,
+    pub root: PathBuf,
+    pub services: Arc<crate::preview::service::ServiceContext>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    pub(crate) serial: Arc<Mutex<()>>,
+    stopped: Arc<AtomicBool>,
+    client: ClientFactory,
+    wake: Arc<tokio::sync::Notify>,
+    refresh_requested: Arc<AtomicBool>,
+    branches_started: Arc<AtomicBool>,
+    branches_pending: Arc<Mutex<VecDeque<crate::work::pr_discovery::TaskBranch>>>,
+    focused: Arc<Mutex<FocusRefreshes>>,
+    worker_scans: Arc<Mutex<crate::worker_prs::Scans>>,
+    home: Option<PathBuf>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ActionReceipt {
+    request: serde_json::Value,
+    result: Option<Result<String, String>>,
+}
+pub type ClientFactory =
+    Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestGroup {
+    pub root: String,
+    pub title: String,
+    pub prs: Vec<prs::WatchedPr>,
+}
+impl LivePrs {
+    pub fn new(
+        services: Arc<crate::preview::service::ServiceContext>,
+        home: Option<PathBuf>,
+        client: ClientFactory,
+    ) -> Self {
+        Self {
+            root: services.state_root().into(),
+            services,
+            home,
+            client,
+            read_cache: Default::default(),
+            snapshot: Default::default(),
+            serial: Default::default(),
+            stopped: Default::default(),
+            wake: Default::default(),
+            refresh_requested: Default::default(),
+            branches_started: Default::default(),
+            branches_pending: Default::default(),
+            focused: Default::default(),
+            worker_scans: Default::default(),
+        }
+    }
+    pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
+        let Some(delegation) = store.delegation(id) else {
+            return;
+        };
+        let uid_to_chat = Catalog::read(&self.root)
+            .map(|catalog| {
+                catalog
+                    .workspaces
+                    .into_iter()
+                    .chain(catalog.closed)
+                    .flat_map(|w| w.tabs)
+                    .filter_map(|t| Some((t.session_uid?, t.chat_session_id?)))
+                    .collect()
+            })
+            .unwrap_or_else(|error| {
+                self.publish_error(format!(
+                    "Read PR attribution workspaces {}: {error}",
+                    self.root.display()
+                ));
+                // Keep completion discovery pending until the catalog is readable.
+                self.request_refresh();
+                HashMap::new()
+            });
+        if let Some((_, branch)) = crate::work::pr_discovery::task_branch(
+            store,
+            delegation,
+            chrono::Utc::now(),
+            &uid_to_chat,
+        ) {
+            self.request_task_branch(&branch);
+        }
+        self.wake();
+    }
+    pub async fn notified(&self) {
+        self.wake.notified().await;
+    }
+    pub fn delay(&self) -> Duration {
+        if lock(&self.branches_pending, "Read pending PR branches").is_ok_and(|p| !p.is_empty())
+            || self.read(Snapshot::poll_due)
+        {
+            Duration::from_millis(200)
+        } else {
+            lock(&self.focused, "Read focused PR schedule")
+                .map(|f| f.delay(Instant::now()))
+                .unwrap_or(Duration::from_secs(5))
+        }
+    }
+    pub fn publish_error(&self, error: String) {
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.error = Some(error);
+        }
+    }
+    pub fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> R {
+        match lock(&self.snapshot, "Read PR snapshot") {
+            Ok(snapshot) => read(&snapshot),
+            Err(error) => read(&Snapshot {
+                error: Some(error),
+                ..Default::default()
+            }),
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.try_snapshot().unwrap_or_else(|error| Snapshot {
+            error: Some(error),
+            ..Default::default()
+        })
+    }
+    fn try_snapshot(&self) -> Result<Snapshot, String> {
+        Ok(lock(&self.snapshot, "Read PR snapshot")?.clone())
+    }
+    pub fn refresh(&self) -> Result<(), String> {
+        self.read_cache.scope(|| self.refresh_cached())
+    }
+    fn refresh_cached(&self) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        drop(lock(&self.snapshot, "Read PR snapshot")?);
+        let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
+        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
+            .map_err(|e| e.to_string())?;
+        let workspaces: Vec<_> = catalog
+            .workspaces
+            .iter()
+            .chain(&catalog.closed)
+            .cloned()
+            .collect();
+        let links = chat_links(&workspaces, &store);
+        if let Some(home) = self.home.as_ref() {
+            self.scan_workers(&store, &workspaces, home, chrono::Utc::now());
+        }
+        let facts = chat_facts::facts_dir(&self.root);
+        let home = self.home.clone();
+        let index = read_pr_index(&self.root, &workspaces, &links, home.as_deref());
+        let mut snapshot = self.try_snapshot()?;
+        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
+        snapshot.accounts = read_accounts(&self.root)?;
+        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
+        if explicit_refresh {
+            for pr in snapshot.watch.prs.values_mut() {
+                if !pr.done() {
+                    pr.checked_at = None;
+                }
+            }
+            for (stamp, _) in snapshot.branch_reads.values_mut() {
+                stamp.clear();
+            }
+        }
+        snapshot.links = links;
+        snapshot.index = index;
+        for id in lock(&self.focused, "Read focused PR schedule")?.take_due(Instant::now()) {
+            if let Some(pr) = snapshot.watch.prs.get_mut(&id).filter(|pr| !pr.done()) {
+                pr.checked_at = None;
+            }
+        }
+        snapshot.open_prs.clear();
+        snapshot.groups.clear();
+        snapshot.found.clear();
+        let uid_to_chat = workspaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
+            .collect();
+        let branches =
+            crate::work::pr_discovery::task_branches(&store, chrono::Utc::now(), &uid_to_chat);
+        snapshot
+            .branch_reads
+            .retain(|branch, _| branches.iter().any(|(_, wanted)| branch == wanted));
+        let mut client = (self.client)()?;
+        let next_branch = {
+            // Keep requests outside the published snapshot: a completion while
+            // gh is running must survive publication of that older snapshot.
+            let mut pending = lock(&self.branches_pending, "Access pending PR branches")?;
+            pending.retain(|branch| branches.iter().any(|(_, b)| b == branch));
+            if !self.branches_started.swap(true, Ordering::SeqCst) || explicit_refresh {
+                for (_, branch) in &branches {
+                    if !pending.contains(branch) {
+                        pending.push_back(branch.clone());
+                    }
+                }
+            }
+            pending.pop_front()
+        };
+        // As in Iced, read one startup/Refresh/completion request per batch.
+        // A periodic poll never discovers newly created task branches.
+        if let Some(branch) = next_branch {
+            let previous = snapshot
+                .branch_reads
+                .remove(&branch)
+                .map(|(_, prs)| prs)
+                .unwrap_or_default();
+            let found = client.branch_prs(
+                &branch.repo,
+                &branch.branch,
+                prs::account_for(
+                    merge_plan::PrKey::new(&branch.repo, 1).owner(),
+                    &snapshot.accounts,
+                ),
+            );
+            let found = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("[pr-watch] task PRs: {error}");
+                    previous
+                }
+            };
+            snapshot.branch_reads.insert(branch, ("read".into(), found));
+        }
+        let mut wanted = Vec::new();
+        for workspace in &workspaces {
+            if workspace.is_legacy_remote()
+                || matches!(
+                    workspace.location,
+                    Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                )
+                || (!workspace.active && !workspace.is_parked())
+            {
+                continue;
+            }
+            let mut roots: Vec<_> = if workspace.chats.is_empty() {
+                let chats = crate::work::summary::work_chats(
+                    &snapshot.index,
+                    std::path::Path::new(&workspace.dir),
+                );
+                crate::work::summary::coordinators(
+                    &chats,
+                    &snapshot.index,
+                    std::time::SystemTime::now(),
+                )
+                .into_iter()
+                .filter(|c| c.recent)
+                .map(|c| (c.id, c.title))
+                .collect()
+            } else {
+                workspace
+                    .chats
+                    .iter()
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            snapshot
+                                .index
+                                .iter()
+                                .find(|e| e.id == *id)
+                                .map(|e| e.title.clone())
+                                .unwrap_or_else(|| id.chars().take(8).collect()),
+                        )
+                    })
+                    .collect()
+            };
+            for chat in workspace
+                .tabs
+                .iter()
+                .filter_map(|t| t.chat_session_id.as_deref())
+            {
+                let root =
+                    chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
+                if !roots.iter().any(|(id, _)| *id == root) {
+                    roots.push((root.clone(), root.chars().take(8).collect()));
+                }
+            }
+            let interval = if workspace.active {
+                prs::OPEN_INTERVAL
+            } else {
+                prs::PARKED_INTERVAL
+            };
+            let mut groups = Vec::new();
+            for (root, title) in roots {
+                let saved = chat_facts::load_root_prs(
+                    &facts,
+                    &snapshot.index,
+                    &snapshot.links,
+                    &root,
+                    |m| eprintln!("{m}"),
+                );
+                let branch_prs = branches
+                    .iter()
+                    .filter(|(origin, _)| {
+                        chat_facts::root_chat_of(&snapshot.index, &origin.chat, || {
+                            snapshot.links.clone()
+                        }) == root
+                    })
+                    .flat_map(|(origin, branch)| {
+                        snapshot
+                            .branch_reads
+                            .get(branch)
+                            .into_iter()
+                            .flat_map(|(_, prs)| prs)
+                            .filter(move |found| {
+                                found.created_at >= origin.started_at
+                                    && origin.before.is_none_or(|before| found.created_at < before)
+                            })
+                            .map(|found| &found.pr)
+                    });
+                let found =
+                    chat_facts::root_prs(&snapshot.index, &root, saved.iter().chain(branch_prs));
+                let mut keys: Vec<_> = snapshot
+                    .plans
+                    .get(&root)
+                    .into_iter()
+                    .flat_map(|p| &p.entries)
+                    .map(|e| e.key())
+                    .collect();
+                for pr in &found {
+                    if !keys.iter().any(|k| k.id() == pr.key().id()) {
+                        keys.push(pr.key());
+                    }
+                }
+                snapshot.found.insert(root.clone(), found);
+                if workspace.active {
+                    snapshot.open_prs.extend(keys.iter().map(|k| k.id()));
+                }
+                wanted.extend(keys.iter().cloned().map(|key| (key, interval)));
+                let prs = keys
+                    .into_iter()
+                    .map(|key| {
+                        snapshot
+                            .watch
+                            .prs
+                            .get(&key.id())
+                            .cloned()
+                            .unwrap_or_else(|| prs::WatchedPr::new(key))
+                    })
+                    .collect();
+                groups.push(PullRequestGroup { root, title, prs });
+            }
+            snapshot.groups.insert(layout_key(workspace), groups);
+        }
+        prune_unlisted(
+            &mut snapshot.watch,
+            &wanted.iter().map(|(key, _)| key.id()).collect(),
+            chrono::Utc::now(),
+        );
+        let result = crate::work::pr_live::poll_and_save(
+            &mut snapshot.watch,
+            wanted,
+            &snapshot.accounts,
+            &prs::WatchFile::path_in(&self.root),
+            &mut *client,
+        );
+        snapshot.watch_dirty = result.is_err();
+        if let Ok(logins) = &result {
+            snapshot.logins.extend(logins.clone());
+        }
+        for groups in snapshot.groups.values_mut() {
+            for group in groups {
+                for pr in &mut group.prs {
+                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id()) {
+                        *pr = watched.clone();
+                    }
+                }
+            }
+        }
+        snapshot.error = result.as_ref().err().cloned();
+        let mut published = lock(&self.snapshot, "Access PR snapshot")?;
+        *published = snapshot;
+        result.map(|_| ())
+    }
+    pub fn confirm(
+        &self,
+        guard: &Guard,
+        confirm: &mut crate::work::pr_actions::PrActionConfirm,
+    ) -> Result<String, String> {
+        self.execute(guard, confirm, &mut *(self.client)()?)
+    }
+    pub fn execute(
+        &self,
+        guard: &Guard,
+        confirm: &mut crate::work::pr_actions::PrActionConfirm,
+        github: &mut (impl Github + ?Sized),
+    ) -> Result<String, String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+        if uuid::Uuid::parse_str(&confirm.action_id).is_err() {
+            return Err("PR confirmation needs a stable action id; reopen the confirmation".into());
+        }
+        let path = self.root.join("pr-actions.json");
+        let mut receipts: BTreeMap<String, ActionReceipt> = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Read PR action receipts: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("Read PR action receipts: {e}")),
+        };
+        let request = serde_json::json!((
+            guard,
+            &confirm.key,
+            confirm.kind,
+            confirm.method,
+            &confirm.account
+        ));
+        if let Some(receipt) = receipts.get(&confirm.action_id) {
+            if receipt.request != request {
+                return Err("PR action id was already used for a different confirmation".into());
+            }
+            return receipt.result.clone().unwrap_or_else(|| {
+                Err(
+                    "PR action outcome is unknown; inspect GitHub before starting another action"
+                        .into(),
+                )
+            });
+        }
+        let run = crate::work::pr_actions::RunPrAction {
+            action: confirm.action(),
+            key: confirm.key.clone(),
+            account: confirm.account.clone(),
+        };
+        self.services
+            .pr_action(&run)
+            .map_err(|e| e.notice().to_string())?;
+        if prs::account_for(confirm.key.owner(), &read_accounts(&self.root)?) != confirm.account {
+            return Err("Account mapping changed; refresh and reopen".into());
+        }
+        // A crash after GitHub accepts must never replay the write. An interrupted
+        // reservation is uncertain and requires inspection, rather than resubmission.
+        receipts.insert(
+            confirm.action_id.clone(),
+            ActionReceipt {
+                request,
+                result: None,
+            },
+        );
+        merge_plan::write_atomically(
+            &path,
+            &serde_json::to_vec_pretty(&receipts)
+                .map_err(|e| format!("Encode PR action receipts: {e}"))?,
+        )?;
+        let result = guard.execute(confirm, github);
+        receipts
+            .get_mut(&confirm.action_id)
+            .expect("reserved action")
+            .result = Some(result.clone());
+        merge_plan::write_atomically(
+            &path,
+            &serde_json::to_vec_pretty(&receipts)
+                .map_err(|e| format!("Encode PR action receipts: {e}"))?,
+        )?;
+        // An action success or failure requests the next read, like Iced.
+        // Read the whole saved document even if startup's first poll failed.
+        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        if let Some(pr) = snapshot.watch.prs.get_mut(&confirm.key.id()) {
+            pr.checked_at = None;
+        }
+        snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        self.wake.notify_one();
+        result
+    }
+    pub fn local_control(
+        &self,
+        control: crate::work::pr_actions::LocalControl,
+    ) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let path = prs::WatchFile::path_in(&self.root);
+        if snapshot.watch_dirty {
+            snapshot.save_watch(&path)?;
+        }
+        control.save(&self.root, &chat_facts::runtime::now_stamp())?;
+        snapshot.reload_watch(&path)?;
+        snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
+        let watch = snapshot.watch.clone();
+        for group in snapshot.groups.values_mut().flatten() {
+            for pr in &mut group.prs {
+                if let Some(saved) = watch.prs.get(&pr.key.id()) {
+                    *pr = saved.clone();
+                }
+            }
+        }
+        self.wake();
+        Ok(())
+    }
+    /// A finished worker requests its own branch again, as Iced does.
+    pub fn request_task_branch(&self, branch: &crate::work::pr_discovery::TaskBranch) {
+        let Ok(mut snapshot) = lock(&self.snapshot, "Access PR snapshot") else {
+            return;
+        };
+        if let Some((stamp, _)) = snapshot.branch_reads.get_mut(branch) {
+            stamp.clear();
+        }
+        drop(snapshot);
+        let Ok(mut pending) = lock(&self.branches_pending, "Access pending PR branches") else {
+            return;
+        };
+        pending.retain(|queued| queued != branch);
+        pending.push_front(branch.clone());
+        self.wake.notify_one();
+    }
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+    pub fn row_opened(&self, id: String, now: Instant) {
+        let Ok(mut focused) = lock(&self.focused, "Request focused PR refresh") else {
+            return;
+        };
+        focused.request([id].into(), now);
+        self.wake();
+    }
+    pub fn window_focused(&self, now: Instant) {
+        let Ok(mut focused) = lock(&self.focused, "Request focused PR refresh") else {
+            return;
+        };
+        focused.request(self.read(|s| s.open_prs.clone()), now);
+        self.wake();
+    }
+    pub fn poll_worker_jobs(&self) -> Result<(), String> {
+        self.read_cache.scope(|| self.poll_worker_jobs_cached())
+    }
+    fn poll_worker_jobs_cached(&self) -> Result<(), String> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
+        let store = crate::tasks::TaskStore::load(self.root.join("tasks.json"))
+            .map_err(|e| e.to_string())?;
+        let all: Vec<_> = catalog
+            .workspaces
+            .into_iter()
+            .chain(catalog.closed)
+            .collect();
+        if self
+            .home
+            .as_ref()
+            .is_some_and(|home| self.scan_workers(&store, &all, home, chrono::Utc::now()))
+        {
+            self.wake();
+        }
+        Ok(())
+    }
+    fn scan_workers(
+        &self,
+        store: &crate::tasks::TaskStore,
+        workspaces: &[crate::workspace_config::WorkspaceConfig],
+        home: &std::path::Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let mut uid_to_chat: HashMap<_, _> = workspaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
+            .collect();
+        for d in store.delegations() {
+            if let Some(chat) = &d.parent.chat_session_id {
+                uid_to_chat
+                    .entry(d.parent.session_uid.clone())
+                    .or_insert_with(|| chat.clone());
+            }
+        }
+        let Ok(mut scans) = lock(&self.worker_scans, "Scan worker PRs") else {
+            return false;
+        };
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        let due = scans.take_due(store.delegations(), store.tasks(), &uid_to_chat, now);
+        let due = due
+            .into_iter()
+            .filter(|scan| {
+                let Some(parent) = scan.parent_chat() else {
+                    return true;
+                };
+                let result = (|| -> Result<(), String> {
+                    let dir = chat_facts::facts_dir(&self.root);
+                    if chat_facts::record_worker_prs(&dir, parent, &[])?.is_some() {
+                        return Ok(());
+                    }
+                    // Hosted coordinators may not have flushed observations yet.
+                    // Use the live writer's lock and never replace existing facts.
+                    let path =
+                        chat_facts::facts_path(&dir, crate::chats::ChatBackend::Claude, parent)?;
+                    let facts_lock = chat_facts::runtime::facts_write_lock(&path);
+                    let _held = facts_lock
+                        .lock()
+                        .map_err(|_| "parent facts lock poisoned")?;
+                    if chat_facts::load_facts(&path)?.is_none() {
+                        chat_facts::write_facts(&path, &chat_facts::ChatFacts::default())?;
+                        // PR-only facts have not scanned the transcript. Its
+                        // catch-up compares mtimes, just like workspace PR catch-up.
+                        std::fs::File::options()
+                            .write(true)
+                            .open(&path)
+                            .and_then(|file| file.set_modified(std::time::SystemTime::UNIX_EPOCH))
+                            .map_err(|error| {
+                                format!(
+                                    "cannot backdate {} modification time: {error}",
+                                    path.display()
+                                )
+                            })?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    eprintln!("[worker-prs] establish parent {parent}: {error}");
+                    return false;
+                }
+                true
+            })
+            .collect();
+        let recorded = crate::worker_prs::run(due, &self.root, home);
+        scans.running = false;
+        // The next index/facts read incorporates newly recorded parent PRs.
+        !recorded.is_empty()
+    }
+    pub fn mark_told(&self, items: &[(String, String)]) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        for (pr, news) in items {
+            if let Some(item) = snapshot
+                .watch
+                .prs
+                .get_mut(pr)
+                .and_then(|pr| pr.news.iter_mut().find(|n| n.key == *news))
+            {
+                item.told = true;
+            }
+        }
+        snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        Ok(())
+    }
+    pub fn request_refresh(&self) {
+        self.refresh_requested.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+    pub fn note_live_prs(&self, chat: &str, prs: &[PrRef]) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+        let dir = chat_facts::facts_dir(&self.root);
+        let path = chat_facts::facts_path(&dir, crate::chats::ChatBackend::Claude, chat)?;
+        let facts_lock = chat_facts::runtime::facts_write_lock(&path);
+        let _facts = facts_lock.lock().map_err(|_| "PR facts lock poisoned")?;
+        let mut facts = chat_facts::load_facts(&path)?.unwrap_or_default();
+        for pr in prs {
+            facts.add_pr(pr.clone());
+            if !facts.live_created_prs.contains(&pr.key().id()) {
+                facts.live_created_prs.push(pr.key().id());
+            }
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Save PR facts {}: {e}", dir.display()))?;
+        let bytes =
+            serde_json::to_vec_pretty(&facts).map_err(|e| format!("Encode PR facts: {e}"))?;
+        merge_plan::write_atomically(&path, &bytes)?;
+        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        let root = chat_facts::root_chat_of(&snapshot.index, chat, || snapshot.links.clone());
+        let found = snapshot.found.entry(root).or_default();
+        for pr in prs {
+            if !found.iter().any(|p| p.key().id() == pr.key().id()) {
+                found.push(pr.clone());
+            }
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+    pub fn review(&self, key: &merge_plan::PrKey) -> Result<(), String> {
+        let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+        let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
+        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        if crate::work::pr_actions::take_unseen_comments(&mut snapshot.watch, key) {
+            snapshot.save_watch(&prs::WatchFile::path_in(&self.root))?;
+        }
+        Ok(())
+    }
+    fn current_tree(&self, links: &[chat_facts::ChildLink]) -> Vec<crate::chats::ChatIndexEntry> {
+        let mut index =
+            chat_facts::saved_facts_index(&chat_facts::facts_dir(&self.root), links, |m| {
+                eprintln!("{m}")
+            });
+        chat_facts::resolve_tree(&mut index, links);
+        index
+    }
+    pub fn root_chat(&self, conversation: &str, links: &[chat_facts::ChildLink]) -> String {
+        chat_facts::root_chat_of(&self.current_tree(links), conversation, || links.to_vec())
+    }
+    /// The runtime joins both polling loops before releasing task ownership.
+    pub fn finish(&self) -> Result<(), String> {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _serial = lock(&self.serial, "Finish PR watch")?;
+        Ok(())
+    }
+    pub fn merge_plan(
+        &self,
+        conversation: &str,
+        links: &[chat_facts::ChildLink],
+    ) -> serde_json::Value {
+        let mut snapshot = self.snapshot();
+        snapshot.links = links.to_vec();
+        snapshot.index = self.current_tree(links);
+        let root =
+            chat_facts::root_chat_of(&snapshot.index, conversation, || snapshot.links.clone());
+        let saved = chat_facts::load_root_prs(
+            &chat_facts::facts_dir(&self.root),
+            &snapshot.index,
+            &snapshot.links,
+            &root,
+            |m| eprintln!("{m}"),
+        );
+        let found = chat_facts::root_prs(
+            &snapshot.index,
+            &root,
+            saved
+                .iter()
+                .chain(snapshot.found.get(&root).into_iter().flatten()),
+        );
+        let plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
+        if !snapshot.watch_dirty {
+            snapshot.watch = prs::WatchFile::load(&prs::WatchFile::path_in(&self.root));
+        }
+        prs::merge_plan_value(&root, plans.get(&root), &snapshot.watch, found)
+    }
+}
+pub fn read_accounts(root: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
+    let path = root.join("github-accounts.json");
+    crate::file_read_cache::read(&path, || match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("Read {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("Read {}: {e}", path.display())),
+    })
+}
+
+#[derive(Default)]
+struct FocusRefreshes {
+    last: HashMap<String, Instant>,
+    deferred: HashMap<String, Instant>,
+    due: HashSet<String>,
+}
+impl FocusRefreshes {
+    fn delay(&self, now: Instant) -> Duration {
+        self.deferred
+            .values()
+            .map(|at| at.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_secs(5))
+            .min(Duration::from_secs(5))
+    }
+    fn request(&mut self, ids: HashSet<String>, now: Instant) {
+        for id in ids {
+            if let Some(at) = self
+                .last
+                .get(&id)
+                .copied()
+                .filter(|at| now < *at + Duration::from_secs(10))
+            {
+                self.deferred
+                    .entry(id)
+                    .or_insert(at + Duration::from_secs(10));
+                continue;
+            }
+            self.last.insert(id.clone(), now);
+            self.due.insert(id);
+        }
+    }
+    fn take_due(&mut self, now: Instant) -> HashSet<String> {
+        let due: Vec<_> = self
+            .deferred
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.deferred.remove(&id);
+            self.last.insert(id.clone(), now);
+            self.due.insert(id);
+        }
+        std::mem::take(&mut self.due)
+    }
+}
+
+pub struct Tell {
+    pub root: String,
+    pub prompt: String,
+    pub items: Vec<(String, String)>,
+}
+pub fn auto_tells(
+    snapshot: &Snapshot,
+    eligible: &HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Tell> {
+    let mut seen = HashSet::new();
+    let mut due: HashMap<String, Vec<(String, String, String, String)>> = HashMap::new();
+    for group in snapshot.groups.values().flatten() {
+        for watched in &group.prs {
+            let Some(watched) = snapshot.watch.prs.get(&watched.key.id()) else {
+                continue;
+            };
+            for item in &watched.news {
+                if !prs::auto_tell_due(watched, item, now)
+                    || !seen.insert((watched.key.id(), item.key.clone()))
+                {
+                    continue;
+                }
+                let (title, url) = watched
+                    .snapshot
+                    .core
+                    .as_ref()
+                    .map(|c| (c.title.as_str(), c.url.as_str()))
+                    .unwrap_or_default();
+                let title = if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" \"{}\"", crate::work::summary::shorten(title, 80))
+                };
+                let url = if url.is_empty() {
+                    watched.key.url()
+                } else {
+                    url.to_string()
+                };
+                due.entry(group.root.clone()).or_default().push((
+                    item.at.clone(),
+                    watched.key.id(),
+                    item.key.clone(),
+                    format!(
+                        "GitTerm PR watch: {}{title}: {}. {url}",
+                        watched.key.label(),
+                        item.text
+                    ),
+                ));
+            }
+        }
+    }
+    due.into_iter()
+        .filter(|(root, _)| eligible.contains(root))
+        .flat_map(|(root, mut items)| {
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            items.into_iter().map(move |(_, pr, key, line)| Tell {
+                root: root.clone(),
+                prompt: crate::delegations::from_gitterm(&line),
+                items: vec![(pr, key)],
+            })
+        })
+        .collect()
+}
+
+fn prune_unlisted(
+    watch: &mut prs::WatchFile,
+    listed: &HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    watch.prs.retain(|id, watched| {
+        listed.contains(id)
+            || watched
+                .checked_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| now.signed_duration_since(at).to_std().ok())
+                .is_none_or(|age| age < Duration::from_secs(30 * 24 * 3600))
+    });
+}
+
+fn lock<'a, T>(
+    mutex: &'a Mutex<T>,
+    operation: &str,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    mutex
+        .lock()
+        .map_err(|_| format!("{operation}: lock poisoned"))
+}
+struct Catalog {
+    workspaces: Vec<crate::workspace_config::WorkspaceConfig>,
+    closed: Vec<crate::workspace_config::WorkspaceConfig>,
+}
+impl Catalog {
+    fn read(root: &std::path::Path) -> Result<Self, String> {
+        let path = root.join("workspaces.json");
+        let bytes = std::fs::read(&path).map_err(|e| format!("Read workspaces: {e}"))?;
+        let mut file: crate::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Read workspaces: {e}"))?;
+        file.normalize_repos();
+        let (workspaces, closed) = file.workspaces.into_iter().partition(|w| w.active);
+        Ok(Self { workspaces, closed })
+    }
+}
+pub fn layout_key(w: &crate::workspace_config::WorkspaceConfig) -> String {
+    let identity = serde_json::to_string(&(&w.name, &w.dir, &w.location)).expect("string identity");
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in identity.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("workspace-{hash:016x}")
+}
+fn chat_links(
+    workspaces: &[crate::workspace_config::WorkspaceConfig],
+    store: &crate::tasks::TaskStore,
+) -> Vec<crate::chat_facts::ChildLink> {
+    let mut uid_to_chat: std::collections::HashMap<String, String> = workspaces
+        .iter()
+        .flat_map(|w| &w.tabs)
+        .filter_map(|t| Some((t.session_uid.clone()?, t.chat_session_id.clone()?)))
+        .collect();
+    for delegation in store.delegations() {
+        if let Some(chat) = &delegation.parent.chat_session_id {
+            uid_to_chat
+                .entry(delegation.parent.session_uid.clone())
+                .or_insert_with(|| chat.clone());
+        }
+    }
+    crate::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
+}
+
+fn read_pr_index(
+    config: &std::path::Path,
+    workspaces: &[crate::workspace_config::WorkspaceConfig],
+    links: &[chat_facts::ChildLink],
+    home: Option<&std::path::Path>,
+) -> Vec<crate::chats::ChatIndexEntry> {
+    let mut entries = home.map(crate::find::build_local_index).unwrap_or_default();
+    let owned = workspaces
+        .iter()
+        .filter(|w| {
+            !w.is_legacy_remote()
+                && !matches!(
+                    w.location,
+                    Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                )
+        })
+        .flat_map(|w| w.chats.iter().cloned())
+        .collect();
+    // The agent owns catch-up too, including app pane transcripts. Live fact
+    // writes and catch-up use the same per-chat lock in chat_facts::runtime.
+    chat_facts::runtime::catch_up_workspace_prs(
+        &entries,
+        &owned,
+        &HashSet::new(),
+        &chat_facts::facts_dir(config),
+        home,
+    );
+    chat_facts::attach_facts(&mut entries, &chat_facts::facts_dir(config));
+    for saved in
+        chat_facts::saved_facts_index(&chat_facts::facts_dir(config), links, |m| eprintln!("{m}"))
+    {
+        if !entries.iter().any(|e| e.id == saved.id) {
+            entries.push(saved);
+        }
+    }
+    chat_facts::resolve_tree(&mut entries, links);
+    entries
+}
+
+// JSON object keys cannot represent the active-account None key.
+mod login_pairs {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &BTreeMap<Option<String>, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&value.iter().collect::<Vec<_>>(), serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<Option<String>, String>, D::Error> {
+        let pairs: Vec<(Option<String>, String)> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Command {
+    Refresh,
+    Wake,
+    WorkerScan,
+    RowOpened(String),
+    WindowFocused,
+    TaskBranch(crate::work::pr_discovery::TaskBranch),
+    Control(crate::work::pr_actions::LocalControl),
+    Note {
+        chat: String,
+        prs: Vec<PrRef>,
+    },
+    Review(merge_plan::PrKey),
+    Confirm {
+        guard: Box<Guard>,
+        confirm: crate::work::pr_actions::PrActionConfirm,
+    },
+    FlushFacts {
+        chat: String,
+        pending: Box<chat_facts::runtime::RawFacts>,
+        children: Vec<chat_facts::ChatChild>,
+        transcript: Option<PathBuf>,
+        home: Option<PathBuf>,
+        repos: Vec<PathBuf>,
+    },
+}
+impl LivePrs {
+    pub fn command(&self, command: Command) -> Result<serde_json::Value, String> {
+        match command {
+            Command::Refresh => self.request_refresh(),
+            Command::Wake => self.wake(),
+            Command::WorkerScan => self.poll_worker_jobs()?,
+            Command::RowOpened(id) => self.row_opened(id, Instant::now()),
+            Command::WindowFocused => self.window_focused(Instant::now()),
+            Command::TaskBranch(branch) => self.request_task_branch(&branch),
+            Command::Control(control) => self.local_control(control)?,
+            Command::Note { chat, prs } => self.note_live_prs(&chat, &prs)?,
+            Command::Review(key) => self.review(&key)?,
+            Command::Confirm { guard, mut confirm } => {
+                return self
+                    .confirm(&guard, &mut confirm)
+                    .map(serde_json::Value::String)
+            }
+            Command::FlushFacts {
+                chat,
+                pending,
+                children,
+                transcript,
+                home,
+                repos,
+            } => {
+                let _serial = self.serial.lock().map_err(|_| "PR watch lock poisoned")?;
+                if self.stopped.load(Ordering::SeqCst) {
+                    return Err("PR watch is shutting down".into());
+                }
+                chat_facts::runtime::flush_live(
+                    &chat_facts::facts_dir(&self.root),
+                    crate::chats::ChatBackend::Claude,
+                    &chat,
+                    *pending,
+                    children,
+                    transcript.as_deref(),
+                    chat_facts::runtime::FactPaths {
+                        home: home.as_deref(),
+                        repos: &repos,
+                    },
+                )?;
+                self.wake();
+            }
+        }
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+#[cfg(test)]
+#[path = "pr_watch_tests.rs"]
+pub(crate) mod tests;

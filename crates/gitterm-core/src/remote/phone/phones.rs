@@ -168,6 +168,9 @@ pub struct PhoneRecord {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PhonesFile {
+    // Written only once set, so the app's own phones.json keeps its old bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    desktop_imported: bool,
     #[serde(default)]
     phones: Vec<PhoneRecord>,
 }
@@ -235,6 +238,7 @@ struct PendingCode {
 }
 
 struct Inner {
+    desktop_imported: bool,
     phones: Vec<PhoneRecord>,
     pending: Vec<PendingCode>,
     /// Cancelled when the phone is revoked; sockets hold child tokens.
@@ -277,6 +281,7 @@ impl PhoneRegistry {
             path,
             inner: Mutex::new(Inner {
                 phones: file.phones,
+                desktop_imported: file.desktop_imported,
                 pending: Vec::new(),
                 revocations: HashMap::new(),
                 persisted_seen,
@@ -284,6 +289,32 @@ impl PhoneRegistry {
             rng: SystemRandom::new(),
             clock,
         }))
+    }
+
+    /// Copy desktop credentials once. Never load its registry: loading would chmod
+    /// the source, and a repeated merge could resurrect a phone revoked here.
+    pub fn import_desktop(&self, root: &Path) -> Result<(), String> {
+        let mut inner = self.lock();
+        if inner.desktop_imported {
+            return Ok(());
+        }
+        let path = root.join(PHONES_FILE_NAME);
+        let source = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<PhonesFile>(&bytes)
+                .map_err(|_| format!("invalid desktop phone list {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PhonesFile::default(),
+            Err(e) => return Err(format!("read desktop phone list {}: {e}", path.display())),
+        };
+        let mut merged = inner.phones.clone();
+        for phone in source.phones {
+            if !merged.iter().any(|p| p.id == phone.id) {
+                merged.push(phone);
+            }
+        }
+        write_phones(&self.path, &merged, true)?;
+        inner.phones = merged;
+        inner.desktop_imported = true;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -382,7 +413,7 @@ impl PhoneRegistry {
         };
         let mut phones = inner.phones.clone();
         phones.push(record.clone());
-        write_phones(&self.path, &phones).map_err(PairError::Storage)?;
+        write_phones(&self.path, &phones, inner.desktop_imported).map_err(PairError::Storage)?;
         inner.phones = phones;
         inner
             .persisted_seen
@@ -413,7 +444,7 @@ impl PhoneRegistry {
         let phone = PhoneInfo::from(&inner.phones[index]);
         let persisted = inner.persisted_seen.get(&phone.id).copied().unwrap_or(0);
         if now.saturating_sub(persisted) >= LAST_SEEN_PERSIST_INTERVAL {
-            match write_phones(&self.path, &inner.phones) {
+            match write_phones(&self.path, &inner.phones, inner.desktop_imported) {
                 Ok(()) => {
                     inner.persisted_seen.insert(phone.id.clone(), now);
                 }
@@ -440,7 +471,7 @@ impl PhoneRegistry {
             return Ok(false);
         };
         phone.push = Some(push);
-        write_phones(&self.path, &phones)?;
+        write_phones(&self.path, &phones, inner.desktop_imported)?;
         inner.phones = phones;
         Ok(true)
     }
@@ -472,7 +503,7 @@ impl PhoneRegistry {
         if let Some(revoked) = inner.revocations.remove(id) {
             revoked.cancel();
         }
-        write_phones(&self.path, &inner.phones).map_err(|err| {
+        write_phones(&self.path, &inner.phones, inner.desktop_imported).map_err(|err| {
             format!(
                 "phone {} is revoked until the agent restarts, but {err}",
                 record.name
@@ -593,7 +624,7 @@ fn unix_secs(time: SystemTime) -> u64 {
 
 /// Write the phone list atomically: a 0600 temp file renamed over
 /// `phones.json`, in a 0700 directory.
-fn write_phones(path: &Path, phones: &[PhoneRecord]) -> Result<(), String> {
+fn write_phones(path: &Path, phones: &[PhoneRecord], desktop_imported: bool) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -602,6 +633,7 @@ fn write_phones(path: &Path, phones: &[PhoneRecord]) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(&PhonesFile {
         phones: phones.to_vec(),
+        desktop_imported,
     })
     .map_err(|err| format!("could not encode the phone list: {err}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -754,6 +786,72 @@ mod tests {
         )
         .unwrap();
         (dir, registry, now)
+    }
+
+    #[test]
+    fn desktop_import_merges_once_preserves_tokens_and_leaves_source_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = PhoneRegistry::load(&dir.path().join("desktop")).unwrap();
+        let code = desktop.create_pairing("desktop", PhoneScope::Act).unwrap();
+        let imported = desktop.redeem(&code.code).unwrap();
+        let agent_dir = dir.path().join("agent");
+        let agent = PhoneRegistry::load(&agent_dir).unwrap();
+        let code = agent.create_pairing("agent", PhoneScope::View).unwrap();
+        let existing = agent.redeem(&code.code).unwrap();
+        let mut source: PhonesFile =
+            serde_json::from_slice(&std::fs::read(desktop.path()).unwrap()).unwrap();
+        let mut collision = agent.lock().phones[0].clone();
+        collision.name = "must not replace".into();
+        source.phones.push(collision);
+        std::fs::write(desktop.path(), serde_json::to_vec(&source).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(desktop.path(), std::fs::Permissions::from_mode(0o640))
+                .unwrap();
+        }
+        let before = std::fs::read(desktop.path()).unwrap();
+        agent.import_desktop(&dir.path().join("desktop")).unwrap();
+        assert_eq!(agent.list().len(), 2);
+        assert_eq!(agent.authenticate(&existing.token).unwrap().name, "agent");
+        assert!(agent.authenticate(&imported.token).is_some());
+        agent.revoke(&imported.phone.id).unwrap();
+        drop(agent);
+        let agent = PhoneRegistry::load(&agent_dir).unwrap();
+        agent.import_desktop(&dir.path().join("desktop")).unwrap();
+        assert_eq!(agent.list().len(), 1);
+        assert!(agent.authenticate(&imported.token).is_none());
+        assert_eq!(std::fs::read(desktop.path()).unwrap(), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(agent.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(desktop.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_import_does_not_modify_agent_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = PhoneRegistry::load(&dir.path().join("agent")).unwrap();
+        std::fs::write(dir.path().join(PHONES_FILE_NAME), b"invalid").unwrap();
+        assert!(agent.import_desktop(dir.path()).is_err());
+        assert!(!agent.path().exists());
+        assert!(!agent.lock().desktop_imported);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::SystemTime;
 /// started by hand in a bare terminal and may still be running.
 const POSSIBLY_RUNNING_SECS: u64 = 120;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChatIndexEntry {
     /// Session id — the transcript file stem (claude: a uuid).
     pub id: String,
@@ -75,7 +75,7 @@ impl QueryMatch {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChatBackend {
     Claude,
     Codex,

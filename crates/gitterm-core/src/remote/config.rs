@@ -111,14 +111,30 @@ mod tests {
 /// accessor performs no writes and confers no task-lock ownership by itself.
 /// No runtime behavior consumes it until the P3 host/mirror slices are installed.
 pub fn agent_owns_tasks(config_path: &std::path::Path) -> Result<bool, String> {
-    #[derive(Deserialize)]
+    #[derive(Default, Deserialize)]
     struct TaskOwnership {
         #[serde(default)]
         agent_owns_tasks: bool,
     }
+    read_agent_ownership::<TaskOwnership>(config_path).map(|config| config.agent_owns_tasks)
+}
+
+/// Configured phone ownership survives an unavailable agent or failed handshake.
+pub fn agent_owns_phone_host(config_path: &std::path::Path) -> Result<bool, String> {
+    #[derive(Default, Deserialize)]
+    struct PhoneOwnership {
+        phone_addr: Option<String>,
+    }
+    read_agent_ownership::<PhoneOwnership>(config_path)
+        .map(|config| config.phone_addr.as_deref().map(str::trim) == Some("app"))
+}
+
+fn read_agent_ownership<T: serde::de::DeserializeOwned + Default>(
+    config_path: &std::path::Path,
+) -> Result<T, String> {
     let bytes = match std::fs::read(config_path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(error) => {
             return Err(format!(
                 "read agent config {}: {error}",
@@ -126,21 +142,35 @@ pub fn agent_owns_tasks(config_path: &std::path::Path) -> Result<bool, String> {
             ))
         }
     };
-    serde_json::from_slice::<TaskOwnership>(&bytes)
-        .map(|config| config.agent_owns_tasks)
-        .map_err(|error| {
-            format!(
-                "invalid agent config {} at {}:{}",
-                config_path.display(),
-                error.line(),
-                error.column()
-            )
-        })
+    serde_json::from_slice::<T>(&bytes).map_err(|error| {
+        format!(
+            "invalid agent config {} at {}:{}",
+            config_path.display(),
+            error.line(),
+            error.column()
+        )
+    })
 }
 
 #[cfg(test)]
 mod task_ownership_tests {
     use super::*;
+    #[test]
+    fn phone_ownership_requires_app_and_rejects_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(!agent_owns_phone_host(&path).unwrap());
+        for value in ["{}", r#"{"phone_addr":null}"#, r#"{"phone_addr":"off"}"#] {
+            std::fs::write(&path, value).unwrap();
+            assert!(!agent_owns_phone_host(&path).unwrap());
+        }
+        std::fs::write(&path, r#"{"phone_addr":" app "}"#).unwrap();
+        assert!(agent_owns_phone_host(&path).unwrap());
+        std::fs::write(&path, r#"{"phone_addr":123}"#).unwrap();
+        assert!(agent_owns_phone_host(&path).is_err());
+        assert!(!agent_owns_tasks(&path).unwrap());
+    }
+
     #[test]
     fn ownership_is_off_by_default_and_invalid_config_is_an_error() {
         let dir = tempfile::tempdir().unwrap();

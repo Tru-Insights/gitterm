@@ -322,7 +322,7 @@ pub(super) async fn chat_state(exec: &mut AgentExecutor, state: ChatState) {
         }
     }
 }
-fn read_settings(root: &Path) -> Result<DesktopSettings, String> {
+pub(super) fn read_settings(root: &Path) -> Result<DesktopSettings, String> {
     let path = root.join("settings.json");
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("read task settings: {e}")),
@@ -386,6 +386,14 @@ pub(super) async fn action(
 ) -> Result<Value, String> {
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
+        Action::PrWatch(action) => {
+            let prs = exec.effects.prs.clone().ok_or("PR watch is unavailable")?;
+            let command = serde_json::from_str(&action.command_json)
+                .map_err(|e| format!("Read PR watch command: {e}"))?;
+            return tokio::task::spawn_blocking(move || prs.command(command))
+                .await
+                .map_err(|e| format!("PR action worker: {e}"))?;
+        }
         Action::SendDelegation(action) => {
             exec.callers.caller(&action.session_uid)?;
             exec.send_delegation(

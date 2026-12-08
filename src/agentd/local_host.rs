@@ -1301,6 +1301,7 @@ pub fn own_token(root: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    include!("pr_watch_delivery_tests.rs");
     use super::*;
     use crate::harness::HarnessCommand;
     use gitterm_core::chat::runtime::{CommandCorrelation, RuntimeEvent};

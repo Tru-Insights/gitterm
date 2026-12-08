@@ -3,7 +3,7 @@ use crate::{merge_plan, tasks::TaskStore};
 use std::collections::HashMap;
 const TASK_PR_MAX_AGE: chrono::Duration = chrono::Duration::days(14);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TaskBranch {
     pub repo: String,
     pub branch: String,

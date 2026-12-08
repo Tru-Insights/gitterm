@@ -6280,15 +6280,26 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
             // Live chat must use the host's own production context (its MCP
             // namespace included), so keep a copy of the one the host gets.
             let chat_services = live_services.as_deref().cloned();
+            let pr_services = live_services.clone();
             let started = if let Some(services) = live_services {
-                pr_live::LivePrs::install(services.clone(), settings.pr_watch.auto_tell, cx);
                 work_background::LiveWork::install(services.state_root(), &settings, cx);
                 task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
             } else {
                 task_host::TaskHostOwner::start_locked(config, host_lock, cx)
             };
             match started {
-                Ok(owner) => cx.set_global(task_host::GpuiTaskHost(owner)),
+                Ok(owner) => {
+                    if let Some(services) = pr_services {
+                        let mirror = owner.read(cx).pr_watch_link();
+                        pr_live::LivePrs::install(
+                            services,
+                            settings.pr_watch.auto_tell,
+                            mirror,
+                            cx,
+                        );
+                    }
+                    cx.set_global(task_host::GpuiTaskHost(owner));
+                }
                 Err(error) => {
                     lifetime::shutdown(cx);
                     startup_failure::show(cx, &format!("start GPUI task host: {error:#}"));

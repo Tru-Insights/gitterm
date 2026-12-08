@@ -1017,3 +1017,46 @@ async fn executor_preview_store_symlink_swap_is_refused() {
     assert!(error.contains("task store"), "{error}");
     assert!(!outside.join("tasks.json").exists());
 }
+
+#[tokio::test]
+async fn executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs() {
+    let mut f = Fixture::new();
+    let live = Arc::new(crate::work::pr_watch::LivePrs::new(
+        Arc::new(f.executor.host.services().clone()),
+        None,
+        Arc::new(|| Ok(Box::new(crate::work::pr_watch::tests::FakeGh))),
+    ));
+    live.note_live_prs(
+        "conversation",
+        &[crate::merge_plan::PrRef {
+            repo: "owner/repo".into(),
+            number: 53,
+            url: "https://github.com/owner/repo/pull/53".into(),
+            extra: Default::default(),
+        }],
+    )
+    .unwrap();
+    f.executor.effects.prs = Some(live.clone());
+    f.execute(
+        Op::MergePlanSet(req(
+            json!({"entries":[{"repo":"owner/repo","number":53,"step":1}]}),
+        )),
+        "merge_plan_set",
+    )
+    .await
+    .0
+    .unwrap();
+    std::fs::write(f.root.join("workspaces.json"), json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":f.repo,"abbrev":"E","color":"blue","tabs":[],"chats":["conversation"]}]}).to_string()).unwrap();
+    // A failed file save leaves newer fetched state only in the watcher.
+    // Reading the saved file alone must fail this overlay regression test.
+    std::fs::create_dir(crate::prs::WatchFile::path_in(&f.root)).unwrap();
+    live.refresh().unwrap_err();
+    let value = f
+        .execute(Op::MergePlanGet, "merge_plan_get")
+        .await
+        .0
+        .unwrap();
+    assert_eq!(value["entries"][0]["live"]["title"], "Example");
+    assert_eq!(value["entries"][0]["live"]["conflicting"], true);
+    assert_eq!(value["root_chat_id"], "conversation");
+}

@@ -14,6 +14,16 @@ Generated module: `GitTermCore`; FFI module: `GitTermCoreFFI`.
 Rust snake_case methods become Swift lowerCamelCase. Network operations are
 Swift async throws. `Client(address:token:)` is a throwing constructor.
 
+- `parsePairingInput(address:code:) -> PairingInput(address, code)` trims input,
+  reconciles a manual code with the URL fragment and strips `/pair` and the
+  fragment. `PairingInputError` distinguishes invalid address, missing code and
+  conflicting codes. `normalizeAgentAddress(address:)` applies the same origin
+  policy without requiring a code; saved records must equal its output.
+  HTTP is allowed only for `localhost`, `127.0.0.1`, `[::1]` or canonical
+  Tailscale IPv4 in `100.64.0.0/10`; other hosts require HTTPS. Constructors
+  reuse this policy and require an origin without pairing path or fragment.
+- `pairingUrlFromAppLink(link:) -> String?` decodes `gitterm://pair?url=…`;
+  validate the nested URL with `parsePairingInput` before pairing.
 - `pair(address:code:deviceName:) -> Pairing(agentName, scope, token)` accepts a
   short code or a full pairing URL with the code after `#`. Address is an HTTP(S)
   origin. `device_name` is sent; protocol 1's current server ignores it and keeps
@@ -55,8 +65,11 @@ already applied standing frames, and replaces history on a server-reported gap.
 Network actions have a 20-second timeout (recording downloads: 180 seconds) and
 are never retried automatically.
 Socket failures retry with bounded backoff; protocol errors stop with a notice.
-Every Swift error variant carries the readable Rust Display message (including
-HTTP status), using UniFFI flat-error lowering.
+Swift errors retain their structured fields: `Server(status: UInt16, message:
+String)`, `InvalidInput(message:)`, `Connection(message:)`, `Protocol(message:)`,
+`Storage(message:)`, and fieldless `ReadOnly` / `Closed`. Classify HTTP failures
+by `Server.status`, never by diagnostic text. Consumers must regenerate bindings
+and migrate all variants together when switching from the former flat errors.
 
 ## Core projection
 
@@ -111,9 +124,9 @@ scripts/build-mobile-xcframework.sh /path/to/ios-repo/Frameworks
 ```
 
 The script uses `scripts/cargo.sh`, `nice -n 10`, four build jobs, release builds
-and a worktree-local `target/mobile` directory (override `CARGO_TARGET_DIR` only
-with another directory inside this worktree). The default iOS deployment target
-is 17.0; override `IPHONEOS_DEPLOYMENT_TARGET` to match the consuming app. It generates the matching Swift
+and a worktree-local `target/mobile` directory by default. `CARGO_BUILD_JOBS`
+overrides the job count and `CARGO_TARGET_DIR` may point outside the worktree.
+The default iOS deployment target is 17.0; override `IPHONEOS_DEPLOYMENT_TARGET` to match the consuming app. It generates the matching Swift
 bindings with the crate's feature-gated `uniffi-bindgen` binary, then runs
 `xcodebuild -create-xcframework`. Outputs:
 

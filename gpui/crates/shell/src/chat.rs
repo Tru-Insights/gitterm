@@ -923,6 +923,10 @@ impl ChatPane {
                 )
             })
             .unwrap_or_default();
+        let pr_mirror = cx
+            .try_global::<crate::pr_live::LivePrs>()
+            .filter(|l| l.is_mirror())
+            .cloned();
         Some(Box::new(move || {
             facts::facts_path(&dir, ChatBackend::Claude, &id)?;
             #[cfg(not(test))]
@@ -937,6 +941,16 @@ impl ChatPane {
                 let _ = catch_up;
                 None::<PathBuf>
             };
+            if let Some(live) = pr_mirror {
+                return live.facts_job(gitterm_core::work::pr_watch::Command::FlushFacts {
+                    chat: id,
+                    pending: Box::new(pending),
+                    children,
+                    transcript,
+                    home,
+                    repos,
+                })();
+            }
             facts::flush_live(
                 &dir,
                 ChatBackend::Claude,

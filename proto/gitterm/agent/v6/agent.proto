@@ -43,6 +43,8 @@ service GitTermAgent {
   // redeems there for a device token.
   rpc CreatePhonePairing(CreatePhonePairingRequest) returns (CreatePhonePairingResponse);
   rpc ListPhones(ListPhonesRequest) returns (ListPhonesResponse);
+  // Agent ownership is advertised even while disabled or waiting for the interface.
+  rpc PhoneHost(PhoneHostRequest) returns (PhoneHostResponse);
   // Forget a paired phone: its token stops working and its open sockets
   // close at once.
   rpc RevokePhone(RevokePhoneRequest) returns (RevokePhoneResponse);
@@ -536,6 +538,7 @@ message HostActionRequest {
     SendDelegationAction send_delegation = 3;
     DismissDelegationAction dismiss_delegation = 4;
     LaunchFromUiAction launch_from_ui = 5;
+    PrWatchAction pr_watch = 6;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -547,12 +550,19 @@ message SendDelegationAction {
 }
 message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
+// JSON encoding of core work::pr_watch::Command; local owner only.
+message PrWatchAction { string command_json = 1; }
 message HostActionResponse { string result_json = 1; }
 
 message WatchTasksRequest {}
 // Full snapshot on subscription and each change; revision is monotonic within
 // an agent lifetime. Reconnect replaces the snapshot (revision may reset).
-message WatchTasksEvent { uint64 revision = 1; repeated TaskWorkerRow workers = 2; }
+message WatchTasksEvent {
+  uint64 revision = 1;
+  repeated TaskWorkerRow workers = 2;
+  // Full core PR snapshot, replaced on reconnect; absent on older agents.
+  optional string pr_watch_json = 3;
+}
 message TaskWorkerRow {
   string task_id = 1;
   string task_session_id = 2;
@@ -617,3 +627,11 @@ message WorkerSummary {
   string parent_session_uid = 13;
 }
 message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }
+
+// Absent enabled reads current state. Only the local operator can change it.
+message PhoneHostRequest { optional bool enabled = 1; }
+message PhoneHostResponse {
+  bool enabled = 1;
+  string address = 2;
+  string status = 3;
+}

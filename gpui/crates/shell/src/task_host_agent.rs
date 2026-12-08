@@ -230,7 +230,7 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn agent_disconnected(&mut self, cx: &mut Context<Self>) {
-        self.mirror_disconnected();
+        self.mirror_disconnected(cx);
         for uid in self.agent.registrations.keys() {
             self.host.revoke_caller(uid);
         }

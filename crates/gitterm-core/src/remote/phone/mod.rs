@@ -1,6 +1,7 @@
 //! Protocol-1 phone service, shared by the agent and desktop hosts.
 pub mod agent_host;
 pub mod claude_chats;
+pub mod host_config;
 pub mod phone_http;
 pub mod phone_push;
 pub mod phones;

@@ -415,6 +415,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         {
             if let Some(Effect::RecordCompletion(id)) = effects.pop() {
                 self.record_outcome(&id, outcome);
+                self.request_finished_prs(&id);
             }
         }
         self.start_queued_runs().await;

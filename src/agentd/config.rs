@@ -22,6 +22,8 @@ pub struct AgentConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Off by default. "app" takes over the desktop phone listener; an explicit
+    /// socket address is useful for isolated hosts. Restart to change ownership.
     pub phone_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apns: Option<ApnsConfig>,

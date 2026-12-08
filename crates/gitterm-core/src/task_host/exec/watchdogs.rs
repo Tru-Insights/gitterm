@@ -192,9 +192,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .store_mut()
             .as_mut()
             .ok_or("GitTerm's task store is unavailable")?;
-        if crate::delegations::record_watchdog_handoff(store, task, id, handoff, &now.to_rfc3339())?
-            .is_some()
-        {
+        if let Some(delegation) = crate::delegations::record_watchdog_handoff(
+            store,
+            task,
+            id,
+            handoff,
+            &now.to_rfc3339(),
+        )? {
             self.workers.launched.get_mut(id).unwrap().watchdog_reported = true;
             self.workers.worker_reported_live(id, false);
             store
@@ -205,6 +209,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     &now.to_rfc3339(),
                 )
                 .map_err(|error| error.to_string())?;
+            self.request_finished_prs(&delegation);
         }
         Ok(())
     }
@@ -235,6 +240,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .stop_delegation_at_time_limit(&id, message, &now.to_rfc3339())
             {
                 errors.push(format!("expire worker {id}: {error}"));
+            } else {
+                self.request_finished_prs(&id);
             }
         }
         if errors.is_empty() {
