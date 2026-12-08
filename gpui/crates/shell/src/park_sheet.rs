@@ -83,13 +83,13 @@ pub enum ReadyHome {
     Open(crate::data::WorkspaceId),
     Parked(park::Key),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyNext {
     pub number: u64,
     pub repo: String,
     pub title: String,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyNews {
     pub number: u64,
     pub label: String,
@@ -97,7 +97,7 @@ pub struct ReadyNews {
     pub color: u32,
 }
 /// One home of Iced's Ready list, supplied in Iced order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyGroup {
     pub name: String,
     pub home: ReadyHome,

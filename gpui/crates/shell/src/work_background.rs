@@ -558,7 +558,7 @@ esac
 printf '%s\n' "$*" >> "$GITTERM_PARITY_FIXTURE/linear-calls"
 case "$*" in
   'auth list') printf 'WORKSPACE TOKEN\nfixture token\n' ;;
-  'issue view TEST-42 --json --no-comments --no-download --workspace fixture') printf '{"identifier":"TEST-42","title":"Example title","url":"https://linear.app/fixture/issue/TEST-42","state":{"name":"In Progress"}}\n' ;;
+  api*' --variable id=TEST-42 --workspace fixture') printf '{"data":{"issue":{"identifier":"TEST-42","title":"Example title","url":"https://linear.app/fixture/issue/TEST-42","state":{"name":"In Progress","type":"started"}}}}\n' ;;
   *) printf 'fixture CLI failure\n' >&2; exit 1 ;;
 esac
 "#,
@@ -712,6 +712,10 @@ esac
                 assert_eq!(
                     cache.issues["TEST-42"].title.as_deref(),
                     Some("Example title")
+                );
+                assert_eq!(
+                    cache.issues["TEST-42"].state_type.as_deref(),
+                    Some("started")
                 );
                 assert_eq!(cache.prefixes["TEST"], "fixture");
                 let now = state.failed["TEST-99"];

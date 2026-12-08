@@ -246,7 +246,8 @@ pub struct Shell {
     roster_projections_seen: HashMap<gpui::EntityId, chat::RosterProjection>,
     /// Running chats the cached Work sidebars last showed (their "N running").
     work_running_seen: Vec<(std::path::PathBuf, Option<String>)>,
-    roster_facts: Option<data::RosterFacts>,
+    roster_facts: Option<std::sync::Arc<data::RosterFacts>>,
+    roster_facts_error: Option<String>,
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     session_picker: Option<Entity<session_picker::SessionPicker>>,
     picker_subscription: Option<Subscription>,
@@ -501,6 +502,12 @@ impl Shell {
             }
             shell.save_remote_tabs_on_quit(cx)
         }));
+        subscriptions.push(cx.subscribe(
+            &owner,
+            |shell, _, _: &notifications::AttentionPulse, cx| {
+                shell.chrome.invalidate_pulse(cx);
+            },
+        ));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
             for workspace in &this.workspaces {
                 for pane in workspace.panes.values() {
@@ -583,6 +590,9 @@ impl Shell {
                 },
             ));
             subscriptions.push(cx.observe(&host, |shell, _, cx| {
+                shell
+                    .owner
+                    .update(cx, |owner, cx| owner.sync_attention_pulse(cx));
                 shell.sync_rosters(cx);
                 if !safe_mode::active(cx) {
                     shell.refresh_saved_facts(cx);
@@ -667,6 +677,9 @@ impl Shell {
             shell.render_dirty = true;
             shell.sync_phone_workspaces(cx);
             shell.sync_task_directories(cx);
+            shell
+                .chrome
+                .set_task_rail_visible(shell.task_rail_visible(cx), cx);
             shell.chrome.invalidate(cx);
         }));
         subscriptions.push(cx.observe_global::<gpui_component::Theme>(|_, cx| cx.notify()));
@@ -752,6 +765,7 @@ impl Shell {
             roster_projections_seen: HashMap::new(),
             work_running_seen: Vec::new(),
             roster_facts: None,
+            roster_facts_error: None,
             read_cache: Default::default(),
             session_picker: None,
             picker_subscription: None,
@@ -1277,6 +1291,8 @@ impl Shell {
     }
     /// Pushes [`Self::task_panes`] to the task host when they changed.
     fn sync_task_panes(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        idle_redraw_tests::TASK_PANE_SYNCS.set(idle_redraw_tests::TASK_PANE_SYNCS.get() + 1);
         self.sync_notification_panes(cx);
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
@@ -3004,8 +3020,6 @@ impl Shell {
             .is_none_or(|c| c.repos_on_bar)
     }
     fn bar_input(&self, cx: &App) -> workspace_bar::Input {
-        #[cfg(test)]
-        typing_redraw_tests::BARS.set(typing_redraw_tests::BARS.get() + 1);
         let active = self
             .workspaces
             .iter()
@@ -3109,14 +3123,23 @@ impl Shell {
     }
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
-            self.roster_facts = None;
-            self.sync_rosters(cx);
-            self.saved_facts
-                .replace(workspace_bar::SavedFacts::default());
-            self.saved_facts_error = None;
-            self.saved_facts_catalog_key = None;
             self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
-            cx.notify();
+            self.saved_facts_catalog_key = None;
+            let changed = self.roster_facts.is_some()
+                || self.roster_facts_error.is_some()
+                || self.saved_facts_error.is_some()
+                || *self.saved_facts.shared_snapshot() != workspace_bar::SavedFacts::default();
+            if changed {
+                self.roster_facts = None;
+                self.roster_facts_error = None;
+                self.find_key.replace(None);
+                self.sync_rosters(cx);
+                self.saved_facts
+                    .replace(workspace_bar::SavedFacts::default());
+                self.saved_facts_error = None;
+                self.render_dirty = true;
+                cx.notify();
+            }
             return;
         };
         let source = catalog.source.clone();
@@ -3150,20 +3173,43 @@ impl Shell {
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let tasks = data::TaskSource::resolve(&source, cx);
         let cache = self.read_cache.clone();
+        let previous_facts = self.saved_facts.shared_snapshot();
+        let previous_roster = self.roster_facts.clone();
+        let previous_error = self.saved_facts_error.clone();
+        let previous_roster_error = self.roster_facts_error.clone();
         cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
+                        let facts = workspace_bar::SavedFacts::read_from(
+                            &source,
+                            &workspaces,
+                            &roots,
+                            colors,
+                            &tasks,
+                        );
+                        let roster = data::RosterFacts::read(&source, &tasks);
+                        let facts_error = facts.as_ref().err().map(|error| workspace_bar::News {
+                            label: format!("Workspace bar: {error:#}"),
+                            color: colors.red,
+                        });
+                        let roster_error = roster.as_ref().err().map(|error| format!("{error:#}"));
+                        let facts_changed = facts
+                            .as_ref()
+                            .is_ok_and(|facts| facts != previous_facts.as_ref())
+                            || facts_error != previous_error;
+                        let roster_changed = roster
+                            .as_ref()
+                            .is_ok_and(|facts| Some(facts) != previous_roster.as_deref())
+                            || roster_error != previous_roster_error;
                         (
-                            workspace_bar::SavedFacts::read_from(
-                                &source,
-                                &workspaces,
-                                &roots,
-                                colors,
-                                &tasks,
-                            ),
-                            data::RosterFacts::read(&source, &tasks),
+                            facts,
+                            roster,
+                            facts_error,
+                            roster_error,
+                            facts_changed,
+                            roster_changed,
                         )
                     })
                 })
@@ -3181,30 +3227,33 @@ impl Shell {
                     return;
                 }
                 let source = catalog.source.clone();
-                match result.1 {
-                    Ok(facts) => {
-                        shell.find_key.replace(None);
-                        shell.roster_facts = Some(facts);
-                        shell.sync_rosters(cx);
-                    }
-                    Err(error) => eprintln!("read Iced roster: {error:#}"),
+                if result.0.is_ok() {
+                    shell.connect_remotes(cx);
                 }
-                match result.0 {
-                    Ok(facts) => {
-                        shell.saved_facts.replace(facts);
-                        shell.saved_facts_error = None;
-                        shell.connect_remotes(cx);
+                if !result.4 && !result.5 {
+                    return;
+                }
+                if result.5 {
+                    shell.roster_facts_error = result.3;
+                    match result.1 {
+                        Ok(facts) => {
+                            shell.find_key.replace(None);
+                            shell.roster_facts = Some(std::sync::Arc::new(facts));
+                            shell.sync_rosters(cx);
+                        }
+                        Err(error) => eprintln!("read Iced roster {}: {error:#}", source.display()),
                     }
-                    Err(error) => {
-                        let path = source.join("workspaces.json");
-                        eprintln!("read workspace bar facts {}: {error:#}", path.display());
-                        shell.saved_facts_error = Some(workspace_bar::News {
-                            label: format!("Workspace bar: {error:#}"),
-                            color: workspace_bar::Colors::new(
-                                gpui_component::Theme::global(cx).mode.is_dark(),
-                            )
-                            .red,
-                        });
+                }
+                if result.4 {
+                    shell.saved_facts_error = result.2;
+                    match result.0 {
+                        Ok(facts) => {
+                            shell.saved_facts.replace(facts);
+                        }
+                        Err(error) => eprintln!(
+                            "read workspace bar facts {}: {error:#}",
+                            source.join("workspaces.json").display()
+                        ),
                     }
                 }
                 cx.notify();
@@ -3213,8 +3262,6 @@ impl Shell {
         .detach();
     }
     fn spine_input(&self, cx: &App) -> spine::Input {
-        #[cfg(test)]
-        typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let tab_attention: Vec<_> = self
             .workspaces
             .iter()
@@ -3346,8 +3393,6 @@ impl Shell {
         input
     }
     fn strip_input(&self, cx: &App) -> session_strip::Input {
-        #[cfg(test)]
-        typing_redraw_tests::STRIPS.set(typing_redraw_tests::STRIPS.get() + 1);
         let state = self
             .workspaces
             .iter()
@@ -3441,6 +3486,8 @@ impl Shell {
         }
     }
     fn spine(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        #[cfg(test)]
+        typing_redraw_tests::SPINES.set(typing_redraw_tests::SPINES.get() + 1);
         let weak = cx.weak_entity();
         spine::render(
             &self.spine_input(cx),
@@ -3467,6 +3514,8 @@ impl Shell {
         });
     }
     fn workspace_bar(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        #[cfg(test)]
+        typing_redraw_tests::BARS.set(typing_redraw_tests::BARS.get() + 1);
         let weak = cx.weak_entity();
         let menu_owner = weak.clone();
         workspace_bar::render(
@@ -3498,6 +3547,8 @@ impl Shell {
         .h(px(layout::WORKSPACE_BAR_HEIGHT))
     }
     fn session_strip(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        #[cfg(test)]
+        typing_redraw_tests::STRIPS.set(typing_redraw_tests::STRIPS.get() + 1);
         let weak = cx.weak_entity();
         session_strip::render(
             &self.strip_input(cx),
@@ -6727,26 +6778,13 @@ impl Shell {
 
     fn roster_inputs_for_view(
         &self,
-        workspace: WorkspaceId,
         view: &Entity<chat::ChatPane>,
         cx: &App,
     ) -> chat::RosterInputs {
         let Some(facts) = &self.roster_facts else {
-            // An imported chat waits for the first authoritative store read.
-            if self.owner.read(cx).iced_catalog().is_some() {
-                return chat::RosterInputs::default();
-            }
-            // Sample/test hosts have no Iced catalog.
-            return self
-                .work_sidebars
-                .get(&workspace)
-                .map(|sidebar| {
-                    let sidebar = sidebar.read(cx);
-                    chat::RosterInputs::new(sidebar.tasks(), sidebar.workers(), |worker| {
-                        self.worker_tab(worker, cx)
-                    })
-                })
-                .unwrap_or_default();
+            // Imported chats wait for the authoritative store; sample hosts
+            // have no durable workers.
+            return chat::RosterInputs::default();
         };
         let chats: Vec<_> = self
             .workspaces
@@ -6836,20 +6874,18 @@ impl Shell {
                 w.panes
                     .values()
                     .filter_map(|pane| match &pane.read(cx).content {
-                        pane::PaneContent::PreviewChat(view) => {
-                            Some((w.workspace.id, view.clone()))
-                        }
+                        pane::PaneContent::PreviewChat(view) => Some(view.clone()),
                         _ => None,
                     })
             })
             .collect();
         self.roster_inputs_seen
-            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
+            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
         self.roster_projections_seen
-            .retain(|id, _| chats.iter().any(|(_, v)| v.entity_id() == *id));
-        for (workspace, view) in chats {
+            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
+        for view in chats {
             let id = view.entity_id();
-            let inputs = self.roster_inputs_for_view(workspace, &view, cx);
+            let inputs = self.roster_inputs_for_view(&view, cx);
             if self.roster_inputs_seen.get(&id) == Some(&inputs) {
                 continue;
             }
@@ -6997,11 +7033,6 @@ impl Shell {
             .roster_facts
             .iter()
             .flat_map(|facts| facts.workers.iter())
-            .chain(
-                self.work_sidebars
-                    .values()
-                    .flat_map(|s| s.read(cx).workers()),
-            )
             .find(|w| w.delegation_id == id.trim_start_matches("dlg:"))
             .cloned();
         let Some(worker) = worker else {
@@ -8182,7 +8213,18 @@ fn title_with_machine(mut title: String, machine: Option<&str>) -> String {
 }
 
 impl Shell {
+    fn task_rail_visible(&self, cx: &App) -> bool {
+        self.workspaces
+            .iter()
+            .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
+            .is_some_and(|w| {
+                !w.store.regions.sidebar_collapsed
+                    && w.store.regions.sidebar_mode == SidebarMode::Tasks
+            })
+    }
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome
+            .set_task_rail_visible(self.task_rail_visible(cx), cx);
         #[cfg(test)]
         typing_redraw_tests::PREPARES.set(typing_redraw_tests::PREPARES.get() + 1);
         self.ensure_task_panel(window, cx);
@@ -8190,7 +8232,7 @@ impl Shell {
             let state = self.active(cx);
             let active_tab = state
                 .active_session
-                .map(|_| self.data.status(state.workspace.id, cx).repository);
+                .map(|_| self.data.repository(state.workspace.id, cx));
             let machine = self
                 .owner
                 .read(cx)

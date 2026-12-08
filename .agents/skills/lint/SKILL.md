@@ -2,7 +2,7 @@
 name: lint
 description: "Run the gitterm-v6 lint and format checks and fix what they report."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:31cf5e20ea4cd38d0ad5944044e42b2b24221f912e774e3ad1660524228295ed -->
+<!-- agent-kit:managed v0.2.2 sha256:31cf5e20ea4cd38d0ad5944044e42b2b24221f912e774e3ad1660524228295ed -->
 # Lint
 
 1. Run:

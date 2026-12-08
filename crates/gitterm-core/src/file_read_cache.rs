@@ -10,13 +10,13 @@ use std::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64, u32),
 }
-fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
+pub(crate) fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(Some(Stamp {
             modified: meta.modified().ok(),

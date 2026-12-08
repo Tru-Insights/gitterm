@@ -329,9 +329,7 @@ pub(crate) struct MirrorWorkers {
 
 pub struct WorkSidebar {
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
-    /// Task/worker projections have no clock or disclosure inputs. Replaced
-    /// only when authoritative tasks/workers or workspace identity change.
-    task_rows_cache: RefCell<Option<Vec<Row>>>,
+    scroll: gpui::ScrollHandle,
     pub(crate) editor_name: String,
     workspace: WorkspaceFacts,
     /// Shared reducer; blocking reads run through the read-only data adapter.
@@ -343,7 +341,6 @@ pub struct WorkSidebar {
     rename_subscription: Option<Subscription>,
     edit_subscription: Option<Subscription>,
     tasks: Vec<gitterm_core::tasks::TaskRecord>,
-    workers: Vec<gitterm_core::tasks::Delegation>,
     mirror_workers: Option<MirrorWorkers>,
     running_task_ids: HashSet<String>,
     running_chats: Vec<(PathBuf, Option<String>)>,
@@ -451,7 +448,7 @@ impl WorkSidebar {
     pub fn new(workspace: WorkspaceFacts, state: Rc<RefCell<State>>) -> Self {
         Self {
             read_cache: Default::default(),
-            task_rows_cache: RefCell::new(None),
+            scroll: Default::default(),
             editor_name: "VS Code".into(),
             workspace,
             state,
@@ -462,7 +459,6 @@ impl WorkSidebar {
             rename_subscription: None,
             edit_subscription: None,
             tasks: vec![],
-            workers: vec![],
             mirror_workers: None,
             running_task_ids: HashSet::new(),
             running_chats: vec![],
@@ -528,10 +524,6 @@ impl WorkSidebar {
 
     pub fn tasks(&self) -> &[gitterm_core::tasks::TaskRecord] {
         &self.tasks
-    }
-
-    pub fn workers(&self) -> &[gitterm_core::tasks::Delegation] {
-        &self.workers
     }
 
     /// Distinct live repo roots in Iced's newest-chat order, with exact activity
@@ -898,9 +890,7 @@ impl WorkSidebar {
                             this.pr_accounts = accounts;
                             data.apply(&mut this.state.borrow_mut());
                             this.workspace = data.facts;
-                            this.task_rows_cache.replace(None);
                             this.tasks = data.tasks;
-                            this.workers = data.workers;
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;
@@ -1073,7 +1063,6 @@ impl WorkSidebar {
         if workspace.auto_added != self.workspace.auto_added {
             self.dismissed_auto.clear();
         }
-        self.task_rows_cache.replace(None);
         self.workspace = workspace;
         cx.notify();
     }
@@ -1249,20 +1238,7 @@ impl WorkSidebar {
         for error in &pane.errors {
             rows.push(Row::text(summary::shorten(error, 200)));
         }
-        if self.task_rows_cache.borrow().is_none() {
-            let mut tasks = Vec::new();
-            self.task_rows(&mut tasks);
-            self.attention_rows(&mut tasks);
-            self.task_rows_cache.replace(Some(tasks));
-        }
-        rows.extend(
-            self.task_rows_cache
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .iter()
-                .cloned(),
-        );
+        self.mirror_worker_rows(&mut rows);
         rows
     }
 
@@ -1565,12 +1541,11 @@ impl WorkSidebar {
     ) {
         if self.mirror_workers != projection {
             self.mirror_workers = projection;
-            self.task_rows_cache.replace(None);
             cx.notify();
         }
     }
 
-    fn task_rows(&self, rows: &mut Vec<Row>) {
+    fn mirror_worker_rows(&self, rows: &mut Vec<Row>) {
         if let Some(MirrorWorkers {
             machine,
             rows: workers,
@@ -1611,72 +1586,6 @@ impl WorkSidebar {
                         .into_iter()
                         .filter(|s| !s.is_empty()),
                 );
-                rows.push(row);
-            }
-            return;
-        }
-        if !self.tasks.is_empty() {
-            let mut header = Row::text("Tasks");
-            header.heading = true;
-            header.badges.push(self.tasks.len().to_string());
-            rows.push(header);
-            for task in crate::tasks::switcher_rows(&self.tasks) {
-                let mut row = Row::text(task.issue.map_or_else(
-                    || task.title.clone(),
-                    |issue| format!("{issue} · {}", task.title),
-                ));
-                row.badges.push(task.state.into());
-                if task.attention {
-                    row.badges.push("!".into());
-                }
-                if task.unread {
-                    row.badges.push("•".into());
-                }
-                row.details.push(task.branch);
-                row.action = Some(Action::Emit(WorkSidebarOutcome::OpenTask {
-                    task: task.task_id,
-                }));
-                rows.push(row);
-            }
-        }
-        if !self.workers.is_empty() {
-            let mut header = Row::text("Workers");
-            header.heading = true;
-            header.badges.push(self.workers.len().to_string());
-            rows.push(header);
-            for worker in &self.workers {
-                use gitterm_core::tasks::{DelegationChild, DelegationStatus};
-                let mut row = Row::text(summary::shorten(&worker.brief, 70));
-                row.badges.push(worker.kind.label().into());
-                row.badges.push(
-                    match &worker.status {
-                        DelegationStatus::Requested => "Queued",
-                        DelegationStatus::Running => "Running",
-                        DelegationStatus::Completed => "Completed",
-                        DelegationStatus::Failed { .. } => "Failed",
-                        DelegationStatus::Interrupted => "Interrupted",
-                        DelegationStatus::Cancelled => "Cancelled",
-                        DelegationStatus::Blocked => "Blocked",
-                    }
-                    .into(),
-                );
-                if let DelegationChild::TaskSession {
-                    task_id,
-                    conversation,
-                    ..
-                } = &worker.child
-                {
-                    row.action = Some(Action::Emit(if let Some(conversation) = conversation {
-                        WorkSidebarOutcome::OpenChat {
-                            workspace: self.workspace.id,
-                            chat: conversation.session_id.clone(),
-                        }
-                    } else {
-                        WorkSidebarOutcome::OpenTask {
-                            task: task_id.clone(),
-                        }
-                    }));
-                }
                 rows.push(row);
             }
         }
@@ -1767,30 +1676,6 @@ impl WorkSidebar {
             rows.push(Row::text(
                 "Stopped reading at the scan's limit; some documents may be missing.",
             ));
-        }
-    }
-
-    fn attention_rows(&self, rows: &mut Vec<Row>) {
-        let tasks = crate::tasks::attention_tasks(&self.tasks);
-        if tasks.is_empty() {
-            return;
-        }
-        let mut header = Row::text("Needs you");
-        header.heading = true;
-        header.badges.push(tasks.len().to_string());
-        rows.push(header);
-        for task in tasks {
-            let (_, icon, label) = task
-                .attention
-                .reason
-                .map(crate::tasks::attention_presentation)
-                .unwrap_or((3, "✓", "Ready to review"));
-            let mut row = Row::text(format!("{icon} {}", task.title));
-            row.badges.push(label.into());
-            row.action = Some(Action::Emit(WorkSidebarOutcome::OpenTask {
-                task: task.task_id.clone(),
-            }));
-            rows.push(row);
         }
     }
 
@@ -2919,6 +2804,7 @@ impl Render for WorkSidebar {
             .size_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .gap_1()
@@ -3480,7 +3366,9 @@ impl crate::Shell {
             sidebar.update(cx, |sidebar, cx| {
                 sidebar.catalog_generation += 1;
                 sidebar.source = Some(source.clone());
-                sidebar.previous_data = None;
+                // Invalidate the read, not the displayed snapshot. The quick
+                // pass has no branch discovery, just like Iced's summary rebuild.
+                // The completed full read replaces these retained rows.
                 sidebar.loaded_at = None;
                 sidebar.loading = false;
                 if let Some(saved) = source

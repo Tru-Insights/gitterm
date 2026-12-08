@@ -2,7 +2,7 @@
 name: commit
 description: "Commit the current work as focused commits with clear messages."
 ---
-<!-- agent-kit:managed v0.2.0 sha256:db09bd7017ea361c9ea44bf649489aa384c7e8a5cf2c29b90c8fffc506e7e1ff -->
+<!-- agent-kit:managed v0.2.2 sha256:db09bd7017ea361c9ea44bf649489aa384c7e8a5cf2c29b90c8fffc506e7e1ff -->
 # Commit
 
 Commit only when the user asks.

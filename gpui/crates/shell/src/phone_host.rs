@@ -180,12 +180,53 @@ pub(crate) struct Command {
     pub request: Option<gitterm_core::chat::state::RequestIdentity>,
     pub reply: oneshot::Sender<Result<(), String>>,
 }
+/// Core recording only mutates the final streaming fragment. History loading
+/// and reset are separate replacement operations, signalled by the caller.
+#[derive(Default)]
+pub(crate) struct HistoryCursor {
+    revision: Option<u64>,
+    len: usize,
+    // merge_fragment only appends bytes, including inside subagent events.
+    fragment_len: Option<usize>,
+}
+impl HistoryCursor {
+    pub fn changed_from(&mut self, history: &[AgentEvent], revision: u64, replace: bool) -> usize {
+        let from = if replace || self.revision.is_none() || history.len() < self.len {
+            0
+        } else if self.revision == Some(revision) && history.len() == self.len {
+            return self.len;
+        } else if self.len > 0 && fragment_len(&history[self.len - 1]) != self.fragment_len {
+            self.len - 1
+        } else {
+            self.len
+        };
+        self.len = history.len();
+        self.revision = Some(revision);
+        self.fragment_len = history.last().and_then(fragment_len);
+        from
+    }
+}
+fn fragment_len(event: &AgentEvent) -> Option<usize> {
+    fn harness_len(event: &HarnessEvent) -> Option<usize> {
+        match event {
+            HarnessEvent::TextDelta(text) | HarnessEvent::ThinkingDelta(text) => Some(text.len()),
+            HarnessEvent::ItemInputDelta { partial_json, .. } => Some(partial_json.len()),
+            HarnessEvent::SubagentEvent { event, .. } => harness_len(event),
+            _ => None,
+        }
+    }
+    match event {
+        AgentEvent::Harness(event) => harness_len(event),
+        _ => None,
+    }
+}
 struct NativeChat {
     chat: Arc<Chat>,
     backend: String,
     title: Option<String>,
     repo: String,
-    history: Vec<Value>,
+    // Keep one slot per source event, including events with no phone payload.
+    history: Vec<Option<Value>>,
     requests: HashMap<String, gitterm_core::chat::state::RequestIdentity>,
     commands: mpsc::UnboundedSender<Command>,
     workspace: Option<u64>,
@@ -274,7 +315,7 @@ impl NativeHost {
                 .ingest(&HarnessEvent::ProcessExited { code: None });
         }
     }
-    /// History, authority, and numbered events share the attachment boundary.
+    #[cfg(test)]
     pub fn publish(
         &self,
         id: &str,
@@ -284,13 +325,40 @@ impl NativeHost {
         events: &[HarnessEvent],
         reset: bool,
     ) {
+        self.publish_suffix(id, &title, (0, history), requests, events, reset);
+    }
+    /// History, authority, and numbered events share the attachment boundary.
+    /// The prefix before `history.0` is unchanged; retain its payload allocations.
+    pub fn publish_suffix(
+        &self,
+        id: &str,
+        title: &Option<String>,
+        history: (usize, &[AgentEvent]),
+        requests: HashMap<String, gitterm_core::chat::state::RequestIdentity>,
+        events: &[HarnessEvent],
+        reset: bool,
+    ) {
         if let Some(chat) = self.chats.lock().expect("phone chats poisoned").get_mut(id) {
-            chat.title = title;
-            chat.history = history
-                .iter()
-                .filter_map(AgentEvent::webview_payload)
-                .collect();
-            chat.requests = requests;
+            if history.0 == chat.history.len()
+                && history.1.is_empty()
+                && &chat.title == title
+                && chat.requests == requests
+                && events.is_empty()
+                && !reset
+            {
+                return;
+            }
+            if &chat.title != title {
+                chat.title = title.clone();
+            }
+            let (from, suffix) = history;
+            debug_assert!(from <= chat.history.len());
+            chat.history.truncate(from);
+            chat.history
+                .extend(suffix.iter().map(AgentEvent::webview_payload));
+            if chat.requests != requests {
+                chat.requests = requests;
+            }
             if reset {
                 chat.chat.reset_history();
             }
@@ -398,7 +466,7 @@ impl PhoneHost for NativeHost {
                     .info()
                     .is_some_and(|i| i.chat_id == id || i.claude_session_id.as_deref() == Some(id))
             }) {
-                return Ok(Some(chat.history.clone()));
+                return Ok(Some(chat.history.iter().flatten().cloned().collect()));
             }
         }
         // Authorization to read history comes from the native-only recent listing.
@@ -418,7 +486,7 @@ impl PhoneHost for NativeHost {
         let chat = chats.get(id)?;
         let mut attachment = chat.chat.attach(after, true)?;
         if after.is_none() || attachment.opened.gap {
-            attachment.history = Some(chat.history.clone());
+            attachment.history = Some(chat.history.iter().flatten().cloned().collect());
         }
         Some(attachment)
     }
@@ -782,6 +850,196 @@ impl crate::Shell {
 mod tests {
     use super::*;
     use gitterm_core::chat::types::{RuntimeRequestKind, TurnStatus};
+
+    fn history_host() -> NativeHost {
+        let host = NativeHost::default();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        host.register(
+            "chat",
+            Path::new("/fixture/repo"),
+            None,
+            "claude".into(),
+            commands,
+        );
+        host
+    }
+
+    fn publish_state(
+        host: &NativeHost,
+        cursor: &mut HistoryCursor,
+        state: &gitterm_core::chat::state::State,
+        replace: bool,
+    ) {
+        let from = cursor.changed_from(&state.conversation, state.revision, replace);
+        host.publish_suffix(
+            "chat",
+            &None,
+            (from, &state.conversation[from..]),
+            Default::default(),
+            &[],
+            false,
+        );
+    }
+
+    fn assert_full_history(host: &NativeHost, state: &gitterm_core::chat::state::State) {
+        let expected: Vec<_> = state
+            .conversation
+            .iter()
+            .filter_map(AgentEvent::webview_payload)
+            .collect();
+        let actual = host.history("chat").unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let attachment = host.attach("chat", None).unwrap();
+        let attached = attachment.history.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_vec(attached).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn phone_history_append_retains_all_existing_payloads_and_idle_does_nothing() {
+        use gitterm_core::chat::state::{Intent, State};
+        let host = history_host();
+        let mut state = State::default();
+        for i in 0..2048 {
+            state.reduce(Intent::Record {
+                event: AgentEvent::user_prompt(&format!("prompt {i}")),
+                now_ms: None,
+            });
+        }
+        // Keep a mergeable tail too: an append must retain that allocation.
+        state.reduce(Intent::Record {
+            event: AgentEvent::Harness(HarnessEvent::TextDelta("tail".into())),
+            now_ms: None,
+        });
+        let mut cursor = HistoryCursor::default();
+        publish_state(&host, &mut cursor, &state, false);
+        let pointers = || {
+            let chats = host.chats.lock().unwrap();
+            chats["chat"]
+                .history
+                .iter()
+                .map(|payload| {
+                    let value = payload.as_ref().unwrap();
+                    value["text"]
+                        .as_str()
+                        .or_else(|| value["event"]["data"].as_str())
+                        .unwrap()
+                        .as_ptr()
+                })
+                .collect::<Vec<_>>()
+        };
+        let original = pointers();
+        state.reduce(Intent::Record {
+            event: AgentEvent::user_prompt("one more"),
+            now_ms: None,
+        });
+        publish_state(&host, &mut cursor, &state, false);
+        assert_eq!(&pointers()[..original.len()], original);
+        let appended = pointers();
+        assert_eq!(
+            cursor.changed_from(&state.conversation, state.revision, false),
+            state.conversation.len()
+        );
+        publish_state(&host, &mut cursor, &state, false);
+        assert_eq!(pointers(), appended);
+        assert_full_history(&host, &state);
+    }
+
+    #[test]
+    fn phone_history_merged_fragments_and_mixed_payloads_match_full_history() {
+        use gitterm_core::chat::state::{Intent, State};
+        let host = history_host();
+        let mut state = State::default();
+        let mut cursor = HistoryCursor::default();
+        for event in [
+            AgentEvent::user_prompt("mixed history"),
+            AgentEvent::AssistantText("excluded typed variant".into()),
+            AgentEvent::Other(json!({"kind":"turn_timing", "start_ms":1234})),
+            AgentEvent::Harness(HarnessEvent::TextDelta("first".into())),
+            AgentEvent::Harness(HarnessEvent::TextDelta(" second".into())),
+            AgentEvent::Harness(HarnessEvent::ThinkingDelta("thinking".into())),
+            AgentEvent::Harness(HarnessEvent::ThinkingDelta(" more".into())),
+            AgentEvent::Harness(HarnessEvent::ItemInputDelta {
+                id: "tool".into(),
+                partial_json: "{".into(),
+            }),
+            AgentEvent::Harness(HarnessEvent::ItemInputDelta {
+                id: "tool".into(),
+                partial_json: "}".into(),
+            }),
+            AgentEvent::Harness(HarnessEvent::SubagentEvent {
+                parent_tool_use_id: "worker".into(),
+                event: Box::new(HarnessEvent::TextDelta("nested".into())),
+            }),
+            AgentEvent::Harness(HarnessEvent::SubagentEvent {
+                parent_tool_use_id: "worker".into(),
+                event: Box::new(HarnessEvent::TextDelta(" delta".into())),
+            }),
+        ] {
+            state.reduce(Intent::Record {
+                event,
+                now_ms: Some(1234),
+            });
+            publish_state(&host, &mut cursor, &state, false);
+            assert_full_history(&host, &state);
+        }
+        // Multiple records between publications can both merge the old tail
+        // and append a new event.
+        state.reduce(Intent::Record {
+            event: AgentEvent::Harness(HarnessEvent::SubagentEvent {
+                parent_tool_use_id: "worker".into(),
+                event: Box::new(HarnessEvent::TextDelta(" final".into())),
+            }),
+            now_ms: None,
+        });
+        state.reduce(Intent::Record {
+            event: AgentEvent::user_prompt("next"),
+            now_ms: None,
+        });
+        publish_state(&host, &mut cursor, &state, false);
+        assert_full_history(&host, &state);
+    }
+
+    #[test]
+    fn phone_history_shrink_reset_and_prepend_replace_the_published_history() {
+        use gitterm_core::chat::state::{Intent, State};
+        let host = history_host();
+        let mut state = State::default();
+        let mut cursor = HistoryCursor::default();
+        for text in ["first", "second", "third"] {
+            state.reduce(Intent::Record {
+                event: AgentEvent::user_prompt(text),
+                now_ms: None,
+            });
+        }
+        publish_state(&host, &mut cursor, &state, false);
+        state.conversation.truncate(1);
+        publish_state(&host, &mut cursor, &state, false);
+        assert_full_history(&host, &state);
+        state.reduce(Intent::HistoryLoaded(vec![AgentEvent::user_prompt(
+            "prepended",
+        )]));
+        publish_state(&host, &mut cursor, &state, true);
+        assert_full_history(&host, &state);
+        // Same-length replacement must not be mistaken for an idle publish.
+        state.reduce(Intent::ResetHistory);
+        for text in ["replacement", "history"] {
+            state.reduce(Intent::Record {
+                event: AgentEvent::user_prompt(text),
+                now_ms: None,
+            });
+        }
+        publish_state(&host, &mut cursor, &state, true);
+        assert_full_history(&host, &state);
+        state.reduce(Intent::ResetHistory);
+        publish_state(&host, &mut cursor, &state, false);
+        assert_full_history(&host, &state);
+    }
 
     #[test]
     fn gpui_phone_replies_match_mobile_bridge_fixtures() {

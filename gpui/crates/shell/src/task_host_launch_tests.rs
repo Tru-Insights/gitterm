@@ -920,6 +920,125 @@ fn task_shell<'a>(
     )
 }
 
+#[gpui::test]
+fn host_session_silent_attention_clear_stops_and_restarts_pulse(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let launches = Launches::start(cx);
+    let task = launches.create(cx);
+    let config = tempfile::tempdir().unwrap();
+    let (shell, cx) = task_shell(&launches, config.path(), cx);
+    let first = launches.launch(&task, Some("Codex"), cx).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = launches.launch(&task, Some("Codex"), cx).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_until(cx, |cx| {
+        session_holding(&shell, &second, cx).is_some() && launches.agent.started(2)
+    });
+    let owner = shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            owner.notifications = Some(crate::notifications::Notifications::new(Instant::now()));
+        });
+        shell.sync_notification_panes(cx);
+        shell.owner.clone()
+    });
+    let pulses = Rc::new(std::cell::Cell::new(0));
+    let count = pulses.clone();
+    let _events = cx.update(|_, cx| {
+        cx.subscribe(
+            &owner,
+            move |_, _: &crate::notifications::AttentionPulse, _| count.set(count.get() + 1),
+        )
+    });
+    let set_attention =
+        |session: &str, needs_input: bool, notify: bool, cx: &mut gpui::VisualTestContext| {
+            launches.runs.owner.update(cx, |host, cx| {
+                host.test_set_terminal_needs_input(session, needs_input);
+                if notify {
+                    cx.notify();
+                }
+            });
+            cx.run_until_parked();
+        };
+    let tick = |cx: &mut gpui::VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    };
+    set_attention(&first, true, true, cx);
+    set_attention(&second, true, true, cx);
+    let start = pulses.get();
+    tick(cx);
+    assert_eq!(pulses.get(), start + 1);
+    // Match the host title callback: the atomic changes without a host notify.
+    set_attention(&first, false, false, cx);
+    tick(cx);
+    assert_eq!(
+        pulses.get(),
+        start + 2,
+        "another host session still needs input"
+    );
+    set_attention(&second, false, false, cx);
+    tick(cx);
+    assert_eq!(
+        pulses.get(),
+        start + 3,
+        "silent stop publishes one final chrome invalidation"
+    );
+    tick(cx);
+    tick(cx);
+    assert_eq!(pulses.get(), start + 3, "the pulse task must terminate");
+    set_attention(&first, true, true, cx);
+    tick(cx);
+    assert_eq!(
+        pulses.get(),
+        start + 4,
+        "attention restarts the released pulse task"
+    );
+    // The title callback's attention setter starts the pulse with no other
+    // notify, and clearing it stops the pulse.
+    tick(cx);
+    tick(cx);
+    let quiet = pulses.get();
+    launches.runs.owner.update(cx, |host, cx| {
+        host.test_set_terminal_needs_input(&first, false);
+        host.test_set_terminal_needs_input(&second, false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    tick(cx);
+    tick(cx);
+    let stopped = pulses.get();
+    assert!(
+        stopped <= quiet + 2,
+        "pulse stops once no session needs input"
+    );
+    tick(cx);
+    assert_eq!(pulses.get(), stopped, "no pulse while nothing needs input");
+    launches.runs.owner.update(cx, |host, cx| {
+        host.set_terminal_needs_input(&first, true, cx);
+    });
+    cx.run_until_parked();
+    tick(cx);
+    assert_eq!(
+        pulses.get(),
+        stopped + 1,
+        "setting attention starts the pulse without a separate notify"
+    );
+    launches.runs.owner.update(cx, |host, cx| {
+        host.set_terminal_needs_input(&first, false, cx);
+    });
+    cx.run_until_parked();
+    tick(cx);
+    tick(cx);
+    let after = pulses.get();
+    tick(cx);
+    assert_eq!(pulses.get(), after, "clearing attention stops the pulse");
+    launches.runs.owner.update(cx, |owner, cx| owner.quit(cx));
+}
+
 /// A local shell over `folder` whose task host is `owner`.
 fn shell_over<'a>(
     owner: &Entity<TaskHostOwner>,

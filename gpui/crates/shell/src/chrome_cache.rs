@@ -7,7 +7,7 @@
 //!   sync_notification_panes' ChatPane observer (also for hidden chats).
 //! - Task attention/lifecycle/title/timestamp/location, worker reports and tab
 //!   task identity: host observer, sidebar roster observer, saved-facts completion.
-//! - Woke badges, pulse: owner notification/pulse updates.
+//! - Woke badges, pulse: owner notifications; pulse uses its dedicated three-view event.
 //! - Usage open/limits/badge: toggle_usage and sync_usage (including host limits).
 //! - Theme/typography: Theme global observer. Bounds/text style: GPUI cache key.
 //! - Waiting age and time-dependent usage tooltip: the existing 5s Shell poll.
@@ -62,6 +62,7 @@ pub(super) struct Chrome {
     task_rail: Entity<ChromeView>,
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
     task_input: RefCell<Option<Rc<task_panel::Inputs>>>,
+    task_rail_visible: std::cell::Cell<bool>,
 }
 impl Chrome {
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
@@ -79,20 +80,33 @@ impl Chrome {
             task_rail: view(Region::TaskRail),
             bar_input: RefCell::new(None),
             task_input: RefCell::new(None),
+            task_rail_visible: std::cell::Cell::new(false),
         }
     }
     /// Shell's state notifications cover catalog/order/color, selection, task and
     /// worker snapshots, pane attention/title/running state, usage and pulse.
     pub(super) fn invalidate(&self, cx: &mut App) {
-        self.bar_input.borrow_mut().take();
         self.invalidate_task_rail(cx);
+        self.invalidate_pulse(cx);
+    }
+    /// Only these three views read the attention phase. Navigation shares the
+    /// bar input, so discard it even if the bar has not painted yet.
+    pub(super) fn invalidate_pulse(&self, cx: &mut App) {
+        self.bar_input.borrow_mut().take();
         for view in [&self.spine, &self.strip, &self.bar] {
             view.update(cx, |_, cx| cx.notify());
         }
     }
     pub(super) fn invalidate_task_rail(&self, cx: &mut App) {
         self.task_input.borrow_mut().take();
-        self.task_rail.update(cx, |_, cx| cx.notify());
+        if self.task_rail_visible.get() {
+            self.task_rail.update(cx, |_, cx| cx.notify());
+        }
+    }
+    pub(super) fn set_task_rail_visible(&self, visible: bool, cx: &mut App) {
+        if self.task_rail_visible.replace(visible) != visible && visible {
+            self.invalidate_task_rail(cx);
+        }
     }
     pub(super) fn bar_input(&self, shell: &Shell, cx: &App) -> Rc<workspace_bar::Input> {
         self.bar_input
@@ -107,6 +121,9 @@ impl Chrome {
             .clone()
     }
     pub(super) fn tick(&self, cx: &mut App) {
+        #[cfg(test)]
+        crate::idle_redraw_tests::SPINE_CLOCK_TICKS
+            .set(crate::idle_redraw_tests::SPINE_CLOCK_TICKS.get() + 1);
         self.spine.update(cx, |_, cx| cx.notify());
     }
     pub(super) fn task_rail(&self) -> impl IntoElement + use<> {

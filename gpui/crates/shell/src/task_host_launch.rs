@@ -1008,6 +1008,44 @@ impl TaskHostOwner {
         }
     }
 
+    /// A task terminal's title changed. Iced's terminal-title adapter sets or
+    /// clears input attention from it, even before a keystroke. Attention is
+    /// shown by host observers, so notify only when it flips: redraws stay
+    /// off the per-title path, and a silent flip is not missed.
+    pub(super) fn terminal_title(&mut self, session: &str, title: &str, cx: &mut Context<Self>) {
+        let live = self.is_live();
+        if live {
+            self.set_terminal_needs_input(session, title.starts_with('✳'), cx);
+        }
+        if let Some(launched) = self.launched.get_mut(session) {
+            launched.title = Some(title.to_owned());
+        }
+        if live
+            && let Some(task_id) = self
+                .launched
+                .get(session)
+                .map(|launched| launched.task_id.clone())
+        {
+            self.terminal_progress(&task_id, title);
+        }
+    }
+
+    /// Set a task terminal's input attention; notify host observers only when
+    /// it flips.
+    pub(crate) fn set_terminal_needs_input(
+        &mut self,
+        session: &str,
+        needs_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let flipped = self.launched.get(session).is_some_and(|launched| {
+            launched.needs_input.swap(needs_input, Ordering::Relaxed) != needs_input
+        });
+        if flipped {
+            cx.notify();
+        }
+    }
+
     /// Iced's `Action::Shutdown` arm for a task tab: a session that was
     /// observably live ended without reporting an outcome, so it stopped;
     /// the task's other sessions decide its lifecycle with it.
@@ -2570,27 +2608,7 @@ fn spawn_terminal_launch(
                 let owner = title_owner.clone();
                 let session = title_session.clone();
                 cx.defer(move |cx| {
-                    _ = owner.update(cx, |owner, _| {
-                        let live = owner.is_live();
-                        if let Some(launched) = owner.launched.get_mut(&session) {
-                            if live {
-                                // Iced's terminal-title adapter clears input attention
-                                // when the harness works again, even before a keystroke.
-                                launched
-                                    .needs_input
-                                    .store(title.starts_with('✳'), Ordering::Relaxed);
-                            }
-                            launched.title = Some(title.clone());
-                        }
-                        if live
-                            && let Some(task_id) = owner
-                                .launched
-                                .get(&session)
-                                .map(|launched| launched.task_id.clone())
-                        {
-                            owner.terminal_progress(&task_id, &title);
-                        }
-                    });
+                    _ = owner.update(cx, |owner, cx| owner.terminal_title(&session, &title, cx));
                 });
             })
             .with_input_callback(move || {
@@ -2873,6 +2891,11 @@ pub(crate) fn with_preassigned_session_id(command: &str) -> (String, Option<Stri
 
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_set_terminal_needs_input(&mut self, session: &str, needs_input: bool) {
+        self.launched[session]
+            .needs_input
+            .store(needs_input, Ordering::Relaxed);
+    }
     pub(crate) fn test_plan_limits(&mut self) -> &mut gitterm_core::limits::PlanLimitsState {
         self.plan_limits.as_mut().unwrap()
     }
