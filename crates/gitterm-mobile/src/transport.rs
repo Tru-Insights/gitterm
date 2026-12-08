@@ -53,19 +53,23 @@ fn connection(_: impl std::fmt::Display) -> MobileError {
 }
 impl Transport {
     pub fn new(address: &str, token: String) -> Result<Self> {
-        let base = Url::parse(address).map_err(|_| MobileError::InvalidInput {
+        let origin =
+            normalize_agent_address(address.into()).map_err(|e| MobileError::InvalidInput {
+                message: e.to_string(),
+            })?;
+        // Constructors accept origins only, rather than silently discarding a
+        // supplied pairing path or fragment before sending credentials.
+        let input = address.trim();
+        let rest = input.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        let tail = rest.find(['/', '?', '#']).map(|i| &rest[i..]).unwrap_or("");
+        if !matches!(tail, "" | "/") {
+            return Err(MobileError::InvalidInput {
+                message: "address must be a normalized agent origin".into(),
+            });
+        }
+        let base = Url::parse(&origin).map_err(|_| MobileError::InvalidInput {
             message: "address must be an HTTP or HTTPS origin".into(),
         })?;
-        if !matches!(base.scheme(), "http" | "https")
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || !matches!(base.path(), "" | "/")
-        {
-            return Err(MobileError::InvalidInput { message: "address must be an HTTP or HTTPS origin without credentials, path, query or fragment".into() });
-        }
         Ok(Self {
             base,
             token,

@@ -2,8 +2,10 @@
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_tls;
 mod blocks;
+mod pairing;
 mod projection;
 pub use blocks::*;
+pub use pairing::*;
 mod transport;
 mod voice;
 pub use voice::*;
@@ -21,7 +23,6 @@ use transport::{Socket, Transport};
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum MobileError {
     #[error("Invalid input: {message}")]
     InvalidInput { message: String },
