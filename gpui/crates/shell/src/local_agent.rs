@@ -260,7 +260,14 @@ pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
         running_chats: Default::default(),
     })
 }
+#[cfg(test)]
 pub(crate) struct SystemLink;
+
+#[cfg(not(test))]
+pub(crate) use TransportLink as SystemLink;
+
+/// Production transport, also used by explicit isolated headless probes.
+pub(crate) struct TransportLink;
 // Tests install their own link. The automatic connector must never read the
 // user's agent credentials or supersede a fake connection's generation.
 #[cfg(test)]
@@ -269,8 +276,7 @@ impl LocalAgentLink for SystemLink {
         Err("System agent link is disabled in tests; install a fake link".into())
     }
 }
-#[cfg(not(test))]
-impl LocalAgentLink for SystemLink {
+impl LocalAgentLink for TransportLink {
     fn phone_host(
         &self,
         enabled: Option<bool>,
@@ -416,7 +422,6 @@ impl LocalAgentLink for SystemLink {
         connect_system(agent_under(&home)?, hello).map_err(|e| e.to_string())
     }
 }
-#[cfg(not(test))]
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     Ok(crate::remote_client::PreviewSourceHost::backend_local(
@@ -425,7 +430,6 @@ fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, 
 }
 // These synchronous transport methods run on background workers (startup is
 // before publishing the UI). No GPUI handle enters a Tokio runtime.
-#[cfg(not(test))]
 fn system_call<T: Send + 'static>(
     call: impl FnOnce(
         gitterm_core::remote::client::RemoteAgentBackend,
@@ -450,7 +454,6 @@ fn system_call<T: Send + 'static>(
     .map_err(|_| "Local agent request thread stopped".to_string())?
 }
 
-#[cfg(not(test))]
 fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, LinkError> {
     let (started, result) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()

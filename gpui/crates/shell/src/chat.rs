@@ -1359,6 +1359,11 @@ impl ChatPane {
     pub fn target(&self) -> session::Target {
         self.controller.target.clone()
     }
+    #[cfg(test)]
+    pub(crate) fn probe_restore_uid(&mut self, uid: String) {
+        self.controller.target.session_uid = uid;
+    }
+
     /// Preview panes start without a task; host tests bind one to a task
     /// session, as a launched task session pane will be.
     #[cfg(test)]

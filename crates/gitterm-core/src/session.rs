@@ -5,6 +5,24 @@
 //! Process handles, UUID generation, task admission and serializers stay in
 //! the host. Interruption never predicts the process's eventual state.
 
+// App-owned GPUI panes have persisted process/counter IDs. They are opaque
+// caller keys, not agent-owned chat registrations (which still require UUIDs).
+pub fn valid_task_host_uid(uid: &str) -> bool {
+    if uuid::Uuid::parse_str(uid).is_ok() {
+        return true;
+    }
+    let Some((pid, counter)) = uid.strip_prefix("gpui-").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    uid.len() <= 64
+        && !pid.is_empty()
+        && pid.bytes().all(|c| c.is_ascii_digit())
+        && !counter.is_empty()
+        && counter.bytes().all(|c| c.is_ascii_digit())
+        && pid.parse::<u32>().is_ok_and(|n| n > 0)
+        && counter.parse::<usize>().is_ok_and(|n| n > 0)
+}
+
 /// Persisted bindings, independent of the config DTO's serialization contract.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SavedIdentity {

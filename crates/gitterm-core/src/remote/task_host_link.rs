@@ -120,6 +120,10 @@ pub enum Command {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// Terminal transport outcome, queued once before the event stream closes.
+    Disconnected {
+        reason: String,
+    },
     ReplayDone,
     /// The agent owns tasks: pane chats use this task MCP endpoint + bearer.
     TaskMcp {
@@ -220,24 +224,26 @@ pub async fn connect(
     let (commands, mut command_rx) = mpsc::unbounded_channel();
     let (events, event_rx) = mpsc::unbounded_channel();
     let completed = tokio::spawn(async move {
-        loop {
+        let reason = loop {
             tokio::select! {
-                _ = events.closed() => break,
+                _ = events.closed() => return,
                 command = command_rx.recv() => {
-                    let Some(command) = command else { break; };
-                    if outbound.send(encode(command)).is_err() { break; }
+                    let Some(command) = command else { break "command channel closed".into(); };
+                    if outbound.send(encode(command)).is_err() { break "request stream closed".into(); }
                 }
                 event = stream.message() => {
                     match event {
                         Ok(Some(event)) => {
-                            let Some(event) = decode(event) else { break; };
-                            if events.send(event).is_err() { break; }
+                            let Some(event) = decode(event) else { break "invalid agent link event".into(); };
+                            if events.send(event).is_err() { return; }
                         }
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => break "event stream closed".into(),
+                        Err(error) => break format!("event stream error ({}): {}", error.code(), error.message()),
                     }
                 }
             }
-        }
+        };
+        let _ = events.send(Event::Disconnected { reason });
         // Dropping the input stream and command receiver fences the app and
         // unregisters its endpoints, even when no messages are in flight.
     });

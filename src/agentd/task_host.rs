@@ -530,10 +530,10 @@ impl DeliverySink for AgentDeliverySink {
     fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
         Box::pin(async move {
             if uuid::Uuid::parse_str(&request.id).is_err()
-                || uuid::Uuid::parse_str(&request.session_uid).is_err()
+                || !session::valid_task_host_uid(&request.session_uid)
                 || request.prompt.is_empty()
             {
-                return Err("delivery requires UUID id/session_uid and prompt".into());
+                return Err("delivery requires UUID id, valid pane session_uid and prompt".into());
             }
             let Some(local) = self.0.upgrade() else {
                 return Ok(DeliveryStatus::Held);

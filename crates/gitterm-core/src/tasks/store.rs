@@ -1771,7 +1771,7 @@ fn validate_document(document: &TaskStoreDocument) -> Result<(), String> {
         let recipient = &delivery.recipient;
         if uuid::Uuid::parse_str(&delivery.id).is_err()
             || !delivery_ids.insert(&delivery.id)
-            || uuid::Uuid::parse_str(&recipient.session_uid).is_err()
+            || !crate::session::valid_task_host_uid(&recipient.session_uid)
             || recipient.agent_chat_id.trim().is_empty()
             || recipient.workspace.trim().is_empty()
             || !recipient.cwd.is_absolute()

@@ -1169,6 +1169,39 @@ fn agent_delivery_host(dir: &tempfile::TempDir) -> TaskHost {
 }
 
 #[test]
+fn task_host_gpui_outbox_preserves_caller_through_save_reload_and_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(agent_delivery_host(&dir));
+    let path = dir.path().join("tasks.json");
+    let document = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(AGENT_UID, "gpui-42-7");
+    std::fs::write(&path, document).unwrap();
+    let mut host = reload_delivery_host(&dir);
+    let mut chats = agent_chats(false);
+    chats[0].session_uid = "gpui-42-7".into();
+    let mut recipient = agent_recipient();
+    recipient.session_uid = "gpui-42-7".into();
+    let delivery = host
+        .durable_manual_agent_send(&chats, 7, "a", &[], recipient)
+        .unwrap();
+    drop(host);
+    let mut host = reload_delivery_host(&dir);
+    assert_eq!(
+        host.pending_agent_deliveries(),
+        std::slice::from_ref(&delivery)
+    );
+    assert_eq!(
+        host.complete_agent_delivery(&delivery.id, DeliveryCompletion::Accepted),
+        DeliveryReceipt::Saved
+    );
+    drop(host);
+    let host = reload_delivery_host(&dir);
+    assert!(host.pending_agent_deliveries().is_empty());
+    assert!(is_delivered(&host, "a"));
+}
+
+#[test]
 fn task_host_agent_outbox_crash_replays_exact_uuid_prompt_and_excludes_results() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = agent_delivery_host(&dir);
