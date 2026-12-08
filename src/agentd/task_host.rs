@@ -160,7 +160,6 @@ impl AgentTaskHost {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
             let mut runs = super::task_executor::Runs::default();
-            let mut awake = None;
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
@@ -191,18 +190,6 @@ impl AgentTaskHost {
                     }
                 }
                 let exec = executor.lock().await;
-                let running = runs.is_running()
-                    || exec
-                        .terminals
-                        .ids()
-                        .iter()
-                        .any(|id| exec.terminals.state(id) == Ok(WorkerState::Running));
-                if running && awake.is_none() {
-                    awake = KeepAwake::start();
-                }
-                if !running {
-                    awake = None;
-                }
                 if let Some(owner) = weak.upgrade() {
                     owner.publish(&exec);
                 } else {
@@ -270,6 +257,37 @@ impl AgentTaskHost {
 
     pub fn owns_tasks(&self) -> bool {
         self.lock.lock().unwrap().is_some()
+    }
+
+    /// Read under the same lock as launches and completions, never a stale UI snapshot.
+    pub async fn task_activity(&self) -> u64 {
+        let exec = self.executor.lock().await;
+        if !self.owns_tasks() {
+            return 0;
+        }
+        activity_count(
+            exec.terminals
+                .ids()
+                .iter()
+                .map(|id| exec.terminals.state(id)),
+            exec.active_run_count(),
+            exec.host
+                .store()
+                .iter()
+                .flat_map(|store| store.delegations())
+                .map(|d| &d.status),
+        )
+    }
+
+    pub(super) async fn has_active_work(&self) -> bool {
+        let exec = self.executor.lock().await;
+        exec.active_run_count() > 0
+            || live_workers(
+                exec.terminals
+                    .ids()
+                    .iter()
+                    .map(|id| exec.terminals.state(id)),
+            ) > 0
     }
 
     pub async fn control(
@@ -655,37 +673,59 @@ impl CallerFacts for AgentCallerFacts {
     }
 }
 
-struct KeepAwake(std::process::Child);
-impl KeepAwake {
-    fn start() -> Option<Self> {
-        if cfg!(test) || !cfg!(target_os = "macos") {
-            return None;
-        }
-        match std::process::Command::new("/usr/bin/caffeinate")
-            .args(["-s", "-w", &std::process::id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(child) => Some(Self(child)),
-            Err(error) => {
-                eprintln!("[agent] keep awake on AC power: {error}");
-                None
-            }
-        }
-    }
+fn live_workers(states: impl Iterator<Item = Result<WorkerState, String>>) -> u64 {
+    // Unknown lifecycle is not proof that a worker is safe to interrupt.
+    states
+        .filter(|state| !matches!(state, Ok(WorkerState::Exited { .. })))
+        .count() as u64
 }
-impl Drop for KeepAwake {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+
+fn activity_count<'a>(
+    workers: impl Iterator<Item = Result<WorkerState, String>>,
+    runs: usize,
+    delegations: impl Iterator<Item = &'a gitterm_core::tasks::DelegationStatus>,
+) -> u64 {
+    live_workers(workers)
+        + runs as u64
+        + delegations.filter(|status| !status.is_final()).count() as u64
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn activity_counts_live_fake_workers_runs_and_non_terminal_delegations() {
+        use gitterm_core::tasks::DelegationStatus::*;
+        let states = [
+            Ok(WorkerState::Running),
+            Ok(WorkerState::Exited { code: Some(0) }),
+        ];
+        let delegations = [
+            Requested,
+            Running,
+            Blocked,
+            Interrupted,
+            Completed,
+            Cancelled,
+            Failed {
+                message: "fixture".into(),
+            },
+        ];
+        assert_eq!(activity_count(states.into_iter(), 1, delegations.iter()), 6);
+        assert_eq!(
+            activity_count(std::iter::empty(), 0, [Completed, Cancelled].iter()),
+            0
+        );
+        assert_eq!(
+            activity_count(
+                std::iter::once(Err("unknown lifecycle".into())),
+                0,
+                std::iter::empty()
+            ),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_reaps_owned_workers_before_unlocking() {
         let root = tempfile::tempdir().unwrap();
@@ -715,6 +755,8 @@ mod tests {
                 .await
                 .unwrap()
         };
+        assert_eq!(owner.task_activity().await, 1);
+        assert!(owner.has_active_work().await);
         let identity = owner
             .executor
             .lock()
@@ -724,6 +766,8 @@ mod tests {
             .unwrap()
             .unwrap();
         owner.shutdown().await.unwrap();
+        assert_eq!(owner.task_activity().await, 0);
+        assert!(!owner.has_active_work().await);
         assert!(matches!(
             owner.executor.lock().await.terminals.state(&id).unwrap(),
             WorkerState::Exited { .. }

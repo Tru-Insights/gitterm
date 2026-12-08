@@ -53,6 +53,40 @@ impl LoggedDelivery {
     }
 }
 
+const CLOSE_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_CLOSED_CHATS: usize = 1_000;
+
+// Accept the original untimestamped log once; its unknown ages start at upgrade.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ClosedLog {
+    Timestamped(HashMap<String, u64>),
+    Legacy(HashSet<String>),
+}
+fn prune_closed(closed: &mut HashMap<String, u64>, now: u64) -> bool {
+    let before = closed.len();
+    closed.retain(|_, at| now.saturating_sub(*at) <= CLOSE_RETENTION_SECS);
+    if closed.len() > MAX_CLOSED_CHATS {
+        let mut oldest: Vec<_> = closed.iter().map(|(uid, at)| (uid.clone(), *at)).collect();
+        oldest.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (uid, _) in oldest.into_iter().take(closed.len() - MAX_CLOSED_CHATS) {
+            closed.remove(&uid);
+        }
+    }
+    closed.len() != before
+}
+fn close_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before epoch")
+        .as_secs()
+}
+fn write_closed(path: &Path, closed: &HashMap<String, u64>) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec(closed).map_err(|e| format!("encode requested chat closes: {e}"))?;
+    atomic_write(path, &bytes)
+}
+
 pub struct LocalHost {
     chats: Weak<ClaudeChatRegistry>,
     pub proxy: McpProxy,
@@ -61,6 +95,8 @@ pub struct LocalHost {
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
     delivery_path: PathBuf,
+    closed_path: PathBuf,
+    closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     browser_generation: std::sync::atomic::AtomicU64,
 }
@@ -115,6 +151,41 @@ impl LocalHost {
             Err(e) => return Err(format!("read registry {}: {e}", path.display())),
         };
         let delivery_path = root.join("deliveries.json");
+        let closed_path = root.join("closed-chats.json");
+        let (mut closed, legacy) = match std::fs::read(&closed_path) {
+            Ok(bytes) => match serde_json::from_slice::<ClosedLog>(&bytes)
+                .map_err(|e| format!("read requested chat closes {}: {e}", closed_path.display()))?
+            {
+                ClosedLog::Timestamped(rows) => (rows, false),
+                ClosedLog::Legacy(rows) => (
+                    rows.into_iter().map(|uid| (uid, close_time())).collect(),
+                    true,
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), false),
+            Err(e) => {
+                return Err(format!(
+                    "read requested chat closes {}: {e}",
+                    closed_path.display()
+                ))
+            }
+        };
+        // Finish every durable intent before expiring tombstones or restoring any chat.
+        let before = records.len();
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|r| !closed.contains_key(&r.start.session_uid))
+            .collect();
+        // Commit recovery before pruning: even an expired intent must not resurrect a chat.
+        if records.len() != before {
+            let bytes = serde_json::to_vec_pretty(&records)
+                .map_err(|e| format!("encode chat registry recovery: {e}"))?;
+            atomic_write(&path, &bytes)?;
+        }
+        let pruned = prune_closed(&mut closed, close_time());
+        if legacy || pruned {
+            write_closed(&closed_path, &closed)?;
+        }
         let deliveries: Vec<LoggedDelivery> = match std::fs::read(&delivery_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|_| "invalid persisted delivery log".to_owned())?,
@@ -153,6 +224,8 @@ impl LocalHost {
             records: Mutex::default(),
             path,
             delivery_path,
+            closed_path,
+            closed: Mutex::new(closed),
             task_events: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
         });
@@ -182,6 +255,25 @@ impl LocalHost {
 
     pub(super) fn owns_tasks(&self) -> bool {
         self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    /// A close becomes visible after registry removal commits; startup finishes
+    /// durable intents before restoring the registry.
+    pub fn closed_session_uids(&self) -> Vec<String> {
+        let records = self.records.lock().expect("registry poisoned");
+        let mut closed = self.closed.lock().expect("requested closes poisoned");
+        let mut next = closed.clone();
+        if prune_closed(&mut next, close_time()) {
+            match write_closed(&self.closed_path, &next) {
+                Ok(()) => *closed = next,
+                Err(error) => eprintln!("[agent] prune requested chat closes: {error}"),
+            }
+        }
+        closed
+            .keys()
+            .filter(|uid| !records.values().any(|r| &r.start.session_uid == *uid))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn browser_terminal_caller(&self, uid: &str) -> bool {
@@ -587,6 +679,11 @@ impl LocalHost {
         Ok(LinkGuard(self.clone()))
     }
     pub fn snapshot(&self) {
+        for session_uid in self.closed_session_uids() {
+            self.emit(task_host_event::Message::ChatClosed(
+                super::protocol::v6::ChatClosed { session_uid },
+            ));
+        }
         let ids: Vec<_> = self
             .records
             .lock()
@@ -1037,6 +1134,46 @@ impl ChatEventWatcher for LocalHost {
         if tools && matches!(event, HarnessEvent::ProcessExited { .. }) {
             self.unregistered(uid);
         }
+    }
+    fn closing(&self, chat_id: &str) -> Result<(), String> {
+        let mut rows = self.records.lock().expect("registry poisoned");
+        let Some(record) = rows.get(chat_id) else {
+            return Ok(());
+        };
+        let mut closed = self.closed.lock().expect("requested closes poisoned");
+        let now = close_time();
+        let mut next = closed.clone();
+        let pruned = prune_closed(&mut next, now);
+        let inserted = !next.contains_key(&record.start.session_uid);
+        if inserted {
+            if next.len() == MAX_CLOSED_CHATS {
+                let oldest = next
+                    .iter()
+                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                    .map(|(uid, _)| uid.clone())
+                    .expect("full close log");
+                next.remove(&oldest);
+            }
+            next.insert(record.start.session_uid.clone(), now);
+        }
+        if inserted || pruned {
+            write_closed(&self.closed_path, &next)?;
+            *closed = next;
+        }
+        drop(closed);
+        let record = rows.remove(chat_id).expect("record checked above");
+        if let Err(error) = self.write_records(&rows) {
+            rows.insert(chat_id.into(), record);
+            return Err(error);
+        }
+        drop(rows);
+        self.emit(task_host_event::Message::ChatClosed(
+            super::protocol::v6::ChatClosed {
+                session_uid: record.start.session_uid.clone(),
+            },
+        ));
+        self.unregistered(record.start.session_uid);
+        Ok(())
     }
     fn stopping(&self, chat_id: &str) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
@@ -1941,7 +2078,149 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_reloads_lazily_preserves_tools_is_not_reaped_and_stop_removes() {
+    async fn pending_close_is_recovered_before_restore_and_replayed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut start = start(root.path());
+        start.resume = Some("fixture-conversation".into());
+        let uid = start.session_uid.clone();
+        std::fs::write(
+            root.path().join("chats.json"),
+            serde_json::to_vec(&vec![Record {
+                chat_id: "fixture-chat".into(),
+                start,
+                confirmed: true,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        // Crash after the original close-intent write, before registry removal.
+        std::fs::write(
+            root.path().join("closed-chats.json"),
+            serde_json::to_vec(&vec![&uid]).unwrap(),
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        assert!(chats.list().is_empty());
+        assert!(state.lock().unwrap().configs.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("chats.json")).unwrap(),
+            "[]"
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event.unwrap().message, Some(task_host_event::Message::ChatClosed(c)) if c.session_uid == uid
+        )));
+    }
+
+    #[tokio::test]
+    async fn ordinary_shutdown_has_no_close_intent_or_close_event_on_reconnect() {
+        // Both Stop chat and workspace Stop use this same ordinary Shutdown.
+        for _ in ["stop_chat", "workspace_stop", "provider_cleanup"] {
+            let root = tempfile::tempdir().unwrap();
+            let state = Arc::new(Mutex::new(Spawned::default()));
+            let chats = registry(&state);
+            let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+            chats.add_watcher(host.clone());
+            let attached = host.start(start(root.path()), None).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let guard = host.register(hello(), tx).unwrap();
+            attached.chat.send(HarnessCommand::Shutdown).unwrap();
+            assert_eq!(
+                state.lock().unwrap().commands,
+                vec![HarnessCommand::Shutdown]
+            );
+            assert!(host.closed_session_uids().is_empty());
+            assert!(!root.path().join("closed-chats.json").exists());
+            assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(
+                e.unwrap().message,
+                Some(task_host_event::Message::ChatClosed(_))
+            )));
+            drop(guard);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let _guard = host.register(hello(), tx).unwrap();
+            host.snapshot();
+            assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(
+                e.unwrap().message,
+                Some(task_host_event::Message::ChatClosed(_))
+            )));
+            assert!(
+                host.records.lock().unwrap().is_empty(),
+                "retain pre-close-patch stop semantics"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_log_expires_caps_oldest_and_does_not_rewrite_on_snapshot_or_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let now = close_time();
+        let mut closed: HashMap<_, _> = (0..MAX_CLOSED_CHATS + 2)
+            .map(|n| (format!("old-{n:04}"), now - 2_000 + n as u64))
+            .collect();
+        closed.insert("expired".into(), now - CLOSE_RETENTION_SECS - 1);
+        write_closed(&root.path().join("closed-chats.json"), &closed).unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let closed = host.closed.lock().unwrap().clone();
+        assert_eq!(closed.len(), MAX_CLOSED_CHATS);
+        for uid in ["expired", "old-0000", "old-0001"] {
+            assert!(!closed.contains_key(uid));
+        }
+        let attached = host.start(start(root.path()), None).unwrap();
+        let registry_path = root.path().join("chats.json");
+        std::fs::remove_file(&registry_path).unwrap();
+        std::fs::create_dir(&registry_path).unwrap();
+        assert!(host.closing(&attached.opened.chat_id).is_err());
+        let path = root.path().join("closed-chats.json");
+        let saved: HashMap<String, u64> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.len(), MAX_CLOSED_CHATS);
+        assert!(saved.contains_key(&start(root.path()).session_uid));
+        assert!(!saved.contains_key("old-0002"));
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::remove_dir(&registry_path).unwrap();
+        host.closing(&attached.opened.chat_id).unwrap();
+        host.snapshot();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_close_write_failure_keeps_registry_and_emits_no_close() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let attached = host.start(start(root.path()), None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        while rx.try_recv().is_ok() {}
+        std::fs::create_dir(root.path().join("closed-chats.json")).unwrap();
+        assert!(attached.chat.send(HarnessCommand::CloseTab).is_err());
+        assert!(host.closed_session_uids().is_empty());
+        assert!(host
+            .records
+            .lock()
+            .unwrap()
+            .contains_key(&attached.opened.chat_id));
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event.unwrap().message,
+                Some(task_host_event::Message::ChatClosed(_))
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_reloads_lazily_preserves_tools_is_not_reaped_and_close_removes() {
         let root = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(Spawned::default()));
         let chats = registry(&state);
@@ -1985,14 +2264,31 @@ mod tests {
             ["mcp__gitterm_tasks__task_get"]
         );
         assert_ne!(host.proxy.token, restarted_host.proxy.token);
-        attached.chat.send(HarnessCommand::Shutdown).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = restarted_host.register(hello(), tx).unwrap();
+        restarted_host.snapshot();
+        assert!(restarted_host.closed_session_uids().is_empty());
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event.unwrap().message,
+                Some(task_host_event::Message::ChatClosed(_))
+            )),
+            "agent restart must not report a requested close"
+        );
+        attached.chat.send(HarnessCommand::CloseTab).unwrap();
+        let closed = restarted_host.closed_session_uids();
+        assert_eq!(closed, vec![start(root.path()).session_uid]);
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event.unwrap().message, Some(task_host_event::Message::ChatClosed(c)) if c.session_uid == closed[0]
+        )));
         assert_eq!(
             std::fs::read_to_string(root.path().join("chats.json")).unwrap(),
             "[]"
         );
         let third = registry(&Arc::new(Mutex::new(Spawned::default())));
-        LocalHost::new(&third, root.path(), "fixture".into()).unwrap();
+        let third_host = LocalHost::new(&third, root.path(), "fixture".into()).unwrap();
         assert!(third.list().is_empty());
+        assert_eq!(third_host.closed_session_uids(), closed);
     }
 
     #[tokio::test]

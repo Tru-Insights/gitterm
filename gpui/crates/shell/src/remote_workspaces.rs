@@ -33,14 +33,121 @@ fn worker_key(remote: &RemoteAgentConfig, workspace: &str) -> WorkerKey {
 }
 
 #[derive(Default)]
+struct ClosedChats(Vec<(Option<WorkerKey>, String)>);
+impl gpui::Global for ClosedChats {}
+
+fn remove_closed_tabs(workspace: &mut WorkspaceConfig, closed: &[String]) {
+    let active = workspace.active_tab;
+    let mut before = 0;
+    let mut index = 0;
+    workspace.tabs.retain(|tab| {
+        let remove = tab
+            .session_uid
+            .as_ref()
+            .is_some_and(|uid| closed.contains(uid));
+        if remove && active.is_some_and(|active| index < active) {
+            before += 1;
+        }
+        index += 1;
+        !remove
+    });
+    for uid in closed {
+        clear_suppression(workspace, uid);
+    }
+    workspace.active_tab = active.and_then(|active| {
+        (!workspace.tabs.is_empty())
+            .then(|| active.saturating_sub(before).min(workspace.tabs.len() - 1))
+    });
+}
+
+/// Only the agent's explicit requested-close event enters here. Unregister and
+/// link loss retain saved tabs, including lazily resumable chats after restart.
+pub(crate) fn closed_on_host(uid: String, cx: &mut Context<crate::task_host::TaskHostOwner>) {
+    let Some(store) = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone()) else {
+        return;
+    };
+    let Some(owner) = cx
+        .try_global::<crate::work_sidebar::IcedWorkSource>()
+        .map(|s| s.owner.clone())
+    else {
+        return;
+    };
+    let closed = uid.clone();
+    let receipt = store.transact_workspaces(move |file| {
+        let mut changed = vec![];
+        for (i, w) in file.workspaces.iter_mut().enumerate() {
+            if remote_id(w).is_none()
+                && w.tabs.iter().any(|t| {
+                    crate::local_agent::is_agent_tab(t) && t.session_uid.as_ref() == Some(&closed)
+                })
+            {
+                remove_closed_tabs(w, std::slice::from_ref(&closed));
+                changed.push(i);
+            }
+        }
+        Ok(changed
+            .into_iter()
+            .map(|i| saved(file, i))
+            .collect::<Vec<_>>())
+    });
+    cx.spawn(async move |_, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { receipt.wait() })
+            .await;
+        _ = owner.update(cx, |owner, cx| match result {
+            Ok(updates) => {
+                for update in updates {
+                    owner.publish_workspace(update, false, cx);
+                }
+                if cx.try_global::<ClosedChats>().is_none() {
+                    cx.set_global(ClosedChats::default());
+                }
+                cx.global_mut::<ClosedChats>().0.push((None, uid));
+            }
+            Err(error) => {
+                owner.error = Some(format!("Close agent chat tab: {error}"));
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+#[derive(Default)]
 pub(crate) struct State {
     pub catalogs: HashMap<String, Result<Vec<AgentWorkspace>, String>>,
     pending: HashSet<String>,
     workers: HashMap<WorkerKey, Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
+    busy_chats: HashSet<WorkerKey>,
     worker_errors: HashSet<WorkerKey>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl State {
+    pub(crate) fn chat_is_working(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspace: &str,
+        uid: &str,
+    ) -> bool {
+        if self.busy_chats.contains(&worker_key(remote, uid)) {
+            return true;
+        }
+        let key = worker_key(remote, workspace);
+        if self.worker_errors.contains(&key) || !self.workers.contains_key(&key) {
+            return true;
+        }
+        self.workers.get(&key).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.parent_session_uid == uid
+                    && !matches!(
+                        row.delegation_status.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    )
+            })
+        })
+    }
+
     pub(crate) fn invalidate(&self) {
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -113,6 +220,7 @@ fn key(chat: &RunningClaudeChat) -> &str {
         &chat.session_uid
     }
 }
+#[cfg(test)]
 pub(crate) fn suppress(workspace: &mut WorkspaceConfig, tab: &WorkspaceTabConfig) {
     if !detaches(workspace) || tab.tab_kind.as_deref() != Some("agent") {
         return;
@@ -130,6 +238,16 @@ pub(crate) fn suppress(workspace: &mut WorkspaceConfig, tab: &WorkspaceTabConfig
         suppress_uid(workspace, id);
     }
 }
+pub(crate) fn clear_suppression(workspace: &mut WorkspaceConfig, uid: &str) {
+    if let Some(list) = workspace
+        .extra
+        .get_mut(SUPPRESSED)
+        .and_then(|v| v.as_array_mut())
+    {
+        list.retain(|v| v.as_str() != Some(uid));
+    }
+}
+#[cfg(test)]
 pub(crate) fn suppress_uid(workspace: &mut WorkspaceConfig, id: &str) {
     let list = workspace
         .extra
@@ -493,7 +611,15 @@ impl Shell {
                     _ => (HashMap::new(), HashSet::new()),
                 };
                 let catalog = client.list_workspaces(&request)?;
-                let chats = client.overview_running_chats(&request)?;
+                let (chats, closed) = client.chat_snapshot(&request)?;
+                let closed_copy = closed.clone();
+                let busy = chats
+                    .iter()
+                    .filter(|c| {
+                        c.state != gitterm_core::remote::client::RunningClaudeChatState::Idle
+                    })
+                    .map(|c| key(c).to_owned())
+                    .collect::<Vec<_>>();
                 let workers = mirrored
                     .into_iter()
                     .map(|name| {
@@ -521,6 +647,7 @@ impl Shell {
                                 if remote_id(w) != Some(&id) || !detaches(w) {
                                     continue;
                                 }
+                                remove_closed_tabs(w, &closed_copy);
                                 let clearable = known
                                     .get(name(w).unwrap_or(&w.name))
                                     .cloned()
@@ -563,7 +690,7 @@ impl Shell {
                 } else {
                     vec![]
                 };
-                Ok::<_, String>((catalog, updates, workers))
+                Ok::<_, String>((catalog, updates, workers, closed, busy))
             });
             cx.spawn_in(window, async move |shell, cx| {
                 let result = job.await;
@@ -585,7 +712,12 @@ impl Shell {
                         }
                         let error_prefix = format!("Host workspaces {}: ", remote.name);
                         match result {
-                            Ok((catalog, updates, workers)) => {
+                            Ok((catalog, updates, workers, closed, busy)) => {
+                                s.remote.mirrors.busy_chats.retain(|key| key.0 != remote.id);
+                                s.remote
+                                    .mirrors
+                                    .busy_chats
+                                    .extend(busy.into_iter().map(|uid| worker_key(&remote, &uid)));
                                 for (name, result) in workers {
                                     let key = worker_key(&remote, &name);
                                     match result {
@@ -617,6 +749,14 @@ impl Shell {
                                 if s.owner.read(cx).workspace_save_pending {
                                     return;
                                 }
+                                if cx.try_global::<ClosedChats>().is_none() {
+                                    cx.set_global(ClosedChats::default());
+                                }
+                                cx.global_mut::<ClosedChats>().0.extend(
+                                    closed
+                                        .into_iter()
+                                        .map(|uid| (Some(worker_key(&remote, "")), uid)),
+                                );
                                 for update in updates {
                                     let unchanged = s
                                         .owner
@@ -1066,6 +1206,44 @@ impl Shell {
         if !self.live_chat_enabled(cx) || self.owner.read(cx).workspace_save_pending {
             return;
         }
+        let closed = cx
+            .try_global::<ClosedChats>()
+            .map(|c| c.0.clone())
+            .unwrap_or_default();
+        if !closed.is_empty() {
+            cx.global_mut::<ClosedChats>().0.clear();
+            let mut targets = vec![];
+            for state in &self.workspaces {
+                let remote = match self
+                    .owner
+                    .read(cx)
+                    .iced_workspace(state.workspace.id)
+                    .and_then(remote_id)
+                {
+                    Some(id) => {
+                        let Some(remote) = self.remote.remotes.iter().find(|r| r.id == id) else {
+                            continue;
+                        };
+                        Some(worker_key(remote, ""))
+                    }
+                    None => None,
+                };
+                for pane in state.panes.values() {
+                    if let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content {
+                        let target = chat.read(cx).target();
+                        if closed
+                            .iter()
+                            .any(|(machine, uid)| machine == &remote && uid == &target.session_uid)
+                        {
+                            targets.push(target);
+                        }
+                    }
+                }
+            }
+            for target in targets {
+                self.remove_closed_chat(&target, window, cx);
+            }
+        }
         let ids: Vec<_> = self
             .workspaces
             .iter()
@@ -1229,6 +1407,88 @@ mod tests {
         reconcile(w, chats, &active, &clearable, None);
     }
     #[test]
+    fn close_warning_matches_parent_machine_and_nonterminal_workers() {
+        use gitterm_core::remote::protocol::v6::WorkerSummary;
+        let remote = remote();
+        let mut state = State::default();
+        for status in [
+            "requested",
+            "running",
+            "blocked",
+            "interrupted",
+            "completed",
+            "failed",
+            "cancelled",
+        ] {
+            state.workers.insert(
+                worker_key(&remote, "Garden"),
+                vec![WorkerSummary {
+                    parent_session_uid: "parent".into(),
+                    delegation_status: status.into(),
+                    ..Default::default()
+                }],
+            );
+            assert_eq!(
+                state.chat_is_working(&remote, "Garden", "parent"),
+                !matches!(status, "completed" | "failed" | "cancelled")
+            );
+            assert!(!state.chat_is_working(&remote, "Garden", "another-parent"));
+            assert!(state.chat_is_working(&remote, "Other", "parent"));
+            let mut different = remote.clone();
+            different.endpoint = "http://different.invalid:1".into();
+            assert!(state.chat_is_working(&different, "Garden", "parent"));
+        }
+    }
+
+    #[test]
+    fn failed_or_unknown_worker_poll_keeps_close_warning() {
+        use gitterm_core::remote::protocol::v6::WorkerSummary;
+        let remote = remote();
+        let mut state = State::default();
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        let key = worker_key(&remote, "Garden");
+        state.workers.insert(
+            key.clone(),
+            vec![WorkerSummary {
+                parent_session_uid: "parent".into(),
+                delegation_status: "running".into(),
+                ..Default::default()
+            }],
+        );
+        state.worker_errors.insert(key.clone());
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        assert_eq!(state.workers[&key][0].delegation_status, "running");
+        state.workers.insert(key.clone(), vec![]);
+        assert!(state.chat_is_working(&remote, "Garden", "parent"));
+        state.worker_errors.remove(&key);
+        assert!(!state.chat_is_working(&remote, "Garden", "parent"));
+    }
+
+    #[test]
+    fn ordinary_stop_snapshot_keeps_tabs_on_host_and_peer() {
+        for _ in ["stop_chat", "workspace_stop"] {
+            let mut host: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+                "name":"Garden", "abbrev":"G", "color":"blue", "dir":"/fixture/project",
+                "tabs":[{"dir":"/fixture/project", "tab_kind":"agent", "agent_local":true,
+                    "session_uid":chat().session_uid, "chat_session_id":chat().claude_session_id}]
+            }))
+            .unwrap();
+            let mut peer = host.clone();
+            peer.extra.insert(MIRROR.into(), "Garden".into());
+            // Ordinary Shutdown returns no closed UIDs. Missing running chats mark
+            // peer tabs ended, while only explicit close tombstones remove tabs.
+            remove_closed_tabs(&mut host, &[]);
+            remove_closed_tabs(&mut peer, &[]);
+            poll(&mut peer, &[]);
+            assert_eq!(host.tabs.len(), 1);
+            assert_eq!(peer.tabs.len(), 1);
+            remove_closed_tabs(&mut host, &[chat().session_uid.clone()]);
+            remove_closed_tabs(&mut peer, &[chat().session_uid]);
+            assert!(host.tabs.is_empty() && peer.tabs.is_empty());
+        }
+    }
+
+    #[test]
     fn explicit_mirror_and_tab_suppression_survive_restart_and_find_reopen() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("workspaces.json");
@@ -1359,6 +1619,8 @@ mod tests {
     struct Fake {
         catalog: Option<Vec<AgentWorkspace>>,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
+        closed: std::sync::Mutex<Vec<String>>,
+        history_index: Vec<gitterm_core::chats::ChatIndexEntry>,
         stops: std::sync::Mutex<
             Vec<tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessCommand>>,
         >,
@@ -1367,6 +1629,14 @@ mod tests {
         >,
     }
     impl crate::remote_client::RemoteClient for Fake {
+        fn list_worker_summaries(
+            &self,
+            _: &RemoteAgentConfig,
+            _: String,
+        ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
+            Ok(vec![])
+        }
+
         fn handshake(
             &self,
             _: &RemoteAgentConfig,
@@ -1415,6 +1685,15 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| vec![chat()]))
         }
+        fn chat_snapshot(
+            &self,
+            remote: &RemoteAgentConfig,
+        ) -> Result<(Vec<RunningClaudeChat>, Vec<String>), String> {
+            Ok((
+                self.overview_running_chats(remote)?,
+                self.closed.lock().unwrap().clone(),
+            ))
+        }
         fn running_chats(
             &self,
             _: &RemoteAgentConfig,
@@ -1452,7 +1731,7 @@ mod tests {
             ),
             String,
         > {
-            self.chat_runtime(r, c, a)
+            self.chat_runtime(r, c, a.or_else(|| Some("resumed-handle".into())))
         }
         fn chat_runtime(
             &self,
@@ -1487,7 +1766,7 @@ mod tests {
             &self,
             _: &RemoteAgentConfig,
         ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-            Ok(vec![])
+            Ok(self.history_index.clone())
         }
         fn list_sessions(
             &self,
@@ -2009,7 +2288,29 @@ mod tests {
         });
         let state = root.path().join("iced");
         let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
-        let fake = std::sync::Arc::new(Fake::default());
+        let entry = gitterm_core::chats::ChatIndexEntry {
+            id: chat().claude_session_id,
+            backend: gitterm_core::chats::ChatBackend::Claude,
+            path: "/host/chat.jsonl".into(),
+            cwd: "/host/repo".into(),
+            repo_root: None,
+            is_worktree: false,
+            branch: None,
+            title: "Garden".into(),
+            latest: None,
+            mtime: std::time::SystemTime::UNIX_EPOCH,
+            size: 0,
+            dead_cwd: false,
+            facts: None,
+            root_id: None,
+        };
+        let mut catalog_workspace = host();
+        catalog_workspace.dir = "/host".into();
+        let fake = std::sync::Arc::new(Fake {
+            catalog: Some(vec![catalog_workspace]),
+            history_index: vec![entry],
+            ..Default::default()
+        });
         assert!(
             shell
                 .read_with(cx, |s, cx| s.mirror_root(WorkspaceId(1), cx))
@@ -2075,10 +2376,74 @@ mod tests {
                 })
                 .unwrap()
         });
+        // Mirror state alone must warn, even before a live turn was replayed.
+        let mut busy = chat();
+        busy.state = gitterm_core::remote::client::RunningClaudeChatState::TurnRunning;
+        *fake.observations.lock().unwrap() = Some(vec![busy]);
+        shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+        });
         shell.update_in(cx, |s, w, cx| s.close_target(&target, w, cx));
+        assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(
+            fake.stops
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .all(|rx| rx.try_recv().is_err())
+        );
+        *fake.observations.lock().unwrap() = Some(vec![chat()]);
+        shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+        });
+        shell.update_in(cx, |s, w, cx| {
+            s.remote.mirrors.workers.insert(
+                worker_key(&remote(), "Garden"),
+                vec![gitterm_core::remote::protocol::v6::WorkerSummary {
+                    parent_session_uid: target.session_uid.clone(),
+                    delegation_status: "running".into(),
+                    ..Default::default()
+                }],
+            );
+            s.close_target(&target, w, cx);
+        });
+        assert!(cx.has_pending_prompt(), "idle mirror with a worker warns");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        shell.update_in(cx, |s, w, cx| {
+            s.remote
+                .mirrors
+                .worker_errors
+                .remove(&worker_key(&remote(), "Garden"));
+            s.remote
+                .mirrors
+                .workers
+                .insert(worker_key(&remote(), "Garden"), vec![]);
+            s.close_target(&target, w, cx);
+        });
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
         });
+        let mut shutdowns = 0;
+        settle(cx, |_| {
+            for rx in fake.stops.lock().unwrap().iter_mut() {
+                while let Ok(command) = rx.try_recv() {
+                    assert!(matches!(
+                        command,
+                        gitterm_core::chat::types::HarnessCommand::CloseTab
+                    ));
+                    shutdowns += 1;
+                }
+            }
+            shutdowns > 0
+        });
+        assert_eq!(shutdowns, 1);
+        *fake.observations.lock().unwrap() = Some(vec![]);
+        *fake.closed.lock().unwrap() = vec![target.session_uid.clone()];
         shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
@@ -2091,27 +2456,12 @@ mod tests {
             .find(|w| name(w) == Some("Garden"))
             .unwrap();
         assert!(w.tabs.is_empty());
-        assert!(!suppression_ids(w).is_empty());
-        assert!(fake.stops.lock().unwrap().iter_mut().all(|rx| !matches!(
-            rx.try_recv(),
-            Ok(gitterm_core::chat::types::HarnessCommand::Shutdown)
-        )));
-        let entry = gitterm_core::chats::ChatIndexEntry {
-            id: chat().claude_session_id,
-            backend: gitterm_core::chats::ChatBackend::Claude,
-            path: "/host/chat.jsonl".into(),
-            cwd: "/host/repo".into(),
-            repo_root: None,
-            is_worktree: false,
-            branch: None,
-            title: "Garden".into(),
-            latest: None,
-            mtime: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-            dead_cwd: false,
-            facts: None,
-            root_id: None,
-        };
+        assert!(suppression_ids(w).is_empty());
+        let entry = crate::remote_client::RemoteClient::list_chats(fake.as_ref(), &remote())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == chat().claude_session_id)
+            .expect("closed conversation remains in Find's history index");
         shell.update_in(cx, |s, w, cx| s.open_find_remote_chat("mini", entry, w, cx));
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
@@ -2126,7 +2476,18 @@ mod tests {
         assert_eq!(w.tabs.len(), 1);
         assert!(suppression_ids(w).is_empty());
 
-        // F1: closing a new pane before its first saved observation still suppresses it.
+        assert_ne!(
+            w.tabs[0].session_uid.as_deref(),
+            Some(target.session_uid.as_str())
+        );
+
+        // Subsequent polls observe the resumed chat's fresh caller identity.
+        let mut resumed = chat();
+        resumed.session_uid = w.tabs[0].session_uid.clone().unwrap();
+        resumed.chat_id = "resumed-handle".into();
+        let chat = move || resumed.clone();
+
+        // Closing before the first saved observation also leaves no suppression.
         let unsaved = shell.update_in(cx, |s, w, cx| {
             s.new_claude_chat(None, w, cx);
             let sid = s.workspace(mirror).active_session.unwrap();
@@ -2149,7 +2510,7 @@ mod tests {
                     .find(|w| name(w) == Some("Garden"))
                     .unwrap()
             )
-            .contains(&unsaved.session_uid)
+            .is_empty()
         );
 
         // F2: a committed poll discarded while another save is pending is republished.
@@ -2162,18 +2523,19 @@ mod tests {
         second.claude_session_id = "second-claude".into();
         *fake.observations.lock().unwrap() = Some(vec![chat(), second]);
         // Reproduce a completed disk save whose publication was deferred.
+        let observed = chat();
         store
-            .transact_workspaces(|file| {
+            .transact_workspaces(move |file| {
                 let i = file
                     .workspaces
                     .iter()
                     .position(|w| name(w) == Some("Garden"))
                     .unwrap();
-                let mut second = chat();
+                let mut second = observed.clone();
                 second.session_uid = "10000000-0000-4000-8000-000000000002".into();
                 second.chat_id = "second-handle".into();
                 second.claude_session_id = "second-claude".into();
-                poll(&mut file.workspaces[i], &[chat(), second]);
+                poll(&mut file.workspaces[i], &[observed, second]);
                 Ok(())
             })
             .wait()

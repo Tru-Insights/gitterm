@@ -6,7 +6,6 @@ use gitterm_core::remote::config::RemoteAgentConfig;
 pub(crate) struct Binding {
     pub agent_local: bool,
     pub tools_workspace: Option<String>,
-    pub detach_on_close: bool,
     pub agent: RemoteAgentConfig,
     pub client: Arc<dyn crate::remote_client::RemoteClient>,
     pub running_chats: crate::remote_client::RunningChats,
@@ -15,15 +14,32 @@ pub(crate) struct Binding {
 /// The application's shutdown queue owns this lookup, stop, and completion.
 pub(super) struct PendingStop {
     remote: Binding,
+    session_uid: String,
+    close_tab: bool,
     config: gitterm_core::harness::claude::ClaudeSessionConfig,
     chat_id: Option<String>,
+    local: Option<crate::local_agent::Start>,
     _claim: Option<Arc<provider::ConversationClaim>>,
 }
 impl PendingStop {
     pub(super) fn run(self, executor: &tokio::runtime::Runtime) -> Result<()> {
         let id = if let Some(id) = self.chat_id {
             id
+        } else if self.close_tab {
+            let Some(chat) = self
+                .remote
+                .client
+                .overview_running_chats(&self.remote.agent)
+                .map_err(anyhow::Error::msg)
+                .context("List original remote chat for close")?
+                .into_iter()
+                .find(|chat| chat.session_uid == self.session_uid)
+            else {
+                return Ok(());
+            };
+            chat.chat_id
         } else {
+            // Ordinary Stop keeps its existing resume lookup semantics.
             let id = self
                 .config
                 .resume
@@ -34,19 +50,29 @@ impl PendingStop {
                 .running_chats
                 .lookup(self.remote.client.as_ref(), &self.remote.agent, id)
                 .map_err(anyhow::Error::msg)
-                .context("List running remote chat for close")?
+                .context("List running remote chat for stop")?
             else {
                 return Ok(());
             };
             id
         };
-        let (mut session, events) = self
-            .remote
-            .client
-            .chat_runtime(&self.remote.agent, self.config, Some(id))
+        let attached = if let Some(start) = self.local {
+            self.remote
+                .client
+                .local_chat_runtime(&self.remote.agent, self.config, start, Some(id))
+        } else {
+            self.remote
+                .client
+                .chat_runtime(&self.remote.agent, self.config, Some(id))
+        };
+        let (mut session, events) = attached
             .map_err(anyhow::Error::msg)
             .context("Attach remote chat for close")?;
-        let sent = session.send(gitterm_core::chat::types::HarnessCommand::Shutdown);
+        let sent = session.send(if self.close_tab {
+            gitterm_core::chat::types::HarnessCommand::CloseTab
+        } else {
+            gitterm_core::chat::types::HarnessCommand::Shutdown
+        });
         session.request_shutdown();
         let completed = executor.block_on(session.completed());
         drop(events);
@@ -78,10 +104,26 @@ impl ChatPane {
             false,
         );
         config.resume = self.saved.session_id.clone();
+        let local = if remote.agent_local || remote.tools_workspace.is_some() {
+            Some(crate::local_agent::Start::new(
+                remote
+                    .tools_workspace
+                    .clone()
+                    .or_else(|| self.live_tab.as_ref().map(|t| t.workspace_name.clone()))
+                    .context("Missing agent workspace for close")?,
+                self.target().session_uid,
+                &config,
+            ))
+        } else {
+            None
+        };
         self.shutdown
             .sender
             .send(ShutdownCommand::StopRemote(Box::new(PendingStop {
                 chat_id: self.agent_chat_id(),
+                session_uid: self.target().session_uid,
+                close_tab: self.host_delivery_closing,
+                local,
                 remote,
                 config,
                 _claim: self.live_claim.clone(),
