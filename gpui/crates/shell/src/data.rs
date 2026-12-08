@@ -64,22 +64,7 @@ impl RosterFacts {
         // Resolve path aliases on the existing background read, never during
         // rendering/navigation. Membership shares this roster snapshot's life.
         let mut paths = CanonicalPathMemo::default();
-        let workspace_tasks = catalog
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, workspace)| {
-                (
-                    index as u64 + 1,
-                    store
-                        .tasks()
-                        .iter()
-                        .filter(|task| task_in_workspace(task, workspace, &mut paths))
-                        .map(|task| task.task_id.clone())
-                        .collect(),
-                )
-            })
-            .collect();
+        let workspace_tasks = workspace_task_ids(&catalog.workspaces, store.tasks(), &mut paths);
         Ok(Self {
             tasks: store.tasks().to_vec(),
             workspace_tasks,
@@ -97,6 +82,28 @@ impl RosterFacts {
         })
     }
 }
+
+fn workspace_task_ids(
+    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+    tasks: &[gitterm_core::tasks::TaskRecord],
+    paths: &mut CanonicalPathMemo,
+) -> std::collections::HashMap<u64, std::collections::HashSet<String>> {
+    workspaces
+        .iter()
+        .enumerate()
+        .map(|(index, workspace)| {
+            (
+                index as u64 + 1,
+                tasks
+                    .iter()
+                    .filter(|task| task_in_workspace(task, workspace, paths))
+                    .map(|task| task.task_id.clone())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// Where the panes read tasks and delegations (H5b B8b): the preview task
 /// host's store when the host runs, else Iced's `tasks.json`, read-only.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -655,14 +662,8 @@ mod canonical_path_tests {
         .unwrap()
     }
 
-    fn old_equal(a: &Path, b: &Path) -> bool {
-        a == b
-            || a.canonicalize().unwrap_or_else(|_| a.to_owned())
-                == b.canonicalize().unwrap_or_else(|_| b.to_owned())
-    }
-
     #[test]
-    fn roster_path_memo_canonicalizes_each_distinct_path_once_for_large_fixture() {
+    fn roster_membership_shares_one_memo_across_workspaces() {
         let temp = tempfile::tempdir().unwrap();
         let task_paths: Vec<_> = (0..600)
             .map(|i| temp.path().join(format!("task-{i}")))
@@ -681,22 +682,17 @@ mod canonical_path_tests {
             .collect();
 
         let mut memo = CanonicalPathMemo::default();
-        for workspace in &workspaces {
-            for task in &tasks {
-                let _ = task_in_workspace(task, workspace, &mut memo);
-            }
-        }
-
+        let _ = workspace_task_ids(&workspaces, &tasks, &mut memo);
         let distinct_paths: std::collections::HashSet<_> =
             task_paths.iter().chain(&workspace_paths).cloned().collect();
         assert_eq!(memo.calls, memo.paths.len());
-        assert!(memo.calls <= distinct_paths.len());
+        assert_eq!(memo.calls, distinct_paths.len());
         assert_eq!(memo.calls, 670);
     }
 
     #[cfg(unix)]
     #[test]
-    fn roster_path_memo_matches_old_pair_logic_for_symlinks_and_missing_paths() {
+    fn task_in_workspace_uses_memo_for_symlinks_and_missing_paths() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
@@ -704,22 +700,28 @@ mod canonical_path_tests {
         let alias = temp.path().join("alias");
         std::fs::create_dir(&target).unwrap();
         symlink(&target, &alias).unwrap();
-        let missing = temp.path().join("missing");
-        let pairs = [
-            (target.clone(), alias.clone()),
-            (missing.clone(), missing.clone()),
-            (missing.clone(), temp.path().join("other-missing")),
-            (alias.clone(), temp.path().join("other")),
-        ];
+
         let mut memo = CanonicalPathMemo::default();
-        for (a, b) in pairs {
-            assert_eq!(
-                a == b || memo.canonicalized(&a) == memo.canonicalized(&b),
-                old_equal(&a, &b)
-            );
-        }
-        assert!(memo.paths.contains_key(&missing));
-        assert_eq!(memo.paths[&missing], missing);
+        assert!(task_in_workspace(
+            &task_at(&alias.display().to_string(), &alias),
+            &workspace_at(&target),
+            &mut memo,
+        ));
+
+        let missing = temp.path().join("missing");
+        let other_missing = temp.path().join("other-missing");
+        assert!(!task_in_workspace(
+            &task_at(&missing.display().to_string(), &missing),
+            &workspace_at(&other_missing),
+            &mut memo,
+        ));
+        let calls_before_identical_missing = memo.calls;
+        assert!(task_in_workspace(
+            &task_at(&missing.display().to_string(), &missing),
+            &workspace_at(&missing),
+            &mut memo,
+        ));
+        assert_eq!(memo.calls, calls_before_identical_missing);
     }
 }
 
@@ -954,10 +956,6 @@ impl IcedWorkData {
         };
         let store = task_source.load()?;
         let mut paths = CanonicalPathMemo::default();
-        let equal = |a: &Path, b: &Path| {
-            a.canonicalize().unwrap_or_else(|_| a.to_owned())
-                == b.canonicalize().unwrap_or_else(|_| b.to_owned())
-        };
         let mut tasks: Vec<_> = store
             .tasks()
             .iter()
@@ -969,7 +967,11 @@ impl IcedWorkData {
                         && task.lifecycle != TaskLifecycle::Archived
                         && matches!(&task.workspace.location,
                             WorkspaceLocationIdentity::Local { directory }
-                                if saved.repos.iter().any(|repo| equal(directory, Path::new(repo)))))
+                                if saved.repos.iter().any(|repo| {
+                                    directory == Path::new(repo)
+                                        || paths.canonicalized(directory)
+                                            == paths.canonicalized(Path::new(repo))
+                                })))
             })
             .cloned()
             .collect();
@@ -1199,9 +1201,10 @@ impl IcedWorkData {
                 .iter()
                 .filter(|task| {
                     task.lifecycle == TaskLifecycle::Running
-                        && common
-                            .as_ref()
-                            .is_some_and(|common| equal(&task.repository.common_dir, common))
+                        && common.as_ref().is_some_and(|common| {
+                            paths.canonicalized(&task.repository.common_dir)
+                                == paths.canonicalized(common)
+                        })
                 })
                 .count();
             if running > 0 {
