@@ -2418,7 +2418,7 @@ impl LivePrs {
             logins: agent.logins,
             groups: agent.groups,
             found: agent.found,
-            index: agent.index,
+            index: agent.index.into(),
             links: agent.links,
             error: agent.error,
             ..Default::default()

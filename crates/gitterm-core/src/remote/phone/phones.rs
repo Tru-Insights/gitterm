@@ -168,7 +168,8 @@ pub struct PhoneRecord {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PhonesFile {
-    #[serde(default)]
+    // Written only once set, so the app's own phones.json keeps its old bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     desktop_imported: bool,
     #[serde(default)]
     phones: Vec<PhoneRecord>,
