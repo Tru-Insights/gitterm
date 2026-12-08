@@ -828,6 +828,9 @@ impl App {
     /// From `Tick`: rebuild the homes when stale, then start one poll of
     /// the due PRs unless one runs.
     pub(super) fn poll_pr_watch(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let mut tasks: Vec<Task<Event>> = Vec::new();
         tasks.push(self.poll_task_branch_prs());
         self.prs.promote_deferred(Instant::now());
@@ -1022,6 +1025,9 @@ impl App {
 
     /// Writes the watch file off the UI thread, one write at a time.
     pub(super) fn save_pr_watch(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if gitterm::shutdown::operations().started() {
             return Task::none();
         }
@@ -1202,6 +1208,9 @@ impl App {
     // Events.
 
     pub(super) fn update_prs(&mut self, event: PrEvent) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         match event {
             PrEvent::Polled(outcome) => return self.apply_pr_poll(*outcome),
             PrEvent::TaskBranchesRead(results) => {
@@ -1435,6 +1444,9 @@ impl App {
     /// tick after its turn ends; a closed one keeps its news until it
     /// opens.
     pub(super) fn auto_tell_coordinators(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if !self.pr_watch_config.auto_tell {
             return Task::none();
         }
@@ -3934,6 +3946,7 @@ mod tests {
     fn confirming(key: &PrKey) -> PrsState {
         PrsState {
             action: Some(PrActionConfirm {
+                action_id: uuid::Uuid::new_v4().to_string(),
                 key: key.clone(),
                 kind: ActionKind::Merge,
                 method: MergeMethod::default(),
@@ -4206,6 +4219,7 @@ mod tests {
     fn the_confirmed_action_is_the_gh_argv_and_command_line() {
         let key = action_key();
         let confirm = |kind, method, account: Option<&str>| PrActionConfirm {
+            action_id: uuid::Uuid::new_v4().to_string(),
             key: key.clone(),
             kind,
             method,
@@ -4352,6 +4366,39 @@ mod tests {
         assert!(app.is_own_pr(&key, Some(&watched)));
         // No read: unknown author, not own.
         assert!(!app.is_own_pr(&key, None));
+    }
+
+    #[test]
+    fn agent_owned_iced_pr_paths_are_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = action_app(dir.path());
+        let (commands, _receiver) = gitterm_core::task_commands::runtime::command_channel();
+        app.task_host = TaskHost::read_only(
+            None,
+            gitterm_core::preview::service::ServiceContext::production(dir.path(), "iced-pr-test")
+                .unwrap(),
+            commands,
+        );
+        let plan = plan_with(
+            "root",
+            serde_json::json!({"repo": ACTION_REPO, "number": 7, "hold": "wait"}),
+        );
+        app.prs.plans.insert("root".into(), plan.clone());
+        assert_eq!(app.poll_pr_watch().units(), 0);
+        assert_eq!(app.save_pr_watch().units(), 0);
+        assert_eq!(
+            app.update_prs(PrEvent::ClearHold("root".into(), action_key()))
+                .units(),
+            0
+        );
+        assert_eq!(app.auto_tell_coordinators().units(), 0);
+        assert_eq!(app.flush_chat_facts(10, true).units(), 0);
+        assert_eq!(app.start_chat_facts_backfill().units(), 0);
+        assert_eq!(app.prs.plans["root"], plan);
+        assert!(!app.prs.save_in_flight);
+        assert!(!app.prs.in_flight);
+        assert!(!app.prs.index_requested);
+        assert!(!app.chat_backfill_running);
     }
 
     #[test]

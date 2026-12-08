@@ -2236,6 +2236,9 @@ fn mirror_command(
     link.host_action(HostAction::PrWatch(PrWatchAction { command_json }))
 }
 impl LivePrs {
+    pub(crate) fn local_fact_writes(cx: &App) -> bool {
+        cx.try_global::<Self>().is_none_or(|live| !live.is_mirror())
+    }
     pub(crate) fn is_mirror(&self) -> bool {
         self.mirror.is_some()
     }

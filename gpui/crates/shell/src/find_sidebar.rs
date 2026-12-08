@@ -3525,7 +3525,8 @@ impl crate::Shell {
                     let tasks = source
                         .as_ref()
                         .map(|source| crate::data::TaskSource::resolve(&source.config, cx));
-                    let live = cx.try_global::<crate::pr_live::LivePrs>().is_some();
+                    let live = cx.try_global::<crate::pr_live::LivePrs>().is_some()
+                        && crate::pr_live::LivePrs::local_fact_writes(cx);
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = cx
                             .background_executor()

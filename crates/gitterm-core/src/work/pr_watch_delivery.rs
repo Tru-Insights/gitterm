@@ -98,9 +98,10 @@ impl AutoTell {
                     status
                 }
                 _ => {
-                    // An unknown delivery keeps its UUID, but a resolved,
-                    // dismissed or aged event must never be submitted late.
-                    if !pending.items.iter().all(|(pr, key)| {
+                    // New deliveries contain one event. Legacy multi-event batches
+                    // keep their immutable UUID/prompt if any event is still due:
+                    // dropping or rewriting an uncertain send could lose or duplicate news.
+                    if !pending.items.iter().any(|(pr, key)| {
                         current.watch.prs.get(pr).is_some_and(|pr| {
                             pr.news.iter().find(|n| n.key == *key).is_some_and(|item| {
                                 crate::prs::auto_tell_due(pr, item, chrono::Utc::now())

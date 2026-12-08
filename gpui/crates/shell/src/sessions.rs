@@ -3145,6 +3145,13 @@ impl crate::Shell {
             });
             return;
         }
+        if !crate::pr_live::LivePrs::local_fact_writes(cx) {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some("PR facts are owned by the agent".into());
+                cx.notify();
+            });
+            return;
+        }
         if self.chat_backfill_running {
             return;
         }

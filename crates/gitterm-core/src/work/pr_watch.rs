@@ -81,6 +81,11 @@ pub struct LivePrs {
     worker_scans: Arc<Mutex<crate::worker_prs::Scans>>,
     home: Option<PathBuf>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ActionReceipt {
+    request: serde_json::Value,
+    result: Option<Result<String, String>>,
+}
 pub type ClientFactory =
     Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
 
@@ -450,6 +455,34 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR watch is shutting down".into());
         }
+        if uuid::Uuid::parse_str(&confirm.action_id).is_err() {
+            return Err("PR confirmation needs a stable action id; reopen the confirmation".into());
+        }
+        let path = self.root.join("pr-actions.json");
+        let mut receipts: BTreeMap<String, ActionReceipt> = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Read PR action receipts: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("Read PR action receipts: {e}")),
+        };
+        let request = serde_json::json!((
+            guard,
+            &confirm.key,
+            confirm.kind,
+            confirm.method,
+            &confirm.account
+        ));
+        if let Some(receipt) = receipts.get(&confirm.action_id) {
+            if receipt.request != request {
+                return Err("PR action id was already used for a different confirmation".into());
+            }
+            return receipt.result.clone().unwrap_or_else(|| {
+                Err(
+                    "PR action outcome is unknown; inspect GitHub before starting another action"
+                        .into(),
+                )
+            });
+        }
         let run = crate::work::pr_actions::RunPrAction {
             action: confirm.action(),
             key: confirm.key.clone(),
@@ -461,7 +494,30 @@ impl LivePrs {
         if prs::account_for(confirm.key.owner(), &read_accounts(&self.root)?) != confirm.account {
             return Err("Account mapping changed; refresh and reopen".into());
         }
+        // A crash after GitHub accepts must never replay the write. An interrupted
+        // reservation is uncertain and requires inspection, rather than resubmission.
+        receipts.insert(
+            confirm.action_id.clone(),
+            ActionReceipt {
+                request,
+                result: None,
+            },
+        );
+        merge_plan::write_atomically(
+            &path,
+            &serde_json::to_vec_pretty(&receipts)
+                .map_err(|e| format!("Encode PR action receipts: {e}"))?,
+        )?;
         let result = guard.execute(confirm, github);
+        receipts
+            .get_mut(&confirm.action_id)
+            .expect("reserved action")
+            .result = Some(result.clone());
+        merge_plan::write_atomically(
+            &path,
+            &serde_json::to_vec_pretty(&receipts)
+                .map_err(|e| format!("Encode PR action receipts: {e}"))?,
+        )?;
         // An action success or failure requests the next read, like Iced.
         // Read the whole saved document even if startup's first poll failed.
         let mut snapshot = lock(&self.snapshot, "Access PR snapshot")?;
@@ -860,22 +916,17 @@ pub fn auto_tells(
     }
     due.into_iter()
         .filter(|(root, _)| eligible.contains(root))
-        .map(|(root, mut items)| {
+        .flat_map(|(root, mut items)| {
             items.sort_by(|a, b| a.0.cmp(&b.0));
-            Tell {
-                root,
-                prompt: crate::delegations::from_gitterm(
-                    &items
-                        .iter()
-                        .map(|i| i.3.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                items: items.into_iter().map(|(_, pr, key, _)| (pr, key)).collect(),
-            }
+            items.into_iter().map(move |(_, pr, key, line)| Tell {
+                root: root.clone(),
+                prompt: crate::delegations::from_gitterm(&line),
+                items: vec![(pr, key)],
+            })
         })
         .collect()
 }
+
 fn prune_unlisted(
     watch: &mut prs::WatchFile,
     listed: &HashSet<String>,

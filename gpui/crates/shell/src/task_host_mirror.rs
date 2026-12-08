@@ -90,7 +90,6 @@ impl Decision {
                 workers: vec![],
                 revision: None,
                 panes: None,
-                receipts: HashMap::new(),
                 metadata: HashMap::new(),
             })
         } else {
@@ -107,8 +106,6 @@ pub(super) struct Mirror {
     revision: Option<u64>,
     panes: Option<PaneChats>,
     metadata: HashMap<String, (String, bool)>,
-    // Terminal receipts survive reconnects: the agent retries the same UUID.
-    receipts: HashMap<String, PaneDeliveryResult>,
 }
 pub(super) fn hello() -> Hello {
     Hello {
@@ -140,6 +137,11 @@ pub(super) async fn receive<T>(
     }
 }
 impl TaskHostOwner {
+    #[cfg(test)]
+    pub(crate) fn test_restart_pane_recipient(&mut self) {
+        let link = self.mirror.as_ref().expect("mirror recipient").link.clone();
+        self.mirror = Decision::Mirror(link).into_mirror();
+    }
     pub(crate) fn pr_watch_link(&self) -> Option<Result<Arc<dyn LocalAgentLink>, String>> {
         self.task_read_only.then(|| {
             self.mirror.as_ref().map(|m| m.link.clone()).ok_or_else(|| {
@@ -766,11 +768,28 @@ impl TaskHostOwner {
         if self.mirror.is_none() || !self.agent.linked() {
             return;
         }
-        if let Some(result) = self
-            .mirror
-            .as_ref()
-            .and_then(|mirror| mirror.receipts.get(&delivery.id))
-        {
+        // Read the recipient ledger on every request, including after app restart.
+        // Corruption or an unreadable ledger fails closed before any submission.
+        let receipt_path = self.iced_config.join("pane-deliveries.json");
+        let loaded = match std::fs::read(&receipt_path) {
+            Ok(bytes) => serde_json::from_slice::<HashMap<String, PaneDeliveryResult>>(&bytes)
+                .map_err(|e| format!("Read pane delivery receipts: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(format!("Read pane delivery receipts: {e}")),
+        };
+        let mut receipts = match loaded {
+            Ok(receipts) => receipts,
+            Err(error) => {
+                self.agent
+                    .send(Command::PaneDeliveryResult(PaneDeliveryResult {
+                        id: delivery.id,
+                        status: "held".into(),
+                        detail: error,
+                    }));
+                return;
+            }
+        };
+        if let Some(result) = receipts.get(&delivery.id) {
             self.agent.send(Command::PaneDeliveryResult(result.clone()));
             return;
         }
@@ -800,6 +819,23 @@ impl TaskHostOwner {
             }
             Some(pane) => {
                 use gitterm_gpui_chat::adapter::ReceiptState;
+                // Reserve durably before the harness can accept the prompt. If the
+                // app exits mid-submit, retries retain this uncertain receipt.
+                let reserved = PaneDeliveryResult {
+                    id: delivery.id.clone(),
+                    status: "held".into(),
+                    detail: "Pane submission outcome is unknown".into(),
+                };
+                receipts.insert(delivery.id.clone(), reserved);
+                if let Err(error) = save_pane_receipts(&receipt_path, &receipts) {
+                    self.agent
+                        .send(Command::PaneDeliveryResult(PaneDeliveryResult {
+                            id: delivery.id,
+                            status: "held".into(),
+                            detail: error,
+                        }));
+                    return;
+                }
                 let receipt = pane.update(cx, |pane, cx| {
                     pane.submit_prompt_from_host(delivery.prompt, self, cx)
                 });
@@ -828,13 +864,27 @@ impl TaskHostOwner {
             detail,
         };
         if terminal {
-            self.mirror
-                .as_mut()
-                .unwrap()
-                .receipts
-                .insert(result.id.clone(), result.clone());
+            receipts.insert(result.id.clone(), result.clone());
+            if let Err(error) = save_pane_receipts(&receipt_path, &receipts) {
+                self.agent
+                    .send(Command::PaneDeliveryResult(PaneDeliveryResult {
+                        id: result.id,
+                        status: "held".into(),
+                        detail: error,
+                    }));
+                return;
+            }
         }
         self.agent.send(Command::PaneDeliveryResult(result));
         self.publish_pane_chats(cx);
     }
+}
+
+fn save_pane_receipts(
+    path: &Path,
+    receipts: &HashMap<String, PaneDeliveryResult>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(receipts)
+        .map_err(|e| format!("Encode pane delivery receipts: {e}"))?;
+    gitterm_core::merge_plan::write_atomically(path, &bytes)
 }

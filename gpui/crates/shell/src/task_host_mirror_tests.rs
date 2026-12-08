@@ -581,6 +581,12 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
     assert!(
         matches!(&receipt, MirrorCommand::PaneDeliveryResult(result) if result.status == "delivered")
     );
+    // Simulate app restart: discard all recipient memory, retaining only its config.
+    // A delivered UUID must still return its receipt and never enter the pane again.
+    assert!(fixture.iced.join("pane-deliveries.json").is_file());
+    owner.update(cx, |owner, _| {
+        owner.test_restart_pane_recipient();
+    });
     peer.events
         .send(MirrorEvent::DeliverToPane(delivery.clone()))
         .unwrap();
@@ -968,4 +974,52 @@ fn tru150_pr_watch_capability_missing_never_claims_local_writer(cx: &mut TestApp
     assert!(owner.read_with(cx, |owner, _| owner.tasks_read_only()));
     assert!(!fixture.iced.join("pr-watch.json").exists());
     owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppContext) {
+    if child("tru150_mirror_find_and_backfill_leave_pr_facts_to_agent") { return; }
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let catalog_path = fixture.iced.join("workspaces.json");
+    let mut catalog: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    catalog["workspaces"][0]["chats"] = json!(["mirror-find"]);
+    std::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let _peer = mirror_peer(&fake, &fixture);
+    let (config, _) = fixture.config();
+    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
+    let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
+    let services = Arc::new(ServiceContext::production(&fixture.iced, "find-mirror-host").unwrap().for_gpui_live());
+    let host = cx.update(|cx| TaskHostOwner::start_agent_tasks_for_test(config, lock, services, true, fake, cx)).unwrap();
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    vcx.update(|_, cx| {
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
+        let services = Arc::new(ServiceContext::production(&fixture.iced, "find-mirror-test").unwrap().for_gpui_live());
+        crate::pr_live::LivePrs::install(services, true, host.read(cx).pr_watch_link(), cx);
+    });
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    let transcript = [
+        json!({"type":"user","cwd":git.repo,"timestamp":"2026-01-01T00:00:00Z","message":{"content":"Implement TRU-150 fixture"}}),
+        json!({"type":"assistant","cwd":git.repo,"timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"Bash","id":"create","input":{"command":"gh pr create"}}]}}),
+        json!({"type":"user","cwd":git.repo,"timestamp":"2026-01-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/example/docs/pull/20"}]}}),
+    ].into_iter().map(|line| line.to_string()+"\n").collect::<String>();
+    std::fs::write(projects.join("mirror-find.jsonl"), transcript).unwrap();
+    assert!(gitterm_core::find::build_local_index(&home).iter().any(|entry| entry.id == "mirror-find"));
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.find_home = Some(home);
+        shell.reduce_find(gitterm_core::find::state::Intent::LoadIndex { machine: None, now: std::time::Instant::now(), force: true }, window, cx);
+    });
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, _| shell.find_state.borrow().index(&None).is_some_and(|index| index.entries.iter().any(|e| e.id == "mirror-find"))));
+    assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
+    shell.update_in(vcx, |shell, window, cx| {
+        shell.index_older_chats(window, cx);
+        assert!(!shell.chat_backfill_running);
+    });
+    assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
+    host.update(vcx, |host, cx| host.quit(cx));
 }

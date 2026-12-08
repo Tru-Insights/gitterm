@@ -16181,6 +16181,9 @@ impl App {
     /// (TRU-201) goes first, in that same slot, so its transcript scan and
     /// the live observations are merged in one read and write.
     fn flush_chat_facts(&mut self, tab_id: usize, force: bool) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         let Some(tab) = self
             .workspaces
             .iter_mut()
@@ -16281,6 +16284,9 @@ impl App {
     /// chats that have none, from their transcripts, a bounded batch per
     /// press, off the UI thread. Chats a tab hosts are left to that tab.
     fn start_chat_facts_backfill(&mut self) -> Task<Event> {
+        if self.task_host.is_read_only() {
+            return Task::none();
+        }
         if self.chat_backfill_running {
             return Task::none();
         }
@@ -16344,6 +16350,7 @@ impl App {
     /// Build the local chat index off the UI thread, then merge the facts
     /// files and fold children under their roots (TRU-166).
     fn request_chat_index(&self) -> Task<Event> {
+        let write_facts = !self.task_host.is_read_only();
         let facts_dir = chat_facts::facts_dir(&config::global_config_dir());
         let links = self.chat_child_links();
         // PRs belong to the workspace (TRU-238): every chat a workspace owns,
@@ -16383,13 +16390,15 @@ impl App {
                     if gitterm::shutdown::periodic_cancelled() {
                         return Vec::new();
                     }
-                    chat_facts::catch_up_workspace_prs(
-                        &entries,
-                        &owned,
-                        &hosted,
-                        &facts_dir,
-                        home.as_deref(),
-                    );
+                    if write_facts {
+                        chat_facts::catch_up_workspace_prs(
+                            &entries,
+                            &owned,
+                            &hosted,
+                            &facts_dir,
+                            home.as_deref(),
+                        );
+                    }
                     if gitterm::shutdown::periodic_cancelled() {
                         return Vec::new();
                     }

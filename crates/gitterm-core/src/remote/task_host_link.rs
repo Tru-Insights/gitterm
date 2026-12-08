@@ -59,7 +59,7 @@ pub struct PaneChat {
 pub struct PaneChats {
     pub chats: Vec<PaneChat>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PaneDeliveryResult {
     pub id: String,
     /// delivered | held | failed, with P2's terminal/nonterminal semantics.

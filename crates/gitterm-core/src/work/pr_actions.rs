@@ -26,6 +26,9 @@ pub enum ActionKind {
 /// The Approve / Merge / Ready confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrActionConfirm {
+    /// Stable identity for agent-side retries; old callers are refused safely.
+    #[serde(default)]
+    pub action_id: String,
     pub key: PrKey,
     pub kind: ActionKind,
     pub method: MergeMethod,
@@ -72,6 +75,7 @@ impl PrActionConfirm {
             .find_map(|plan| plan.entry(&key))
             .and_then(|entry| entry.method);
         Self {
+            action_id: uuid::Uuid::new_v4().to_string(),
             account: prs::account_for(key.owner(), accounts),
             key,
             kind,

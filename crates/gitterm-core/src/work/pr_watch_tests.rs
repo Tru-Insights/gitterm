@@ -302,3 +302,167 @@ fn agent_pr_watch_completion_discovery_survives_unreadable_catalog() {
     assert!(!live.refresh_requested.load(Ordering::SeqCst));
     assert!(live.snapshot().error.is_none());
 }
+
+#[test]
+fn serialized_confirmation_replays_recorded_result_after_agent_restart() {
+    use crate::work::pr_actions::ActionKind;
+    struct Writer(Arc<std::sync::atomic::AtomicUsize>);
+    impl Github for Writer {
+        type Credential = String;
+        fn identity(&mut self, account: Option<&str>) -> Result<(String, String), String> {
+            FakeGh.identity(account)
+        }
+        fn fetch(
+            &mut self,
+            key: &PrKey,
+            previous: &PrSnapshot,
+            etags: &BTreeMap<String, String>,
+            credential: &String,
+        ) -> Result<Fetched, String> {
+            FakeGh.fetch(key, previous, etags, credential)
+        }
+        fn run(&mut self, _: &RunPrAction, _: &str, _: &String) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("approved".into())
+        }
+    }
+    let (_dir, mut live) = fixture();
+    live.refresh().unwrap();
+    let key = PrKey::new("owner/repo", 53);
+    let guard = Guard::capture(live.snapshot().watch.prs.get(&key.id()), Some("reviewer")).unwrap();
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = writes.clone();
+    let client: ClientFactory = Arc::new(move || Ok(Box::new(Writer(counter.clone()))));
+    live.client = client.clone();
+    let confirm = crate::work::pr_actions::PrActionConfirm::open(
+        key,
+        ActionKind::Approve,
+        [],
+        &BTreeMap::new(),
+    );
+    let json = serde_json::to_string(&Command::Confirm {
+        guard: Box::new(guard),
+        confirm,
+    })
+    .unwrap();
+    let first = live.command(serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(first, "approved");
+    assert_eq!(
+        live.command(serde_json::from_str(&json).unwrap()).unwrap(),
+        first
+    );
+    let services = live.services.clone();
+    drop(live);
+    let restarted = LivePrs::new(services, None, client);
+    assert_eq!(
+        restarted
+            .command(serde_json::from_str(&json).unwrap())
+            .unwrap(),
+        first
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let Command::Confirm { guard, mut confirm } = serde_json::from_str(&json).unwrap() else {
+        unreachable!()
+    };
+    confirm.kind = ActionKind::Ready;
+    assert!(restarted
+        .command(Command::Confirm { guard, confirm })
+        .unwrap_err()
+        .contains("different confirmation"));
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    // An interrupted reservation must also survive restart without resubmitting.
+    let path = restarted.root.join("pr-actions.json");
+    let mut receipts: BTreeMap<String, ActionReceipt> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for receipt in receipts.values_mut() {
+        receipt.result = None;
+    }
+    std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert!(restarted
+        .command(serde_json::from_str(&json).unwrap())
+        .unwrap_err()
+        .contains("unknown"));
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn held_pr_events_retry_independently_when_one_is_dismissed() {
+    use crate::{task_host::exec::*, work::pr_watch_delivery::AutoTell};
+    #[derive(Default)]
+    struct Sink {
+        delivered: AtomicBool,
+        requests: Mutex<Vec<DeliveryRequest>>,
+    }
+    impl DeliverySink for Sink {
+        fn chat_state(&self, _: &str) -> Result<Option<DeliveryChatState>, String> {
+            Ok(Some(DeliveryChatState { busy: false }))
+        }
+        fn receipt(&self, _: &str) -> Result<Option<DeliveryStatus>, String> {
+            Ok(None)
+        }
+        fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(if self.delivered.load(Ordering::SeqCst) {
+                    DeliveryStatus::Delivered
+                } else {
+                    DeliveryStatus::Held
+                })
+            })
+        }
+    }
+    let (dir, live) = fixture();
+    live.refresh().unwrap();
+    live.snapshot
+        .lock()
+        .unwrap()
+        .watch
+        .prs
+        .get_mut("owner/repo#53")
+        .unwrap()
+        .news
+        .clear();
+    news(&live, "conflicting:head-one");
+    news(&live, "activity:second");
+    live.snapshot
+        .lock()
+        .unwrap()
+        .watch
+        .prs
+        .get_mut("owner/repo#53")
+        .unwrap()
+        .news[1]
+        .kind = prs::NewsKind::NewActivity;
+    let sink = Sink::default();
+    let routes = HashMap::from([("root".into(), "pane".into())]);
+    let mut outbox = AutoTell::load(dir.path()).unwrap();
+    outbox.tick(&live, &sink, &routes, true).await.unwrap();
+    assert_eq!(sink.requests.lock().unwrap().len(), 2);
+    let ids: Vec<_> = sink
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.id.clone(), r.prompt.clone()))
+        .collect();
+    live.snapshot
+        .lock()
+        .unwrap()
+        .watch
+        .prs
+        .get_mut("owner/repo#53")
+        .unwrap()
+        .news[0]
+        .dismissed = true;
+    sink.delivered.store(true, Ordering::SeqCst);
+    let mut outbox = AutoTell::load(dir.path()).unwrap();
+    outbox.tick(&live, &sink, &routes, true).await.unwrap();
+    let requests = sink.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        ids.contains(&(requests[2].id.clone(), requests[2].prompt.clone())),
+        "retry keeps immutable contents"
+    );
+    assert!(live.snapshot().watch.prs["owner/repo#53"].news[1].told);
+    assert!(!live.snapshot().watch.prs["owner/repo#53"].news[0].told);
+}
