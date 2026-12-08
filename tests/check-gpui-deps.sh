@@ -12,7 +12,7 @@ cat gpui-tree.txt
 CARGO
 chmod +x "$FIXTURE/scripts/cargo.sh"
 cd "$FIXTURE"
-printf 'gpui-pre v0.3.12\ngpui-kit v0.9.1\n' > gpui-tree.txt
+printf 'gpui-pre v0.3.14\ngpui-kit v0.11.0\n' > gpui-tree.txt
 printf 'name = "gitterm-v6"\n' > Cargo.lock
 printf 'name = "gitterm-gpui"\n' > gpui/Cargo.lock
 scripts/check-gpui-deps.sh
