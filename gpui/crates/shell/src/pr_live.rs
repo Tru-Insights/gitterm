@@ -1149,7 +1149,7 @@ impl LivePrs {
     ) -> serde_json::Value {
         if self.is_mirror() {
             return self.read(|s| {
-                let root = chat_facts::root_chat_of(&s.index, conversation, || s.links.clone());
+                let root = chat_facts::root_chat_of(&s.index, conversation, || s.links.as_ref().clone());
                 prs::merge_plan_value(
                     &root,
                     s.plans.get(&root),
@@ -2561,7 +2561,7 @@ impl LivePrs {
             groups: agent.groups,
             found: agent.found,
             index: agent.index.into(),
-            links: agent.links,
+            links: agent.links.into(),
             error: agent.error,
             ..Default::default()
         };
