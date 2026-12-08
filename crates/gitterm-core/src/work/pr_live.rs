@@ -257,6 +257,20 @@ pub fn poll_and_save(
     path: &Path,
     github: &mut (impl Github + ?Sized),
 ) -> Result<BTreeMap<Option<String>, String>, String> {
+    let (logins, changed) = poll_reads(watch, wanted, accounts, github)?;
+    if changed {
+        watch.save(path)?;
+    }
+    Ok(logins)
+}
+
+/// Read GitHub without persisting. Hosts may merge concurrent local edits before saving.
+pub fn poll_reads(
+    watch: &mut WatchFile,
+    wanted: impl IntoIterator<Item = (PrKey, Duration)>,
+    accounts: &BTreeMap<String, String>,
+    github: &mut (impl Github + ?Sized),
+) -> Result<(BTreeMap<Option<String>, String>, bool), String> {
     let now = chrono::Utc::now();
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
@@ -292,7 +306,7 @@ pub fn poll_and_save(
         });
     }
     if items.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), false));
     }
     let outcome = github.poll(prs::PollRequest { items });
     for result in outcome.results {
@@ -308,9 +322,8 @@ pub fn poll_and_save(
             Err(error) => watched.failed(error, &at),
         }
     }
-    watch.save(path)?;
     let logins = outcome.logins.into_iter().collect();
-    Ok(logins)
+    Ok((logins, true))
 }
 
 #[cfg(test)]

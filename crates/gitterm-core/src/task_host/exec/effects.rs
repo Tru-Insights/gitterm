@@ -903,6 +903,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
         merge_plan::write_plan(&dir, &plan)
             .map_err(|error| format!("the merge plan was not saved: {error}"))?;
+        if let Some(prs) = &live_prs {
+            prs.wake();
+        }
         let mut value = live_prs
             .as_ref()
             .map(|p| p.merge_plan(&conversation, &links))

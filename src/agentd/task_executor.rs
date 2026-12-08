@@ -386,14 +386,7 @@ pub(super) async fn action(
 ) -> Result<Value, String> {
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
-        Action::PrWatch(action) => {
-            let prs = exec.effects.prs.clone().ok_or("PR watch is unavailable")?;
-            let command = serde_json::from_str(&action.command_json)
-                .map_err(|e| format!("Read PR watch command: {e}"))?;
-            return tokio::task::spawn_blocking(move || prs.command(command))
-                .await
-                .map_err(|e| format!("PR action worker: {e}"))?;
-        }
+        Action::PrWatch(_) => return Err("PR actions must bypass the task executor".into()),
         Action::SendDelegation(action) => {
             exec.callers.caller(&action.session_uid)?;
             exec.send_delegation(
