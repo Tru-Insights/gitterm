@@ -19,6 +19,9 @@ fn clear(root: &Path, name: &str) {
 }
 fn git(root: &Path, args: &[&str]) {
     let output = gitterm_core::git_status::git_command()
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .current_dir(root)
         .args(args)
         .output()
@@ -84,6 +87,9 @@ esac
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("GH_TOKEN")
