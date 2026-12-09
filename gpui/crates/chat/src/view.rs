@@ -183,7 +183,6 @@ pub struct ChatView {
     pub(crate) review: review_ui::ReviewComposer,
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
-    delegation_summaries: Vec<crate::model::DelegationSummary>,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
@@ -369,7 +368,6 @@ impl ChatView {
             review: review_ui::ReviewComposer::new(window, cx),
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
-            delegation_summaries: vec![],
             roster_clocks: HashMap::new(),
             transcript_surface,
             visual_placements: Default::default(),
@@ -519,29 +517,6 @@ impl ChatView {
         let cards = cards.into_iter().rev().collect();
         let changed = self.model.upsert_delegations(cards);
         self.model.finish_delegation_roster();
-        if !changed.is_empty() {
-            self.refresh_rows(count, following, changed, cx);
-        }
-    }
-
-    /// Remote owner summaries are display-only; no local task or action is invented.
-    pub fn set_delegation_summaries(
-        &mut self,
-        summaries: Vec<crate::model::DelegationSummary>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.delegation_summaries != summaries {
-            self.delegation_summaries = summaries;
-            self.apply_delegation_summaries(cx);
-        }
-    }
-
-    fn apply_delegation_summaries(&mut self, cx: &mut Context<Self>) {
-        let count = self.model.rows.len();
-        let following = self.scroller.read(cx).is_following_tail();
-        let changed = self
-            .model
-            .upsert_delegation_summaries(self.delegation_summaries.clone());
         if !changed.is_empty() {
             self.refresh_rows(count, following, changed, cx);
         }
@@ -1363,7 +1338,6 @@ impl ChatView {
                 self.scroller
                     .update(cx, |scroller, cx| scroller.reset(self.model.rows.len(), cx));
                 self.reset_find(cx);
-                self.apply_delegation_summaries(cx);
             }
             Some(Presentation::Append(events)) => {
                 for event in events {

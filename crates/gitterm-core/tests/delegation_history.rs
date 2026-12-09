@@ -109,15 +109,11 @@ fn later_rosters_keep_chronology_at_shared_non_rendering_boundaries() {
             entry: Entry::Harness(HarnessEvent::TextDelta(String::new())),
         },
     ]);
-    let summary =
-        |id: &str, time: &str| gitterm_core::chat::transcript_model::model::DelegationSummary {
-            id: id.into(),
-            created_at: format!("1970-01-01T00:00:{time}Z"),
-            title: id.into(),
-            body: String::new(),
-        };
-    model.upsert_delegation_summaries(vec![summary("older", "00.500"), summary("newer", "02")]);
-    model.upsert_delegation_summaries(vec![summary("middle", "00.750")]);
+    model.upsert_delegations(vec![
+        card_at("older", "1970-01-01T00:00:00.500Z"),
+        card_at("newer", "1970-01-01T00:00:02Z"),
+    ]);
+    model.upsert_delegations(vec![card_at("middle", "1970-01-01T00:00:00.750Z")]);
     assert_eq!(
         order(&model),
         ["prefix", "dlg:older", "dlg:middle", "dlg:newer"]
@@ -135,17 +131,17 @@ fn later_rosters_keep_chronology_at_shared_non_rendering_boundaries() {
             split_ms: None,
         },
     }]);
-    empty.upsert_delegation_summaries(vec![summary("older", "00.500"), summary("newer", "02")]);
-    empty.upsert_delegation_summaries(vec![summary("middle", "00.750")]);
+    empty.upsert_delegations(vec![
+        card_at("older", "1970-01-01T00:00:00.500Z"),
+        card_at("newer", "1970-01-01T00:00:02Z"),
+    ]);
+    empty.upsert_delegations(vec![card_at("middle", "1970-01-01T00:00:00.750Z")]);
     assert_eq!(order(&empty), ["dlg:older", "dlg:middle", "dlg:newer"]);
 }
 
 #[test]
 fn late_page_card_precedes_non_rendering_subagent_event_inside_merged_text() {
-    use gitterm_core::chat::transcript_model::{
-        events::{Entry, Record},
-        model::DelegationSummary,
-    };
+    use gitterm_core::chat::transcript_model::events::{Entry, Record};
     use gitterm_core::chat::types::HarnessEvent;
     let mut model = ChatModel::from_records(&[
         Record {
@@ -164,15 +160,9 @@ fn late_page_card_precedes_non_rendering_subagent_event_inside_merged_text() {
             entry: Entry::Harness(HarnessEvent::TextDelta("after".into())),
         },
     ]);
-    let summary = |id: &str, time: &str| DelegationSummary {
-        id: id.into(),
-        created_at: format!("1970-01-01T00:00:00.{time}Z"),
-        title: id.into(),
-        body: String::new(),
-    };
-    model.upsert_delegation_summaries(vec![summary("first", "150")]);
+    model.upsert_delegations(vec![card_at("first", "1970-01-01T00:00:00.150Z")]);
     assert_eq!(order(&model), ["before", "dlg:first", "after"]);
-    model.upsert_delegation_summaries(vec![summary("second", "250")]);
+    model.upsert_delegations(vec![card_at("second", "1970-01-01T00:00:00.250Z")]);
     assert_eq!(
         order(&model),
         ["before", "dlg:first", "dlg:second", "after"]
@@ -181,10 +171,7 @@ fn late_page_card_precedes_non_rendering_subagent_event_inside_merged_text() {
 
 #[test]
 fn equal_creation_times_follow_the_source_event_and_missing_times_stay_unknown() {
-    use gitterm_core::chat::transcript_model::{
-        events::{Entry, Record},
-        model::DelegationSummary,
-    };
+    use gitterm_core::chat::transcript_model::events::{Entry, Record};
     let mut model = ChatModel::from_records(&[
         Record {
             at_ms: Some(1000),
@@ -195,7 +182,7 @@ fn equal_creation_times_follow_the_source_event_and_missing_times_stay_unknown()
             entry: Entry::UserPrompt("later event".into()),
         },
     ]);
-    model.upsert_delegation_summaries(
+    model.upsert_delegations(
         [
             ("one", "1970-01-01T00:00:01Z"),
             ("two", "1970-01-01T00:00:01Z"),
@@ -203,12 +190,7 @@ fn equal_creation_times_follow_the_source_event_and_missing_times_stay_unknown()
             ("invalid", "not-a-time"),
         ]
         .into_iter()
-        .map(|(id, created_at)| DelegationSummary {
-            id: id.into(),
-            created_at: created_at.into(),
-            title: id.into(),
-            body: String::new(),
-        })
+        .map(|(id, created_at)| card_at(id, created_at))
         .collect(),
     );
     assert_eq!(
@@ -261,10 +243,7 @@ fn late_page_roster_preserves_submillisecond_precision_and_timezone_equality() {
 
 #[test]
 fn timestamped_records_keep_exact_creation_time_with_millisecond_source_fallback() {
-    use gitterm_core::chat::transcript_model::{
-        events::{Entry, Record},
-        model::DelegationSummary,
-    };
+    use gitterm_core::chat::transcript_model::events::{Entry, Record};
     let mut model = ChatModel::from_records(&[
         Record {
             at_ms: Some(1),
@@ -275,12 +254,7 @@ fn timestamped_records_keep_exact_creation_time_with_millisecond_source_fallback
             entry: Entry::UserPrompt("after".into()),
         },
     ]);
-    model.upsert_delegation_summaries(vec![DelegationSummary {
-        id: "page".into(),
-        created_at: "1970-01-01T00:00:00.001500Z".into(),
-        title: "Review".into(),
-        body: String::new(),
-    }]);
+    model.upsert_delegations(vec![card_at("page", "1970-01-01T00:00:00.001500Z")]);
     assert_eq!(order(&model), ["before", "dlg:page", "after"]);
 }
 
@@ -303,10 +277,7 @@ fn late_page_roster_distinguishes_a_leap_second_from_the_following_midnight() {
 
 #[test]
 fn late_page_roster_batches_two_hundred_cards_in_ten_thousand_events() {
-    use gitterm_core::chat::transcript_model::{
-        events::{Entry, Record},
-        model::DelegationSummary,
-    };
+    use gitterm_core::chat::transcript_model::events::{Entry, Record};
     use gitterm_core::chat::types::HarnessEvent;
     let records: Vec<_> = (0..10_000)
         .map(|n| Record {
@@ -317,18 +288,18 @@ fn late_page_roster_batches_two_hundred_cards_in_ten_thousand_events() {
     let mut model = ChatModel::from_records(&records);
     let source_id = model.rows[0].id;
     let text = model.rows[0].body.clone();
-    let summaries: Vec<_> = (0..200)
+    let cards: Vec<_> = (0..200)
         .rev()
-        .map(|n| DelegationSummary {
-            id: format!("page-{n}"),
-            title: "Review".into(),
-            body: String::new(),
-            created_at: chrono::DateTime::from_timestamp_millis((n * 50 * 1000) + 500)
-                .unwrap()
-                .to_rfc3339(),
+        .map(|n| {
+            card_at(
+                &format!("page-{n}"),
+                &chrono::DateTime::from_timestamp_millis((n * 50 * 1000) + 500)
+                    .unwrap()
+                    .to_rfc3339(),
+            )
         })
         .collect();
-    model.upsert_delegation_summaries(summaries.clone());
+    model.upsert_delegations(cards.clone());
     assert_eq!(model.rows.len(), 401);
     assert_eq!(model.rows[0].id, source_id);
     assert_eq!(
@@ -351,7 +322,7 @@ fn late_page_roster_batches_two_hundred_cards_in_ten_thousand_events() {
             .collect::<Vec<_>>()
     );
     model.insertions.clear();
-    assert!(model.upsert_delegation_summaries(summaries).is_empty());
+    assert!(model.upsert_delegations(cards).is_empty());
     assert!(model.insertions.is_empty());
 }
 
@@ -462,6 +433,12 @@ fn late_batch_orders_page_cards_once_and_request_anchor_wins() {
     card.delegation.created_at = "2099-01-01T00:00:00Z".into();
     model.upsert_delegation(card);
     assert_placed(&model, "review");
+}
+
+fn card_at(id: &str, created_at: &str) -> DelegationCard {
+    let mut card = card(id);
+    card.delegation.created_at = created_at.into();
+    card
 }
 
 fn card(id: &str) -> DelegationCard {

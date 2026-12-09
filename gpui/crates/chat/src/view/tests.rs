@@ -28,6 +28,13 @@ pub(super) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn late_page_card() -> crate::delegation::DelegationCard {
+    let mut card = crate::delegation::tests::card("review", "completed");
+    card.delegation.delegation_id = "late-page".into();
+    card.delegation.created_at = "1970-01-01T00:00:00.500Z".into();
+    card
+}
+
 #[gpui::test]
 fn late_page_card_preserves_retained_views_find_and_scroll(cx: &mut TestAppContext) {
     let records = vec![
@@ -67,15 +74,8 @@ fn late_page_card_preserves_retained_views_find_and_scroll(cx: &mut TestAppConte
         view.change_find("needle".into(), window, cx);
         retained
     });
-    let summary = crate::model::DelegationSummary {
-        id: "late-page".into(),
-        created_at: "1970-01-01T00:00:00.500Z".into(),
-        title: "Review · completed".into(),
-        body: "summary".into(),
-    };
-    chat.update(cx, |view, cx| {
-        view.set_delegation_summaries(vec![summary.clone()], cx)
-    });
+    let card = late_page_card();
+    chat.update(cx, |view, cx| view.set_delegations(vec![card.clone()], cx));
     draw(cx);
     chat.read_with(cx, |view, cx| {
         assert_eq!(
@@ -102,9 +102,7 @@ fn late_page_card_preserves_retained_views_find_and_scroll(cx: &mut TestAppConte
         );
     });
     let revision = chat.read_with(cx, |view, _| view.replay_position);
-    chat.update(cx, |view, cx| {
-        view.set_delegation_summaries(vec![summary], cx)
-    });
+    chat.update(cx, |view, cx| view.set_delegations(vec![card], cx));
     draw(cx);
     assert_eq!(chat.read_with(cx, |view, _| view.replay_position), revision);
 }
@@ -137,15 +135,7 @@ fn late_page_card_keeps_the_readers_logical_scroll_anchor(cx: &mut TestAppContex
         (view.model.rows[top.item_ix].id, top.offset_in_item)
     });
     chat.update(cx, |view, cx| {
-        view.set_delegation_summaries(
-            vec![crate::model::DelegationSummary {
-                id: "late-page".into(),
-                created_at: "1970-01-01T00:00:00.500Z".into(),
-                title: "Review".into(),
-                body: String::new(),
-            }],
-            cx,
-        );
+        view.set_delegations(vec![late_page_card()], cx);
         assert_eq!(view.model.rows.len(), 201);
         assert!(!view.new_messages, "historical placement is not new output");
     });
@@ -180,15 +170,7 @@ fn late_page_card_keeps_the_selected_find_occurrence_in_the_suffix(cx: &mut Test
         view.open_find(&Find, window, cx);
         view.change_find("needle".into(), window, cx);
         view.find.current = Some(1);
-        view.set_delegation_summaries(
-            vec![crate::model::DelegationSummary {
-                id: "late-page".into(),
-                created_at: "1970-01-01T00:00:00.500Z".into(),
-                title: "Review".into(),
-                body: String::new(),
-            }],
-            cx,
-        );
+        view.set_delegations(vec![late_page_card()], cx);
     });
     draw(cx);
     chat.read_with(cx, |view, _| {

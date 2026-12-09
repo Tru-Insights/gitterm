@@ -3,7 +3,7 @@ pub mod roster;
 
 #[path = "placement.rs"]
 mod placement;
-pub use placement::{DelegationSummary, RowInsertion};
+pub use placement::RowInsertion;
 
 use crate::chat::transcript_model::events::*;
 use serde_json::Value;
@@ -751,7 +751,6 @@ impl ChatModel {
         for (index, event) in events.iter().enumerate() {
             if let Some(at) = times.get(&index) {
                 model.recorded_source_time = Some((at.timestamp(), at.timestamp_subsec_nanos()));
-                model.recorded_time = at.timestamp_millis().try_into().ok();
             }
             model.apply_agent(event);
         }
@@ -2468,6 +2467,49 @@ mod transcript_parity_tests {
 mod delivery_and_timing_tests {
     use super::*;
     use gitterm_core::chat::{history::DELIVERY_SOURCE_LINE, state::AgentEvent};
+
+    #[test]
+    fn replay_source_times_do_not_change_completed_turns() {
+        let events = vec![
+            AgentEvent::user_prompt("first"),
+            AgentEvent::Other(serde_json::json!({"kind":"turn_timing", "start_ms":1000})),
+            AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }),
+            AgentEvent::Harness(HarnessEvent::TextDelta("answer".into())),
+            AgentEvent::user_prompt("follow-up"),
+            AgentEvent::Other(serde_json::json!({"kind":"turn_timing", "end_ms":146000})),
+            AgentEvent::Harness(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Value::Null,
+                cost_usd: None,
+                rate_limit: None,
+            }),
+        ];
+        // Source clocks locate cards; saved timing markers determine turn labels.
+        let times = (0..events.len())
+            .map(|index| {
+                (
+                    index,
+                    chrono::DateTime::from_timestamp_millis(10_000 + index as i64 * 1000)
+                        .unwrap()
+                        .fixed_offset(),
+                )
+            })
+            .collect();
+        let plain = ChatModel::from_conversation_for(&events, None);
+        let timed = ChatModel::from_timed_conversation(&events, &times, None);
+        assert_eq!(plain.completed_turns.len(), 1);
+        assert_eq!(plain.completed_turns[0].duration_ms, Some(145000));
+        assert_eq!(timed.completed_turns.len(), plain.completed_turns.len());
+        for (actual, expected) in timed.completed_turns.iter().zip(&plain.completed_turns) {
+            assert_eq!(actual.succeeded, expected.succeeded);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.duration_ms, expected.duration_ms);
+            assert_eq!(actual.segments, expected.segments);
+        }
+    }
 
     #[test]
     fn source_and_legacy_footer_deliveries_use_the_iced_card_fields() {

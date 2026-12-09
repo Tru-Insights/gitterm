@@ -2,15 +2,6 @@
 use super::*;
 use crate::chat::transcript_model::delegation::DelegationCard;
 
-/// Read-only card text; it contains no task ownership or mutation contract.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DelegationSummary {
-    pub id: String,
-    pub created_at: String,
-    pub title: String,
-    pub body: String,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct RowInsertion {
     pub index: usize,
@@ -91,38 +82,6 @@ impl ChatModel {
             row.body = card.body();
             row.delegation = Some(card);
             changed.push(index);
-        }
-        self.place_added(start, added, changed)
-    }
-
-    pub fn upsert_delegation_summaries(&mut self, summaries: Vec<DelegationSummary>) -> Vec<usize> {
-        let start = self.rows.len();
-        let mut added = Vec::new();
-        let mut changed = Vec::new();
-        for summary in summaries {
-            #[cfg(test)]
-            self.placement_work.set(self.placement_work.get() + 1);
-            let index = match self.delegation_rows.get(&summary.id) {
-                Some(&index) => index,
-                None => {
-                    let index = self.push(RowKind::Delegation, "", String::new(), String::new());
-                    self.rows[index].roster_id = Some(format!("dlg:{}", summary.id));
-                    self.delegation_rows.insert(summary.id.clone(), index);
-                    added.push((
-                        self.delegation_anchors
-                            .remove(&summary.id)
-                            .map(|p| p.boundary),
-                        timestamp(&summary.created_at),
-                    ));
-                    index
-                }
-            };
-            let row = &mut self.rows[index];
-            if row.title != summary.title || row.body != summary.body {
-                row.title = summary.title;
-                row.body = summary.body;
-                changed.push(index);
-            }
         }
         self.place_added(start, added, changed)
     }
@@ -568,17 +527,19 @@ mod tests {
             })
             .collect();
         let mut model = ChatModel::from_records(&records);
-        let summaries: Vec<_> = (0..200)
-            .map(|n| DelegationSummary {
-                id: format!("page-{n}"),
-                title: "Review".into(),
-                body: String::new(),
-                created_at: chrono::DateTime::from_timestamp_millis(n * 50_000 + 500)
-                    .unwrap()
-                    .to_rfc3339(),
+        let cards: Vec<_> = (0..200)
+            .map(|n| {
+                let mut card =
+                    crate::chat::transcript_model::delegation::tests::card("review", "completed");
+                card.delegation.delegation_id = format!("page-{n}");
+                card.delegation.created_at =
+                    chrono::DateTime::from_timestamp_millis(n * 50_000 + 500)
+                        .unwrap()
+                        .to_rfc3339();
+                card
             })
             .collect();
-        model.upsert_delegation_summaries(summaries.clone());
+        model.upsert_delegations(cards.clone());
         assert_eq!(model.rows.len(), 401);
         // Count source searches, row visits and boundary remapping comparisons.
         // A per-card scan of all 10,000 source boundaries exceeds this budget.
@@ -588,7 +549,7 @@ mod tests {
             model.placement_work.get()
         );
         let before = model.placement_work.get();
-        assert!(model.upsert_delegation_summaries(summaries).is_empty());
+        assert!(model.upsert_delegations(cards).is_empty());
         assert_eq!(
             model.placement_work.get() - before,
             200,
