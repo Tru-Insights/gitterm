@@ -1234,6 +1234,30 @@ mod tests {
         );
     }
     #[test]
+    fn remote_bar_phone_listing_keeps_picker_and_mirror_when_local_is_active() {
+        use crate::{data::WorkspaceId, workspace_config::IcedCatalog};
+        use gitterm_core::workspace_config::WorkspacesFile;
+        let file: WorkspacesFile = serde_json::from_value(json!({
+            "active_workspace":0, "workspaces":[
+                {"name":"Local", "abbrev":"L", "color":"blue", "dir":"/fixture/local", "tabs":[]},
+                {"name":"Mirror", "abbrev":"M", "color":"blue", "dir":"/fixture/mirror", "tabs":[],
+                    "agent_workspace":"Mirror", "location":{"kind":"remote_agent", "remote_id":"fixture", "workspace_id":"Mirror", "root":"/fixture/mirror"}},
+                {"name":"Picker", "abbrev":"P", "color":"green", "dir":"/fixture/picker", "tabs":[],
+                    "location":{"kind":"remote_agent", "remote_id":"fixture", "workspace_id":"/fixture/picker", "root":"/fixture/picker"}}
+            ]
+        })).unwrap();
+        let catalog = IcedCatalog::from_document(Path::new("/fixture/config"), file);
+        let host = NativeHost::default();
+        host.set_workspaces(&catalog, &catalog.visible_order(Some(WorkspaceId(1))));
+        assert_eq!(
+            host.listing().unwrap()["workspaces"],
+            json!([
+                {"id":2, "name":"Mirror"}, {"id":3, "name":"Picker"}, {"id":1, "name":"Local"}
+            ])
+        );
+    }
+
+    #[test]
     fn workspace_listing_uses_bar_order_and_tab_identity_and_tracks_rename() {
         use gitterm_core::{
             chats::{ChatBackend, ChatIndexEntry},

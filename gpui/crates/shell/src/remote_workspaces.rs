@@ -1489,6 +1489,337 @@ mod tests {
     }
 
     #[test]
+    fn opened_remote_workspace_stays_visible_after_deselection() {
+        use crate::workspace_config::IcedCatalog;
+        use gitterm_core::workspace::{SelectionEvent, SelectionState, WorkspaceFact};
+
+        for mirrored in [true, false] {
+            let mut file = WorkspacesFile::default();
+            file.workspaces.push(
+                serde_json::from_value(serde_json::json!({
+                    "name":"Local", "abbrev":"L", "dir":"/fixture/local",
+                    "color":"blue", "tabs":[]
+                }))
+                .unwrap(),
+            );
+            if mirrored {
+                open_mirror(&mut file, &remote(), &host()).unwrap();
+            } else {
+                file.open_remote_folder("mini", "Example Mac", "/fixture/project", true, 0, &[])
+                    .unwrap();
+            }
+            // Neither route needs a running chat to keep an explicitly opened
+            // workspace visible. Selection must not change catalog membership.
+            file.workspaces[1].tabs.clear();
+            let catalog = IcedCatalog::from_document(Path::new("/fixture"), file);
+            let roster = [
+                WorkspaceFact {
+                    id: 1,
+                    parked: false,
+                },
+                WorkspaceFact {
+                    id: 2,
+                    parked: false,
+                },
+            ];
+            let mut selection = SelectionState::default();
+            let mut selected_position = None;
+            for id in [2, 1] {
+                selection.reduce(
+                    SelectionEvent::Select(Some(id)),
+                    &roster,
+                    false,
+                    std::time::Instant::now(),
+                );
+                assert_eq!(catalog.workspaces.len(), 2);
+                assert!(catalog.workspaces[1].active);
+                let visible = catalog.visible_order(selection.active().map(WorkspaceId));
+                let position = visible.iter().position(|&index| index == 1).unwrap_or_else(|| {
+                    panic!("opened remote workspace left the bar: mirrored={mirrored}, selected={id}")
+                });
+                assert_eq!(
+                    *selected_position.get_or_insert(position),
+                    position,
+                    "remote chip moved after selection: mirrored={mirrored}, selected={id}"
+                );
+            }
+        }
+    }
+
+    // Real open routes, no chats or live connections. Indices after catalog
+    // normalization: two local folders, mirror, picker, legacy SSH.
+    fn remote_bar_document() -> WorkspacesFile {
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace":0, "collapsed_repo_groups":["local"],
+            "workspaces":[
+                {"name":"Local", "abbrev":"L", "dir":"/fixture/local", "color":"blue", "tabs":[]},
+                {"name":"Other folder", "abbrev":"O", "dir":"/fixture/other", "color":"green", "tabs":[]}
+            ]
+        })).unwrap();
+        open_mirror(&mut file, &remote(), &host()).unwrap();
+        file.open_remote_folder("mini", "Example Mac", "/fixture/project", true, 0, &[])
+            .unwrap();
+        file.workspaces[2].tabs.clear();
+        file.workspaces[3].tabs.clear();
+        file.workspaces.push(serde_json::from_value(serde_json::json!({
+            "name":"SSH folder", "abbrev":"S", "dir":"/fixture/ssh", "color":"pink", "tabs":[],
+            "remote_session":{"label":"fixture", "host_name":"Example", "ssh_target":"fixture.invalid",
+                "identity_file":"/fixture/key", "tmux_path":"tmux", "session_name":"fixture", "remote_dir":"/fixture/ssh", "shell_command":"sh"}
+        })).unwrap());
+        file.active_workspace = 0;
+        file
+    }
+
+    fn remote_bar_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        gpui::Entity<crate::Shell>,
+        &mut gpui::VisualTestContext,
+    ) {
+        crate::h2_tests::fixture_with(cx, false, |file| {
+            *file = serde_json::to_value(remote_bar_document()).unwrap();
+        })
+    }
+
+    #[gpui::test]
+    fn remote_bar_chrome_projection_retains_both_kinds(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, cx) = remote_bar_fixture(cx);
+        shell.read_with(cx, |shell, cx| {
+            let chrome = shell.chrome_workspaces(cx);
+            for index in [2, 3] {
+                assert!(chrome[index].placement.host_mirror, "remote index {index}");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn remote_bar_items_keep_remote_news_out_of_hidden_menu(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, cx) = remote_bar_fixture(cx);
+        shell.read_with(cx, |shell, cx| {
+            let mut input = shell.bar_input(cx);
+            assert_eq!(input.active, Some(WorkspaceId(1)));
+            // Give only the picker news: false must mean it is on the bar,
+            // rather than simply having no attention to hide.
+            input.workspaces[3].pr_news = Some(crate::workspace_bar::News {
+                label: "Fixture news".into(),
+                color: 0,
+            });
+            assert!(!input.hidden_news());
+            for index in [2, 3] {
+                assert!(
+                    input
+                        .items()
+                        .contains(&crate::workspace_bar::Item::Workspace(index))
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn remote_bar_mixed_catalog_chrome_slide_and_shortcut_order_agree(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, cx) = remote_bar_fixture(cx);
+        shell.update(cx, |shell, cx| {
+            shell.owner.update(cx, |owner, _| {
+                for id in [2, 4, 1, 3, 5] {
+                    owner.resumed_workspace_order(WorkspaceId(id));
+                }
+            });
+        });
+        shell.read_with(cx, |shell, cx| {
+            let input = shell.bar_input(cx);
+            let catalog = shell.owner.read(cx).iced_catalog().unwrap();
+            let expected = vec![3, 2, 0];
+            assert_eq!(catalog.visible_order(input.active), expected);
+            let chrome_order: Vec<_> = gitterm_core::workspace::visible_order(&input.layout())
+                .iter()
+                .map(|&i| input.workspaces[i].id.0 as usize - 1)
+                .collect();
+            assert_eq!(chrome_order, expected);
+            let chips: Vec<_> = input
+                .workspaces
+                .iter()
+                .map(|w| w.placement.clone())
+                .collect();
+            let active = input
+                .workspaces
+                .iter()
+                .position(|w| Some(w.id) == input.active)
+                .unwrap();
+            let slide: Vec<_> =
+                gitterm_core::workspace::slide_order(&chips, active, None, input.repos_on_bar)
+                    .iter()
+                    .map(|&i| input.workspaces[i].id.0 as usize - 1)
+                    .collect();
+            assert_eq!(slide, expected);
+            assert_eq!(shell.visible_workspace_indices(cx), expected);
+            let dots: Vec<_> = shell
+                .spine_input(cx)
+                .dots(crate::workspace_bar::Colors::new(true))
+                .iter()
+                .map(|dot| dot.workspace.0 as usize - 1)
+                .collect();
+            assert_eq!(dots, expected);
+        });
+        // Ctrl+digit uses the same visible slots, even after selection changes.
+        for (slot, id) in [(0, WorkspaceId(4)), (1, WorkspaceId(3))] {
+            shell.update_in(cx, |shell, window, cx| {
+                shell.select_workspace(slot, window, cx);
+                assert_eq!(shell.active_workspace(cx), Some(id));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn remote_bar_ssh_and_collapsed_local_folder_still_hide(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (_root, shell, cx) = remote_bar_fixture(cx);
+        shell.read_with(cx, |shell, cx| {
+            let input = shell.bar_input(cx);
+            let catalog = shell.owner.read(cx).iced_catalog().unwrap();
+            assert!(!input.repos_on_bar);
+            for index in [1, 4] {
+                assert!(!input.workspaces[index].placement.host_mirror);
+                assert!(input.layout().hidden.contains(&index));
+                assert!(
+                    !input
+                        .items()
+                        .contains(&crate::workspace_bar::Item::Workspace(index))
+                );
+                assert!(!catalog.visible_order(input.active).contains(&index));
+                assert!(
+                    catalog
+                        .visible_order(Some(WorkspaceId(index as u64 + 1)))
+                        .contains(&index)
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn remote_bar_park_unpark_and_close_both_kinds(cx: &mut gpui::TestAppContext) {
+        use gitterm_core::park::{Intent, Mode};
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let (root, shell, cx) = remote_bar_fixture(cx);
+        let source = root.path().join("iced");
+        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(desktop.clone()));
+            shell.update(cx, |shell, _| {
+                shell.set_remote_client(std::sync::Arc::new(Fake::default()))
+            });
+        });
+        for id in [WorkspaceId(3), WorkspaceId(4)] {
+            let target = shell.read_with(cx, |s, cx| s.workspace(id).park_target(cx));
+            shell.update_in(cx, |s, window, cx| {
+                s.park_workspace(&target, Mode::KeepRunning, window, cx)
+            });
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+            });
+            let key = shell.read_with(cx, |s, cx| {
+                let input = s.bar_input(cx);
+                let index = input.workspaces.iter().position(|w| w.id == id).unwrap();
+                let catalog = s.owner.read(cx).iced_catalog().unwrap();
+                assert!(
+                    !catalog
+                        .visible_order(input.active)
+                        .contains(&(id.0 as usize - 1))
+                );
+                assert!(
+                    !input
+                        .layout()
+                        .sections
+                        .iter()
+                        .any(|section| section.workspaces.contains(&index))
+                );
+                let chips: Vec<_> = input
+                    .workspaces
+                    .iter()
+                    .map(|w| w.placement.clone())
+                    .collect();
+                // Even pinning the parked workspace as a slide's previous panel
+                // cannot bring it back.
+                assert!(
+                    !gitterm_core::workspace::slide_order(
+                        &chips,
+                        0,
+                        Some(index),
+                        input.repos_on_bar
+                    )
+                    .contains(&index)
+                );
+                s.workspace(id).park_key(cx)
+            });
+            let name = key.name.clone();
+            shell.update_in(cx, |s, window, cx| {
+                s.park_intent(None, Intent::Resume(key), window, cx)
+            });
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+            });
+            shell.update_in(cx, |s, window, cx| {
+                s.select_workspace_id(WorkspaceId(1), window, cx)
+            });
+            shell.read_with(cx, |s, cx| {
+                let input = s.bar_input(cx);
+                assert!(
+                    s.owner
+                        .read(cx)
+                        .iced_catalog()
+                        .unwrap()
+                        .visible_order(input.active)
+                        .contains(&(id.0 as usize - 1))
+                );
+                assert!(
+                    input
+                        .items()
+                        .contains(&crate::workspace_bar::Item::Workspace(id.0 as usize - 1))
+                );
+            });
+            let target = shell.read_with(cx, |s, cx| s.workspace(id).park_target(cx));
+            shell.update_in(cx, |s, window, cx| {
+                s.park_intent(Some(&target), Intent::Close(target.uid), window, cx)
+            });
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+            });
+            shell.read_with(cx, |s, cx| {
+                let input = s.bar_input(cx);
+                assert!(
+                    !s.owner
+                        .read(cx)
+                        .iced_catalog()
+                        .unwrap()
+                        .visible_order(input.active)
+                        .contains(&(id.0 as usize - 1))
+                );
+                assert!(
+                    !input
+                        .items()
+                        .contains(&crate::workspace_bar::Item::Workspace(id.0 as usize - 1))
+                );
+            });
+            let file: WorkspacesFile =
+                serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap())
+                    .unwrap();
+            let closed = file.workspaces.iter().find(|w| w.name == name).unwrap();
+            assert!(!closed.active);
+            assert!(closed.done_at.is_some());
+            let reloaded = crate::workspace_config::IcedCatalog::from_document(&source, file);
+            assert!(!reloaded.workspaces.iter().any(|w| w.name == name));
+            assert!(reloaded.closed.iter().any(|w| w.name == name));
+        }
+        desktop.drain().wait().unwrap();
+        drop(_cleanup);
+    }
+
+    #[test]
     fn explicit_mirror_and_tab_suppression_survive_restart_and_find_reopen() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("workspaces.json");

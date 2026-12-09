@@ -2983,8 +2983,7 @@ impl Shell {
                         .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
                     placement: gitterm_core::workspace::BarChip {
                         group,
-                        host_mirror: saved
-                            .is_some_and(|w| crate::remote_workspaces::name(w).is_some()),
+                        host_mirror: saved.is_some_and(crate::workspace_config::stays_on_bar),
                         work: saved.is_some_and(|w| {
                             crate::remote_workspaces::name(w).is_some()
                                 || gitterm_core::work::catalog::is_work(
