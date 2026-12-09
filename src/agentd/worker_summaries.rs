@@ -67,7 +67,6 @@ impl GitTermAgentService {
             row.needs_input |= delegation.status == DelegationStatus::Blocked;
             row.attention |= row.needs_input;
             row.updated_at = safe_text(&delegation.updated_at);
-            row.created_at = safe_text(&delegation.created_at);
             rows.push(row);
         }
         Ok(rows)
@@ -117,7 +116,6 @@ fn task_summary(task: &TaskRecord) -> WorkerSummary {
             || task.attention.reason == Some(TaskAttentionReason::RequiresInput),
         branch: safe_text(&task.branch),
         updated_at: safe_text(&task.updated_at),
-        created_at: safe_text(&task.created_at),
         ..Default::default()
     }
 }
@@ -298,7 +296,6 @@ mod tests {
         let path = root.path().join("tasks.json");
         let mut value = serde_json::to_value(document()).unwrap();
         value["env"] = json!({"TOKEN":"fixture-env-secret"});
-        value["delegations"][0]["created_at"] = json!("2026-01-01T00:01:00Z");
         let before = serde_json::to_vec(&value).unwrap();
         std::fs::write(&path, &before).unwrap();
         // A writer may be holding its lock. This route must neither acquire nor modify it.
@@ -319,9 +316,6 @@ mod tests {
         assert_eq!(rows[0].branch, "task/orchard");
         assert_eq!(rows[1].delegation_kind, "implement");
         assert_eq!(rows[1].delegation_status, "requested");
-        assert_eq!(rows[0].created_at, "2026-01-01T00:00:00Z");
-        assert_eq!(rows[1].created_at, "2026-01-01T00:01:00Z");
-        assert_eq!(rows[2].created_at, "2026-01-01T00:00:00Z");
         assert_eq!(rows[2].title, "consult");
         assert!(rows[2].task_id.is_empty());
         assert_eq!(rows[1].parent_session_uid, "parent");

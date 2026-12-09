@@ -6957,9 +6957,12 @@ impl Shell {
     fn roster_for_view(&self, inputs: &chat::RosterInputs) -> chat::RosterProjection {
         #[cfg(test)]
         roster_sync_tests::PROJECTIONS.set(roster_sync_tests::PROJECTIONS.get() + 1);
-        chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
-            inputs.tabs[&worker.delegation_id]
-        })
+        let mut projection =
+            chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
+                inputs.tabs[&worker.delegation_id]
+            });
+        projection.ready = inputs.ready;
+        projection
     }
 
     fn sync_rosters(&mut self, cx: &mut Context<Self>) {
@@ -7075,7 +7078,6 @@ impl Shell {
                     continue;
                 }
                 let view = view.clone();
-                self.sync_remote_chat_roster(w.workspace.id, &view, cx);
                 let subscription = cx.subscribe_in(
                     &view,
                     window,

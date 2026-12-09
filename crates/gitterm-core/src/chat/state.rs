@@ -269,6 +269,8 @@ pub struct CheckoutContext {
 #[derive(Debug)]
 pub struct State {
     pub conversation: Vec<AgentEvent>,
+    /// Restored source clocks indexed by conversation entry; never sent as events.
+    pub history_source_times: history::HistorySourceTimes,
     #[cfg(feature = "runtime")]
     pub live_times: crate::chat_overview::LiveTimes,
     pub session_id: Option<String>,
@@ -293,6 +295,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             conversation: Vec::new(),
+            history_source_times: BTreeMap::new(),
             #[cfg(feature = "runtime")]
             live_times: Default::default(),
             session_id: None,
@@ -1059,6 +1062,7 @@ impl State {
             Intent::ResetHistory => {
                 self.request_instances.clear();
                 self.conversation.clear();
+                self.history_source_times.clear();
                 self.pending_requests.clear();
                 self.state = AgentSessionState::Idle;
                 self.history = HistoryLoad::NotLoaded;

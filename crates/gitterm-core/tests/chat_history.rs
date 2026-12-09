@@ -73,14 +73,11 @@ fn desktop_history_keeps_delivery_anchors_and_timing_while_phone_keeps_its_proje
             &[("d1".into(), "2026-11-05T10:00:00Z".into())]
         )),
         vec![
-            json!({"kind":"history_timestamp", "at_ms":1_793_872_800_000_i64, "at":"2026-11-05T10:00:00Z"}),
             prompt,
             json!({"kind":"turn_timing", "start_ms":1_793_872_800_000_i64}),
             json!({"kind":"delegation_anchor", "delegation_id":"d1"}),
-            json!({"kind":"history_timestamp", "at_ms":1_793_872_801_000_i64, "at":"2026-11-05T10:00:01Z"}),
             harness_payload(&start).unwrap(),
             subagent_time,
-            json!({"kind":"history_timestamp", "at_ms":1_793_872_804_000_i64, "at":"2026-11-05T10:00:04Z"}),
             json!({"kind":"turn_timing", "end_ms":1_793_872_804_000_i64}),
             harness_payload(&end).unwrap(),
             json!({"type":"user_prompt", "text":"next"}),

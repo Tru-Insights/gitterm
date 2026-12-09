@@ -146,8 +146,8 @@ fn late_page_card_keeps_the_readers_logical_scroll_anchor(cx: &mut TestAppContex
             }],
             cx,
         );
-        // Placement waits for rendering, including while the view is hidden.
-        assert_eq!(view.model.rows.len(), 200);
+        assert_eq!(view.model.rows.len(), 201);
+        assert!(!view.new_messages, "historical placement is not new output");
     });
     draw(cx);
     chat.read_with(cx, |view, cx| {
@@ -5397,4 +5397,63 @@ fn iced_question_tool_input_stays_and_only_pending_panel_disappears_on_resolutio
     assert!(cx.debug_bounds("pending-request-panel").is_none());
     assert!(cx.debug_bounds("question-sending").is_none());
     assert!(cx.debug_bounds("tool-input-0").is_some());
+}
+
+struct HiddenChat {
+    chat: Entity<ChatView>,
+    shown: bool,
+}
+impl Render for HiddenChat {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .when(self.shown, |view| view.child(self.chat.clone()))
+    }
+}
+
+#[gpui::test]
+fn hidden_chat_places_cards_at_arrival_before_subsequent_live_events(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        init(cx);
+    });
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let chat = cx.new(|cx| ChatView::new(vec![], window, cx));
+        let host = cx.new(|_| HiddenChat { chat, shown: false });
+        Root::new(host, window, cx)
+    });
+    let host = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<HiddenChat>().unwrap()
+    });
+    let chat = host.read_with(cx, |host, _| host.chat.clone());
+    draw(cx);
+    chat.update(cx, |view, cx| {
+        view.append_event(HarnessEvent::TextDelta("before".into()), cx);
+        view.set_delegations(
+            vec![crate::delegation::tests::card("implement", "running")],
+            cx,
+        );
+        assert_eq!(
+            view.model.rows[1].roster_id.as_deref(),
+            Some("dlg:review-1")
+        );
+        for _ in 0..100 {
+            view.append_event(HarnessEvent::TextDelta("after".into()), cx);
+        }
+    });
+    draw(cx); // the transcript remains hidden
+    host.update(cx, |host, cx| {
+        host.shown = true;
+        cx.notify();
+    });
+    draw(cx);
+    chat.read_with(cx, |view, _| {
+        assert_eq!(view.model.rows.len(), 3);
+        assert_eq!(view.model.rows[0].body, "before");
+        assert_eq!(
+            view.model.rows[1].roster_id.as_deref(),
+            Some("dlg:review-1")
+        );
+        assert_eq!(view.model.rows[2].body, "after".repeat(100));
+    });
 }

@@ -303,16 +303,8 @@ impl Controller {
             .into_iter()
             .map(|entry| gitterm_core::harness::transcript::TimedEntry { at: None, entry })
             .collect();
-        let history = gitterm_core::chat::history::history_timeline(entries, delegations)
-            .into_iter()
-            .map(|event| match event {
-                gitterm_core::chat::history::HistoryEvent::Harness(event) => {
-                    AgentEvent::Harness(event)
-                }
-                gitterm_core::chat::history::HistoryEvent::Other(value) => AgentEvent::Other(value),
-            })
-            .collect();
-        match self.adapter.complete_history(
+        let history = gitterm_core::chat::history::history_replay(entries, delegations);
+        match self.adapter.complete_history_replay(
             &ticket,
             &self.target,
             self.config.backend(),

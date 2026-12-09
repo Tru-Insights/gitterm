@@ -424,7 +424,10 @@ pub struct ChatModel {
     recorded_time: Option<u64>,
     recorded_source_time: Option<placement::SourceTime>,
     delegation_rows: HashMap<String, usize>,
+    delegation_anchors: HashMap<String, placement::HistoryPosition>,
     history_positions: Vec<placement::HistoryPosition>,
+    #[cfg(test)]
+    placement_work: std::cell::Cell<usize>,
     /// Structural insertions since the view last refreshed, in final row order.
     pub insertions: Vec<RowInsertion>,
     /// New text row id -> retained prefix id, for folds and find occurrences.
@@ -606,9 +609,6 @@ impl ChatModel {
         }
     }
     fn note(&mut self, kind: RowKind, scope: &str, text: String) -> usize {
-        // Later deltas must not merge across a visible source event: a late
-        // delegation can belong between this note and that later output.
-        self.streams.remove(scope);
         let body = if kind == RowKind::Error {
             preformatted(&text)
         } else {
@@ -737,11 +737,22 @@ impl ChatModel {
         events: &[gitterm_core::chat::state::AgentEvent],
         backend: Option<gitterm_core::chat::types::AgentBackend>,
     ) -> Self {
+        Self::from_timed_conversation(events, &Default::default(), backend)
+    }
+    pub fn from_timed_conversation(
+        events: &[gitterm_core::chat::state::AgentEvent],
+        times: &crate::chat::history::HistorySourceTimes,
+        backend: Option<gitterm_core::chat::types::AgentBackend>,
+    ) -> Self {
         let mut model = Self {
             replaying: true,
             ..Self::with_backend(backend)
         };
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
+            if let Some(at) = times.get(&index) {
+                model.recorded_source_time = Some((at.timestamp(), at.timestamp_subsec_nanos()));
+                model.recorded_time = at.timestamp_millis().try_into().ok();
+            }
             model.apply_agent(event);
         }
         model.completions.clear();
@@ -757,11 +768,6 @@ impl ChatModel {
         let source_time = self.recorded_source_time.take();
         self.live = true;
         let entry = match event {
-            AgentEvent::Other(value) if value["kind"] == "history_timestamp" => {
-                self.recorded_time = value["at_ms"].as_u64();
-                self.recorded_source_time = value["at"].as_str().and_then(placement::timestamp);
-                return vec![];
-            }
             AgentEvent::Harness(event) => Entry::Harness(event.clone()),
             AgentEvent::Other(value) if value["kind"] == "turn_timing" => Entry::TurnTiming {
                 start_ms: value["start_ms"].as_u64(),
@@ -834,21 +840,8 @@ impl ChatModel {
                 let Some(id) = value["delegation_id"].as_str() else {
                     return vec![];
                 };
-                let key = format!("dlg:{id}");
-                if self.delegation_rows.contains_key(id) {
-                    return vec![];
-                }
-                // Iced's newCard ends the current text/thinking segment.
-                self.streams.remove("");
-                let index = self.push(
-                    RowKind::Delegation,
-                    "",
-                    "Codex · requested".into(),
-                    String::new(),
-                );
-                self.rows[index].roster_id = Some(key);
-                self.delegation_rows.insert(id.into(), index);
-                return vec![index];
+                self.record_delegation_anchor(id);
+                return vec![];
             }
             // Iced's `legacyEvent`: what no other entry point takes (pi).
             AgentEvent::Other(value) if value.get("kind").is_none() => {
@@ -1020,6 +1013,10 @@ impl ChatModel {
                 state,
                 body,
             } => {
+                if title.is_empty() && body.is_empty() && state == "requested" {
+                    self.record_delegation_anchor(id);
+                    return;
+                }
                 let index = self.push(
                     RowKind::Delegation,
                     scope,

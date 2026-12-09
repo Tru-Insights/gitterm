@@ -1571,3 +1571,44 @@ fn golive20b_link_notices_are_transient_and_gap_replaces_history() {
         .any(|event| matches!(event, AgentEvent::Other(value) if value["text"] == "old history")));
     assert!(adapter.state().conversation.iter().any(|event| matches!(event, AgentEvent::Harness(HarnessEvent::TextDelta(text)) if text == "live after gap")));
 }
+
+#[test]
+fn history_source_times_follow_admission_prepend_and_reset() {
+    use crate::chat::history::HistoryReplay;
+    let mut adapter = ChatAdapter::default();
+    adapter.bind_session(Some("history-a".into()));
+    let (stale, _) = adapter.begin_history(target(), config()).unwrap();
+    adapter.bind_session(Some("history-b".into()));
+    let (ticket, _) = adapter.begin_history(target(), config()).unwrap();
+    let replay = HistoryReplay {
+        events: vec![AgentEvent::user_prompt("history")],
+        source_times: [(
+            0,
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000100Z").unwrap(),
+        )]
+        .into(),
+    };
+    assert!(adapter
+        .complete_history_replay(&stale, &target(), AgentBackend::Claude, Ok(replay.clone()))
+        .unwrap()
+        .is_none());
+    assert!(adapter.state().history_source_times.is_empty());
+    let source = adapter.state().runtime_stamp(target());
+    ingress(
+        &mut adapter,
+        &source,
+        HarnessEvent::TextDelta("live".into()),
+    );
+    adapter
+        .complete_history_replay(&ticket, &target(), AgentBackend::Claude, Ok(replay))
+        .unwrap()
+        .unwrap();
+    assert_eq!(adapter.state().conversation.len(), 2);
+    assert_eq!(adapter.state().history_source_times.len(), 1);
+    assert_eq!(
+        adapter.state().history_source_times[&0].timestamp_subsec_nanos(),
+        100_000
+    );
+    adapter.reset_history();
+    assert!(adapter.state().history_source_times.is_empty());
+}

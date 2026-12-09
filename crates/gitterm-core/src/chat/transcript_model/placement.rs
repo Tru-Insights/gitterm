@@ -2,34 +2,13 @@
 use super::*;
 use crate::chat::transcript_model::delegation::DelegationCard;
 
-/// Read-only remote projection. It contains no task ownership or mutation contract.
+/// Read-only card text; it contains no task ownership or mutation contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegationSummary {
     pub id: String,
     pub created_at: String,
     pub title: String,
     pub body: String,
-}
-
-#[cfg(feature = "runtime")]
-impl From<&crate::remote::protocol::v6::WorkerSummary> for DelegationSummary {
-    fn from(worker: &crate::remote::protocol::v6::WorkerSummary) -> Self {
-        Self {
-            id: worker.delegation_id.clone(),
-            created_at: worker.created_at.clone(),
-            title: format!(
-                "{} · {} · {}",
-                worker.delegation_kind, worker.title, worker.delegation_status
-            ),
-            body: literal(
-                &[worker.issue_key.as_str(), worker.branch.as_str()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            ),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +62,8 @@ impl ChatModel {
         let mut added = Vec::new();
         let mut changed = Vec::new();
         for card in cards {
+            #[cfg(test)]
+            self.placement_work.set(self.placement_work.get() + 1);
             let id = &card.delegation.delegation_id;
             let index = match self.delegation_rows.get(id) {
                 Some(&index) => index,
@@ -90,7 +71,10 @@ impl ChatModel {
                     let index = self.push(RowKind::Delegation, "", String::new(), String::new());
                     self.rows[index].roster_id = Some(format!("dlg:{id}"));
                     self.delegation_rows.insert(id.clone(), index);
-                    added.push(timestamp(&card.delegation.created_at));
+                    added.push((
+                        self.delegation_anchors.remove(id).map(|p| p.boundary),
+                        timestamp(&card.delegation.created_at),
+                    ));
                     index
                 }
             };
@@ -116,13 +100,20 @@ impl ChatModel {
         let mut added = Vec::new();
         let mut changed = Vec::new();
         for summary in summaries {
+            #[cfg(test)]
+            self.placement_work.set(self.placement_work.get() + 1);
             let index = match self.delegation_rows.get(&summary.id) {
                 Some(&index) => index,
                 None => {
                     let index = self.push(RowKind::Delegation, "", String::new(), String::new());
                     self.rows[index].roster_id = Some(format!("dlg:{}", summary.id));
-                    self.delegation_rows.insert(summary.id, index);
-                    added.push(timestamp(&summary.created_at));
+                    self.delegation_rows.insert(summary.id.clone(), index);
+                    added.push((
+                        self.delegation_anchors
+                            .remove(&summary.id)
+                            .map(|p| p.boundary),
+                        timestamp(&summary.created_at),
+                    ));
                     index
                 }
             };
@@ -134,6 +125,43 @@ impl ChatModel {
             }
         }
         self.place_added(start, added, changed)
+    }
+
+    /// Unfilled anchors are metadata, never visible placeholder rows.
+    pub(super) fn record_delegation_anchor(&mut self, id: &str) {
+        if self.delegation_rows.contains_key(id) || self.delegation_anchors.contains_key(id) {
+            return;
+        }
+        let boundary = self.history_boundary();
+        self.delegation_anchors.insert(
+            id.into(),
+            HistoryPosition {
+                at: (i64::MIN, 0),
+                boundary,
+            },
+        );
+    }
+
+    /// A complete owner roster has now resolved this replay's candidate anchors.
+    pub fn finish_delegation_roster(&mut self) {
+        self.delegation_anchors.clear();
+    }
+
+    fn history_boundary(&self) -> Boundary {
+        match self.streams.get("") {
+            Some(&(kind, row)) if row + 1 == self.rows.len() => Boundary {
+                row,
+                offset: Some(if kind == RowKind::Thinking {
+                    self.thinking.get(&row).map_or(0, String::len)
+                } else {
+                    self.rows[row].body.len()
+                }),
+            },
+            _ => Boundary {
+                row: self.rows.len(),
+                offset: None,
+            },
+        }
     }
 
     pub(super) fn record_history_position(&mut self, record: &Record) {
@@ -155,20 +183,7 @@ impl ChatModel {
         }
         // Even a non-rendering event (for example a subagent update) can
         // fall between two deltas that later merge into this root row.
-        let boundary = match self.streams.get("") {
-            Some(&(kind, row)) if row + 1 == self.rows.len() => Boundary {
-                row,
-                offset: Some(if kind == RowKind::Thinking {
-                    self.thinking.get(&row).map_or(0, String::len)
-                } else {
-                    self.rows[row].body.len()
-                }),
-            },
-            _ => Boundary {
-                row: self.rows.len(),
-                offset: None,
-            },
-        };
+        let boundary = self.history_boundary();
         self.history_positions
             .push(HistoryPosition { at, boundary });
     }
@@ -176,7 +191,7 @@ impl ChatModel {
     fn place_added(
         &mut self,
         start: usize,
-        times: Vec<Option<SourceTime>>,
+        times: Vec<(Option<Boundary>, Option<SourceTime>)>,
         mut changed: Vec<usize>,
     ) -> Vec<usize> {
         if times.is_empty() {
@@ -187,11 +202,15 @@ impl ChatModel {
             .split_off(start)
             .into_iter()
             .zip(times)
-            .map(|(row, at)| {
-                let boundary = at
-                    .and_then(|at| {
+            .map(|(row, (anchor, at))| {
+                let boundary = anchor.unwrap_or_else(|| {
+                    at.and_then(|at| {
                         self.history_positions
-                            .get(self.history_positions.partition_point(|p| p.at <= at))
+                            .get(self.history_positions.partition_point(|p| {
+                                #[cfg(test)]
+                                self.placement_work.set(self.placement_work.get() + 1);
+                                p.at <= at
+                            }))
                     })
                     .map_or(
                         Boundary {
@@ -199,7 +218,8 @@ impl ChatModel {
                             offset: None,
                         },
                         |p| p.boundary,
-                    );
+                    )
+                });
                 (boundary, at, row)
             })
             .collect();
@@ -217,7 +237,11 @@ impl ChatModel {
                 .zip(self.history_positions.last())
                 .is_some_and(|(at, last)| at < last.at)
             {
-                for position in &mut self.history_positions {
+                for position in self
+                    .history_positions
+                    .iter_mut()
+                    .chain(self.delegation_anchors.values_mut())
+                {
                     if position.boundary.row == start {
                         position.boundary.row += plans
                             .partition_point(|(_, at, _)| at.is_some_and(|at| at < position.at));
@@ -254,6 +278,7 @@ impl ChatModel {
             return changed;
         }
 
+        let ends_stream = plans.iter().any(|(boundary, _, _)| boundary.row == start);
         let old = std::mem::take(&mut self.rows);
         let mut plans = plans.into_iter().peekable();
         let mut first = vec![0; start + 1];
@@ -265,6 +290,8 @@ impl ChatModel {
         let mut slots = Vec::new();
         let mut ended_streams = HashSet::new();
         for (index, mut row) in old.into_iter().enumerate() {
+            #[cfg(test)]
+            self.placement_work.set(self.placement_work.get() + 1);
             while plans
                 .peek()
                 .is_some_and(|(b, _, _)| b.row == index && b.offset.unwrap_or(0) == 0)
@@ -373,11 +400,25 @@ impl ChatModel {
         }
         first[start] = self.rows.len();
         last[start] = self.rows.len();
-        for position in &mut self.history_positions {
+        for position in self
+            .history_positions
+            .iter_mut()
+            .chain(self.delegation_anchors.values_mut())
+        {
             let boundary = &mut position.boundary;
+            #[cfg(test)]
+            self.placement_work.set(self.placement_work.get() + 1);
             let coordinate = boundary.coordinate();
-            let begin = slots.partition_point(|slot| slot.boundary.coordinate() < coordinate);
-            let end = slots.partition_point(|slot| slot.boundary.coordinate() <= coordinate);
+            let begin = slots.partition_point(|slot| {
+                #[cfg(test)]
+                self.placement_work.set(self.placement_work.get() + 1);
+                slot.boundary.coordinate() < coordinate
+            });
+            let end = slots.partition_point(|slot| {
+                #[cfg(test)]
+                self.placement_work.set(self.placement_work.get() + 1);
+                slot.boundary.coordinate() <= coordinate
+            });
             let same = &slots[begin..end];
             let later = same.partition_point(|slot| slot.at.is_some_and(|at| at < position.at));
             if let Some(slot) = same.get(later) {
@@ -411,6 +452,9 @@ impl ChatModel {
         }
         self.streams
             .retain(|_, (_, index)| !ended_streams.contains(index));
+        if ends_stream {
+            self.streams.remove("");
+        }
         for (_, index) in self.streams.values_mut() {
             *index = last[*index];
         }
@@ -509,5 +553,55 @@ impl ChatModel {
         }
         merged.extend(positions);
         self.history_positions = merged;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_batch_work_is_bounded_at_ten_thousand_events_and_two_hundred_cards() {
+        let records: Vec<_> = (0..10_000)
+            .map(|n| Record {
+                at_ms: Some(n * 1000),
+                entry: Entry::Harness(HarnessEvent::TextDelta(format!("{n} "))),
+            })
+            .collect();
+        let mut model = ChatModel::from_records(&records);
+        let summaries: Vec<_> = (0..200)
+            .map(|n| DelegationSummary {
+                id: format!("page-{n}"),
+                title: "Review".into(),
+                body: String::new(),
+                created_at: chrono::DateTime::from_timestamp_millis(n * 50_000 + 500)
+                    .unwrap()
+                    .to_rfc3339(),
+            })
+            .collect();
+        model.upsert_delegation_summaries(summaries.clone());
+        assert_eq!(model.rows.len(), 401);
+        // Count source searches, row visits and boundary remapping comparisons.
+        // A per-card scan of all 10,000 source boundaries exceeds this budget.
+        assert!(
+            model.placement_work.get() < 32 * (10_000 + 200),
+            "placement operations: {}",
+            model.placement_work.get()
+        );
+        let before = model.placement_work.get();
+        assert!(model.upsert_delegation_summaries(summaries).is_empty());
+        assert_eq!(
+            model.placement_work.get() - before,
+            200,
+            "unchanged roster visits only its cards"
+        );
+    }
+    #[test]
+    fn finished_roster_drops_unfilled_request_metadata() {
+        let mut model = ChatModel::default();
+        model.record_delegation_anchor("absent");
+        assert_eq!(model.delegation_anchors.len(), 1);
+        assert!(model.rows.is_empty());
+        model.finish_delegation_roster();
+        assert!(model.delegation_anchors.is_empty());
     }
 }

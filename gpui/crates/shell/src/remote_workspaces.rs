@@ -23,8 +23,8 @@ pub(crate) const DETACH: &str = "remote_chat_tabs";
 const SUPPRESSED: &str = "suppressed_agent_chats";
 
 // A saved remote ID can be reused for a different host or credential identity.
-pub(crate) type WorkerKey = (String, String, String);
-pub(crate) fn worker_key(remote: &RemoteAgentConfig, workspace: &str) -> WorkerKey {
+type WorkerKey = (String, String, String);
+fn worker_key(remote: &RemoteAgentConfig, workspace: &str) -> WorkerKey {
     (
         remote.id.clone(),
         workspace.to_owned(),
@@ -723,19 +723,7 @@ impl Shell {
                                     match result {
                                         Ok(rows) => {
                                             s.remote.mirrors.worker_errors.remove(&key);
-                                            if s.remote.mirrors.workers.get(&key) != Some(&rows) {
-                                                s.remote.mirrors.workers.insert(key, rows);
-                                                let chats: Vec<_> = s.workspaces.iter().filter(|workspace| {
-                                                    s.owner.read(cx).iced_workspace(workspace.workspace.id)
-                                                        .is_some_and(|saved| remote_id(saved) == Some(&remote.id) && self::name(saved) == Some(name.as_str()))
-                                                }).flat_map(|workspace| workspace.panes.values().filter_map(|pane| {
-                                                    match &pane.read(cx).content {
-                                                        crate::pane::PaneContent::PreviewChat(chat) => Some((workspace.workspace.id, chat.clone())),
-                                                        _ => None,
-                                                    }
-                                                })).collect();
-                                                for (workspace, chat) in chats { s.sync_remote_chat_roster(workspace, &chat, cx); }
-                                            }
+                                            s.remote.mirrors.workers.insert(key, rows);
                                         }
                                         Err(error) => {
                                             eprintln!(
@@ -836,35 +824,6 @@ impl Shell {
             });
             sidebar.update(cx, |sidebar, cx| sidebar.set_mirror_workers(projection, cx));
         }
-    }
-
-    /// Read the latest owner snapshot on mount and on a changed worker poll.
-    pub(crate) fn sync_remote_chat_roster(
-        &self,
-        workspace: WorkspaceId,
-        chat: &gpui::Entity<crate::chat::ChatPane>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
-            return;
-        };
-        let Some(remote) = self
-            .remote
-            .remotes
-            .iter()
-            .find(|remote| Some(remote.id.as_str()) == remote_id(saved))
-        else {
-            return;
-        };
-        let Some(name) = name(saved).map(str::to_owned) else {
-            return;
-        };
-        let Some(workers) = self.remote.mirrors.workers.get(&worker_key(remote, &name)) else {
-            return;
-        };
-        chat.update(cx, |chat, cx| {
-            chat.set_remote_workers(remote, &name, workers, cx)
-        });
     }
     pub(crate) fn mirror_root(&self, workspace: WorkspaceId, cx: &gpui::App) -> Option<String> {
         if !self.live_chat_enabled(cx) {

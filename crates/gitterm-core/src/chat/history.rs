@@ -56,6 +56,26 @@ pub fn load_claude_session_with_delegations(
     cwd: &Path,
     delegations: &[(String, String)],
 ) -> Result<Vec<HistoryEvent>, String> {
+    load_claude_entries(projects, session_id, cwd)
+        .map(|entries| history_timeline(entries, delegations))
+}
+
+/// GPUI replay metadata stays outside the conversation and phone payloads.
+pub fn load_claude_session_replay(
+    projects: &Path,
+    session_id: &str,
+    cwd: &Path,
+    delegations: &[(String, String)],
+) -> Result<HistoryReplay, String> {
+    load_claude_entries(projects, session_id, cwd)
+        .map(|entries| history_replay(entries, delegations))
+}
+
+fn load_claude_entries(
+    projects: &Path,
+    session_id: &str,
+    cwd: &Path,
+) -> Result<Vec<TimedEntry>, String> {
     if session_id.is_empty()
         || !session_id
             .chars()
@@ -78,7 +98,7 @@ pub fn load_claude_session_with_delegations(
         }
         let path = directory.path().join(format!("{session_id}.jsonl"));
         match load_claude_history(&path) {
-            Ok(entries) => return Ok(history_timeline(entries, delegations)),
+            Ok(entries) => return Ok(entries),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Read saved Claude session {}: {e}", path.display())),
         }
@@ -786,6 +806,24 @@ impl From<TranscriptEntry> for HistoryEvent {
     }
 }
 
+/// Source clocks indexed by conversation position, including non-rendering events.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryReplay {
+    pub events: Vec<super::state::AgentEvent>,
+    pub source_times: HistorySourceTimes,
+}
+pub type HistorySourceTimes =
+    std::collections::BTreeMap<usize, chrono::DateTime<chrono::FixedOffset>>;
+
+impl From<Vec<super::state::AgentEvent>> for HistoryReplay {
+    fn from(events: Vec<super::state::AgentEvent>) -> Self {
+        Self {
+            events,
+            source_times: Default::default(),
+        }
+    }
+}
+
 fn history_subagent_started(ev: &HistoryEvent) -> Option<&str> {
     match ev {
         HistoryEvent::Harness(event) => subagent_started(event),
@@ -800,18 +838,44 @@ pub fn history_timeline(
     entries: Vec<TimedEntry>,
     delegations: &[(String, String)],
 ) -> Vec<HistoryEvent> {
-    let anchors = history_anchor_positions(&entries, delegations);
-    let mut anchors = anchors.into_iter().peekable();
+    build_history(entries, delegations, false).0
+}
+
+/// Retain exact source clocks and request positions for a roster arriving later.
+pub fn history_replay(entries: Vec<TimedEntry>, delegations: &[(String, String)]) -> HistoryReplay {
+    let (events, source_times) = build_history(entries, delegations, true);
+    HistoryReplay {
+        events: events
+            .into_iter()
+            .map(|event| match event {
+                HistoryEvent::Harness(event) => super::state::AgentEvent::Harness(event),
+                HistoryEvent::Other(value) => super::state::AgentEvent::Other(value),
+            })
+            .collect(),
+        source_times,
+    }
+}
+
+fn build_history(
+    entries: Vec<TimedEntry>,
+    delegations: &[(String, String)],
+    discover: bool,
+) -> (Vec<HistoryEvent>, HistorySourceTimes) {
+    let anchors = history_anchor_positions(&entries, delegations)
+        .into_iter()
+        .filter(|(_, id)| discover || delegations.iter().any(|(known, _)| known == id));
+    let mut anchors = anchors.peekable();
     let mut timeline = Vec::with_capacity(entries.len() + delegations.len());
+    let mut source_times = std::collections::BTreeMap::new();
     for (index, timed) in entries.into_iter().enumerate() {
         while let Some((_, id)) = anchors.next_if(|(at, _)| *at == index) {
             timeline.push(HistoryEvent::Other(anchor_payload(&id)));
         }
-        let at_ms = timed
+        let at = timed
             .at
             .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.timestamp_millis());
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let at_ms = at.map(|at| at.timestamp_millis());
         let event = HistoryEvent::from(timed.entry);
         let is_prompt = matches!(
             &event,
@@ -823,14 +887,14 @@ pub fn history_timeline(
             HistoryEvent::Harness(HarnessEvent::TurnCompleted { .. })
         );
         let started = history_subagent_started(&event).map(str::to_string);
-        if let Some(at_ms) = at_ms {
-            timeline.push(HistoryEvent::Other(serde_json::json!({
-                "kind": "history_timestamp", "at_ms": at_ms, "at": timed.at
-            })));
-        }
         if is_turn_end {
             if let Some(at_ms) = at_ms {
                 timeline.push(HistoryEvent::Other(turn_timing(None, Some(at_ms))));
+            }
+        }
+        if discover {
+            if let Some(at) = at {
+                source_times.insert(timeline.len(), at);
             }
         }
         timeline.push(event);
@@ -844,7 +908,7 @@ pub fn history_timeline(
         }
     }
     timeline.extend(anchors.map(|(_, id)| HistoryEvent::Other(anchor_payload(&id))));
-    timeline
+    (timeline, source_times)
 }
 
 #[cfg(test)]

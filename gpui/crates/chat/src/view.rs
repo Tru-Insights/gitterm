@@ -183,9 +183,7 @@ pub struct ChatView {
     pub(crate) review: review_ui::ReviewComposer,
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
-    pending_delegations: Option<Vec<crate::delegation::DelegationCard>>,
     delegation_summaries: Vec<crate::model::DelegationSummary>,
-    summaries_pending: bool,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
@@ -371,9 +369,7 @@ impl ChatView {
             review: review_ui::ReviewComposer::new(window, cx),
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
-            pending_delegations: None,
             delegation_summaries: vec![],
-            summaries_pending: false,
             roster_clocks: HashMap::new(),
             transcript_surface,
             visual_placements: Default::default(),
@@ -513,32 +509,16 @@ impl ChatView {
         for card in &mut cards {
             card.checkout_head = self.checkout_head.clone();
         }
-        if self.pending_delegations.is_none() && self.model.delegations_match(&cards) {
+        if self.model.delegations_match(&cards) {
+            self.model.finish_delegation_roster();
             return;
         }
-        if self.pending_delegations.as_ref() != Some(&cards) {
-            self.pending_delegations = Some(cards);
-            Self::notify_transcript(cx);
-        }
-    }
-
-    fn apply_delegations(
-        &mut self,
-        cards: Vec<crate::delegation::DelegationCard>,
-        cx: &mut Context<Self>,
-    ) {
         let count = self.model.rows.len();
         let following = self.scroller.read(cx).is_following_tail();
         // Registry order is newest-first; equal-time cards keep appearance order.
-        let cards = cards
-            .into_iter()
-            .rev()
-            .map(|mut card| {
-                card.checkout_head = self.checkout_head.clone();
-                card
-            })
-            .collect();
+        let cards = cards.into_iter().rev().collect();
         let changed = self.model.upsert_delegations(cards);
+        self.model.finish_delegation_roster();
         if !changed.is_empty() {
             self.refresh_rows(count, following, changed, cx);
         }
@@ -552,8 +532,7 @@ impl ChatView {
     ) {
         if self.delegation_summaries != summaries {
             self.delegation_summaries = summaries;
-            self.summaries_pending = true;
-            Self::notify_transcript(cx);
+            self.apply_delegation_summaries(cx);
         }
     }
 
@@ -1340,10 +1319,10 @@ impl ChatView {
         self.sync_activity_tick(cx);
         match update.presentation {
             Some(Presentation::Replay) => {
-                self.summaries_pending = true;
                 self.derived = derived::Cache::default();
-                self.model = ChatModel::from_conversation_for(
+                self.model = ChatModel::from_timed_conversation(
                     &state.conversation,
+                    &state.history_source_times,
                     self.composer_state.backend,
                 );
                 for row in &mut self.model.rows {
@@ -1384,6 +1363,7 @@ impl ChatView {
                 self.scroller
                     .update(cx, |scroller, cx| scroller.reset(self.model.rows.len(), cx));
                 self.reset_find(cx);
+                self.apply_delegation_summaries(cx);
             }
             Some(Presentation::Append(events)) => {
                 for event in events {
@@ -2024,7 +2004,7 @@ impl ChatView {
         }
         self.restore_history_after_fold(cx);
         self.sync_block_gaps(cx);
-        if !changed.is_empty() && !following {
+        if !changed.is_empty() && !following && insertions.is_empty() {
             self.new_messages = true;
         }
         let prompt = new_rows
@@ -2077,14 +2057,6 @@ impl Focusable for ChatView {
 }
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A hidden chat retains the owner's latest projection and does no
-        // placement or row work until the transcript is shown.
-        if let Some(cards) = self.pending_delegations.take() {
-            self.apply_delegations(cards, cx);
-        }
-        if std::mem::take(&mut self.summaries_pending) {
-            self.apply_delegation_summaries(cx);
-        }
         self.frame += 1;
         let palette = self.appearance.palette();
         // `set_read_only` has no window; the placeholder follows it here.

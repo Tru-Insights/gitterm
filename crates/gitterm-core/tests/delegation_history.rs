@@ -1,6 +1,7 @@
 use gitterm_core::chat::{
     history::{
-        history_anchor_positions, history_timeline, parse_claude_transcript_timed, HistoryEvent,
+        history_anchor_positions, history_replay, history_timeline, parse_claude_transcript_timed,
+        HistoryEvent,
     },
     state::AgentEvent,
     transcript_model::{delegation::DelegationCard, model::ChatModel},
@@ -31,14 +32,8 @@ fn transcript(requests: &[(&str, &str)]) -> String {
 fn replay(source: &str) -> ChatModel {
     // Agent-owned tasks have no app task store. Remote and agent-hosted
     // history also use this timeline before their asynchronous roster arrives.
-    let events: Vec<_> = history_timeline(parse_claude_transcript_timed(source), &[])
-        .into_iter()
-        .map(|event| match event {
-            HistoryEvent::Harness(event) => AgentEvent::Harness(event),
-            HistoryEvent::Other(value) => AgentEvent::Other(value),
-        })
-        .collect();
-    ChatModel::from_conversation(&events)
+    let replay = history_replay(parse_claude_transcript_timed(source), &[]);
+    ChatModel::from_timed_conversation(&replay.events, &replay.source_times, None)
 }
 
 fn page_transcript() -> String {
@@ -182,55 +177,6 @@ fn late_page_card_precedes_non_rendering_subagent_event_inside_merged_text() {
         order(&model),
         ["before", "dlg:first", "dlg:second", "after"]
     );
-}
-
-#[test]
-fn late_page_card_keeps_visible_notes_before_later_output() {
-    use gitterm_core::chat::transcript_model::{
-        events::{Entry, Record},
-        model::DelegationSummary,
-    };
-    use gitterm_core::chat::types::HarnessEvent;
-    for thinking in [false, true] {
-        for prompt in [false, true] {
-            let text = |value: &str| {
-                Entry::Harness(if thinking {
-                    HarnessEvent::ThinkingDelta(value.into())
-                } else {
-                    HarnessEvent::TextDelta(value.into())
-                })
-            };
-            let mut model = ChatModel::from_records(&[
-                Record {
-                    at_ms: Some(100),
-                    entry: text("before"),
-                },
-                Record {
-                    at_ms: Some(200),
-                    entry: Entry::Harness(HarnessEvent::ModelChanged("fixture".into())),
-                },
-                Record {
-                    at_ms: Some(300),
-                    entry: if prompt {
-                        Entry::UserPrompt("after".into())
-                    } else {
-                        text("after")
-                    },
-                },
-            ]);
-            model.upsert_delegation_summaries(vec![DelegationSummary {
-                id: "page".into(),
-                created_at: "1970-01-01T00:00:00.250Z".into(),
-                title: "Review".into(),
-                body: String::new(),
-            }]);
-            assert!(model.rows[0].body.contains("before"));
-            assert!(model.rows[1].body.contains("fixture"));
-            assert_eq!(model.rows[2].roster_id.as_deref(), Some("dlg:page"));
-            assert!(model.rows[3].body.contains("after"));
-            assert_eq!(model.rows.len(), 4);
-        }
-    }
 }
 
 #[test]
@@ -382,9 +328,7 @@ fn late_page_roster_batches_two_hundred_cards_in_ten_thousand_events() {
                 .to_rfc3339(),
         })
         .collect();
-    let before = std::time::Instant::now();
     model.upsert_delegation_summaries(summaries.clone());
-    eprintln!("10,000-event late batch: {:?}", before.elapsed());
     assert_eq!(model.rows.len(), 401);
     assert_eq!(model.rows[0].id, source_id);
     assert_eq!(
@@ -520,43 +464,6 @@ fn late_batch_orders_page_cards_once_and_request_anchor_wins() {
     assert_placed(&model, "review");
 }
 
-#[cfg(feature = "runtime")]
-#[test]
-fn remote_late_summary_uses_owner_creation_time_without_a_task_store() {
-    use gitterm_core::remote::protocol::v6::WorkerSummary;
-    use prost::Message;
-    let source = page_transcript();
-    let mut model = replay(&source);
-    let summary = WorkerSummary {
-        delegation_id: "remote-review".into(),
-        delegation_kind: "review".into(),
-        delegation_status: "completed".into(),
-        title: "Review".into(),
-        created_at: "2026-12-01T10:02:00Z".into(),
-        updated_at: "2026-12-01T11:00:00Z".into(),
-        ..Default::default()
-    };
-    let summary = WorkerSummary::decode(summary.encode_to_vec().as_slice()).unwrap();
-    model.upsert_delegation_summaries(vec![(&summary).into()]);
-    assert_eq!(
-        order(&model),
-        [
-            "prompt",
-            "before é",
-            "dlg:remote-review",
-            "after 🦀",
-            "last prompt"
-        ]
-    );
-    assert!(model
-        .upsert_delegation_summaries(vec![(&summary).into()])
-        .is_empty());
-    assert!(
-        model.rows[2].delegation.is_none(),
-        "remote summaries cannot grant local task actions"
-    );
-}
-
 fn card(id: &str) -> DelegationCard {
     let kind = match id {
         "review" => "review",
@@ -638,16 +545,14 @@ fn late_roster_populates_request_positions_in_long_history() {
         source.push_str(&transcript(std::slice::from_ref(request)));
     }
     let mut model = replay(&source);
-    let anchors: Vec<_> = model
-        .rows
-        .iter()
-        .filter(|row| {
-            row.roster_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("dlg:"))
-        })
-        .map(|row| (row.id, row.roster_id.clone()))
-        .collect();
+    assert!(
+        model.rows.iter().all(|row| !row
+            .roster_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("dlg:"))),
+        "unfilled anchors must not render"
+    );
+    let retained: Vec<_> = model.rows.iter().map(|row| row.id).collect();
     model.apply_agent(&AgentEvent::user_prompt("live output before the roster"));
     let rows_before_roster = model.rows.len();
     // The agent's roster is newest first, independently of transcript order.
@@ -655,21 +560,17 @@ fn late_roster_populates_request_positions_in_long_history() {
         model.upsert_delegation(card(id));
         assert_placed(&model, id);
     }
+    assert_eq!(model.rows.len(), rows_before_roster + ids.len());
     assert_eq!(
-        model.rows.len(),
-        rows_before_roster,
-        "late cards fill existing anchors"
-    );
-    assert_eq!(anchors.len(), 100);
-    assert_eq!(
-        anchors,
+        retained,
         model
             .rows
             .iter()
-            .filter(|row| row.delegation.is_some())
-            .map(|row| (row.id, row.roster_id.clone()))
+            .filter(|row| row.delegation.is_none())
+            .take(retained.len())
+            .map(|row| row.id)
             .collect::<Vec<_>>(),
-        "hydration preserves row identity"
+        "existing transcript rows retain identity"
     );
 }
 
@@ -773,5 +674,100 @@ fn request_result_id_accepts_mcp_envelopes_and_ignores_unrelated_results() {
             history_anchor_positions(&entries, &[]).is_empty(),
             "{tool}: {output}"
         );
+    }
+}
+
+#[test]
+fn resume_as_chat_copy_does_not_show_the_original_chats_cards() {
+    let source = transcript(&[("delegate_task", "worker")]);
+    let mut original = replay(&source);
+    original.upsert_delegation(card("worker"));
+    original.finish_delegation_roster();
+    let mut copy = replay(&source);
+    copy.finish_delegation_roster();
+    assert_eq!(
+        original
+            .rows
+            .iter()
+            .filter(|row| row.delegation.is_some())
+            .count(),
+        1
+    );
+    assert!(copy
+        .rows
+        .iter()
+        .all(|row| row.kind != gitterm_core::chat::transcript_model::model::RowKind::Delegation));
+    let events = history_timeline(parse_claude_transcript_timed(&source), &[]);
+    assert!(!events.iter().any(
+        |event| matches!(event, HistoryEvent::Other(value) if value["kind"] == "delegation_anchor")
+    ));
+}
+
+#[test]
+fn missing_delegation_does_not_leave_a_requested_stub_row() {
+    let mut model = replay(&transcript(&[
+        ("delegate_task", "worker"),
+        ("review_request", "missing"),
+    ]));
+    model.upsert_delegation(card("worker"));
+    model.finish_delegation_roster();
+    assert_eq!(
+        model
+            .rows
+            .iter()
+            .filter(
+                |row| row.kind == gitterm_core::chat::transcript_model::model::RowKind::Delegation
+            )
+            .count(),
+        1
+    );
+    assert_placed(&model, "worker");
+}
+
+#[test]
+fn replay_source_times_do_not_add_conversation_events() {
+    let entries = parse_claude_transcript_timed(&page_transcript());
+    let legacy = history_timeline(entries.clone(), &[]);
+    let replay = history_replay(entries, &[]);
+    assert_eq!(replay.events.len(), legacy.len());
+    assert_eq!(replay.source_times.len(), 4);
+    assert!(!replay.events.iter().any(
+        |event| matches!(event, AgentEvent::Other(value) if value["kind"] == "history_timestamp")
+    ));
+}
+
+#[test]
+fn mixed_late_batch_ends_the_open_stream_when_a_card_lands_at_the_tail() {
+    use gitterm_core::chat::transcript_model::events::{Entry, Record};
+    use gitterm_core::chat::types::HarnessEvent;
+    for thinking in [false, true] {
+        let event = |text: &str| {
+            if thinking {
+                HarnessEvent::ThinkingDelta(text.into())
+            } else {
+                HarnessEvent::TextDelta(text.into())
+            }
+        };
+        let mut model = ChatModel::from_records(&[
+            Record {
+                at_ms: Some(0),
+                entry: Entry::UserPrompt("prompt".into()),
+            },
+            Record {
+                at_ms: Some(1000),
+                entry: Entry::Harness(event("existing output")),
+            },
+        ]);
+        let mut historical = card("historical");
+        historical.delegation.created_at = "1970-01-01T00:00:00.500Z".into();
+        let mut tail = card("tail");
+        tail.delegation.created_at = "1970-01-01T00:00:02Z".into();
+        model.upsert_delegations(vec![historical, tail]);
+        model.apply_agent(&AgentEvent::Harness(event("new output")));
+        assert_eq!(model.rows.len(), 5);
+        assert!(model.rows[2].body.contains("existing output"));
+        assert!(!model.rows[2].body.contains("new output"));
+        assert_eq!(model.rows[3].roster_id.as_deref(), Some("dlg:tail"));
+        assert!(model.rows[4].body.contains("new output"));
     }
 }

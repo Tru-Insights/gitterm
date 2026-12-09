@@ -443,9 +443,9 @@ fn t06_t07_long_result_is_capped_at_320px_and_truncated_until_find(cx: &mut Test
     assert_eq!(full.matches("line").count(), 5_000);
 }
 
-/// O10: a delegation placeholder starts open, as Iced's `newCard`.
+/// An unresolved request position must not become a visible stub card.
 #[gpui::test]
-fn o10_delegation_placeholder_starts_open(cx: &mut TestAppContext) {
+fn unfilled_delegation_anchor_has_no_visible_row(cx: &mut TestAppContext) {
     let (chat, cx) = setup(vec![], cx);
     chat.update(cx, |view, cx| {
         let changed = view
@@ -456,7 +456,10 @@ fn o10_delegation_placeholder_starts_open(cx: &mut TestAppContext) {
         view.refresh_rows(0, true, changed, cx);
     });
     draw(cx);
-    assert!(row_view(&chat, 0, cx).read_with(cx, |row, _| row.open));
+    chat.read_with(cx, |view, cx| {
+        assert!(view.model.rows.is_empty());
+        assert_eq!(view.scroller.read(cx).item_count(), 0);
+    });
 }
 
 /// O12: Iced's showEdit replaces the diff, so a new input collapses Show all.
