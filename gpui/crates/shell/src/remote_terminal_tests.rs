@@ -417,7 +417,7 @@ fn tru150_pick_session(
     });
     for row in rows {
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let bounds = cx.debug_bounds(*row).expect("session picker row");
+        let bounds = cx.debug_bounds(row).expect("session picker row");
         cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     }
     shell.read_with(cx, |shell, _| assert!(shell.session_picker.is_none()));
