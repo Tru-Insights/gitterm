@@ -673,7 +673,30 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
 
 #[gpui::test]
 fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui::TestAppContext) {
+    picker_new_remote_chat(cx, false);
+}
+
+#[gpui::test]
+fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::TestAppContext) {
+    picker_new_remote_chat(cx, true);
+}
+
+fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
     let f = Fixture::new(cx, true);
+    if mirrored {
+        f.store
+            .edit_workspaces(|file| {
+                file.workspaces[0].extra.insert(
+                    "agent_workspace".into(),
+                    serde_json::json!("host-workspace"),
+                );
+                file.workspaces[0]
+                    .extra
+                    .insert("agent_enabled".into(), serde_json::json!(true));
+            })
+            .wait()
+            .unwrap();
+    }
     let mut store = crate::preview::tests::guarded_store(f.preview.root());
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, f.store.root());
     let layout = store.guard.as_ref().unwrap().preview().layout();
@@ -694,10 +717,25 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
         shell
     });
     shell.update_in(cx, |shell, window, cx| {
-        shell.new_claude_chat(None, window, cx);
-        shell.new_claude_chat(None, window, cx);
+        if mirrored {
+            shell.remote.connections.insert(
+                f.agent.id.clone(),
+                crate::remote_shell::Connection::Connected {
+                    capabilities: vec!["remote_tools_start".into()],
+                },
+            );
+        }
+        shell.open_session_picker(window, cx);
+        assert!(shell.session_picker.is_some());
+        assert!(shell.owner.read(cx).chats.is_empty());
     });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx
+        .debug_bounds("session-picker-row-0")
+        .expect("New chat row");
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     let pane = shell.read_with(cx, |shell, cx| {
+        assert!(shell.session_picker.is_none());
         assert!(
             shell.owner.read(cx).error.is_none(),
             "{:?}",
@@ -715,7 +753,26 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
     pane.read_with(cx, |pane, _| {
         assert!(pane.is_remote());
         assert_eq!(pane.cwd(), std::path::Path::new("/remote/project"));
+        assert_eq!(
+            pane.remote.as_ref().unwrap().tools_workspace.as_deref(),
+            mirrored.then_some("host-workspace")
+        );
     });
+    if mirrored {
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(shell.owner.read(cx).chats.len(), 1);
+            assert!(
+                shell
+                    .active(cx)
+                    .store
+                    .terminals
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        return;
+    }
     send(&pane, cx);
     let mut stream = call(&f, cx);
     assert!(matches!(stream.open, ClaudeChatOpen::Start { .. }));

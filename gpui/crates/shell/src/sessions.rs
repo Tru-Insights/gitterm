@@ -501,7 +501,15 @@ impl crate::Shell {
     ) -> crate::session_picker::PickerInputs {
         crate::session_picker::PickerInputs {
             chat: gitterm_core::settings::ChatDefaults::default().new_chat_selection(),
-            local_workspace: self.local,
+            local_workspace: self.active_workspace(cx).is_some_and(|id| {
+                self.owner.read(cx).iced_workspace(id).is_none_or(|saved| {
+                    !saved.is_legacy_remote()
+                        && !matches!(
+                            saved.location,
+                            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                        )
+                })
+            }),
             acp_chats: if self.live_chat_enabled(cx) {
                 crate::chat::live_acp_catalog(&self.chat_defaults)
             } else {
@@ -516,14 +524,6 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if let Some(saved) = self
-            .active_workspace(cx)
-            .and_then(|id| self.owner.read(cx).iced_workspace(id))
-            && crate::remote_workspaces::name(saved).is_some()
-        {
-            self.new_claude_chat(None, window, cx);
-            return;
-        }
         self.open_picker(None, window, cx)
     }
     /// The session picker, over a task when `task` is set (Iced `TaskChildAdd`).
