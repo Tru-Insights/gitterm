@@ -506,9 +506,9 @@ impl LivePrs {
                     .watch
                     .begin(token, at, wall);
             }
-            self.input_gates.lock().unwrap().source_failed = true;
-            snapshot.watch = prs::WatchFile::try_load(&prs::WatchFile::path_in(&self.root))?;
-            self.input_gates.lock().unwrap().source_failed = false;
+            // An unreadable watch file starts empty, as before, and the next
+            // save replaces it. Failing here would stop live PR status for good.
+            snapshot.watch = prs::WatchFile::load(&prs::WatchFile::path_in(&self.root));
         }
         if !reload_watch && self.input_gates.lock().unwrap().error.is_some() {
             let gates = self.input_gates.lock().unwrap();

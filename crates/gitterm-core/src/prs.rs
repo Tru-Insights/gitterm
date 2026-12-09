@@ -780,25 +780,22 @@ impl WatchFile {
     /// (the file is left alone until the next save replaces it).
     #[cfg(feature = "runtime")]
     pub fn load(path: &Path) -> Self {
-        Self::try_load(path).unwrap_or_else(|error| {
-            eprintln!("{error}; starting empty");
-            Self::default()
-        })
-    }
-    #[cfg(feature = "runtime")]
-    pub fn try_load(path: &Path) -> Result<Self, String> {
-        crate::file_read_cache::read(path, || match std::fs::read(path) {
+        let loaded = crate::file_read_cache::read(path, || match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                 format!(
-                    "[pr-watch] {} is not a watch file ({error})",
+                    "[pr-watch] {} is not a watch file ({error}); starting empty",
                     path.display()
                 )
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!(
-                "[pr-watch] cannot read {}: {error}",
+                "[pr-watch] cannot read {}: {error}; starting empty",
                 path.display()
             )),
+        });
+        loaded.unwrap_or_else(|error| {
+            eprintln!("{error}");
+            Self::default()
         })
     }
 
