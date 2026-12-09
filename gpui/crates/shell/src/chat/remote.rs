@@ -475,7 +475,7 @@ impl ChatPane {
         self.history_loading = true;
         let agent_id = self.agent_chat_id();
         let load = cx.background_executor().spawn(async move {
-            let events = remote.client.chat_history(&remote.agent, &id)?;
+            let events = remote.client.chat_history_replay(&remote.agent, &id)?;
             let running = if attach_running && (remote.agent_local || agent_id.is_some()) {
                 Ok(agent_id)
             } else if attach_running {
@@ -495,7 +495,7 @@ impl ChatPane {
                     Ok((events, running)) => (Ok(events), running),
                     Err(error) => (Err(error), Ok(None)),
                 };
-                match pane.controller.adapter.complete_history(
+                match pane.controller.adapter.complete_history_replay(
                     &ticket,
                     &pane.controller.target,
                     gitterm_core::chat::types::AgentBackend::Claude,

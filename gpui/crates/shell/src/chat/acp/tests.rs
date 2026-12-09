@@ -700,9 +700,13 @@ fn acp_replay_restores_requested_worker_anchor() {
             )
             .is_some()
     );
-    let model = gitterm_gpui_chat::model::ChatModel::from_conversation(
+    let mut model = gitterm_gpui_chat::model::ChatModel::from_conversation(
         &controller.adapter.state().conversation,
     );
+    assert!(model.rows.iter().all(|row| row.delegation.is_none()));
+    model.upsert_delegation(serde_json::from_value(serde_json::json!({
+        "delegation":{"delegation_id":"placeholder-worker","kind":"implement","parent":{"session_uid":"placeholder-parent","workspace":"Fixture","cwd":"/fixture"},"child":{"runner":"task_session","task_id":"placeholder-task","preset_name":"Codex"},"brief":"Fixture","status":{"state":"running"},"created_at":"unknown","updated_at":"unknown"}
+    })).unwrap());
     let anchor = model
         .rows
         .iter()

@@ -3654,6 +3654,14 @@ mod tests {
             &delegations,
         )
         .unwrap();
+        let model = gitterm_gpui_chat::model::ChatModel::from_records(&saved.records);
+        assert!(
+            model
+                .rows
+                .iter()
+                .all(|row| row.kind != gitterm_gpui_chat::model::RowKind::Delegation),
+            "imported unresolved anchors must not render stub cards"
+        );
         let order: Vec<String> = saved
             .records
             .iter()

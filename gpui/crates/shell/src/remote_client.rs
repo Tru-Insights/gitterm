@@ -116,6 +116,14 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
         Err("Remote chat history unavailable".into())
     }
+    /// Exact source times travel beside, rather than inside, the conversation.
+    fn chat_history_replay(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+    ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
+        self.chat_history(remote, id).map(Into::into)
+    }
     fn chat_preview(
         &self,
         _remote: &RemoteAgentConfig,
@@ -365,21 +373,19 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         id: &str,
     ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
+        self.chat_history_replay(remote, id)
+            .map(|replay| replay.events)
+    }
+    fn chat_history_replay(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+    ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
         let entries = block_on(backend.claude_chat_history(id.into()))?
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        Ok(gitterm_core::chat::history::history_timeline(entries, &[])
-            .into_iter()
-            .map(|event| match event {
-                gitterm_core::chat::history::HistoryEvent::Harness(event) => {
-                    gitterm_core::chat::state::AgentEvent::Harness(event)
-                }
-                gitterm_core::chat::history::HistoryEvent::Other(value) => {
-                    gitterm_core::chat::state::AgentEvent::Other(value)
-                }
-            })
-            .collect())
+        Ok(gitterm_core::chat::history::history_replay(entries, &[]))
     }
     fn list_workspaces(
         &self,

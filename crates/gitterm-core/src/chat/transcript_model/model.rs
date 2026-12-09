@@ -1,6 +1,10 @@
 #[path = "roster.rs"]
 pub mod roster;
 
+#[path = "placement.rs"]
+mod placement;
+pub use placement::RowInsertion;
+
 use crate::chat::transcript_model::events::*;
 use serde_json::Value;
 use std::{
@@ -418,6 +422,16 @@ pub struct ChatModel {
     turn_end: HashMap<String, u64>,
     next_id: u64,
     recorded_time: Option<u64>,
+    recorded_source_time: Option<placement::SourceTime>,
+    delegation_rows: HashMap<String, usize>,
+    delegation_anchors: HashMap<String, placement::HistoryPosition>,
+    history_positions: Vec<placement::HistoryPosition>,
+    #[cfg(test)]
+    placement_work: std::cell::Cell<usize>,
+    /// Structural insertions since the view last refreshed, in final row order.
+    pub insertions: Vec<RowInsertion>,
+    /// New text row id -> retained prefix id, for folds and find occurrences.
+    pub split_rows: Vec<(u64, u64)>,
     /// The harness, for Iced's `harnessName()` and `isAcp()` in notes.
     pub backend: Option<gitterm_core::chat::types::AgentBackend>,
     /// Ids of tool rows whose result arrived since the view last drained
@@ -711,6 +725,8 @@ impl ChatModel {
         model.reopened.clear();
         model.live = false;
         model.replaying = false;
+        model.insertions.clear();
+        model.split_rows.clear();
         model
     }
     /// Rows are a disposable projection of core State::conversation.
@@ -721,21 +737,34 @@ impl ChatModel {
         events: &[gitterm_core::chat::state::AgentEvent],
         backend: Option<gitterm_core::chat::types::AgentBackend>,
     ) -> Self {
+        Self::from_timed_conversation(events, &Default::default(), backend)
+    }
+    pub fn from_timed_conversation(
+        events: &[gitterm_core::chat::state::AgentEvent],
+        times: &crate::chat::history::HistorySourceTimes,
+        backend: Option<gitterm_core::chat::types::AgentBackend>,
+    ) -> Self {
         let mut model = Self {
             replaying: true,
             ..Self::with_backend(backend)
         };
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
+            if let Some(at) = times.get(&index) {
+                model.recorded_source_time = Some((at.timestamp(), at.timestamp_subsec_nanos()));
+            }
             model.apply_agent(event);
         }
         model.completions.clear();
         model.reopened.clear();
         model.live = false;
         model.replaying = false;
+        model.insertions.clear();
+        model.split_rows.clear();
         model
     }
     pub fn apply_agent(&mut self, event: &gitterm_core::chat::state::AgentEvent) -> Vec<usize> {
         use gitterm_core::chat::state::AgentEvent;
+        let source_time = self.recorded_source_time.take();
         self.live = true;
         let entry = match event {
             AgentEvent::Harness(event) => Entry::Harness(event.clone()),
@@ -810,24 +839,8 @@ impl ChatModel {
                 let Some(id) = value["delegation_id"].as_str() else {
                     return vec![];
                 };
-                let key = format!("dlg:{id}");
-                if self
-                    .rows
-                    .iter()
-                    .any(|row| row.roster_id.as_deref() == Some(&key))
-                {
-                    return vec![];
-                }
-                // Iced's newCard ends the current text/thinking segment.
-                self.streams.remove("");
-                let index = self.push(
-                    RowKind::Delegation,
-                    "",
-                    "Codex · requested".into(),
-                    String::new(),
-                );
-                self.rows[index].roster_id = Some(key);
-                return vec![index];
+                self.record_delegation_anchor(id);
+                return vec![];
             }
             // Iced's `legacyEvent`: what no other entry point takes (pi).
             AgentEvent::Other(value) if value.get("kind").is_none() => {
@@ -863,6 +876,7 @@ impl ChatModel {
             _ => None,
         };
         let at_ms = self.recorded_time.take();
+        self.recorded_source_time = source_time;
         let changed = self.apply(&Record { at_ms, entry });
         if let Some(images) = images {
             if let Some(&index) = changed.first() {
@@ -899,29 +913,7 @@ impl ChatModel {
         &mut self,
         card: crate::chat::transcript_model::delegation::DelegationCard,
     ) -> Vec<usize> {
-        let key = format!("dlg:{}", card.delegation.delegation_id);
-        let index = self
-            .rows
-            .iter()
-            .position(|row| row.roster_id.as_deref() == Some(&key))
-            .unwrap_or_else(|| {
-                self.streams.remove("");
-                self.push(RowKind::Delegation, "", String::new(), String::new())
-            });
-        let row = &mut self.rows[index];
-        if row.delegation.as_ref() == Some(&card) {
-            return vec![];
-        }
-        row.title = format!(
-            "{} · {} · {}",
-            card.header(),
-            card.target(),
-            card.state_text(crate::chat::transcript_model::composer::now_ms())
-        );
-        row.body = card.body();
-        row.roster_id = Some(key);
-        row.delegation = Some(card);
-        vec![index]
+        self.upsert_delegations(vec![card])
     }
     /// Iced's `turn` once live: the first row of the turn in flight.
     pub fn live_turn_start(&self) -> Option<usize> {
@@ -933,6 +925,7 @@ impl ChatModel {
     /// Returns changed row indexes so UI text state can update without scanning history.
     pub fn apply(&mut self, record: &Record) -> Vec<usize> {
         self.live = true;
+        self.record_history_position(record);
         let mut changed = vec![];
         self.entry(&record.entry, record.at_ms, "", &mut changed);
         changed.sort_unstable();
@@ -1019,6 +1012,10 @@ impl ChatModel {
                 state,
                 body,
             } => {
+                if title.is_empty() && body.is_empty() && state == "requested" {
+                    self.record_delegation_anchor(id);
+                    return;
+                }
                 let index = self.push(
                     RowKind::Delegation,
                     scope,
@@ -1026,6 +1023,7 @@ impl ChatModel {
                     literal(body),
                 );
                 self.rows[index].roster_id = Some(format!("dlg:{id}"));
+                self.delegation_rows.insert(id.clone(), index);
                 changed.push(index);
             }
         }
@@ -2469,6 +2467,49 @@ mod transcript_parity_tests {
 mod delivery_and_timing_tests {
     use super::*;
     use gitterm_core::chat::{history::DELIVERY_SOURCE_LINE, state::AgentEvent};
+
+    #[test]
+    fn replay_source_times_do_not_change_completed_turns() {
+        let events = vec![
+            AgentEvent::user_prompt("first"),
+            AgentEvent::Other(serde_json::json!({"kind":"turn_timing", "start_ms":1000})),
+            AgentEvent::Harness(HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            }),
+            AgentEvent::Harness(HarnessEvent::TextDelta("answer".into())),
+            AgentEvent::user_prompt("follow-up"),
+            AgentEvent::Other(serde_json::json!({"kind":"turn_timing", "end_ms":146000})),
+            AgentEvent::Harness(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Value::Null,
+                cost_usd: None,
+                rate_limit: None,
+            }),
+        ];
+        // Source clocks locate cards; saved timing markers determine turn labels.
+        let times = (0..events.len())
+            .map(|index| {
+                (
+                    index,
+                    chrono::DateTime::from_timestamp_millis(10_000 + index as i64 * 1000)
+                        .unwrap()
+                        .fixed_offset(),
+                )
+            })
+            .collect();
+        let plain = ChatModel::from_conversation_for(&events, None);
+        let timed = ChatModel::from_timed_conversation(&events, &times, None);
+        assert_eq!(plain.completed_turns.len(), 1);
+        assert_eq!(plain.completed_turns[0].duration_ms, Some(145000));
+        assert_eq!(timed.completed_turns.len(), plain.completed_turns.len());
+        for (actual, expected) in timed.completed_turns.iter().zip(&plain.completed_turns) {
+            assert_eq!(actual.succeeded, expected.succeeded);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.duration_ms, expected.duration_ms);
+            assert_eq!(actual.segments, expected.segments);
+        }
+    }
 
     #[test]
     fn source_and_legacy_footer_deliveries_use_the_iced_card_fields() {

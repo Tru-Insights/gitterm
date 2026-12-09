@@ -51,6 +51,7 @@ fn fixture(
         persistent: true,
         calls,
         history: Mutex::new(vec![]),
+        history_replay: Mutex::new(None),
         running: Mutex::new(None),
         local_opens: Mutex::new(vec![]),
     });
