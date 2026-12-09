@@ -86,7 +86,35 @@ pub struct LivePrs {
     branches_pending: Arc<Mutex<VecDeque<crate::work::pr_discovery::TaskBranch>>>,
     focused: Arc<Mutex<FocusRefreshes>>,
     worker_scans: Arc<Mutex<crate::worker_prs::Scans>>,
+    worker_requested: Arc<AtomicBool>,
+    worker_serial: Arc<Mutex<()>>,
+    #[cfg(test)]
+    snapshot_copies: Arc<std::sync::atomic::AtomicU64>,
     home: Option<PathBuf>,
+    background_owner: Arc<Mutex<Option<Arc<crate::find::SharedLocalIndex>>>>,
+    input_gates: Arc<Mutex<InputGates>>,
+}
+#[derive(Default)]
+struct InputGates {
+    discovery: crate::find::watch::Gate,
+    watch: crate::find::watch::Gate,
+    workers: crate::find::watch::Gate,
+    worker_files: Option<[Option<crate::file_read_cache::Stamp>; 2]>,
+    worker_safety: bool,
+    prune_at: Option<chrono::DateTime<chrono::Utc>>,
+    expiry: Option<chrono::DateTime<chrono::Utc>>,
+    error: Option<String>,
+    source_failed: bool,
+    #[cfg(test)]
+    validation_reads: usize,
+    #[cfg(test)]
+    worker_reads: usize,
+    #[cfg(test)]
+    watch_reads: usize,
+}
+struct WorkerAdmission {
+    token: crate::find::watch::Token,
+    files: [Option<crate::file_read_cache::Stamp>; 2],
 }
 #[derive(PartialEq, Eq)]
 struct DiscoveryInputs {
@@ -94,7 +122,8 @@ struct DiscoveryInputs {
     files: BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
     // Exactly the Claude chats catch_up_workspace_prs reads, including their
     // direct subagent files. Reuse ownership until the catalog/index changes.
-    transcripts: BTreeMap<PathBuf, Option<std::time::SystemTime>>,
+    transcripts: BTreeMap<PathBuf, chat_facts::runtime::TranscriptInputs>,
+    fallback: bool,
 }
 impl DiscoveryInputs {
     fn read(
@@ -103,6 +132,7 @@ impl DiscoveryInputs {
         transcripts: &[PathBuf],
     ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
+        let mut fallback = false;
         for path in [
             root.join("tasks.json"),
             root.join("workspaces.json"),
@@ -118,6 +148,7 @@ impl DiscoveryInputs {
                 crate::file_read_cache::stamp(&dir)
                     .map_err(|e| format!("Stat PR directory {}: {e}", dir.display()))?,
             );
+            let leaf = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -126,46 +157,81 @@ impl DiscoveryInputs {
             for entry in entries {
                 let path = entry.map_err(|e| format!("Read PR input: {e}"))?.path();
                 if path.extension().is_some_and(|e| e == "json") {
+                    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink())
+                        && std::fs::canonicalize(&path)
+                            .is_ok_and(|target| !target.starts_with(&leaf))
+                    {
+                        fallback = true;
+                    }
                     let stamp = crate::file_read_cache::stamp(&path)
                         .map_err(|e| format!("Stat PR input {}: {e}", path.display()))?;
                     files.insert(path, stamp);
                 }
             }
         }
+        let transcripts: BTreeMap<_, _> = transcripts
+            .iter()
+            .map(|path| {
+                chat_facts::runtime::transcript_inputs(path).map(|inputs| (path.clone(), inputs))
+            })
+            .collect::<Result<_, _>>()?;
+        fallback |= transcripts.values().any(|inputs| inputs.1);
         Ok(Self {
             generation,
             files,
-            transcripts: transcripts
-                .iter()
-                .map(|path| {
-                    (
-                        path.clone(),
-                        chat_facts::runtime::transcript_inputs_modified(path),
-                    )
-                })
-                .collect(),
+            fallback,
+            transcripts,
         })
     }
+}
+impl DiscoveryInputs {
+    fn verify_changed(
+        &self,
+        root: &std::path::Path,
+        previous: Option<&Self>,
+    ) -> Result<(), String> {
+        for (path, stamp) in &self.files {
+            if previous.and_then(|p| p.files.get(path)) == Some(stamp) || stamp.is_none() {
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            if path.parent() == Some(chat_facts::facts_dir(root).as_path()) {
+                chat_facts::load_facts(path)?;
+            } else if path.parent() == Some(merge_plan::plans_dir(root).as_path())
+                && merge_plan::read_plan(path)?.root_chat_id.is_empty()
+            {
+                return Err(format!(
+                    "PR merge plan {} names no root chat",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+fn discovery_expiry(
+    discovery: &crate::work::pr_discovery::Discovery,
+    index: &[crate::chats::ChatIndexEntry],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    discovery
+        .branches
+        .iter()
+        .map(|(origin, _)| origin.started_at + chrono::Duration::days(14))
+        .chain(index.iter().map(|entry| {
+            chrono::DateTime::<chrono::Utc>::from(entry.mtime + crate::work::summary::RECENT_WINDOW)
+        }))
+        .filter(|expiry| *expiry >= discovery.derived_at)
+        .min()
 }
 fn discovery_expired(
     discovery: &crate::work::pr_discovery::Discovery,
     index: &[crate::chats::ChatIndexEntry],
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let before = discovery.derived_at;
-    // Instant schedules polling, but stops during macOS sleep. Age-based
-    // projections must use the wall time actually passed to their derivation.
-    if now < before {
-        return true;
-    }
-    discovery.branches.iter().any(|(origin, _)| {
-        let expiry = origin.started_at + chrono::Duration::days(14);
-        expiry >= before && expiry < now
-    }) || index.iter().any(|entry| {
-        let expiry: chrono::DateTime<chrono::Utc> =
-            (entry.mtime + crate::work::summary::RECENT_WINDOW).into();
-        expiry >= before && expiry < now
-    })
+    now < discovery.derived_at
+        || discovery_expiry(discovery, index).is_some_and(|expiry| expiry < now)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -209,9 +275,16 @@ impl LivePrs {
             branches_pending: Default::default(),
             focused: Default::default(),
             worker_scans: Default::default(),
+            worker_requested: Default::default(),
+            worker_serial: Default::default(),
+            #[cfg(test)]
+            snapshot_copies: Default::default(),
+            background_owner: Default::default(),
+            input_gates: Default::default(),
         }
     }
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
+        self.worker_requested.store(true, Ordering::SeqCst);
         let Some(delegation) = store.delegation(id) else {
             return;
         };
@@ -279,28 +352,167 @@ impl LivePrs {
         })
     }
     fn try_snapshot(&self) -> Result<Snapshot, String> {
+        #[cfg(test)]
+        {
+            self.snapshot_copies.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(lock(&self.snapshot, "Read PR snapshot")?.clone())
+    }
+    /// Called once by the agent service before starting its background loops.
+    pub fn register_background(&self) -> Result<(), String> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch owner stopped".into());
+        }
+        let mut registration = lock(&self.background_owner, "Register PR input owner")?;
+        if registration.is_some() {
+            return Ok(());
+        }
+        if let Some(home) = &self.home {
+            let owner = crate::find::shared_local_index(home);
+            owner.register_background(&self.root)?;
+            if self.stopped.load(Ordering::SeqCst) {
+                owner.release_background()?;
+                return Err("PR watch owner stopped".into());
+            }
+            *registration = Some(owner);
+        }
+        Ok(())
     }
     pub fn refresh(&self) -> Result<(), String> {
         self.read_cache
             .scope(|| self.refresh_cached(chrono::Utc::now()))
     }
+    pub fn refresh_background(&self) -> Result<(), String> {
+        self.refresh()
+    }
     fn refresh_cached(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
         let _refresh = lock(&self.refresh_serial, "Refresh PR watch")?;
+        let result = self.refresh_inputs_cached(now);
+        if lock(&self.background_owner, "Read PR input owner")?.is_some() {
+            let mut gates = self.input_gates.lock().unwrap();
+            gates.error = result.as_ref().err().cloned();
+            if result.is_err() && !gates.source_failed {
+                gates.discovery.retry_publication();
+                gates.watch.retry_publication();
+            }
+        }
+        result
+    }
+    fn refresh_inputs_cached(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Ok(());
+            return Err("PR watch owner stopped".into());
+        }
+        let owner = lock(&self.background_owner, "Read PR input owner")?.clone();
+        if let Some(owner) = &owner {
+            owner.inputs.probe(Instant::now())?;
+        }
+        let wall = std::time::SystemTime::from(now);
+        let at = Instant::now();
+        // A source safety deadline cannot drift when unrelated config writes
+        // advance discovery's own validation clock.
+        let source_safety = owner
+            .as_ref()
+            .is_some_and(|owner| owner.safety_due(at, wall));
+        let mut safety_index = None;
+        if source_safety {
+            let token = owner
+                .as_ref()
+                .unwrap()
+                .inputs
+                .token(crate::find::watch::Domain::Discovery);
+            {
+                let mut gates = self.input_gates.lock().unwrap();
+                gates.discovery.begin(token, at, wall);
+                gates.source_failed = true;
+                gates.worker_safety = true;
+            }
+            safety_index = Some(owner.as_ref().unwrap().refresh_background()?);
+            self.poll_worker_jobs_cached()?;
+        }
+        if let Some(owner) = &owner {
+            let gates = self.input_gates.lock().unwrap();
+            let discovery = lock(&self.discovery, "Read discovery deadlines")?;
+            let time_due = discovery.as_ref().is_none_or(|d| now < d.derived_at)
+                || gates.expiry.is_some_and(|expiry| expiry < now)
+                || gates.prune_at.is_some_and(|expiry| expiry <= now);
+            let local_due = source_safety
+                || time_due
+                || self.refresh_requested.load(Ordering::SeqCst)
+                || self.discovery_dirty.load(Ordering::SeqCst)
+                || gates.discovery.due(
+                    owner.inputs.token(crate::find::watch::Domain::Discovery),
+                    at,
+                    wall,
+                    false,
+                )
+                || gates.watch.due(
+                    owner.inputs.token(crate::find::watch::Domain::WatchFile),
+                    at,
+                    wall,
+                    false,
+                );
+            let focused = lock(&self.focused, "Read focused PR deadline")?;
+            let focus_due = !focused.due.is_empty()
+                || focused.deferred.values().any(|deadline| *deadline <= at);
+            let pending = !lock(&self.branches_pending, "Read pending PR branches")?.is_empty();
+            let snapshot = lock(&self.snapshot, "Read PR work admission")?;
+            if !local_due && !focus_due && !pending && !snapshot.watch_dirty && !snapshot.poll_due()
+            {
+                return gates.error.clone().map_or(Ok(()), Err);
+            }
         }
         let mut snapshot = self.try_snapshot()?;
         // Dirty state is authoritative until its next successful save. Otherwise
         // an atomic file read needs no command gate.
-        if !snapshot.watch_dirty {
-            snapshot.watch = prs::WatchFile::load(&prs::WatchFile::path_in(&self.root));
+        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
+        let dirty = self.discovery_dirty.swap(false, Ordering::SeqCst);
+        let watch_token = owner
+            .as_ref()
+            .map(|o| o.inputs.token(crate::find::watch::Domain::WatchFile));
+        let retry_inputs = owner.as_ref().is_some_and(|o| {
+            let gates = self.input_gates.lock().unwrap();
+            gates.error.is_some()
+                && gates.discovery.due(
+                    o.inputs.token(crate::find::watch::Domain::Discovery),
+                    at,
+                    wall,
+                    explicit_refresh || dirty,
+                )
+        });
+        let reload_watch = source_safety
+            || retry_inputs
+            || watch_token.is_none_or(|token| {
+                self.input_gates
+                    .lock()
+                    .unwrap()
+                    .watch
+                    .due(token, at, wall, explicit_refresh)
+            });
+        if !snapshot.watch_dirty && reload_watch {
+            #[cfg(test)]
+            {
+                self.input_gates.lock().unwrap().watch_reads += 1;
+            }
+            if let Some(token) = watch_token {
+                self.input_gates
+                    .lock()
+                    .unwrap()
+                    .watch
+                    .begin(token, at, wall);
+            }
+            self.input_gates.lock().unwrap().source_failed = true;
+            snapshot.watch = prs::WatchFile::try_load(&prs::WatchFile::path_in(&self.root))?;
+            self.input_gates.lock().unwrap().source_failed = false;
+        }
+        if !reload_watch && self.input_gates.lock().unwrap().error.is_some() {
+            let gates = self.input_gates.lock().unwrap();
+            if watch_token.is_some_and(|token| !gates.watch.clean(token, at, wall)) {
+                return Err(gates.error.clone().unwrap());
+            }
         }
         let before = snapshot.watch.clone();
         let before_found = snapshot.found.clone();
         let before_plans = snapshot.plans.clone();
-        let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
-        let dirty = self.discovery_dirty.swap(false, Ordering::SeqCst);
         if explicit_refresh {
             for pr in snapshot.watch.prs.values_mut() {
                 if !pr.done() {
@@ -312,42 +524,104 @@ impl LivePrs {
             }
         }
         let mut discovery_cache = lock(&self.discovery, "Access PR discovery")?;
-        let check_inputs = explicit_refresh
-            || dirty
-            || discovery_cache
-                .as_ref()
-                .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5));
+        let mut input_token = owner
+            .as_ref()
+            .map(|o| o.inputs.token(crate::find::watch::Domain::Discovery));
+        let expired = discovery_cache.as_ref().is_some_and(|d| {
+            now < d.derived_at
+                || self
+                    .input_gates
+                    .lock()
+                    .unwrap()
+                    .expiry
+                    .is_some_and(|expiry| expiry < now)
+        });
+        let check_inputs = source_safety
+            || if let Some(token) = input_token {
+                self.input_gates.lock().unwrap().discovery.due(
+                    token,
+                    at,
+                    wall,
+                    explicit_refresh || dirty || expired,
+                )
+            } else {
+                explicit_refresh
+                    || dirty
+                    || discovery_cache
+                        .as_ref()
+                        .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5))
+            };
+        if check_inputs {
+            if let Some(token) = input_token {
+                self.input_gates
+                    .lock()
+                    .unwrap()
+                    .discovery
+                    .begin(token, at, wall);
+            }
+        }
+        if !check_inputs {
+            if let Some(error) = &self.input_gates.lock().unwrap().error {
+                return Err(error.clone());
+            }
+        }
         let mut next_inputs = None;
         let discovered = if check_inputs {
+            self.input_gates.lock().unwrap().source_failed = true;
+            #[cfg(test)]
+            {
+                self.input_gates.lock().unwrap().validation_reads += 1;
+            }
             // Each pass still walks metadata until stage 2's watcher. Derivation,
             // facts catch-up, and task parsing are skipped when inputs agree.
-            let index = self
-                .home
-                .as_deref()
-                .map(|home| {
-                    let owner = crate::find::shared_local_index(home);
-                    if explicit_refresh {
-                        owner.clear_repo_roots();
-                    }
-                    owner.refresh()
-                })
-                .unwrap_or_default();
+            let index = if let Some(index) = safety_index.take() {
+                index
+            } else if let Some(home) = self.home.as_deref() {
+                let index_owner = crate::find::shared_local_index(home);
+                if explicit_refresh {
+                    index_owner.clear_repo_roots();
+                }
+                if owner.is_some() && !explicit_refresh && !dirty {
+                    index_owner.refresh_background_admitted()?
+                } else {
+                    index_owner.refresh()?
+                }
+            } else {
+                Default::default()
+            };
+            // The index may publish a changed generation during the source
+            // pass. Its dependent token is captured before input validation.
+            if let Some(owner) = &owner {
+                input_token = Some(owner.inputs.token(crate::find::watch::Domain::Discovery));
+            }
             let transcripts: Vec<_> = lock(&self.discovery_inputs, "Read PR transcript inputs")?
                 .iter()
                 .flat_map(|inputs| inputs.transcripts.keys().cloned())
                 .collect();
             let mut inputs = DiscoveryInputs::read(&self.root, index.generation, &transcripts)
                 .inspect_err(|_| {
-                    self.discovery_dirty.store(true, Ordering::SeqCst);
-                    if explicit_refresh {
+                    if owner.is_none() {
+                        self.discovery_dirty.store(true, Ordering::SeqCst);
+                    }
+                    if explicit_refresh && owner.is_none() {
                         self.refresh_requested.store(true, Ordering::SeqCst);
                     }
                 })?;
-            let unchanged =
-                lock(&self.discovery_inputs, "Read PR discovery inputs")?.as_ref() == Some(&inputs);
-            let expired = discovery_cache
-                .as_ref()
-                .is_some_and(|d| discovery_expired(d, &snapshot.index, now));
+            if let Some(owner) = &owner {
+                owner
+                    .inputs
+                    .fallback(crate::find::watch::Domain::Discovery, inputs.fallback);
+            }
+            let previous = lock(&self.discovery_inputs, "Read PR discovery inputs")?;
+            if owner.is_some() {
+                inputs.verify_changed(&self.root, previous.as_ref())?;
+            }
+            let unchanged = previous.as_ref() == Some(&inputs);
+            drop(previous);
+            let expired = expired
+                || discovery_cache
+                    .as_ref()
+                    .is_some_and(|d| discovery_expired(d, &snapshot.index, now));
             if !explicit_refresh && !dirty && !expired && unchanged && discovery_cache.is_some() {
                 discovery_cache.as_mut().unwrap().at = Instant::now();
                 None
@@ -358,8 +632,10 @@ impl LivePrs {
                         Some(discovered)
                     }
                     Err(error) => {
-                        self.discovery_dirty.store(true, Ordering::SeqCst);
-                        if explicit_refresh {
+                        if owner.is_none() {
+                            self.discovery_dirty.store(true, Ordering::SeqCst);
+                        }
+                        if explicit_refresh && owner.is_none() {
                             self.refresh_requested.store(true, Ordering::SeqCst);
                         }
                         return Err(error);
@@ -369,6 +645,7 @@ impl LivePrs {
         } else {
             None
         };
+        self.input_gates.lock().unwrap().source_failed = false;
         let discovery = discovered
             .as_ref()
             .or(discovery_cache.as_ref())
@@ -500,11 +777,8 @@ impl LivePrs {
             }
             snapshot.groups.insert(workspace.key.clone(), groups);
         }
-        prune_unlisted(
-            &mut snapshot.watch,
-            &wanted.iter().map(|(key, _)| key.id()).collect(),
-            chrono::Utc::now(),
-        );
+        let wanted_ids: HashSet<_> = wanted.iter().map(|(key, _)| key.id()).collect();
+        prune_unlisted(&mut snapshot.watch, &wanted_ids, chrono::Utc::now());
         let result = crate::work::pr_live::poll_reads(
             &mut snapshot.watch,
             wanted,
@@ -581,12 +855,46 @@ impl LivePrs {
             *published = snapshot;
             break saved;
         };
+        result?;
+        saved?;
         if let Some(discovered) = discovered {
+            self.input_gates.lock().unwrap().expiry =
+                discovery_expiry(&discovered, &self.try_snapshot()?.index);
             *discovery_cache = Some(discovered);
             *lock(&self.discovery_inputs, "Publish PR discovery inputs")? = next_inputs;
         }
-        result?;
-        saved
+        self.input_gates.lock().unwrap().prune_at = self.read(|snapshot| {
+            snapshot
+                .watch
+                .prs
+                .iter()
+                .filter(|(id, _)| !wanted_ids.contains(*id))
+                .filter_map(|(_, pr)| {
+                    pr.checked_at
+                        .as_deref()
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                })
+                .map(|at| at.with_timezone(&chrono::Utc) + chrono::Duration::days(30))
+                .min()
+        });
+        if check_inputs {
+            if let Some(token) = input_token {
+                self.input_gates.lock().unwrap().discovery.complete(token);
+            }
+        }
+        if reload_watch {
+            if let Some(token) = watch_token {
+                self.input_gates.lock().unwrap().watch.complete(token);
+            }
+        }
+        if owner.as_ref().is_some_and(|owner| owner.pending()) {
+            self.input_gates
+                .lock()
+                .unwrap()
+                .discovery
+                .retry_publication();
+        }
+        Ok(())
     }
     fn discover(
         &self,
@@ -595,6 +903,14 @@ impl LivePrs {
         inputs: &mut DiscoveryInputs,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::work::pr_discovery::Discovery, String> {
+        let workers = lock(&self.worker_serial, "Serialize worker PR inputs")?;
+        let (admit_workers, worker_token) = self.admit_workers()?;
+        let _workers = if admit_workers {
+            Some(workers)
+        } else {
+            drop(workers);
+            None
+        };
         let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
         let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
@@ -607,23 +923,40 @@ impl LivePrs {
         let owned = owned_chats(&workspaces);
         // Capture before catch-up so a concurrent subagent write stays pending
         // for the next pass, rather than being acknowledged without a scan.
+        let mut captured = std::mem::take(&mut inputs.transcripts);
         inputs.transcripts = index
             .iter()
             .filter(|entry| {
                 entry.backend == crate::chats::ChatBackend::Claude && owned.contains(&entry.id)
             })
             .map(|entry| {
-                (
-                    entry.path.clone(),
-                    chat_facts::runtime::transcript_inputs_modified(&entry.path),
-                )
+                let key = captured
+                    .remove(&entry.path)
+                    .map(Ok)
+                    .unwrap_or_else(|| chat_facts::runtime::transcript_inputs(&entry.path));
+                key.map(|inputs| (entry.path.clone(), inputs))
             })
-            .collect();
-        if let Some(home) = &self.home {
-            self.scan_workers(&store, &workspaces, home, now);
+            .collect::<Result<_, _>>()?;
+        inputs.fallback |= inputs.transcripts.values().any(|inputs| inputs.1);
+        if let Some(owner) = lock(&self.background_owner, "Record PR input coverage")?.as_ref() {
+            owner
+                .inputs
+                .fallback(crate::find::watch::Domain::Discovery, inputs.fallback);
         }
-        snapshot.index =
-            read_pr_index(&self.root, &workspaces, &links, self.home.as_deref(), index);
+        if admit_workers {
+            if let Some(home) = &self.home {
+                self.scan_workers(&store, &workspaces, home, now);
+            }
+            self.complete_workers(worker_token);
+        }
+        snapshot.index = read_pr_index(
+            &self.root,
+            &workspaces,
+            &links,
+            self.home.as_deref(),
+            index,
+            &inputs.transcripts,
+        )?;
         snapshot.links = links;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
@@ -834,7 +1167,20 @@ impl LivePrs {
     }
     fn poll_worker_jobs_cached(&self) -> Result<(), String> {
         if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR worker owner stopped".into());
+        }
+        let owner = lock(&self.background_owner, "Read worker input owner")?.clone();
+        if let Some(owner) = &owner {
+            owner.inputs.probe(Instant::now())?;
+        }
+        let _workers = lock(&self.worker_serial, "Serialize worker PR inputs")?;
+        let (admit, token) = self.admit_workers()?;
+        if !admit {
             return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.input_gates.lock().unwrap().worker_reads += 1;
         }
         let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
         let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
@@ -851,7 +1197,44 @@ impl LivePrs {
         {
             self.wake();
         }
+        self.complete_workers(token);
         Ok(())
+    }
+    fn admit_workers(&self) -> Result<(bool, Option<WorkerAdmission>), String> {
+        let owner = lock(&self.background_owner, "Read worker input owner")?.clone();
+        let Some(owner) = owner else {
+            return Ok((true, None));
+        };
+        let token = owner.inputs.token(crate::find::watch::Domain::Workers);
+        let mut gates = lock(&self.input_gates, "Admit worker inputs")?;
+        let at = Instant::now();
+        let wall = std::time::SystemTime::now();
+        let explicit = self.worker_requested.swap(false, Ordering::SeqCst);
+        let safety = std::mem::take(&mut gates.worker_safety);
+        if !gates.workers.due(token, at, wall, explicit || safety) {
+            return Ok((false, None));
+        }
+        gates.workers.begin(token, at, wall);
+        drop(gates);
+        let mut files = [None, None];
+        for (i, name) in ["tasks.json", "workspaces.json"].iter().enumerate() {
+            let path = self.root.join(name);
+            files[i] = crate::file_read_cache::stamp(&path)
+                .map_err(|e| format!("Stat worker PR input {}: {e}", path.display()))?;
+        }
+        let mut gates = lock(&self.input_gates, "Validate worker inputs")?;
+        if !explicit && gates.worker_files.as_ref() == Some(&files) {
+            gates.workers.complete(token);
+            return Ok((false, None));
+        }
+        Ok((true, Some(WorkerAdmission { token, files })))
+    }
+    fn complete_workers(&self, admission: Option<WorkerAdmission>) {
+        if let Some(admission) = admission {
+            let mut gates = self.input_gates.lock().unwrap();
+            gates.workers.complete(admission.token);
+            gates.worker_files = Some(admission.files);
+        }
     }
     fn scan_workers(
         &self,
@@ -1014,11 +1397,16 @@ impl LivePrs {
     /// The runtime joins both polling loops before releasing task ownership.
     pub fn finish(&self) -> Result<(), String> {
         self.stopped.store(true, Ordering::SeqCst);
+        let owner = lock(&self.background_owner, "Stop PR input owner")?.take();
+        if let Some(owner) = owner {
+            owner.release_background()?;
+        }
         let _ingress = self
             .ingress
             .write()
             .map_err(|_| "PR ingress lock poisoned")?;
         let _refresh = lock(&self.refresh_serial, "Finish PR refresh")?;
+        let _workers = lock(&self.worker_serial, "Finish worker PR inputs")?;
         let _action = lock(&self.action_serial, "Finish PR actions")?;
         let _serial = lock(&self.serial, "Finish PR watch")?;
         Ok(())
@@ -1302,18 +1690,20 @@ fn read_pr_index(
     links: &[chat_facts::ChildLink],
     home: Option<&std::path::Path>,
     index: &[crate::chats::ChatIndexEntry],
-) -> Vec<crate::chats::ChatIndexEntry> {
+    inputs: &BTreeMap<PathBuf, chat_facts::runtime::TranscriptInputs>,
+) -> Result<Vec<crate::chats::ChatIndexEntry>, String> {
     let mut entries = index.to_vec();
     let owned = owned_chats(workspaces);
     // The agent owns catch-up too, including app pane transcripts. Live fact
     // writes and catch-up use the same per-chat lock in chat_facts::runtime.
-    chat_facts::runtime::catch_up_workspace_prs(
+    chat_facts::runtime::catch_up_workspace_prs_with_inputs(
         &entries,
         &owned,
         &HashSet::new(),
         &chat_facts::facts_dir(config),
         home,
-    );
+        inputs,
+    )?;
     chat_facts::attach_facts(&mut entries, &chat_facts::facts_dir(config));
     let mut ids: HashSet<_> = entries.iter().map(|e| e.id.clone()).collect();
     for saved in
@@ -1324,7 +1714,7 @@ fn read_pr_index(
         }
     }
     chat_facts::resolve_tree(&mut entries, links);
-    entries
+    Ok(entries)
 }
 
 // JSON object keys cannot represent the active-account None key.

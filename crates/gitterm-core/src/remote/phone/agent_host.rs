@@ -122,9 +122,9 @@ impl AgentPhoneHost {
         })
     }
 
-    fn index(&self, catalog: &Catalog) -> Vec<ChatIndexEntry> {
+    fn index(&self, catalog: &Catalog) -> Result<Vec<ChatIndexEntry>, String> {
         let entries: Vec<_> = crate::find::shared_local_index(&self.transcript_home)
-            .refresh()
+            .refresh()?
             .entries
             .iter()
             .filter(|entry| {
@@ -137,7 +137,7 @@ impl AgentPhoneHost {
             self.chats
                 .record_transcript_path(&entry.id, entry.path.clone());
         }
-        entries
+        Ok(entries)
     }
 }
 
@@ -196,7 +196,7 @@ impl PhoneHost for AgentPhoneHost {
 
     fn listing(&self) -> Result<Value, String> {
         let catalog = self.catalog()?;
-        let index = self.index(&catalog);
+        let index = self.index(&catalog)?;
         let (mut running, mut recent) =
             phone_http::chats_listing_from_index(catalog.running, &index);
         for row in &mut running {
@@ -250,7 +250,7 @@ impl PhoneHost for AgentPhoneHost {
             }
             return Ok(None);
         }
-        let index = self.index(&catalog);
+        let index = self.index(&catalog)?;
         // Match the app's bounded recent authority, while keeping running
         // sessions readable even when they are older than the recent window.
         let entry = index
@@ -312,7 +312,9 @@ mod tests {
         ] {
             std::fs::write(path, json!({"type":"user","cwd":home.path(),"timestamp":timestamp,"message":{"role":"user","content":"fixture"}}).to_string()).unwrap();
         }
-        let snapshot = crate::find::shared_local_index(home.path()).refresh();
+        let snapshot = crate::find::shared_local_index(home.path())
+            .refresh()
+            .unwrap();
         assert_eq!(
             locate_transcript(home.path(), "session").unwrap().as_ref(),
             Some(&snapshot.entries[0].path)
@@ -414,7 +416,7 @@ mod tests {
             .any(|r| r["session_id"] == "running" && r["workspace"]["id"] == "Second"));
         assert!(host.history("saved").unwrap().is_some());
         let owner = crate::find::shared_local_index(root.path());
-        let before = owner.refresh().generation;
+        let before = owner.refresh().unwrap().generation;
         let full = host.history("running").unwrap().unwrap();
         let expected =
             phone_http::history_events_from_path(&project.join("running.jsonl")).unwrap();
@@ -450,7 +452,7 @@ mod tests {
             "history starts no index pass"
         );
         assert!(registry.transcript_path("running").is_some());
-        assert_eq!(owner.refresh().generation, before);
+        assert_eq!(owner.refresh().unwrap().generation, before);
         for id in [
             "terminal",
             "disabled",

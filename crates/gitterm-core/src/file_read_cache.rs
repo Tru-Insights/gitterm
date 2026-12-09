@@ -9,8 +9,72 @@ use std::{
     time::SystemTime,
 };
 
+// A stamp retains only its exact path's write counter. Dead paths leave no
+// registry entry; native notifications never touch these counters.
+#[derive(Debug)]
+struct WriteRevision {
+    path: PathBuf,
+    value: std::sync::atomic::AtomicU64,
+}
+static WRITES: std::sync::LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<WriteRevision>>>> =
+    std::sync::LazyLock::new(Default::default);
+impl Drop for WriteRevision {
+    fn drop(&mut self) {
+        let mut writes = WRITES.lock().unwrap();
+        if writes
+            .get(&self.path)
+            .is_some_and(|w| w.strong_count() == 0)
+        {
+            writes.remove(&self.path);
+        }
+    }
+}
+#[derive(Clone, Debug)]
+struct WriteStamp {
+    _revision: Arc<WriteRevision>,
+    value: u64,
+}
+impl PartialEq for WriteStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+impl Eq for WriteStamp {}
+fn write_stamp(path: &Path) -> WriteStamp {
+    let mut writes = WRITES.lock().unwrap();
+    let revision = writes
+        .get(path)
+        .and_then(std::sync::Weak::upgrade)
+        .unwrap_or_else(|| {
+            let revision = Arc::new(WriteRevision {
+                path: path.into(),
+                value: Default::default(),
+            });
+            writes.insert(path.into(), Arc::downgrade(&revision));
+            revision
+        });
+    WriteStamp {
+        value: revision.value.load(std::sync::atomic::Ordering::SeqCst),
+        _revision: revision,
+    }
+}
+pub(crate) fn committed(path: &Path) {
+    // Release the routing lock before the last strong reference could drop.
+    let revision = WRITES
+        .lock()
+        .unwrap()
+        .get(path)
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(revision) = revision {
+        revision
+            .value
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
+    write: WriteStamp,
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
@@ -19,6 +83,7 @@ pub(crate) struct Stamp {
 pub(crate) fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(Some(Stamp {
+            write: write_stamp(path),
             modified: meta.modified().ok(),
             len: meta.len(),
             #[cfg(unix)]
@@ -198,5 +263,24 @@ mod tests {
         });
         let _ = std::panic::catch_unwind(|| cache.scope(|| panic!("placeholder unwind")));
         assert!(ACTIVE.with(|active| active.borrow().is_none()));
+    }
+    #[test]
+    fn known_commit_invalidates_only_exact_cached_path_without_native_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a.json");
+        let b = root.path().join("b.json");
+        std::fs::write(&a, "[1]").unwrap();
+        std::fs::write(&b, "[2]").unwrap();
+        let cache = Arc::new(ReadCache::default());
+        cache.scope(|| {
+            json(&a).unwrap();
+            json(&b).unwrap();
+            // Hold metadata equal to isolate the synchronous hook from OS stamps.
+            committed(&a);
+            json(&a).unwrap();
+            json(&b).unwrap();
+        });
+        assert_eq!(cache.counts()[&a].parses, 2);
+        assert_eq!(cache.counts()[&b].parses, 1);
     }
 }

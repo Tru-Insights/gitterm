@@ -792,7 +792,11 @@ fn tru150_agent_idle_sixty_second_budget() {
     )
     .unwrap();
     live.home = Some(home.clone());
-    live.refresh().unwrap();
+    prs::WatchFile::default()
+        .save(&prs::WatchFile::path_in(dir.path()))
+        .unwrap();
+    live.register_background().unwrap();
+    live.refresh_background().unwrap();
     live.poll_worker_jobs().unwrap();
     // Catch-up can write facts on its first pass; establish that final stamp.
     live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
@@ -803,16 +807,20 @@ fn tru150_agent_idle_sixty_second_budget() {
         .unwrap();
     let counts = live.read_cache.counts()[&tasks_path];
     let mut blocking = Duration::ZERO;
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_secs(5));
+    let interval = crate::find::watch::INPUT_SAFETY_INTERVAL;
+    let floor = crate::find::watch::INPUT_FLOOR;
+    let ticks = interval.as_nanos().div_ceil(floor.as_nanos());
+    for _ in 0..ticks {
+        std::thread::sleep(floor);
+        let owner = crate::find::shared_local_index(&home);
+        let passes = owner.passes_started();
         let start = Instant::now();
-        live.refresh().unwrap();
+        live.refresh_background().unwrap();
         live.poll_worker_jobs().unwrap();
         blocking += start.elapsed();
-        assert_eq!(
-            crate::find::shared_local_index(&home).counts(),
-            Default::default()
-        );
+        if owner.passes_started() != passes {
+            assert_eq!(owner.counts(), Default::default());
+        }
         assert_eq!(
             live.read_cache.counts()[&tasks_path],
             counts,
@@ -827,11 +835,12 @@ fn tru150_agent_idle_sixty_second_budget() {
             "no whole-document clone on idle"
         );
     }
-    eprintln!("TRU150 idle 60s / 1700 transcripts: parses=0 git=0 tasks_parses=0 document_clones=0 blocking_ms={:.3} per_5s_ms={:.3}", blocking.as_secs_f64()*1000., blocking.as_secs_f64()*1000./12.);
+    eprintln!("TRU150 idle 60s / 1700 transcripts: parses=0 git=0 tasks_parses=0 document_clones=0 blocking_ms={:.3} per_5s_ms={:.3}", blocking.as_secs_f64()*1000., blocking.as_secs_f64()*1000./ticks as f64);
     assert!(
         blocking < Duration::from_millis(1500),
-        "idle blocking ceiling 1500 ms/min: {blocking:?}"
+        "idle blocking ceiling 1500 ms/interval: {blocking:?}"
     );
+    live.finish().unwrap();
 }
 
 #[test]
@@ -882,7 +891,10 @@ fn tru150_subagent_only_append_invalidates_discovery() {
     // Settle any facts created by the first discovery without changing inputs.
     live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
     live.refresh().unwrap();
-    let generation = crate::find::shared_local_index(&home).refresh().generation;
+    let generation = crate::find::shared_local_index(&home)
+        .refresh()
+        .unwrap()
+        .generation;
     let parent_stamp = crate::file_read_cache::stamp(&parent).unwrap();
     let numbers = || {
         live.snapshot()
@@ -913,7 +925,10 @@ fn tru150_subagent_only_append_invalidates_discovery() {
         parent_stamp
     );
     assert_eq!(
-        crate::find::shared_local_index(&home).refresh().generation,
+        crate::find::shared_local_index(&home)
+            .refresh()
+            .unwrap()
+            .generation,
         generation
     );
     assert!(
@@ -1011,4 +1026,193 @@ fn tru150_next_pass_applies_recency_expiry_after_sleep() {
     live.discovery.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(5);
     refresh(now);
     assert_eq!(roots(), vec!["root"]);
+}
+
+fn background_fixture() -> (tempfile::TempDir, LivePrs) {
+    let (root, mut live) = fixture();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    std::fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+    std::fs::create_dir_all(home.join(".pi/agent/sessions")).unwrap();
+    std::fs::write(
+        root.path().join("tasks.json"),
+        serde_json::to_vec(&crate::tasks::TaskStoreDocument::default()).unwrap(),
+    )
+    .unwrap();
+    live.home = Some(home);
+    live.register_background().unwrap();
+    live.refresh_background().unwrap();
+    live.refresh_background().unwrap(); // One pr-watch save feedback validation.
+    live.poll_worker_jobs().unwrap();
+    (root, live)
+}
+#[test]
+fn registered_agent_clean_pr_and_worker_pulls_do_no_input_reads_or_index_walks() {
+    let (_root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    let passes = owner.passes_started();
+    let before = {
+        let gates = live.input_gates.lock().unwrap();
+        (gates.validation_reads, gates.worker_reads)
+    };
+    let reads = live.read_cache.counts();
+    let copies = live.snapshot_copies.load(Ordering::SeqCst);
+    for _ in 0..70 {
+        live.refresh_background().unwrap();
+        live.poll_worker_jobs().unwrap();
+    }
+    let gates = live.input_gates.lock().unwrap();
+    assert_eq!((gates.validation_reads, gates.worker_reads), before);
+    assert_eq!(owner.passes_started(), passes);
+    assert_eq!(live.read_cache.counts(), reads);
+    assert_eq!(
+        live.snapshot_copies.load(Ordering::SeqCst),
+        copies,
+        "no bulk snapshot cloning on clean pulls"
+    );
+    drop(gates);
+    live.finish().unwrap();
+}
+#[test]
+fn atomic_config_and_fact_plan_writes_bypass_floor_without_unrelated_index_walk() {
+    let (root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    let passes = owner.passes_started();
+    let before = live.input_gates.lock().unwrap().validation_reads;
+    for n in 0..5 {
+        let path = root.path().join("workspaces.json");
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["workspaces"][0]["name"] = serde_json::json!(format!("Example {n}"));
+        crate::atomic_file::write_atomically(&path, &serde_json::to_vec(&file).unwrap()).unwrap();
+        live.refresh_background().unwrap();
+        live.poll_worker_jobs().unwrap();
+        assert_eq!(owner.passes_started(), passes);
+    }
+    assert_eq!(
+        live.input_gates.lock().unwrap().validation_reads,
+        before + 5
+    );
+    let dir = chat_facts::facts_dir(root.path());
+    chat_facts::write_facts(
+        &chat_facts::facts_path(&dir, crate::chats::ChatBackend::Claude, "extra").unwrap(),
+        &chat_facts::ChatFacts::default(),
+    )
+    .unwrap();
+    live.refresh_background().unwrap();
+    let mut plan = live.snapshot().plans["root"].clone();
+    plan.entries.clear();
+    merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+    live.refresh_background().unwrap();
+    assert!(live.snapshot().plans["root"].entries.is_empty());
+    assert_eq!(owner.passes_started(), passes);
+    let before = live.input_gates.lock().unwrap().validation_reads;
+    prs::WatchFile::default()
+        .save(&prs::WatchFile::path_in(root.path()))
+        .unwrap();
+    live.refresh_background().unwrap();
+    assert_eq!(
+        live.input_gates.lock().unwrap().validation_reads,
+        before,
+        "watch-file writes do not dirty discovery"
+    );
+    live.finish().unwrap();
+}
+#[test]
+fn failed_background_input_keeps_error_and_token_without_busy_retry_then_local_write_recovers() {
+    let (root, live) = background_fixture();
+    let path = root.path().join("workspaces.json");
+    let valid = std::fs::read(&path).unwrap();
+    crate::atomic_file::write_atomically(&path, b"{bad").unwrap();
+    assert!(live.refresh_background().is_err());
+    let reads = live.input_gates.lock().unwrap().validation_reads;
+    for _ in 0..70 {
+        assert!(live.refresh_background().is_err());
+    }
+    assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads);
+    crate::atomic_file::write_atomically(&path, &valid).unwrap();
+    live.refresh_background().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads + 1);
+    live.finish().unwrap();
+    assert!(live.refresh_background().is_err());
+    assert!(live.poll_worker_jobs().is_err());
+    assert!(live.register_background().is_err());
+}
+
+#[test]
+fn worker_safety_and_equal_native_metadata_do_not_load_or_iterate_store_but_completion_does() {
+    use crate::find::watch::{Domain, INPUT_FLOOR, INPUT_SAFETY_INTERVAL};
+    let (_root, live) = background_fixture();
+    let before = live.input_gates.lock().unwrap().worker_reads;
+    live.input_gates
+        .lock()
+        .unwrap()
+        .workers
+        .age_for_test(INPUT_SAFETY_INTERVAL);
+    live.poll_worker_jobs().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().worker_reads, before);
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    owner.inputs.dirty(Domain::Workers, false);
+    live.input_gates
+        .lock()
+        .unwrap()
+        .workers
+        .age_for_test(INPUT_FLOOR);
+    live.poll_worker_jobs().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().worker_reads, before);
+    live.worker_requested.store(true, Ordering::SeqCst);
+    live.poll_worker_jobs().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().worker_reads, before + 1);
+    live.finish().unwrap();
+}
+
+#[test]
+fn publication_failure_retries_after_floor_or_new_local_ingress_without_acknowledging_inputs() {
+    let (root, mut live) = background_fixture();
+    let fail = Arc::new(AtomicBool::new(true));
+    let flag = fail.clone();
+    live.client = Arc::new(move || {
+        if flag.load(Ordering::SeqCst) {
+            Err("injected publication client failure".into())
+        } else {
+            Ok(Box::new(FakeGh))
+        }
+    });
+    live.request_refresh();
+    assert!(live.refresh_background().is_err());
+    let reads = live.input_gates.lock().unwrap().validation_reads;
+    assert!(live.refresh_background().is_err());
+    assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads);
+    fail.store(false, Ordering::SeqCst);
+    let path = root.path().join("workspaces.json");
+    crate::atomic_file::write_atomically(&path, &std::fs::read(&path).unwrap()).unwrap();
+    live.refresh_background().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads + 1);
+    live.finish().unwrap();
+}
+
+#[test]
+fn source_safety_is_not_postponed_by_recent_config_validation() {
+    use crate::find::watch::INPUT_SAFETY_INTERVAL;
+    let (_root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    let project = live.home.as_ref().unwrap().join(".claude/projects/missed");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("missed.jsonl"), serde_json::json!({"type":"user","cwd":project,"message":{"role":"user","content":"Missed event"}}).to_string()).unwrap();
+    // Discovery and worker clocks were just validated; only source safety is due.
+    owner.age_for_test(INPUT_SAFETY_INTERVAL);
+    let passes = owner.passes_started();
+    let inputs = live.input_gates.lock().unwrap().validation_reads;
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), passes + 1);
+    assert_eq!(
+        live.input_gates.lock().unwrap().validation_reads,
+        inputs + 1
+    );
+    assert!(live
+        .snapshot()
+        .index
+        .iter()
+        .any(|entry| entry.id == "missed"));
+    live.finish().unwrap();
 }

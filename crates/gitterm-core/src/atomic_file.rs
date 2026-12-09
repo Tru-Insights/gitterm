@@ -1,6 +1,12 @@
 //! Atomic sibling-file replacement with explicit destination paths.
 use std::{fs, io, path::Path};
 
+pub(crate) fn committed(path: &Path) {
+    crate::file_read_cache::committed(path);
+    #[cfg(feature = "runtime")]
+    crate::find::watch::committed(path);
+}
+
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     PreparedWrite::new(path, bytes)?.commit()
 }
@@ -50,7 +56,9 @@ impl Drop for PreparedWrite {
 
 #[cfg(not(target_os = "windows"))]
 pub fn replace_file_atomically(temporary: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(temporary, destination)
+    fs::rename(temporary, destination)?;
+    committed(destination);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -59,7 +67,9 @@ pub fn replace_file_atomically(temporary: &Path, destination: &Path) -> io::Resu
     use std::ptr;
 
     if !destination.exists() {
-        return fs::rename(temporary, destination);
+        fs::rename(temporary, destination)?;
+        committed(destination);
+        return Ok(());
     }
 
     let destination_wide = destination
@@ -100,6 +110,7 @@ pub fn replace_file_atomically(temporary: &Path, destination: &Path) -> io::Resu
     if replaced == 0 {
         Err(io::Error::last_os_error())
     } else {
+        committed(destination);
         Ok(())
     }
 }

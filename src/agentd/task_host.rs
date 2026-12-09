@@ -66,7 +66,7 @@ pub struct AgentTaskHost {
     marker: PathBuf,
     store_revision: AtomicU64,
     local: Weak<LocalHost>,
-    runtime: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
     browser: super::browser_host::BrowserHost,
@@ -287,20 +287,27 @@ impl AgentTaskHost {
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
+                return Err(error);
             }
+            Ok(())
         });
         let mcp = tokio::spawn(async move {
             if let Err(error) = mcp.run().await {
                 eprintln!("[agent] task MCP stopped: {error}");
             }
+            Ok(())
         });
         let pr_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
         let pr_local = Arc::downgrade(local);
         let pr_snapshots = owner.snapshots.clone();
         let pr_stopped = owner.stopped.clone();
         let pr_watch = tokio::spawn(async move {
-            let _lock = pr_lock;
-            super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+            let result = super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+            if let Err(error) = &result {
+                eprintln!("[agent] PR input shutdown failed; retaining ownership: {error}");
+                std::mem::forget(pr_lock);
+            }
+            result
         });
         owner
             .runtime
@@ -486,7 +493,7 @@ impl AgentTaskHost {
         for handle in handles {
             handle
                 .await
-                .map_err(|e| format!("join task host runtime: {e}"))?;
+                .map_err(|e| format!("join task host runtime: {e}"))??;
         }
         self.browser.shutdown().await?;
         if let Some(local) = self.local.upgrade() {

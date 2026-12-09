@@ -2589,6 +2589,7 @@ dependencies = [
  "hyper 0.14.32",
  "libc",
  "markdown",
+ "notify",
  "prost",
  "protoc-bin-vendored",
  "pulldown-cmark",

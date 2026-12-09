@@ -85,6 +85,7 @@ pub(crate) fn task_conversation_path_under(
 pub fn build_local_index() -> Vec<ChatIndexEntry> {
     gitterm_core::find::shared_local_index(&home_dir())
         .refresh()
+        .expect("Refresh local chat index")
         .entries
         .as_ref()
         .clone()

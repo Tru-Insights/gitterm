@@ -265,6 +265,10 @@ pub fn filter_chat_entries<'a>(
 pub use index::{build_local_index, codex_subagent_conversations_under, resolve_repo_root};
 
 #[cfg(feature = "runtime")]
+#[path = "find_watch.rs"]
+pub mod watch;
+
+#[cfg(feature = "runtime")]
 #[path = "find_index.rs"]
 mod shared_index;
 #[cfg(feature = "runtime")]
@@ -905,6 +909,56 @@ pub mod index {
         }
     }
 
+    fn source_roots(home: &Path) -> [(PathBuf, usize, ChatBackend); 3] {
+        [
+            (home.join(".claude/projects"), 1, ChatBackend::Claude),
+            (home.join(".codex/sessions"), 3, ChatBackend::Codex),
+            (home.join(".pi/agent/sessions"), 1, ChatBackend::Pi),
+        ]
+    }
+    fn collect_sources(
+        root: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+        leaf: &Path,
+        fallback: &mut bool,
+    ) -> Result<(), String> {
+        let mut dirs = vec![(root.to_owned(), 0)];
+        while let Some((dir, level)) = dirs.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Read transcript directory {}: {e}", dir.display())),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("Read transcript entry {}: {e}", dir.display()))?;
+                let kind = entry
+                    .file_type()
+                    .map_err(|e| format!("Read transcript type {}: {e}", entry.path().display()))?;
+                let path = entry.path();
+                let meta = match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("Stat transcript input {}: {e}", path.display())),
+                };
+                if kind.is_symlink()
+                    && std::fs::canonicalize(&path).map_or(true, |target| !target.starts_with(leaf))
+                {
+                    *fallback = true;
+                }
+                if meta.is_dir() {
+                    if level < depth {
+                        dirs.push((path, level + 1));
+                    }
+                } else if path.extension().is_some_and(|e| e == "jsonl") {
+                    out.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Incremental transcript metadata, without facts or frontend-owned tree links.
     /// Use on a blocking worker. Each refresh walks/stats the source paths, parses
     /// only changed files, checks each unique cwd once, and sorts in walker order.
@@ -914,6 +968,7 @@ pub mod index {
         paths: HashMap<PathBuf, Transcript>,
         cwds: HashMap<PathBuf, Cwd>,
         counts: RefreshCounts,
+        fallback: bool,
     }
     impl LocalIndex {
         /// Clear transcript metadata and repository resolutions.
@@ -927,54 +982,70 @@ pub mod index {
         pub fn counts(&self) -> RefreshCounts {
             self.counts
         }
+        pub(crate) fn fallback(&self) -> bool {
+            self.fallback
+        }
         pub fn refresh(&mut self, home: &Path) -> Vec<ChatIndexEntry> {
+            self.try_refresh(home)
+                .expect("Verify local transcript inputs")
+        }
+        pub fn try_refresh(&mut self, home: &Path) -> Result<Vec<ChatIndexEntry>, String> {
+            let mut sources = Vec::new();
+            let mut fallback = false;
+            for (root, depth, backend) in source_roots(home) {
+                let mut paths = Vec::new();
+                let leaf = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                collect_sources(&root, depth, &mut paths, &leaf, &mut fallback)?;
+                sources.extend(paths.into_iter().map(|path| (path, backend)));
+            }
             if self.home.as_deref() != Some(home) {
                 self.clear();
                 self.home = Some(home.to_owned());
             }
             self.counts = RefreshCounts::default();
+            self.fallback = fallback;
             let mut entries = Vec::new();
             let mut seen = HashSet::new();
-            for (dir, depth, backend) in [
-                (home.join(".claude/projects"), 1, ChatBackend::Claude),
-                (home.join(".codex/sessions"), 3, ChatBackend::Codex),
-                (home.join(".pi/agent/sessions"), 1, ChatBackend::Pi),
-            ] {
-                for path in jsonl_files_under(&dir, depth) {
-                    seen.insert(path.clone());
-                    let before = crate::file_read_cache::stamp(&path).ok().flatten();
-                    let hit = before.as_ref().is_some_and(|stamp| {
-                        self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
-                    });
-                    let entry = if hit {
-                        self.paths[&path].entry.clone()
-                    } else {
-                        self.paths.remove(&path);
-                        self.counts.transcripts_parsed += 1;
-                        let entry = match backend {
-                            ChatBackend::Claude => index_transcript(&path, backend),
-                            ChatBackend::Codex => index_codex_transcript(&path),
-                            ChatBackend::Pi => index_pi_transcript(&path),
-                        };
-                        // A concurrent append/replacement or stat error must retry next pass.
-                        if let Some(stamp) = before {
-                            if crate::file_read_cache::stamp(&path).ok().flatten().as_ref()
-                                == Some(&stamp)
-                            {
-                                self.paths.insert(
-                                    path.clone(),
-                                    Transcript {
-                                        stamp,
-                                        entry: entry.clone(),
-                                    },
-                                );
-                            }
-                        }
-                        entry
-                    };
-                    if let Some(entry) = entry {
-                        entries.push(entry);
+            for (path, backend) in sources {
+                seen.insert(path.clone());
+                let before = crate::file_read_cache::stamp(&path)
+                    .map_err(|e| format!("Stat transcript {}: {e}", path.display()))?;
+                let hit = before.as_ref().is_some_and(|stamp| {
+                    self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
+                });
+                let entry = if hit {
+                    self.paths[&path].entry.clone()
+                } else {
+                    self.paths.remove(&path);
+                    self.counts.transcripts_parsed += 1;
+                    match std::fs::File::open(&path) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(format!("Read transcript {}: {e}", path.display())),
                     }
+                    let entry = match backend {
+                        ChatBackend::Claude => index_transcript(&path, backend),
+                        ChatBackend::Codex => index_codex_transcript(&path),
+                        ChatBackend::Pi => index_pi_transcript(&path),
+                    };
+                    // A concurrent append/replacement or stat error must retry next pass.
+                    if let Some(stamp) = before {
+                        let after = crate::file_read_cache::stamp(&path)
+                            .map_err(|e| format!("Recheck transcript {}: {e}", path.display()))?;
+                        if after.as_ref() == Some(&stamp) {
+                            self.paths.insert(
+                                path.clone(),
+                                Transcript {
+                                    stamp,
+                                    entry: entry.clone(),
+                                },
+                            );
+                        }
+                    }
+                    entry
+                };
+                if let Some(entry) = entry {
+                    entries.push(entry);
                 }
             }
             self.paths.retain(|path, _| seen.contains(path));
@@ -1020,7 +1091,7 @@ pub mod index {
             }
             self.cwds.retain(|cwd, _| seen_cwds.contains(cwd));
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
-            entries
+            Ok(entries)
         }
     }
 
