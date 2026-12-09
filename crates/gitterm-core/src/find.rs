@@ -1021,11 +1021,24 @@ pub mod index {
         }
         pub fn refresh(&mut self, home: &Path) -> Vec<ChatIndexEntry> {
             self.try_refresh(home).unwrap_or_else(|error| {
-                eprintln!("[chat-index] {error}");
+                eprintln!(
+                    "[chat-index] Refresh local chat index under {}: {error}",
+                    home.display()
+                );
                 Vec::new()
             })
         }
         pub fn try_refresh(&mut self, home: &Path) -> Result<Vec<ChatIndexEntry>, String> {
+            self.try_refresh_with(home, crate::file_read_cache::stamp, |path| {
+                std::fs::File::open(path).map(drop)
+            })
+        }
+        fn try_refresh_with(
+            &mut self,
+            home: &Path,
+            mut stamp: impl FnMut(&Path) -> std::io::Result<Option<crate::file_read_cache::Stamp>>,
+            mut open: impl FnMut(&Path) -> std::io::Result<()>,
+        ) -> Result<Vec<ChatIndexEntry>, String> {
             let mut sources = Vec::new();
             let mut fallback = false;
             for (root, depth, backend) in source_roots(home) {
@@ -1044,15 +1057,15 @@ pub mod index {
             let mut seen = HashSet::new();
             for (path, backend) in sources {
                 seen.insert(path.clone());
-                let before = match crate::file_read_cache::stamp(&path) {
+                let before = match stamp(&path) {
                     Ok(stamp) => stamp,
                     Err(e) => {
                         eprintln!(
-                            "[chat-index] Stat transcript {}: {e}; skipped",
+                            "[chat-index] Stat transcript {}: {e}; retaining cached entry",
                             path.display()
                         );
                         self.fallback = true;
-                        self.paths.remove(&path);
+                        entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
                         continue;
                     }
                 };
@@ -1062,17 +1075,20 @@ pub mod index {
                 let entry = if hit {
                     self.paths[&path].entry.clone()
                 } else {
-                    self.paths.remove(&path);
                     self.counts.transcripts_parsed += 1;
-                    match std::fs::File::open(&path) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    match open(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.paths.remove(&path);
+                            continue;
+                        }
                         Err(e) => {
                             eprintln!(
-                                "[chat-index] Read transcript {}: {e}; skipped",
+                                "[chat-index] Read transcript {}: {e}; retaining cached entry",
                                 path.display()
                             );
                             self.fallback = true;
+                            entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
                             continue;
                         }
                     }
@@ -1082,27 +1098,33 @@ pub mod index {
                         ChatBackend::Pi => index_pi_transcript(&path),
                     };
                     // A concurrent append/replacement or stat error must retry next pass.
-                    if let Some(stamp) = before {
-                        let after = match crate::file_read_cache::stamp(&path) {
+                    if let Some(before) = before {
+                        let after = match stamp(&path) {
                             Ok(stamp) => stamp,
                             Err(e) => {
                                 eprintln!(
-                                    "[chat-index] Recheck transcript {}: {e}; skipped",
+                                    "[chat-index] Recheck transcript {}: {e}; retaining cached entry",
                                     path.display()
                                 );
                                 self.fallback = true;
+                                entries.extend(
+                                    self.paths.get(&path).and_then(|old| old.entry.clone()),
+                                );
                                 continue;
                             }
                         };
-                        if after.as_ref() == Some(&stamp) {
+                        self.paths.remove(&path);
+                        if after.as_ref() == Some(&before) {
                             self.paths.insert(
                                 path.clone(),
                                 Transcript {
-                                    stamp,
+                                    stamp: before,
                                     entry: entry.clone(),
                                 },
                             );
                         }
+                    } else {
+                        self.paths.remove(&path);
                     }
                     entry
                 };
@@ -1171,6 +1193,62 @@ pub mod index {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, user_line(cwd.to_str().unwrap(), "main", title)).unwrap();
         }
+        #[test]
+        fn transient_transcript_stat_open_and_recheck_errors_retain_cached_entry() {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let path = home.join(".claude/projects/example/retained.jsonl");
+            write_chat(&path, temp.path(), "Original");
+            let mut index = LocalIndex::default();
+            let original = index.try_refresh(&home).unwrap();
+            assert_eq!(original.len(), 1);
+            write_chat(&path, temp.path(), "Updated transcript");
+            for stage in ["stat", "open", "recheck"] {
+                let mut stamps = 0;
+                let result = index
+                    .try_refresh_with(
+                        &home,
+                        |input| {
+                            stamps += 1;
+                            if input == path
+                                && (stage == "stat" || (stage == "recheck" && stamps == 2))
+                            {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected stat failure",
+                                ))
+                            } else {
+                                crate::file_read_cache::stamp(input)
+                            }
+                        },
+                        |input| {
+                            if input == path && stage == "open" {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected open failure",
+                                ))
+                            } else {
+                                std::fs::File::open(input).map(drop)
+                            }
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(result, original, "retain snapshot on {stage} failure");
+                assert!(index.paths.contains_key(&path));
+                assert!(index.fallback());
+            }
+            let updated = index.try_refresh(&home).unwrap();
+            assert_eq!(updated, build_local_index(&home));
+            assert_ne!(updated, original);
+            assert!(!index.fallback());
+            std::fs::remove_file(&path).unwrap();
+            assert!(index.try_refresh(&home).unwrap().is_empty());
+            assert!(
+                index.paths.is_empty(),
+                "confirmed deletion removes the entry"
+            );
+        }
+
         #[cfg(unix)]
         #[test]
         fn unreadable_directory_and_symlink_loop_do_not_abort_index() {

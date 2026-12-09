@@ -1561,7 +1561,10 @@ pub(crate) fn read_local_chat_index(
         .refresh()
         .map(|snapshot| snapshot.entries.as_ref().clone())
         .unwrap_or_else(|error| {
-            eprintln!("[chat-index] {error}");
+            eprintln!(
+                "[chat-index] Refresh local chat index under {}: {error}",
+                home.display()
+            );
             Vec::new()
         })
 }

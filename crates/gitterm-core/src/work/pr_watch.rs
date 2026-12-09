@@ -794,11 +794,7 @@ impl LivePrs {
         if let Ok((logins, _)) = &result {
             snapshot.logins.extend(logins.clone());
         }
-        snapshot.error = result.as_ref().err().cloned().or_else(|| {
-            owner.as_ref().filter(|owner| owner.inputs.counts().timed_out).map(|_| {
-                "Local input controller timed out; native coverage disabled; using safety polling".into()
-            })
-        });
+        snapshot.error = result.as_ref().err().cloned();
         // Prepare persistence outside the command gate. A local acknowledgement
         // arriving during IO rebases the prepared result, never gets overwritten.
         let polled = snapshot.watch.clone();

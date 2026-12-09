@@ -252,9 +252,19 @@ struct Controller {
     sender: mpsc::SyncSender<Command>,
 }
 enum Command {
-    Configure(Vec<Slot>, mpsc::Sender<()>),
-    Probe(Instant, mpsc::Sender<()>),
-    Stop(mpsc::Sender<()>),
+    Configure(Vec<Slot>, mpsc::Sender<CommandReply>),
+    Probe(Instant, mpsc::Sender<CommandReply>),
+    Stop(mpsc::Sender<CommandReply>),
+}
+enum CommandReply {
+    Started(Instant),
+    Completed,
+}
+impl Command {
+    fn started(&self) {
+        let (Self::Configure(_, ack) | Self::Probe(_, ack) | Self::Stop(ack)) = self;
+        let _ = ack.send(CommandReply::Started(Instant::now()));
+    }
 }
 struct Routing {
     slots: Vec<Slot>,
@@ -383,20 +393,26 @@ impl Inputs {
     fn command(
         &self,
         sender: &mpsc::SyncSender<Command>,
-        make: impl FnOnce(mpsc::Sender<()>) -> Command,
+        make: impl FnOnce(mpsc::Sender<CommandReply>) -> Command,
     ) {
         self.command_with_timeout(sender, make, COMMAND_TIMEOUT)
     }
     fn command_with_timeout(
         &self,
         sender: &mpsc::SyncSender<Command>,
-        make: impl FnOnce(mpsc::Sender<()>) -> Command,
+        make: impl FnOnce(mpsc::Sender<CommandReply>) -> Command,
         timeout: Duration,
     ) {
         if self.epochs.timed_out.load(SeqCst) || NATIVE_DISABLED.load(SeqCst) {
             return;
         }
-        let deadline = Instant::now() + timeout;
+        // At most one executing command and one queued command precede us.
+        // Either may be a full-set Configure, whose restart budget is longer
+        // than a Probe's. Bound queueing separately from execution.
+        let queue_budget = COMMAND_TIMEOUT
+            .saturating_mul(self.slots.lock().unwrap().len().saturating_add(1) as u32)
+            .saturating_mul(2);
+        let mut deadline = Instant::now() + queue_budget;
         let (ack, reply) = mpsc::channel();
         let mut command = make(ack);
         let sent = loop {
@@ -412,11 +428,15 @@ impl Inputs {
                 }
             }
         };
-        if !sent
-            || reply
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .is_err()
-        {
+        let completed = sent
+            && loop {
+                match reply.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(CommandReply::Started(at)) => deadline = at + timeout,
+                    Ok(CommandReply::Completed) => break true,
+                    Err(_) => break false,
+                }
+            };
+        if !completed {
             self.epochs.timed_out.store(true, SeqCst);
             self.epochs.degraded.store(ALL, SeqCst);
             self.epochs.dirty(ALL, false);
@@ -504,8 +524,17 @@ impl Inputs {
     #[cfg(test)]
     pub(crate) fn simulate_controller_timeout(&self) {
         self.stop().unwrap();
-        let (sender, _receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::sync_channel::<Command>(1);
+        let (release, held) = mpsc::channel::<()>();
+        let controller = std::thread::spawn(move || {
+            let command = receiver.recv().unwrap();
+            command.started();
+            let _ = held.recv();
+        });
         self.command_with_timeout(&sender, Command::Stop, Duration::from_millis(1));
+        drop(release);
+        controller.join().unwrap();
+        self.epochs.stopped.store(false, SeqCst);
     }
 }
 impl Drop for Inputs {
@@ -789,6 +818,7 @@ fn controller_run_with<W>(
     // A live ticket makes stuck setup/drop visible to the normal shutdown barrier.
     let mut ticket = None;
     while let Ok(command) = receiver.recv() {
+        command.started();
         if epochs.error_notice.swap(false, SeqCst) {
             let detail = epochs.error.lock().unwrap().take();
             if epochs.failed.load(SeqCst) {
@@ -808,11 +838,11 @@ fn controller_run_with<W>(
         match command {
             Command::Configure(slots, ack) => {
                 if epochs.timed_out.load(SeqCst) {
-                    let _ = ack.send(());
+                    let _ = ack.send(CommandReply::Completed);
                     continue;
                 }
                 if slots.len() < roots.len() {
-                    let _ = ack.send(());
+                    let _ = ack.send(CommandReply::Completed);
                     continue;
                 }
                 ticket.get_or_insert_with(|| {
@@ -842,7 +872,7 @@ fn controller_run_with<W>(
                 // Initial reads may have raced the gap before the new stream
                 // became live. No captured token may acknowledge that gap.
                 epochs.dirty(domains, false);
-                let _ = ack.send(());
+                let _ = ack.send(CommandReply::Completed);
             }
             Command::Probe(now, ack) => {
                 let slots: Vec<_> = roots.iter().map(|(s, _)| s.clone()).collect();
@@ -878,11 +908,11 @@ fn controller_run_with<W>(
                     update_routes(&epochs, &next);
                 }
                 roots = next;
-                let _ = ack.send(());
+                let _ = ack.send(CommandReply::Completed);
             }
             Command::Stop(ack) => {
                 drop(watcher.take());
-                let _ = ack.send(());
+                let _ = ack.send(CommandReply::Completed);
                 break;
             }
         }

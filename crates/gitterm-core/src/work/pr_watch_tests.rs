@@ -1074,6 +1074,49 @@ fn registered_agent_clean_pr_and_worker_pulls_do_no_input_reads_or_index_walks()
     live.finish().unwrap();
 }
 #[test]
+fn local_task_commit_inside_native_index_floor_does_not_start_bulk_walk() {
+    use crate::find::watch::Domain;
+    let (root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    let passes = owner.passes_started();
+    let reads = live.input_gates.lock().unwrap().validation_reads;
+    owner.inputs.dirty(Domain::Index, false);
+    let tasks = root.path().join("tasks.json");
+    crate::atomic_file::write_atomically(&tasks, &std::fs::read(&tasks).unwrap()).unwrap();
+    live.refresh_background().unwrap();
+    assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads + 1);
+    assert_eq!(owner.passes_started(), passes);
+    assert!(
+        owner.pending(),
+        "native input must remain pending until its floor"
+    );
+    owner.age_for_test(crate::find::watch::INPUT_FLOOR);
+    live.input_gates
+        .lock()
+        .unwrap()
+        .discovery
+        .age_for_test(crate::find::watch::INPUT_FLOOR);
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), passes + 1);
+    live.finish().unwrap();
+}
+
+#[test]
+fn controller_timeout_keeps_successful_pr_poll_free_of_visible_error() {
+    let (root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    owner.inputs.simulate_controller_timeout();
+    let tasks = root.path().join("tasks.json");
+    crate::atomic_file::write_atomically(&tasks, &std::fs::read(&tasks).unwrap()).unwrap();
+    live.refresh_background().unwrap();
+    assert!(live.snapshot().error.is_none());
+    assert!(
+        live.finish().is_err(),
+        "teardown must still report the timeout"
+    );
+}
+
+#[test]
 fn atomic_config_and_fact_plan_writes_bypass_floor_without_unrelated_index_walk() {
     let (root, live) = background_fixture();
     let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());

@@ -244,7 +244,13 @@ fn timeout_disables_all_later_commands_and_native_intake() {
     let home = tempfile::tempdir().unwrap();
     let inputs = Inputs::new(home.path().into());
     let (sender, receiver) = mpsc::sync_channel(1);
-    // Receiver intentionally never acknowledges, as for stuck backend setup/drop.
+    let (release, held) = mpsc::channel::<()>();
+    let controller = std::thread::spawn(move || {
+        let command: Command = receiver.recv().unwrap();
+        command.started();
+        // Execution intentionally never completes, as for stuck setup/drop.
+        let _ = held.recv();
+    });
     let before = Instant::now();
     inputs.command_with_timeout(
         &sender,
@@ -267,7 +273,8 @@ fn timeout_disables_all_later_commands_and_native_intake() {
     inputs.probe(Instant::now()).unwrap();
     assert!(again.elapsed() < Duration::from_millis(100));
     assert_eq!(inputs.counts().stream_starts, 0);
-    drop(receiver);
+    drop(release);
+    controller.join().unwrap();
     assert!(inputs.stop().is_err());
 }
 #[test]
@@ -787,5 +794,60 @@ fn configure_budget_covers_full_set_restarts_without_false_probe_timeout() {
     thread.join().unwrap();
     inputs.stop().unwrap();
     drop(sender);
+    controller.join().unwrap();
+}
+
+#[test]
+fn probe_queued_behind_slow_configure_gets_its_own_execution_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let config = root.path().join("config");
+    layout(&home, &config);
+    let inputs = Arc::new(Inputs::new(home.clone()));
+    let epochs = inputs.epochs.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    *inputs.controller.lock().unwrap() = Some(Controller {
+        sender: sender.clone(),
+    });
+    let (entered, begun) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let controller = std::thread::spawn(move || {
+        controller_run_with(home, epochs, receiver, |_, _, _| {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            (Some(()), false)
+        });
+    });
+    let registering = inputs.clone();
+    let configure = std::thread::spawn(move || registering.register(&config));
+    begun.recv_timeout(COMMAND_TIMEOUT).unwrap();
+    let probing = inputs.clone();
+    let (queued, pending) = mpsc::channel();
+    let (done, completed) = mpsc::channel();
+    let probe_budget = Duration::from_millis(20);
+    let probe = std::thread::spawn(move || {
+        probing.command_with_timeout(
+            &sender,
+            |ack| {
+                queued.send(()).unwrap();
+                Command::Probe(Instant::now(), ack)
+            },
+            probe_budget,
+        );
+        done.send(()).unwrap();
+    });
+    pending.recv_timeout(COMMAND_TIMEOUT).unwrap();
+    assert!(
+        completed.recv_timeout(probe_budget * 3).is_err(),
+        "queueing must not consume the Probe execution budget"
+    );
+    assert!(!inputs.counts().timed_out);
+    release.send(()).unwrap();
+    configure.join().unwrap().unwrap();
+    completed.recv_timeout(COMMAND_TIMEOUT).unwrap();
+    probe.join().unwrap();
+    assert!(!inputs.counts().timed_out);
+    assert!(inputs.counts().probes > 0, "queued Probe must execute");
+    inputs.stop().unwrap();
     controller.join().unwrap();
 }
