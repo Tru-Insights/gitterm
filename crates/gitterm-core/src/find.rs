@@ -928,19 +928,53 @@ pub mod index {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("Read transcript directory {}: {e}", dir.display())),
+                Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err(format!("Read transcript root {}: {e}", dir.display()));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[chat-index] Read transcript directory {}: {e}; skipped",
+                        dir.display()
+                    );
+                    *fallback = true;
+                    continue;
+                }
             };
             for entry in entries {
-                let entry =
-                    entry.map_err(|e| format!("Read transcript entry {}: {e}", dir.display()))?;
-                let kind = entry
-                    .file_type()
-                    .map_err(|e| format!("Read transcript type {}: {e}", entry.path().display()))?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Read transcript entry {}: {e}; skipped",
+                            dir.display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
+                };
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Read transcript type {}: {e}; skipped",
+                            entry.path().display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 let meta = match std::fs::metadata(&path) {
                     Ok(meta) => meta,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(format!("Stat transcript input {}: {e}", path.display())),
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Stat transcript input {}: {e}; skipped",
+                            path.display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
                 };
                 if kind.is_symlink()
                     && std::fs::canonicalize(&path).map_or(true, |target| !target.starts_with(leaf))
@@ -986,8 +1020,10 @@ pub mod index {
             self.fallback
         }
         pub fn refresh(&mut self, home: &Path) -> Vec<ChatIndexEntry> {
-            self.try_refresh(home)
-                .expect("Verify local transcript inputs")
+            self.try_refresh(home).unwrap_or_else(|error| {
+                eprintln!("[chat-index] {error}");
+                Vec::new()
+            })
         }
         pub fn try_refresh(&mut self, home: &Path) -> Result<Vec<ChatIndexEntry>, String> {
             let mut sources = Vec::new();
@@ -1008,8 +1044,18 @@ pub mod index {
             let mut seen = HashSet::new();
             for (path, backend) in sources {
                 seen.insert(path.clone());
-                let before = crate::file_read_cache::stamp(&path)
-                    .map_err(|e| format!("Stat transcript {}: {e}", path.display()))?;
+                let before = match crate::file_read_cache::stamp(&path) {
+                    Ok(stamp) => stamp,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Stat transcript {}: {e}; skipped",
+                            path.display()
+                        );
+                        self.fallback = true;
+                        self.paths.remove(&path);
+                        continue;
+                    }
+                };
                 let hit = before.as_ref().is_some_and(|stamp| {
                     self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
                 });
@@ -1021,7 +1067,14 @@ pub mod index {
                     match std::fs::File::open(&path) {
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(format!("Read transcript {}: {e}", path.display())),
+                        Err(e) => {
+                            eprintln!(
+                                "[chat-index] Read transcript {}: {e}; skipped",
+                                path.display()
+                            );
+                            self.fallback = true;
+                            continue;
+                        }
                     }
                     let entry = match backend {
                         ChatBackend::Claude => index_transcript(&path, backend),
@@ -1030,8 +1083,17 @@ pub mod index {
                     };
                     // A concurrent append/replacement or stat error must retry next pass.
                     if let Some(stamp) = before {
-                        let after = crate::file_read_cache::stamp(&path)
-                            .map_err(|e| format!("Recheck transcript {}: {e}", path.display()))?;
+                        let after = match crate::file_read_cache::stamp(&path) {
+                            Ok(stamp) => stamp,
+                            Err(e) => {
+                                eprintln!(
+                                    "[chat-index] Recheck transcript {}: {e}; skipped",
+                                    path.display()
+                                );
+                                self.fallback = true;
+                                continue;
+                            }
+                        };
                         if after.as_ref() == Some(&stamp) {
                             self.paths.insert(
                                 path.clone(),
@@ -1109,6 +1171,36 @@ pub mod index {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, user_line(cwd.to_str().unwrap(), "main", title)).unwrap();
         }
+        #[cfg(unix)]
+        #[test]
+        fn unreadable_directory_and_symlink_loop_do_not_abort_index() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let projects = home.join(".claude/projects");
+            let blocked = projects.join("blocked");
+            std::fs::create_dir_all(&blocked).unwrap();
+            write_chat(
+                &projects.join("healthy/healthy.jsonl"),
+                temp.path(),
+                "Healthy",
+            );
+            symlink("loop", projects.join("loop")).unwrap();
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
+            assert!(
+                std::fs::read_dir(&blocked).is_err(),
+                "fixture requires non-root permissions"
+            );
+            let mut index = LocalIndex::default();
+            let result = index.try_refresh(&home);
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let entries = result.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, "healthy");
+            assert!(index.fallback());
+            assert_eq!(entries, build_local_index(&home));
+        }
+
         fn git_init(cwd: &Path) {
             std::fs::create_dir_all(cwd).unwrap();
             assert!(crate::git_status::git_command()

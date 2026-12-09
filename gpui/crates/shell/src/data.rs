@@ -1559,10 +1559,11 @@ pub(crate) fn read_local_chat_index(
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
     gitterm_core::find::shared_local_index(home)
         .refresh()
-        .expect("Refresh local chat index")
-        .entries
-        .as_ref()
-        .clone()
+        .map(|snapshot| snapshot.entries.as_ref().clone())
+        .unwrap_or_else(|error| {
+            eprintln!("[chat-index] {error}");
+            Vec::new()
+        })
 }
 pub(crate) fn clear_local_chat_repo_roots(home: &std::path::Path) {
     gitterm_core::find::shared_local_index(home).clear_repo_roots();

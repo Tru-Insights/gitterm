@@ -99,9 +99,6 @@ impl Gate {
                     .map_or(true, |age| age >= INPUT_SAFETY_INTERVAL)
         })
     }
-    pub fn new_epoch(&self, token: Token) -> bool {
-        self.attempted.is_none_or(|(last, _, _)| last != token)
-    }
     pub fn pending(&self, token: Token) -> bool {
         self.verified != Some(token) || self.retry_on_floor
     }
@@ -377,7 +374,10 @@ impl Inputs {
         let paths = slots.clone();
         drop(slots);
         drop(controller);
-        self.command(&sender, |ack| Command::Configure(paths, ack));
+        // FSEvents restarts synchronously for each added path. Budget each
+        // restart and the final old-stream drop, rather than one probe budget.
+        let timeout = COMMAND_TIMEOUT.saturating_mul(paths.len().saturating_add(1) as u32);
+        self.command_with_timeout(&sender, |ack| Command::Configure(paths, ack), timeout);
         Ok(())
     }
     fn command(
@@ -500,6 +500,12 @@ impl Inputs {
     #[cfg(test)]
     pub(crate) fn dirty(&self, domain: Domain, local: bool) {
         self.epochs.dirty(bit(domain), local);
+    }
+    #[cfg(test)]
+    pub(crate) fn simulate_controller_timeout(&self) {
+        self.stop().unwrap();
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        self.command_with_timeout(&sender, Command::Stop, Duration::from_millis(1));
     }
 }
 impl Drop for Inputs {
@@ -829,8 +835,13 @@ fn controller_run_with<W>(
                 let (next, failed) = build(&home, &roots, &epochs);
                 retry = failed;
                 configured_at = Instant::now();
-                let old = std::mem::replace(&mut watcher, next);
-                drop(old); // New complete set is live before stopping the old stream.
+                if next.is_some() {
+                    let old = std::mem::replace(&mut watcher, next);
+                    drop(old); // New complete set is live before stopping the old stream.
+                }
+                // Initial reads may have raced the gap before the new stream
+                // became live. No captured token may acknowledge that gap.
+                epochs.dirty(domains, false);
                 let _ = ack.send(());
             }
             Command::Probe(now, ack) => {
@@ -854,8 +865,10 @@ fn controller_run_with<W>(
                     let (next_watcher, failed) = build(&home, &next, &epochs);
                     retry = failed;
                     configured_at = Instant::now();
-                    let old = std::mem::replace(&mut watcher, next_watcher);
-                    drop(old);
+                    if next_watcher.is_some() {
+                        let old = std::mem::replace(&mut watcher, next_watcher);
+                        drop(old);
+                    }
                 }
                 if roots
                     .iter()

@@ -185,30 +185,36 @@ impl DiscoveryInputs {
     }
 }
 impl DiscoveryInputs {
-    fn verify_changed(
-        &self,
-        root: &std::path::Path,
-        previous: Option<&Self>,
-    ) -> Result<(), String> {
-        for (path, stamp) in &self.files {
+    fn verify_changed(&mut self, root: &std::path::Path, previous: Option<&Self>) {
+        for (path, stamp) in &mut self.files {
             if previous.and_then(|p| p.files.get(path)) == Some(stamp) || stamp.is_none() {
                 continue;
             }
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            if path.parent() == Some(chat_facts::facts_dir(root).as_path()) {
-                chat_facts::load_facts(path)?;
-            } else if path.parent() == Some(merge_plan::plans_dir(root).as_path())
-                && merge_plan::read_plan(path)?.root_chat_id.is_empty()
-            {
-                return Err(format!(
-                    "PR merge plan {} names no root chat",
+            let result = if path.parent() == Some(chat_facts::facts_dir(root).as_path()) {
+                chat_facts::load_facts(path).map(|_| ())
+            } else if path.parent() == Some(merge_plan::plans_dir(root).as_path()) {
+                merge_plan::read_plan(path).and_then(|plan| {
+                    if plan.root_chat_id.is_empty() {
+                        Err("merge plan names no root chat".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                eprintln!(
+                    "[pr-watch] Verify {}: {error}; skipping input",
                     path.display()
-                ));
+                );
+                // Keep this file unacknowledged without blocking unrelated chats.
+                *stamp = None;
             }
         }
-        Ok(())
     }
 }
 fn discovery_expiry(
@@ -582,7 +588,7 @@ impl LivePrs {
                     index_owner.clear_repo_roots();
                 }
                 if owner.is_some() && !explicit_refresh && !dirty {
-                    index_owner.refresh_background_admitted()?
+                    index_owner.refresh_background()?
                 } else {
                     index_owner.refresh()?
                 }
@@ -614,7 +620,7 @@ impl LivePrs {
             }
             let previous = lock(&self.discovery_inputs, "Read PR discovery inputs")?;
             if owner.is_some() {
-                inputs.verify_changed(&self.root, previous.as_ref())?;
+                inputs.verify_changed(&self.root, previous.as_ref());
             }
             let unchanged = previous.as_ref() == Some(&inputs);
             drop(previous);
@@ -788,7 +794,11 @@ impl LivePrs {
         if let Ok((logins, _)) = &result {
             snapshot.logins.extend(logins.clone());
         }
-        snapshot.error = result.as_ref().err().cloned();
+        snapshot.error = result.as_ref().err().cloned().or_else(|| {
+            owner.as_ref().filter(|owner| owner.inputs.counts().timed_out).map(|_| {
+                "Local input controller timed out; native coverage disabled; using safety polling".into()
+            })
+        });
         // Prepare persistence outside the command gate. A local acknowledgement
         // arriving during IO rebases the prepared result, never gets overwritten.
         let polled = snapshot.watch.clone();
@@ -855,14 +865,16 @@ impl LivePrs {
             *published = snapshot;
             break saved;
         };
-        result?;
-        saved?;
         if let Some(discovered) = discovered {
             self.input_gates.lock().unwrap().expiry =
                 discovery_expiry(&discovered, &self.try_snapshot()?.index);
             *discovery_cache = Some(discovered);
             *lock(&self.discovery_inputs, "Publish PR discovery inputs")? = next_inputs;
         }
+        // Discovery is reusable even if GitHub or watch persistence failed.
+        // The gates below are completed only after successful publication.
+        result?;
+        saved?;
         self.input_gates.lock().unwrap().prune_at = self.read(|snapshot| {
             snapshot
                 .watch
@@ -1398,9 +1410,7 @@ impl LivePrs {
     pub fn finish(&self) -> Result<(), String> {
         self.stopped.store(true, Ordering::SeqCst);
         let owner = lock(&self.background_owner, "Stop PR input owner")?.take();
-        if let Some(owner) = owner {
-            owner.release_background()?;
-        }
+        let stopped = owner.map_or(Ok(()), |owner| owner.release_background());
         let _ingress = self
             .ingress
             .write()
@@ -1409,7 +1419,7 @@ impl LivePrs {
         let _workers = lock(&self.worker_serial, "Finish worker PR inputs")?;
         let _action = lock(&self.action_serial, "Finish PR actions")?;
         let _serial = lock(&self.serial, "Finish PR watch")?;
-        Ok(())
+        stopped
     }
     pub fn merge_plan(
         &self,

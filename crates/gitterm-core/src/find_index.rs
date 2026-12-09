@@ -70,34 +70,14 @@ impl SharedLocalIndex {
     }
     /// Does not start the controller. Agent loops register before calling this.
     pub fn refresh_background(&self) -> Result<IndexSnapshot, String> {
-        self.refresh_impl(
-            true,
-            std::time::Instant::now(),
-            std::time::SystemTime::now(),
-            |index, home| index.try_refresh(home),
-        )
+        self.refresh_background_at(std::time::Instant::now(), std::time::SystemTime::now())
     }
-    /// The PR consumer already applied its native five-second floor. Verify a
-    /// pending source epoch even if an intervening user read moved our clock;
-    /// unrelated config admissions still reuse the source snapshot.
-    pub(crate) fn refresh_background_admitted(&self) -> Result<IndexSnapshot, String> {
-        let force = {
-            let state = self
-                .state
-                .lock()
-                .expect("Admit index inputs: lock poisoned");
-            state.initial_background
-                || state.clear_roots
-                || state
-                    .gate
-                    .new_epoch(self.inputs.token(super::watch::Domain::Index))
-        };
-        self.refresh_impl(
-            !force,
-            std::time::Instant::now(),
-            std::time::SystemTime::now(),
-            |index, home| index.try_refresh(home),
-        )
+    fn refresh_background_at(
+        &self,
+        now: std::time::Instant,
+        wall: std::time::SystemTime,
+    ) -> Result<IndexSnapshot, String> {
+        self.refresh_impl(true, now, wall, |index, home| index.try_refresh(home))
     }
     /// Agent service lifetime, shared across config interests for this home.
     pub fn register_background(&self, config: &Path) -> Result<(), String> {
@@ -478,9 +458,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         write(home.path(), "fixture");
         let owner = SharedLocalIndex::new(home.path().into());
+        let config = home.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        owner.register_background(&config).unwrap();
         let at = std::time::Instant::now();
         let wall = std::time::SystemTime::now();
         let mut starts = Vec::new();
+        let mut discovery = super::super::watch::Gate::default();
         let steps = (INPUT_FLOOR * 4).as_millis() / 200;
         for step in 0..steps {
             use std::io::Write;
@@ -493,13 +477,24 @@ mod tests {
             )
             .unwrap();
             owner.inputs.dirty(Domain::Index, false);
+            // A task/facts commit admits discovery immediately, even while a
+            // transcript epoch is waiting for the index's own floor.
+            let before_local = owner.inputs.token(Domain::Discovery);
+            crate::atomic_file::write_atomically(
+                &config.join("tasks.json"),
+                step.to_string().as_bytes(),
+            )
+            .unwrap();
+            assert_ne!(before_local, owner.inputs.token(Domain::Discovery));
             let elapsed = std::time::Duration::from_millis(step as u64 * 200);
             let before = owner.passes_started();
+            let token = owner.inputs.token(Domain::Discovery);
+            assert!(discovery.due(token, at + elapsed, wall + elapsed, false));
+            discovery.begin(token, at + elapsed, wall + elapsed);
             owner
-                .refresh_impl(true, at + elapsed, wall + elapsed, |index, home| {
-                    index.try_refresh(home)
-                })
+                .refresh_background_at(at + elapsed, wall + elapsed)
                 .unwrap();
+            discovery.complete(token);
             if owner.passes_started() != before {
                 starts.push(elapsed);
             }
@@ -510,6 +505,7 @@ mod tests {
             "only four actual metadata walks in four floor windows"
         );
         assert!(starts.windows(2).all(|w| w[1] - w[0] >= INPUT_FLOOR));
+        owner.stop().unwrap();
     }
     #[test]
     fn event_and_known_write_during_walk_remain_pending_after_publication() {

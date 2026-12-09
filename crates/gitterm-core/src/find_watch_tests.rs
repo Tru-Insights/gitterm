@@ -692,3 +692,100 @@ fn repeated_backend_errors_degrade_once_without_a_busy_reconciliation_loop() {
     assert_eq!(epochs.degraded.load(SeqCst), ALL);
     assert!(epochs.error_notice.load(SeqCst));
 }
+
+#[test]
+fn configure_marks_post_start_gap_and_failed_rebuild_keeps_old_backend() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let config = root.path().join("config");
+    layout(&home, &config);
+    let inputs = Inputs::new(home.clone());
+    let epochs = inputs.epochs.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    *inputs.controller.lock().unwrap() = Some(Controller {
+        sender: sender.clone(),
+    });
+    let captured = Arc::new(Mutex::new(None));
+    let building = captured.clone();
+    let drops = Arc::new(AtomicU64::new(0));
+    let dropped = drops.clone();
+    struct Backend(Arc<AtomicU64>);
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+    let controller = std::thread::spawn(move || {
+        let mut builds = 0;
+        controller_run_with(home, epochs, receiver, move |_, _, epochs| {
+            builds += 1;
+            *building.lock().unwrap() = Some(epochs.token(Domain::Index));
+            if builds == 1 {
+                (Some(Backend(dropped.clone())), false)
+            } else {
+                (None, true)
+            }
+        });
+    });
+    inputs.register(&config).unwrap();
+    assert_ne!(
+        Some(inputs.token(Domain::Index)),
+        *captured.lock().unwrap(),
+        "tokens captured during setup cannot acknowledge its gap"
+    );
+    inputs
+        .register(&config.with_file_name("other-config"))
+        .unwrap();
+    assert_eq!(
+        drops.load(SeqCst),
+        0,
+        "failed replacement must retain old native coverage"
+    );
+    inputs.stop().unwrap();
+    drop(sender);
+    controller.join().unwrap();
+    assert_eq!(drops.load(SeqCst), 1);
+}
+
+#[test]
+fn configure_budget_covers_full_set_restarts_without_false_probe_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let config = root.path().join("config");
+    layout(&home, &config);
+    let inputs = Arc::new(Inputs::new(home.clone()));
+    let epochs = inputs.epochs.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    *inputs.controller.lock().unwrap() = Some(Controller {
+        sender: sender.clone(),
+    });
+    let (entered, begun) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let controller = std::thread::spawn(move || {
+        controller_run_with(home, epochs, receiver, |_, roots, _| {
+            assert_eq!(roots.len(), 9);
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            (Some(()), false)
+        });
+    });
+    let registering = inputs.clone();
+    let (done, completed) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        done.send(registering.register(&config)).unwrap();
+    });
+    begun.recv_timeout(COMMAND_TIMEOUT).unwrap();
+    assert!(
+        completed
+            .recv_timeout(COMMAND_TIMEOUT + Duration::from_millis(100))
+            .is_err(),
+        "configure must allow more than one probe timeout for nine restarts"
+    );
+    release.send(()).unwrap();
+    completed.recv_timeout(COMMAND_TIMEOUT).unwrap().unwrap();
+    assert!(!inputs.counts().timed_out);
+    thread.join().unwrap();
+    inputs.stop().unwrap();
+    drop(sender);
+    controller.join().unwrap();
+}

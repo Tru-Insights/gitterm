@@ -1216,3 +1216,122 @@ fn source_safety_is_not_postponed_by_recent_config_validation() {
         .any(|entry| entry.id == "missed"));
     live.finish().unwrap();
 }
+
+#[test]
+fn corrupt_facts_and_empty_plan_do_not_block_healthy_pr_discovery() {
+    let (root, live) = background_fixture();
+    let home = live.home.as_ref().unwrap();
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let facts = chat_facts::facts_dir(root.path());
+    for id in ["partial", "corrupt", "root"] {
+        let mut lines = vec![
+            serde_json::json!({"type":"user","cwd":root.path(),"message":{"role":"user","content":"Fixture"}}).to_string(),
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"gh pr create --fill"}}]}}).to_string(),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/owner/repo/pull/82"}]}}).to_string(),
+        ];
+        if id == "partial" {
+            lines.push("\n{truncated".into());
+        }
+        std::fs::write(project.join(format!("{id}.jsonl")), lines.join("\n")).unwrap();
+    }
+    std::fs::create_dir_all(&facts).unwrap();
+    crate::atomic_file::write_atomically(
+        &chat_facts::facts_path(&facts, crate::chats::ChatBackend::Claude, "corrupt").unwrap(),
+        b"{broken",
+    )
+    .unwrap();
+    crate::atomic_file::write_atomically(&root.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":root.path(),"abbrev":"E","color":"blue","tabs":[],"chats":["root","partial","corrupt"]}]}).to_string().as_bytes()).unwrap();
+    crate::atomic_file::write_atomically(
+        &merge_plan::plans_dir(root.path()).join("empty.json"),
+        br#"{"root_chat_id":"","entries":[]}"#,
+    )
+    .unwrap();
+    live.request_refresh();
+    live.refresh_background().unwrap();
+    assert!(live
+        .snapshot()
+        .found
+        .values()
+        .flatten()
+        .any(|pr| pr.number == 82));
+    let inputs = live.discovery_inputs.lock().unwrap();
+    let inputs = inputs.as_ref().unwrap();
+    assert_eq!(
+        inputs.files[&chat_facts::facts_path(&facts, crate::chats::ChatBackend::Claude, "corrupt")
+            .unwrap()],
+        None
+    );
+    assert_eq!(
+        inputs.files[&merge_plan::plans_dir(root.path()).join("empty.json")],
+        None
+    );
+    live.finish().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_save_failure_retains_discovery_without_completing_input_gate() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, live) = background_fixture();
+    live.request_refresh();
+    let original = std::fs::metadata(root.path()).unwrap().permissions();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = live.refresh_background();
+    std::fs::set_permissions(root.path(), original).unwrap();
+    assert!(result.is_err(), "fixture must fail watch persistence");
+    let derived_at = live.discovery.lock().unwrap().as_ref().unwrap().derived_at;
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    assert!(live
+        .input_gates
+        .lock()
+        .unwrap()
+        .discovery
+        .pending(owner.inputs.token(crate::find::watch::Domain::Discovery)));
+    live.input_gates
+        .lock()
+        .unwrap()
+        .discovery
+        .age_for_test(crate::find::watch::INPUT_FLOOR);
+    live.input_gates
+        .lock()
+        .unwrap()
+        .watch
+        .age_for_test(crate::find::watch::INPUT_FLOOR);
+    live.refresh_background().unwrap();
+    assert_eq!(
+        live.discovery.lock().unwrap().as_ref().unwrap().derived_at,
+        derived_at,
+        "publication retry must reuse local discovery"
+    );
+    live.finish().unwrap();
+}
+
+#[test]
+fn watcher_timeout_does_not_skip_pr_finish_barriers() {
+    let (_root, live) = background_fixture();
+    let owner = crate::find::shared_local_index(live.home.as_deref().unwrap());
+    owner.inputs.simulate_controller_timeout();
+    let held = live.refresh_serial.lock().unwrap();
+    let finishing = live.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        send.send(finishing.finish()).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !live.stopped.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(
+        receive.recv_timeout(Duration::from_millis(50)).is_err(),
+        "must wait for refresh barrier before reporting watcher error"
+    );
+    drop(held);
+    assert!(receive
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap_err()
+        .contains("teardown incomplete"));
+    thread.join().unwrap();
+}
