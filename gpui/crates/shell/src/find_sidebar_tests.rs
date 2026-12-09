@@ -800,6 +800,16 @@ fn find_inner_scopes_load_remote_indexes_and_remote_workspace_previews(cx: &mut 
     // workspace via the same host action rather than a hidden header's bounds.
     shell.update_in(cx, |shell, window, cx| shell.open_find_sidebar(window, cx));
     draw_host(cx);
+    // The remote now keeps its position before local folders. Finish the
+    // selection animation before clicking a row inside its moving panel.
+    let position = shell.read_with(cx, |shell, cx| {
+        shell
+            .visible_workspace_indices(cx)
+            .iter()
+            .position(|&i| i == 1)
+            .unwrap()
+    });
+    crate::workspace_navigation::settle_slide(cx, position);
     shell.read_with(cx, |shell, _| {
         let state = shell.find_state.borrow();
         assert_eq!(state.filter().machine.as_deref(), Some("mini"));

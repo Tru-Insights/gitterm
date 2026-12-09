@@ -217,8 +217,9 @@ pub struct BarChip {
     /// Parked while it keeps running (TRU-186): off the bar, the menu, the
     /// slide and Ctrl+1-9 entirely, even when pinned.
     pub parked: bool,
-    /// Mirrors a workspace hosted by another Mac's agent: it stays on the bar
-    /// like this Mac's work instead of hiding in that machine's menu.
+    /// Host display policy: keep this workspace in the persistent bar zone
+    /// instead of hiding it in its machine's menu. GPUI sets this for every
+    /// RemoteAgent location; Iced keeps its existing projection policy.
     pub host_mirror: bool,
 }
 
