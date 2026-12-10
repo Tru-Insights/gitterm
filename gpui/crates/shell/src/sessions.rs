@@ -2064,6 +2064,7 @@ impl crate::Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
+        self.remote.mirrors.invalidate();
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
         let folder_session = match &action {
@@ -2132,6 +2133,8 @@ impl crate::Shell {
                                 owner.publish_workspace(saved, claims_new_chats, cx)
                             }
                         });
+                        shell.prune_mirror_workers(cx);
+                        shell.sync_mirror_workers(cx);
                         match completion {
                             WorkspaceCompletion::Park(effect) => {
                                 let close_sheet = matches!(

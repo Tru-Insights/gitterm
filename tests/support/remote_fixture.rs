@@ -81,6 +81,7 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<ListWorkerSummariesResponse>, Status> {
         Ok(Response::new(ListWorkerSummariesResponse {
             workers: vec![],
+            ..Default::default()
         }))
     }
 

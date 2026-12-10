@@ -21,9 +21,40 @@ mod tests {
     }
 
     #[test]
+    fn summary_additions_preserve_single_name_wire_and_roundtrip_batches() {
+        use super::v6::WorkspaceWorkerSummaries;
+        // Original field 1 encoding remains identical for an old client/host.
+        let legacy = b"\x0a\x07Orchard";
+        let request = ListWorkerSummariesRequest::decode(legacy.as_slice()).unwrap();
+        assert_eq!(request.workspace, "Orchard");
+        assert!(request.workspaces.is_empty());
+        assert_eq!(request.encode_to_vec(), legacy);
+        let request = ListWorkerSummariesRequest {
+            workspaces: vec!["Orchard".into(), "Garden".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            ListWorkerSummariesRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+            request
+        );
+        let response = ListWorkerSummariesResponse {
+            groups: vec![WorkspaceWorkerSummaries {
+                workspace: "Orchard".into(),
+                workers: vec![WorkerSummary::default()],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            ListWorkerSummariesResponse::decode(response.encode_to_vec().as_slice()).unwrap(),
+            response
+        );
+    }
+
+    #[test]
     fn worker_summary_wire_roundtrip() {
         let request = ListWorkerSummariesRequest {
             workspace: "Orchard".into(),
+            ..Default::default()
         };
         assert_eq!(
             ListWorkerSummariesRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
@@ -44,6 +75,7 @@ mod tests {
                 delegation_status: "blocked".into(),
                 parent_session_uid: "10000000-0000-4000-8000-000000000001".into(),
             }],
+            ..Default::default()
         };
         assert_eq!(
             ListWorkerSummariesResponse::decode(response.encode_to_vec().as_slice()).unwrap(),

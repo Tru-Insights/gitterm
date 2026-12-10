@@ -86,6 +86,8 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     tasks: Option<Arc<super::task_host::AgentTaskHost>>,
     task_host_error: String,
+    #[cfg(test)]
+    summary_reads: Arc<worker_summaries::SummaryReads>,
 }
 
 impl GitTermAgentService {
@@ -104,6 +106,8 @@ impl GitTermAgentService {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            #[cfg(test)]
+            summary_reads: Arc::default(),
         }
     }
 
@@ -435,6 +439,7 @@ impl GitTermAgent for GitTermAgentService {
             "handshake".to_string(),
             "workspaces".to_string(),
             "worker_summaries".to_string(),
+            "worker_summaries_batch".to_string(),
             "list_dir".to_string(),
             "read_file".to_string(),
             "git_status".to_string(),
@@ -489,15 +494,13 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<super::protocol::v6::ListWorkerSummariesRequest>,
     ) -> Result<Response<super::protocol::v6::ListWorkerSummariesResponse>, Status> {
         let service = self.clone();
-        let workspace = request.into_inner().workspace;
-        // The file may be owned by either the host app or the agent. Read a
-        // snapshot off the RPC executor without acquiring either writer's lock.
-        let workers = tokio::task::spawn_blocking(move || service.worker_summaries(&workspace))
-            .await
-            .map_err(|_| Status::internal("worker summary read failed"))??;
-        Ok(Response::new(
-            super::protocol::v6::ListWorkerSummariesResponse { workers },
-        ))
+        // Decode and project the entire batch off the RPC executor.
+        let response = tokio::task::spawn_blocking(move || {
+            service.worker_summary_response(request.into_inner())
+        })
+        .await
+        .map_err(|_| Status::internal("worker summary read failed"))??;
+        Ok(Response::new(response))
     }
 
     async fn list_dir(
@@ -2475,6 +2478,7 @@ mod tests {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            summary_reads: Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

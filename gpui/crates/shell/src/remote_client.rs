@@ -40,6 +40,13 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
         Err("Host worker summaries unavailable".into())
     }
+    fn list_worker_summaries_batch(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _workspaces: Vec<String>,
+    ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String> {
+        Err("Host batch worker summaries unavailable".into())
+    }
     fn source_list(
         &self,
         _source: &source::Spec,
@@ -403,6 +410,19 @@ impl RemoteClient for AgentClient {
         block_on(async {
             backend
                 .list_worker_summaries(workspace)
+                .await
+                .map_err(|e| e.to_string())
+        })?
+    }
+    fn list_worker_summaries_batch(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspaces: Vec<String>,
+    ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(async {
+            backend
+                .list_worker_summaries_batch(workspaces)
                 .await
                 .map_err(|e| e.to_string())
         })?
