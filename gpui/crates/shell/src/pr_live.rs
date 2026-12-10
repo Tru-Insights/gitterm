@@ -3320,3 +3320,28 @@ mod discovery_tests {
         );
     }
 }
+
+#[test]
+fn mirror_mode_never_starts_local_input_watcher_probe_or_safety_walk() {
+    let root = tempfile::tempdir().unwrap();
+    let mut live = LivePrs::with_client(
+        root.path(),
+        Snapshot::default(),
+        Arc::new(|| panic!("mirror cannot create a local GitHub client")),
+    );
+    live.mirror = Some(Err("fixture agent unavailable".into()));
+    let home = live.home.clone().unwrap();
+    let owner = gitterm_core::find::shared_local_index(&home);
+    DISCOVERY_COUNTS.set(DiscoveryCounts::default());
+    let before = owner.inputs.counts();
+    for _ in 0..70 {
+        assert!(live.refresh().is_err());
+        live.poll_worker_jobs().unwrap();
+    }
+    let after = owner.inputs.counts();
+    assert_eq!(after.stream_starts, before.stream_starts);
+    assert_eq!(after.probes, before.probes);
+    assert_eq!(owner.counts(), Default::default());
+    assert!(!owner.inputs.registered());
+    assert_eq!(DISCOVERY_COUNTS.get(), DiscoveryCounts::default());
+}

@@ -350,7 +350,7 @@ impl IcedCatalog {
                 work: crate::remote_workspaces::name(w).is_some()
                     || gitterm_core::work::catalog::is_work(&w.chats, self.claims.contains(&index)),
                 parked: !w.active,
-                host_mirror: crate::remote_workspaces::name(w).is_some(),
+                host_mirror: stays_on_bar(w),
             })
             .collect();
         let active = active
@@ -375,6 +375,15 @@ impl IcedCatalog {
             .collect()
     }
 }
+/// GPUI keeps every explicitly opened agent workspace in the persistent bar
+/// zone, whether it came from the folder picker or the host catalog.
+pub(crate) fn stays_on_bar(w: &gitterm_core::workspace_config::WorkspaceConfig) -> bool {
+    matches!(
+        w.location,
+        Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+    )
+}
+
 pub(crate) fn iced_group(w: &gitterm_core::workspace_config::WorkspaceConfig) -> String {
     match &w.location {
         Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
@@ -757,7 +766,7 @@ mod iced_projection_tests {
             ["Folder", "Work", "Remote"]
         );
         assert_eq!(catalog.active, 1);
-        assert_eq!(catalog.visible_order(None), [1]);
+        assert_eq!(catalog.visible_order(None), [1, 2]);
         assert_eq!(
             catalog.visible_order(Some(crate::data::WorkspaceId(3))),
             [1, 2]

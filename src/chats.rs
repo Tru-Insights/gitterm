@@ -83,11 +83,17 @@ pub(crate) fn task_conversation_path_under(
 
 /// Build the local index using the host's historical harness home.
 pub fn build_local_index() -> Vec<ChatIndexEntry> {
-    gitterm_core::find::shared_local_index(&home_dir())
+    let home = home_dir();
+    gitterm_core::find::shared_local_index(&home)
         .refresh()
-        .entries
-        .as_ref()
-        .clone()
+        .map(|snapshot| snapshot.entries.as_ref().clone())
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "[chat-index] Refresh local chat index under {}: {error}",
+                home.display()
+            );
+            Vec::new()
+        })
 }
 
 /// Look up subagent rollouts using the host's historical Codex sessions root.

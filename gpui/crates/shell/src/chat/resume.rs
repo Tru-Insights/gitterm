@@ -1,5 +1,7 @@
 //! Local Claude resume metadata and confirmed identity writes.
 use super::*;
+use gitterm_core::chat::history::load_claude_session_replay;
+#[cfg(test)]
 use gitterm_core::chat::history::load_claude_session_with_delegations;
 use gitterm_core::{
     chat::types::{AgentBackend, AgentBackendConfig},
@@ -583,29 +585,17 @@ impl ChatPane {
         let delegations = self.history_delegations(cx);
         let load = cx.background_executor().spawn(async move {
             if let Some(remote) = remote {
-                return remote.client.chat_history(&remote.agent, &id);
+                return remote.client.chat_history_replay(&remote.agent, &id);
             }
             let projects =
                 projects.ok_or_else(|| "Claude transcript source unavailable".to_string())?;
-            load_claude_session_with_delegations(&projects, &id, &cwd, &delegations).map(|events| {
-                events
-                    .into_iter()
-                    .map(|event| match event {
-                        gitterm_core::chat::history::HistoryEvent::Harness(event) => {
-                            AgentEvent::Harness(event)
-                        }
-                        gitterm_core::chat::history::HistoryEvent::Other(value) => {
-                            AgentEvent::Other(value)
-                        }
-                    })
-                    .collect()
-            })
+            load_claude_session_replay(&projects, &id, &cwd, &delegations)
         });
         self._history_load = Some(cx.spawn(async move |pane, cx| {
             let result = load.await;
             let _ = pane.update(cx, |pane, cx| {
                 pane.history_loading = false;
-                match pane.controller.adapter.complete_history(
+                match pane.controller.adapter.complete_history_replay(
                     &ticket,
                     &pane.controller.target,
                     AgentBackend::Claude,
@@ -1432,24 +1422,28 @@ mod anchor_tests {
             pane.cards = vec![serde_json::from_value(serde_json::json!({
                 "delegation":{"delegation_id":"placeholder-worker", "kind":"implement", "parent":{"session_uid":"placeholder-parent", "workspace":"Placeholder", "cwd":dir.path()}, "child":{"runner":"task_session", "task_id":"placeholder-task", "preset_name":"Codex"}, "brief":"Placeholder", "status":{"state":"running"}, "created_at":"2026-01-01T10:00:01Z", "updated_at":"2026-01-01T10:00:01Z"}
             })).unwrap()];
+            pane.cards_ready = true;
             pane.show_cards(cx);
             pane.load_saved_history(cx);
             pane
         });
         cx.run_until_parked();
-        pane.read_with(cx, |pane, _| {
+        let card_id = pane.read_with(cx, |pane, _| {
             assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
-            let model = ChatModel::from_conversation(pane.conversation_events());
+            let mut model = ChatModel::from_conversation(pane.conversation_events());
+            model.upsert_delegations(pane.cards.clone());
             assert_eq!(model.rows[0].body, "prompt");
             assert_eq!(
                 model.rows[1].roster_id.as_deref(),
                 Some("dlg:placeholder-worker")
             );
             assert_eq!(model.rows[2].body, "reply");
+            model.rows[1].id
         });
         crate::workspace_bar::tests::draw(cx);
         assert!(
-            cx.debug_bounds("delegation-fold-1").is_some(),
+            cx.debug_bounds(format!("delegation-fold-{card_id}").leak())
+                .is_some(),
             "the early card must populate its restored anchor"
         );
     }

@@ -31,6 +31,7 @@ struct Fake {
     persistent: bool,
     calls: mpsc::Sender<Call>,
     history: Mutex<Vec<AgentEvent>>,
+    history_replay: Mutex<Option<gitterm_core::chat::history::HistoryReplay>>,
     running: Mutex<Option<String>>,
     local_opens: Mutex<Vec<Option<String>>>,
 }
@@ -143,6 +144,16 @@ impl crate::remote_client::RemoteClient for Client {
         _: &str,
     ) -> std::result::Result<Vec<AgentEvent>, String> {
         Ok(self.0.history.lock().unwrap().clone())
+    }
+    fn chat_history_replay(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+    ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
+        match self.0.history_replay.lock().unwrap().clone() {
+            Some(replay) => Ok(replay),
+            None => self.chat_history(remote, id).map(Into::into),
+        }
     }
     fn running_chats(
         &self,
@@ -277,6 +288,7 @@ impl Fixture {
                 persistent,
                 calls,
                 history: Mutex::new(vec![]),
+                history_replay: Mutex::new(None),
                 running: Mutex::new(None),
                 local_opens: Mutex::new(vec![]),
             }),
@@ -673,7 +685,30 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
 
 #[gpui::test]
 fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui::TestAppContext) {
+    picker_new_remote_chat(cx, false);
+}
+
+#[gpui::test]
+fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::TestAppContext) {
+    picker_new_remote_chat(cx, true);
+}
+
+fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
     let f = Fixture::new(cx, true);
+    if mirrored {
+        f.store
+            .edit_workspaces(|file| {
+                file.workspaces[0].extra.insert(
+                    "agent_workspace".into(),
+                    serde_json::json!("host-workspace"),
+                );
+                file.workspaces[0]
+                    .extra
+                    .insert("agent_enabled".into(), serde_json::json!(true));
+            })
+            .wait()
+            .unwrap();
+    }
     let mut store = crate::preview::tests::guarded_store(f.preview.root());
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, f.store.root());
     let layout = store.guard.as_ref().unwrap().preview().layout();
@@ -694,10 +729,25 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
         shell
     });
     shell.update_in(cx, |shell, window, cx| {
-        shell.new_claude_chat(None, window, cx);
-        shell.new_claude_chat(None, window, cx);
+        if mirrored {
+            shell.remote.connections.insert(
+                f.agent.id.clone(),
+                crate::remote_shell::Connection::Connected {
+                    capabilities: vec!["remote_tools_start".into()],
+                },
+            );
+        }
+        shell.open_session_picker(window, cx);
+        assert!(shell.session_picker.is_some());
+        assert!(shell.owner.read(cx).chats.is_empty());
     });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx
+        .debug_bounds("session-picker-row-0")
+        .expect("New chat row");
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     let pane = shell.read_with(cx, |shell, cx| {
+        assert!(shell.session_picker.is_none());
         assert!(
             shell.owner.read(cx).error.is_none(),
             "{:?}",
@@ -715,7 +765,26 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
     pane.read_with(cx, |pane, _| {
         assert!(pane.is_remote());
         assert_eq!(pane.cwd(), std::path::Path::new("/remote/project"));
+        assert_eq!(
+            pane.remote.as_ref().unwrap().tools_workspace.as_deref(),
+            mirrored.then_some("host-workspace")
+        );
     });
+    if mirrored {
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(shell.owner.read(cx).chats.len(), 1);
+            assert!(
+                shell
+                    .active(cx)
+                    .store
+                    .terminals
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        return;
+    }
     send(&pane, cx);
     let mut stream = call(&f, cx);
     assert!(matches!(stream.open, ClaudeChatOpen::Start { .. }));
@@ -1260,4 +1329,142 @@ fn tru150_pending_close_does_not_stop_resumed_conversation_with_another_uid(
         f.calls.try_recv().is_err(),
         "must not attach or stop the replacement UID"
     );
+}
+
+#[gpui::test]
+fn remote_history_with_unavailable_worker_list_has_no_stub_cards(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    *f.fake.history_replay.lock().unwrap() = Some(gitterm_core::chat::history::history_replay(
+        gitterm_core::chat::history::parse_claude_transcript_timed(concat!(
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"request\",\"name\":\"mcp__gitterm_tasks__delegate_task\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"request\",\"content\":\"{\\\"delegation_id\\\":\\\"absent-worker\\\"}\"}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"last prompt\"}}\n"
+        )),
+        &[],
+    ));
+    let client = Client(f.fake.clone());
+    assert!(
+        crate::remote_client::RemoteClient::list_worker_summaries(
+            &client,
+            &f.agent,
+            "Fixture".into()
+        )
+        .is_err()
+    );
+    let (pane, cx) =
+        cx.add_window_view(|window, cx| f.pane(Some("placeholder-session"), window, cx));
+    wait(cx, |cx| pane.read_with(cx, |pane, _| !pane.history_loading));
+    crate::workspace_bar::tests::draw(cx);
+    pane.read_with(cx, |pane, cx| {
+        let model =
+            gitterm_gpui_chat::model::ChatModel::from_conversation(pane.conversation_events());
+        assert!(
+            model
+                .rows
+                .iter()
+                .all(|row| row.kind != gitterm_gpui_chat::model::RowKind::Delegation)
+        );
+        assert_eq!(
+            pane.view.read(cx).scroller().read(cx).item_count(),
+            model.rows.len()
+        );
+        assert!(pane.cards.is_empty());
+    });
+}
+
+#[gpui::test]
+fn agent_hosted_reopen_places_late_roster_without_an_app_task_store(cx: &mut gpui::TestAppContext) {
+    use gitterm_core::chat::history::{history_replay, parse_claude_transcript_timed};
+    let f = Fixture::new(cx, true);
+    let source = [
+        serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"prompt"}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-01-01T00:00:10Z","message":{"content":[{"type":"tool_use","id":"request","name":"mcp__gitterm_tasks__delegate_task","input":{}}]}}),
+        serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:20Z","message":{"content":[{"type":"tool_result","tool_use_id":"request","content":"{\"delegation_id\":\"worker\"}"}]}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-01-01T00:00:30Z","message":{"content":[{"type":"text","text":"before"}]}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-01-01T00:00:50Z","message":{"content":[{"type":"text","text":"after"}]}}),
+        serde_json::json!({"type":"user","timestamp":"2026-01-01T00:01:00Z","message":{"content":"last"}}),
+    ].into_iter().map(|line| line.to_string()+"\n").collect::<String>();
+    *f.fake.history_replay.lock().unwrap() =
+        Some(history_replay(parse_claude_transcript_timed(&source), &[]));
+    let mut tab = resume::tab(
+        PathBuf::from(&f.workspace.dir).as_path(),
+        "late-roster-caller".into(),
+        Some("late-roster-session".into()),
+    );
+    tab.extra
+        .insert(crate::local_agent::TAB_FLAG.into(), true.into());
+    tab.extra.insert(
+        crate::local_agent::CHAT_ID.into(),
+        "late-roster-agent-handle".into(),
+    );
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        let mut pane = f.saved_pane(tab, window, cx);
+        // Initial shell projection is not an owner snapshot.
+        pane.set_roster(RosterProjection::default(), cx);
+        pane
+    });
+    let stream = call(&f, cx);
+    stream
+        .frames
+        .send(Ok(ClaudeChatFrame::Opened(ClaudeChatOpened {
+            chat_id: "late-roster-agent-handle".into(),
+            attached: true,
+            claude_session_id: "late-roster-session".into(),
+            head_seq: 0,
+            gap: false,
+        })))
+        .unwrap();
+    wait(cx, |cx| pane.read_with(cx, |pane, _| !pane.history_loading));
+    crate::workspace_bar::tests::draw(cx);
+    pane.read_with(cx, |pane, cx| {
+        assert!(pane.is_agent_local());
+        assert!(crate::task_panel::host(cx).is_none());
+        assert_eq!(pane.view.read(cx).scroller().read(cx).item_count(), 4);
+        assert_eq!(
+            pane.controller.adapter.state().history_source_times.len(),
+            6
+        );
+    });
+    let card = |id: &str, time: &str| {
+        serde_json::from_value(serde_json::json!({
+        "delegation":{"delegation_id":id,"kind":"review","parent":{"session_uid":"late-roster-caller","workspace":"Fixture","cwd":"/fixture"},"child":{"runner":"task_session","task_id":id,"preset_name":"Codex"},"brief":"Fixture","status":{"state":"running"},"created_at":format!("2026-01-01T00:00:{time}Z"),"updated_at":"2026-01-01T00:01:00Z"}
+    })).unwrap()
+    };
+    pane.update(cx, |pane, cx| {
+        pane.set_roster(
+            RosterProjection {
+                ready: true,
+                rows: vec![],
+                cards: vec![card("worker", "55"), card("page", "40")],
+            },
+            cx,
+        )
+    });
+    crate::workspace_bar::tests::draw(cx);
+    let (worker_id, page_id) = pane.read_with(cx, |pane, cx| {
+        assert_eq!(pane.view.read(cx).scroller().read(cx).item_count(), 7);
+        let state = pane.controller.adapter.state();
+        let mut model = gitterm_gpui_chat::model::ChatModel::from_timed_conversation(
+            &state.conversation,
+            &state.history_source_times,
+            None,
+        );
+        model.upsert_delegations(pane.cards.iter().rev().cloned().collect());
+        assert_eq!(model.rows[2].roster_id.as_deref(), Some("dlg:worker"));
+        assert_eq!(model.rows[3].body, "before");
+        assert_eq!(model.rows[4].roster_id.as_deref(), Some("dlg:page"));
+        assert_eq!(model.rows[5].body, "after");
+        (model.rows[2].id, model.rows[4].id)
+    });
+    let worker = cx
+        .debug_bounds(format!("delegation-fold-{worker_id}").leak())
+        .expect("worker card rendered");
+    let page = cx
+        .debug_bounds(format!("delegation-fold-{page_id}").leak())
+        .expect("page card rendered");
+    assert!(
+        worker.origin.y < page.origin.y,
+        "rendered cards keep source order"
+    );
+    detach(&pane, stream, &f, cx);
 }

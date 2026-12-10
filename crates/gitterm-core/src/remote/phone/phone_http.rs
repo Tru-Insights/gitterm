@@ -738,14 +738,16 @@ async fn handle_chats(
 
 /// The running chats (newest activity first) with titles and repos from the
 /// chats index, and the most recent Claude conversations. Blocking.
-pub fn chats_listing(running: Vec<super::claude_chats::ChatInfo>) -> (Vec<Value>, Vec<Value>) {
+pub fn chats_listing(
+    running: Vec<super::claude_chats::ChatInfo>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let index =
         crate::find::shared_local_index(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-            .refresh()
+            .refresh()?
             .entries
             .as_ref()
             .clone();
-    chats_listing_from_index(running, &index)
+    Ok(chats_listing_from_index(running, &index))
 }
 
 /// Project a host-authorized index, without broadening its history scope.
@@ -1589,7 +1591,7 @@ mod tests {
             Some(self.1.join("recordings"))
         }
         fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
-            Ok(chats_listing(self.0.list()))
+            chats_listing(self.0.list())
         }
         fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
             history_events(id)
@@ -2271,7 +2273,7 @@ mod tests {
             let loaded = history_events("fixture-history-1").unwrap().unwrap();
             assert_eq!(json!(loaded), expected["events"]); // Socket uses this same loader.
             let phone = fx.phones.authenticate(&token).unwrap();
-            let (running, recent) = chats_listing(fx.chats.list());
+            let (running, recent) = chats_listing(fx.chats.list()).unwrap();
             let expected = json!({"protocol":1, "agent":"test-agent", "phone":phone_json(&phone), "running":running, "recent":recent});
             let response = warp::test::request().path("/api/chats")
                 .header("authorization", format!("Bearer {token}")).reply(&filters).await;

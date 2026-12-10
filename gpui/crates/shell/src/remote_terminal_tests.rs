@@ -405,6 +405,161 @@ fn review19_wait_save(shell: &Entity<crate::Shell>, cx: &mut gpui::VisualTestCon
     });
 }
 
+fn tru150_pick_session(
+    shell: &Entity<crate::Shell>,
+    cx: &mut gpui::VisualTestContext,
+    rows: &[&'static str],
+) {
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_session_picker(window, cx);
+        assert!(shell.session_picker.is_some());
+        assert!(shell.owner.read(cx).chats.is_empty());
+    });
+    for row in rows {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx.debug_bounds(row).expect("session picker row");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    }
+    shell.read_with(cx, |shell, _| assert!(shell.session_picker.is_none()));
+}
+
+#[gpui::test]
+fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mut TestAppContext) {
+    if child("tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, _) = fixture();
+    let mut document = review19_document();
+    let mut mirror = document["workspaces"][0].clone();
+    mirror["name"] = json!("Mirrored");
+    mirror["agent_workspace"] = json!("host-workspace");
+    mirror["agent_enabled"] = json!(true);
+    mirror["location"]["workspace_id"] = json!("host-workspace");
+    let home = std::env::var("HOME").unwrap();
+    document["workspaces"].as_array_mut().unwrap().extend([
+        mirror,
+        json!({"name":"Legacy","abbrev":"L","dir":home,"color":"blue","remote_session":{"label":"Placeholder","host_name":"Unconfigured","ssh_target":"user@remote.example","identity_file":"/tmp/placeholder-key","session_name":"placeholder-session","remote_dir":"/srv/root","shell_command":"/bin/sh"},"tabs":[]}),
+        json!({"name":"Local","abbrev":"L","dir":home,"color":"blue","location":{"kind":"local","root":home},"tabs":[]}),
+    ]);
+    review19_write(&fixture, &document);
+    std::fs::write(
+        fixture.iced.join("settings.json"),
+        br#"{"agent_presets":[{"name":"Codex","command":"must-not-run-locally"}]}"#,
+    )
+    .unwrap();
+    let (host, _) = golive19_start(&fixture, cx);
+    let specs = golive19_capture(&host, cx);
+    let (shell, vcx) = golive19_shell(&fixture, &host, cx);
+    let remote = Arc::new(Golive19Remote::default());
+    shell.update_in(vcx, |shell, _, _| shell.set_remote_client(remote.clone()));
+    for (index, name) in ["Placeholder", "Mirrored", "Legacy", "Local"]
+        .iter()
+        .enumerate()
+    {
+        let workspace = shell.read_with(vcx, |shell, _| {
+            shell
+                .workspaces
+                .iter()
+                .find(|state| state.workspace.name == *name)
+                .unwrap()
+                .workspace
+                .id
+        });
+        shell.update_in(vcx, |shell, window, cx| {
+            shell.select_workspace_id(workspace, window, cx);
+        });
+        review19_wait_save(&shell, vcx);
+        shell.update_in(vcx, |shell, _, cx| {
+            assert_eq!(shell.active_workspace(cx), Some(workspace));
+            let inputs = shell.picker_inputs(None, cx);
+            assert_eq!(inputs.local_workspace, index == 3, "workspace {name}");
+            assert!(
+                !inputs.acp_chats.is_empty(),
+                "exercise ACP locality filtering"
+            );
+            let mut model = crate::session_picker::PickerModel::new(inputs);
+            model.open();
+            let labels: Vec<_> = model
+                .entries()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    crate::session_picker::PickerEntry::Row(row) => Some(row.label),
+                    _ => None,
+                })
+                .collect();
+            if index == 3 {
+                assert_eq!(
+                    labels,
+                    [
+                        "New chat",
+                        "New Antigravity chat",
+                        "New OpenCode chat",
+                        "CLI ›",
+                        "Terminal"
+                    ]
+                );
+            } else {
+                assert_eq!(labels, ["New chat", "CLI ›", "Terminal"]);
+            }
+            model.activate(if index == 3 { 3 } else { 1 });
+            assert!(model.entries().iter().any(|entry| matches!(entry,
+                crate::session_picker::PickerEntry::Row(row) if row.label == "Codex"
+            )));
+        });
+        if index >= 2 {
+            continue;
+        }
+        for rows in [
+            &["session-picker-row-2"][..],
+            &["session-picker-row-1", "session-picker-row-1"][..],
+        ] {
+            let previous_specs = specs.borrow().len();
+            tru150_pick_session(&shell, vcx, rows);
+            let expected = index * 2 + if rows.len() == 1 { 1 } else { 2 };
+            wait_until(vcx, |cx| {
+                cx.executor().advance_clock(Duration::from_millis(20));
+                shell.read_with(cx, |shell, cx| {
+                    assert!(
+                        shell.owner.read(cx).error.is_none(),
+                        "workspace {name}: {:?}",
+                        shell.owner.read(cx).error
+                    );
+                });
+                specs.borrow().len() == previous_specs + 1
+                    && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
+            });
+            let calls = remote.starts.lock().unwrap();
+            assert_eq!(calls.len(), expected);
+            let (workspace, launch) = calls.last().unwrap();
+            assert_eq!(
+                workspace,
+                if index == 0 {
+                    "placeholder-workspace"
+                } else {
+                    "host-workspace"
+                }
+            );
+            assert_eq!(launch.cwd, "/srv/root");
+            assert_eq!(launch.kind, if rows.len() == 1 { "shell" } else { "codex" });
+            assert!(
+                specs.borrow().last().unwrap().env["GITTERM_STARTUP_CMD"]
+                    .contains(" attach --endpoint ")
+            );
+            shell.read_with(vcx, |shell, cx| {
+                assert!(shell.owner.read(cx).chats.is_empty());
+                assert!(
+                    shell.owner.read(cx).error.is_none(),
+                    "{:?}",
+                    shell.owner.read(cx).error
+                );
+            });
+        }
+        golive19_stop(&shell, vcx);
+    }
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
 #[gpui::test]
 fn review19_f1_legacy_close_keeps_unmounted_claude_fields(cx: &mut TestAppContext) {
     if child("review19_f1_legacy_close_keeps_unmounted_claude_fields") {

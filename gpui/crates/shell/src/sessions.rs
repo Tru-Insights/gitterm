@@ -501,7 +501,15 @@ impl crate::Shell {
     ) -> crate::session_picker::PickerInputs {
         crate::session_picker::PickerInputs {
             chat: gitterm_core::settings::ChatDefaults::default().new_chat_selection(),
-            local_workspace: self.local,
+            local_workspace: self.active_workspace(cx).is_some_and(|id| {
+                self.owner.read(cx).iced_workspace(id).is_none_or(|saved| {
+                    !saved.is_legacy_remote()
+                        && !matches!(
+                            saved.location,
+                            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                        )
+                })
+            }),
             acp_chats: if self.live_chat_enabled(cx) {
                 crate::chat::live_acp_catalog(&self.chat_defaults)
             } else {
@@ -516,14 +524,6 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if let Some(saved) = self
-            .active_workspace(cx)
-            .and_then(|id| self.owner.read(cx).iced_workspace(id))
-            && crate::remote_workspaces::name(saved).is_some()
-        {
-            self.new_claude_chat(None, window, cx);
-            return;
-        }
         self.open_picker(None, window, cx)
     }
     /// The session picker, over a task when `task` is set (Iced `TaskChildAdd`).
@@ -3281,7 +3281,7 @@ impl crate::Shell {
             let result = cx.background_executor().spawn(async move {
                 use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
                 let home = home.ok_or_else(|| "Cannot locate local transcript source".to_string())?;
-                let targets = gitterm_core::find::shared_local_index(&home).refresh().entries.as_ref().clone().into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
+                let targets = gitterm_core::find::shared_local_index(&home).refresh()?.entries.as_ref().clone().into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
                 let task_store = tasks.load().map_err(|error| error.to_string())?;
                 let links = crate::data::iced_chat_links(&catalog.workspaces, &task_store);
                 let repos: Vec<_> = catalog.repos.iter().filter(|r| r.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|r| std::path::PathBuf::from(&r.dir)).collect();
@@ -3654,6 +3654,14 @@ mod tests {
             &delegations,
         )
         .unwrap();
+        let model = gitterm_gpui_chat::model::ChatModel::from_records(&saved.records);
+        assert!(
+            model
+                .rows
+                .iter()
+                .all(|row| row.kind != gitterm_gpui_chat::model::RowKind::Delegation),
+            "imported unresolved anchors must not render stub cards"
+        );
         let order: Vec<String> = saved
             .records
             .iter()

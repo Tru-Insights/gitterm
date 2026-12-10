@@ -346,12 +346,14 @@ fn now_ms() -> i64 {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct RosterProjection {
+    pub ready: bool,
     pub rows: Vec<gitterm_gpui_chat::model::roster::RosterEntry>,
     pub cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
 }
 /// Only records used by this chat, plus each worker's effective live tab state.
 #[derive(Default, PartialEq)]
 pub(crate) struct RosterInputs {
+    pub ready: bool,
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
@@ -370,6 +372,7 @@ impl RosterInputs {
             })
             .collect();
         Self {
+            ready: true,
             tasks: tasks
                 .iter()
                 .filter(|task| task_ids.contains(&task.task_id))
@@ -427,7 +430,11 @@ impl RosterProjection {
                 }
             })
             .collect();
-        Self { rows, cards }
+        Self {
+            ready: true,
+            rows,
+            cards,
+        }
     }
 }
 
@@ -497,6 +504,7 @@ pub(crate) struct ChatPane {
     facts_home: Option<PathBuf>,
     /// The roster's cards as last projected, before `held` is applied.
     cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
+    cards_ready: bool,
     /// Delegations whose result waits for this chat's turn end.
     held: std::collections::HashSet<String>,
     /// The cards' ids and states when the checkout's HEAD was last read.
@@ -668,6 +676,7 @@ impl ChatPane {
             pending: vec![],
             shutdown,
             cards: vec![],
+            cards_ready: false,
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
@@ -1187,6 +1196,7 @@ impl ChatPane {
             pending: vec![],
             shutdown,
             cards: vec![],
+            cards_ready: false,
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
@@ -1203,6 +1213,7 @@ impl ChatPane {
         }
     }
     pub(crate) fn set_roster(&mut self, projection: RosterProjection, cx: &mut Context<Self>) {
+        self.cards_ready = projection.ready;
         self.cards = projection.cards;
         self.show_cards(cx);
         // Iced re-reads HEAD when a delegation finishes and when the page
@@ -1253,6 +1264,9 @@ impl ChatPane {
     }
 
     fn show_cards(&self, cx: &mut Context<Self>) {
+        if !self.cards_ready {
+            return;
+        }
         #[cfg(test)]
         crate::roster_sync_tests::CARDS.set(crate::roster_sync_tests::CARDS.get() + 1);
         let cards = with_held(&self.cards, &self.held);

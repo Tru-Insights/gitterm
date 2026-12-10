@@ -7,7 +7,7 @@ description = "Plain workspace and Git status types and workspace ordering for G
 [features]
 default = []
 stt = ["dep:whisper-rs", "dep:cpal"]
-runtime = ["dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
+runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
 
 excalidraw = []
 
@@ -17,6 +17,7 @@ excalidraw = []
 codex-trust = ["runtime", "dep:toml"]
 
 [dependencies]
+notify = { version = "=8.2.2", optional = true, default-features = false, features = ["macos_fsevent"] }
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", optional = true }
 hyper = { version = "0.14", optional = true, features = ["client", "http1", "http2", "tcp"] }

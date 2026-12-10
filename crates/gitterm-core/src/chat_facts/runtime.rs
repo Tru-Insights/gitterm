@@ -1013,38 +1013,72 @@ fn catch_up_from_transcript(
     Ok((facts, added))
 }
 
-/// The newest modification time of a Claude transcript and its subagent
-/// transcripts (`<session>/subagents/*.jsonl`), the files
-/// [`scan_claude_transcript`] reads. `None` (logged) when the transcript
-/// cannot be read.
-pub(crate) fn transcript_inputs_modified(transcript: &Path) -> Option<SystemTime> {
-    let mut newest = match std::fs::metadata(transcript).and_then(|meta| meta.modified()) {
-        Ok(modified) => modified,
-        Err(error) => {
-            eprintln!(
-                "[chat-facts] PR catch-up cannot read {}: {error}",
-                transcript.display()
-            );
-            return None;
-        }
+/// Full parent/direct-child membership and stamps, captured before catch-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TranscriptInputs(
+    pub(crate) std::collections::BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
+    pub(crate) bool,
+);
+fn outside_input_link(path: &Path, leaf: Option<&Path>) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Inspect PR input link {}: {e}", path.display())),
     };
-    let subagents = transcript.with_extension("").join("subagents");
-    if let Ok(read) = std::fs::read_dir(&subagents) {
-        for modified in read
-            .flatten()
-            .filter_map(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
-        {
-            newest = newest.max(modified);
+    if !meta.is_symlink() {
+        return Ok(false);
+    }
+    match std::fs::canonicalize(path) {
+        Ok(target) => Ok(leaf.is_none_or(|leaf| !target.starts_with(leaf))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(format!("Resolve PR input link {}: {e}", path.display())),
+    }
+}
+pub(crate) fn transcript_inputs(transcript: &Path) -> Result<TranscriptInputs, String> {
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.insert(
+        transcript.into(),
+        crate::file_read_cache::stamp(transcript)
+            .map_err(|e| format!("Stat PR transcript {}: {e}", transcript.display()))?,
+    );
+    let session = transcript.with_extension("");
+    let subagents = session.join("subagents");
+    let leaf = transcript
+        .ancestors()
+        .find(|path| path.ends_with(".claude/projects"))
+        .and_then(|path| std::fs::canonicalize(path).ok());
+    let mut fallback = outside_input_link(transcript, leaf.as_deref())?
+        || outside_input_link(&session, leaf.as_deref())?
+        || outside_input_link(&subagents, leaf.as_deref())?;
+    let entries = match std::fs::read_dir(&subagents) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TranscriptInputs(inputs, fallback))
+        }
+        Err(e) => return Err(format!("Read PR subagents {}: {e}", subagents.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Read PR subagent {}: {e}", subagents.display()))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            if entry
+                .file_type()
+                .map_err(|e| format!("Read PR subagent type {}: {e}", path.display()))?
+                .is_symlink()
+            {
+                fallback |= outside_input_link(&path, leaf.as_deref())?;
+            }
+            inputs.insert(
+                path.clone(),
+                crate::file_read_cache::stamp(&path)
+                    .map_err(|e| format!("Stat PR subagent {}: {e}", path.display()))?,
+            );
         }
     }
-    Some(newest)
+    Ok(TranscriptInputs(inputs, fallback))
 }
-
-/// Transcripts whose PRs [`catch_up_workspace_prs`] already checked, by the
-/// newest modification time of the transcript and its subagent files. shortcut: per process, so each GitTerm launch rescans the
-/// owned chats once; persist it in the facts file if launches get slow.
-fn prs_checked() -> &'static std::sync::Mutex<HashMap<PathBuf, SystemTime>> {
-    static CHECKED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, SystemTime>>> =
+fn prs_checked() -> &'static std::sync::Mutex<HashMap<PathBuf, TranscriptInputs>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, TranscriptInputs>>> =
         std::sync::OnceLock::new();
     CHECKED.get_or_init(Default::default)
 }
@@ -1054,18 +1088,57 @@ fn prs_checked() -> &'static std::sync::Mutex<HashMap<PathBuf, SystemTime>> {
 /// Claude chat in `owned` that no tab hosts (`hosted` tabs catch up their own
 /// chat when they pick it up), reconciles PRs with the transcript's actual
 /// `gh pr create` results, repairing missed creates and old false positives.
-/// Blocking; run off the UI thread. Returns how many PRs it added.
+/// Blocking; run off the UI thread. Returns how many PRs it added. Partial
+/// scans preserve confirmed additions, log per-chat failures and leave their
+/// keys pending while continuing with the other chats.
 pub fn catch_up_workspace_prs(
     entries: &[ChatIndexEntry],
     owned: &HashSet<String>,
     hosted: &HashSet<String>,
     dir: &Path,
     home: Option<&Path>,
-) -> usize {
+) -> Result<usize, String> {
+    catch_up_workspace_prs_inner(
+        entries,
+        owned,
+        hosted,
+        dir,
+        home,
+        None,
+        scan_claude_transcript,
+    )
+}
+pub(crate) fn catch_up_workspace_prs_with_inputs(
+    entries: &[ChatIndexEntry],
+    owned: &HashSet<String>,
+    hosted: &HashSet<String>,
+    dir: &Path,
+    home: Option<&Path>,
+    inputs: &std::collections::BTreeMap<PathBuf, TranscriptInputs>,
+) -> Result<usize, String> {
+    catch_up_workspace_prs_inner(
+        entries,
+        owned,
+        hosted,
+        dir,
+        home,
+        Some(inputs),
+        scan_claude_transcript,
+    )
+}
+fn catch_up_workspace_prs_inner(
+    entries: &[ChatIndexEntry],
+    owned: &HashSet<String>,
+    hosted: &HashSet<String>,
+    dir: &Path,
+    home: Option<&Path>,
+    captured: Option<&std::collections::BTreeMap<PathBuf, TranscriptInputs>>,
+    mut scan_transcript: impl FnMut(&Path, Option<&Path>) -> std::io::Result<RawFacts>,
+) -> Result<usize, String> {
     let mut total = 0;
     for entry in entries {
         if crate::shutdown::periodic_cancelled() {
-            break;
+            return Err("Workspace PR catch-up cancelled".into());
         }
         if entry.backend != ChatBackend::Claude
             || !owned.contains(&entry.id)
@@ -1073,96 +1146,100 @@ pub fn catch_up_workspace_prs(
         {
             continue;
         }
-        // The transcript and its subagents' files: either can gain a PR.
-        let Some(inputs) = transcript_inputs_modified(&entry.path) else {
-            continue;
-        };
-        let seen = prs_checked()
-            .lock()
-            .ok()
-            .and_then(|checked| checked.get(&entry.path).copied());
-        if seen == Some(inputs) {
-            continue;
-        }
-        let path = match facts_path(dir, ChatBackend::Claude, &entry.id) {
-            Ok(path) => path,
-            Err(error) => {
-                eprintln!("[chat-facts] PR catch-up skips {}: {error}", entry.id);
-                continue;
+        let result = (|| -> Result<usize, String> {
+            let mut added_total = 0;
+            // The transcript and its subagents' files: either can gain a PR.
+            let inputs = if let Some(captured) = captured {
+                captured
+                    .get(&entry.path)
+                    .cloned()
+                    .ok_or_else(|| format!("Missing captured PR input: {}", entry.path.display()))?
+            } else {
+                transcript_inputs(&entry.path)?
+            };
+            let seen = prs_checked()
+                .lock()
+                .map_err(|_| "Read PR catch-up keys: lock poisoned")?
+                .get(&entry.path)
+                .cloned();
+            if seen.as_ref() == Some(&inputs) {
+                return Ok(0);
             }
-        };
-        if crate::shutdown::periodic_cancelled() {
-            break;
-        }
-        let scan = match scan_claude_transcript(&entry.path, home) {
-            Ok(scan) => scan,
-            Err(error) => {
+            let path = facts_path(dir, ChatBackend::Claude, &entry.id)?;
+            if crate::shutdown::periodic_cancelled() {
+                return Err("Workspace PR catch-up cancelled".into());
+            }
+            let scan = scan_transcript(&entry.path, home).map_err(|e| {
+                format!("Read PR catch-up transcript {}: {e}", entry.path.display())
+            })?;
+            let lock = facts_write_lock(&path);
+            let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut facts = load_facts(&path)?.unwrap_or_default();
+            let recomputed =
+                recompute_issue_keys(&mut facts, &path, &scan, &mut GitResolver::default())?;
+            let previous = facts.prs.clone();
+            let confirmed = facts.live_created_prs.len();
+            let old_version = facts.created_prs_version;
+            let added = scan.catch_up_created_prs(&mut facts).len();
+            if recomputed
+                || facts.created_prs_version != old_version
+                || facts.prs != previous
+                || facts.live_created_prs.len() != confirmed
+            {
+                // PRs and legacy issue keys were recorded, so the file must not look as current
+                // as a full scan: keep its old time (a new file gets the epoch),
+                // and a later catch-up or backfill still absorbs the rest.
+                let written = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let _write = crate::shutdown::periodic_write("workspace PR facts save")?;
+                write_facts_inner(&path, &facts)?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(written))
+                    .map_err(|e| {
+                        format!("Keep PR facts modification time {}: {e}", path.display())
+                    })?;
+                crate::atomic_file::committed(&path);
                 eprintln!(
-                    "[chat-facts] PR catch-up cannot read {}: {error}",
+                    "[chat-facts] {} PRs caught up from {} ({} new PRs)",
+                    path.display(),
+                    entry.path.display(),
+                    added
+                );
+                added_total += added;
+            }
+            if transcript_inputs(&entry.path)? != inputs {
+                eprintln!(
+                    "[chat-facts] PR catch-up input changed during read: {}; retrying next pass",
                     entry.path.display()
                 );
-                continue;
+                return Ok(added_total);
             }
-        };
-        let lock = facts_write_lock(&path);
-        let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut facts = match load_facts(&path) {
-            Ok(facts) => facts.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("[chat-facts] PR catch-up leaves {error}");
-                continue;
-            }
-        };
-        let recomputed =
-            match recompute_issue_keys(&mut facts, &path, &scan, &mut GitResolver::default()) {
-                Ok(changed) => changed,
-                Err(_) => continue,
-            };
-        let previous = facts.prs.clone();
-        let confirmed = facts.live_created_prs.len();
-        let old_version = facts.created_prs_version;
-        let added = scan.catch_up_created_prs(&mut facts).len();
-        if recomputed
-            || facts.created_prs_version != old_version
-            || facts.prs != previous
-            || facts.live_created_prs.len() != confirmed
-        {
-            // PRs and legacy issue keys were recorded, so the file must not look as current
-            // as a full scan: keep its old time (a new file gets the epoch),
-            // and a later catch-up or backfill still absorbs the rest.
-            let written = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(_write) = crate::shutdown::periodic_write("workspace PR facts save") else {
-                break;
-            };
-            if let Err(error) = write_facts_inner(&path, &facts) {
-                eprintln!("[chat-facts] PR catch-up {error}");
-                continue;
-            }
-            if let Err(error) = std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(written))
-            {
+            if scan.scan_incomplete {
                 eprintln!(
-                    "[chat-facts] PR catch-up cannot keep {}'s time; a later catch-up may skip its other facts: {error}",
-                    path.display()
+                    "[chat-facts] PR catch-up incomplete UTF-8/JSON input: {}; leaving key pending",
+                    entry.path.display()
                 );
+                return Ok(added_total);
             }
-            eprintln!(
-                "[chat-facts] {} PRs caught up from {} ({} new PRs)",
-                path.display(),
-                entry.path.display(),
-                added
-            );
-            total += added;
-        }
-        if let Ok(mut checked) = prs_checked().lock() {
-            checked.insert(entry.path.clone(), inputs);
+            prs_checked()
+                .lock()
+                .map_err(|_| "Publish PR catch-up keys: lock poisoned")?
+                .insert(entry.path.clone(), inputs);
+            Ok(added_total)
+        })();
+        match result {
+            Ok(added) => total += added,
+            Err(error) if crate::shutdown::periodic_cancelled() => return Err(error),
+            Err(error) => eprintln!(
+                "[chat-facts] PR catch-up {}: {error}; leaving key pending",
+                entry.path.display()
+            ),
         }
     }
-    total
+    Ok(total)
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,6 +1304,7 @@ pub fn record_worker_prs(
                         path.display()
                     )
                 })?;
+            crate::atomic_file::committed(&path);
         }
         return Ok(Some(added));
     }
@@ -4331,7 +4409,8 @@ branch refs/heads/tracey/tru-12-thing
                             &HashSet::new(),
                             &dir,
                             None
-                        ),
+                        )
+                        .unwrap(),
                         2
                     );
                 }
@@ -4452,7 +4531,7 @@ branch refs/heads/tracey/tru-12-thing
         entries.push(fresh);
         let owned: HashSet<String> = ["owned", "hosted", "fresh"].map(String::from).into();
         let hosted: HashSet<String> = ["hosted"].map(String::from).into();
-        let added = catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None);
+        let added = catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None).unwrap();
         assert_eq!(added, 2);
         // Only PRs were recorded: the files keep looking older than their
         // transcripts, so a later catch-up or backfill still absorbs the
@@ -4477,7 +4556,7 @@ branch refs/heads/tracey/tru-12-thing
         assert!(read("stranger").prs.is_empty());
         // The same transcript is not scanned again in this process.
         assert_eq!(
-            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None),
+            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None).unwrap(),
             0
         );
         // A subagent that creates a PR changes no parent timestamp; its
@@ -4488,7 +4567,7 @@ branch refs/heads/tracey/tru-12-thing
         std::fs::write(&sub, pr_lines(82)).unwrap();
         set_time(&sub, SystemTime::now() + std::time::Duration::from_secs(60));
         assert_eq!(
-            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None),
+            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None).unwrap(),
             1
         );
         let numbers: Vec<u64> = read("owned").prs.iter().map(|pr| pr.number).collect();
@@ -4509,7 +4588,7 @@ branch refs/heads/tracey/tru-12-thing
             SystemTime::now() + Duration::from_secs(120),
         );
         assert_eq!(
-            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None),
+            catch_up_workspace_prs(&entries, &owned, &hosted, &facts_dir, None).unwrap(),
             0
         );
         let numbers: Vec<u64> = read("owned").prs.iter().map(|pr| pr.number).collect();
@@ -4561,7 +4640,8 @@ branch refs/heads/tracey/tru-12-thing
                         &HashSet::new(),
                         &dir,
                         None,
-                    );
+                    )
+                    .unwrap();
                 }
                 "backfill" => {
                     let report = backfill_claude(
@@ -4761,7 +4841,8 @@ branch refs/heads/tracey/tru-12-thing
                         &HashSet::new(),
                         &dir,
                         None
-                    ),
+                    )
+                    .unwrap(),
                     1
                 );
             } else {
@@ -5533,5 +5614,222 @@ branch refs/heads/tracey/tru-12-thing
                 .map_or(0, |raw| raw.prs.len());
             assert_eq!(prs, recorded, "is_error {is_error}");
         }
+    }
+    #[test]
+    fn full_pr_input_keys_detect_older_child_replace_delete_and_restored_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent.jsonl");
+        std::fs::write(&parent, "{}\n").unwrap();
+        let children = root.path().join("parent/subagents");
+        std::fs::create_dir_all(&children).unwrap();
+        let newer = children.join("newer.jsonl");
+        let older = children.join("older.jsonl");
+        std::fs::write(&newer, "{}\n").unwrap();
+        std::fs::write(&older, "{}\n").unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let before = transcript_inputs(&parent).unwrap();
+        std::fs::write(
+            &older,
+            pr_result_lines("create", "gh pr create --repo acme/api", 82),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let appended = transcript_inputs(&parent).unwrap();
+        assert_ne!(
+            before, appended,
+            "newer sibling cannot mask the older child"
+        );
+        let mut item = entry("parent", "Parent");
+        item.path = parent.clone();
+        let owned = HashSet::from(["parent".to_owned()]);
+        let facts = root.path().join("facts");
+        catch_up_workspace_prs(&[item.clone()], &owned, &HashSet::new(), &facts, None).unwrap();
+        let path = facts_path(&facts, ChatBackend::Claude, "parent").unwrap();
+        assert!(load_facts(&path)
+            .unwrap()
+            .unwrap()
+            .prs
+            .iter()
+            .any(|pr| pr.number == 82));
+        let replacement = children.join("replacement");
+        std::fs::write(&replacement, "{}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::rename(replacement, &older).unwrap();
+        let replaced = transcript_inputs(&parent).unwrap();
+        assert_ne!(appended, replaced);
+        std::fs::remove_file(&older).unwrap();
+        assert_ne!(replaced, transcript_inputs(&parent).unwrap());
+        std::fs::create_dir(children.join("unreadable.jsonl")).unwrap();
+        catch_up_workspace_prs(&[item.clone()], &owned, &HashSet::new(), &facts, None).unwrap();
+        assert_ne!(
+            prs_checked().lock().unwrap().get(&parent),
+            Some(&transcript_inputs(&parent).unwrap())
+        );
+        std::fs::remove_dir(children.join("unreadable.jsonl")).unwrap();
+        catch_up_workspace_prs(&[item], &owned, &HashSet::new(), &facts, None).unwrap();
+    }
+    #[test]
+    fn partial_parse_continues_and_never_acknowledges_catch_up_key() {
+        let root = tempfile::tempdir().unwrap();
+        let transcript = root.path().join("partial.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{{broken\n",
+                pr_result_lines("create", "gh pr create --repo acme/api", 82)
+            ),
+        )
+        .unwrap();
+        let mut chat = entry("partial", "Partial");
+        chat.path = transcript.clone();
+        let owned = HashSet::from(["partial".to_owned()]);
+        let facts = root.path().join("facts");
+        let result = catch_up_workspace_prs(&[chat.clone()], &owned, &HashSet::new(), &facts, None);
+        result.unwrap();
+        assert!(!prs_checked().lock().unwrap().contains_key(&transcript));
+        let path = facts_path(&facts, ChatBackend::Claude, "partial").unwrap();
+        assert!(
+            load_facts(&path)
+                .unwrap()
+                .unwrap()
+                .prs
+                .iter()
+                .any(|pr| pr.number == 82),
+            "confirmed additions remain safe"
+        );
+        std::fs::write(
+            &transcript,
+            pr_result_lines("create", "gh pr create --repo acme/api", 82),
+        )
+        .unwrap();
+        catch_up_workspace_prs(&[chat], &owned, &HashSet::new(), &facts, None).unwrap();
+        assert!(prs_checked().lock().unwrap().contains_key(&transcript));
+    }
+    #[test]
+    fn append_after_catch_up_capture_completes_and_retries_next_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let transcript = root.path().join("stream.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let mut chat = entry("stream", "Stream");
+        chat.path = transcript.clone();
+        let owned = HashSet::from([chat.id.clone()]);
+        let facts = root.path().join("facts");
+        let captured = std::collections::BTreeMap::from([(
+            transcript.clone(),
+            transcript_inputs(&transcript).unwrap(),
+        )]);
+        catch_up_workspace_prs_inner(
+            &[chat.clone()],
+            &owned,
+            &HashSet::new(),
+            &facts,
+            None,
+            Some(&captured),
+            |path, home| {
+                let scan = scan_claude_transcript(path, home)?;
+                // The append lands after the read, before its key is acknowledged.
+                std::fs::write(
+                    path,
+                    pr_result_lines("create", "gh pr create --repo acme/api", 83),
+                )?;
+                Ok(scan)
+            },
+        )
+        .unwrap();
+        assert!(
+            !load_facts(&facts_path(&facts, ChatBackend::Claude, "stream").unwrap())
+                .unwrap()
+                .unwrap_or_default()
+                .prs
+                .iter()
+                .any(|pr| pr.number == 83)
+        );
+        assert!(!prs_checked().lock().unwrap().contains_key(&transcript));
+        catch_up_workspace_prs(&[chat], &owned, &HashSet::new(), &facts, None).unwrap();
+        assert_eq!(
+            prs_checked().lock().unwrap().get(&transcript),
+            Some(&transcript_inputs(&transcript).unwrap())
+        );
+        assert!(
+            load_facts(&facts_path(&facts, ChatBackend::Claude, "stream").unwrap())
+                .unwrap()
+                .unwrap()
+                .prs
+                .iter()
+                .any(|pr| pr.number == 83)
+        );
+    }
+
+    #[test]
+    fn catch_up_skips_corrupt_facts_and_partial_chat_and_discovers_other_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let facts = root.path().join("facts");
+        std::fs::create_dir_all(&facts).unwrap();
+        let mut entries = Vec::new();
+        for (id, number) in [("corrupt", 81), ("partial", 82), ("healthy", 83)] {
+            let mut chat = entry(id, id);
+            chat.path = root.path().join(format!("{id}.jsonl"));
+            let mut lines = pr_result_lines("create", "gh pr create --repo acme/api", number);
+            if id == "partial" {
+                lines.push_str("\n\n{truncated");
+            }
+            std::fs::write(&chat.path, lines).unwrap();
+            entries.push(chat);
+        }
+        std::fs::write(
+            facts_path(&facts, ChatBackend::Claude, "corrupt").unwrap(),
+            "{broken",
+        )
+        .unwrap();
+        let owned = entries.iter().map(|chat| chat.id.clone()).collect();
+        catch_up_workspace_prs(&entries, &owned, &HashSet::new(), &facts, None).unwrap();
+        let checked = prs_checked().lock().unwrap();
+        assert!(!checked.contains_key(&entries[0].path));
+        assert!(!checked.contains_key(&entries[1].path));
+        assert!(checked.contains_key(&entries[2].path));
+        assert!(
+            load_facts(&facts_path(&facts, ChatBackend::Claude, "healthy").unwrap())
+                .unwrap()
+                .unwrap()
+                .prs
+                .iter()
+                .any(|pr| pr.number == 83)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_directory_links_outside_native_leaf_require_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let project = root.path().join(".claude/projects/project");
+        std::fs::create_dir_all(project.join("parent")).unwrap();
+        let parent = project.join("parent.jsonl");
+        std::fs::write(&parent, "{}\n").unwrap();
+        std::fs::write(outside.path().join("child.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.join("parent/subagents")).unwrap();
+        assert!(transcript_inputs(&parent).unwrap().1);
+        std::fs::remove_file(project.join("parent/subagents")).unwrap();
+        let inside = project.join("children");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(inside.join("child.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&inside, project.join("parent/subagents")).unwrap();
+        assert!(!transcript_inputs(&parent).unwrap().1);
     }
 }

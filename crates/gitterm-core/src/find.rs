@@ -265,6 +265,10 @@ pub fn filter_chat_entries<'a>(
 pub use index::{build_local_index, codex_subagent_conversations_under, resolve_repo_root};
 
 #[cfg(feature = "runtime")]
+#[path = "find_watch.rs"]
+pub mod watch;
+
+#[cfg(feature = "runtime")]
 #[path = "find_index.rs"]
 mod shared_index;
 #[cfg(feature = "runtime")]
@@ -905,6 +909,90 @@ pub mod index {
         }
     }
 
+    fn source_roots(home: &Path) -> [(PathBuf, usize, ChatBackend); 3] {
+        [
+            (home.join(".claude/projects"), 1, ChatBackend::Claude),
+            (home.join(".codex/sessions"), 3, ChatBackend::Codex),
+            (home.join(".pi/agent/sessions"), 1, ChatBackend::Pi),
+        ]
+    }
+    fn collect_sources(
+        root: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+        leaf: &Path,
+        fallback: &mut bool,
+    ) -> Result<(), String> {
+        let mut dirs = vec![(root.to_owned(), 0)];
+        while let Some((dir, level)) = dirs.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err(format!("Read transcript root {}: {e}", dir.display()));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[chat-index] Read transcript directory {}: {e}; skipped",
+                        dir.display()
+                    );
+                    *fallback = true;
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Read transcript entry {}: {e}; skipped",
+                            dir.display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
+                };
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Read transcript type {}: {e}; skipped",
+                            entry.path().display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let meta = match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Stat transcript input {}: {e}; skipped",
+                            path.display()
+                        );
+                        *fallback = true;
+                        continue;
+                    }
+                };
+                if kind.is_symlink()
+                    && std::fs::canonicalize(&path).map_or(true, |target| !target.starts_with(leaf))
+                {
+                    *fallback = true;
+                }
+                if meta.is_dir() {
+                    if level < depth {
+                        dirs.push((path, level + 1));
+                    }
+                } else if path.extension().is_some_and(|e| e == "jsonl") {
+                    out.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Incremental transcript metadata, without facts or frontend-owned tree links.
     /// Use on a blocking worker. Each refresh walks/stats the source paths, parses
     /// only changed files, checks each unique cwd once, and sorts in walker order.
@@ -914,6 +1002,7 @@ pub mod index {
         paths: HashMap<PathBuf, Transcript>,
         cwds: HashMap<PathBuf, Cwd>,
         counts: RefreshCounts,
+        fallback: bool,
     }
     impl LocalIndex {
         /// Clear transcript metadata and repository resolutions.
@@ -927,54 +1016,120 @@ pub mod index {
         pub fn counts(&self) -> RefreshCounts {
             self.counts
         }
+        pub(crate) fn fallback(&self) -> bool {
+            self.fallback
+        }
         pub fn refresh(&mut self, home: &Path) -> Vec<ChatIndexEntry> {
+            self.try_refresh(home).unwrap_or_else(|error| {
+                eprintln!(
+                    "[chat-index] Refresh local chat index under {}: {error}",
+                    home.display()
+                );
+                Vec::new()
+            })
+        }
+        pub fn try_refresh(&mut self, home: &Path) -> Result<Vec<ChatIndexEntry>, String> {
+            self.try_refresh_with(home, crate::file_read_cache::stamp, |path| {
+                std::fs::File::open(path).map(drop)
+            })
+        }
+        fn try_refresh_with(
+            &mut self,
+            home: &Path,
+            mut stamp: impl FnMut(&Path) -> std::io::Result<Option<crate::file_read_cache::Stamp>>,
+            mut open: impl FnMut(&Path) -> std::io::Result<()>,
+        ) -> Result<Vec<ChatIndexEntry>, String> {
+            let mut sources = Vec::new();
+            let mut fallback = false;
+            for (root, depth, backend) in source_roots(home) {
+                let mut paths = Vec::new();
+                let leaf = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                collect_sources(&root, depth, &mut paths, &leaf, &mut fallback)?;
+                sources.extend(paths.into_iter().map(|path| (path, backend)));
+            }
             if self.home.as_deref() != Some(home) {
                 self.clear();
                 self.home = Some(home.to_owned());
             }
             self.counts = RefreshCounts::default();
+            self.fallback = fallback;
             let mut entries = Vec::new();
             let mut seen = HashSet::new();
-            for (dir, depth, backend) in [
-                (home.join(".claude/projects"), 1, ChatBackend::Claude),
-                (home.join(".codex/sessions"), 3, ChatBackend::Codex),
-                (home.join(".pi/agent/sessions"), 1, ChatBackend::Pi),
-            ] {
-                for path in jsonl_files_under(&dir, depth) {
-                    seen.insert(path.clone());
-                    let before = crate::file_read_cache::stamp(&path).ok().flatten();
-                    let hit = before.as_ref().is_some_and(|stamp| {
-                        self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
-                    });
-                    let entry = if hit {
-                        self.paths[&path].entry.clone()
+            for (path, backend) in sources {
+                seen.insert(path.clone());
+                let before = match stamp(&path) {
+                    Ok(stamp) => stamp,
+                    Err(e) => {
+                        eprintln!(
+                            "[chat-index] Stat transcript {}: {e}; retaining cached entry",
+                            path.display()
+                        );
+                        self.fallback = true;
+                        entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
+                        continue;
+                    }
+                };
+                let hit = before.as_ref().is_some_and(|stamp| {
+                    self.paths.get(&path).is_some_and(|old| &old.stamp == stamp)
+                });
+                let entry = if hit {
+                    self.paths[&path].entry.clone()
+                } else {
+                    self.counts.transcripts_parsed += 1;
+                    match open(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.paths.remove(&path);
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[chat-index] Read transcript {}: {e}; retaining cached entry",
+                                path.display()
+                            );
+                            self.fallback = true;
+                            entries.extend(self.paths.get(&path).and_then(|old| old.entry.clone()));
+                            continue;
+                        }
+                    }
+                    let entry = match backend {
+                        ChatBackend::Claude => index_transcript(&path, backend),
+                        ChatBackend::Codex => index_codex_transcript(&path),
+                        ChatBackend::Pi => index_pi_transcript(&path),
+                    };
+                    // A concurrent append/replacement or stat error must retry next pass.
+                    if let Some(before) = before {
+                        let after = match stamp(&path) {
+                            Ok(stamp) => stamp,
+                            Err(e) => {
+                                eprintln!(
+                                    "[chat-index] Recheck transcript {}: {e}; retaining cached entry",
+                                    path.display()
+                                );
+                                self.fallback = true;
+                                entries.extend(
+                                    self.paths.get(&path).and_then(|old| old.entry.clone()),
+                                );
+                                continue;
+                            }
+                        };
+                        self.paths.remove(&path);
+                        if after.as_ref() == Some(&before) {
+                            self.paths.insert(
+                                path.clone(),
+                                Transcript {
+                                    stamp: before,
+                                    entry: entry.clone(),
+                                },
+                            );
+                        }
                     } else {
                         self.paths.remove(&path);
-                        self.counts.transcripts_parsed += 1;
-                        let entry = match backend {
-                            ChatBackend::Claude => index_transcript(&path, backend),
-                            ChatBackend::Codex => index_codex_transcript(&path),
-                            ChatBackend::Pi => index_pi_transcript(&path),
-                        };
-                        // A concurrent append/replacement or stat error must retry next pass.
-                        if let Some(stamp) = before {
-                            if crate::file_read_cache::stamp(&path).ok().flatten().as_ref()
-                                == Some(&stamp)
-                            {
-                                self.paths.insert(
-                                    path.clone(),
-                                    Transcript {
-                                        stamp,
-                                        entry: entry.clone(),
-                                    },
-                                );
-                            }
-                        }
-                        entry
-                    };
-                    if let Some(entry) = entry {
-                        entries.push(entry);
                     }
+                    entry
+                };
+                if let Some(entry) = entry {
+                    entries.push(entry);
                 }
             }
             self.paths.retain(|path, _| seen.contains(path));
@@ -1020,7 +1175,7 @@ pub mod index {
             }
             self.cwds.retain(|cwd, _| seen_cwds.contains(cwd));
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
-            entries
+            Ok(entries)
         }
     }
 
@@ -1038,6 +1193,92 @@ pub mod index {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, user_line(cwd.to_str().unwrap(), "main", title)).unwrap();
         }
+        #[test]
+        fn transient_transcript_stat_open_and_recheck_errors_retain_cached_entry() {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let path = home.join(".claude/projects/example/retained.jsonl");
+            write_chat(&path, temp.path(), "Original");
+            let mut index = LocalIndex::default();
+            let original = index.try_refresh(&home).unwrap();
+            assert_eq!(original.len(), 1);
+            write_chat(&path, temp.path(), "Updated transcript");
+            for stage in ["stat", "open", "recheck"] {
+                let mut stamps = 0;
+                let result = index
+                    .try_refresh_with(
+                        &home,
+                        |input| {
+                            stamps += 1;
+                            if input == path
+                                && (stage == "stat" || (stage == "recheck" && stamps == 2))
+                            {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected stat failure",
+                                ))
+                            } else {
+                                crate::file_read_cache::stamp(input)
+                            }
+                        },
+                        |input| {
+                            if input == path && stage == "open" {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected open failure",
+                                ))
+                            } else {
+                                std::fs::File::open(input).map(drop)
+                            }
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(result, original, "retain snapshot on {stage} failure");
+                assert!(index.paths.contains_key(&path));
+                assert!(index.fallback());
+            }
+            let updated = index.try_refresh(&home).unwrap();
+            assert_eq!(updated, build_local_index(&home));
+            assert_ne!(updated, original);
+            assert!(!index.fallback());
+            std::fs::remove_file(&path).unwrap();
+            assert!(index.try_refresh(&home).unwrap().is_empty());
+            assert!(
+                index.paths.is_empty(),
+                "confirmed deletion removes the entry"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn unreadable_directory_and_symlink_loop_do_not_abort_index() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let projects = home.join(".claude/projects");
+            let blocked = projects.join("blocked");
+            std::fs::create_dir_all(&blocked).unwrap();
+            write_chat(
+                &projects.join("healthy/healthy.jsonl"),
+                temp.path(),
+                "Healthy",
+            );
+            symlink("loop", projects.join("loop")).unwrap();
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
+            assert!(
+                std::fs::read_dir(&blocked).is_err(),
+                "fixture requires non-root permissions"
+            );
+            let mut index = LocalIndex::default();
+            let result = index.try_refresh(&home);
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let entries = result.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, "healthy");
+            assert!(index.fallback());
+            assert_eq!(entries, build_local_index(&home));
+        }
+
         fn git_init(cwd: &Path) {
             std::fs::create_dir_all(cwd).unwrap();
             assert!(crate::git_status::git_command()

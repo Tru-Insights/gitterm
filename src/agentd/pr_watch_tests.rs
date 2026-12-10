@@ -91,5 +91,5 @@ async fn agent_pr_loop_publishes_and_saves_with_fake_github() {
     );
     assert!(prs::WatchFile::path_in(dir.path()).is_file());
     stopped.cancel();
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
 }

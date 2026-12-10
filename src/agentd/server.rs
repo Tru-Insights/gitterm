@@ -657,11 +657,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         _request: Request<ListChatsRequest>,
     ) -> Result<Response<ListChatsResponse>, Status> {
-        let entries = tokio::task::spawn_blocking(crate::chats::build_local_index)
-            .await
-            .map_err(|err| Status::internal(format!("chat index task failed: {err}")))?;
-        let chats = entries.into_iter().map(chat_entry_to_proto).collect();
-        Ok(Response::new(ListChatsResponse { chats }))
+        let home =
+            dirs::home_dir().ok_or_else(|| Status::internal("agent home directory unavailable"))?;
+        list_chats_under(home).await
     }
 
     async fn chat_preview(
@@ -1400,6 +1398,22 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
     }
 }
 
+// Keep tonic's required error type at the RPC boundary.
+#[allow(clippy::result_large_err)]
+async fn list_chats_under(home: PathBuf) -> Result<Response<ListChatsResponse>, Status> {
+    let entries = tokio::task::spawn_blocking(move || {
+        gitterm_core::find::shared_local_index(&home)
+            .refresh()
+            .map(|snapshot| snapshot.entries.as_ref().clone())
+            .map_err(|error| format!("Refresh local chat index under {}: {error}", home.display()))
+    })
+    .await
+    .map_err(|err| Status::internal(format!("chat index task failed: {err}")))?
+    .map_err(Status::internal)?;
+    let chats = entries.into_iter().map(chat_entry_to_proto).collect();
+    Ok(Response::new(ListChatsResponse { chats }))
+}
+
 fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
     ChatEntry {
         id: entry.id,
@@ -1784,6 +1798,33 @@ mod tests {
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_chats_returns_status_for_failed_or_stopped_index_instead_of_empty_success() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let projects = home.join(".claude/projects");
+        std::fs::write(&projects, "not a directory").unwrap();
+        let status = list_chats_under(home.clone()).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.message().contains("Refresh local chat index under"));
+        assert!(status.message().contains(projects.to_str().unwrap()));
+        std::fs::remove_file(&projects).unwrap();
+        std::fs::create_dir(&projects).unwrap();
+        assert!(list_chats_under(home.clone())
+            .await
+            .unwrap()
+            .into_inner()
+            .chats
+            .is_empty());
+        gitterm_core::find::shared_local_index(&home)
+            .stop()
+            .unwrap();
+        let status = list_chats_under(home).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.message().contains("owner stopped"));
     }
 
     #[tokio::test]

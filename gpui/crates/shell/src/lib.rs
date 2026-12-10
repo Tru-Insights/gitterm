@@ -2983,8 +2983,7 @@ impl Shell {
                         .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
                     placement: gitterm_core::workspace::BarChip {
                         group,
-                        host_mirror: saved
-                            .is_some_and(|w| crate::remote_workspaces::name(w).is_some()),
+                        host_mirror: saved.is_some_and(crate::workspace_config::stays_on_bar),
                         work: saved.is_some_and(|w| {
                             crate::remote_workspaces::name(w).is_some()
                                 || gitterm_core::work::catalog::is_work(
@@ -6957,9 +6956,12 @@ impl Shell {
     fn roster_for_view(&self, inputs: &chat::RosterInputs) -> chat::RosterProjection {
         #[cfg(test)]
         roster_sync_tests::PROJECTIONS.set(roster_sync_tests::PROJECTIONS.get() + 1);
-        chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
-            inputs.tabs[&worker.delegation_id]
-        })
+        let mut projection =
+            chat::RosterProjection::new(&inputs.tasks, &inputs.workers, |worker| {
+                inputs.tabs[&worker.delegation_id]
+            });
+        projection.ready = inputs.ready;
+        projection
     }
 
     fn sync_rosters(&mut self, cx: &mut Context<Self>) {

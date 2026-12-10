@@ -1559,9 +1559,14 @@ pub(crate) fn read_local_chat_index(
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
     gitterm_core::find::shared_local_index(home)
         .refresh()
-        .entries
-        .as_ref()
-        .clone()
+        .map(|snapshot| snapshot.entries.as_ref().clone())
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "[chat-index] Refresh local chat index under {}: {error}",
+                home.display()
+            );
+            Vec::new()
+        })
 }
 pub(crate) fn clear_local_chat_repo_roots(home: &std::path::Path) {
     gitterm_core::find::shared_local_index(home).clear_repo_roots();
@@ -1602,13 +1607,15 @@ pub(crate) fn catch_up_workspace_index(
         .filter_map(|t| t.chat_session_id.clone())
         .collect();
     let facts = gitterm_core::chat_facts::facts_dir(config);
-    gitterm_core::chat_facts::runtime::catch_up_workspace_prs(
+    if let Err(error) = gitterm_core::chat_facts::runtime::catch_up_workspace_prs(
         entries,
         &owned,
         &hosted,
         &facts,
         Some(home),
-    );
+    ) {
+        eprintln!("[chat-index] {error}");
+    }
     gitterm_core::chat_facts::attach_facts(entries, &facts);
 }
 

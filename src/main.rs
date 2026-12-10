@@ -16391,13 +16391,15 @@ impl App {
                         return Vec::new();
                     }
                     if write_facts {
-                        chat_facts::catch_up_workspace_prs(
+                        if let Err(error) = chat_facts::catch_up_workspace_prs(
                             &entries,
                             &owned,
                             &hosted,
                             &facts_dir,
                             home.as_deref(),
-                        );
+                        ) {
+                            eprintln!("[chat-index] {error}");
+                        }
                     }
                     if gitterm::shutdown::periodic_cancelled() {
                         return Vec::new();

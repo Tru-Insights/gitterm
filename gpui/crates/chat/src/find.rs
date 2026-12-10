@@ -86,7 +86,37 @@ impl TranscriptFind {
             .collect();
         self.current = (!self.matches.is_empty()).then_some(0);
     }
-    pub(super) fn refresh(&mut self, model: &ChatModel, changed: &[usize]) {
+    pub(super) fn refresh(
+        &mut self,
+        model: &ChatModel,
+        changed: &[usize],
+        split_rows: &[(u64, u64)],
+    ) {
+        let split_hit = self.active().and_then(|active| {
+            if split_rows.is_empty() {
+                return None;
+            }
+            let source = model.rows[active.row].id;
+            let fragments: HashSet<_> = split_rows
+                .iter()
+                .filter(|(_, original)| *original == source)
+                .map(|(row, _)| *row)
+                .chain(std::iter::once(source))
+                .collect();
+            if fragments.len() <= 1 {
+                return None;
+            }
+            let mut rows: Vec<_> = changed
+                .iter()
+                .copied()
+                .filter(|&row| fragments.contains(&model.rows[row].id))
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows.into_iter()
+                .flat_map(|row| self.row_matches(model, row))
+                .nth(active.occurrence)
+        });
         let previous = self.matches.clone();
         let previous_index = self.current;
         self.matches.retain(|found| !changed.contains(&found.row));
@@ -122,6 +152,13 @@ impl TranscriptFind {
                 (!self.matches.is_empty())
                     .then(|| previous_index.unwrap_or(0).min(self.matches.len() - 1))
             });
+        if let Some(hit) = split_hit {
+            self.current = self
+                .matches
+                .iter()
+                .position(|found| found.row == hit.row && found.occurrence == hit.occurrence)
+                .or(self.current);
+        }
     }
     pub(super) fn active(&self) -> Option<&SearchMatch> {
         self.current.and_then(|index| self.matches.get(index))
@@ -727,12 +764,12 @@ mod tests {
         // Row 0 gains a hit before it while row 1 loses its only one.
         model.rows[0].body = "hit and hit".into();
         model.rows[1].body = "gone".into();
-        find.refresh(&model, &[0, 1]);
+        find.refresh(&model, &[0, 1], &[]);
         assert_eq!(find.active().unwrap().row, 2, "the next old hit's row");
         // Same row, text grown before the hit: it keeps its ordinal.
         find.current = Some(1);
         model.rows[0].body = "x hit and hit".into();
-        find.refresh(&model, &[0]);
+        find.refresh(&model, &[0], &[]);
         let active = find.active().unwrap();
         assert_eq!((active.row, active.occurrence), (0, 1));
     }

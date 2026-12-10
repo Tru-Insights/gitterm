@@ -12,14 +12,27 @@ pub(super) async fn run(
     local: Weak<LocalHost>,
     snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
     stopped: tokio_util::sync::CancellationToken,
-) {
+) -> Result<(), String> {
+    let registering = live.clone();
+    match tokio::task::spawn_blocking(move || registering.register_background()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            live.publish_error(error.clone());
+            return Err(error);
+        }
+        Err(error) => {
+            let error = format!("Register PR input consumer: {error}");
+            live.publish_error(error.clone());
+            return Err(error);
+        }
+    }
     tokio::join!(
         watch(live.clone(), local, snapshots, stopped.clone()),
         workers(live.clone(), stopped)
     );
-    if let Err(error) = live.finish() {
-        eprintln!("[pr-watch] shutdown: {error}");
-    }
+    tokio::task::spawn_blocking(move || live.finish())
+        .await
+        .map_err(|e| format!("Finish PR owner: {e}"))?
 }
 async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToken) {
     loop {
@@ -48,7 +61,7 @@ async fn watch(
             break;
         }
         let worker = live.clone();
-        let result = tokio::task::spawn_blocking(move || worker.refresh()).await;
+        let result = tokio::task::spawn_blocking(move || worker.refresh_background()).await;
         if let Err(error) = result.unwrap_or_else(|e| Err(format!("PR watch worker: {e}"))) {
             live.publish_error(error);
         }

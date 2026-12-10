@@ -66,7 +66,7 @@ pub struct AgentTaskHost {
     marker: PathBuf,
     store_revision: AtomicU64,
     local: Weak<LocalHost>,
-    runtime: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
     browser: super::browser_host::BrowserHost,
@@ -287,20 +287,25 @@ impl AgentTaskHost {
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
+                return Err(error);
             }
+            Ok(())
         });
         let mcp = tokio::spawn(async move {
             if let Err(error) = mcp.run().await {
                 eprintln!("[agent] task MCP stopped: {error}");
             }
+            Ok(())
         });
-        let pr_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
         let pr_local = Arc::downgrade(local);
         let pr_snapshots = owner.snapshots.clone();
         let pr_stopped = owner.stopped.clone();
         let pr_watch = tokio::spawn(async move {
-            let _lock = pr_lock;
-            super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+            let result = super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+            if let Err(error) = &result {
+                eprintln!("[agent] PR input shutdown failed: {error}");
+            }
+            result
         });
         owner
             .runtime
@@ -483,10 +488,15 @@ impl AgentTaskHost {
         let handles = std::mem::take(&mut *self.runtime.lock().unwrap());
         // Closed ingress drains the current operation; do not cancel blocking
         // preparation IO and release ownership while that IO is still writing.
+        let mut runtime_errors = Vec::new();
         for handle in handles {
-            handle
+            if let Err(error) = handle
                 .await
-                .map_err(|e| format!("join task host runtime: {e}"))?;
+                .map_err(|e| format!("join task host runtime: {e}"))
+                .and_then(|result| result)
+            {
+                runtime_errors.push(error);
+            }
         }
         self.browser.shutdown().await?;
         if let Some(local) = self.local.upgrade() {
@@ -502,7 +512,11 @@ impl AgentTaskHost {
             Err(e) => return Err(format!("remove clean task marker: {e}")),
         }
         self.lock.lock().unwrap().take();
-        Ok(())
+        if runtime_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(runtime_errors.join("; "))
+        }
     }
 }
 
@@ -835,6 +849,15 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_reaps_owned_workers_before_unlocking() {
+        check_shutdown_reaps_owned_workers(false).await;
+    }
+
+    #[tokio::test]
+    async fn watcher_error_still_reaps_workers_and_removes_crash_marker() {
+        check_shutdown_reaps_owned_workers(true).await;
+    }
+
+    async fn check_shutdown_reaps_owned_workers(watcher_error: bool) {
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
         let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
@@ -872,7 +895,22 @@ mod tests {
             .child_identity(&id)
             .unwrap()
             .unwrap();
-        owner.shutdown().await.unwrap();
+        if watcher_error {
+            owner.runtime.lock().unwrap().push(tokio::spawn(async {
+                Err("fixture watcher teardown timeout".to_owned())
+            }));
+            assert!(owner
+                .shutdown()
+                .await
+                .unwrap_err()
+                .contains("fixture watcher teardown timeout"));
+        } else {
+            owner.shutdown().await.unwrap();
+        }
+        assert!(
+            !owner.marker.exists(),
+            "watcher error must not skip clean shutdown"
+        );
         assert_eq!(owner.task_activity().await, 0);
         assert!(!owner.has_active_work().await);
         assert!(matches!(

@@ -783,9 +783,28 @@ impl ChatAdapter {
         backend: AgentBackend,
         result: Result<Vec<AgentEvent>, String>,
     ) -> Result<Option<Update>, String> {
+        self.complete_history_replay(ticket, current, backend, result.map(Into::into))
+    }
+    /// Admit metadata under the same source ticket as its conversation.
+    pub fn complete_history_replay(
+        &mut self,
+        ticket: &HistoryTicket,
+        current: &session::Target,
+        backend: AgentBackend,
+        result: Result<crate::chat::history::HistoryReplay, String>,
+    ) -> Result<Option<Update>, String> {
         if !self.state.accepts_history(ticket, current, backend) {
             return Ok(None);
         }
+        let result = result.map(|replay| {
+            let offset = replay.events.len();
+            let old = std::mem::take(&mut self.state.history_source_times);
+            self.state.history_source_times = replay.source_times;
+            self.state
+                .history_source_times
+                .extend(old.into_iter().map(|(index, at)| (index + offset, at)));
+            replay.events
+        });
         let effect = self.state.reduce(match result {
             Ok(events) => Intent::HistoryLoaded(events),
             Err(error) => Intent::HistoryUnavailable(error),
