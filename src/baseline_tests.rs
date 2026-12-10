@@ -187,6 +187,7 @@ fn headless(fixture: &Path) -> App {
         terminal_redraws: TerminalRedrawQueue::default(),
         bottom_panel_focused: false,
         closed_workspace_configs: Vec::new(),
+        workspace_writer: Default::default(),
         workspaces_dirty: false,
         next_workspace_save_at: None,
         terminal_mirror_dirty: false,
@@ -1414,7 +1415,8 @@ fn app_drop_drains_admitted_jobs_and_late_session_writers_before_final_save() {
                 "late snapshot writer",
                 move || {
                     std::thread::sleep(Duration::from_millis(40));
-                    std::fs::write(late, "stale snapshot").map_err(|e| e.to_string())
+                    std::fs::write(late, br#"{"workspaces":[],"active_workspace":0}"#)
+                        .map_err(|e| e.to_string())
                 },
             );
             Ok(())
@@ -1658,6 +1660,8 @@ fn workspace_saves_replace_the_file_without_truncating_existing_readers() {
     let fixture = tempfile::tempdir().unwrap();
     let app = app_with_tabs(fixture.path());
     let mut file = WorkspacesFile {
+        extra: Default::default(),
+        writer: Default::default(),
         workspaces: app.workspace_configs(),
         repos: Vec::new(),
         active_workspace: 0,

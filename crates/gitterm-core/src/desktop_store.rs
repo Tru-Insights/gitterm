@@ -27,6 +27,17 @@ pub struct FileState<T> {
     // Opaque settings fields newer desktops understand. They are part of the
     // persisted document, including across a failed save and retry.
     unknown: serde_json::Map<String, serde_json::Value>,
+    baseline: Option<T>,
+    // A transactional lock timeout keeps intent private until a retry commits.
+    retry: Option<T>,
+}
+
+impl<T> FileState<T> {
+    /// Unacknowledged transactional intent retained after a lock timeout. Only
+    /// use this to protect associated resources; publish `loaded` after commit.
+    pub fn pending_commit(&self) -> Option<&T> {
+        self.retry.as_ref()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -171,8 +182,11 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
-        self.transact_workspaces(move |file| {
-            edit(file)?;
+        self.submit(move |state, root| {
+            commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
+            let LoadState::Valid(file) = &state.workspaces.loaded else {
+                unreachable!()
+            };
             Ok(file.clone())
         })
     }
@@ -184,33 +198,7 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
     ) -> Receipt<T> {
         self.submit(move |state, root| {
-            let mut candidate = match &state.workspaces.loaded {
-                LoadState::Missing => WorkspacesFile::default(),
-                LoadState::Valid(document) => document.clone(),
-                LoadState::Refused(error) => return Err(error.clone()),
-            };
-            let result = edit(&mut candidate)?;
-            let unchanged = match &state.workspaces.loaded {
-                LoadState::Valid(previous) => serde_json::to_value(previous)
-                    .and_then(|previous| {
-                        serde_json::to_value(&candidate).map(|next| previous == next)
-                    })
-                    .map_err(|error| format!("compare workspace edit: {error}"))?,
-                _ => false,
-            };
-            // No-op controls must preserve the original serialized bytes too.
-            if unchanged && !state.workspaces.dirty {
-                return Ok(result);
-            }
-            let mut pending = FileState {
-                loaded: LoadState::Valid(candidate),
-                dirty: true,
-                error: None,
-                unknown: Default::default(),
-            };
-            save_workspace_document(&mut pending, &root.join("workspaces.json"))?;
-            state.workspaces = pending;
-            Ok(result)
+            commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)
         })
     }
 
@@ -221,16 +209,16 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
         self.submit(move |state, root| {
-            let mut candidate = match &state.workspaces.loaded {
-                LoadState::Missing => WorkspacesFile::default(),
-                LoadState::Valid(document) => document.clone(),
-                LoadState::Refused(error) => return Err(error.clone()),
-            };
+            let mut candidate = workspace_candidate(&state.workspaces)?;
             edit(&mut candidate)?;
+            state.workspaces.retry = None;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
             save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"))?;
-            Ok(candidate)
+            let LoadState::Valid(committed) = &state.workspaces.loaded else {
+                unreachable!()
+            };
+            Ok(committed.clone())
         })
     }
 
@@ -355,8 +343,12 @@ impl DesktopStore {
     pub fn drain(&self) -> Receipt<()> {
         self.submit(|state, root| {
             // Try both files even if one writer is blocked.
-            let workspaces =
-                save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"));
+            let workspaces = save_workspace_document_with(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                true,
+            )
+            .map_err(|error| error.to_string());
             let settings = save_settings(&mut state.settings, &root.join("settings.json"));
             let errors: Vec<_> = [workspaces, settings]
                 .into_iter()
@@ -369,6 +361,53 @@ impl DesktopStore {
             }
         })
     }
+}
+
+fn workspace_candidate(state: &FileState<WorkspacesFile>) -> Result<WorkspacesFile, String> {
+    match (&state.loaded, &state.retry) {
+        (LoadState::Refused(error), _) => Err(error.clone()),
+        (_, Some(retry)) | (LoadState::Valid(retry), _) => Ok(retry.clone()),
+        (LoadState::Missing, None) => Ok(WorkspacesFile::default()),
+    }
+}
+
+fn commit_workspace_edit<T>(
+    state: &mut FileState<WorkspacesFile>,
+    path: &Path,
+    edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut candidate = workspace_candidate(state)?;
+    let result = edit(&mut candidate)?;
+    let unchanged = match &state.loaded {
+        LoadState::Valid(previous) => serde_json::to_value(previous)
+            .and_then(|previous| serde_json::to_value(&candidate).map(|next| previous == next))
+            .map_err(|error| format!("compare workspace edit: {error}"))?,
+        _ => false,
+    };
+    // No-op controls must preserve the original serialized bytes too.
+    if unchanged && !state.dirty {
+        return Ok(result);
+    }
+    let mut pending = FileState {
+        loaded: LoadState::Valid(candidate),
+        dirty: true,
+        error: None,
+        unknown: Default::default(),
+        baseline: state.baseline.clone(),
+        retry: None,
+    };
+    if let Err(error) = save_workspace_document_with(&mut pending, path, false) {
+        if matches!(error, crate::workspace_document::CommitError::Busy(_)) {
+            if let LoadState::Valid(candidate) = pending.loaded {
+                state.retry = Some(candidate);
+            }
+            state.dirty = true;
+            state.error = Some(error.to_string());
+        }
+        return Err(error.to_string());
+    }
+    *state = pending;
+    Ok(result)
 }
 
 /// Retain newer fields while using Iced's exact known-field serialization.
@@ -450,109 +489,6 @@ fn keep_unknown_fields(
     }
 }
 
-// Reinsert fields this version cannot deserialize, including a moved tab's
-// nested provider config. Known fields always come from the candidate.
-fn preserve_unknown(
-    raw: &serde_json::Value,
-    known: &serde_json::Value,
-    next: &mut serde_json::Value,
-) {
-    match (raw, known, next) {
-        (
-            serde_json::Value::Object(raw),
-            serde_json::Value::Object(known),
-            serde_json::Value::Object(next),
-        ) => {
-            for (key, value) in raw {
-                if let Some(before) = known.get(key) {
-                    if let Some(after) = next.get_mut(key) {
-                        preserve_unknown(value, before, after);
-                    }
-                } else {
-                    next.entry(key.clone()).or_insert_with(|| value.clone());
-                }
-            }
-        }
-        (
-            serde_json::Value::Array(raw),
-            serde_json::Value::Array(known),
-            serde_json::Value::Array(next),
-        ) => {
-            for after in next {
-                if let Some(index) = known.iter().position(|before| before == after) {
-                    if let Some(original) = raw.get(index) {
-                        preserve_unknown(original, &known[index], after);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-fn preserve_workspace_unknown(
-    raw: &serde_json::Value,
-    known: &serde_json::Value,
-    next: &mut serde_json::Value,
-) {
-    preserve_unknown(raw, known, next);
-    for section in ["workspaces", "repos"] {
-        let Some(before) = known[section].as_array() else {
-            continue;
-        };
-        let Some(after) = next[section].as_array_mut() else {
-            continue;
-        };
-        for entry in after {
-            let matches: Vec<_> = before
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
-                    b["dir"] == entry["dir"]
-                        && b["location"] == entry["location"]
-                        && (section != "workspaces" || b["name"] == entry["name"])
-                })
-                .collect();
-            if let [(index, before)] = matches.as_slice() {
-                preserve_unknown(&raw[section][*index], before, entry);
-            }
-        }
-    }
-    // A coordinator and its shown child can cross workspace/tab arrays.
-    let before: Vec<_> = known["workspaces"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .flat_map(|(w, workspace)| {
-            workspace["tabs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(move |(t, tab)| (w, t, tab))
-        })
-        .collect();
-    for workspace in next["workspaces"].as_array_mut().into_iter().flatten() {
-        for tab in workspace["tabs"].as_array_mut().into_iter().flatten() {
-            let identity = if tab["session_uid"].is_string() {
-                "session_uid"
-            } else {
-                "chat_session_id"
-            };
-            if !tab[identity].is_string() {
-                continue;
-            }
-            let matches: Vec<_> = before
-                .iter()
-                .filter(|(_, _, b)| b[identity] == tab[identity])
-                .collect();
-            if let [(w, t, before)] = matches.as_slice() {
-                preserve_unknown(&raw["workspaces"][*w]["tabs"][*t], before, tab);
-            }
-        }
-    }
-}
-
 // StateLock excludes other processes. This registry excludes duplicate owners
 // sharing the same app lease, using filesystem identity rather than path spelling.
 fn claims() -> &'static Mutex<HashSet<(u64, u64)>> {
@@ -574,10 +510,10 @@ impl Drop for Claim {
     }
 }
 
-fn load<T: DeserializeOwned + Serialize>(path: &Path) -> FileState<T> {
+fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
     let mut unknown = serde_json::Map::new();
     let loaded = match std::fs::read(path) {
-        Ok(bytes) => match decode_document(
+        Ok(bytes) => match decode_document::<T>(
             &bytes,
             path.file_name().is_some_and(|name| name == "settings.json"),
         ) {
@@ -601,7 +537,13 @@ fn load<T: DeserializeOwned + Serialize>(path: &Path) -> FileState<T> {
         LoadState::Refused(error) => Some(error.clone()),
         _ => None,
     };
+    let baseline = match &loaded {
+        LoadState::Valid(file) => Some(file.clone()),
+        _ => None,
+    };
     FileState {
+        retry: None,
+        baseline,
         loaded,
         dirty: false,
         error,
@@ -669,6 +611,9 @@ fn mutate<T: Default>(state: &mut FileState<T>, edit: impl FnOnce(&mut T)) -> Re
     if let LoadState::Refused(error) = &state.loaded {
         return Err(error.clone());
     }
+    if let Some(retry) = state.retry.take() {
+        state.loaded = LoadState::Valid(retry);
+    }
     if matches!(state.loaded, LoadState::Missing) {
         state.loaded = LoadState::Valid(T::default());
     }
@@ -684,48 +629,47 @@ fn save_workspace_document(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
 ) -> Result<(), String> {
+    save_workspace_document_with(state, path, false).map_err(|error| error.to_string())
+}
+
+fn save_workspace_document_with(
+    state: &mut FileState<WorkspacesFile>,
+    path: &Path,
+    shutdown: bool,
+) -> Result<(), crate::workspace_document::CommitError> {
     if let LoadState::Refused(error) = &state.loaded {
-        return Err(error.clone());
+        return Err(error.clone().into());
     }
     if !state.dirty {
         return Ok(());
     }
     let result = (|| {
-        let LoadState::Valid(candidate) = &state.loaded else {
-            return Err(format!("no document loaded for {}", path.display()));
+        let candidate = match (&state.retry, &state.loaded) {
+            (Some(retry), _) => retry,
+            (_, LoadState::Valid(candidate)) => candidate,
+            _ => return Err(format!("no document loaded for {}", path.display()).into()),
         };
-        let typed = serde_json::to_value(candidate).map_err(|e| e.to_string())?;
-        let mut next = typed.clone();
-        match std::fs::read(path) {
-            Ok(original) => {
-                let raw: serde_json::Value = serde_json::from_slice(&original)
-                    .map_err(|e| format!("Read {}: {e}", path.display()))?;
-                let decoded: WorkspacesFile = serde_json::from_value(raw.clone())
-                    .map_err(|e| format!("Read {}: {e}", path.display()))?;
-                let known = serde_json::to_value(decoded).map_err(|e| e.to_string())?;
-                preserve_workspace_unknown(&raw, &known, &mut next);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Read {}: {e}", path.display())),
-        }
-        // Nothing unknown to keep: serialize the original DTO, preserving
-        // Iced's field and environment-key order through runtime retries too.
-        let bytes = if next == typed {
-            serde_json::to_vec_pretty(candidate)
+        let commit = if shutdown {
+            crate::workspace_document::commit_for_shutdown
         } else {
-            serde_json::to_vec_pretty(&next)
-        }
-        .map_err(|e| format!("Encode {}: {e}", path.display()))?;
-        crate::atomic_file::write_atomically(path, &bytes)
+            crate::workspace_document::commit
+        };
+        commit(path, state.baseline.as_ref(), candidate)
     })();
-    match &result {
-        Ok(()) => {
+    match result {
+        Ok(committed) => {
+            state.retry = None;
+            state.baseline = Some(committed.clone());
+            state.loaded = LoadState::Valid(committed);
             state.dirty = false;
             state.error = None;
+            Ok(())
         }
-        Err(error) => state.error = Some(error.clone()),
+        Err(error) => {
+            state.error = Some(error.to_string());
+            Err(error)
+        }
     }
-    result
 }
 
 fn save_settings(state: &mut FileState<DesktopSettings>, path: &Path) -> Result<(), String> {
@@ -793,6 +737,103 @@ mod tests {
             LoadState::Valid(document) => document,
             other => panic!("expected valid document: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stage_a_retains_unobserved_rows_but_deletes_baseline_rows_and_writer_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspaces.json");
+        let row = |name: &str| serde_json::json!({"name":name,"abbrev":"F","dir":format!("/fixture/{name}"),"color":"blue","tabs":[]});
+        let mut disk =
+            serde_json::json!({"active_workspace":0,"workspaces":[row("known"),row("deleted")]});
+        std::fs::write(&path, disk.to_string()).unwrap();
+        let store = DesktopStore::open(temp.path()).unwrap();
+        disk["workspaces"][0]["abbrev"] = "disk-edit".into();
+        disk["future_document"] = serde_json::json!({"keep":true});
+        disk["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(row("inserted"));
+        disk["repos"] = serde_json::json!([{"dir":"/fixture/inserted","env":{"FIXTURE":"retained"},"future_repo":true}]);
+        std::fs::write(&path, disk.to_string()).unwrap();
+        let saved = store
+            .try_edit_workspaces(|file| {
+                file.workspaces.remove(1);
+                file.workspaces[0].abbrev = "writer-edit".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        let disk: WorkspacesFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk.workspaces
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            ["known", "inserted"]
+        );
+        assert_eq!(disk.workspaces[0].abbrev, "writer-edit");
+        assert_eq!(disk.repos[0].extra["future_repo"], true);
+        assert_eq!(disk.extra["future_document"]["keep"], true);
+        assert_eq!(disk.repos[0].env["FIXTURE"], "retained");
+        assert_eq!(saved.workspaces.len(), 2, "acknowledge merged rows");
+        store
+            .edit_workspaces(|file| file.workspaces[0].abbrev = "next".into())
+            .wait()
+            .unwrap();
+        let disk: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.workspaces.len(), 2, "retention survives the next save");
+    }
+
+    #[test]
+    fn stage_a_timeout_keeps_dirty_intent_for_next_save_and_shutdown_drain() {
+        use crate::workspace_document::LOCK_FILE;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        std::fs::write(&path, r#"{"workspaces":[],"active_workspace":0}"#).unwrap();
+        let store = DesktopStore::open(root.path()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
+        let start = std::time::Instant::now();
+        assert!(store
+            .edit_workspaces(|file| file.active_workspace = 5)
+            .wait()
+            .unwrap_err()
+            .contains("busy"));
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.snapshot().wait().unwrap().workspaces.dirty);
+        drop(lock);
+        store.save_workspaces().wait().unwrap();
+        let saved = valid(store.snapshot().wait().unwrap().workspaces);
+        assert_eq!(saved.active_workspace, 5);
+        let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
+        assert!(store
+            .try_edit_workspaces(|file| {
+                file.active_workspace = 6;
+                Ok(())
+            })
+            .wait()
+            .is_err());
+        let pending = store.snapshot().wait().unwrap().workspaces;
+        assert!(pending.dirty);
+        assert_eq!(
+            valid(pending).active_workspace,
+            5,
+            "transaction remains unpublished"
+        );
+        let (sent, received) = mpsc::channel();
+        let join = std::thread::spawn(move || sent.send(store.drain().wait()).unwrap());
+        assert!(received.recv_timeout(Duration::from_millis(2200)).is_err());
+        drop(lock);
+        received
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+        join.join().unwrap();
+        let disk: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.active_workspace, 6);
     }
 
     #[test]
@@ -1012,6 +1053,8 @@ mod tests {
         let (release, gate) = mpsc::channel();
         let save = owner.submit(move |_, root| {
             let mut file = FileState {
+                baseline: None,
+                retry: None,
                 loaded: LoadState::Valid(GatedDocument {
                     entered,
                     release: Mutex::new(gate),

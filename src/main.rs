@@ -4646,6 +4646,7 @@ macro_rules! status_now {
 // methods (load_file, fetch_diff, fetch_claude_config, fetch_agent_activity, etc.)
 // stay here because they reference too many in-binary helpers, constants, and macros.
 struct TabState {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     id: usize,
     repo_path: PathBuf,
     status: GitStatusState,
@@ -4762,6 +4763,7 @@ impl TabState {
         let is_git_repo = Repository::discover(&repo_path).is_ok();
 
         Self {
+            config_extra: Default::default(),
             id,
             repo_path,
             status: GitStatusState::new(repo_name, is_git_repo, status_now!()),
@@ -5483,6 +5485,7 @@ fn bottom_terminal_browser_label(cwd: &Path) -> String {
 /// A bottom terminal of a workspace (TRU-180). Terminals belong to the
 /// workspace that opened them and are never shared with another.
 struct BottomTerminal {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     id: usize,
     /// Owner label of this terminal's browser targets (TRU-176).
     browser_label: String,
@@ -5785,6 +5788,7 @@ impl RepoRegistry {
 
 // Workspace groups tabs by project
 struct Workspace {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     /// Issues disclosures belong to this workspace, even when overviews share data.
     collapsed_issue_groups: Vec<gitterm::issue_titles::IssueGroup>,
     uid: WorkspaceId,
@@ -5849,6 +5853,7 @@ impl Workspace {
         let abbrev = Self::derive_abbrev(&name);
         let run_command = detect_run_command(&dir);
         Self {
+            config_extra: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -5884,6 +5889,7 @@ impl Workspace {
         let abbrev = Self::derive_abbrev(&name);
         let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
+            config_extra: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -7519,6 +7525,7 @@ struct App {
     /// Configs for workspaces that were closed but whose settings (env, color, etc.)
     /// should be preserved in workspaces.json for reopening later.
     closed_workspace_configs: Vec<WorkspaceConfig>,
+    workspace_writer: Arc<Mutex<config::WorkspaceWriter>>,
     workspaces_dirty: bool,
     next_workspace_save_at: Option<Instant>,
     terminal_mirror_dirty: bool,
@@ -10044,7 +10051,7 @@ impl App {
     fn workspace_config(&self, ws: &Workspace) -> WorkspaceConfig {
         let home = self.repo(ws.home);
         WorkspaceConfig {
-            extra: Default::default(),
+            extra: ws.config_extra.clone(),
             collapsed_issue_groups: ws.collapsed_issue_groups.clone(),
             name: ws.name.clone(),
             abbrev: ws.abbrev.clone(),
@@ -10076,6 +10083,7 @@ impl App {
                         tab.chat_session_id.clone(),
                         tab.worker_shutdown_refused,
                     );
+                    config.extra = tab.config_extra.clone();
                     config.tab_kind = match &tab.kind {
                         TabKind::Terminal(_) => None, // omitted for backward compat
                         TabKind::Agent(_) => Some("agent".to_string()),
@@ -10093,7 +10101,7 @@ impl App {
                 .iter()
                 .filter(|bt| bt.run.is_none())
                 .map(|bt| BottomTerminalConfig {
-                    extra: Default::default(),
+                    extra: bt.config_extra.clone(),
                     dir: bt.cwd.to_string_lossy().to_string(),
                 })
                 .collect(),
@@ -10123,8 +10131,15 @@ impl App {
     }
 
     fn save_workspace_configs(&mut self, configs: Vec<WorkspaceConfig>) {
-        if let Err(error) = self.workspace_save(configs)() {
-            eprintln!("{error}");
+        match self.workspace_save(configs)() {
+            Ok(()) => {
+                self.workspaces_dirty = false;
+                self.next_workspace_save_at = None;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                self.mark_workspaces_dirty();
+            }
         }
     }
 
@@ -10135,6 +10150,7 @@ impl App {
         configs: Vec<WorkspaceConfig>,
     ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
         let shutting_down = self.shutdown_phase != ShutdownPhase::Running;
+        let writer = self.workspace_writer.clone();
         let mut sessions = self.remote_session_defs.clone();
         for ws in &self.workspaces {
             if let Some(session) = self.remote_session_for_workspace(ws) {
@@ -10213,6 +10229,8 @@ impl App {
                 }
             }
             let workspaces = WorkspacesFile {
+                extra: Default::default(),
+                writer,
                 workspaces: configs,
                 repos,
                 active_workspace,
@@ -10230,8 +10248,7 @@ impl App {
                     Err(errors.join("; "))
                 }
             } else {
-                workspaces.save();
-                Ok(())
+                workspaces.try_save()
             }
         }
     }
@@ -20644,6 +20661,7 @@ impl App {
         } else {
             Workspace::new(name, dir.clone(), ws_config.color)
         };
+        workspace.config_extra = ws_config.extra.clone();
         workspace.location = location;
         if let Some(root) = remote_agent_root(&workspace.location) {
             workspace.dir = PathBuf::from(root);
@@ -20747,6 +20765,7 @@ impl App {
                         let mut session = AgentSession::new(agent_config.clone());
                         session.bind_session(tab_config.chat_session_id.clone());
                         let mut tab = self.new_remote_claude_chat_tab(&dir, session);
+                        tab.config_extra = tab_config.extra.clone();
                         tab.chat_session_id = tab_config.chat_session_id.clone();
                         if let Some(uid) = restored_session_uid {
                             tab.session_uid = uid;
@@ -20766,10 +20785,11 @@ impl App {
                         root.to_string(),
                         Some(tab_config.dir.clone()),
                     );
-                    if let (Some(uid), Some(tab)) =
-                        (restored_session_uid, workspace.tabs.last_mut())
-                    {
-                        tab.session_uid = uid;
+                    if let Some(tab) = workspace.tabs.last_mut() {
+                        tab.config_extra = tab_config.extra.clone();
+                        if let Some(uid) = restored_session_uid {
+                            tab.session_uid = uid;
+                        }
                     }
                     remote_agent_files_tab_added = true;
                     continue;
@@ -20875,6 +20895,9 @@ impl App {
                         );
                     }
                 }
+                if let Some(tab) = workspace.tabs.last_mut() {
+                    tab.config_extra = tab_config.extra.clone();
+                }
                 // Restore the tab↔conversation mapping so the
                 // Chats registry rule survives restarts.
                 if let Some(session_id) = chat_session_id {
@@ -20911,11 +20934,12 @@ impl App {
         // comes back without its old terminals.
         if ws_config.done_at.is_none() {
             for bt_config in &ws_config.bottom_terminals {
-                let bt = self.create_bottom_terminal_for(
+                let mut bt = self.create_bottom_terminal_for(
                     &ws_config.name,
                     PathBuf::from(&bt_config.dir),
                     None,
                 );
+                bt.config_extra = bt_config.extra.clone();
                 workspace.bottom_terminals.push(bt);
             }
             if !workspace.bottom_terminals.is_empty() {
@@ -21257,6 +21281,7 @@ impl App {
             terminal_redraws: TerminalRedrawQueue::default(),
             bottom_panel_focused: false,
             closed_workspace_configs: Vec::new(),
+            workspace_writer: Default::default(),
             workspaces_dirty: false,
             next_workspace_save_at: None,
             terminal_mirror_dirty: terminal_log_mirroring_enabled,
@@ -21374,6 +21399,7 @@ impl App {
 
         // Try to restore workspaces from saved config
         if let Some(mut ws_file) = WorkspacesFile::load() {
+            app.workspace_writer = ws_file.writer.clone();
             // Key names only: env values can hold tokens.
             for (name, keys) in ws_file.stale_env_copies() {
                 eprintln!(
@@ -22127,6 +22153,7 @@ impl App {
             }
         };
         BottomTerminal {
+            config_extra: Default::default(),
             id,
             browser_label: bottom_terminal_browser_label(&cwd),
             alive: terminal.is_some(),
@@ -24871,8 +24898,6 @@ impl App {
                         .is_some_and(|deadline| now >= deadline)
                 {
                     self.save_workspaces();
-                    self.workspaces_dirty = false;
-                    self.next_workspace_save_at = None;
                 }
 
                 // Throttled/queued log server sync
@@ -55471,6 +55496,7 @@ mod tests {
 
     fn test_bottom_terminal(id: usize, cwd: &Path) -> BottomTerminal {
         BottomTerminal {
+            config_extra: Default::default(),
             id,
             browser_label: bottom_terminal_browser_label(cwd),
             terminal: None,

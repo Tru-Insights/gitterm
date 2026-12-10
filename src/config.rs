@@ -935,6 +935,8 @@ mod tests {
         .unwrap();
         assert!(legacy.is_legacy_remote());
         let mut file = WorkspacesFile {
+            extra: Default::default(),
+            writer: Default::default(),
             workspaces: vec![legacy],
             active_workspace: 0,
             remote_sessions: Vec::new(),
@@ -1698,6 +1700,10 @@ fn save_settings_to(dir: &Path, config: &Config) -> Result<(), String> {
 // Workspace persistence
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspacesFile {
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub writer: std::sync::Arc<std::sync::Mutex<WorkspaceWriter>>,
     pub workspaces: Vec<WorkspaceConfig>,
     pub active_workspace: usize,
     #[serde(default = "default_remote_sessions")]
@@ -1893,19 +1899,32 @@ impl WorkspacesFile {
     }
 
     pub fn load() -> Option<Self> {
-        let path = Self::file_path();
-        if path.exists() {
-            let contents = std::fs::read_to_string(&path).ok()?;
-            serde_json::from_str(&contents).ok()
-        } else {
-            None
+        let bytes = std::fs::read(Self::file_path()).ok()?;
+        let file: Self = serde_json::from_slice(&bytes).ok()?;
+        let baseline = serde_json::from_slice(&bytes).ok()?;
+        *file.writer.lock().ok()? = WorkspaceWriter {
+            baseline: Some(baseline),
+            ..Default::default()
+        };
+        Some(file)
+    }
+
+    #[cfg(test)]
+    pub fn save(&self) {
+        if let Err(error) = self.try_save() {
+            eprintln!("{error}");
         }
     }
 
-    pub fn save(&self) {
-        if let Err(error) = self.save_for_shutdown() {
-            eprintln!("{error}");
-        }
+    pub fn try_save(&self) -> Result<(), String> {
+        self.save_to(&Self::file_path(), false)
+    }
+
+    pub fn save_to(&self, path: &Path, shutdown: bool) -> Result<(), String> {
+        self.writer
+            .lock()
+            .map_err(|_| "workspace writer poisoned".to_string())?
+            .save(path, self, shutdown)
     }
 }
 
@@ -1923,7 +1942,89 @@ fn save_shutdown_json(path: &Path, value: &impl serde::Serialize) -> Result<(), 
 
 impl WorkspacesFile {
     pub fn save_for_shutdown(&self) -> Result<(), String> {
-        save_shutdown_json(&Self::file_path(), self)
+        self.save_to(&Self::file_path(), true)
+    }
+}
+
+/// The last acknowledged document plus rows retained from another writer that
+/// Iced has not mounted. They participate in later captures without becoming UI.
+#[derive(Debug, Default)]
+pub struct WorkspaceWriter {
+    baseline: Option<gitterm_core::workspace_config::WorkspacesFile<WorkspaceColor>>,
+    retained: Vec<WorkspaceConfig>,
+    retained_repos: Vec<RepoConfig>,
+}
+impl WorkspaceWriter {
+    fn save(&mut self, path: &Path, file: &WorkspacesFile, shutdown: bool) -> Result<(), String> {
+        use gitterm_core::{
+            workspace_config::WorkspacesFile as Document,
+            workspace_document::{commit, commit_for_shutdown, repo_identity, row_identity},
+        };
+        let mut capture: Document<WorkspaceColor> = serde_json::to_value(file)
+            .and_then(serde_json::from_value)
+            .map_err(|e| format!("encode workspace capture: {e}"))?;
+        let captured: std::collections::HashSet<_> =
+            capture.workspaces.iter().map(row_identity).collect();
+        capture.workspaces.extend(
+            self.retained
+                .iter()
+                .filter(|row| !captured.contains(&row_identity(row)))
+                .cloned(),
+        );
+        // Native repo capture rebuilds known settings; opaque repo fields still
+        // belong to the loaded wire record, just as closed repos do.
+        if let Some(baseline) = &self.baseline {
+            let extras: HashMap<_, _> = baseline
+                .repos
+                .iter()
+                .map(|repo| (repo_identity(repo), &repo.extra))
+                .collect();
+            for repo in &mut capture.repos {
+                if let Some(extra) = extras.get(&repo_identity(repo)) {
+                    for (key, value) in *extra {
+                        repo.extra
+                            .entry(key.clone())
+                            .or_insert_with(|| value.clone());
+                    }
+                }
+            }
+        }
+        let captured_repos: std::collections::HashSet<_> =
+            capture.repos.iter().map(repo_identity).collect();
+        capture.repos.extend(
+            self.retained_repos
+                .iter()
+                .filter(|repo| !captured_repos.contains(&repo_identity(repo)))
+                .cloned(),
+        );
+        if let Some(baseline) = &self.baseline {
+            for (key, value) in &baseline.extra {
+                capture
+                    .extra
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        let committed = if shutdown {
+            commit_for_shutdown(path, self.baseline.as_ref(), &capture)
+        } else {
+            commit(path, self.baseline.as_ref(), &capture)
+        }
+        .map_err(|e| e.to_string())?;
+        self.retained = committed
+            .workspaces
+            .iter()
+            .filter(|row| !captured.contains(&row_identity(row)))
+            .cloned()
+            .collect();
+        self.retained_repos = committed
+            .repos
+            .iter()
+            .filter(|repo| !captured_repos.contains(&repo_identity(repo)))
+            .cloned()
+            .collect();
+        self.baseline = Some(committed);
+        Ok(())
     }
 }
 
@@ -2121,5 +2222,136 @@ mod repo_action_compatibility {
         let before = std::fs::read(WorkspacesFile::file_path()).unwrap();
         store.drain().wait().unwrap();
         assert_eq!(std::fs::read(WorkspacesFile::file_path()).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod stage_a_tests {
+    use super::*;
+
+    #[test]
+    fn stage_a_iced_retains_unobserved_rows_and_extras() {
+        if std::env::var_os("GITTERM_STAGE_A_CHILD").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::stage_a_tests::stage_a_iced_retains_unobserved_rows_and_extras",
+                    "--nocapture",
+                ])
+                .env("GITTERM_V6_CONFIG_DIR", temp.path().canonicalize().unwrap())
+                .env("GITTERM_STAGE_A_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let path = WorkspacesFile::file_path();
+        let row = |name: &str| serde_json::json!({"name":name,"abbrev":"F","dir":format!("/fixture/{name}"),"color":"blue","tabs":[{"dir":"/fixture","session_uid":name,"future_tab":true}],"future_workspace":true,"bottom_terminals":[{"dir":"/fixture","future_bottom":true}]});
+        let mut raw = serde_json::json!({"active_workspace":0,"future_document":true,"workspaces":[row("known"),row("deleted")]});
+        std::fs::write(&path, raw.to_string()).unwrap();
+        let mut writer = WorkspacesFile::load().unwrap();
+        raw["workspaces"][0]["abbrev"] = "disk".into();
+        raw["future_external_document"] = true.into();
+        raw["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(row("inserted"));
+        raw["repos"] = serde_json::json!([{"dir":"/fixture/inserted","env":{"FIXTURE":"keep"},"future_repo":true}]);
+        std::fs::write(&path, raw.to_string()).unwrap();
+        writer.workspaces.remove(1);
+        writer.workspaces[0].abbrev = "writer".into();
+        writer.save_for_shutdown().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["workspaces"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["future_document"], true);
+        assert_eq!(saved["future_external_document"], true);
+        assert_eq!(saved["workspaces"][1]["name"], "inserted");
+        assert_eq!(saved["workspaces"][0]["abbrev"], "writer");
+        assert_eq!(saved["workspaces"][0]["future_workspace"], true);
+        assert_eq!(saved["workspaces"][0]["tabs"][0]["future_tab"], true);
+        assert_eq!(
+            saved["workspaces"][0]["bottom_terminals"][0]["future_bottom"],
+            true
+        );
+        writer.try_save().unwrap();
+        let again: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            again["workspaces"].as_array().unwrap().len(),
+            2,
+            "retained unmounted rows survive later captures"
+        );
+        assert_eq!(again["repos"][0]["future_repo"], true);
+        assert_eq!(again["repos"][0]["env"]["FIXTURE"], "keep");
+    }
+}
+
+#[cfg(test)]
+mod stage_a_lock_tests {
+    use super::*;
+    use gitterm_core::{state_lock::StateLock, workspace_document::LOCK_FILE};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn iced_timeout_keeps_baseline_and_next_save_and_shutdown_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let mut file: WorkspacesFile =
+            serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[]}))
+                .unwrap();
+        file.save_to(&path, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        file.active_workspace = 5;
+        let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
+        let start = Instant::now();
+        assert!(file.save_to(&path, false).unwrap_err().contains("busy"));
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            file.writer
+                .lock()
+                .unwrap()
+                .baseline
+                .as_ref()
+                .unwrap()
+                .active_workspace,
+            0
+        );
+        drop(lock);
+        file.save_to(&path, false).unwrap();
+        assert_eq!(
+            file.writer
+                .lock()
+                .unwrap()
+                .baseline
+                .as_ref()
+                .unwrap()
+                .active_workspace,
+            5
+        );
+        file.active_workspace = 6;
+        let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
+        let path_copy = path.clone();
+        let (sent, received) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            sent.send(file.save_to(&path_copy, true)).unwrap();
+        });
+        assert!(received.recv_timeout(Duration::from_millis(2200)).is_err());
+        drop(lock);
+        received
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+            .unwrap();
+        join.join().unwrap();
+        let disk: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.active_workspace, 6);
     }
 }

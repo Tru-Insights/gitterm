@@ -1290,13 +1290,44 @@ pub(crate) fn save_live_workspace(
     if result.is_err()
         && let Some(created) = created
     {
-        // Only our newly-created, still empty folder can be removed on failure.
-        // Never remove user files which appeared while the save was in flight.
-        if let Err(error) = std::fs::remove_dir(&created) {
-            eprintln!("Remove unsaved workspace {}: {error}", created.display());
-        }
+        cleanup_created_workspace_folder(store, &created);
     }
     result
+}
+
+fn cleanup_created_workspace_folder(
+    store: &gitterm_core::desktop_store::DesktopStore,
+    created: &Path,
+) {
+    // Another queued command can commit the retry before this error's cleanup.
+    // Both pending and acknowledged rows still own the newly created folder.
+    let snapshot = match store.snapshot().wait() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!(
+                "Check pending workspace {} before cleanup: {error}",
+                created.display()
+            );
+            return;
+        }
+    };
+    let owns_folder = |file: &gitterm_core::workspace_config::WorkspacesFile| {
+        file.workspaces
+            .iter()
+            .any(|workspace| Path::new(&workspace.dir) == created)
+    };
+    let pending = snapshot
+        .workspaces
+        .pending_commit()
+        .is_some_and(owns_folder);
+    let committed = matches!(&snapshot.workspaces.loaded, gitterm_core::desktop_store::LoadState::Valid(file) if owns_folder(file));
+    // Never remove user files which appeared while the save was in flight.
+    if !pending
+        && !committed
+        && let Err(error) = std::fs::remove_dir(created)
+    {
+        eprintln!("Remove unsaved workspace {}: {error}", created.display());
+    }
 }
 
 // Iced's FolderSelected/open_local_folder_tab and WorkspaceCreated saved effects.
@@ -1719,6 +1750,54 @@ mod live_workspace_tests {
             assert!(!root.join("workspaces.json").exists());
             assert!(!home.join("Work").exists());
         });
+    }
+    #[test]
+    fn stage_a_create_timeout_keeps_its_folder_for_drain() {
+        isolated(
+            "stage_a_create_timeout_keeps_its_folder_for_drain",
+            |root, home| {
+                fixture(root);
+                let store = DesktopStore::open(root).unwrap();
+                let repo = home.join("repo");
+                let lock =
+                    gitterm_core::state_lock::StateLock::acquire_named(root, ".workspaces.lock")
+                        .unwrap();
+                let result = save_live_workspace(
+                    &store,
+                    LiveWorkspaceAction::Create {
+                        name: "Retried work".into(),
+                        home: home.into(),
+                        start: gitterm_core::work::catalog::WorkStart::new(
+                            vec![repo.clone()],
+                            Some(repo),
+                        )
+                        .unwrap(),
+                    },
+                    None,
+                );
+                assert!(result.is_err());
+                let folder = home.join("Work/retried-work");
+                assert!(
+                    folder.is_dir(),
+                    "a pending commit still owns the new folder"
+                );
+                drop(lock);
+                store.drain().wait().unwrap();
+                let disk: gitterm_core::workspace_config::WorkspacesFile =
+                    serde_json::from_slice(&std::fs::read(root.join("workspaces.json")).unwrap())
+                        .unwrap();
+                assert!(
+                    disk.workspaces
+                        .iter()
+                        .any(|workspace| Path::new(&workspace.dir) == folder)
+                );
+                cleanup_created_workspace_folder(&store, &folder);
+                assert!(
+                    folder.is_dir(),
+                    "a queued commit may finish before error cleanup"
+                );
+            },
+        );
     }
     #[test]
     fn failed_save_keeps_old_file_and_owner_snapshot() {
