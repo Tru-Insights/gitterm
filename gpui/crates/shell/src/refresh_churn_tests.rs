@@ -345,7 +345,7 @@ fn refresh_churn_child() {
         crate::workspace_config::sync_index_repos(
             &desktop,
             &indexed,
-            &[crate::workspace_config::SavedWorkspaceTarget::of(&saved)]
+            &[crate::workspace_config::SavedWorkspaceTarget::of(saved)]
         )
         .unwrap()
         .is_none()
