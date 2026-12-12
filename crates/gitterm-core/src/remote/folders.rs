@@ -38,19 +38,19 @@ pub fn folder_workspace<'a>(
 /// Iced's indexed-chat ownership rule. Remote paths are compared lexically;
 /// they must never be canonicalized against the desktop's filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatWorkspace {
-    Open(usize),
-    Closed(usize),
+pub enum ChatWorkspace<T> {
+    Open(T),
+    Closed(T),
     Create,
 }
 
-pub fn chat_workspace<'a>(
-    open: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
-    closed: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
+pub fn chat_workspace<'a, T>(
+    open: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    closed: impl IntoIterator<Item = (T, &'a str, &'a str)>,
     remote_id: &str,
     cwd: &Path,
     repo_root: Option<&Path>,
-) -> ChatWorkspace {
+) -> ChatWorkspace<T> {
     let contains = |id: &str, root: &str| {
         id == remote_id
             && Path::new(root) != Path::new("/")
@@ -69,6 +69,48 @@ pub fn chat_workspace<'a>(
         .map_or(ChatWorkspace::Create, |(index, _, _)| {
             ChatWorkspace::Closed(index)
         })
+}
+
+/// Desktop transactions must resolve tied legacy folder owners explicitly.
+pub fn chat_workspace_checked<'a, T>(
+    open: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    closed: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    remote_id: &str,
+    cwd: &Path,
+    repo_root: Option<&Path>,
+) -> Result<ChatWorkspace<T>, String> {
+    let contains = |id: &str, root: &str| {
+        id == remote_id
+            && Path::new(root) != Path::new("/")
+            && (cwd.starts_with(root) || repo_root.is_some_and(|path| path.starts_with(root)))
+    };
+    let mut best = None;
+    let mut tied = false;
+    for (id, _, root) in open.into_iter().filter(|(_, id, root)| contains(id, root)) {
+        let depth = Path::new(root).components().count();
+        if best.as_ref().is_none_or(|(prior, _)| depth > *prior) {
+            best = Some((depth, id));
+            tied = false;
+        } else if best.as_ref().is_some_and(|(prior, _)| depth == *prior) {
+            tied = true;
+        }
+    }
+    if tied {
+        return Err("Workspace identity is ambiguous".into());
+    }
+    if let Some((_, id)) = best {
+        return Ok(ChatWorkspace::Open(id));
+    }
+    let mut candidates = closed
+        .into_iter()
+        .filter(|(_, id, root)| contains(id, root));
+    let Some((id, _, root)) = candidates.next() else {
+        return Ok(ChatWorkspace::Create);
+    };
+    if candidates.any(|(_, _, other)| other == root) {
+        return Err("Workspace identity is ambiguous".into());
+    }
+    Ok(ChatWorkspace::Closed(id))
 }
 
 pub fn workspace_name(remote_name: &str, root: &str) -> String {
@@ -102,15 +144,20 @@ impl WorkspacesFile {
                     _ => None,
                 })
         };
-        let root =
-            match chat_workspace(locations(true), locations(false), remote_id, cwd, repo_root) {
-                ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
-                ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
-                    Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
-                    _ => unreachable!(),
-                },
-                ChatWorkspace::Create => repo_root.unwrap_or(cwd).to_string_lossy().into_owned(),
-            };
+        let root = match chat_workspace_checked(
+            locations(true),
+            locations(false),
+            remote_id,
+            cwd,
+            repo_root,
+        )? {
+            ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
+            ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
+                Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
+                _ => unreachable!(),
+            },
+            ChatWorkspace::Create => repo_root.unwrap_or(cwd).to_string_lossy().into_owned(),
+        };
         // No open owner matched either path, so the picker cannot prefer a
         // broader active workspace. It supplies Iced's fresh browser tab.
         self.open_remote_folder(remote_id, "", &root, false, usize::MAX, running)
@@ -131,24 +178,70 @@ impl WorkspacesFile {
         if !folder.is_absolute() {
             return Err("Remote folder must be absolute".into());
         }
-        let existing = (!create)
-            .then(|| {
-                folder_workspace(
-                    self.workspaces
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, w)| w.active || running.iter().any(|target| target.matches(w)))
-                        .map(|(i, w)| (i, w.location.as_ref())),
-                    active,
-                    remote_id,
-                    folder,
-                )
-            })
-            .flatten();
+        let mut existing = None;
+        let mut best_depth = None;
+        let mut tied = false;
+        if !create {
+            for (index, w) in self.workspaces.iter().enumerate() {
+                let Some(WorkspaceLocationConfig::RemoteAgent {
+                    remote_id: id,
+                    root,
+                    ..
+                }) = &w.location
+                else {
+                    continue;
+                };
+                if id != remote_id
+                    || Path::new(root) == Path::new("/")
+                    || !folder.starts_with(root)
+                    || (!w.active && !running.iter().any(|target| target.matches(w)))
+                {
+                    continue;
+                }
+                let depth = Path::new(root).components().count();
+                if index == active {
+                    existing = Some(index);
+                    tied = false;
+                    break;
+                }
+                if best_depth.is_none_or(|prior| depth > prior) {
+                    existing = Some(index);
+                    best_depth = Some(depth);
+                    tied = false;
+                } else if best_depth == Some(depth) {
+                    tied = true;
+                }
+            }
+        }
+        if tied {
+            return Err("Workspace identity is ambiguous".into());
+        }
         let closed = if create || existing.is_some() {
             None
         } else {
-            self.workspaces.iter().position(|w| !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. }) if id == remote_id && Path::new(root) != Path::new("/") && folder.starts_with(root)))
+            let mut candidates =
+                self.workspaces
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, w)| match &w.location {
+                        Some(WorkspaceLocationConfig::RemoteAgent {
+                            remote_id: id,
+                            root,
+                            ..
+                        }) if !w.active
+                            && id == remote_id
+                            && Path::new(root) != Path::new("/")
+                            && folder.starts_with(root) =>
+                        {
+                            Some((index, root))
+                        }
+                        _ => None,
+                    });
+            let first = candidates.next();
+            if first.is_some_and(|(_, root)| candidates.any(|(_, candidate)| candidate == root)) {
+                return Err("Workspace identity is ambiguous".into());
+            }
+            first.map(|(index, _)| index)
         };
         let index = if let Some(index) = existing {
             index

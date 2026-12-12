@@ -218,7 +218,7 @@ impl Render for TestView {
 fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, owner, fake) = fixture(cx, true);
-    let workspace = WorkspaceId(1);
+    let workspace = WorkspaceId::fixture(1);
     owner.update(cx, |o, cx| {
         o.dispatch(Intent::Activate(workspace), Instant::now(), cx)
     });
@@ -321,7 +321,7 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
 fn remote_parity_live_status_and_file_diffs(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, owner, fake) = fixture(cx, true);
-    let workspace = WorkspaceId(1);
+    let workspace = WorkspaceId::fixture(1);
     owner.update(cx, |o, cx| {
         o.dispatch(Intent::Activate(workspace), Instant::now(), cx);
         o.dispatch(Intent::Opened, Instant::now(), cx);
@@ -390,7 +390,7 @@ fn remote_parity_live_status_and_file_diffs(cx: &mut TestAppContext) {
 fn remote_parity_preview_refuses_files_status_and_diff(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, owner, fake) = fixture(cx, false);
-    let workspace = WorkspaceId(1);
+    let workspace = WorkspaceId::fixture(1);
     owner.read_with(cx, |o, cx| {
         assert!(
             o.remote_source(workspace, cx)
@@ -449,7 +449,7 @@ fn remote_parity_live_failures_surface_without_local_fallback(cx: &mut TestAppCo
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, owner, fake) = fixture(cx, true);
     fake.fail.store(true, std::sync::atomic::Ordering::SeqCst);
-    let workspace = WorkspaceId(1);
+    let workspace = WorkspaceId::fixture(1);
     owner.update(cx, |owner, cx| {
         owner.dispatch(Intent::Activate(workspace), Instant::now(), cx);
         owner.dispatch(Intent::Opened, Instant::now(), cx);

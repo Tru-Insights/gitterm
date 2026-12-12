@@ -333,8 +333,8 @@ fn w6b_bg129_window_title_names_remote_machine(cx: &mut TestAppContext) {
             .read(cx)
             .iced_catalog()
             .unwrap()
-            .workspaces
-            .clone();
+            .workspaces()
+            .to_vec();
         workspaces[0].location = Some(
             gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
                 remote_id: "placeholder-mac".into(),

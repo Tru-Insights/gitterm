@@ -46,9 +46,11 @@ pub enum Outcome {
     },
     Resume {
         id: park::Key,
+        workspace: Option<crate::WorkspaceId>,
     },
     Done {
         id: park::Key,
+        workspace: Option<crate::WorkspaceId>,
     },
     /// Ready list: `Open` (live work) or `Resume` (parked work) of a group.
     ReadyGo(ReadyHome),
@@ -70,8 +72,8 @@ impl Outcome {
                 },
                 info: park::Info::new(note, stamp),
             }),
-            Self::Resume { id } => Some(park::Intent::Resume(id.clone())),
-            Self::Done { id } => Some(park::Intent::Done(id.clone())),
+            Self::Resume { id, .. } => Some(park::Intent::Resume(id.clone())),
+            Self::Done { id, .. } => Some(park::Intent::Done(id.clone())),
             Self::ReadyGo(_) | Self::Cancel => None,
         }
     }
@@ -81,7 +83,7 @@ impl Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadyHome {
     Open(crate::data::WorkspaceId),
-    Parked(park::Key),
+    Parked(crate::WorkspaceId),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyNext {
@@ -350,6 +352,7 @@ fn stops_line(terminals: usize, chats: usize) -> String {
 #[derive(Clone, Debug)]
 pub struct ParkedRow {
     pub id: park::Key,
+    pub workspace: Option<crate::WorkspaceId>,
     pub chats: usize,
     pub info: Option<park::Info>,
     pub running: bool,
@@ -361,11 +364,13 @@ impl ParkedRow {
     pub fn resume(&self) -> Outcome {
         Outcome::Resume {
             id: self.id.clone(),
+            workspace: self.workspace,
         }
     }
     pub fn done(&self) -> Outcome {
         Outcome::Done {
             id: self.id.clone(),
+            workspace: self.workspace,
         }
     }
     pub fn owned_label(&self) -> String {

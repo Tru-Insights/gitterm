@@ -190,10 +190,10 @@ pub(super) struct ResolvedRepo {
 impl RepoSnapshot {
     pub(super) fn catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
         let workspaces: Vec<_> = catalog
-            .workspaces
-            .iter()
-            .map(|w| {
+            .open()
+            .map(|(id, w)| {
                 (
+                    id.token(),
                     &w.dir,
                     &w.home,
                     &w.repos,
@@ -233,8 +233,7 @@ impl RepoSnapshot {
             repos.entry(key.clone()).or_insert(repo);
             result.env.entry(key).or_insert_with(|| repo.env.clone());
         }
-        for (index, saved) in catalog.workspaces.iter().enumerate() {
-            let workspace = WorkspaceId(index as u64 + 1);
+        for (workspace, saved) in catalog.open() {
             if saved.is_legacy_remote() {
                 continue;
             }
@@ -303,7 +302,7 @@ mod repo_tests {
         })).unwrap();
         let catalog = workspace_config::IcedCatalog::from_document(root.path(), file);
         let snapshot = RepoSnapshot::resolve(&catalog);
-        for (i, saved) in catalog.workspaces.iter().enumerate() {
+        for (workspace, saved) in catalog.open() {
             let home = saved.own_home_repo();
             let dirs = if saved.repos.is_empty() {
                 vec![saved.home_dir().to_owned()]
@@ -325,14 +324,14 @@ mod repo_tests {
                 .collect();
             let new: Vec<_> = snapshot
                 .workspaces
-                .get(&WorkspaceId(i as u64 + 1))
+                .get(&workspace)
                 .into_iter()
                 .flatten()
                 .map(|r| (r.key.clone(), r.command.clone()))
                 .collect();
             assert_eq!(new, old);
         }
-        let key = &snapshot.workspaces[&WorkspaceId(1)][0].key;
+        let key = &snapshot.workspaces[&WorkspaceId::fixture(1)][0].key;
         assert_eq!(key, &RepoKey::local(&alias));
         assert_eq!(snapshot.env.get(key), catalog.repos.first().map(|r| &r.env));
         let facts = |running| {
@@ -362,12 +361,12 @@ mod repo_tests {
             std::fs::remove_file(&alias).unwrap();
             std::os::unix::fs::symlink(&other, &alias).unwrap();
             assert_eq!(
-                snapshot.workspaces[&WorkspaceId(1)][0].key,
+                snapshot.workspaces[&WorkspaceId::fixture(1)][0].key,
                 RepoKey::local(&repo)
             );
             let refreshed = RepoSnapshot::resolve(&catalog);
             assert_eq!(
-                refreshed.workspaces[&WorkspaceId(1)][0].key,
+                refreshed.workspaces[&WorkspaceId::fixture(1)][0].key,
                 RepoKey::local(&other)
             );
         }

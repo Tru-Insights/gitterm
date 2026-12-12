@@ -124,7 +124,7 @@ fn restored_session_all_folders_clears_panel_and_parent_stays_within_repo(cx: &m
     .unwrap();
     let catalog = crate::workspace_config::IcedCatalog::from_document(&config, document);
     let model = WorkspaceStatus::from_iced(&catalog);
-    let workspace = crate::data::WorkspaceId(1);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     let mut store = WorkspaceStore::new(&config);
     store.iced = Some(catalog);
     let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
@@ -440,7 +440,7 @@ fn selecting_work_root_retains_directory_after_workspace_refresh(cx: &mut TestAp
     wait_for(&view, "repo.txt", cx);
     owner.update(cx, |owner, cx| {
         owner.dispatch(
-            Intent::Activate(crate::data::WorkspaceId(1)),
+            Intent::Activate(crate::data::WorkspaceId::fixture(1)),
             Instant::now(),
             cx,
         )
@@ -448,7 +448,7 @@ fn selecting_work_root_retains_directory_after_workspace_refresh(cx: &mut TestAp
     wait_for(&view, "repo.txt", cx);
     owner.read_with(cx, |owner, _| {
         assert_eq!(
-            owner.files[&crate::data::WorkspaceId(1)].root,
+            owner.files[&crate::data::WorkspaceId::fixture(1)].root,
             repo.path().join("child")
         )
     });
@@ -497,7 +497,7 @@ fn sample_folders_also_navigate_without_an_inline_tree(cx: &mut TestAppContext) 
     cx.update(gpui_component::init);
     let (view, cx) = cx.add_window_view(|_, cx| {
         FilesView::new(
-            crate::data::WorkspaceId(1),
+            crate::data::WorkspaceId::fixture(1),
             Rc::new(crate::data::SampleData),
             cx,
         )
@@ -524,19 +524,22 @@ fn mounted_files_pane_keeps_iced_insets_in_roots_and_directory(cx: &mut TestAppC
     let repo = root.path().join("repo");
     fs::create_dir_all(repo.join("folder")).unwrap();
     fs::write(repo.join("file.txt"), "file").unwrap();
-    let mut model = WorkspaceStatus::default();
-    let workspace = model.add(root.path().to_owned(), Instant::now());
     let mut store = WorkspaceStore::new(config.path());
-    store.iced = Some(crate::workspace_config::IcedCatalog {
-        workspaces: vec![
-            serde_json::from_value(serde_json::json!({
-                "name": "Fixture", "abbrev": "F", "color": "blue",
-                "dir": root.path(), "chats": ["owned"], "repos": [repo], "tabs": []
-            }))
-            .unwrap(),
-        ],
-        ..Default::default()
-    });
+    store.iced = Some(crate::workspace_config::IcedCatalog::from_document(
+        config.path(),
+        gitterm_core::workspace_config::WorkspacesFile {
+            workspaces: vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "Fixture", "abbrev": "F", "color": "blue",
+                    "dir": root.path(), "chats": ["owned"], "repos": [repo], "tabs": []
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        },
+    ));
+    let model = WorkspaceStatus::from_iced(store.iced.as_ref().unwrap());
+    let workspace = model.active().unwrap();
     let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
     owner.update(cx, |owner, cx| {
         owner.dispatch(Intent::Activate(workspace), Instant::now(), cx)
@@ -557,7 +560,7 @@ fn mounted_files_pane_keeps_iced_insets_in_roots_and_directory(cx: &mut TestAppC
         cx.debug_bounds("files-root-icon-0").unwrap().origin.x,
         px(16.)
     );
-    click(cx, "files-root-0");
+    click(cx, "files-root-1");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         draw(cx);
@@ -671,7 +674,7 @@ fn files_hidden_entries_follow_saved_show_hidden_setting(cx: &mut TestAppContext
         });
         let view = cx.new(|cx| {
             FilesView::new(
-                crate::data::WorkspaceId(1),
+                crate::data::WorkspaceId::fixture(1),
                 Rc::new(LocalData(owner.clone())),
                 cx,
             )
@@ -696,9 +699,9 @@ fn tab_context_gap3_files_directory_and_selection_return_with_the_tab(cx: &mut T
     fs::create_dir(root.path().join("child")).unwrap();
     fs::write(root.path().join("child/file.txt"), "fixture").unwrap();
     let (view, owner, cx) = setup(cx, root.path(), config.path());
-    let first = crate::data::SessionId(41);
-    let second = crate::data::SessionId(42);
-    let workspace = crate::data::WorkspaceId(1);
+    let first = crate::data::SessionId::fixture(41);
+    let second = crate::data::SessionId::fixture(42);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     owner.update(cx, |owner, cx| {
         for id in [first, second] {
             owner.model.session_contexts.insert(
@@ -772,7 +775,7 @@ fn tab_context_gap3_directory_uses_v6_dir_in_live_and_never_writes_source_in_pre
     let before = fs::read(&path).unwrap();
     let catalog = crate::workspace_config::IcedCatalog::read(&source).unwrap();
     let model = WorkspaceStatus::from_iced(&catalog);
-    let workspace = crate::data::WorkspaceId(1);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     let mut store = WorkspaceStore::new(&root.path().join("preview"));
     store.iced = Some(catalog);
     let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
@@ -893,7 +896,7 @@ fn tab_context_gap5_chat_events_and_strip_toggle_wire_files_and_git(cx: &mut Tes
         )
         .unwrap();
         let sessions = shell.workspaces[0].sessions.clone();
-        shell.restore_live_workspace_sessions(crate::WorkspaceId(1), window, cx);
+        shell.restore_live_workspace_sessions(crate::WorkspaceId::fixture(1), window, cx);
         shell.select_session_id(sessions[0].id, window, cx);
         shell
     });
@@ -914,12 +917,12 @@ fn tab_context_gap5_chat_events_and_strip_toggle_wire_files_and_git(cx: &mut Tes
         for (session, chat) in sessions.iter().zip(&chats) {
             assert_eq!(
                 chat.read(cx).tab_context(),
-                Some((crate::WorkspaceId(1), session.id)),
+                Some((crate::WorkspaceId::fixture(1), session.id)),
             );
         }
         (shell.owner.clone(), sessions, chats)
     });
-    let workspace = crate::data::WorkspaceId(1);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     let emit = |index: usize, cx: &mut VisualTestContext| {
         chats[index].update(cx, |chat, cx| {
             for event in [
@@ -1053,7 +1056,7 @@ fn tab_context_gap5_chat_events_and_strip_toggle_wire_files_and_git(cx: &mut Tes
 fn remote_parity_live_files_view_navigation_preserves_terminal_context(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, owner, _fake) = crate::remote_client::source::tests::fixture(cx, true);
-    let workspace = crate::data::WorkspaceId(1);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     let before = owner.read_with(cx, |owner, _| {
         owner
             .model
@@ -1109,8 +1112,8 @@ fn tru274_row41_cd_subfolder_survives_repo_toplevel_discovery(cx: &mut TestAppCo
     fs::create_dir(&cwd).unwrap();
     fs::write(cwd.join("visible.txt"), "fixture").unwrap();
     let (view, owner, cx) = setup(cx, root.path(), config.path());
-    let session = crate::data::SessionId(41);
-    let workspace = crate::data::WorkspaceId(1);
+    let session = crate::data::SessionId::fixture(41);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     owner.update(cx, |o, cx| {
         o.model.session_contexts.insert(
             session,

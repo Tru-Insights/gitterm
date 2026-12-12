@@ -905,22 +905,40 @@ struct Chats {
 impl Chats {
     fn new(fixture: &Fixture, cx: &mut TestAppContext) -> Self {
         cx.update(gpui_component::init);
+        let mut store = crate::workspace_config::WorkspaceStore::new(&fixture.iced);
+        store.iced = Some(crate::workspace_config::IcedCatalog::from_document(
+            &fixture.iced,
+            Default::default(),
+        ));
         let owner = cx.new(|cx| {
             crate::WorkspaceOwner::new(
                 crate::workspace_status::WorkspaceStatus::default(),
-                None,
+                Some(store),
                 cx,
             )
         });
         cx.update(|cx| {
             cx.set_global(crate::work_sidebar::IcedWorkSource {
                 config: fixture.iced.clone(),
-                workspaces: vec![],
-                repos: vec![],
+                workspaces: vec![].into(),
+                repos: vec![].into(),
                 owner: owner.downgrade(),
             })
         });
         Self { owner }
+    }
+    fn set_workspaces(
+        &self,
+        workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
+                .workspaces = workspaces.clone().into();
+            self.owner.update(cx, |owner, _| {
+                owner.set_iced_workspaces_for_test(workspaces, 0)
+            });
+        });
     }
     /// Opens a chat pane whose provider conversation is `conversation`;
     /// returns its task MCP caller id.
@@ -2241,10 +2259,7 @@ impl Runs {
             "dir": git.root, "repos": [git.repo], "tabs": []
         }))
         .unwrap();
-        cx.update(|cx| {
-            cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
-                .workspaces = vec![workspace]
-        });
+        chats.set_workspaces(vec![workspace], cx);
         let caller = chats.open_in(&fixture, Some("root-chat"), &git.repo, cx);
         seed(&Runs0 {
             fixture: &fixture,
@@ -3294,7 +3309,7 @@ mod live_writes {
             });
             let target = view.read(cx).target();
             owner.read(cx).claude_mcp_servers(&target.session_uid);
-            let id = crate::data::SessionId(target.tab_id as u64);
+            let id = crate::data::SessionId::fixture(target.tab_id as u64);
             let pane_id = crate::session_pane_id(id);
             let workspace = shell.active(cx).workspace.id;
             let pane = cx.new(|cx| {

@@ -421,7 +421,7 @@ impl crate::Shell {
             .and_then(|workspace| {
                 self.work_state
                     .borrow()
-                    .pane(workspace.0)
+                    .pane(workspace.token())
                     .map(|p| p.summary.issue_keys.clone())
             })
             .unwrap_or_default();

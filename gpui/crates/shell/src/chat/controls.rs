@@ -717,7 +717,9 @@ mod tests {
         });
         cx.run_until_parked();
         owner.read_with(cx, |owner, _| {
-            let saved = owner.iced_workspace(crate::data::WorkspaceId(1)).unwrap();
+            let saved = owner
+                .iced_workspace(crate::data::WorkspaceId::fixture(1))
+                .unwrap();
             let tab = saved
                 .tabs
                 .iter()
@@ -746,8 +748,8 @@ mod tests {
         let close = owner
             .read_with(cx, |owner, cx| {
                 owner.close_live_tab(
-                    crate::data::WorkspaceId(1),
-                    crate::data::SessionId(0),
+                    crate::data::WorkspaceId::fixture(1),
+                    crate::data::SessionId::fixture(0),
                     &target,
                     None,
                     cx,

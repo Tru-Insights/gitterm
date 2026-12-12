@@ -2,6 +2,360 @@
 use super::*;
 use gpui::{TestAppContext, VisualTestContext};
 
+/// Real creation/publication and Work Add repo completion; only the mounted
+/// conversation is synthetic. No native app, provider, PTY or remote is started.
+#[gpui::test]
+fn tru150_add_repo_keeps_new_local_workspace_identity(cx: &mut TestAppContext) {
+    const CHILD: &str = "GITTERM_TRU150_ADD_REPO_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "h2_tests::tru150_add_repo_keeps_new_local_workspace_identity",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GITTERM_V6_CONFIG_DIR", root.path().join("v6"))
+            .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture_with(cx, false, |file| {
+        *file = serde_json::json!({"active_workspace":0,"workspaces":[
+            {"name":"Existing local","abbrev":"L","dir":"/fixture/local","color":"blue","tabs":[]},
+            {"name":"Example host:project","abbrev":"R","dir":"/fixture/remote","color":"green","tabs":[],
+             "location":{"kind":"remote_agent","remote_id":"example","workspace_id":"/fixture/remote","root":"/fixture/remote"}},
+            {"name":"Parked work","abbrev":"P","dir":"/fixture/parked","color":"pink","active":false,"tabs":[]}
+        ]});
+    });
+    let source = root.path().join("iced");
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    // Tear down entities and the desktop writer before deleting their fixture.
+    let _cleanup = cleanup;
+    shell.update_in(cx, |s, window, cx| {
+        // The sheet supplies dirs::home_dir(); pass a fixture home to the same
+        // creation action so this test cannot create a real ~/Work directory.
+        s.change_live_workspace(
+            workspace_config::LiveWorkspaceAction::Create {
+                name: "New local work".into(),
+                start: Default::default(),
+                home: root.path().join("home"),
+            },
+            sessions::WorkspaceCompletion::Open { created: true },
+            window,
+            cx,
+        );
+    });
+    let wait = |cx: &mut VisualTestContext, added: bool| {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if shell.read_with(cx, |s, cx| {
+                let owner = s.owner.read(cx);
+                !owner.workspace_save_pending
+                    && (!added
+                        || owner
+                            .iced_catalog()
+                            .unwrap()
+                            .workspaces()
+                            .iter()
+                            .any(|w| w.name == "New local work" && !w.repos_added.is_empty()))
+            }) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("fixture workspace save did not finish");
+    };
+    wait(cx, false);
+    let (workspace, session, pane, chat, home, repositories) =
+        shell.update_in(cx, |s, window, cx| {
+            // The fixture deliberately refuses the creation action's provider
+            // launch; replace only that conversation with read-only history.
+            assert_eq!(
+                s.owner.read(cx).error.as_deref(),
+                Some("Resume chat: Conversation resume not available in preview")
+            );
+            s.owner.update(cx, |owner, _| owner.error = None);
+            let state = s.active(cx);
+            let workspace = state.workspace.id;
+            assert_eq!(state.workspace.name, "New local work");
+            let home =
+                std::path::PathBuf::from(&s.owner.read(cx).iced_workspace(workspace).unwrap().dir);
+            let session = state.active_session.unwrap();
+            let pane = state.panes[&session_pane_id(session)].clone();
+            let repositories = state.workspace.repositories.clone();
+            let saved = chat::SavedChat {
+                uid: "fixture-chat".into(),
+                cwd: home.clone(),
+                provider: s.owner.read(cx).preview().unwrap().provider(),
+                session_id: Some("fixture-conversation".into()),
+                records: vec![gitterm_gpui_chat::events::Record {
+                    at_ms: None,
+                    entry: gitterm_gpui_chat::events::Entry::UserPrompt(
+                        "Local conversation".into(),
+                    ),
+                }],
+            };
+            let shutdown = s.owner.read(cx).chat_shutdown.clone();
+            let chat = cx.new(|cx| chat::ChatPane::history(shutdown, saved, window, cx));
+            pane.update(cx, |p, _| {
+                p.content = pane::PaneContent::PreviewChat(chat.clone())
+            });
+            // Keep the picker listing within the fixture, too.
+            s.remote
+                .homes
+                .borrow_mut()
+                .insert(None, home.to_string_lossy().into_owned());
+            (workspace, session, pane, chat, home, repositories)
+        });
+    let repo = root.path().join("added-repo");
+    git2::Repository::init(&repo).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.repo_outcome(&work_sidebar::WorkSidebarOutcome::AddRepo, window, cx);
+        let picker = s.remote.picker.as_ref().unwrap().0.clone();
+        picker.update(cx, |_, cx| {
+            cx.emit(folder_picker::FolderPickerOutcome::Confirm {
+                purpose: workspace_sheet::FolderPickerPurpose::AddRepo(workspace.token()),
+                remote_id: None,
+                dir: repo.to_string_lossy().into_owned(),
+            });
+        });
+    });
+    wait(cx, true);
+    draw(cx);
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap()).unwrap();
+    assert_eq!(file.workspaces[2].name, "New local work");
+    assert_eq!(file.workspaces[2].repos_added, [repo.to_string_lossy()]);
+    assert_eq!(
+        file.workspaces[2].tabs.len(),
+        1,
+        "Add repo must not open a tab"
+    );
+    let labels = shell.read_with(cx, |s, cx| {
+        let state = s.active(cx);
+        assert!(
+            s.owner.read(cx).error.is_none(),
+            "{:?}",
+            s.owner.read(cx).error
+        );
+        assert_eq!(s.active_workspace(cx), Some(workspace));
+        assert_eq!(state.active_session, Some(session));
+        assert_eq!(state.panes[&session_pane_id(session)], pane);
+        assert_eq!(state.workspace.repositories, repositories);
+        assert!(chat.read(cx).matches_chat("fixture-conversation"));
+        assert_eq!(chat.read(cx).cwd(), home);
+        // Content above stayed mounted. The title, header and Work lookup must
+        // still identify that same local workspace after the real repo save.
+        let saved = s.owner.read(cx).iced_workspace(workspace).unwrap();
+        assert!(s.active_window_title(cx).contains("New local work"));
+        let sidebar = s.work_sidebars[&workspace].read(cx);
+        assert_eq!(
+            sidebar.workspace_label_and_locality(),
+            ("New local work", true)
+        );
+        (saved.name.clone(), s.strip_input(cx).workspace_name)
+    });
+    // Exercise the actual desktop writer too. Installing policy starts no
+    // services; the history pane stays read-only, and no task host is installed.
+    cx.update(|_, cx| {
+        chat::policy::install_live(
+            gitterm_core::preview::service::ServiceContext::production(&source, "label-test")
+                .unwrap(),
+            cx,
+        )
+        .unwrap();
+    });
+    shell.update_in(cx, |s, _, cx| {
+        s.persist_live_selection(workspace, None, cx);
+        s.persist_remote_tabs(workspace, cx);
+    });
+    wait(cx, true);
+    desktop.drain().wait().unwrap();
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap()).unwrap();
+    let remote_tabs = file.workspaces[1].tabs.len();
+    let remote_chat = file.workspaces[1]
+        .tabs
+        .first()
+        .and_then(|tab| tab.chat_session_id.as_deref());
+    assert_eq!(
+        (
+            labels.0.as_str(),
+            labels.1.as_str(),
+            remote_tabs,
+            remote_chat,
+            file.active_workspace
+        ),
+        ("New local work", "New local work", 0, None, 2),
+        "Add repo changed catalog/chrome identity while the original chat and repos stayed mounted; a later tab save must not write that chat under the remote identity"
+    );
+
+    // Permute both file rows and a remote inventory while panes are still live.
+    let (remote, local_token, remote_token) = shell.read_with(cx, |s, cx| {
+        let catalog = s.owner.read(cx).iced_catalog().unwrap();
+        let remote = catalog
+            .open()
+            .find(|(_, row)| row.name == "Example host:project")
+            .unwrap()
+            .0;
+        (remote, workspace.token(), remote.token())
+    });
+    let (order, file) = desktop
+        .try_edit_workspaces(|file| {
+            let mut remote = file.workspaces.remove(1);
+            remote.tabs.push(chat::resume::tab(
+                Path::new("/fixture/remote"),
+                "remote-caller".into(),
+                None,
+            ));
+            remote.active_tab = Some(0);
+            file.workspaces.insert(0, remote);
+            let inserted = serde_json::from_value(serde_json::json!({
+                "name":"Inserted","abbrev":"I","color":"green","dir":"/fixture/inserted","tabs":[]
+            }))
+            .unwrap();
+            file.workspaces.insert(2, inserted);
+            Ok(())
+        })
+        .wait_ordered()
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.repo_document_saved(&source, (order, file), cx);
+        s.mount_remote_folder_browser(remote, window, cx).unwrap();
+        let state = s.workspace(remote);
+        let id = state.active_session.unwrap();
+        state.panes[&session_pane_id(id)].update(cx, |pane, _| {
+            let mut target = sessions::fresh_target();
+            target.session_uid = "remote-caller".into();
+            target.task_id = Some("fixture-task".into());
+            target.task_session_id = Some("fixture-task-session".into());
+            pane.session = Some(target);
+        });
+    });
+    draw(cx);
+    shell.read_with(cx, |s, cx| {
+        let owner = s.owner.read(cx);
+        assert_eq!(owner.resolve_workspace_token(local_token), Some(workspace));
+        assert_eq!(owner.resolve_workspace_token(remote_token), Some(remote));
+        assert_eq!(
+            s.workspace(workspace).panes[&session_pane_id(session)],
+            pane
+        );
+        assert_eq!(s.active_workspace(cx), Some(workspace));
+        assert_eq!(s.strip_input(cx).workspace_name, "New local work");
+        assert!(s.active_window_title(cx).contains("New local work"));
+        assert_eq!(
+            s.work_sidebars[&workspace]
+                .read(cx)
+                .workspace_label_and_locality(),
+            ("New local work", true)
+        );
+        let roster = s.task_panes(cx);
+        let task = roster
+            .iter()
+            .find(|row| row.task_id == "fixture-task")
+            .unwrap();
+        assert_eq!(task.session.workspace, "Example host:project");
+        let catalog = owner.iced_catalog().unwrap();
+        let listing = phone_host::NativeHost::listing_for_catalog(
+            catalog,
+            &catalog.visible_order(Some(workspace)),
+        );
+        assert!(listing.contains(&serde_json::json!({"name":"New local work", "id":local_token})));
+        assert!(
+            listing
+                .contains(&serde_json::json!({"name":"Example host:project", "id":remote_token}))
+        );
+    });
+    shell.update_in(cx, |s, _, cx| {
+        s.save_live_session_edit(
+            workspace,
+            gitterm_core::workspace_config::DesktopSessionEdit::OpenTabs(vec![chat::resume::tab(
+                &home,
+                "new-local-caller".into(),
+                None,
+            )]),
+            None,
+            cx,
+        );
+    });
+    wait(cx, true);
+    shell.update_in(cx, |s, _, cx| {
+        s.persist_remote_tabs(remote, cx);
+    });
+    wait(cx, true);
+    shell.update_in(cx, |s, _, cx| {
+        s.persist_live_selection(workspace, Some(session), cx)
+    });
+    desktop.drain().wait().unwrap();
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap()).unwrap();
+    let remote_row = file
+        .workspaces
+        .iter()
+        .find(|row| row.name == "Example host:project")
+        .unwrap();
+    assert_eq!(remote_row.tabs.len(), 1);
+    assert_eq!(
+        remote_row.tabs[0].session_uid.as_deref(),
+        Some("remote-caller")
+    );
+    assert_eq!(remote_row.tabs[0].task_id.as_deref(), Some("fixture-task"));
+    let selected = file
+        .workspaces
+        .iter()
+        .filter(|row| row.active)
+        .nth(file.active_workspace)
+        .unwrap();
+    assert_eq!(selected.name, "New local work");
+    assert_eq!(selected.active_tab, Some(0));
+    assert!(
+        selected
+            .tabs
+            .iter()
+            .any(|tab| tab.session_uid.as_deref() == Some("new-local-caller"))
+    );
+
+    shell.update_in(cx, |s, window, cx| {
+        s.repo_outcome(
+            &work_sidebar::WorkSidebarOutcome::Rename {
+                workspace: local_token,
+                name: "Renamed local work".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    wait(cx, false);
+    draw(cx);
+    shell.read_with(cx, |s, cx| {
+        let owner = s.owner.read(cx);
+        assert_eq!(owner.resolve_workspace_token(local_token), Some(workspace));
+        assert_eq!(
+            owner.iced_workspace(workspace).unwrap().name,
+            "Renamed local work"
+        );
+        assert_eq!(
+            s.workspace(workspace).panes[&session_pane_id(session)],
+            pane
+        );
+        assert_eq!(s.strip_input(cx).workspace_name, "Renamed local work");
+    });
+}
+
 pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -154,7 +508,7 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
         let input = s.bar_input(cx);
         assert_eq!(
             input.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
-            [WorkspaceId(1), WorkspaceId(2)]
+            [WorkspaceId::fixture(1), WorkspaceId::fixture(2)]
         );
         assert_eq!(
             gitterm_core::workspace::visible_order(&input.layout()),
@@ -167,7 +521,7 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
                 .iter()
                 .map(|d| d.workspace)
                 .collect::<Vec<_>>(),
-            [WorkspaceId(2), WorkspaceId(1)]
+            [WorkspaceId::fixture(2), WorkspaceId::fixture(1)]
         );
         assert_eq!(s.strip_input(cx).workspace_name, "Folder");
     });
@@ -189,7 +543,7 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
     cx.read(|cx| {
         let s = shell.read(cx);
         let input = s.strip_input(cx);
-        assert_eq!(input.workspace, Some(WorkspaceId(2)));
+        assert_eq!(input.workspace, Some(WorkspaceId::fixture(2)));
         assert_eq!(input.sessions.iter().map(|t| t.display_title.as_str()).collect::<Vec<_>>(), ["work", "work", "work"]);
         assert!(input.sessions[1..].iter().all(|session| session.chat_title.is_none()));
         assert_eq!(input.active, Some(input.sessions[1].id));
@@ -205,7 +559,8 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
         assert!(s.owner.read(cx).chats.is_empty());
     });
     let missing_id = cx.read(|cx| shell.read(cx).active(cx).sessions[2].id);
-    let missing_selector = Box::leak(format!("pstrip-session-{}", missing_id.0).into_boxed_str());
+    let missing_selector =
+        Box::leak(format!("pstrip-session-{}", missing_id.token()).into_boxed_str());
     click(cx, missing_selector);
     cx.read(|cx| {
         let s = shell.read(cx);
@@ -218,7 +573,7 @@ fn chrome_uses_catalog_order_and_workspace_selection_opens_its_active_history(
     draw(cx);
     cx.read(|cx| {
         let s = shell.read(cx);
-        assert_eq!(s.active_workspace(cx), Some(WorkspaceId(2)));
+        assert_eq!(s.active_workspace(cx), Some(WorkspaceId::fixture(2)));
         assert_eq!(s.active(cx).sessions.len(), 3);
     });
     assert_eq!(
@@ -268,7 +623,7 @@ fn strip_titles_resolve_inactive_facts_tabs_and_preserve_saved_titles(cx: &mut T
     cx.read(|cx| {
         let shell = shell.read(cx);
         // Neither chat has been selected or imported into a history view.
-        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(1)));
+        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(1)));
         let state = &shell.workspaces[1];
         assert_eq!(state.sessions[1].title, "Previously saved title");
         // Iced chat_tab_title (src/main.rs:10474–10478) uses
@@ -312,7 +667,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
     click(cx, "workspace-sheet-existing-1");
     cx.read(|cx| {
         let s = shell.read(cx);
-        assert_eq!(s.active_workspace(cx), Some(WorkspaceId(2)));
+        assert_eq!(s.active_workspace(cx), Some(WorkspaceId::fixture(2)));
         assert!(s.new_work_sheet.is_none());
         assert!(!s.content.read(cx).picker);
     });
@@ -423,7 +778,7 @@ fn review_consult_shell_shortcuts_reject_in_preview_and_keep_the_draft(cx: &mut 
     let before = ["workspaces.json", "settings.json", "tasks.json"]
         .map(|file| std::fs::read(source.join(file)).ok());
     shell.update_in(cx, |shell, window, cx| {
-        shell.select_workspace_id(WorkspaceId(2), window, cx)
+        shell.select_workspace_id(WorkspaceId::fixture(2), window, cx)
     });
     draw(cx);
     workspace_navigation::settle_slide(cx, 1);
@@ -555,7 +910,12 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
     click(cx, "pstrip-repos");
     assert!(cx.debug_bounds("pstrip-repos-list").is_some());
     click(cx, "pstrip-repo-1");
-    cx.read(|cx| assert_eq!(shell.read(cx).active_workspace(cx), Some(WorkspaceId(1))));
+    cx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).active_workspace(cx),
+            Some(WorkspaceId::fixture(1))
+        )
+    });
     for (name, bytes) in ["workspaces.json", "tasks.json", "pr-watch.json"]
         .into_iter()
         .zip(before)
@@ -611,4 +971,67 @@ fn tru274_item1_tab_titles_follow_iced_for_every_tab_kind(cx: &mut TestAppContex
             ["repo", "Indexed chat", "Terminal topic", "repo"]
         );
     });
+}
+
+#[gpui::test]
+fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let config = root.path().join("desktop");
+    std::fs::create_dir(&config).unwrap();
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_value(serde_json::json!({
+            "active_workspace":0, "workspaces":[
+                {"name":"Home","abbrev":"H","dir":"/fixture/home","color":"blue","tabs":[],
+                 "bottom_terminals":[{"dir":"/fixture/elsewhere","marker":"other"},
+                                     {"dir":"/fixture/home","marker":"first"},
+                                     {"dir":"/fixture/home","marker":"second"}]}
+            ]
+        }))
+        .unwrap();
+    let path = config.join("workspaces.json");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&config).unwrap();
+    let catalog = workspace_config::IcedCatalog::from_document(&config, file);
+    let workspace = catalog.active.unwrap();
+    let model = WorkspaceStatus::from_iced(&catalog);
+    let mut store = workspace_config::WorkspaceStore::new(root.path());
+    store.iced = Some(catalog);
+    let owner = cx.update(|cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+        cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx))
+    });
+    let mut layout = LayoutStore::new(root.path().join("layout.json"));
+    let first = SessionId::allocate();
+    let second = SessionId::allocate();
+    layout.bind_bottom_source(first, "/fixture/home".into());
+    layout.bind_bottom_source(second, "/fixture/home".into());
+    let close = |cx: &mut TestAppContext, session, bottom| {
+        let receipt = cx.read(|cx| {
+            owner
+                .read(cx)
+                .close_live_tab(workspace, session, &sessions::fresh_target(), bottom, cx)
+                .unwrap()
+                .unwrap()
+        });
+        workspace_config::LiveWorkspaceSaved::wait(receipt).unwrap()
+    };
+    let saved = close(cx, second, layout.bottom_source(second));
+    let markers: Vec<_> = saved
+        .workspace
+        .bottom_terminals
+        .iter()
+        .map(|terminal| &terminal.extra["marker"])
+        .collect();
+    assert_eq!(
+        markers,
+        [&serde_json::json!("other"), &serde_json::json!("first")]
+    );
+    let before = std::fs::read(&path).unwrap();
+    close(cx, second, layout.bottom_source(second));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "a missing bottom descriptor still permits close"
+    );
 }

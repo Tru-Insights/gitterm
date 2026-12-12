@@ -7,7 +7,7 @@ use gpui::App;
 #[derive(Default, Clone)]
 pub(crate) struct RosterFacts {
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
-    pub workspace_tasks: std::collections::HashMap<u64, std::collections::HashSet<String>>,
+    pub workspace_tasks: std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>>,
     pub workers: Vec<gitterm_core::tasks::Delegation>,
     pub tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
 }
@@ -54,46 +54,47 @@ impl RosterFacts {
 
     #[cfg(test)]
     pub(crate) fn read_from(source: &std::path::Path) -> anyhow::Result<Self> {
-        Self::read(source, &TaskSource::iced(source))
-    }
-    /// `source` is Iced's config root, for its tabs; tasks and workers come
-    /// from `tasks`.
-    pub(crate) fn read(source: &std::path::Path, tasks: &TaskSource) -> anyhow::Result<Self> {
-        let store = tasks.load()?;
         let catalog = crate::workspace_config::IcedCatalog::read(source)?;
-        // Resolve path aliases on the existing background read, never during
-        // rendering/navigation. Membership shares this roster snapshot's life.
+        Self::read(&catalog, &TaskSource::iced(source))
+    }
+    /// The owner supplies the bound rows. Only tasks are read from disk here.
+    pub(crate) fn read(
+        catalog: &crate::workspace_config::IcedCatalog,
+        tasks: &TaskSource,
+    ) -> anyhow::Result<Self> {
+        let store = tasks.load()?;
         let mut paths = CanonicalPathMemo::default();
-        let workspace_tasks = workspace_task_ids(&catalog.workspaces, store.tasks(), &mut paths);
         Ok(Self {
             tasks: store.tasks().to_vec(),
-            workspace_tasks,
+            workspace_tasks: workspace_task_ids(catalog.open(), store.tasks(), &mut paths),
             workers: store.delegations().iter().rev().cloned().collect(),
             tabs: catalog
-                .workspaces
-                .into_iter()
+                .open()
+                .map(|(_, workspace)| workspace)
                 .filter(|w| {
                     !w.is_legacy_remote()
-                        && !matches!(w.location,
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+                        && crate::workspace_config::workspace_remote_id(w).is_none()
                 })
-                .flat_map(|w| w.tabs)
+                .flat_map(|w| w.tabs.iter().cloned())
                 .collect(),
         })
     }
 }
 
-fn workspace_task_ids(
-    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+fn workspace_task_ids<'a>(
+    workspaces: impl Iterator<
+        Item = (
+            WorkspaceId,
+            &'a gitterm_core::workspace_config::WorkspaceConfig,
+        ),
+    >,
     tasks: &[gitterm_core::tasks::TaskRecord],
     paths: &mut CanonicalPathMemo,
-) -> std::collections::HashMap<u64, std::collections::HashSet<String>> {
+) -> std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>> {
     workspaces
-        .iter()
-        .enumerate()
-        .map(|(index, workspace)| {
+        .map(|(id, workspace)| {
             (
-                index as u64 + 1,
+                id,
                 tasks
                     .iter()
                     .filter(|task| task_in_workspace(task, workspace, paths))
@@ -173,9 +174,75 @@ impl TaskSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkspaceId(pub u64);
+pub struct WorkspaceId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SessionId(pub u64);
+pub struct SessionId(u64);
+
+fn next_handle(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    counter
+        .try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |id| id.checked_add(1),
+        )
+        .expect("runtime handle space exhausted")
+}
+
+impl WorkspaceId {
+    pub(crate) fn token(self) -> u64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn fixture(token: u64) -> Self {
+        Self(token)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkspaceIds {
+    // Fixture IDs are deterministic within each independent test catalog.
+    #[cfg(test)]
+    next: u64,
+}
+impl WorkspaceIds {
+    pub(crate) fn allocate(&mut self) -> WorkspaceId {
+        #[cfg(not(test))]
+        {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            WorkspaceId(next_handle(&NEXT))
+        }
+        #[cfg(test)]
+        {
+            self.next += 1;
+            WorkspaceId(self.next)
+        }
+    }
+}
+
+/// A protocol number can only recover an identity from an authoritative registry.
+pub(crate) fn resolve_workspace_token(
+    token: u64,
+    issued: impl IntoIterator<Item = WorkspaceId>,
+) -> Option<WorkspaceId> {
+    issued.into_iter().find(|id| id.token() == token)
+}
+
+impl SessionId {
+    pub(crate) fn allocate() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 48);
+        Self(next_handle(&NEXT))
+    }
+
+    pub(crate) fn token(self) -> u64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn fixture(token: u64) -> Self {
+        Self(token)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -276,12 +343,12 @@ impl ShellData for SampleData {
     fn sessions(&self, workspace: WorkspaceId, _cx: &App) -> Vec<Session> {
         vec![
             Session {
-                id: SessionId(workspace.0 * 10 + 1),
+                id: SessionId(workspace.token() * 10 + 1),
                 title: "Codex · Retry handling".into(),
                 kind: SessionKind::Chat,
             },
             Session {
-                id: SessionId(workspace.0 * 10 + 2),
+                id: SessionId(workspace.token() * 10 + 2),
                 title: "Shell".into(),
                 kind: SessionKind::Terminal,
             },
@@ -300,13 +367,13 @@ impl ShellData for SampleData {
             loading: false,
             error: None,
             is_git_repo: true,
-            branch: if workspace.0 == 3 {
+            branch: if workspace.token() == 3 {
                 "main"
             } else {
                 "fix/retry-handling"
             }
             .into(),
-            files: if workspace.0 == 3 {
+            files: if workspace.token() == 3 {
                 vec![]
             } else {
                 [
@@ -396,33 +463,36 @@ impl ShellData for LocalData {
             .collect()
     }
     fn sessions(&self, workspace: WorkspaceId, cx: &App) -> Vec<Session> {
-        if let Some(saved) = self.0.read(cx).iced_workspace(workspace) {
-            return self.0.read(cx).iced_sessions(saved);
+        if self.0.read(cx).iced_workspace(workspace).is_some() {
+            return self.0.read(cx).iced_sessions(workspace);
         }
-        let model = &self.0.read(cx).model;
-        let folder = &model
-            .workspaces
-            .iter()
-            .find(|candidate| candidate.id == workspace)
-            .expect("owned workspace")
-            .folder;
-        vec![Session {
-            id: SessionId(crate::layout::stable_path_hash(folder)),
-            title: "Shell".into(),
-            kind: SessionKind::Terminal,
-        }]
+        self.0
+            .read(cx)
+            .model
+            .local_sessions
+            .get(&workspace)
+            .map(|id| {
+                vec![Session {
+                    id: *id,
+                    title: "Shell".into(),
+                    kind: SessionKind::Terminal,
+                }]
+            })
+            .unwrap_or_default()
     }
     fn active_session(&self, workspace: WorkspaceId, cx: &App) -> Option<SessionId> {
         let owner = self.0.read(cx);
         let saved = owner.iced_workspace(workspace)?;
-        let sessions = owner.iced_sessions(saved);
-        let active = iced_active_tab(saved);
-        sessions.get(active).map(|s| s.id)
+        owner
+            .iced_catalog()?
+            .tab_ids(workspace)
+            .get(iced_active_tab(saved))
+            .copied()
     }
     fn imported_session(&self, workspace: WorkspaceId, id: SessionId, cx: &App) -> Option<String> {
         let owner = self.0.read(cx);
         let saved = owner.iced_workspace(workspace)?;
-        let sessions = owner.iced_sessions(saved);
+        let sessions = owner.iced_sessions(workspace);
         let index = sessions.iter().position(|s| s.id == id)?;
         let dir = saved
             .tabs
@@ -461,10 +531,8 @@ impl ShellData for LocalData {
         {
             return None;
         }
-        let index = owner.iced_sessions(saved).iter().position(|s| s.id == id)?;
-        saved
-            .tabs
-            .get(index)
+        owner
+            .iced_tab(workspace, id)
             .filter(|t| {
                 use gitterm_core::chat::types::AgentBackendConfig;
                 t.tab_kind.as_deref() == Some("agent")
@@ -489,50 +557,37 @@ impl ShellData for LocalData {
 pub(crate) fn iced_sessions(
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
 ) -> Vec<Session> {
-    iced_sessions_with_key(saved, &crate::workspace_config::iced_layout_key(saved))
+    let ids: Vec<_> = (0..saved.tabs.len().max(1))
+        .map(|_| SessionId::allocate())
+        .collect();
+    iced_sessions_with_ids(saved, &ids)
 }
-pub(crate) fn iced_sessions_with_key(
+
+pub(crate) fn iced_sessions_with_ids(
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
-    key: &str,
+    ids: &[SessionId],
 ) -> Vec<Session> {
     let mut sessions: Vec<_> = saved
         .tabs
         .iter()
-        .enumerate()
-        .map(|(index, tab)| {
-            let identity = tab
-                .session_uid
-                .as_ref()
-                .map(|uid| format!("{key}:tab:{uid}"))
-                .unwrap_or_else(|| format!("{key}:tab-index:{index}"));
-            Session {
-                id: SessionId(crate::layout::stable_path_hash(std::path::Path::new(
-                    &identity,
-                ))),
-                title: gitterm_core::checkout_name::repo_name(std::path::Path::new(
-                    tab.repo_dir.as_deref().unwrap_or(&tab.dir),
-                )),
-                kind: if tab.tab_kind.as_deref() == Some("agent") {
-                    SessionKind::Chat
-                } else {
-                    SessionKind::Terminal
-                },
-            }
+        .zip(ids)
+        .map(|(tab, &id)| Session {
+            id,
+            title: gitterm_core::checkout_name::repo_name(std::path::Path::new(
+                tab.repo_dir.as_deref().unwrap_or(&tab.dir),
+            )),
+            kind: if tab.tab_kind.as_deref() == Some("agent") {
+                SessionKind::Chat
+            } else {
+                SessionKind::Terminal
+            },
         })
         .collect();
-    // Owned root chats classify the work; only saved tabs are open sessions.
-    // Iced gives an empty local workspace its default root shell tab.
-    if sessions.is_empty()
-        && !saved.is_legacy_remote()
-        && !matches!(
-            saved.location,
-            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-        )
+    if saved.tabs.is_empty()
+        && let Some(&id) = ids.first()
     {
         sessions.push(Session {
-            id: SessionId(crate::layout::stable_path_hash(std::path::Path::new(
-                &format!("{key}:default"),
-            ))),
+            id,
             title: gitterm_core::checkout_name::repo_name(std::path::Path::new(&saved.dir)),
             kind: SessionKind::Terminal,
         });
@@ -689,7 +744,14 @@ mod canonical_path_tests {
             .collect();
 
         let mut memo = CanonicalPathMemo::default();
-        let _ = workspace_task_ids(&workspaces, &tasks, &mut memo);
+        let _ = workspace_task_ids(
+            workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (WorkspaceId::fixture(i as u64 + 1), row)),
+            &tasks,
+            &mut memo,
+        );
         let distinct_paths: std::collections::HashSet<_> =
             task_paths.iter().chain(&workspace_paths).cloned().collect();
         assert_eq!(memo.calls, memo.paths.len());
@@ -925,13 +987,10 @@ impl IcedWorkData {
             config.display(),
             home.is_some()
         );
-        let catalog = crate::workspace_config::IcedCatalog::read(config)?;
-        let key = crate::workspace_config::iced_layout_key(saved);
-        let saved = catalog
-            .workspaces
-            .iter()
-            .find(|w| crate::workspace_config::iced_layout_key(w) == key)
-            .ok_or_else(|| anyhow::anyhow!("Iced workspace {} is no longer open", saved.name))?;
+        let mut document = crate::workspace_config::read_iced_document(config)?;
+        document.normalize_repos();
+        let saved = crate::workspace_config::read_bound_row(&document, saved)
+            .map_err(anyhow::Error::msg)?;
         let local = !saved.is_legacy_remote()
             && !matches!(
                 saved.location,
@@ -952,10 +1011,9 @@ impl IcedWorkData {
                 .filter_map(|t| t.chat_session_id.clone())
                 .collect(),
             owned_chats: saved.chats.clone(),
-            chat_owners: catalog
+            chat_owners: document
                 .workspaces
                 .iter()
-                .chain(&catalog.closed)
                 .flat_map(|w| w.chats.iter().map(|chat| (chat.clone(), w.name.clone())))
                 .collect(),
             running_by_repo: HashMap::new(),
@@ -991,13 +1049,7 @@ impl IcedWorkData {
         let mut entries = if local {
             home.map(|home| {
                 if matches!(task_source, TaskSource::Live(_)) {
-                    let all: Vec<_> = catalog
-                        .workspaces
-                        .iter()
-                        .chain(&catalog.closed)
-                        .cloned()
-                        .collect();
-                    read_live_chat_index(config, &all, home)
+                    read_live_chat_index(config, &document.workspaces, home)
                 } else {
                     crate::workspace_config::read_iced_chat_index(config, home)
                 }
@@ -1019,7 +1071,15 @@ impl IcedWorkData {
         let links = if !indexed {
             vec![]
         } else {
-            iced_chat_links(&catalog.workspaces, &store)
+            iced_chat_links(
+                &document
+                    .workspaces
+                    .iter()
+                    .filter(|row| row.active)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                &store,
+            )
         };
         gitterm_core::chat_facts::resolve_tree(&mut entries, &links);
         let indexed_chats = entries.clone();
@@ -1119,7 +1179,7 @@ impl IcedWorkData {
         if local {
             for dir in &saved.repos {
                 let path = PathBuf::from(dir);
-                let run_command = catalog
+                let run_command = document
                     .repos
                     .iter()
                     .find(|r| r.dir == *dir && r.key().is_local())
@@ -1186,7 +1246,7 @@ impl IcedWorkData {
                 {
                     continue;
                 }
-                let run_command = catalog
+                let run_command = document
                     .repos
                     .iter()
                     .find(|repo| Path::new(&repo.dir) == dir && repo.key().is_local())
@@ -1656,7 +1716,7 @@ mod work_index_tests {
         };
         write_catalog(&repos);
         let catalog = crate::workspace_config::IcedCatalog::read(&config).unwrap();
-        let saved = &catalog.workspaces[0];
+        let saved = &catalog.workspaces()[0];
         let mut first =
             IcedWorkData::read_with_home(&config, None, 1, saved, Focus::Latest).unwrap();
         assert_eq!(first.facts.repos.len(), 4);
@@ -1788,7 +1848,7 @@ mod work_index_tests {
         )
         .unwrap();
         let catalog = crate::workspace_config::IcedCatalog::read(&config).unwrap();
-        let saved = &catalog.workspaces[0];
+        let saved = &catalog.workspaces()[0];
         let first =
             IcedWorkData::read_with_home(&config, Some(&home), 1, saved, Focus::Latest).unwrap();
         let mut state = State::default();
@@ -2044,7 +2104,7 @@ mod tab_context_tests {
                 for nested in [false, true] {
                     let mut model = crate::workspace_status::WorkspaceStatus::default();
                     let workspace = model.add("/repos/api".into(), Instant::now());
-                    let session = SessionId(41);
+                    let session = SessionId::fixture(41);
                     model.session_contexts.insert(
                         session,
                         SessionContext {
@@ -2178,7 +2238,7 @@ mod tab_context_tests {
         let linked = linked.canonicalize().unwrap();
         let mut model = crate::workspace_status::WorkspaceStatus::default();
         let workspace = model.add(repo.clone(), Instant::now());
-        let session = SessionId(41);
+        let session = SessionId::fixture(41);
         model.active_sessions.insert(workspace, session);
         model.session_contexts.insert(
             session,

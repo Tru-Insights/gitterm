@@ -220,7 +220,7 @@ fn chat_refuses_duplicate_legacy_workspace_identity_before_writing() {
         live.persist(&store)
             .unwrap_err()
             .to_string()
-            .contains("Several saved workspaces")
+            .contains("Workspace identity is ambiguous")
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }

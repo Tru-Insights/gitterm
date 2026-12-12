@@ -544,7 +544,7 @@ fn tru274_w2_row76_index_load_links_task_conversations(cx: &mut TestAppContext) 
     let (host, _) = start(&fixture, cx);
     cx.update(|cx| {
         cx.set_global(crate::task_host::GpuiTaskHost(host.clone()));
-        cx.global_mut::<crate::work_sidebar::IcedWorkSource>().workspaces[0].tabs = vec![req(json!({"dir":git.worktree,"chat_session_id":"placeholder-open","task_id":"linked","task_session_id":"open-task-session"}))];
+        std::sync::Arc::make_mut(&mut cx.global_mut::<crate::work_sidebar::IcedWorkSource>().workspaces)[0].tabs = vec![req(json!({"dir":git.worktree,"chat_session_id":"placeholder-open","task_id":"linked","task_session_id":"open-task-session"}))];
     });
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let dir = home.join(".claude/projects/placeholder");

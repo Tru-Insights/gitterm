@@ -911,7 +911,7 @@ impl crate::Shell {
                 Outcome::Unavailable(label) => shell.chrome_unavailable(label, cx),
                 Outcome::Rename(name) => shell.repo_outcome(
                     &crate::work_sidebar::WorkSidebarOutcome::Rename {
-                        workspace: id.0,
+                        workspace: id.token(),
                         name: name.clone(),
                     },
                     window,
@@ -984,12 +984,12 @@ impl crate::Shell {
                     .try_edit_workspaces(move |file| {
                         crate::local_agent::set_workspace_enabled(file, &target, enabled)
                     })
-                    .wait()
+                    .wait_ordered()
             } else {
                 store
                     .0
                     .edit_workspace_settings(target, edit.expect("sheet edit"))
-                    .wait()
+                    .wait_ordered()
             }
         });
         cx.spawn_in(window, async move |shell, cx| {

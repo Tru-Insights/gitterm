@@ -33,12 +33,12 @@ fn fixture<'a>(
         let workspace = s
             .owner
             .read(cx)
-            .iced_workspace(crate::WorkspaceId(1))
+            .iced_workspace(crate::WorkspaceId::fixture(1))
             .unwrap()
             .clone();
         let session = s.workspaces[0].sessions[1].id;
         s.mount_live_chat(
-            crate::WorkspaceId(1),
+            crate::WorkspaceId::fixture(1),
             workspace.tabs[1].clone(),
             Some(session),
             false,
@@ -75,7 +75,7 @@ fn assert_catalog(
 ) {
     shell.read_with(cx, |s, cx| {
         let catalog = s.owner.read(cx).iced_catalog().unwrap();
-        for saved in &catalog.workspaces {
+        for saved in catalog.workspaces() {
             let disk = file
                 .workspaces
                 .iter()
@@ -222,7 +222,7 @@ fn owner_tru274_remote_open_folder_duplicate_lookup_falls_back_to_first_match(
             .read(cx)
             .iced_catalog()
             .map(|catalog| {
-                let mut first = catalog.workspaces[0].clone();
+                let mut first = catalog.workspaces()[0].clone();
                 first.chats.clear();
                 for (index, tab) in first.tabs.iter_mut().enumerate() {
                     tab.session_uid = Some(format!("placeholder-local-first-{index}"));
@@ -262,17 +262,8 @@ fn owner_tru274_remote_open_folder_duplicate_lookup_falls_back_to_first_match(
         s.owner.update(cx, |owner, _cx| {
             owner.set_iced_workspaces_for_test(vec![first, second, remote], 2);
         });
-        let session = s.workspace(crate::WorkspaceId(1)).sessions[1].id;
-        // Keep this mounted pane as the remote active workspace in the synthetic catalog.
-        s.workspaces[0].workspace.id = crate::WorkspaceId(3);
-        s.workspaces[0].active_session = Some(session);
-        let pane_id = crate::session_pane_id(session);
-        s.workspaces[0].panes[&pane_id].update(cx, |pane, _| {
-            pane.session = Some(gitterm_core::session::Target {
-                session_uid: "placeholder-remote-session".into(),
-                ..crate::sessions::fresh_target()
-            });
-        });
+        let remote = s.owner.read(cx).model.active().expect("remote selection");
+        s.mount_workspace(remote, window, cx).unwrap();
         s.use_local_folder(
             crate::workspace_sheet::FolderPickerPurpose::OpenFolder,
             repo.path().to_owned(),
@@ -288,7 +279,7 @@ fn owner_tru274_remote_open_folder_duplicate_lookup_falls_back_to_first_match(
     shell.read_with(cx, |s, cx| {
         let catalog = s.owner.read(cx).iced_catalog().unwrap();
         assert_eq!(
-            serde_json::to_value(&catalog.workspaces).unwrap(),
+            serde_json::to_value(catalog.workspaces()).unwrap(),
             serde_json::to_value(&file.workspaces).unwrap()
         );
     });
@@ -313,7 +304,7 @@ fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
         s.owner
             .read(cx)
             .close_live_tab(
-                crate::WorkspaceId(1),
+                crate::WorkspaceId::fixture(1),
                 s.workspaces[0].sessions[0].id,
                 &target,
                 None,

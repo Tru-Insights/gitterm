@@ -58,23 +58,31 @@ pub struct WorkspaceStatus {
     pub usage_open: bool,
     // Samples use the same selection reducer without creating status owners.
     sample_roster: Vec<WorkspaceFact>,
-    next_id: u64,
+    ids: crate::data::WorkspaceIds,
+    handles: std::collections::HashMap<u64, WorkspaceId>,
     /// A completion from a context we left cannot re-root the current tab.
     context_roots: std::collections::HashMap<WorkspaceId, std::collections::HashSet<PathBuf>>,
     session_status: std::collections::HashMap<crate::data::SessionId, (GitStatusState, bool)>,
+    pub(crate) local_sessions: std::collections::HashMap<WorkspaceId, crate::SessionId>,
     pub(crate) active_sessions: std::collections::HashMap<WorkspaceId, crate::data::SessionId>,
     pub(crate) session_contexts:
         std::collections::HashMap<crate::data::SessionId, crate::data::SessionContext>,
 }
 impl WorkspaceStatus {
     pub fn sample(ids: impl Iterator<Item = WorkspaceId>) -> Self {
-        Self {
-            sample_roster: ids
-                .map(|id| WorkspaceFact {
-                    id: id.0,
+        let mut handles = std::collections::HashMap::new();
+        let sample_roster = ids
+            .map(|id| {
+                handles.insert(id.token(), id);
+                WorkspaceFact {
+                    id: id.token(),
                     parked: false,
-                })
-                .collect(),
+                }
+            })
+            .collect();
+        Self {
+            sample_roster,
+            handles,
             ..Self::default()
         }
     }
@@ -82,8 +90,9 @@ impl WorkspaceStatus {
         if let Some(workspace) = self.workspaces.iter().find(|w| w.folder == folder) {
             return workspace.id;
         }
-        self.next_id += 1;
-        let id = WorkspaceId(self.next_id);
+        let id = self.ids.allocate();
+        self.handles.insert(id.token(), id);
+        self.local_sessions.insert(id, crate::SessionId::allocate());
         let name = folder
             .file_name()
             .unwrap_or(folder.as_os_str())
@@ -103,59 +112,64 @@ impl WorkspaceStatus {
     pub(crate) fn from_iced(catalog: &crate::workspace_config::IcedCatalog) -> Self {
         let now = Instant::now();
         let mut model = Self::default();
-        for (index, saved) in catalog.workspaces.iter().enumerate() {
-            let folder = PathBuf::from(&saved.dir);
-            let workspace = WorkspaceId(index as u64 + 1);
-            let sessions = crate::data::iced_sessions_with_key(
-                saved,
-                &crate::workspace_config::iced_layout_key(saved),
-            );
-            for (session, tab) in sessions.iter().zip(&saved.tabs) {
-                model.session_contexts.insert(
-                    session.id,
-                    crate::data::SessionContext {
-                        cwd: tab.dir.clone().into(),
-                        terminal_dir: Some(tab.dir.clone().into()),
-                        repo: tab.repo_dir.as_ref().unwrap_or(&tab.dir).into(),
-                        task_root: None,
-                        task_context: tab.task_id.is_some(),
-                        panel_repo: None,
-                        follow: Default::default(),
-                        observed_events: 0,
-                        follow_listing: false,
-                        follow_pending: Vec::new(),
-                    },
-                );
-            }
-            let active = sessions.get(crate::data::iced_active_tab(saved));
-            if let Some(active) = active {
-                model.active_sessions.insert(workspace, active.id);
-            }
-            let root = active
-                .and_then(|session| model.session_contexts.get(&session.id))
-                .map(|tab| tab.panel_root())
-                .unwrap_or_else(|| folder.clone());
-            model.workspaces.push(LocalWorkspace {
-                id: WorkspaceId(index as u64 + 1),
-                name: saved.name.clone(),
-                root,
-                folder,
-                status: GitStatusState::new(saved.name.clone(), false, now),
-                checked: false,
-                remote: matches!(
-                    saved.location,
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-                ) || saved.is_legacy_remote(),
-            });
+        for (id, saved) in catalog.open() {
+            model.admit_saved(id, saved, catalog.tab_ids(id), now);
         }
-        model.next_id = model.workspaces.len() as u64;
-        if let Some(workspace) = model.workspaces.get(catalog.active) {
-            model.dispatch(Intent::Activate(workspace.id), now);
+        if let Some(id) = catalog.active {
+            model.dispatch(Intent::Activate(id), now);
         }
         model
     }
+    pub(crate) fn admit_saved(
+        &mut self,
+        id: WorkspaceId,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        sessions: &[crate::SessionId],
+        now: Instant,
+    ) {
+        let folder = PathBuf::from(&saved.dir);
+        for (&session, tab) in sessions.iter().zip(&saved.tabs) {
+            self.session_contexts.insert(
+                session,
+                crate::data::SessionContext {
+                    cwd: tab.dir.clone().into(),
+                    terminal_dir: Some(tab.dir.clone().into()),
+                    repo: tab.repo_dir.as_ref().unwrap_or(&tab.dir).into(),
+                    task_root: None,
+                    task_context: tab.task_id.is_some(),
+                    panel_repo: None,
+                    follow: Default::default(),
+                    observed_events: 0,
+                    follow_listing: false,
+                    follow_pending: Vec::new(),
+                },
+            );
+        }
+        let active = sessions.get(crate::data::iced_active_tab(saved)).copied();
+        if let Some(active) = active {
+            self.active_sessions.insert(id, active);
+        }
+        let root = active
+            .and_then(|session| self.session_contexts.get(&session))
+            .map(|tab| tab.panel_root())
+            .unwrap_or_else(|| folder.clone());
+        self.handles.insert(id.token(), id);
+        self.workspaces.push(LocalWorkspace {
+            id,
+            name: saved.name.clone(),
+            root,
+            folder,
+            status: GitStatusState::new(saved.name.clone(), false, now),
+            checked: false,
+            remote: saved.is_legacy_remote()
+                || crate::workspace_config::workspace_remote_id(saved).is_some(),
+        });
+    }
+    pub(crate) fn resolve_token(&self, token: u64) -> Option<WorkspaceId> {
+        crate::data::resolve_workspace_token(token, self.handles.get(&token).copied())
+    }
     pub fn active(&self) -> Option<WorkspaceId> {
-        self.selection.active().map(WorkspaceId)
+        self.resolve_token(self.selection.active()?)
     }
     pub fn folders(&self) -> Vec<PathBuf> {
         self.workspaces.iter().map(|w| w.folder.clone()).collect()
@@ -220,7 +234,7 @@ impl WorkspaceStatus {
                     self.workspaces
                         .iter()
                         .map(|w| WorkspaceFact {
-                            id: w.id.0,
+                            id: w.id.token(),
                             parked: false,
                         })
                         .collect()
@@ -231,7 +245,7 @@ impl WorkspaceStatus {
                     Intent::SelectIndex(index) => {
                         SelectionEvent::Select(facts.get(index).map(|w| w.id))
                     }
-                    Intent::Activate(id) => SelectionEvent::Activate(id.0),
+                    Intent::Activate(id) => SelectionEvent::Activate(id.token()),
                     _ => unreachable!(),
                 };
                 let commands = self.selection.reduce(event, &facts, self.usage_open, now);
@@ -243,10 +257,8 @@ impl WorkspaceStatus {
                 commands.into_iter().map(Command::Selection).collect()
             }
             Intent::Completed(snapshot) => {
-                let Some(workspace) = self
-                    .workspaces
-                    .iter_mut()
-                    .find(|w| w.id.0 as usize == snapshot.tab_id)
+                let target = self.resolve_token(snapshot.tab_id as u64);
+                let Some(workspace) = self.workspaces.iter_mut().find(|w| Some(w.id) == target)
                 else {
                     return vec![];
                 };
@@ -398,7 +410,7 @@ impl WorkspaceStatus {
             .reduce(event, now)
             .into_iter()
             .map(|command| Command::Status {
-                owner: workspace.id.0 as usize,
+                owner: workspace.id.token() as usize,
                 command,
             })
             .collect()
@@ -427,7 +439,7 @@ mod tab_context_tests {
         );
         model.dispatch(
             Intent::Completed(GitStatusSnapshot {
-                tab_id: workspace.0 as usize,
+                tab_id: workspace.token() as usize,
                 repo_path: "/tmp/fixture-main".into(),
                 repo_name: "main".into(),
                 branch_name: "main".into(),
@@ -459,8 +471,8 @@ mod tab_context_tests {
         let now = Instant::now();
         let mut model = WorkspaceStatus::default();
         let workspace = model.add("/tmp/fixture-main".into(), now);
-        let first = crate::data::SessionId(41);
-        let second = crate::data::SessionId(42);
+        let first = crate::data::SessionId::fixture(41);
+        let second = crate::data::SessionId::fixture(42);
         let first_root = PathBuf::from("/tmp/fixture-main");
         let second_root = PathBuf::from("/tmp/fixture-task");
         model.dispatch(

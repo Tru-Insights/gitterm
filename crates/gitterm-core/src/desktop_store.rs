@@ -37,9 +37,15 @@ pub struct Snapshot {
 }
 
 /// A queued command's acknowledgement. Dropping it does not cancel the command.
-pub struct Receipt<T>(mpsc::Receiver<Result<T, String>>);
+pub struct Receipt<T>(mpsc::Receiver<Result<(u64, T), String>>);
 impl<T> Receipt<T> {
     pub fn wait(self) -> Result<T, String> {
+        self.wait_ordered().map(|(_, value)| value)
+    }
+
+    /// The serialized owner's completion order, for clients that publish
+    /// acknowledged snapshots from several independent async waiters.
+    pub fn wait_ordered(self) -> Result<(u64, T), String> {
         self.0
             .recv()
             .map_err(|_| "desktop persistence owner stopped before acknowledgement".to_string())?
@@ -127,7 +133,14 @@ impl DesktopStore {
             .0
             .sender
             .send(Command::Run(Box::new(move |state, root| {
-                let result = operation(state, root);
+                static NEXT_ACK: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let result = operation(state, root).map(|value| {
+                    (
+                        NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        value,
+                    )
+                });
                 let _ = sender.send(result);
             })));
         Receipt(receiver)

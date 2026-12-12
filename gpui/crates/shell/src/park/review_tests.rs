@@ -169,8 +169,7 @@ fn review_f2_owner_confirmation_refuses_ambiguous_workspace_without_writing(
     cx.update(|cx| {
         owner.update(cx, |owner, cx| {
             owner.confirm_live_tab(
-                "Synthetic",
-                "/fixture/repo",
+                crate::WorkspaceId::fixture(1),
                 crate::chat::resume::tab(
                     std::path::Path::new("/fixture/repo"),
                     "fixture-caller".into(),
@@ -195,13 +194,13 @@ fn review_f2_owner_confirmation_refuses_ambiguous_workspace_without_writing(
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Several saved workspaces")
+                .contains("Workspace identity is ambiguous")
         );
         assert!(
             owner
                 .iced_catalog()
                 .unwrap()
-                .workspaces
+                .workspaces()
                 .iter()
                 .all(|w| w.tabs.is_empty())
         );

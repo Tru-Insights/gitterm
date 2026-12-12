@@ -1112,8 +1112,8 @@ fn tru274_w6a_bg64_remote_chat_delivery_facts_are_remote(cx: &mut gpui::TestAppC
     cx.update(|_, cx| {
         cx.set_global(crate::work_sidebar::IcedWorkSource {
             config: f.store.root().into(),
-            workspaces: vec![f.workspace.clone()],
-            repos: vec![],
+            workspaces: vec![f.workspace.clone()].into(),
+            repos: vec![].into(),
             owner: owner.downgrade(),
         })
     });

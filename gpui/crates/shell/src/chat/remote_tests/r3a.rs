@@ -40,7 +40,7 @@ fn fixture(
     let workspace = shell.read_with(cx, |s, cx| {
         s.owner
             .read(cx)
-            .iced_workspace(crate::WorkspaceId(1))
+            .iced_workspace(crate::WorkspaceId::fixture(1))
             .unwrap()
             .clone()
     });
@@ -151,7 +151,7 @@ fn reopen(shell: &Entity<Shell>, id: &str, cx: &mut VisualTestContext) {
             cwd: shell
                 .owner
                 .read(cx)
-                .iced_workspace(crate::WorkspaceId(1))
+                .iced_workspace(crate::WorkspaceId::fixture(1))
                 .unwrap()
                 .dir
                 .clone()
@@ -359,14 +359,14 @@ fn tru150_r3a_recent_open_and_reopen_reuses_agent_pane(cx: &mut TestAppContext) 
     let id = f.workspace.tabs[0].chat_session_id.as_deref().unwrap();
     shell.update_in(cx, |shell, window, cx| {
         shell
-            .open_saved_live_chat(crate::WorkspaceId(1), id, None, window, cx)
+            .open_saved_live_chat(crate::WorkspaceId::fixture(1), id, None, window, cx)
             .unwrap();
     });
     let pane = chat(&shell, cx);
     let stream = assert_start(&f, id, cx);
     shell.update_in(cx, |shell, window, cx| {
         shell
-            .open_saved_live_chat(crate::WorkspaceId(1), id, None, window, cx)
+            .open_saved_live_chat(crate::WorkspaceId::fixture(1), id, None, window, cx)
             .unwrap();
         assert_eq!(shell.owner.read(cx).chats.len(), 1);
     });

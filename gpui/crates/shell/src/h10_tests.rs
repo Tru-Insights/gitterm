@@ -111,7 +111,7 @@ fn bar_pick_closes_usage_but_attention_and_restore_paths_keep_it(cx: &mut TestAp
     ] {
         set_usage(true, cx);
         click(
-            Box::leak(format!("pstrip-workspace-{}", id.0).into_boxed_str()),
+            Box::leak(format!("pstrip-workspace-{}", id.token()).into_boxed_str()),
             cx,
         );
         assert!(!usage(cx), "bar pick of {id:?} closes Usage");

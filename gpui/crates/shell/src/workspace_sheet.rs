@@ -55,6 +55,11 @@ pub enum WorkspaceSheetOutcome {
     OpenExisting {
         id: ExistingWorkAction,
     },
+    OpenSaved {
+        workspace: crate::WorkspaceId,
+        reopen: bool,
+    },
+    AmbiguousWorkspace,
     OpenHost {
         remote_id: String,
         name: String,
@@ -111,6 +116,8 @@ impl SelectItem for DecisionsChoice {
 pub struct WorkspaceSheet {
     sheet: NewWorkSheet,
     existing: Vec<ExistingWork>,
+    targets:
+        Option<std::collections::HashMap<(String, String, String), Option<crate::WorkspaceId>>>,
     remote_groups: Vec<RemoteGroup>,
     scroll: gpui::ScrollHandle,
     scroll_to_remote: Option<String>,
@@ -176,6 +183,7 @@ impl WorkspaceSheet {
         Self {
             sheet,
             existing,
+            targets: None,
             remote_groups: vec![],
             scroll: gpui::ScrollHandle::new(),
             scroll_to_remote: None,
@@ -330,8 +338,35 @@ impl WorkspaceSheet {
         }
     }
 
-    fn open_existing(&mut self, id: ExistingWorkAction, cx: &mut Context<Self>) {
-        cx.emit(WorkspaceSheetOutcome::OpenExisting { id });
+    pub(crate) fn set_workspace_targets(
+        &mut self,
+        rows: impl Iterator<Item = (String, String, String, crate::WorkspaceId)>,
+    ) {
+        let mut targets = std::collections::HashMap::new();
+        for (machine, name, dir, id) in rows {
+            targets
+                .entry((machine, name, dir))
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(id));
+        }
+        self.targets = Some(targets);
+    }
+
+    fn existing_outcome(&self, machine: &str, id: ExistingWorkAction) -> WorkspaceSheetOutcome {
+        use ExistingWorkAction::{Reopen, Resume};
+        if let Some(targets) = &self.targets
+            && let Resume(key) | Reopen(key) = &id
+        {
+            return match targets.get(&(machine.to_owned(), key.name.clone(), key.dir.clone())) {
+                Some(Some(workspace)) => WorkspaceSheetOutcome::OpenSaved {
+                    workspace: *workspace,
+                    reopen: matches!(id, Reopen(_)),
+                },
+                Some(None) => WorkspaceSheetOutcome::AmbiguousWorkspace,
+                None => WorkspaceSheetOutcome::OpenExisting { id },
+            };
+        }
+        WorkspaceSheetOutcome::OpenExisting { id }
     }
 
     fn create_label(&self) -> &'static str {
@@ -492,7 +527,7 @@ impl Render for WorkspaceSheet {
                     ExistingWorkAction::Resume(_) => "Resume",
                     ExistingWorkAction::Reopen(_) => "Reopen",
                 };
-                let id = id.clone();
+                let outcome = self.existing_outcome(&item.machine, id.clone());
                 row = row.child(
                     sheet_button(("existing-work", index), label, small)
                         .debug_selector(|| format!("workspace-sheet-existing-{index}"))
@@ -501,9 +536,7 @@ impl Render for WorkspaceSheet {
                         .outline()
                         .border_color(rgb(button_border))
                         .disabled(self.picking_folder)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_existing(id.clone(), cx)),
-                        ),
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(outcome.clone()))),
                 );
             }
             rows = rows.child(row);
@@ -533,7 +566,7 @@ impl Render for WorkspaceSheet {
                             ExistingWorkAction::Resume(_) => "Resume",
                             ExistingWorkAction::Reopen(_) => "Reopen",
                         },
-                        WorkspaceSheetOutcome::OpenExisting { id: id.clone() },
+                        self.existing_outcome(&format!("agent:{}", group.id), id.clone()),
                     ),
                     RemoteRowAction::OpenHost(name) => (
                         "Open",

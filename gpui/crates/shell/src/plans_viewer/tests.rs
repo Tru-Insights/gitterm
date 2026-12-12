@@ -17,7 +17,7 @@ fn data(document: &content::Document) -> serde_json::Value {
 
 fn request(home: &Path) -> Request {
     Request {
-        workspace: WorkspaceId(1),
+        workspace: WorkspaceId::fixture(1),
         session: None,
         home: home.into(),
         source: DocumentSource::Plans,
@@ -285,7 +285,9 @@ fn live_catalog_exposes_iced_plans_menu_and_shortcut_without_a_session_tab(
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let sidebar = shell.read_with(cx, |shell, _| shell.work_sidebars[&WorkspaceId(1)].clone());
+    let sidebar = shell.read_with(cx, |shell, _| {
+        shell.work_sidebars[&WorkspaceId::fixture(1)].clone()
+    });
     sidebar.update(cx, |_, cx| {
         cx.emit(crate::work_sidebar::WorkSidebarOutcome::OpenDocument {
             workspace: 1,
@@ -313,7 +315,7 @@ fn plans_viewer_work_document_stays_dedicated_and_returns_to_same_pane(cx: &mut 
     )
     .unwrap();
     let before = cx.read(|cx| shell.read(cx).active(cx).panes.len());
-    let sidebar = cx.read(|cx| shell.read(cx).work_sidebars[&WorkspaceId(1)].clone());
+    let sidebar = cx.read(|cx| shell.read(cx).work_sidebars[&WorkspaceId::fixture(1)].clone());
     sidebar.update(cx, |_, cx| {
         cx.emit(crate::work_sidebar::WorkSidebarOutcome::OpenDocument {
             workspace: 1,
@@ -369,7 +371,7 @@ fn plans_viewer_workspace_switch_uses_iced_home_not_session_checkout(cx: &mut Te
     cx.run_until_parked();
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.pick_workspace_id(WorkspaceId(2), window, cx);
+            shell.pick_workspace_id(WorkspaceId::fixture(2), window, cx);
             shell.sync_plans_viewer(window, cx);
             assert!(
                 !shell.plans_open,

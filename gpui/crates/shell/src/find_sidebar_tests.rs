@@ -794,7 +794,7 @@ fn find_inner_scopes_load_remote_indexes_and_remote_workspace_previews(cx: &mut 
         );
     });
     shell.update_in(cx, |shell, window, cx| {
-        shell.select_workspace_id(crate::WorkspaceId(2), window, cx)
+        shell.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx)
     });
     // Kept-alive workspace panels share header selectors; open the active
     // workspace via the same host action rather than a hidden header's bounds.
@@ -1949,7 +1949,7 @@ fn live_find_mounts_unopened_chat_and_work_reuses_it(cx: &mut TestAppContext) {
             };
             assert!(view.read(cx).matches_chat(&id));
             let workspace = shell.active(cx).workspace.id;
-            shell.select_work_chat(workspace.0, &id, window, cx);
+            shell.select_work_chat(workspace.token(), &id, window, cx);
             assert_eq!(shell.active(cx).sessions.len(), before + 1);
             assert_eq!(shell.active(cx).active_session, Some(session));
         });
@@ -2397,7 +2397,7 @@ fn remaining_find_live_and_preview_project_steps_children_cost_plan_and_waiting_
     let (root, shell, cx) = crate::h2_tests::fixture_catalog(cx, false);
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.select_workspace_id(crate::WorkspaceId(2), window, cx)
+            shell.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx)
         })
     });
     cx.run_until_parked();
@@ -2579,7 +2579,7 @@ fn find_sidebar_resume_recorded_acp_without_claude_index(cx: &mut TestAppContext
             let state = shell
                 .workspaces
                 .iter_mut()
-                .find(|state| state.workspace.id == crate::WorkspaceId(2))
+                .find(|state| state.workspace.id == crate::WorkspaceId::fixture(2))
                 .unwrap();
             let session = state.sessions.remove(1);
             state.panes.remove(&crate::session_pane_id(session.id));
@@ -2599,7 +2599,7 @@ fn find_sidebar_resume_recorded_acp_without_claude_index(cx: &mut TestAppContext
                 shell.owner.read(cx).error
             );
             let state = shell.active(cx);
-            assert_eq!(state.workspace.id, crate::WorkspaceId(2));
+            assert_eq!(state.workspace.id, crate::WorkspaceId::fixture(2));
             let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].read(cx);
             let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
                 panic!("recorded ACP chat did not reach the native pane")

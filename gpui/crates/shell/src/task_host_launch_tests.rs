@@ -847,8 +847,8 @@ fn adopted_terminal_saves_its_startup_command_on_its_layout_pane(cx: &mut TestAp
                 .sessions
                 .iter()
                 .find(|s| crate::session_pane_id(s.id) == pane.read(cx).id)?
-                .id
-                .0;
+                .id;
+            let id = state.store.layout_id(id)?;
             let terminals = state.store.terminals.as_ref()?;
             Some(
                 terminals
@@ -1510,7 +1510,7 @@ fn launch_adds_documents_note_and_workspace_chrome(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let source = cx.global_mut::<crate::work_sidebar::IcedWorkSource>();
         // The fixture's workspace, under the name the task was given.
-        let ws = &mut source.workspaces[0];
+        let ws = &mut Arc::make_mut(&mut source.workspaces)[0];
         ws.name = name;
         ws.chats = vec!["root-chat".into()];
         ws.claude_in_chrome = true;

@@ -35,7 +35,7 @@ fn iced_visibility_and_sorting_in_temp_repo() {
     }
     fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), dir.path().to_path_buf());
+    let request = tree.refresh(WorkspaceId::fixture(1), dir.path().to_path_buf());
     finish(&mut tree, request);
     // Iced has no gitignore filtering and defaults show_hidden=true.
     assert_eq!(
@@ -59,11 +59,11 @@ fn expand_is_lazy_and_reexpand_refreshes_children() {
     fs::create_dir(&child).unwrap();
     fs::write(child.join("first"), "").unwrap();
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), dir.path().to_path_buf());
+    let request = tree.refresh(WorkspaceId::fixture(1), dir.path().to_path_buf());
     finish(&mut tree, request);
     assert!(!names(&tree).contains(&"first".into()));
     assert_eq!(tree.directories.len(), 1);
-    let request = tree.toggle(WorkspaceId(1), child.clone()).unwrap();
+    let request = tree.toggle(WorkspaceId::fixture(1), child.clone()).unwrap();
     assert!(
         tree.rows()
             .iter()
@@ -71,9 +71,12 @@ fn expand_is_lazy_and_reexpand_refreshes_children() {
     );
     finish(&mut tree, request);
     assert!(names(&tree).contains(&"first".into()));
-    assert!(tree.toggle(WorkspaceId(1), child.clone()).is_none());
+    assert!(
+        tree.toggle(WorkspaceId::fixture(1), child.clone())
+            .is_none()
+    );
     fs::write(child.join("second"), "").unwrap();
-    let request = tree.toggle(WorkspaceId(1), child).unwrap();
+    let request = tree.toggle(WorkspaceId::fixture(1), child).unwrap();
     finish(&mut tree, request);
     assert!(names(&tree).contains(&"second".into()));
 }
@@ -86,7 +89,7 @@ fn large_directory_pages_in_sorted_order() {
         fs::write(child.join(format!("{i:04}")), "").unwrap();
     }
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), child.clone());
+    let request = tree.refresh(WorkspaceId::fixture(1), child.clone());
     finish(&mut tree, request);
     assert_eq!(names(&tree).len(), PAGE_SIZE);
     assert!(
@@ -94,7 +97,7 @@ fn large_directory_pages_in_sorted_order() {
             .iter()
             .any(|row| matches!(row, Row::More { .. }))
     );
-    let request = tree.more(WorkspaceId(1), child).unwrap();
+    let request = tree.more(WorkspaceId::fixture(1), child).unwrap();
     finish(&mut tree, request);
     assert_eq!(names(&tree).len(), PAGE_SIZE + 3);
     assert_eq!(names(&tree)[PAGE_SIZE + 2], "2002");
@@ -111,13 +114,13 @@ fn removed_directory_reports_error_and_stale_results_are_discarded() {
     let child = dir.path().join("removed");
     fs::create_dir(&child).unwrap();
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), dir.path().to_path_buf());
+    let request = tree.refresh(WorkspaceId::fixture(1), dir.path().to_path_buf());
     finish(&mut tree, request);
-    let stale = tree.toggle(WorkspaceId(1), child.clone()).unwrap();
+    let stale = tree.toggle(WorkspaceId::fixture(1), child.clone()).unwrap();
     let old_result = list(&stale);
-    tree.toggle(WorkspaceId(1), child.clone());
+    tree.toggle(WorkspaceId::fixture(1), child.clone());
     fs::remove_dir(&child).unwrap();
-    let request = tree.toggle(WorkspaceId(1), child).unwrap();
+    let request = tree.toggle(WorkspaceId::fixture(1), child).unwrap();
     finish(&mut tree, request);
     tree.complete(Outcome {
         request: stale,
@@ -139,9 +142,9 @@ fn removed_directory_reports_error_and_stale_results_are_discarded() {
 fn workspace_refresh_discards_expansion_and_old_completions() {
     let dir = fixture();
     let mut tree = FileTree::default();
-    let stale = tree.refresh(WorkspaceId(1), dir.path().to_path_buf());
+    let stale = tree.refresh(WorkspaceId::fixture(1), dir.path().to_path_buf());
     let result = list(&stale);
-    let request = tree.refresh(WorkspaceId(1), dir.path().join("missing"));
+    let request = tree.refresh(WorkspaceId::fixture(1), dir.path().join("missing"));
     finish(&mut tree, request);
     tree.complete(Outcome {
         request: stale,
@@ -160,7 +163,7 @@ fn jobs_use_owners_runtime_and_publish_errors_without_panicking() {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut jobs = FileJobs::default();
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), dir.path().join("missing"));
+    let request = tree.refresh(WorkspaceId::fixture(1), dir.path().join("missing"));
     jobs.execute(runtime.handle(), request, Ok(None), sender);
     let outcome = runtime.block_on(async { receiver.recv().await.unwrap() });
     tree.complete(outcome);
@@ -277,7 +280,7 @@ fn permission_denied_directory_is_a_pane_error() {
     fs::create_dir(&child).unwrap();
     fs::set_permissions(&child, fs::Permissions::from_mode(0o000)).unwrap();
     let mut tree = FileTree::default();
-    let request = tree.refresh(WorkspaceId(1), child.clone());
+    let request = tree.refresh(WorkspaceId::fixture(1), child.clone());
     let result = list(&request);
     fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
     tree.complete(Outcome { request, result });
@@ -288,7 +291,7 @@ fn permission_denied_directory_is_a_pane_error() {
 fn switching_roots_rejects_inflight_listing_from_prior_visit() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("before"), "").unwrap();
-    let workspace = crate::data::WorkspaceId(1);
+    let workspace = crate::data::WorkspaceId::fixture(1);
     let mut tree = super::FileTree::default();
     let old = tree.refresh(workspace, dir.path().to_owned());
     let old_result = super::list(&old).unwrap();

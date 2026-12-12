@@ -41,7 +41,7 @@ pub(super) fn page(
     cx.read(|cx| {
         let shell = shell.read(cx);
         let workspace = shell.active_workspace(cx)?;
-        let id = format!("workspace-{}-page", workspace.0);
+        let id = format!("workspace-{}-page", workspace.token());
         let content = shell.content.read(cx);
         content
             .is_visiting(workspace, &id)
@@ -91,7 +91,7 @@ fn page_header_opens_in_browser_and_close_or_escape_return_to_the_session(cx: &m
         cx.read(|cx| {
             let shell = shell.read(cx);
             assert_eq!(shell.active(cx).active_session, Some(session));
-            let id = format!("workspace-{}-page", workspace.0);
+            let id = format!("workspace-{}-page", workspace.token());
             assert!(!shell.content.read(cx).is_visiting(workspace, &id));
             assert!(shell.content.read(cx).selected.is_none());
         });
@@ -130,7 +130,10 @@ fn pages_reuse_or_rebuild_by_store_and_refuse_non_http_urls(cx: &mut TestAppCont
 fn navigate(shell: &Entity<Shell>, url: &str, cx: &mut VisualTestContext) -> bool {
     let allowed = cx.update(|window, cx| {
         let shell = shell.read(cx);
-        let id = format!("workspace-{}-page", shell.active_workspace(cx).unwrap().0);
+        let id = format!(
+            "workspace-{}-page",
+            shell.active_workspace(cx).unwrap().token()
+        );
         shell.content.clone().update(cx, |content, cx| {
             content.simulate_page_navigation(&id, url, false, true, window, cx)
         })
@@ -145,7 +148,10 @@ fn host(
 ) -> std::rc::Rc<std::cell::RefCell<content::host::PagePolicy>> {
     cx.read(|cx| {
         let shell = shell.read(cx);
-        let id = format!("workspace-{}-page", shell.active_workspace(cx).unwrap().0);
+        let id = format!(
+            "workspace-{}-page",
+            shell.active_workspace(cx).unwrap().token()
+        );
         shell
             .content
             .read(cx)
@@ -235,7 +241,7 @@ fn a_closed_page_stays_hidden_and_reopening_reuses_it(cx: &mut TestAppContext) {
     let id = cx.read(|cx| {
         format!(
             "workspace-{}-page",
-            shell.read(cx).active_workspace(cx).unwrap().0
+            shell.read(cx).active_workspace(cx).unwrap().token()
         )
     });
     cx.update(|window, cx| {

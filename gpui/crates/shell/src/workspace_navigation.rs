@@ -37,11 +37,11 @@ impl RenderOnce for WorkspaceSlide {
         let from = viewport
             .read(cx)
             .slide
-            .pinned_from(input.active.map(|id| id.0).unwrap_or(0))
-            .and_then(|id| input.workspaces.iter().position(|w| w.id.0 == id));
+            .pinned_from(input.active.map(|id| id.token()).unwrap_or(0))
+            .and_then(|id| input.workspaces.iter().position(|w| w.id.token() == id));
         let order = workspace::slide_order(&chips, active, from, input.repos_on_bar);
         let position = order.iter().position(|&i| i == active).unwrap_or(0);
-        let selected = input.active.map(|id| id.0).unwrap_or(0);
+        let selected = input.active.map(|id| id.token()).unwrap_or(0);
         let width = viewport.read(cx).width;
         let was_moving = viewport.read(cx).slide.moving();
         let now = Instant::now();
@@ -72,8 +72,8 @@ impl RenderOnce for WorkspaceSlide {
                 };
                 panels = panels.child(
                     div()
-                        .id(("workspace-slide-panel", id.0))
-                        .debug_selector(move || format!("workspace-slide-panel-{}", id.0))
+                        .id(("workspace-slide-panel", id.token()))
+                        .debug_selector(move || format!("workspace-slide-panel-{}", id.token()))
                         .bg(rgb(Palette::current(cx).base))
                         .absolute()
                         .left(px(pos as f32 * width - offset))
@@ -87,8 +87,8 @@ impl RenderOnce for WorkspaceSlide {
         } else if let Some(id) = input.active {
             panels = panels.child(
                 div()
-                    .id(("workspace-slide-panel", id.0))
-                    .debug_selector(move || format!("workspace-slide-panel-{}", id.0))
+                    .id(("workspace-slide-panel", id.token()))
+                    .debug_selector(move || format!("workspace-slide-panel-{}", id.token()))
                     .size_full()
                     .overflow_hidden()
                     .children(contents.remove(&id)),
@@ -572,11 +572,11 @@ impl Shell {
         while self
             .workspaces
             .iter()
-            .any(|w| w.sessions.iter().any(|s| s.id.0 == id))
+            .any(|w| w.sessions.iter().any(|s| s.id.token() == id))
         {
             id = id.wrapping_add(1);
         }
-        let id = SessionId(id);
+        let id = SessionId::allocate();
         let pane_id = session_pane_id(id);
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
@@ -587,7 +587,8 @@ impl Shell {
                 self.data.clone(),
                 window,
                 cx,
-            );
+            )
+            .with_runtime_session(id);
             pane.content = pane::PaneContent::Chat(view);
             pane.session = Some(target.clone());
             pane.terminal_cwd = Some(cwd.clone());
@@ -923,7 +924,7 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 shell.open_file_viewer(
                     &FileOpen {
-                        workspace: WorkspaceId(1),
+                        workspace: WorkspaceId::fixture(1),
                         path: root.path().join("work/file.txt"),
                         changed: None,
                         from_files: true,
@@ -964,11 +965,16 @@ mod tests {
         scroll_panel(cx, &shell, 0.75);
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
-                shell.select_workspace_id(WorkspaceId(2), window, cx)
+                shell.select_workspace_id(WorkspaceId::fixture(2), window, cx)
             })
         });
         draw(cx);
-        cx.read(|cx| assert_eq!(shell.read(cx).active_workspace(cx), Some(WorkspaceId(2))));
+        cx.read(|cx| {
+            assert_eq!(
+                shell.read(cx).active_workspace(cx),
+                Some(WorkspaceId::fixture(2))
+            )
+        });
         assert_x(
             cx,
             "close-file-viewer",

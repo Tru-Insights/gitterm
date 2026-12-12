@@ -397,10 +397,13 @@ fn delegate_repo_folds_as_iced_main_checkout(cx: &mut TestAppContext) {
     );
     let linked = linked.canonicalize().unwrap();
     cx.update(|cx| {
-        cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
-            .workspaces[0]
-            .repos
-            .push(linked.display().to_string())
+        std::sync::Arc::make_mut(
+            &mut cx
+                .global_mut::<crate::work_sidebar::IcedWorkSource>()
+                .workspaces,
+        )[0]
+        .repos
+        .push(linked.display().to_string())
     });
     let error = launches
         .delegate(
