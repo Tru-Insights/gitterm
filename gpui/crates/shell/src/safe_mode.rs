@@ -76,23 +76,44 @@ fn choose(option: bool, crashed: bool, prompt: impl FnOnce() -> bool) -> bool {
     option || (crashed && prompt())
 }
 
+/// The NSApplication subclass GPUI's Mac platform registers at load time. Its
+/// `run` reads the `platform` instance variable from the shared application,
+/// and the first `sharedApplication` call fixes that singleton's class, so the
+/// safe-mode prompt must create it through this class. A plain NSApplication
+/// made GPUI panic with "platform ivar is missing" after either button.
+const GPUI_APPLICATION_CLASS: &std::ffi::CStr = c"GPUIApplication";
+const GPUI_PLATFORM_IVAR: &std::ffi::CStr = c"platform";
+
+fn gpui_application_class() -> Result<&'static objc2::runtime::AnyClass> {
+    let class = objc2::runtime::AnyClass::get(GPUI_APPLICATION_CLASS)
+        .context("GPUI's GPUIApplication class is not registered")?;
+    anyhow::ensure!(
+        class.instance_variable(GPUI_PLATFORM_IVAR).is_some(),
+        "GPUI's GPUIApplication class has no platform instance variable"
+    );
+    Ok(class)
+}
+
 /// Runs before settings, task-store reconciliation, services or workspace owners.
 pub(crate) fn enter(sample: bool) -> Result<(SafeMode, LaunchMarker)> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{
-        NSAlert, NSAlertFirstButtonReturn, NSApplication, NSEvent, NSEventModifierFlags,
-    };
+    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSEvent, NSEventModifierFlags};
     use objc2_foundation::NSString;
     let roots = crate::preview::roots_from_environment(sample)?;
     let path = roots.scoped(&roots.root().join("startup-launch"))?;
     let crashed = LaunchMarker::exists(&path)?;
     let option = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
     let restarting = std::env::args_os().any(|arg| arg == "--restart-normally");
+    let application_class = gpui_application_class()?;
     let safe = !restarting
         && choose(option, crashed, || {
             let main_thread = MainThreadMarker::new().expect("GPUI starts on the main thread");
-            // This prompt precedes GPUI's creation of the native application.
-            let _application = NSApplication::sharedApplication(main_thread);
+            // This prompt precedes GPUI's run loop, so it creates the shared
+            // application, and it must be GPUI's class (see GPUI_APPLICATION_CLASS).
+            // SAFETY: GPUIApplication subclasses NSApplication; `sharedApplication`
+            // is called on the main thread and returns the live singleton.
+            let _application: *mut AnyObject =
+                unsafe { msg_send![application_class, sharedApplication] };
             let alert = NSAlert::new(main_thread);
             alert.setMessageText(&NSString::from_str(
                 "GitTerm closed unexpectedly. Start in safe mode?",
@@ -144,6 +165,15 @@ mod tests {
         let marker = LaunchMarker::begin(path.clone()).unwrap();
         marker.ran_for(Duration::from_secs(60)).unwrap();
         assert!(!LaunchMarker::exists(&path).unwrap());
+    }
+    #[test]
+    fn prompt_uses_gpui_application_class() {
+        let class = gpui_application_class().expect("GPUI registers GPUIApplication");
+        let application = objc2::runtime::AnyClass::get(c"NSApplication").unwrap();
+        assert!(
+            std::iter::successors(Some(class), |class| class.superclass())
+                .any(|ancestor| ancestor == application)
+        );
     }
     #[test]
     fn option_bypasses_prompt_and_crash_choice_is_respected() {
