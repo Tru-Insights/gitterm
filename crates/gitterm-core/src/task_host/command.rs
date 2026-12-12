@@ -171,6 +171,42 @@ fi
     }
 }
 
+/// Only task worker launchers may opt into the auto-approving ACP adapter.
+pub fn worker_startup_command(command: &str) -> Result<String, String> {
+    worker_startup_command_at(command, std::env::current_exe)
+}
+
+pub(super) fn worker_startup_command_at(
+    command: &str,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<String, String> {
+    use crate::workers::{
+        antigravity_worker_args, provider_for_command, shell_word, WorkerProvider,
+    };
+    if provider_for_command(command) != WorkerProvider::Antigravity {
+        return Ok(command.to_string());
+    }
+
+    let args = antigravity_worker_args(command)?;
+    let executable = current_exe().map_err(|e| format!("Locate GitTerm executable: {e}"))?;
+    let sibling =
+        executable.with_file_name(format!("gitterm-v6-agent{}", std::env::consts::EXE_SUFFIX));
+    if !sibling.is_absolute() || !sibling.is_file() {
+        return Err(format!(
+            "Antigravity worker requires the sibling gitterm-v6-agent at {}",
+            sibling.display()
+        ));
+    }
+    let path = sibling
+        .to_str()
+        .ok_or("The sibling gitterm-v6-agent path is not UTF-8")?;
+    Ok(std::iter::once(path)
+        .chain(args.iter().map(String::as_str))
+        .map(shell_word)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
 pub fn check_delegation_run(
     new: &mut crate::tasks::NewDelegation,
     caller: &crate::delegations::CallerTab,

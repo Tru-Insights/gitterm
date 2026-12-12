@@ -5,6 +5,8 @@ use gitterm::agentd::config::AgentConfigFile;
 use gitterm::agentd::phone_http::PhoneServerConfig;
 use gitterm::agentd::server::{self, AgentServerConfig};
 
+mod acp_worker;
+
 #[cfg(unix)]
 mod attach;
 #[cfg(unix)]
@@ -41,6 +43,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             install::run()
         }
+        Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
             let config = parse_serve_config(args)?;
             eprintln!(
@@ -215,6 +218,8 @@ fn hostname_fallback() -> String {
 fn print_usage() {
     eprintln!(
         "Usage:
+  gitterm-v6-agent acp-worker --agy PROGRAM [--model MODEL] [--effort EFFORT]
+                              [--add-dir DIR]... [--brief-file FILE] [--auto-approve]
   gitterm-v6-agent install
   gitterm-v6-agent --version
   gitterm-v6-agent serve [--addr HOST:PORT] [--token TOKEN] [--name NAME]
