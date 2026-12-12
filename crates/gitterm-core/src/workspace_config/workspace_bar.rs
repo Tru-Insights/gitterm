@@ -86,6 +86,7 @@ impl WorkspacesFile {
             let dir = local_home.to_string_lossy().into_owned();
             WorkspaceConfig {
                 extra: Default::default(),
+                workspace_uid: None,
                 collapsed_issue_groups: crate::issues::IssueGroup::default_collapsed(),
                 abbrev: name.chars().take(2).collect::<String>().to_uppercase(),
                 name,
@@ -144,7 +145,7 @@ mod tests {
 
     fn file() -> WorkspacesFile {
         serde_json::from_value(serde_json::json!({
-            "workspaces":[{"name":"Work","abbrev":"W","dir":"/tmp/work","color":"blue","tabs":[]}],
+            "workspaces":[{"name":"Work","workspace_uid":"fixture-work","abbrev":"W","dir":"/tmp/work","color":"blue","tabs":[]}],
             "active_workspace":0,
             "remote_sessions":[{"label":"app","host_name":"box","ssh_target":"dev@box.example","identity_file":"/tmp/key","session_name":"box-app","remote_dir":"/srv/app"}],
             "future":{"keep":true}

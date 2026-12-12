@@ -729,6 +729,10 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_with_tabs(dir.path());
+    let mut closed = app.workspace_config(&app.workspaces[0]);
+    closed.name = "Another workspace on this checkout".into();
+    closed.active = false;
+    app.closed_workspace_configs.push(closed);
     let path = WorkspacesFile::file_path();
     let lock = || {
         gitterm_core::state_lock::StateLock::acquire_named(
@@ -755,10 +759,13 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
         app.workspaces_dirty,
         "a newer change must survive the first save completion"
     );
-    assert_eq!(
-        WorkspacesFile::load().unwrap().workspaces[0].abbrev,
-        "first"
-    );
+    let saved = WorkspacesFile::load().unwrap();
+    assert_eq!(saved.workspaces[0].abbrev, "first");
+    let live_uid = saved.workspaces[0].workspace_uid.as_deref().unwrap();
+    let closed = saved.workspaces.iter().find(|row| !row.active).unwrap();
+    let closed_uid = closed.workspace_uid.as_deref().unwrap();
+    assert_eq!(closed.dir, saved.workspaces[0].dir);
+    assert_ne!(closed_uid, live_uid);
 
     let guard = lock();
     let second = app.save_workspaces().unwrap();
@@ -779,13 +786,76 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let final_save = WorkspacesFile::load().unwrap();
+    assert_eq!(final_save.workspaces[0].abbrev, "shutdown");
     assert_eq!(
-        WorkspacesFile::load().unwrap().workspaces[0].abbrev,
-        "shutdown"
+        final_save.workspaces[0].workspace_uid.as_deref(),
+        Some(live_uid)
     );
+    let closed = final_save
+        .workspaces
+        .iter()
+        .find(|row| !row.active)
+        .unwrap();
+    assert_eq!(closed.workspace_uid.as_deref(), Some(closed_uid));
     gitterm::shutdown::activate_desktop();
     drop(app);
     assert!(operations.unfinished().is_empty());
+}
+
+#[test]
+fn workspace_uid_iced_survives_rename_and_park_during_first_save() {
+    if isolated(
+        "workspace_uid_iced_survives_rename_and_park_during_first_save",
+        "sessions",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_tabs(dir.path());
+    let path = WorkspacesFile::file_path();
+    let guard = gitterm_core::state_lock::StateLock::acquire_named(
+        path.parent().unwrap(),
+        gitterm_core::workspace_document::LOCK_FILE,
+    )
+    .unwrap();
+    let first = app.save_workspaces().unwrap();
+    app.workspaces[0].name = "Renamed while saving".into();
+    drop(app.park_stopping(
+        0,
+        ParkedInfo {
+            note: String::new(),
+            parked_at: "2026-01-01T00:00:00Z".into(),
+        },
+    ));
+    drop(guard);
+    let saved = first.blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    let first_uid = WorkspacesFile::load().unwrap().workspaces[0]
+        .workspace_uid
+        .clone()
+        .unwrap();
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    let disk = WorkspacesFile::load().unwrap();
+    let parked = disk.workspaces.iter().find(|row| row.is_parked()).unwrap();
+    assert_eq!(parked.name, "Renamed while saving");
+    assert_eq!(parked.workspace_uid.as_deref(), Some(first_uid.as_str()));
+
+    let reopened = app.reopen_closed_local_workspace(0);
+    app.workspaces[reopened].name = "Renamed after reopen".into();
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    let disk = WorkspacesFile::load().unwrap();
+    let reopened = disk
+        .workspaces
+        .iter()
+        .find(|row| row.name == "Renamed after reopen")
+        .unwrap();
+    assert_eq!(reopened.workspace_uid.as_deref(), Some(first_uid.as_str()));
 }
 
 #[test]

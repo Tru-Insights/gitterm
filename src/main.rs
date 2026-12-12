@@ -2115,6 +2115,11 @@ fn main() -> iced::Result {
     }
     // First launch imports into the held directory without replacing it.
     config_import::import_v5_config_on_first_launch();
+    let saved_workspaces = WorkspacesFile::load_for_startup(&WorkspacesFile::file_path())
+        .unwrap_or_else(|error| {
+            eprintln!("GitTerm workspace startup: {error}");
+            std::process::exit(1);
+        });
 
     // Print instance information for multi-instance support
     config::print_instance_info();
@@ -2133,20 +2138,25 @@ fn main() -> iced::Result {
 
     gitterm::shutdown::activate_desktop();
     let app_task_access = task_access.clone();
-    let result = iced::application(move || App::new(&app_task_access), App::update, App::view)
-        .executor::<gitterm::shutdown::Executor>()
-        .title(App::title)
-        .window_size(Size {
-            width: 1400.0,
-            height: 800.0,
-        })
-        .window(iced::window::Settings {
-            icon,
-            exit_on_close_request: false,
-            ..Default::default()
-        })
-        .subscription(App::subscription)
-        .run();
+    let saved_workspaces = std::cell::RefCell::new(saved_workspaces);
+    let result = iced::application(
+        move || App::new(&app_task_access, saved_workspaces.take()),
+        App::update,
+        App::view,
+    )
+    .executor::<gitterm::shutdown::Executor>()
+    .title(App::title)
+    .window_size(Size {
+        width: 1400.0,
+        height: 800.0,
+    })
+    .window(iced::window::Settings {
+        icon,
+        exit_on_close_request: false,
+        ..Default::default()
+    })
+    .subscription(App::subscription)
+    .run();
     // App and Iced's executor have dropped. Keep ownership through their
     // registered blocking writers and chat/child joins, even on runtime error.
     gitterm::shutdown::operations().wait();
@@ -5798,6 +5808,8 @@ impl RepoRegistry {
 // Workspace groups tabs by project
 struct Workspace {
     config_extra: serde_json::Map<String, serde_json::Value>,
+    /// The saved identity, also filled by the background writer on the first save.
+    saved_uid: config::WorkspaceUidSlot,
     /// Issues disclosures belong to this workspace, even when overviews share data.
     collapsed_issue_groups: Vec<gitterm::issue_titles::IssueGroup>,
     uid: WorkspaceId,
@@ -5863,6 +5875,7 @@ impl Workspace {
         let run_command = detect_run_command(&dir);
         Self {
             config_extra: Default::default(),
+            saved_uid: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -5899,6 +5912,7 @@ impl Workspace {
         let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
             config_extra: Default::default(),
+            saved_uid: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -7537,6 +7551,8 @@ struct App {
     /// Configs for workspaces that were closed but whose settings (env, color, etc.)
     /// should be preserved in workspaces.json for reopening later.
     closed_workspace_configs: Vec<WorkspaceConfig>,
+    /// A workspace parked before its first save still shares the writer's UID slot.
+    closed_workspace_uid_slots: Vec<(usize, config::WorkspaceUidSlot)>,
     workspace_writer: Arc<Mutex<config::WorkspaceWriter>>,
     workspaces_dirty: bool,
     next_workspace_save_at: Option<Instant>,
@@ -10104,18 +10120,8 @@ impl App {
             })
             .collect();
 
-        // Append closed workspace configs so their env/settings survive
-        // (skip any whose dir matches an active workspace — it was reopened).
-        // A workspace that owns chats is not its folder: one sharing a dir
-        // with another is a different workspace and is kept.
-        for closed in &self.closed_workspace_configs {
-            let already_active = configs.iter().any(|c| {
-                c.active && c.dir == closed.dir && c.chats.is_empty() && closed.chats.is_empty()
-            });
-            if !already_active {
-                configs.push(closed.clone());
-            }
-        }
+        // Reopen removes the closed row. Other rows can share its checkout.
+        configs.extend(self.closed_workspace_configs.iter().cloned());
         configs
     }
 
@@ -10126,6 +10132,7 @@ impl App {
         let home = self.repo(ws.home);
         WorkspaceConfig {
             extra: ws.config_extra.clone(),
+            workspace_uid: ws.saved_uid.get().cloned(),
             collapsed_issue_groups: ws.collapsed_issue_groups.clone(),
             name: ws.name.clone(),
             abbrev: ws.abbrev.clone(),
@@ -10212,6 +10219,20 @@ impl App {
     ) -> impl FnOnce() -> WorkspaceSaveResult + Send + 'static {
         let shutting_down = self.shutdown_phase != ShutdownPhase::Running;
         let writer = self.workspace_writer.clone();
+        // Open workspace projections precede the closed configs, in capture order.
+        let live_count = self.workspaces.len();
+        let uid_slots: Vec<_> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| configs[*index].workspace_uid.is_none())
+            .map(|(index, workspace)| (index, workspace.saved_uid.clone()))
+            .chain(
+                self.closed_workspace_uid_slots
+                    .iter()
+                    .map(|(index, slot)| (live_count + index, slot.clone())),
+            )
+            .collect();
         let mut sessions = self.remote_session_defs.clone();
         for ws in &self.workspaces {
             if let Some(session) = self.remote_session_for_workspace(ws) {
@@ -10299,8 +10320,10 @@ impl App {
                 remote_agents: remote_agent_defs,
                 collapsed_repo_groups,
             };
+            let saved =
+                workspaces.save_capture(&WorkspacesFile::file_path(), shutting_down, &uid_slots);
             if shutting_down {
-                let warning = match workspaces.save_for_shutdown() {
+                let warning = match saved {
                     Ok(warning) => warning,
                     Err(error) => {
                         errors.push(error);
@@ -10316,7 +10339,7 @@ impl App {
                     Err(errors.join("; "))
                 }
             } else {
-                workspaces.try_save()
+                saved
             }
         }
     }
@@ -14656,15 +14679,35 @@ impl App {
     /// resumed, not with its old terminals and sessions. Reopening ends
     /// parked and done alike.
     fn reopen_closed_local_workspace(&mut self, closed_idx: usize) -> usize {
-        let mut cfg = self.closed_workspace_configs.remove(closed_idx);
+        let (mut cfg, uid_slot) = self.take_closed_workspace(closed_idx);
         if cfg.done_at.is_some() {
             cfg.tabs.clear();
             cfg.bottom_terminals.clear();
             cfg.active_tab = None;
         }
         self.drop_tabs_open_elsewhere(&mut cfg);
-        let ws = self.restore_workspace_from_config(&cfg, false);
+        let mut ws = self.restore_workspace_from_config(&cfg, false);
+        if let Some(slot) = uid_slot {
+            ws.saved_uid = slot;
+        }
         self.push_and_activate_workspace(ws)
+    }
+
+    fn take_closed_workspace(
+        &mut self,
+        index: usize,
+    ) -> (WorkspaceConfig, Option<config::WorkspaceUidSlot>) {
+        let slot = self
+            .closed_workspace_uid_slots
+            .iter()
+            .position(|(at, _)| *at == index)
+            .map(|at| self.closed_workspace_uid_slots.swap_remove(at).1);
+        for (at, _) in &mut self.closed_workspace_uid_slots {
+            if *at > index {
+                *at -= 1;
+            }
+        }
+        (self.closed_workspace_configs.remove(index), slot)
     }
 
     // -----------------------------------------------------------------------
@@ -14958,6 +15001,12 @@ impl App {
             cfg.name,
             cfg.tabs.len()
         );
+        if cfg.workspace_uid.is_none() {
+            self.closed_workspace_uid_slots.push((
+                self.closed_workspace_configs.len(),
+                self.workspaces[idx].saved_uid.clone(),
+            ));
+        }
         self.closed_workspace_configs.push(cfg);
         // Its tabs are dropped, so its remote chats stop too.
         let targets: Vec<_> = self.workspaces[idx]
@@ -15154,9 +15203,12 @@ impl App {
                 return Task::none();
             }
         };
-        let mut cfg = self.closed_workspace_configs.remove(pos);
+        let (mut cfg, uid_slot) = self.take_closed_workspace(pos);
         self.drop_tabs_open_elsewhere(&mut cfg);
-        let ws = self.restore_workspace_from_config(&cfg, true);
+        let mut ws = self.restore_workspace_from_config(&cfg, true);
+        if let Some(slot) = uid_slot {
+            ws.saved_uid = slot;
+        }
         eprintln!(
             "[workspace] resumed {:?} with {} tab(s)",
             ws.name,
@@ -15571,6 +15623,9 @@ impl App {
     /// env, and the entry's env overrides. Bottom terminals are restored
     /// only by `restore_workspace_from_config`.
     fn seed_from_saved(&self, ws: &mut Workspace, cfg: &WorkspaceConfig) {
+        if let Some(uid) = &cfg.workspace_uid {
+            let _ = ws.saved_uid.set(uid.clone());
+        }
         let saved = self.saved_home_repo(cfg);
         let seed = ws.seed_mut();
         seed.env = saved.env;
@@ -15770,8 +15825,13 @@ impl App {
             ChatWorkspace::Create => None,
         };
         let mut workspace = if let Some(closed_idx) = closed_idx {
-            let cfg = self.closed_workspace_configs.remove(closed_idx);
+            let (cfg, uid_slot) = self.take_closed_workspace(closed_idx);
             let mut ws = Workspace::new(cfg.name.clone(), PathBuf::from(&cfg.dir), cfg.color);
+            if let Some(slot) = uid_slot {
+                ws.saved_uid = slot;
+            } else if let Some(uid) = &cfg.workspace_uid {
+                let _ = ws.saved_uid.set(uid.clone());
+            }
             ws.abbrev = cfg.abbrev.clone();
             ws.seed_mut().env = self.saved_home_repo(&cfg).env;
             ws.env_overrides = cfg.env_overrides.clone();
@@ -21029,7 +21089,10 @@ impl App {
         workspace
     }
 
-    fn new(task_access: &IcedTaskAccess) -> (Self, Task<Event>) {
+    fn new(
+        task_access: &IcedTaskAccess,
+        saved_workspaces: Option<WorkspacesFile>,
+    ) -> (Self, Task<Event>) {
         let tasks_read_only = task_access.read_only();
         // Iced creates winit's event loop/delegate before booting App. Install
         // before startup I/O and the first window/menu tasks can receive quit.
@@ -21349,6 +21412,7 @@ impl App {
             terminal_redraws: TerminalRedrawQueue::default(),
             bottom_panel_focused: false,
             closed_workspace_configs: Vec::new(),
+            closed_workspace_uid_slots: Vec::new(),
             workspace_writer: Default::default(),
             workspaces_dirty: false,
             next_workspace_save_at: None,
@@ -21467,10 +21531,7 @@ impl App {
         }
 
         // Try to restore workspaces from saved config.
-        let saved_workspaces = WorkspacesFile::load();
-        if saved_workspaces.is_none() && WorkspacesFile::file_path().is_file() {
-            app.mark_workspaces_dirty();
-        }
+        let seed_initial_capture = saved_workspaces.is_none();
         if let Some(mut ws_file) = saved_workspaces {
             app.workspace_writer = ws_file.writer.clone();
             // Key names only: env values can hold tokens.
@@ -21573,6 +21634,18 @@ impl App {
 
         // Return startup tasks (menu init + initial git status for active tab)
         let mut startup_tasks = vec![Task::done(Event::InitMenu), Self::request_syntect_warmup()];
+        if seed_initial_capture {
+            if let Some(save) = app.save_workspaces() {
+                startup_tasks.push(Task::perform(
+                    async move {
+                        save.await.unwrap_or_else(|error| {
+                            Err(format!("Workspace save worker stopped: {error}"))
+                        })
+                    },
+                    Event::WorkspaceSaveFinished,
+                ));
+            }
+        }
         if !app.active_workspace_is_remote() {
             let runtime = app.status_jobs.runtime.clone();
             if let Some(tab) = app.active_tab_mut() {
@@ -22732,10 +22805,10 @@ impl App {
                     .find(|session| session.session_name == session_name)
                     .is_some_and(|session| workspace.name == remote_workspace_name(session))
         });
-        let saved = saved_idx.map(|idx| self.closed_workspace_configs.remove(idx));
+        let saved = saved_idx.map(|idx| self.take_closed_workspace(idx));
         let session = saved
             .as_ref()
-            .and_then(|workspace| {
+            .and_then(|(workspace, _)| {
                 workspace
                     .remote_session
                     .as_ref()
@@ -22754,7 +22827,7 @@ impl App {
         push_remote_session_definition(&mut self.remote_session_defs, session.clone());
         let agent_location = remote_agent_location_for_session(&self.remote_agent_defs, &session);
 
-        let mut workspace = if let Some(saved) = saved.as_ref() {
+        let mut workspace = if let Some((saved, uid_slot)) = saved.as_ref() {
             let mut workspace = Workspace::new_remote(session.clone(), saved.color);
             workspace.name = saved.name.clone();
             workspace.abbrev = saved.abbrev.clone();
@@ -22765,6 +22838,9 @@ impl App {
             workspace.collapsed_issue_groups = saved.collapsed_issue_groups.clone();
             workspace.decisions_repo = saved.decisions_repo.as_ref().map(PathBuf::from);
             self.seed_from_saved(&mut workspace, saved);
+            if let Some(slot) = uid_slot {
+                workspace.saved_uid = slot.clone();
+            }
             workspace
         } else {
             let used_colors: Vec<WorkspaceColor> = self
@@ -32345,26 +32421,32 @@ impl App {
                     .closed_workspace_configs
                     .iter()
                     .position(|c| c.dir == dir_str && c.chats.is_empty())
-                    .map(|i| self.closed_workspace_configs.remove(i));
+                    .map(|i| self.take_closed_workspace(i));
 
-                let name = saved.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| {
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Workspace".to_string())
-                });
-                let color = saved.as_ref().map(|c| c.color).unwrap_or_else(|| {
+                let name = saved
+                    .as_ref()
+                    .map(|(c, _)| c.name.clone())
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Workspace".to_string())
+                    });
+                let color = saved.as_ref().map(|(c, _)| c.color).unwrap_or_else(|| {
                     let used_colors: Vec<WorkspaceColor> =
                         self.workspaces.iter().map(|ws| ws.color).collect();
                     WorkspaceColor::next_available(&used_colors)
                 });
                 let mut workspace = Workspace::new(name, path.clone(), color);
-                if let Some(ref cfg) = saved {
+                if let Some((cfg, uid_slot)) = saved {
                     workspace.abbrev = cfg.abbrev.clone();
                     workspace.guidelines_off = cfg.guidelines_off;
                     workspace.claude_in_chrome = cfg.claude_in_chrome;
                     workspace.collapsed_issue_groups = cfg.collapsed_issue_groups.clone();
                     workspace.decisions_repo = cfg.decisions_repo.as_ref().map(PathBuf::from);
-                    self.seed_from_saved(&mut workspace, cfg);
+                    self.seed_from_saved(&mut workspace, &cfg);
+                    if let Some(slot) = uid_slot {
+                        workspace.saved_uid = slot;
+                    }
                 }
                 self.add_tab_to_workspace_with_command(
                     &mut workspace,
@@ -55522,6 +55604,7 @@ mod tests {
     fn closed_config(name: &str, parked_at: Option<&str>) -> WorkspaceConfig {
         WorkspaceConfig {
             extra: Default::default(),
+            workspace_uid: None,
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             name: name.to_string(),
             abbrev: "AC".to_string(),

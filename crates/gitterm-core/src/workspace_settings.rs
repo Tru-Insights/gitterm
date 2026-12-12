@@ -204,7 +204,7 @@ mod legacy_tests {
         let root = tempfile::tempdir().unwrap();
         let input = serde_json::json!({
             "active_workspace":0,
-            "workspaces":[{"name":"Remote fixture","abbrev":"RF","color":"blue",
+            "workspaces":[{"name":"Remote fixture","workspace_uid":"fixture-remote","abbrev":"RF","color":"blue",
                 "dir":root.path().join("stand-in"),"tabs":[],
                 "remote_session":{"label":"fixture","host_name":"fixture.invalid",
                     "ssh_target":"fixture.invalid","identity_file":"",

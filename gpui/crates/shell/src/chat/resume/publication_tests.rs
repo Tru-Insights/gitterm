@@ -249,18 +249,16 @@ fn owner_tru274_remote_open_folder_duplicate_lookup_falls_back_to_first_match(
             })
             .unwrap();
         let desktop = cx.try_global::<LiveWorkspaces>().unwrap().0.clone();
-        let (file_remote, file_first, file_second) =
-            (remote.clone(), first.clone(), second.clone());
-        desktop
-            .transact_workspaces(move |file| {
-                file.workspaces = vec![file_first, file_second, file_remote];
+        let committed = desktop
+            .try_edit_workspaces(move |file| {
+                file.workspaces = vec![first, second, remote];
                 file.active_workspace = 2;
                 Ok(())
             })
             .wait()
             .unwrap();
         s.owner.update(cx, |owner, _cx| {
-            owner.set_iced_workspaces_for_test(vec![first, second, remote], 2);
+            owner.set_iced_workspaces_for_test(committed.workspaces, committed.active_workspace);
         });
         let remote = s.owner.read(cx).model.active().expect("remote selection");
         s.mount_workspace(remote, window, cx).unwrap();

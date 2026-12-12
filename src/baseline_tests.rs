@@ -187,6 +187,7 @@ fn headless(fixture: &Path) -> App {
         terminal_redraws: TerminalRedrawQueue::default(),
         bottom_panel_focused: false,
         closed_workspace_configs: Vec::new(),
+        closed_workspace_uid_slots: Vec::new(),
         workspace_writer: Default::default(),
         workspaces_dirty: false,
         next_workspace_save_at: None,

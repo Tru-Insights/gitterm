@@ -47,6 +47,14 @@ fn fixture() -> Value {
     legacy["name"] = json!("Fixture Legacy Remote");
     legacy["remote_session"] = remote;
     file["workspaces"].as_array_mut().unwrap().push(legacy);
+    for (index, workspace) in file["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        workspace["workspace_uid"] = json!(format!("fixture-workspace-{index}"));
+    }
     file
 }
 
@@ -285,9 +293,9 @@ fn tru274_live_local_sessions_and_selection_match_actual_iced_dto_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let mut iced: config::WorkspacesFile = serde_json::from_value(json!({
         "active_workspace":0,"workspaces":[
-            {"name":"First","abbrev":"F","dir":"/fixture/first","color":"blue",
+            {"name":"First","workspace_uid":"fixture-first","abbrev":"F","dir":"/fixture/first","color":"blue",
              "tabs":[{"dir":"/fixture/first","repo_dir":"/fixture/first","session_uid":"first"}],"active_tab":0},
-            {"name":"Second","abbrev":"S","dir":"/fixture/second","color":"green",
+            {"name":"Second","workspace_uid":"fixture-second","abbrev":"S","dir":"/fixture/second","color":"green",
              "tabs":[{"dir":"/fixture/second","repo_dir":"/fixture/second","session_uid":"second"}],"active_tab":0}
         ]
     })).unwrap();

@@ -93,7 +93,13 @@ fn fixture(
     &mut VisualTestContext,
 ) {
     let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
-        for workspace in file["workspaces"].as_array_mut().unwrap() {
+        for (index, workspace) in file["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            workspace["workspace_uid"] = serde_json::json!(format!("fixture-workspace-{index}"));
             workspace["tabs"] = serde_json::json!([]);
             workspace["chats"] = serde_json::json!([]);
         }
@@ -104,7 +110,7 @@ fn fixture(
         file["collapsed_repo_groups"] = serde_json::json!(["agent:example"]);
         if closed {
             file["workspaces"].as_array_mut().unwrap().push(serde_json::json!({
-                "name":"Saved remote", "abbrev":"SR", "dir":"/tmp/saved-home", "color":"pink", "active":false,
+                "name":"Saved remote", "workspace_uid":"fixture-saved-remote", "abbrev":"SR", "dir":"/tmp/saved-home", "color":"pink", "active":false,
                 "tabs":[{"dir":"/tmp/saved-home","startup_command":"MUST NOT RUN"}],
                 "remote_session":session(), "guidelines_off":true, "env_overrides":{"PLACEHOLDER":"saved"},
                 "future_workspace":{"keep":true}, "parked":{"note":"note","parked_at":"2026-01-01T00:00:00Z"}
@@ -271,6 +277,12 @@ fn workspace_bar_live_remote_session_opens_and_refreshes_with_iced_ssh_argv(
     click("pstrip-remote-workspace-0", cx);
     let after = saved(root.path());
     let new = &after.workspaces[2];
+    assert_eq!(
+        uuid::Uuid::parse_str(new.workspace_uid.as_deref().unwrap())
+            .unwrap()
+            .get_version(),
+        Some(uuid::Version::Random)
+    );
     assert_eq!(new.name, "box:app");
     assert_eq!(new.abbrev, "BO");
     assert_eq!(new.dir, std::env::var("HOME").unwrap());
@@ -321,6 +333,7 @@ fn workspace_bar_live_remote_reopens_saved_settings_like_iced(cx: &mut TestAppCo
     click("pstrip-remote-workspace-0", cx);
     let file = saved(root.path());
     let saved = &file.workspaces[2];
+    assert_eq!(saved.workspace_uid.as_deref(), Some("fixture-saved-remote"));
     assert!(saved.active && saved.parked.is_none() && saved.done_at.is_none());
     shell.read_with(cx, |shell, cx| {
         assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(3)))

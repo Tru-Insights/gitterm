@@ -138,6 +138,28 @@ fn validated(store: &DesktopStore) -> Result<Snapshot> {
     }
     Ok(snapshot)
 }
+
+pub(crate) fn startup_workspaces(
+    store: &DesktopStore,
+) -> Result<gitterm_core::workspace_config::WorkspacesFile> {
+    store
+        .edit_workspaces(|file| {
+            if !file.workspaces.iter().any(|workspace| workspace.active) {
+                file.workspaces
+                    .push(gitterm_core::workspace_config::initial_workspace(
+                        &gitterm_core::workspace_config::initial_directory(),
+                    ));
+                file.active_workspace = 0;
+            }
+        })
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    store
+        .committed_workspaces()
+        .wait()
+        .map_err(anyhow::Error::msg)
+}
+
 #[cfg(test)]
 fn admit(root: &Path, prefs: &Path, backup_parent: &Path) -> Result<Admission> {
     admit_with_progress(root, prefs, backup_parent, None)
@@ -519,6 +541,41 @@ impl gpui::Render for ActivationMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_uid_live_startup_reloads_the_committed_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspaces.json");
+        std::fs::write(
+            &path,
+            br#"{"active_workspace":0,"workspaces":[
+                {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]},
+                {"name":"Closed","abbrev":"C","dir":"/fixture/repo","color":"blue","tabs":[],"active":false}
+            ]}"#,
+        )
+        .unwrap();
+        let store = DesktopStore::open(temp.path()).unwrap();
+        let file = startup_workspaces(&store).unwrap();
+        let baseline = store.committed_workspaces().wait().unwrap();
+        let uid = file.workspaces[0].workspace_uid.as_deref().unwrap();
+        assert_eq!(baseline.workspaces[0].workspace_uid.as_deref(), Some(uid));
+        assert!(baseline.workspaces[1].workspace_uid.is_some());
+        let edited = store
+            .try_edit_workspaces(|file| {
+                file.workspaces[0].name = "Renamed".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(edited.workspaces.len(), 2);
+        assert_eq!(edited.workspaces[0].workspace_uid.as_deref(), Some(uid));
+        let disk = std::fs::read(path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&disk).unwrap()["workspaces"][0]["workspace_uid"],
+            uid
+        );
+    }
+
     #[test]
     #[ignore = "synthetic large-config timing; run explicitly with --ignored --nocapture"]
     fn synthetic_large_config_prepare_and_shutdown_timing() {

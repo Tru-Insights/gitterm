@@ -155,7 +155,7 @@ fn workspace_settings_legacy_remote_saved_bytes_match_iced_runtime_sequence() {
     };
     let root = tempfile::tempdir().unwrap();
     let input = serde_json::json!({"active_workspace":0,"workspaces":[{
-        "name":"Remote fixture","abbrev":"RF","color":"blue","dir":root.path().join("stand-in"),"tabs":[],
+        "name":"Remote fixture","workspace_uid":"fixture-remote","abbrev":"RF","color":"blue","dir":root.path().join("stand-in"),"tabs":[],
         "remote_session":{"label":"fixture","host_name":"fixture.invalid","ssh_target":"fixture.invalid",
             "identity_file":"","session_name":"fixture","remote_dir":"/fixture"},
         "env":{"KEY":"old"},"env_overrides":{"KEY":"old"}

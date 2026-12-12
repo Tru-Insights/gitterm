@@ -3323,9 +3323,9 @@ mod folder_parity_tests {
         std::fs::create_dir_all(&child).unwrap();
         git2::Repository::init(&folder).unwrap();
         let mut expected: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
-            {"name":"Remote","abbrev":"R","dir":"/srv/fixture","color":"green","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"fixture","root":"/srv/fixture"},"tabs":[]},
-            {"name":"Local","abbrev":"L","dir":root.path().join("other"),"color":"blue","tabs":[{"dir":root.path(),"tab_kind":"agent","chat_session_id":"already-open"}]},
-            {"name":"Closed","abbrev":"CL","dir":folder,"color":"pink","active":false,"parked":{"note":"later","parked_at":"2026-11-29T00:00:00Z"},"env":{"PLACEHOLDER":"retained"},"tabs":[{"dir":folder,"tab_kind":"agent","chat_session_id":"already-open"},{"dir":folder,"session_uid":"retained-terminal"}],"bottom_terminals":[{"dir":folder}]}
+            {"name":"Remote","workspace_uid":"fixture-remote","abbrev":"R","dir":"/srv/fixture","color":"green","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"fixture","root":"/srv/fixture"},"tabs":[]},
+            {"name":"Local","workspace_uid":"fixture-local","abbrev":"L","dir":root.path().join("other"),"color":"blue","tabs":[{"dir":root.path(),"tab_kind":"agent","chat_session_id":"already-open"}]},
+            {"name":"Closed","workspace_uid":"fixture-closed","abbrev":"CL","dir":folder,"color":"pink","active":false,"parked":{"note":"later","parked_at":"2026-11-29T00:00:00Z"},"env":{"PLACEHOLDER":"retained"},"tabs":[{"dir":folder,"tab_kind":"agent","chat_session_id":"already-open"},{"dir":folder,"session_uid":"retained-terminal"}],"bottom_terminals":[{"dir":folder}]}
         ]})).unwrap();
         expected.normalize_repos();
         std::fs::write(
