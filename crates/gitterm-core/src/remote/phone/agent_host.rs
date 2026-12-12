@@ -197,12 +197,14 @@ impl AgentPhoneHost {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
             for tab in &workspace.tabs {
+                let Some(id) = &tab.chat_session_id else {
+                    continue;
+                };
                 if is_agent_claude_tab(tab)
                     && tab.session_uid.as_ref().is_some_and(|uid| !uid.is_empty())
+                    && workspace_cwd(&tab.dir, &workspace.dir, &workspace.repos).is_ok()
                 {
-                    if let Some(id) = &tab.chat_session_id {
-                        by_session.entry(id.clone()).or_insert_with(|| row.clone());
-                    }
+                    by_session.entry(id.clone()).or_insert_with(|| row.clone());
                 }
             }
         }
@@ -434,11 +436,21 @@ mod tests {
     #[tokio::test]
     async fn workspace_catalog_scopes_recent_and_history_by_session_ownership() {
         let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let outside_tab_dir = {
+            let link = root.path().join("outside");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let outside_tab_dir = outside.path().to_path_buf();
         let project = root.path().join(".claude/projects/fixture");
         std::fs::create_dir_all(&project).unwrap();
         for id in [
             "saved",
             "missing-uid",
+            "outside-root",
             "running",
             "terminal",
             "disabled",
@@ -456,6 +468,8 @@ mod tests {
         let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
         let mut missing_uid = tab("missing-uid");
         missing_uid.as_object_mut().unwrap().remove("session_uid");
+        let mut outside_tab = tab("outside-root");
+        outside_tab["dir"] = json!(outside_tab_dir);
         let mut app_tab = tab("app-hosted");
         app_tab["agent_local"] = json!(false);
         let mut mirror_tab = tab("mirror");
@@ -463,7 +477,7 @@ mod tests {
         mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -520,6 +534,7 @@ mod tests {
         assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
         let recent = listing["recent"].as_array().unwrap();
         assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
+        assert!(recent.iter().all(|r| r["session_id"] != "outside-root"));
         assert_eq!(recent.len(), 2);
         assert!(recent
             .iter()
@@ -568,6 +583,7 @@ mod tests {
         assert_eq!(owner.refresh().unwrap().generation, before);
         for id in [
             "missing-uid",
+            "outside-root",
             "terminal",
             "disabled",
             "foreign",

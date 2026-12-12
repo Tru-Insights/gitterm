@@ -937,7 +937,7 @@ impl GitTermAgent for GitTermAgentService {
                         .as_ref()
                         .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
                         .0
-                        .start(start, after)?,
+                        .start(start, after, local)?,
                     sequenced,
                 ))
             } else if let Some(resume) = start.resume {
@@ -2899,6 +2899,76 @@ mod tests {
         assert_shared_saved_claude_chat(false).await;
     }
 
+    #[tokio::test]
+    async fn claude_chat_identified_joins_preserve_desktop_tools() {
+        assert_identified_joins_preserve_tools(false).await;
+    }
+
+    #[tokio::test]
+    async fn claude_chat_remote_join_preserves_phone_first_tools() {
+        assert_identified_joins_preserve_tools(true).await;
+    }
+
+    async fn assert_identified_joins_preserve_tools(phone_first: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let uid = uuid::Uuid::new_v4().to_string();
+        let session = "saved-session";
+        write_saved_claude(dir.path(), &[], vec![saved_claude_tab(cwd, session, &uid)]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(dir.path())).await;
+        let mut phone = start_json(cwd);
+        phone["resume"] = session.into();
+        let mut desktop = phone.clone();
+        desktop["workspace"] = "Example".into();
+        desktop["session_uid"] = uid.into();
+        desktop["gitterm_tools"] = true.into();
+        desktop["persist"] = true.into();
+        desktop["allowed_tools"] = serde_json::json!(["mcp__gitterm_tasks__task_get"]);
+
+        let (start, token) = if phone_first {
+            (&phone, None)
+        } else {
+            (&desktop, Some("own-token"))
+        };
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            token,
+        )
+        .await
+        .unwrap();
+        let opened = next_message(&mut stream).await.opened.unwrap();
+        spawned.lock().unwrap()[0]
+            .0
+            .send(chat_ready(session))
+            .unwrap();
+        assert_eq!(
+            event_of(&next_message(&mut stream).await),
+            chat_ready(session)
+        );
+        let records = saved_chat_records(dir.path());
+        assert_eq!(records[0]["start"]["allowed_tools"], start["allowed_tools"]);
+
+        desktop["allowed_tools"] = serde_json::json!(["Bash"]);
+        let join = attach_message("", None, &desktop.to_string());
+        let tokens: &[&str] = if phone_first {
+            &["remote-token"]
+        } else {
+            &["own-token", "remote-token"]
+        };
+        for &token in tokens {
+            let (_commands, mut stream) = open_chat(&mut client, join.clone(), Some(token))
+                .await
+                .unwrap();
+            let joined = next_message(&mut stream).await.opened.unwrap();
+            assert_eq!(joined.chat_id, opened.chat_id);
+            assert!(joined.attached);
+            assert_eq!(saved_chat_records(dir.path()), records, "join with {token}");
+        }
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
     async fn assert_shared_saved_claude_chat(phone_first: bool) {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
@@ -2961,7 +3031,7 @@ mod tests {
         let second_chat = next_message(&mut second).await.opened.unwrap();
         assert_eq!(first_chat.chat_id, second_chat.chat_id);
         assert!(second_chat.attached);
-        let mut conflicting = desktop_start;
+        let mut conflicting = desktop_start.clone();
         let conflicting_uid = uuid::Uuid::new_v4().to_string();
         conflicting["session_uid"] = conflicting_uid.into();
         let conflict = open_chat(
@@ -2983,9 +3053,21 @@ mod tests {
         assert_eq!(
             saved_chat_records(dir.path())[0]["start"]["allowed_tools"],
             serde_json::json!([allowed_tool]),
-            "the identified start refreshes the persisted tools even on join"
+            "the local owner sets the persisted tools"
         );
         if phone_first {
+            desktop_start["allowed_tools"] = serde_json::json!([]);
+            let (_commands, mut retry) = open_chat(
+                &mut client,
+                attach_message("", None, &desktop_start.to_string()),
+                Some("own-token"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next_message(&mut retry).await.opened.unwrap().chat_id,
+                first_chat.chat_id
+            );
             events
                 .send(HarnessEvent::ProcessExited { code: Some(0) })
                 .unwrap();
