@@ -4655,6 +4655,7 @@ macro_rules! status_now {
 // methods (load_file, fetch_diff, fetch_claude_config, fetch_agent_activity, etc.)
 // stay here because they reference too many in-binary helpers, constants, and macros.
 struct TabState {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     id: usize,
     repo_path: PathBuf,
     status: GitStatusState,
@@ -4771,6 +4772,7 @@ impl TabState {
         let is_git_repo = Repository::discover(&repo_path).is_ok();
 
         Self {
+            config_extra: Default::default(),
             id,
             repo_path,
             status: GitStatusState::new(repo_name, is_git_repo, status_now!()),
@@ -5492,6 +5494,7 @@ fn bottom_terminal_browser_label(cwd: &Path) -> String {
 /// A bottom terminal of a workspace (TRU-180). Terminals belong to the
 /// workspace that opened them and are never shared with another.
 struct BottomTerminal {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     id: usize,
     /// Owner label of this terminal's browser targets (TRU-176).
     browser_label: String,
@@ -5794,6 +5797,7 @@ impl RepoRegistry {
 
 // Workspace groups tabs by project
 struct Workspace {
+    config_extra: serde_json::Map<String, serde_json::Value>,
     /// Issues disclosures belong to this workspace, even when overviews share data.
     collapsed_issue_groups: Vec<gitterm::issue_titles::IssueGroup>,
     uid: WorkspaceId,
@@ -5858,6 +5862,7 @@ impl Workspace {
         let abbrev = Self::derive_abbrev(&name);
         let run_command = detect_run_command(&dir);
         Self {
+            config_extra: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -5893,6 +5898,7 @@ impl Workspace {
         let abbrev = Self::derive_abbrev(&name);
         let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
+            config_extra: Default::default(),
             collapsed_issue_groups: gitterm::issue_titles::IssueGroup::default_collapsed(),
             uid: next_workspace_uid(),
             name,
@@ -6229,10 +6235,13 @@ fn collect_file_syntax_highlight(
     )
 }
 
+type WorkspaceSaveResult = Result<Option<String>, String>;
+
 #[derive(Debug, Clone)]
 pub enum Event {
     QuitRequested,
     ShutdownPoll,
+    WorkspaceSaveFinished(WorkspaceSaveResult),
     ShutdownWorkerIdentitiesSaved(Arc<WorkerIdentitySave>),
     ShutdownTracked(Arc<ShutdownJob>),
     Terminal(usize, iced_term::Event),
@@ -7528,8 +7537,10 @@ struct App {
     /// Configs for workspaces that were closed but whose settings (env, color, etc.)
     /// should be preserved in workspaces.json for reopening later.
     closed_workspace_configs: Vec<WorkspaceConfig>,
+    workspace_writer: Arc<Mutex<config::WorkspaceWriter>>,
     workspaces_dirty: bool,
     next_workspace_save_at: Option<Instant>,
+    workspace_save_pending: Option<std::sync::mpsc::Receiver<()>>,
     terminal_mirror_dirty: bool,
     next_terminal_mirror_sync_at: Instant,
     next_perf_report_at: Instant,
@@ -9251,6 +9262,7 @@ impl App {
     fn save_shutdown_workspaces(&mut self) {
         let configs = self.workspace_configs();
         let save = self.workspace_save(configs);
+        let pending = self.workspace_save_pending.take();
         let settings = self
             .settings_refused
             .is_none()
@@ -9259,8 +9271,17 @@ impl App {
             gitterm::shutdown::Kind::Workspace,
             "workspaces and settings save",
             move || {
+                // The worker can wait for an older capture while the UI
+                // proceeds with shutdown. The sender closes after all writes.
+                if let Some(pending) = pending {
+                    let _ = pending.recv();
+                }
                 // Attempt both independent writes even if one fails.
-                let workspace_result = save();
+                let workspace_result = save().map(|warning| {
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                });
                 let settings_result = settings.map_or(Ok(()), |config| config.save());
                 workspace_result.and(settings_result)
             },
@@ -10015,9 +10036,60 @@ impl App {
         }
     }
 
-    fn save_workspaces(&mut self) {
+    fn save_workspaces(&mut self) -> Option<tokio::sync::oneshot::Receiver<WorkspaceSaveResult>> {
+        if self.workspace_save_pending.is_some() {
+            return None;
+        }
         let configs = self.workspace_configs();
-        self.save_workspace_configs(configs);
+        let save = self.workspace_save(configs);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (finished, pending) = std::sync::mpsc::channel();
+        gitterm::shutdown::spawn(
+            gitterm::shutdown::Kind::Workspace,
+            "workspace save",
+            move || {
+                let result = save();
+                drop(finished);
+                if let Err(Ok(Some(warning)) | Err(warning)) = send.send(result) {
+                    eprintln!("{warning}");
+                }
+                Ok(())
+            },
+        );
+        self.workspace_save_pending = Some(pending);
+        self.workspaces_dirty = false;
+        self.next_workspace_save_at = None;
+        Some(receive)
+    }
+
+    fn workspace_save_finished(&mut self, result: WorkspaceSaveResult) -> Task<Event> {
+        if self.shutdown_phase != ShutdownPhase::Running {
+            if let Ok(Some(warning)) | Err(warning) = result {
+                eprintln!("{warning}");
+            }
+            return Task::none();
+        }
+        self.workspace_save_pending = None;
+        match result {
+            Ok(Some(warning)) => Task::future(async move {
+                rfd::AsyncMessageDialog::new()
+                    .set_title("Workspace file recovered")
+                    .set_description(&warning)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show()
+                    .await;
+            })
+            .discard(),
+            Ok(None) => Task::none(),
+            Err(error) => {
+                eprintln!("{error}");
+                // A newer dirty capture has its own deadline. Keep it.
+                if !self.workspaces_dirty {
+                    self.mark_workspaces_dirty();
+                }
+                Task::none()
+            }
+        }
     }
 
     fn workspace_configs(&self) -> Vec<WorkspaceConfig> {
@@ -10053,7 +10125,7 @@ impl App {
     fn workspace_config(&self, ws: &Workspace) -> WorkspaceConfig {
         let home = self.repo(ws.home);
         WorkspaceConfig {
-            extra: Default::default(),
+            extra: ws.config_extra.clone(),
             collapsed_issue_groups: ws.collapsed_issue_groups.clone(),
             name: ws.name.clone(),
             abbrev: ws.abbrev.clone(),
@@ -10085,6 +10157,7 @@ impl App {
                         tab.chat_session_id.clone(),
                         tab.worker_shutdown_refused,
                     );
+                    config.extra = tab.config_extra.clone();
                     config.tab_kind = match &tab.kind {
                         TabKind::Terminal(_) => None, // omitted for backward compat
                         TabKind::Agent(_) => Some("agent".to_string()),
@@ -10102,7 +10175,7 @@ impl App {
                 .iter()
                 .filter(|bt| bt.run.is_none())
                 .map(|bt| BottomTerminalConfig {
-                    extra: Default::default(),
+                    extra: bt.config_extra.clone(),
                     dir: bt.cwd.to_string_lossy().to_string(),
                 })
                 .collect(),
@@ -10131,19 +10204,14 @@ impl App {
         }
     }
 
-    fn save_workspace_configs(&mut self, configs: Vec<WorkspaceConfig>) {
-        if let Err(error) = self.workspace_save(configs)() {
-            eprintln!("{error}");
-        }
-    }
-
     /// Capture UI state here; the same disk merge and formats are used by
     /// normal saves and by the final background save under the shutdown deadline.
     fn workspace_save(
         &mut self,
         configs: Vec<WorkspaceConfig>,
-    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    ) -> impl FnOnce() -> WorkspaceSaveResult + Send + 'static {
         let shutting_down = self.shutdown_phase != ShutdownPhase::Running;
+        let writer = self.workspace_writer.clone();
         let mut sessions = self.remote_session_defs.clone();
         for ws in &self.workspaces {
             if let Some(session) = self.remote_session_for_workspace(ws) {
@@ -10222,6 +10290,8 @@ impl App {
                 }
             }
             let workspaces = WorkspacesFile {
+                extra: Default::default(),
+                writer,
                 workspaces: configs,
                 repos,
                 active_workspace,
@@ -10230,17 +10300,23 @@ impl App {
                 collapsed_repo_groups,
             };
             if shutting_down {
-                if let Err(error) = workspaces.save_for_shutdown() {
-                    errors.push(error);
-                }
+                let warning = match workspaces.save_for_shutdown() {
+                    Ok(warning) => warning,
+                    Err(error) => {
+                        errors.push(error);
+                        None
+                    }
+                };
                 if errors.is_empty() {
-                    Ok(())
+                    Ok(warning)
                 } else {
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
                     Err(errors.join("; "))
                 }
             } else {
-                workspaces.save();
-                Ok(())
+                workspaces.try_save()
             }
         }
     }
@@ -20653,6 +20729,7 @@ impl App {
         } else {
             Workspace::new(name, dir.clone(), ws_config.color)
         };
+        workspace.config_extra = ws_config.extra.clone();
         workspace.location = location;
         if let Some(root) = remote_agent_root(&workspace.location) {
             workspace.dir = PathBuf::from(root);
@@ -20756,6 +20833,7 @@ impl App {
                         let mut session = AgentSession::new(agent_config.clone());
                         session.bind_session(tab_config.chat_session_id.clone());
                         let mut tab = self.new_remote_claude_chat_tab(&dir, session);
+                        tab.config_extra = tab_config.extra.clone();
                         tab.chat_session_id = tab_config.chat_session_id.clone();
                         if let Some(uid) = restored_session_uid {
                             tab.session_uid = uid;
@@ -20775,10 +20853,11 @@ impl App {
                         root.to_string(),
                         Some(tab_config.dir.clone()),
                     );
-                    if let (Some(uid), Some(tab)) =
-                        (restored_session_uid, workspace.tabs.last_mut())
-                    {
-                        tab.session_uid = uid;
+                    if let Some(tab) = workspace.tabs.last_mut() {
+                        tab.config_extra = tab_config.extra.clone();
+                        if let Some(uid) = restored_session_uid {
+                            tab.session_uid = uid;
+                        }
                     }
                     remote_agent_files_tab_added = true;
                     continue;
@@ -20884,6 +20963,9 @@ impl App {
                         );
                     }
                 }
+                if let Some(tab) = workspace.tabs.last_mut() {
+                    tab.config_extra = tab_config.extra.clone();
+                }
                 // Restore the tab↔conversation mapping so the
                 // Chats registry rule survives restarts.
                 if let Some(session_id) = chat_session_id {
@@ -20920,11 +21002,12 @@ impl App {
         // comes back without its old terminals.
         if ws_config.done_at.is_none() {
             for bt_config in &ws_config.bottom_terminals {
-                let bt = self.create_bottom_terminal_for(
+                let mut bt = self.create_bottom_terminal_for(
                     &ws_config.name,
                     PathBuf::from(&bt_config.dir),
                     None,
                 );
+                bt.config_extra = bt_config.extra.clone();
                 workspace.bottom_terminals.push(bt);
             }
             if !workspace.bottom_terminals.is_empty() {
@@ -21266,8 +21349,10 @@ impl App {
             terminal_redraws: TerminalRedrawQueue::default(),
             bottom_panel_focused: false,
             closed_workspace_configs: Vec::new(),
+            workspace_writer: Default::default(),
             workspaces_dirty: false,
             next_workspace_save_at: None,
+            workspace_save_pending: None,
             terminal_mirror_dirty: terminal_log_mirroring_enabled,
             next_terminal_mirror_sync_at: Instant::now(),
             next_perf_report_at: Instant::now() + Duration::from_millis(PERF_REPORT_INTERVAL_MS),
@@ -21381,8 +21466,13 @@ impl App {
             }
         }
 
-        // Try to restore workspaces from saved config
-        if let Some(mut ws_file) = WorkspacesFile::load() {
+        // Try to restore workspaces from saved config.
+        let saved_workspaces = WorkspacesFile::load();
+        if saved_workspaces.is_none() && WorkspacesFile::file_path().is_file() {
+            app.mark_workspaces_dirty();
+        }
+        if let Some(mut ws_file) = saved_workspaces {
+            app.workspace_writer = ws_file.writer.clone();
             // Key names only: env values can hold tokens.
             for (name, keys) in ws_file.stale_env_copies() {
                 eprintln!(
@@ -22145,6 +22235,7 @@ impl App {
             }
         };
         BottomTerminal {
+            config_extra: Default::default(),
             id,
             browser_label: bottom_terminal_browser_label(&cwd),
             alive: terminal.is_some(),
@@ -24030,6 +24121,9 @@ impl App {
         if matches!(event, Event::ShutdownPoll) {
             return self.poll_shutdown();
         }
+        if let Event::WorkspaceSaveFinished(result) = event {
+            return self.workspace_save_finished(result);
+        }
         if self.shutdown_phase != ShutdownPhase::Running {
             // Only accepted completions may finish persistence. UI, ingress,
             // periodic polls and launch completions cannot admit new work.
@@ -24715,6 +24809,7 @@ impl App {
             Event::TaskStartupChecked(task_id, session_id, result) => {
                 self.task_startup_checked(&task_id, &session_id, result);
             }
+            Event::WorkspaceSaveFinished(result) => return self.workspace_save_finished(result),
             Event::Tick => {
                 let mut tasks: Vec<Task<Event>> = Vec::new();
                 if self.task_host.is_read_only() && !self.task_snapshot_loading {
@@ -24888,9 +24983,16 @@ impl App {
                         .next_workspace_save_at
                         .is_some_and(|deadline| now >= deadline)
                 {
-                    self.save_workspaces();
-                    self.workspaces_dirty = false;
-                    self.next_workspace_save_at = None;
+                    if let Some(save) = self.save_workspaces() {
+                        tasks.push(Task::perform(
+                            async move {
+                                save.await.unwrap_or_else(|error| {
+                                    Err(format!("Workspace save worker stopped: {error}"))
+                                })
+                            },
+                            Event::WorkspaceSaveFinished,
+                        ));
+                    }
                 }
 
                 // Throttled/queued log server sync
@@ -55489,6 +55591,7 @@ mod tests {
 
     fn test_bottom_terminal(id: usize, cwd: &Path) -> BottomTerminal {
         BottomTerminal {
+            config_extra: Default::default(),
             id,
             browser_label: bottom_terminal_browser_label(cwd),
             terminal: None,

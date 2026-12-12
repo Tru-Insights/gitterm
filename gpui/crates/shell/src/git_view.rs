@@ -1232,7 +1232,7 @@ impl crate::Shell {
         let selected_before = self
             .owner
             .read(cx)
-            .iced_sessions(&saved)
+            .iced_sessions(workspace)
             .iter()
             .zip(&saved.tabs)
             .find(|(_, tab)| {
@@ -1269,6 +1269,11 @@ impl crate::Shell {
                     rules::check_open_worktree(&repository_for_job, &path_for_job)?;
                     let file = store
                         .try_edit_workspaces(move |file| {
+                            let index = target_for_job.index(file)?;
+                            let mounted = crate::workspace_config::resolve_tab_updates(
+                                &file.workspaces[index].tabs,
+                                mounted,
+                            )?;
                             file.edit_desktop_sessions(
                                 &target_for_job,
                                 gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(
@@ -1278,7 +1283,7 @@ impl crate::Shell {
                             file.open_worktree_tab(&target_for_job, &path_for_job)?;
                             Ok(())
                         })
-                        .wait()?;
+                        .wait_ordered()?;
                     Ok(WorktreeResult::Open(file))
                 }
                 GitAction::AdoptWorktree(_) => {
@@ -1328,8 +1333,8 @@ impl crate::Shell {
             _ = shell.update_in(cx, |shell, window, cx| {
                 let result = match result {
                     Ok(WorktreeResult::Open(file)) => {
-                        let identity = target.index(&file).ok().and_then(|index| {
-                            let ws = &file.workspaces[index];
+                        let identity = target.index(&file.1).ok().and_then(|index| {
+                            let ws = &file.1.workspaces[index];
                             ws.tabs
                                 .get(ws.active_tab?)
                                 .map(|tab| tab.session_identity())
@@ -1343,7 +1348,7 @@ impl crate::Shell {
                                 shell
                                     .owner
                                     .read(cx)
-                                    .iced_sessions(saved)
+                                    .iced_sessions(workspace)
                                     .get(saved.active_tab?)
                                     .map(|session| session.id)
                             });
@@ -1377,7 +1382,8 @@ impl crate::Shell {
                                                 })
                                             || w.store.terminals.as_ref().is_some_and(|tabs| {
                                                 tabs.iter().any(|tab| {
-                                                    tab.id == s.id.0
+                                                    w.store.session_names.get(&tab.id)
+                                                        == Some(&s.id)
                                                         && RepoKey::local(&tab.cwd)
                                                             == RepoKey::local(&path)
                                                 })
@@ -1421,7 +1427,9 @@ impl crate::Shell {
                             if let (Some(active), Some(terminals)) =
                                 (state.active_session, &mut state.store.terminals)
                             {
-                                terminals.retain(|terminal| terminal.id != active.0);
+                                terminals.retain(|terminal| {
+                                    state.store.session_names.get(&terminal.id) != Some(&active)
+                                });
                             }
                             crate::save_layout(state, cx);
                         }
@@ -1462,32 +1470,29 @@ impl crate::Shell {
         let timestamp = chrono::Utc::now().to_rfc3339();
         let mut anchors = Vec::new();
         for state in &self.workspaces {
-            let saved = self.owner.read(cx).iced_workspace(state.workspace.id);
-            let imported = saved
-                .map(|saved| self.owner.read(cx).iced_sessions(saved))
-                .unwrap_or_default();
+            let owner = self.owner.read(cx);
             for session in &state.sessions {
                 let Some(pane) = state.panes.get(&crate::session_pane_id(session.id)) else {
                     continue;
                 };
-                let document = saved.and_then(|saved| {
-                    let uid = pane
-                        .read(cx)
-                        .session
-                        .as_ref()
-                        .map(|target| target.session_uid.as_str());
-                    uid.and_then(|uid| {
-                        saved
-                            .tabs
-                            .iter()
-                            .position(|tab| tab.session_uid.as_deref() == Some(uid))
-                    })
-                    .or_else(|| imported.iter().position(|s| s.id == session.id))
-                    .and_then(|index| saved.tabs.get(index).map(|tab| (saved, index, tab)))
-                });
+                let workspace = state.workspace.id;
+                let mut document = owner.iced_tab(workspace, session.id);
+                if document.is_none()
+                    && let (Some(saved), Some(target)) = (
+                        owner.iced_workspace(workspace),
+                        pane.read(cx).session.as_ref(),
+                    )
+                {
+                    let mut tabs = saved.tabs.iter().filter(|tab| {
+                        tab.session_uid.as_deref() == Some(target.session_uid.as_str())
+                    });
+                    document = tabs.next();
+                    if tabs.next().is_some() {
+                        return Err("Tab identity is ambiguous".into());
+                    }
+                }
                 let cwd = pane.read(cx).task_folder(cx).or_else(|| {
-                    document
-                        .map(|(_, _, tab)| PathBuf::from(tab.repo_dir.as_ref().unwrap_or(&tab.dir)))
+                    document.map(|tab| PathBuf::from(tab.repo_dir.as_ref().unwrap_or(&tab.dir)))
                 });
                 let Some(cwd) = cwd.filter(|cwd| cwd.starts_with(path)) else {
                     continue;
@@ -1497,15 +1502,14 @@ impl crate::Shell {
                     .session
                     .as_ref()
                     .is_some_and(|target| target.task_id.is_some())
-                    || document.is_some_and(|(_, _, tab)| tab.task_id.is_some())
+                    || document.is_some_and(|tab| tab.task_id.is_some())
                 {
                     continue;
                 }
-                let terminal = state
-                    .store
-                    .terminals
-                    .as_ref()
-                    .and_then(|tabs| tabs.iter().find(|tab| tab.id == session.id.0));
+                let terminal = state.store.terminals.as_ref().and_then(|tabs| {
+                    tabs.iter()
+                        .find(|tab| state.store.session_names.get(&tab.id) == Some(&session.id))
+                });
                 if terminal.is_some_and(|tab| tab.task_id.is_some()) {
                     continue;
                 }
@@ -1514,19 +1518,17 @@ impl crate::Shell {
                         workspace: state.workspace.id,
                         session: session.id,
                     }
-                } else if let Some((saved, index, tab)) = document {
+                } else if let Some(tab) = document {
+                    let saved = owner.saved_workspace_for_edit(state.workspace.id)?;
                     AnchorSource::Document {
-                        target: Box::new(gitterm_core::workspace_config::WorkspaceTarget::of(
-                            saved,
-                        )),
-                        index,
-                        expected_uid: tab.session_uid.clone(),
+                        target: Box::new(crate::workspace_config::SavedWorkspaceTarget::of(saved)),
+                        tab: Box::new(crate::workspace_config::SavedTabTarget::of(tab)),
                         cwd: cwd.clone(),
                     }
                 } else {
                     return Err(format!(
                         "No persisted anchor for session {} in {}",
-                        session.id.0,
+                        session.id.token(),
                         cwd.display()
                     ));
                 };
@@ -1535,10 +1537,12 @@ impl crate::Shell {
                     .session
                     .as_ref()
                     .map(|target| target.session_uid.clone())
-                    .or_else(|| document.and_then(|(_, _, tab)| tab.session_uid.clone()))
+                    .or_else(|| document.and_then(|tab| tab.session_uid.clone()))
                     .unwrap_or_else(TaskRecord::fresh_id);
                 anchors.push(AdoptionAnchor {
                     source,
+                    workspace,
+                    session: session.id,
                     pane: pane.clone(),
                     uid,
                     session_id: TaskRecord::fresh_id(),
@@ -1600,15 +1604,9 @@ impl crate::Shell {
         let documents: Vec<_> = anchors
             .iter()
             .filter_map(|anchor| match &anchor.source {
-                AnchorSource::Document {
-                    target,
-                    index,
-                    expected_uid,
-                    cwd,
-                } => Some((
+                AnchorSource::Document { target, tab, cwd } => Some((
                     target.clone(),
-                    *index,
-                    expected_uid.clone(),
+                    tab.clone(),
                     cwd.clone(),
                     anchor.uid.clone(),
                     anchor.session_id.clone(),
@@ -1618,20 +1616,11 @@ impl crate::Shell {
             .collect();
         let document_task = task_id.clone();
         let workspaces = desktop.0.try_edit_workspaces(move |file| {
-            for (target, index, expected_uid, cwd, uid, session_id) in documents {
+            for (target, tab, cwd, uid, session_id) in documents {
                 let workspace = target.index(file)?;
                 let tabs = &mut file.workspaces[workspace].tabs;
-                let index = if let Some(expected) = &expected_uid {
-                    tabs.iter()
-                        .position(|tab| tab.session_uid.as_ref() == Some(expected))
-                        .ok_or("Adoption tab no longer exists")?
-                } else {
-                    index
-                };
-                let tab = tabs.get_mut(index).ok_or("Adoption tab no longer exists")?;
-                if tab.session_uid != expected_uid {
-                    return Err("Adoption tab identity changed".into());
-                }
+                let index = tab.index(tabs)?.ok_or("Adoption tab no longer exists")?;
+                let tab = &mut tabs[index];
                 if tab.task_id.is_some()
                     || !(std::path::Path::new(&tab.dir) == cwd
                         || tab
@@ -1658,7 +1647,11 @@ impl crate::Shell {
                         .store
                         .terminals
                         .as_mut()
-                        .and_then(|tabs| tabs.iter_mut().find(|tab| tab.id == session.0))
+                        .and_then(|tabs| {
+                            tabs.iter_mut().find(|tab| {
+                                state.store.session_names.get(&tab.id) == Some(&session)
+                            })
+                        })
                         .ok_or("Adoption terminal anchor no longer exists")?;
                     terminal.task_id = Some(task_id.clone());
                     terminal.task_session_id = Some(anchor.session_id.clone());
@@ -1675,6 +1668,11 @@ impl crate::Shell {
             }
         }
         for anchor in anchors {
+            if matches!(anchor.source, AnchorSource::Document { .. }) {
+                self.owner.update(cx, |owner, _| {
+                    owner.bind_mounted_caller(anchor.workspace, anchor.uid.clone(), anchor.session);
+                });
+            }
             anchor.pane.update(cx, |pane, cx| {
                 let target = pane
                     .session
@@ -1694,9 +1692,8 @@ impl crate::Shell {
 
 enum AnchorSource {
     Document {
-        target: Box<gitterm_core::workspace_config::WorkspaceTarget>,
-        index: usize,
-        expected_uid: Option<String>,
+        target: Box<crate::workspace_config::SavedWorkspaceTarget>,
+        tab: Box<crate::workspace_config::SavedTabTarget>,
         cwd: PathBuf,
     },
     Terminal {
@@ -1706,6 +1703,8 @@ enum AnchorSource {
 }
 struct AdoptionAnchor {
     source: AnchorSource,
+    workspace: WorkspaceId,
+    session: crate::data::SessionId,
     pane: Entity<crate::pane::Pane>,
     uid: String,
     session_id: String,
@@ -1717,9 +1716,9 @@ struct AdoptionSave {
     layouts: Vec<crate::preview::SaveResult>,
 }
 impl AdoptionSave {
-    async fn wait(self) -> Result<gitterm_core::workspace_config::WorkspacesFile, String> {
+    async fn wait(self) -> Result<crate::workspace_config::WorkspaceAcknowledgement, String> {
         // Drain every submitted save, even if another part of the adoption fails.
-        let document = self.workspaces.wait();
+        let document = self.workspaces.wait_ordered();
         let mut errors = Vec::new();
         for layout in self.layouts {
             if let Err(error) = crate::preview::finish(Ok(layout)).await {
@@ -1738,9 +1737,9 @@ impl AdoptionSave {
 }
 
 enum WorktreeResult {
-    Open(gitterm_core::workspace_config::WorkspacesFile),
+    Open(crate::workspace_config::WorkspaceAcknowledgement),
     Adopt(gitterm_core::task_worktree::AdoptedWorktreeResolution),
-    Adopted(gitterm_core::workspace_config::WorkspacesFile),
+    Adopted(crate::workspace_config::WorkspaceAcknowledgement),
     Removed,
 }
 
@@ -1835,16 +1834,14 @@ mod action_tests {
             let owner = shell.owner.read(cx);
             let saved = owner.iced_workspace(id).unwrap();
             assert_eq!(saved.tabs.len(), 1);
-            let imported = crate::data::iced_sessions(saved)[0].id;
+            let imported = owner.iced_sessions(id)[0].id;
             assert_eq!(state.active_session, Some(imported));
             assert!(
-                !state
+                !state.store.terminals.as_ref().unwrap().iter().any(|t| state
                     .store
-                    .terminals
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t.id == imported.0),
+                    .session_names
+                    .get(&t.id)
+                    == Some(&imported)),
                 "V6 owns this tab's restore; no second local terminal entry"
             );
             assert_eq!(
@@ -1985,7 +1982,7 @@ mod action_tests {
             cx.update(|window, cx| {
                 shell.update(cx, |shell, cx| {
                     shell.live_worktree_action(
-                        WorkspaceId(1),
+                        WorkspaceId::fixture(1),
                         &GitAction::OpenWorktree(linked.clone()),
                         window,
                         cx,
@@ -2074,7 +2071,7 @@ mod action_tests {
                     .panes
                     .remove(&crate::session_pane_id(imported))
                     .unwrap();
-                let runtime = crate::data::SessionId(888);
+                let runtime = crate::data::SessionId::fixture(888);
                 pane.update(cx, |pane, _| {
                     let mut target = crate::sessions::fresh_target();
                     target.session_uid = "linked-shell".into();
@@ -2083,14 +2080,14 @@ mod action_tests {
                 });
                 state.sessions[1].id = runtime;
                 state.panes.insert(crate::session_pane_id(runtime), pane);
-                let id = crate::data::SessionId(777);
+                let id = crate::data::SessionId::fixture(777);
                 let pane_id = crate::session_pane_id(id);
                 let pane = cx.new(|cx| {
                     crate::pane::Pane::new(
                         pane_id.clone(),
                         "Extra".into(),
                         crate::pane::PaneKind::StoppedTerminal(linked.clone(), true),
-                        WorkspaceId(1),
+                        WorkspaceId::fixture(1),
                         shell.data.clone(),
                         window,
                         cx,
@@ -2123,13 +2120,14 @@ mod action_tests {
                         bottom: false,
                     },
                 );
+                shell.workspaces[0].store.bind_session(777, id);
                 shell
                     .adopt_worktree(&resolution, "Placeholder", &linked, cx)
                     .unwrap()
             })
         });
         let file = save.wait().await.unwrap();
-        let document = &file.workspaces[0].tabs[1];
+        let document = &file.1.workspaces[0].tabs[1];
         let task_id = document.task_id.as_deref().unwrap();
         let layout_path = cx.read(|cx| shell.read(cx).workspaces[0].store.path.clone());
         let mut restored = crate::layout::LayoutStore::new(layout_path);
@@ -2167,7 +2165,13 @@ mod action_tests {
     fn force_is_offered_only_for_a_failed_normal_removal(cx: &mut TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
         let path = PathBuf::from("/fixture/linked");
-        let view = cx.new(|cx| GitView::new(WorkspaceId(1), Rc::new(crate::data::SampleData), cx));
+        let view = cx.new(|cx| {
+            GitView::new(
+                WorkspaceId::fixture(1),
+                Rc::new(crate::data::SampleData),
+                cx,
+            )
+        });
         view.update(cx, |view, cx| {
             assert!(view.begin_operation(&path, true, cx).is_err());
             view.begin_operation(&path, false, cx).unwrap();
@@ -2208,8 +2212,8 @@ mod tab_context_tests {
         let root = tempfile::tempdir().unwrap();
         let mut model = WorkspaceStatus::default();
         let workspace = model.add(root.path().into(), std::time::Instant::now());
-        let first = SessionId(41);
-        let second = SessionId(42);
+        let first = SessionId::fixture(41);
+        let second = SessionId::fixture(42);
         model.active_sessions.insert(workspace, first);
         let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));
         let view = cx.new(|cx| GitView::new(workspace, Rc::new(LocalData(owner.clone())), cx));
@@ -2249,8 +2253,8 @@ mod tab_context_tests {
         let checkout = tempfile::tempdir().unwrap();
         let mut model = WorkspaceStatus::default();
         let workspace = model.add(root.path().into(), std::time::Instant::now());
-        let first = SessionId(41);
-        let second = SessionId(42);
+        let first = SessionId::fixture(41);
+        let second = SessionId::fixture(42);
         model.active_sessions.insert(workspace, first);
         let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));
         let view = cx.new(|cx| GitView::new(workspace, Rc::new(LocalData(owner.clone())), cx));
@@ -2301,7 +2305,7 @@ mod w6b_tests {
         });
         let (view, cx) = cx.add_window_view(|_, cx| {
             GitView::new(
-                WorkspaceId(1),
+                WorkspaceId::fixture(1),
                 Rc::new(crate::data::LocalData(owner.clone())),
                 cx,
             )

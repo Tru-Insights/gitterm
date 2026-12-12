@@ -108,8 +108,8 @@ fn real_link_scale(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         cx.set_global(crate::work_sidebar::IcedWorkSource {
             config: root.clone(),
-            workspaces: catalog.workspaces.clone(),
-            repos: vec![],
+            workspaces: catalog.workspaces.clone().into(),
+            repos: vec![].into(),
             owner: workspace_owner.downgrade(),
         })
     });
@@ -143,8 +143,8 @@ fn real_link_scale(cx: &mut gpui::TestAppContext) {
                     pane.probe_restore_uid(uid.clone());
                 }
                 pane.bind_tab_context(
-                    crate::WorkspaceId(index as u64 + 1),
-                    crate::data::SessionId(panes + 1),
+                    crate::WorkspaceId::fixture(index as u64 + 1),
+                    crate::data::SessionId::fixture(panes + 1),
                     cx,
                 );
             });

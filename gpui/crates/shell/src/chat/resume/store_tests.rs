@@ -220,7 +220,7 @@ fn chat_refuses_duplicate_legacy_workspace_identity_before_writing() {
         live.persist(&store)
             .unwrap_err()
             .to_string()
-            .contains("Several saved workspaces")
+            .contains("Workspace identity is ambiguous")
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
@@ -228,11 +228,15 @@ fn chat_refuses_duplicate_legacy_workspace_identity_before_writing() {
 #[cfg(unix)]
 #[test]
 fn failed_chat_atomic_save_keeps_file_and_owner_snapshot_intact() {
+    use gitterm_core::{state_lock::StateLock, workspace_document::LOCK_FILE};
     use std::os::unix::fs::PermissionsExt;
     let (root, live, _) = fixture();
     let path = root.path().join("workspaces.json");
     let original = std::fs::read(&path).unwrap();
     let store = DesktopStore::open(root.path()).unwrap();
+    // Leave the existing lock openable so the failure occurs creating the
+    // atomic replacement's temporary file.
+    drop(StateLock::acquire_named(root.path(), LOCK_FILE).unwrap());
     let permissions = std::fs::metadata(root.path()).unwrap().permissions();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let shutdown = RuntimeShutdown::new();

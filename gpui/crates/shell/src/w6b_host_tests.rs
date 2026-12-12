@@ -39,18 +39,25 @@ fn w6b_bg104_remote_turn_limits_do_not_replace_local_limits(cx: &mut TestAppCont
     let (owner, _) = start(&fixture, cx);
     let (shell, visual) = caller_shell(&fixture, &owner, cx);
     let view = add_caller_chat(&shell, &owner, &fixture, visual);
-    let source_owner = shell.read_with(visual, |shell, _| shell.owner.downgrade());
     let mut saved: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(json!({"name":"Placeholder","dir":"/placeholder/repo","color":"blue","abbrev":"P","tabs":[]})).unwrap();
     // Use the typed location contract; no transport is attached or called.
     saved.location = Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { remote_id: "fixture-mac".into(), workspace_id: "placeholder-workspace".into(), root: "/placeholder/repo".into() });
-    visual.update(|_, cx| cx.set_global(crate::work_sidebar::IcedWorkSource { config: fixture.iced.clone(), workspaces: vec![saved.clone()], repos: vec![], owner: source_owner }));
+    let source_owner = visual.update(|_, cx| {
+        let mut store = crate::workspace_config::WorkspaceStore::new(&fixture.iced);
+        let catalog = crate::workspace_config::IcedCatalog::from_document(&fixture.iced,
+            gitterm_core::workspace_config::WorkspacesFile { workspaces: vec![saved.clone()], ..Default::default() });
+        let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
+        store.iced = Some(catalog);
+        cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx))
+    });
     let _subscription = visual.update(|_, cx| crate::task_host::forward_turn_ends(&view, cx));
-    view.update(visual, |view, cx| view.bind_tab_context(crate::WorkspaceId(1), crate::SessionId(1), cx));
+    view.update(visual, |view, cx| view.bind_tab_context(crate::WorkspaceId::fixture(1), crate::SessionId::fixture(1), cx));
     let reading = gitterm_core::chat::types::RateLimitReading { observed_at: chrono::Utc::now().timestamp(), info: json!({"status":"allowed","rateLimitType":"five_hour","utilization":0.42,"resetsAt":4_000_000_000i64}) };
     view.update(visual, |_, cx| cx.emit(crate::chat::TurnEnded(Some(reading.clone()))));
     visual.run_until_parked();
     owner.read_with(visual, |owner, _| assert!(owner.chrome_plan_limits().unwrap().claude.is_none()));
-    visual.update(|_, cx| cx.global_mut::<crate::work_sidebar::IcedWorkSource>().workspaces[0].location = None);
+    saved.location = None;
+    source_owner.update(visual, |owner, _| owner.set_iced_workspaces_for_test(vec![saved], 0));
     view.update(visual, |_, cx| cx.emit(crate::chat::TurnEnded(Some(reading))));
     visual.run_until_parked();
     owner.read_with(visual, |owner, _| assert!(owner.chrome_plan_limits().unwrap().claude.is_some()));

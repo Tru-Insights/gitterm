@@ -186,6 +186,40 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
         };
         chat.clone()
     });
+    let (owner, workspace, sidebar) = shell.read_with(cx, |shell, cx| {
+        let workspace = shell.active_workspace(cx).unwrap();
+        (
+            shell.owner.clone(),
+            workspace,
+            shell.work_sidebars[&workspace].clone(),
+        )
+    });
+    // Start measuring after Work and the first Git status collection have
+    // finished. The five-second maintenance tick can otherwise start a real
+    // status collection if the test has spent long enough in setup.
+    let requested_at = Instant::now();
+    owner.update(cx, |owner, cx| {
+        owner.dispatch(Intent::Opened, requested_at, cx)
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        let status_ready = owner.read_with(cx, |owner, _| {
+            owner.model.workspaces.iter().any(|local| {
+                local.id == workspace
+                    && !local.status.git_status_loading
+                    && local.status.last_poll >= requested_at
+            })
+        });
+        if status_ready && sidebar.read_with(cx, |sidebar, _| sidebar.initial_load_complete()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial Work and Git status loads did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     chat.update(cx, |pane, cx| {
         let rows = (0..3)
             .map(|index| gitterm_gpui_chat::model::roster::RosterEntry {
@@ -213,18 +247,24 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
     let _terminal = terminal;
     SHELL_RENDERS.set(0);
     SIDEBAR_RENDERS.set(0);
+    let duration = Duration::from_secs(6);
     let measured = std::time::Instant::now();
     let mut per_second = Vec::new();
     let mut previous = 0;
-    for step in 0..300 {
-        std::thread::sleep(Duration::from_millis(20));
-        cx.executor().advance_clock(Duration::from_millis(20));
+    let mut elapsed = Duration::ZERO;
+    while elapsed < duration {
+        std::thread::sleep(Duration::from_millis(20).min(duration - elapsed));
+        // Keep the test executor in step with the wall clock used by labels
+        // and poll deadlines, including time spent drawing on a busy runner.
+        let next = measured.elapsed().min(duration);
+        cx.executor().advance_clock(next - elapsed);
         cx.run_until_parked(); // TestPlatform draws automatically on frame demand.
-        if step % 50 == 49 {
+        if next.as_secs() > elapsed.as_secs() {
             let rendered = SHELL_RENDERS.get();
             per_second.push(rendered - previous);
             previous = rendered;
         }
+        elapsed = next;
     }
     eprintln!(
         "TRU-274 six seconds: window draws (Shell render entries)={:?}, shell_notifies={}, shell_renders={}, sidebar_renders={}",
@@ -235,7 +275,7 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
     );
     assert_eq!(notifies.get(), 0);
     assert!(
-        SHELL_RENDERS.get() <= measured.elapsed().as_secs() as usize + 2,
+        SHELL_RENDERS.get() <= duration.as_secs() as usize + 2,
         "one draw per displayed wall second, allowing boundary frames"
     );
     assert_eq!(
@@ -289,10 +329,11 @@ fn measure_fixture_files(source: &std::path::Path) {
         .save(&prs::WatchFile::path_in(source))
         .unwrap();
     std::fs::write(source.join("remote-agents.json"), b"{}").unwrap();
+    let catalog = workspace_config::IcedCatalog::from_document(source, file.clone());
     let saved_round = || {
         workspace_bar::SavedFacts::read_from(
             source,
-            &file.workspaces,
+            &catalog,
             &Default::default(),
             workspace_bar::Colors::new(true),
             &data::TaskSource::iced(source),
@@ -412,7 +453,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
                     chat::ChatPane::history(
                         shutdown.clone(),
                         chat::SavedChat {
-                            uid: format!("budget-{}", session.id.0),
+                            uid: format!("budget-{}", session.id.token()),
                             cwd: root.path().into(),
                             provider: root.path().join("provider"),
                             session_id: Some("fixture-chat".into()),

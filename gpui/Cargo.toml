@@ -16,6 +16,8 @@ stt = ["gitterm-core/stt", "gitterm-gpui-shell/stt"]
 
 [dependencies]
 gitterm-core = { path = "../crates/gitterm-core", features = ["runtime"] }
+chrono = "0.4"
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gitterm-gpui-review = { path = "crates/review" }

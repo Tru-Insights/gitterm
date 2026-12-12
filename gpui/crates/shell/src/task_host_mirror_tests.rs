@@ -453,10 +453,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
     let (fixture, git) = fixture();
     let chats = Chats::new(&fixture, cx);
     let workspace: gitterm_core::workspace_config::WorkspaceConfig = serde_json::from_value(json!({"name":"FX", "dir":git.repo, "repos":[git.outside], "abbrev":"FX", "color":"blue", "tabs":[]})).unwrap();
-    cx.update(|cx| {
-        cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
-            .workspaces = vec![workspace];
-    });
+    chats.set_workspaces(vec![workspace], cx);
     let saved = crate::chat::SavedChat {
         uid: "fixture".into(),
         cwd: git.outside.clone(),
@@ -470,7 +467,7 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
     let program = super::delivery_tests::fake_claude(fixture.iced.parent().unwrap());
     let preview = fixture.roots.clone();
     pane.update_in(window, |pane, window, cx| {
-        pane.bind_tab_context(crate::WorkspaceId(1), crate::data::SessionId(17), cx);
+        pane.bind_tab_context(crate::WorkspaceId::fixture(1), crate::data::SessionId::fixture(17), cx);
         pane.bind_task_session("task", "session");
         pane.start_fake_runtime(preview, &program, window, cx)
     })

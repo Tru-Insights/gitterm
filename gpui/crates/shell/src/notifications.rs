@@ -273,7 +273,7 @@ impl Shell {
                 .iced_workspace(state.workspace.id)
                 .map(|saved| {
                     owner
-                        .iced_sessions(saved)
+                        .iced_sessions(state.workspace.id)
                         .into_iter()
                         .zip(&saved.tabs)
                         .map(|(s, t)| (s.id, t))
@@ -365,7 +365,7 @@ impl Shell {
         let owner = self.owner.read(cx);
         let tab = owner.iced_workspace(state.workspace.id).and_then(|saved| {
             owner
-                .iced_sessions(saved)
+                .iced_sessions(state.workspace.id)
                 .iter()
                 .position(|session| session.id == id)
                 .and_then(|i| saved.tabs.get(i))
@@ -488,7 +488,7 @@ impl Shell {
                     })
                 });
                 panes.push(PaneSnapshot {
-                    id: session.id.0,
+                    id: session.id.token(),
                     _attention: attention,
                     pane: pane.downgrade(),
                     repo_title: repo_title.clone(),
@@ -829,7 +829,7 @@ mod tests {
                     "fixture-pane".into(),
                     "Fixture \"topic\"".into(),
                     crate::pane::PaneKind::PreviewChat(chat.clone()),
-                    crate::data::WorkspaceId(1),
+                    crate::data::WorkspaceId::fixture(1),
                     Rc::new(crate::data::SampleData),
                     window,
                     cx,
@@ -855,8 +855,8 @@ mod tests {
         vcx.update(|_, cx| {
             cx.set_global(crate::work_sidebar::IcedWorkSource {
                 config: fixture.path().into(),
-                workspaces: vec![],
-                repos: vec![],
+                workspaces: vec![].into(),
+                repos: vec![].into(),
                 owner: owner.downgrade(),
             })
         });

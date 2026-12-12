@@ -1579,6 +1579,9 @@ impl IcedFixture {
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            // Keep detached maintenance out of the source tree snapshots.
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "-q",
             "--allow-empty",
@@ -1689,7 +1692,7 @@ impl IcedFixture {
         Self {
             root,
             config,
-            workspace: catalog.workspaces[0].clone(),
+            workspace: catalog.workspaces()[0].clone(),
             repo,
         }
     }
@@ -1765,7 +1768,7 @@ fn tru274_work_list_includes_task_from_non_primary_repo() {
     // Iced's task rail and switcher use the workspace root, independently
     // of the Work overview's per-repo task activity.
     let roster = crate::data::RosterFacts::read_from(&fixture.config).unwrap();
-    assert!(roster.workspace_tasks[&1].is_empty());
+    assert!(roster.workspace_tasks[&crate::WorkspaceId::fixture(1)].is_empty());
     assert!(!crate::task_panel::in_workspace(
         &work.tasks[0],
         &crate::task_panel::Location::local(fixture.workspace.dir.clone()),
@@ -2426,11 +2429,11 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
     let store = TaskStore::load(fixture.config.join("tasks.json")).unwrap();
     assert_eq!(store.tasks().len(), 2);
     let catalog = crate::workspace_config::IcedCatalog::read(&fixture.config).unwrap();
-    assert_eq!(catalog.active, 3);
-    let saved = &catalog.workspaces[3];
+    assert_eq!(catalog.active, Some(crate::WorkspaceId::fixture(4)));
+    let saved = &catalog.workspaces()[3];
     assert_ne!(
         crate::workspace_config::iced_layout_key(saved),
-        crate::workspace_config::iced_layout_key(&catalog.workspaces[0])
+        crate::workspace_config::iced_layout_key(&catalog.workspaces()[0])
     );
     let before = tree_snapshot(fixture.root.path());
     let mut publications = 0;
@@ -3246,13 +3249,13 @@ impl IcedFixture {
         let catalog = crate::workspace_config::IcedCatalog::read(&self.config).unwrap();
         let bar = crate::workspace_bar::SavedFacts::read_from(
             &self.config,
-            &catalog.workspaces,
+            &catalog,
             &Default::default(),
             crate::workspace_bar::Colors::new(true),
             tasks,
         )
         .unwrap();
-        let roster = crate::data::RosterFacts::read(&self.config, tasks).unwrap();
+        let roster = crate::data::RosterFacts::read(&catalog, tasks).unwrap();
         let projection = crate::chat::RosterProjection::new(&roster.tasks, &roster.workers, |w| {
             roster.worker_tab(&w.delegation_id, None)
         });
@@ -4274,8 +4277,8 @@ fn tru274_review_f4_persisted_focus_is_loaded_only_by_background_job(
     cx.background_executor.allow_parking();
     let iced = IcedFixture::new();
     let mut catalog = crate::workspace_config::IcedCatalog::read(&iced.config).unwrap();
-    catalog.workspaces[0].chats.clear();
-    let folder = PathBuf::from(&catalog.workspaces[0].dir);
+    catalog.row_for_test(0).chats.clear();
+    let folder = PathBuf::from(&catalog.workspaces()[0].dir);
     crate::work_background::save_focus(&iced.config, &folder, &Focus::AllRecent).unwrap();
     let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
     let mut store = crate::workspace_config::WorkspaceStore::new(&iced.root.path().join("preview"));
@@ -4433,16 +4436,16 @@ fn w6b_is3_issue_group_toggle_persists_per_workspace(cx: &mut gpui::TestAppConte
     .unwrap();
     let desktop = gitterm_core::desktop_store::DesktopStore::open(root.path()).unwrap();
     cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone())));
+    let mut store = crate::workspace_config::WorkspaceStore::new(root.path());
+    let catalog = crate::workspace_config::IcedCatalog::read(root.path()).unwrap();
+    let id = catalog.active.unwrap();
+    let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
+    store.iced = Some(catalog);
+    let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
     let (view, cx) = cx.add_window_view(|_, cx| {
         let mut view = fixture(true);
-        view.workspace.id = 1;
-        let owner = cx.new(|cx| crate::WorkspaceOwner::new(Default::default(), None, cx));
-        view.source = Some(IcedWorkSource {
-            config: root.path().into(),
-            workspaces: vec![saved],
-            repos: vec![],
-            owner: owner.downgrade(),
-        });
+        view.workspace.id = id.token();
+        view.source = Some(cx.global::<IcedWorkSource>().clone());
         view
     });
     view.update_in(cx, |view, window, cx| {
@@ -4451,8 +4454,9 @@ fn w6b_is3_issue_group_toggle_persists_per_workspace(cx: &mut gpui::TestAppConte
     cx.run_until_parked();
     desktop.drain().wait().unwrap();
     let file = crate::workspace_config::IcedCatalog::read(root.path()).unwrap();
+    cx.read(|cx| assert!(owner.read(cx).iced_workspace(id).is_some()));
     assert!(
-        !file.workspaces[0]
+        !file.workspaces()[0]
             .collapsed_issue_groups
             .contains(&gitterm_core::issues::IssueGroup::Done)
     );
@@ -4796,15 +4800,15 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
         .unwrap();
     });
     let (mirror_id, local_id) = shell.read_with(cx, |s, cx| {
-        let workspaces = &s.owner.read(cx).iced_catalog().unwrap().workspaces;
+        let workspaces = &s.owner.read(cx).iced_catalog().unwrap().workspaces();
         let mirror = workspaces
             .iter()
             .position(|w| crate::remote_workspaces::name(w) == Some("Orchard"))
             .unwrap();
         let local = workspaces.iter().position(|w| w.name == "Local").unwrap();
         (
-            crate::WorkspaceId(mirror as u64 + 1),
-            crate::WorkspaceId(local as u64 + 1),
+            crate::WorkspaceId::fixture(mirror as u64 + 1),
+            crate::WorkspaceId::fixture(local as u64 + 1),
         )
     });
     let fake = Arc::new(Fake::default());
@@ -5008,14 +5012,11 @@ fn catalog_refresh_quick_pass(cx: &mut gpui::TestAppContext, compare_rows: bool)
         sidebar.open.insert(Fold::Repo(fixture.repo.clone()));
         sidebar
     });
-    cx.update(|_, cx| {
-        cx.set_global(IcedWorkSource {
-            config: fixture.config.clone(),
-            workspaces: vec![fixture.workspace.clone()],
-            repos: vec![],
-            owner: shell.read(cx).owner.downgrade(),
-        });
-    });
+    let mut store = crate::workspace_config::WorkspaceStore::new(&fixture.config);
+    let catalog = crate::workspace_config::IcedCatalog::read(&fixture.config).unwrap();
+    let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
+    store.iced = Some(catalog);
+    let source_owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
     let rows = |sidebar: &WorkSidebar| {
         sidebar
             .rows()
@@ -5035,9 +5036,10 @@ fn catalog_refresh_quick_pass(cx: &mut gpui::TestAppContext, compare_rows: bool)
     shell.update(cx, |shell, cx| {
         shell
             .work_sidebars
-            .insert(crate::WorkspaceId(1), sidebar.clone());
+            .insert(crate::WorkspaceId::fixture(1), sidebar.clone());
         shell.work_catalog_saved(cx);
     });
+    cx.read(|cx| assert!(source_owner.read(cx).iced_catalog().is_some()));
     let previous = sidebar.read_with(cx, |sidebar, _| sidebar.previous_data.clone());
     crate::data::IcedWorkData::read_with_progress(
         &fixture.config,

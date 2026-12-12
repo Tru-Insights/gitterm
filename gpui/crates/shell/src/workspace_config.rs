@@ -1,6 +1,9 @@
 //! Iced workspace reads and isolated preview metadata persistence.
+use crate::data::{SessionId, WorkspaceId, WorkspaceIds};
 use anyhow::{Context, Result, ensure};
+use gitterm_core::workspace_config::{WorkspaceConfig, WorkspaceTabConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -165,9 +168,9 @@ impl WorkspaceStore {
         let destination = iced_layout_key(&renamed);
         ensure!(
             !self.iced.as_ref().is_some_and(|catalog| catalog
-                .workspaces
+                .workspaces()
                 .iter()
-                .chain(&catalog.closed)
+                .chain(catalog.closed())
                 .any(|other| iced_layout_key(other) == destination)),
             "Another workspace already uses this name and folder"
         );
@@ -272,106 +275,705 @@ mod tests {
 pub(crate) struct IcedCatalog {
     pub source: PathBuf,
     pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
-    pub workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
-    pub closed: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
-    pub claims: std::collections::HashSet<usize>,
-    pub order: Vec<usize>,
-    pub active: usize,
+    workspaces: std::sync::Arc<[WorkspaceConfig]>,
+    closed: std::sync::Arc<[WorkspaceConfig]>,
+    open_ids: Vec<WorkspaceId>,
+    closed_ids: Vec<WorkspaceId>,
+    rows: HashMap<WorkspaceId, CatalogRow>,
+    unresolved: HashSet<WorkspaceId>,
+    ids: WorkspaceIds,
+    pub claims: HashSet<WorkspaceId>,
+    order: Vec<WorkspaceId>,
+    pub active: Option<WorkspaceId>,
     pub repos_on_bar: bool,
 }
+
+#[derive(Clone)]
+struct CatalogRow {
+    index: usize,
+    open: bool,
+    tabs: Vec<SessionId>,
+    tab_indices: HashMap<SessionId, usize>,
+    ambiguous: bool,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum LocationKey<'a> {
+    Local(&'a str),
+    Remote(&'a str, &'a str, &'a str),
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct RowKey<'a> {
+    name: &'a str,
+    dir: &'a str,
+    location: Option<LocationKey<'a>>,
+    legacy: Option<&'a str>,
+}
+impl<'a> From<&'a WorkspaceConfig> for RowKey<'a> {
+    fn from(w: &'a WorkspaceConfig) -> Self {
+        use gitterm_core::remote::config::WorkspaceLocationConfig::*;
+        Self {
+            name: &w.name,
+            dir: &w.dir,
+            location: w.location.as_ref().map(|location| match location {
+                Local { root } => LocationKey::Local(root),
+                RemoteAgent {
+                    remote_id,
+                    workspace_id,
+                    root,
+                } => LocationKey::Remote(remote_id, workspace_id, root),
+            }),
+            legacy: w.remote_session.as_ref().map(|s| s.session_name.as_str()),
+        }
+    }
+}
+
+// None marks a repeated witness, including one used by several tabs in one row.
+fn insert_unique<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, Option<V>>, key: K, value: V) {
+    map.entry(key)
+        .and_modify(|found| *found = None)
+        .or_insert(Some(value));
+}
+
+#[derive(Default)]
+struct RowGroup<'a, T> {
+    rows: Vec<T>,
+    witnesses: HashMap<&'a str, Option<T>>,
+}
+impl<'a, T: Copy> RowGroup<'a, T> {
+    fn add(&mut self, row: T, saved: &'a WorkspaceConfig) {
+        self.rows.push(row);
+        for uid in saved
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.session_uid.as_deref())
+        {
+            insert_unique(&mut self.witnesses, uid, row);
+        }
+    }
+}
+
+fn reconcile_rows<'a>(
+    previous: Option<&IcedCatalog>,
+    incoming: impl Iterator<Item = (usize, &'a WorkspaceConfig)>,
+    receipt: Option<(Option<WorkspaceId>, usize)>,
+) -> (
+    HashMap<usize, WorkspaceId>,
+    HashSet<usize>,
+    HashSet<WorkspaceId>,
+) {
+    let mut before = HashMap::<_, RowGroup<'_, WorkspaceId>>::new();
+    if let Some(previous) = previous {
+        for (id, saved) in previous.all() {
+            if receipt.is_none_or(|(target, _)| Some(id) != target) {
+                before
+                    .entry(RowKey::from(saved))
+                    .or_insert_with(|| RowGroup {
+                        rows: Vec::new(),
+                        witnesses: HashMap::new(),
+                    })
+                    .add(id, saved);
+            }
+        }
+    }
+    let mut after = HashMap::<_, RowGroup<'_, usize>>::new();
+    for (index, saved) in incoming {
+        after
+            .entry(RowKey::from(saved))
+            .or_default()
+            .add(index, saved);
+    }
+    let mut matches = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    let mut unresolved = HashSet::new();
+    for (key, next) in after {
+        let old = before.get(&key);
+        if next.rows.len() == 1 && old.is_some_and(|group| group.rows.len() == 1) {
+            let index = next.rows[0];
+            if receipt.is_none_or(|(_, target)| target != index) {
+                matches.insert(index, old.unwrap().rows[0]);
+            }
+            continue;
+        }
+        if next.rows.len() == 1 && old.is_none() {
+            continue;
+        }
+        let witnessed: HashSet<_> = next.witnesses.values().filter_map(|owner| *owner).collect();
+        let mut forward = HashMap::new();
+        let mut reverse = HashMap::new();
+        if let Some(old) = old {
+            // Ambiguous placeholder rows were never mounted. Repeated reads
+            // of the same duplicates must not keep accumulating their IDs.
+            unresolved.extend(
+                old.rows
+                    .iter()
+                    .copied()
+                    .filter(|id| previous.is_some_and(|catalog| !catalog.is_ambiguous(*id))),
+            );
+            for (uid, next_index) in &next.witnesses {
+                if let (Some(index), Some(Some(id))) = (next_index, old.witnesses.get(uid))
+                    && receipt.is_none_or(|(_, target)| target != *index)
+                {
+                    forward
+                        .entry(*index)
+                        .and_modify(|prior| {
+                            if *prior != Some(*id) {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert(Some(*id));
+                    reverse
+                        .entry(*id)
+                        .and_modify(|prior| {
+                            if *prior != Some(*index) {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert(Some(*index));
+                }
+            }
+        }
+        let mut unmatched = Vec::new();
+        let next_count = next.rows.len();
+        for index in next.rows {
+            if receipt.is_some_and(|(_, target)| target == index) {
+                if !witnessed.contains(&index) && next_count > 1 {
+                    ambiguous.insert(index);
+                }
+                continue;
+            }
+            if let Some(Some(id)) = forward.get(&index)
+                && reverse.get(id) == Some(&Some(index))
+            {
+                matches.insert(index, *id);
+            } else {
+                unmatched.push(index);
+                if old.is_some() || !witnessed.contains(&index) {
+                    ambiguous.insert(index);
+                }
+            }
+        }
+        if let ([index], Some(old)) = (unmatched.as_slice(), old) {
+            let mut remaining = old.rows.iter().copied().filter(|id| {
+                !matches!(reverse.get(id), Some(Some(index)) if matches.get(index) == Some(id))
+            });
+            if let (Some(id), None) = (remaining.next(), remaining.next()) {
+                // Elimination preserves the pane even when the duplicate
+                // still has no caller witness for a transaction.
+                matches.insert(*index, id);
+                if witnessed.contains(index) {
+                    ambiguous.remove(index);
+                }
+            }
+        }
+    }
+    if let Some((Some(id), index)) = receipt {
+        matches.insert(index, id);
+    }
+    (matches, ambiguous, unresolved)
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum TabKey<'a> {
+    Caller(&'a str),
+    Conversation(&'static str, &'a str),
+    Legacy(String),
+}
+impl<'a> TabKey<'a> {
+    fn of(tab: &'a WorkspaceTabConfig) -> Option<Self> {
+        use gitterm_core::chat::types::AgentBackend;
+        if let Some(uid) = &tab.session_uid {
+            return Some(Self::Caller(uid));
+        }
+        if let (Some(agent), Some(conversation)) = (&tab.agent_config, &tab.chat_session_id)
+            && !conversation.is_empty()
+        {
+            let provider = match agent.backend() {
+                AgentBackend::Pi => "pi",
+                AgentBackend::Claude => "claude",
+                AgentBackend::Acp(agent) => agent.program(),
+            };
+            return Some(Self::Conversation(provider, conversation));
+        }
+        serde_json::to_string(tab).ok().map(Self::Legacy)
+    }
+}
+
+fn reconcile_tabs(
+    old: Option<(&WorkspaceConfig, &CatalogRow)>,
+    saved: &WorkspaceConfig,
+) -> Vec<SessionId> {
+    if saved.tabs.is_empty() {
+        return if !saved.is_legacy_remote() && workspace_remote_id(saved).is_none() {
+            vec![
+                old.filter(|(w, _)| w.tabs.is_empty())
+                    .and_then(|(_, row)| row.tabs.first().copied())
+                    .unwrap_or_else(SessionId::allocate),
+            ]
+        } else {
+            vec![]
+        };
+    }
+    let mut previous = HashMap::new();
+    if let Some((workspace, row)) = old {
+        for (tab, id) in workspace.tabs.iter().zip(&row.tabs) {
+            if let Some(key) = TabKey::of(tab) {
+                insert_unique(&mut previous, key, *id);
+            }
+        }
+    }
+    let keys: Vec<_> = saved.tabs.iter().map(TabKey::of).collect();
+    let mut incoming = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            insert_unique(&mut incoming, key, index);
+        }
+    }
+    keys.iter()
+        .enumerate()
+        .map(|(index, key)| {
+            if let Some(key) = key
+                && incoming.get(key) == Some(&Some(index))
+                && let Some(Some(id)) = previous.get(key)
+            {
+                *id
+            } else {
+                SessionId::allocate()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn read_iced_document(
+    config: &Path,
+) -> Result<gitterm_core::workspace_config::WorkspacesFile> {
+    let path = config.join("workspaces.json");
+    gitterm_core::file_read_cache::read(&path, || {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read Iced workspaces {}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse Iced workspaces {}", path.display()))
+    })
+}
+
 impl IcedCatalog {
     pub fn read(config: &Path) -> Result<Self> {
-        let path = config.join("workspaces.json");
-        let file = gitterm_core::file_read_cache::read(&path, || {
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("read Iced workspaces {}", path.display()))?;
-            serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse Iced workspaces {}", path.display()))
-        })?;
-        Ok(Self::from_document(config, file))
+        Ok(Self::from_document(config, read_iced_document(config)?))
     }
     pub(crate) fn from_document(
         config: &Path,
-        mut file: gitterm_core::workspace_config::WorkspacesFile,
+        file: gitterm_core::workspace_config::WorkspacesFile,
     ) -> Self {
-        // Normalize legacy repo records in memory, just as Iced does on restore.
+        Self::from_document_after(config, file, None, None)
+    }
+
+    pub(crate) fn from_document_after(
+        config: &Path,
+        mut file: gitterm_core::workspace_config::WorkspacesFile,
+        previous: Option<&Self>,
+        transition: Option<(WorkspaceId, &WorkspaceConfig)>,
+    ) -> Self {
         file.normalize_repos();
-        let closed = file
-            .workspaces
-            .iter()
-            .filter(|w| !w.active)
-            .cloned()
-            .collect();
-        let mut open: Vec<_> = file
-            .workspaces
-            .into_iter()
-            .filter(|w| w.active)
-            .enumerate()
-            .collect();
+        let mut ranks = HashMap::new();
+        for (rank, agent) in file.remote_agents.iter().enumerate() {
+            ranks.entry(agent.id.as_str()).or_insert(rank + 1);
+        }
+        let mut open = Vec::new();
+        let mut closed = Vec::new();
+        for row in file.workspaces {
+            if row.active {
+                open.push(row);
+            } else {
+                closed.push(row);
+            }
+        }
         let selected = file.active_workspace.min(open.len().saturating_sub(1));
-        // Iced normalizes machines before building the bar, stably within each.
+        let mut open: Vec<_> = open.into_iter().enumerate().collect();
         open.sort_by_key(|(_, w)| match &w.location {
             Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
                 remote_id,
                 ..
-            }) => {
-                1 + file
-                    .remote_agents
-                    .iter()
-                    .position(|a| a.id == *remote_id)
-                    .unwrap_or(usize::MAX / 2)
-            }
-            _ if w.remote_session.is_some() && w.location.is_none() => usize::MAX / 2 + 1,
+            }) => ranks
+                .get(remote_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX / 2),
+            None if w.remote_session.is_some() => usize::MAX / 2 + 1,
             _ => 0,
         });
-        let active = open.iter().position(|(i, _)| *i == selected).unwrap_or(0);
-        Self {
-            source: config.to_owned(),
+        let active = open.iter().position(|(i, _)| *i == selected);
+        let open: Vec<_> = open.into_iter().map(|(_, row)| row).collect();
+        let receipt = transition.and_then(|(id, target)| {
+            let mut candidates = open
+                .iter()
+                .chain(&closed)
+                .enumerate()
+                .filter(|(_, row)| RowKey::from(*row) == RowKey::from(target));
+            let (index, _) = candidates.next()?;
+            (previous.is_some_and(|previous| {
+                previous.get(id).is_some() || previous.unresolved.contains(&id)
+            }) && candidates.next().is_none())
+            .then_some((Some(id), index))
+        });
+        Self::bind(
+            config.to_owned(),
+            file.repos,
+            open,
             closed,
-            claims: Default::default(),
-            order: (0..open.len()).collect(),
-            repos: file.repos,
-            workspaces: open.into_iter().map(|(_, w)| w).collect(),
             active,
-            repos_on_bar: !file.collapsed_repo_groups.iter().any(|g| g == "local"),
+            !file.collapsed_repo_groups.iter().any(|g| g == "local"),
+            previous,
+            receipt,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "binds one complete catalog snapshot"
+    )]
+    fn bind(
+        source: PathBuf,
+        repos: Vec<gitterm_core::workspace_config::RepoConfig>,
+        workspaces: Vec<WorkspaceConfig>,
+        closed: Vec<WorkspaceConfig>,
+        active: Option<usize>,
+        repos_on_bar: bool,
+        previous: Option<&Self>,
+        receipt: Option<(Option<WorkspaceId>, usize)>,
+    ) -> Self {
+        let open_count = workspaces.len();
+        let incoming = workspaces.iter().chain(&closed).enumerate();
+        let (mut matches, ambiguous, mut unresolved) = reconcile_rows(previous, incoming, receipt);
+        if let Some(previous) = previous {
+            unresolved.extend(previous.unresolved.iter().copied());
+        }
+        for id in matches.values() {
+            unresolved.remove(id);
+        }
+        let mut ids = previous.map(|old| old.ids.clone()).unwrap_or_default();
+        let mut rows = HashMap::new();
+        let mut ordered = Vec::new();
+        for (index, saved) in workspaces.iter().chain(&closed).enumerate() {
+            let id = matches.remove(&index).unwrap_or_else(|| ids.allocate());
+            let old = previous.and_then(|old| Some((old.get(id)?, old.rows.get(&id)?)));
+            let open = index < open_count;
+            let tabs = reconcile_tabs(old, saved);
+            let tab_indices = tabs
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| (id, index))
+                .collect();
+            rows.insert(
+                id,
+                CatalogRow {
+                    index: if open { index } else { index - open_count },
+                    open,
+                    tabs,
+                    tab_indices,
+                    ambiguous: ambiguous.contains(&index),
+                },
+            );
+            ordered.push(id);
+        }
+        let closed_ids = ordered.split_off(open_count);
+        let active = active.and_then(|index| ordered.get(index).copied());
+        let claims = previous
+            .into_iter()
+            .flat_map(|old| old.claims.iter().copied())
+            .filter(|id| rows.contains_key(id))
+            .collect();
+        let order = if let Some(old) = previous {
+            let mut kept = HashSet::new();
+            old.order
+                .iter()
+                .copied()
+                .filter(|id| rows.contains_key(id))
+                .chain(ordered.iter().copied())
+                .filter(|id| kept.insert(*id))
+                .collect()
+        } else {
+            ordered.clone()
+        };
+        Self {
+            source,
+            repos,
+            workspaces: workspaces.into(),
+            closed: closed.into(),
+            open_ids: ordered,
+            closed_ids,
+            rows,
+            unresolved,
+            ids,
+            claims,
+            order,
+            active,
+            repos_on_bar,
         }
     }
+
+    pub(crate) fn with_update(
+        &self,
+        saved: LiveWorkspaceSaved,
+        target: Option<WorkspaceId>,
+        append: bool,
+    ) -> Result<(Self, WorkspaceId), String> {
+        let LiveWorkspaceSaved {
+            repos,
+            workspace,
+            mut closed,
+            transition,
+            ..
+        } = saved;
+        let key = RowKey::from(&workspace);
+        let existing: Vec<_> = self
+            .all()
+            .filter(|(_, row)| RowKey::from(*row) == key)
+            .collect();
+        let target = target.or(transition
+            .as_ref()
+            .map(|before| before.resolve(self))
+            .transpose()?);
+        let id = if let Some(target) = target {
+            self.get(target)
+                .ok_or("Workspace is no longer in the saved catalog")?;
+            Some(target)
+        } else {
+            match existing.as_slice() {
+                [] => None,
+                [(id, row)] if !append || !row.active => Some(*id),
+                _ if append => None,
+                _ => {
+                    let (matches, _, _) =
+                        reconcile_rows(Some(self), [(0, &workspace)].into_iter(), None);
+                    Some(*matches.get(&0).ok_or("Workspace identity is ambiguous")?)
+                }
+            }
+        };
+        let mut open = self.workspaces.to_vec();
+        let previous = id
+            .and_then(|id| self.rows.get(&id))
+            .filter(|row| row.open)
+            .map(|row| row.index);
+        let index = if workspace.active {
+            if let Some(index) = previous {
+                open[index] = workspace;
+                index
+            } else {
+                open.push(workspace);
+                open.len() - 1
+            }
+        } else {
+            if let Some(index) = previous {
+                open.remove(index);
+            }
+            let mut matches = closed.iter().enumerate().filter(|(_, candidate)| {
+                RowKey::from(*candidate) == key && candidate.chats == workspace.chats
+            });
+            match (matches.next(), matches.next()) {
+                (Some((index, _)), None) => {
+                    closed[index] = workspace;
+                    open.len() + index
+                }
+                (None, None) => {
+                    closed.push(workspace);
+                    open.len() + closed.len() - 1
+                }
+                _ => return Err("Workspace identity is ambiguous".into()),
+            }
+        };
+        let mut next = Self::bind(
+            self.source.clone(),
+            repos,
+            open,
+            closed,
+            None,
+            self.repos_on_bar,
+            Some(self),
+            Some((id, index)),
+        );
+        let id = next
+            .open_ids
+            .iter()
+            .chain(&next.closed_ids)
+            .nth(index)
+            .copied()
+            .expect("published row has a handle");
+        next.active = self
+            .active
+            .filter(|id| next.is_open(*id))
+            .or_else(|| next.open_ids.first().copied());
+        Ok((next, id))
+    }
+
+    pub(crate) fn get(&self, id: WorkspaceId) -> Option<&WorkspaceConfig> {
+        let row = self.rows.get(&id)?;
+        Some(if row.open {
+            &self.workspaces[row.index]
+        } else {
+            &self.closed[row.index]
+        })
+    }
+    pub(crate) fn is_open(&self, id: WorkspaceId) -> bool {
+        self.rows.get(&id).is_some_and(|row| row.open)
+    }
+    pub(crate) fn is_ambiguous(&self, id: WorkspaceId) -> bool {
+        self.unresolved.contains(&id) || self.rows.get(&id).is_some_and(|row| row.ambiguous)
+    }
+    pub(crate) fn open(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
+        self.open_ids.iter().copied().zip(self.workspaces.iter())
+    }
+    pub(crate) fn closed_rows(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
+        self.closed_ids.iter().copied().zip(self.closed.iter())
+    }
+    pub(crate) fn all(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
+        self.open().chain(self.closed_rows())
+    }
+    pub(crate) fn workspaces(&self) -> &[WorkspaceConfig] {
+        &self.workspaces
+    }
+    pub(crate) fn closed(&self) -> &[WorkspaceConfig] {
+        &self.closed
+    }
+    pub(crate) fn shared_open(&self) -> std::sync::Arc<[WorkspaceConfig]> {
+        self.workspaces.clone()
+    }
+    pub(crate) fn shared_closed(&self) -> std::sync::Arc<[WorkspaceConfig]> {
+        self.closed.clone()
+    }
+    pub(crate) fn tab_ids(&self, id: WorkspaceId) -> &[SessionId] {
+        self.rows.get(&id).map_or(&[], |row| &row.tabs)
+    }
+    pub(crate) fn tab_index(&self, workspace: WorkspaceId, session: SessionId) -> Option<usize> {
+        self.rows
+            .get(&workspace)?
+            .tab_indices
+            .get(&session)
+            .copied()
+    }
+    pub(crate) fn transfer_tab(
+        &mut self,
+        workspace: WorkspaceId,
+        conversation: &str,
+        session: SessionId,
+    ) -> Option<(usize, Option<String>)> {
+        let saved = self.get(workspace)?;
+        let mut matches = saved
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.chat_session_id.as_deref() == Some(conversation));
+        let (index, tab) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let caller = tab.session_uid.clone();
+        let row = self.rows.get_mut(&workspace)?;
+        let prior = std::mem::replace(&mut row.tabs[index], session);
+        row.tab_indices.remove(&prior);
+        row.tab_indices.insert(session, index);
+        Some((index, caller))
+    }
+
+    pub(crate) fn bind_mounted_tabs(
+        &mut self,
+        workspace: WorkspaceId,
+        mounted: &HashMap<String, SessionId>,
+    ) {
+        let Some(row) = self.rows.get_mut(&workspace) else {
+            return;
+        };
+        let saved = if row.open {
+            &self.workspaces[row.index]
+        } else {
+            &self.closed[row.index]
+        };
+        let mut witnesses = HashMap::new();
+        for (index, tab) in saved.tabs.iter().enumerate() {
+            if let Some(uid) = tab.session_uid.as_deref() {
+                insert_unique(&mut witnesses, uid, index);
+            }
+        }
+        for (uid, &session) in mounted {
+            if let Some(Some(index)) = witnesses.get(uid.as_str()) {
+                let prior = std::mem::replace(&mut row.tabs[*index], session);
+                row.tab_indices.remove(&prior);
+                row.tab_indices.insert(session, *index);
+            }
+        }
+    }
+    pub(crate) fn ordered_ids(&self) -> &[WorkspaceId] {
+        &self.order
+    }
+    pub(crate) fn move_to_end(&mut self, id: WorkspaceId) {
+        if self.is_open(id) {
+            self.order.retain(|candidate| *candidate != id);
+            self.order.push(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_order_for_test(&mut self, order: Vec<WorkspaceId>) {
+        self.order = order;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_rows_for_test(&mut self, rows: Vec<WorkspaceConfig>, active: usize) {
+        // Tests replace fixture rows in place, including intentional mock
+        // machine or directory transitions.
+        let mut previous = self.clone();
+        for (old, new) in std::sync::Arc::make_mut(&mut previous.workspaces)
+            .iter_mut()
+            .zip(&rows)
+        {
+            old.name.clone_from(&new.name);
+            old.dir.clone_from(&new.dir);
+            old.location.clone_from(&new.location);
+            old.remote_session.clone_from(&new.remote_session);
+        }
+        *self = Self::bind(
+            self.source.clone(),
+            self.repos.clone(),
+            rows,
+            self.closed.to_vec(),
+            Some(active),
+            self.repos_on_bar,
+            Some(&previous),
+            None,
+        );
+    }
+    #[cfg(test)]
+    pub(crate) fn row_for_test(&mut self, index: usize) -> &mut WorkspaceConfig {
+        &mut std::sync::Arc::make_mut(&mut self.workspaces)[index]
+    }
+
     pub fn bar_layout(
         &self,
         active: Option<crate::data::WorkspaceId>,
     ) -> gitterm_core::workspace::BarLayout {
         use gitterm_core::workspace::{BarChip, bar_layout};
-        let order = self.ordered_indices();
-        let chips: Vec<_> = order
+        let chips: Vec<_> = self
+            .order
             .iter()
-            .map(|&index| (index, &self.workspaces[index]))
-            .map(|(index, w)| BarChip {
+            .map(|&id| (id, self.get(id).expect("ordered workspace")))
+            .map(|(id, w)| BarChip {
                 group: iced_group(w),
                 work: crate::remote_workspaces::name(w).is_some()
-                    || gitterm_core::work::catalog::is_work(&w.chats, self.claims.contains(&index)),
+                    || gitterm_core::work::catalog::is_work(&w.chats, self.claims.contains(&id)),
                 parked: !w.active,
                 host_mirror: stays_on_bar(w),
             })
             .collect();
-        let active = active
-            .and_then(|id| id.0.checked_sub(1))
-            .map(|i| i as usize)
-            .unwrap_or(self.active);
-        let active = order.iter().position(|&index| index == active).unwrap_or(0);
+        let active = active.or(self.active);
+        let active = self
+            .order
+            .iter()
+            .position(|id| Some(*id) == active)
+            .unwrap_or(0);
         bar_layout(&chips, active, self.repos_on_bar)
     }
-    pub(crate) fn ordered_indices(&self) -> Vec<usize> {
-        if self.order.is_empty() {
-            (0..self.workspaces.len()).collect()
-        } else {
-            self.order.clone()
-        }
-    }
-    pub fn visible_order(&self, active: Option<crate::data::WorkspaceId>) -> Vec<usize> {
-        let order = self.ordered_indices();
+    pub fn visible_order(&self, active: Option<WorkspaceId>) -> Vec<WorkspaceId> {
         gitterm_core::workspace::visible_order(&self.bar_layout(active))
             .into_iter()
-            .map(|index| order[index])
+            .map(|index| self.order[index])
             .collect()
     }
 }
@@ -382,6 +984,49 @@ pub(crate) fn stays_on_bar(w: &gitterm_core::workspace_config::WorkspaceConfig) 
         w.location,
         Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
     )
+}
+
+pub(crate) fn read_bound_row<'a>(
+    file: &'a gitterm_core::workspace_config::WorkspacesFile,
+    saved: &WorkspaceConfig,
+) -> Result<&'a WorkspaceConfig, String> {
+    let key = RowKey::from(saved);
+    let mut matching = file
+        .workspaces
+        .iter()
+        .filter(|row| row.active && RowKey::from(*row) == key);
+    let first = matching.next().ok_or("Workspace is no longer open")?;
+    let Some(second) = matching.next() else {
+        return Ok(first);
+    };
+    let mut witnessed = HashMap::new();
+    for tab in &saved.tabs {
+        if let Some(uid) = tab.session_uid.as_deref() {
+            insert_unique(&mut witnessed, uid, ());
+        }
+    }
+    let mut projections = HashMap::new();
+    let candidates: Vec<_> = std::iter::once(first)
+        .chain(std::iter::once(second))
+        .chain(matching)
+        .collect();
+    for (index, row) in candidates.iter().enumerate() {
+        for uid in row.tabs.iter().filter_map(|tab| tab.session_uid.as_deref()) {
+            if witnessed.get(uid).is_some_and(Option::is_some) {
+                insert_unique(&mut projections, uid, index);
+            }
+        }
+    }
+    let mut indices = projections.values().filter_map(|index| *index);
+    let index = indices.next().ok_or("Workspace identity is ambiguous")?;
+    if indices.any(|other| other != index) {
+        return Err("Workspace identity is ambiguous".into());
+    }
+    Ok(candidates[index])
+}
+
+pub(crate) fn same_saved_workspace(left: &WorkspaceConfig, right: &WorkspaceConfig) -> bool {
+    RowKey::from(left) == RowKey::from(right)
 }
 
 pub(crate) fn iced_group(w: &gitterm_core::workspace_config::WorkspaceConfig) -> String {
@@ -622,29 +1267,32 @@ mod iced_tests {
         let catalog = IcedCatalog::read(dir.path()).unwrap();
         assert_eq!(
             catalog
-                .workspaces
+                .workspaces()
                 .iter()
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>(),
             ["Folder", "Named work"]
         );
-        assert_eq!(catalog.active, 1); // Saved index addresses OPEN entries.
-        assert_eq!(catalog.visible_order(None), [1, 0]);
+        assert_eq!(catalog.active, Some(WorkspaceId::fixture(2))); // Saved index addresses OPEN entries.
         assert_eq!(
-            catalog.workspaces[1].repos,
+            catalog.visible_order(None),
+            [WorkspaceId::fixture(2), WorkspaceId::fixture(1)]
+        );
+        assert_eq!(
+            catalog.workspaces()[1].repos,
             ["/fixture/api", "/fixture/shared"]
         );
         let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
         assert_eq!(model.workspaces.len(), 2);
         assert_eq!(model.workspaces[1].folder, PathBuf::from("/fixture/shared"));
-        assert_eq!(model.active(), Some(crate::data::WorkspaceId(2)));
+        assert_eq!(model.active(), Some(crate::data::WorkspaceId::fixture(2)));
         assert_ne!(
-            iced_layout_key(&catalog.workspaces[0]),
-            iced_layout_key(&catalog.workspaces[1])
+            iced_layout_key(&catalog.workspaces()[0]),
+            iced_layout_key(&catalog.workspaces()[1])
         );
-        let sessions = crate::data::iced_sessions(&catalog.workspaces[1]);
+        let sessions = crate::data::iced_sessions(&catalog.workspaces()[1]);
         assert_eq!(sessions.len(), 2); // Owned chats are not extra open tabs.
-        assert_eq!(catalog.workspaces[1].chats, ["chat-1", "chat-2"]);
+        assert_eq!(catalog.workspaces()[1].chats, ["chat-1", "chat-2"]);
         // Unindexed conversations keep Iced's repo fallback, not their id (ST1).
         assert_eq!(sessions[1].title, "api");
         assert_ne!(sessions[0].id, sessions[1].id);
@@ -759,22 +1407,25 @@ mod iced_projection_tests {
         let catalog = IcedCatalog::read(dir.path()).unwrap();
         assert_eq!(
             catalog
-                .workspaces
+                .workspaces()
                 .iter()
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>(),
             ["Folder", "Work", "Remote"]
         );
-        assert_eq!(catalog.active, 1);
-        assert_eq!(catalog.visible_order(None), [1, 2]);
+        assert_eq!(catalog.active, Some(WorkspaceId::fixture(2)));
         assert_eq!(
-            catalog.visible_order(Some(crate::data::WorkspaceId(3))),
-            [1, 2]
+            catalog.visible_order(None),
+            [WorkspaceId::fixture(2), WorkspaceId::fixture(3)]
         );
-        assert_eq!(crate::data::iced_active_tab(&catalog.workspaces[1]), 1);
+        assert_eq!(
+            catalog.visible_order(Some(crate::data::WorkspaceId::fixture(3))),
+            [WorkspaceId::fixture(2), WorkspaceId::fixture(3)]
+        );
+        assert_eq!(crate::data::iced_active_tab(&catalog.workspaces()[1]), 1);
         let mut model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
         model.dispatch(
-            crate::workspace_status::Intent::Activate(crate::data::WorkspaceId(3)),
+            crate::workspace_status::Intent::Activate(crate::data::WorkspaceId::fixture(3)),
             std::time::Instant::now(),
         );
         // Remote Files/Git now uses the same status reducer; the owner routes
@@ -821,7 +1472,7 @@ mod iced_projection_tests {
             let shell = shell.read(cx);
             assert_eq!(
                 shell.active_workspace(cx),
-                Some(crate::data::WorkspaceId(2))
+                Some(crate::data::WorkspaceId::fixture(2))
             );
             let active = shell.active(cx);
             assert_eq!(active.active_session, Some(active.sessions[1].id));
@@ -916,7 +1567,9 @@ mod preview_terminal_restore_test {
             ));
             assert!(imported.session.is_none());
             assert!(matches!(
-                state.panes["session-777"].read(cx).content,
+                state.panes[&crate::session_pane_id(state.sessions[1].id)]
+                    .read(cx)
+                    .content,
                 crate::pane::PaneContent::Terminal(_)
             ));
             assert_eq!(state.store.terminals.as_ref().unwrap()[0].id, 777);
@@ -983,6 +1636,7 @@ pub(crate) enum LiveWorkspaceAction {
         remote_id: String,
         cwd: PathBuf,
         repo_root: Option<PathBuf>,
+        active: Option<SavedWorkspaceTarget>,
         running: Vec<gitterm_core::workspace_config::WorkspaceTarget>,
     },
     ChatFolder {
@@ -1015,10 +1669,173 @@ pub(crate) enum LiveWorkspaceAction {
     },
 }
 
+/// Saved address captured from a validated runtime row. Lifecycle is part of
+/// the address, including closed rows whose panes still run.
+#[derive(Clone)]
+pub(crate) struct SavedWorkspaceTarget {
+    target: gitterm_core::workspace_config::WorkspaceTarget,
+    active: bool,
+    witnesses: HashSet<String>,
+}
+impl SavedWorkspaceTarget {
+    pub(crate) fn of(row: &WorkspaceConfig) -> Self {
+        let mut witnesses = HashMap::new();
+        for uid in row.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
+            insert_unique(&mut witnesses, uid, ());
+        }
+        Self {
+            target: gitterm_core::workspace_config::WorkspaceTarget::of(row),
+            active: row.active,
+            witnesses: witnesses
+                .into_iter()
+                .filter_map(|(uid, seen)| seen.map(|_| uid.clone()))
+                .collect(),
+        }
+    }
+    pub(crate) fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+    pub(crate) fn matches(&self, row: &WorkspaceConfig) -> bool {
+        self.active == row.active && self.target.matches(row)
+    }
+    pub(crate) fn resolve(&self, catalog: &IcedCatalog) -> Result<WorkspaceId, String> {
+        let (id, _) = self.address(catalog.all())?;
+        if catalog.is_ambiguous(id) {
+            return Err("Workspace identity is ambiguous".into());
+        }
+        Ok(id)
+    }
+    pub(crate) fn target(&self) -> &gitterm_core::workspace_config::WorkspaceTarget {
+        &self.target
+    }
+    pub(crate) fn index(
+        &self,
+        file: &gitterm_core::workspace_config::WorkspacesFile,
+    ) -> Result<usize, String> {
+        self.write_address(file).map(|(index, _)| index)
+    }
+    pub(crate) fn write_address<'a>(
+        &self,
+        file: &'a gitterm_core::workspace_config::WorkspacesFile,
+    ) -> Result<(usize, Option<&'a str>), String> {
+        self.address(file.workspaces.iter().enumerate())
+    }
+    fn address<'a, T: Copy + Eq>(
+        &self,
+        rows: impl Iterator<Item = (T, &'a WorkspaceConfig)>,
+    ) -> Result<(T, Option<&'a str>), String> {
+        let mut rows = rows.filter(|(_, row)| self.matches(row));
+        let first = rows
+            .next()
+            .ok_or("Workspace is no longer in the saved catalog")?;
+        let Some(second) = rows.next() else {
+            return Ok((first.0, None));
+        };
+        let mut witnesses = HashMap::new();
+        for (id, row) in [first, second].into_iter().chain(rows) {
+            for uid in row.tabs.iter().filter_map(|tab| tab.session_uid.as_deref()) {
+                if self.witnesses.contains(uid) {
+                    insert_unique(&mut witnesses, uid, id);
+                }
+            }
+        }
+        let mut unique = witnesses
+            .into_iter()
+            .filter_map(|(uid, id)| id.map(|id| (id, uid)));
+        if let Some((id, uid)) = unique.next()
+            && unique.all(|(other, _)| other == id)
+        {
+            return Ok((id, Some(uid)));
+        }
+        Err("Workspace identity is ambiguous".into())
+    }
+}
+
+/// Transaction-time main-tab address, captured from an issued pane binding.
+#[derive(Clone)]
+pub(crate) struct SavedTabTarget(WorkspaceTabConfig);
+impl SavedTabTarget {
+    pub(crate) fn of(tab: &WorkspaceTabConfig) -> Self {
+        Self(tab.clone())
+    }
+    pub(crate) fn index(&self, tabs: &[WorkspaceTabConfig]) -> Result<Option<usize>, String> {
+        let expected = TabKey::of(&self.0).ok_or("Saved tab identity could not be read")?;
+        let mut matches = tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| TabKey::of(tab).as_ref() == Some(&expected));
+        let first = matches.next().map(|(index, _)| index);
+        if matches.next().is_some() {
+            return Err("Tab identity is ambiguous".into());
+        }
+        Ok(first)
+    }
+}
+
+pub(crate) type TabUpdate = (SavedTabTarget, WorkspaceTabConfig);
+
+pub(crate) fn resolve_tab_updates(
+    tabs: &[WorkspaceTabConfig],
+    mounted: Vec<TabUpdate>,
+) -> Result<Vec<(usize, WorkspaceTabConfig)>, String> {
+    mounted
+        .into_iter()
+        .map(|(target, tab)| {
+            let index = target
+                .index(tabs)?
+                .ok_or("Mounted terminal is no longer in the saved inventory")?;
+            Ok((index, tab))
+        })
+        .collect()
+}
+
+pub(crate) type WorkspaceAcknowledgement = (u64, gitterm_core::workspace_config::WorkspacesFile);
+
+pub(crate) type LiveCloseReceipt = gitterm_core::desktop_store::Receipt<Option<LiveWorkspaceSaved>>;
+
 pub(crate) struct LiveWorkspaceSaved {
     pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
     pub workspace: gitterm_core::workspace_config::WorkspaceConfig,
     pub closed: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
+    pub transition: Option<SavedWorkspaceTarget>,
+    pub order: Option<u64>,
+}
+
+impl LiveWorkspaceSaved {
+    pub(crate) fn wait(
+        receipt: gitterm_core::desktop_store::Receipt<Self>,
+    ) -> Result<Self, String> {
+        let (order, mut saved) = receipt.wait_ordered()?;
+        saved.order = Some(order);
+        Ok(saved)
+    }
+
+    pub(crate) fn wait_close(receipt: LiveCloseReceipt) -> Result<Option<Self>, String> {
+        let (order, saved) = receipt.wait_ordered()?;
+        Ok(saved.map(|mut saved| {
+            saved.order = Some(order);
+            saved
+        }))
+    }
+
+    pub(crate) fn from_document(
+        file: &gitterm_core::workspace_config::WorkspacesFile,
+        index: usize,
+    ) -> Self {
+        Self {
+            workspace: file.workspaces[index].clone(),
+            transition: None,
+            order: None,
+            repos: file.repos.clone(),
+            closed: file
+                .workspaces
+                .iter()
+                .filter(|w| !w.active)
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 pub(crate) fn workspace_remote_id(
@@ -1035,10 +1852,20 @@ pub(crate) fn workspace_remote_id(
 
 /// Runs on a background executor; DesktopStore owns the complete document and
 /// publishes no candidate on a failed save. UI callers apply effects only on Ok.
+#[cfg(test)]
 pub(crate) fn save_live_workspace(
     store: &gitterm_core::desktop_store::DesktopStore,
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
+) -> Result<LiveWorkspaceSaved, String> {
+    save_live_workspace_for(store, action, active, None)
+}
+
+pub(crate) fn save_live_workspace_for(
+    store: &gitterm_core::desktop_store::DesktopStore,
+    action: LiveWorkspaceAction,
+    active: Option<gitterm_core::park::Key>,
+    bound: Option<SavedWorkspaceTarget>,
 ) -> Result<LiveWorkspaceSaved, String> {
     use gitterm_core::{park, workspace_config::ParkedInfo};
     let created = if let LiveWorkspaceAction::Create { name, home, .. } = &action {
@@ -1060,29 +1887,111 @@ pub(crate) fn save_live_workspace(
         LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
         _ => None,
     };
-    let result = store
-        .transact_workspaces(move |file| {
-            let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
-            let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
-            let target = match &action {
-                LiveWorkspaceAction::LocalFolder { .. } | LiveWorkspaceAction::Create { .. } | LiveWorkspaceAction::ChatFolder { .. } | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
-                LiveWorkspaceAction::Park { key, .. } | LiveWorkspaceAction::Resume { key, .. } | LiveWorkspaceAction::Done(key) | LiveWorkspaceAction::Return { key, .. } => Some(key),
+    let result = LiveWorkspaceSaved::wait(store.transact_workspaces_with(
+        move |file| {
+            let previous_active = active
+                .as_ref()
+                .and_then(|key| {
+                    file.workspaces
+                        .iter()
+                        .filter(|w| w.active)
+                        .position(|w| key.matches(w))
+                })
+                .unwrap_or(file.active_workspace);
+            let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action {
+                Some(*ordinal)
+            } else {
+                None
             };
-            if let Some(key) = target && file.workspaces.iter().filter(|w| key.matches(w)).count() > 1 {
-                return Err(format!("Several saved workspaces are named {} in {}; this workspace cannot be changed in Live.", key.name, key.dir));
-            }
-            let mut workspace = match action {
-                LiveWorkspaceAction::LocalFolder { dir, new_workspace, active, session_uid } => {
-                    open_local_folder(file, &dir, new_workspace, active.as_ref(), session_uid)?
+            let target = match &action {
+                LiveWorkspaceAction::LocalFolder { .. }
+                | LiveWorkspaceAction::Create { .. }
+                | LiveWorkspaceAction::ChatFolder { .. }
+                | LiveWorkspaceAction::RemoteChatFolder { .. } => None,
+                LiveWorkspaceAction::Park { key, .. }
+                | LiveWorkspaceAction::Resume { key, .. }
+                | LiveWorkspaceAction::Done(key)
+                | LiveWorkspaceAction::Return { key, .. } => Some(key),
+            };
+            let prepared = if let Some(bound) = &bound {
+                Some(bound.index(file)?)
+            } else if let Some(key) = target {
+                let mut matching = file
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| key.matches(row));
+                let first = matching.next().map(|(index, _)| index);
+                if matching.next().is_some() {
+                    return Err("Workspace identity is ambiguous".into());
                 }
-                LiveWorkspaceAction::RemoteChatFolder { remote_id, cwd, repo_root, running } => {
-                    file.open_remote_chat_workspace(&remote_id, &cwd, repo_root.as_deref(), &running)?
+                first
+            } else {
+                None
+            };
+            let mut transition = None;
+            let removed = matches!(
+                &action,
+                LiveWorkspaceAction::Park { .. }
+                    | LiveWorkspaceAction::Resume { .. }
+                    | LiveWorkspaceAction::Return { .. }
+            );
+            let mut result_index = matches!(&action, LiveWorkspaceAction::Done(_))
+                .then_some(prepared)
+                .flatten();
+            let workspace = match action {
+                LiveWorkspaceAction::LocalFolder {
+                    dir,
+                    new_workspace,
+                    active,
+                    session_uid,
+                } => open_local_folder(
+                    file,
+                    &dir,
+                    new_workspace,
+                    active.as_ref(),
+                    session_uid,
+                    &mut transition,
+                )?,
+                LiveWorkspaceAction::RemoteChatFolder {
+                    remote_id,
+                    cwd,
+                    repo_root,
+                    active,
+                    running,
+                } => {
+                    let active = active.and_then(|target| target.index(file).ok());
+                    file.open_remote_chat_workspace(
+                        &remote_id,
+                        &cwd,
+                        repo_root.as_deref(),
+                        active,
+                        &running,
+                    )?
                 }
                 LiveWorkspaceAction::ChatFolder { name, dir } => {
                     use gitterm_core::settings::WorkspaceColor as C;
-                    let colors = [C::Lavender, C::Blue, C::Green, C::Peach, C::Pink, C::Yellow, C::Red, C::Teal];
-                    let used: Vec<_> = file.workspaces.iter().filter(|w| w.active).map(|w| w.color).collect();
-                    let color = colors.iter().copied().find(|c| !used.contains(c)).unwrap_or(colors[used.len() % colors.len()]);
+                    let colors = [
+                        C::Lavender,
+                        C::Blue,
+                        C::Green,
+                        C::Peach,
+                        C::Pink,
+                        C::Yellow,
+                        C::Red,
+                        C::Teal,
+                    ];
+                    let used: Vec<_> = file
+                        .workspaces
+                        .iter()
+                        .filter(|w| w.active)
+                        .map(|w| w.color)
+                        .collect();
+                    let color = colors
+                        .iter()
+                        .copied()
+                        .find(|c| !used.contains(c))
+                        .unwrap_or(colors[used.len() % colors.len()]);
                     new_work_config(&name, &dir, color, Default::default())
                 }
                 LiveWorkspaceAction::Create { name, start, .. } => {
@@ -1125,10 +2034,8 @@ pub(crate) fn save_live_workspace(
                     bottom_terminals,
                     active_tab,
                 } => {
-                    let index = file
-                        .workspaces
-                        .iter()
-                        .position(|w| key.matches(w) && (w.active || w.is_parked()))
+                    let index = prepared
+                        .filter(|&i| file.workspaces[i].active || file.workspaces[i].is_parked())
                         .ok_or_else(|| format!("Workspace {} is no longer open", key.name))?;
                     let mut workspace = park::parked_config(
                         file.workspaces.remove(index),
@@ -1143,12 +2050,18 @@ pub(crate) fn save_live_workspace(
                     // and fields this desktop cannot render.
                     for tab in &mut tabs {
                         if tab.session_uid.is_some()
-                            && let Some(confirmed) = workspace.tabs.iter().find(|saved| saved.session_uid == tab.session_uid) {
+                            && let Some(confirmed) = workspace
+                                .tabs
+                                .iter()
+                                .find(|saved| saved.session_uid == tab.session_uid)
+                        {
                             let mut extra = confirmed.extra.clone();
                             extra.extend(tab.extra.clone());
                             tab.extra = extra;
                             if confirmed.chat_session_id.is_some()
-                                && (tab.chat_session_id.is_none() || tab.chat_session_id == confirmed.chat_session_id) {
+                                && (tab.chat_session_id.is_none()
+                                    || tab.chat_session_id == confirmed.chat_session_id)
+                            {
                                 tab.chat_session_id = confirmed.chat_session_id.clone();
                                 tab.agent_config = confirmed.agent_config.clone();
                                 tab.repo_dir = confirmed.repo_dir.clone();
@@ -1163,99 +2076,180 @@ pub(crate) fn save_live_workspace(
                     }
                     workspace
                 }
-                LiveWorkspaceAction::Resume { key, reopen, for_chat, open } => {
-                    if for_chat && let Some(workspace) = file.workspaces.iter_mut().find(|w| key.matches(w) && w.done_at.is_some()) {
+                LiveWorkspaceAction::Resume {
+                    key,
+                    reopen,
+                    for_chat,
+                    open,
+                } => {
+                    if for_chat
+                        && let Some(workspace) = prepared
+                            .map(|index| &mut file.workspaces[index])
+                            .filter(|w| w.done_at.is_some())
+                    {
                         workspace.tabs.clear();
                         workspace.bottom_terminals.clear();
                         workspace.active_tab = None;
                     }
-                    if reopen {
-                        park::reopen_done(&mut file.workspaces, &key);
+                    if reopen
+                        && let Some(index) = prepared
+                        && !file.workspaces[index].active
+                    {
+                        file.workspaces[index].done_at = None;
                     }
-                    let index = file
-                        .workspaces
-                        .iter()
-                        .position(|w| key.matches(w) && w.is_parked())
+                    let index = prepared
+                        .filter(|&i| file.workspaces[i].is_parked())
                         .ok_or_else(|| format!("Workspace {} is no longer parked", key.name))?;
                     let mut workspace = file.workspaces.remove(index);
                     // Reuse Iced's conversation ownership and active-tab mapping.
                     let state = park::State {
-                        open: file.workspaces.iter().filter(|w| w.active || open.iter().any(|key| key.matches(w))).map(|w| park::OpenWorkspace {
-                            target: park::Target { uid: 0, tabs: vec![] },
-                            key: park::Key { name: w.name.clone(), dir: w.dir.clone() },
-                            running: None, remote_id: workspace_remote_id(w),
-                            conversations: w.tabs.iter().filter_map(|t| t.chat_session_id.clone()).collect(),
-                        }).collect(),
+                        open: file
+                            .workspaces
+                            .iter()
+                            .filter(|w| w.active || open.iter().any(|key| key.matches(w)))
+                            .map(|w| park::OpenWorkspace {
+                                target: park::Target {
+                                    uid: 0,
+                                    tabs: vec![],
+                                },
+                                key: park::Key {
+                                    name: w.name.clone(),
+                                    dir: w.dir.clone(),
+                                },
+                                running: None,
+                                remote_id: workspace_remote_id(w),
+                                conversations: w
+                                    .tabs
+                                    .iter()
+                                    .filter_map(|t| t.chat_session_id.clone())
+                                    .collect(),
+                            })
+                            .collect(),
                         closed: vec![],
                     };
-                    let park::Effect::FilteredRestore { indices, active_tab } = state.reduce(park::Intent::FilterRestore {
-                        remote_id: workspace_remote_id(&workspace), tabs: workspace.tabs.iter().map(|t| t.session_identity()).collect(), active_tab: workspace.active_tab,
-                    }) else { unreachable!("filter restore effect") };
-                    workspace.tabs = workspace.tabs.into_iter().enumerate().filter_map(|(i,t)| indices.contains(&i).then_some(t)).collect();
+                    let park::Effect::FilteredRestore {
+                        indices,
+                        active_tab,
+                    } = state.reduce(park::Intent::FilterRestore {
+                        remote_id: workspace_remote_id(&workspace),
+                        tabs: workspace
+                            .tabs
+                            .iter()
+                            .map(|t| t.session_identity())
+                            .collect(),
+                        active_tab: workspace.active_tab,
+                    })
+                    else {
+                        unreachable!("filter restore effect")
+                    };
+                    workspace.tabs = workspace
+                        .tabs
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| indices.contains(&i).then_some(t))
+                        .collect();
                     workspace.active_tab = active_tab;
                     if workspace.tabs.is_empty() {
-                        workspace.tabs.push(gitterm_core::workspace_config::WorkspaceTabConfig {
-                            extra: Default::default(),
-                            dir: workspace.dir.clone(), repo_dir: Some(workspace.dir.clone()), startup_command: None, tab_kind: None, agent_config: None, chat_session_id: None, task_id: None, task_session_id: None, worker_shutdown_refused: false, session_uid: None,
-                        });
+                        workspace
+                            .tabs
+                            .push(gitterm_core::workspace_config::WorkspaceTabConfig {
+                                extra: Default::default(),
+                                dir: workspace.dir.clone(),
+                                repo_dir: Some(workspace.dir.clone()),
+                                startup_command: None,
+                                tab_kind: None,
+                                agent_config: None,
+                                chat_session_id: None,
+                                task_id: None,
+                                task_session_id: None,
+                                worker_shutdown_refused: false,
+                                session_uid: None,
+                            });
                         workspace.active_tab = Some(0);
                     }
-                    for tab in &mut workspace.tabs { if tab.session_uid.is_none() { tab.session_uid = Some(crate::sessions::fresh_target().session_uid); } }
+                    for tab in &mut workspace.tabs {
+                        if tab.session_uid.is_none() {
+                            tab.session_uid = Some(crate::sessions::fresh_target().session_uid);
+                        }
+                    }
                     workspace.active = true;
                     workspace.parked = None;
                     workspace.done_at = None;
                     workspace
                 }
                 LiveWorkspaceAction::Return { key, .. } => {
-                    let index = file.workspaces.iter().position(|w| key.matches(w) && w.is_parked()).ok_or_else(|| format!("Workspace {} is no longer parked", key.name))?;
+                    let index = prepared
+                        .filter(|&i| file.workspaces[i].is_parked())
+                        .ok_or_else(|| format!("Workspace {} is no longer parked", key.name))?;
                     let mut workspace = file.workspaces.remove(index);
                     workspace.active = true;
                     workspace.parked = None;
                     workspace
                 }
                 LiveWorkspaceAction::Done(key) => {
-                    if !park::finish_parked(
-                        &mut file.workspaces,
-                        &key,
-                        chrono::Utc::now().to_rfc3339(),
-                    ) {
-                        return Err(format!("Workspace {} is no longer parked", key.name));
-                    }
-                    file.workspaces
-                        .iter()
-                        .find(|w| key.matches(w) && !w.active && w.done_at.is_some())
-                        .unwrap()
-                        .clone()
+                    let index = prepared
+                        .filter(|&i| file.workspaces[i].is_parked())
+                        .ok_or_else(|| format!("Workspace {} is no longer parked", key.name))?;
+                    file.workspaces[index].done_at = Some(chrono::Utc::now().to_rfc3339());
+                    file.workspaces[index].clone()
                 }
             };
             // Mirror Iced's open-then-closed full-document order. Running parks are
             // saved closed too; their runtime ownership stays exclusively in Shell.
             let identity = gitterm_core::workspace_config::WorkspaceTarget::of(&workspace);
-            if !file.workspaces.iter().any(|w| {
-                identity.matches(w) && w.done_at == workspace.done_at && w.active == workspace.active
-            }) {
+            if result_index.is_none() && !removed {
+                // open_local_folder appends the new UID even to rows with legacy tabs.
+                let mut matching = file.workspaces.iter().enumerate().filter(|(_, row)| {
+                    identity.matches(row)
+                        && row.done_at == workspace.done_at
+                        && row.active == workspace.active
+                        && local_uid.as_ref().is_none_or(|uid| {
+                            row.tabs
+                                .iter()
+                                .any(|tab| tab.session_uid.as_ref() == Some(uid))
+                        })
+                });
+                result_index = matching.next().map(|(index, _)| index);
+                if matching.next().is_some() {
+                    return Err("Workspace identity is ambiguous".into());
+                }
+            }
+            let result_index = result_index.unwrap_or_else(|| {
                 file.workspaces.push(workspace.clone());
-            }
-            if local_uid.is_some() {
-                file.workspaces.sort_by_key(|w| (!w.active, workspace_remote_id(w).is_some() || w.is_legacy_remote()));
-            } else {
-                file.workspaces.sort_by_key(|w| !w.active);
-            }
-            let selected_workspace = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
-                local_uid.as_ref().map_or_else(|| identity.matches(w), |uid| w.tabs.iter().any(|tab| tab.session_uid.as_ref() == Some(uid)))
-            };
+                file.workspaces.len() - 1
+            });
+            let mut rows: Vec<_> = std::mem::take(&mut file.workspaces)
+                .into_iter()
+                .enumerate()
+                .collect();
+            rows.sort_by_key(|(_, row)| {
+                (
+                    !row.active,
+                    local_uid.is_some()
+                        && (workspace_remote_id(row).is_some() || row.is_legacy_remote()),
+                )
+            });
+            let mut index = rows
+                .iter()
+                .position(|(at, _)| *at == result_index)
+                .expect("edited row in document");
+            file.workspaces = rows.into_iter().map(|(_, row)| row).collect();
             if let Some(ordinal) = returning_at {
-                let index = file.workspaces.iter().position(|w| w.active && identity.matches(w)).expect("returned workspace");
                 let returned = file.workspaces.remove(index);
-                let at = ordinal.min(file.workspaces.iter().filter(|w| w.active).count());
-                file.workspaces.insert(at, returned);
+                index = ordinal.min(file.workspaces.iter().filter(|w| w.active).count());
+                file.workspaces.insert(index, returned);
             }
             if active.is_some() || workspace.active {
                 file.active_workspace = file
                     .workspaces
                     .iter()
-                    .filter(|w| w.active)
-                    .position(|w| active.as_ref().map_or_else(|| selected_workspace(w), |selected| selected.matches(w)))
+                    .enumerate()
+                    .filter(|(_, row)| row.active)
+                    .position(|(at, row)| {
+                        active
+                            .as_ref()
+                            .map_or(at == index, |selected| selected.matches(row))
+                    })
                     .unwrap_or_else(|| {
                         previous_active.min(
                             file.workspaces
@@ -1267,36 +2261,47 @@ pub(crate) fn save_live_workspace(
                     });
             }
             file.normalize_repos();
-            // Return the normalized wire DTO, including all tabs/settings/notes.
-            if let Some(saved) = file
-                .workspaces
-                .iter()
-                .find(|w| selected_workspace(w) && w.active == workspace.active)
-            {
-                workspace = saved.clone();
-            }
-            Ok(LiveWorkspaceSaved {
-                workspace,
-                repos: file.repos.clone(),
-                closed: file
-                    .workspaces
-                    .iter()
-                    .filter(|w| !w.active)
-                    .cloned()
-                    .collect(),
-            })
-        })
-        .wait();
+            Ok((index, transition))
+        },
+        |file, (index, transition)| {
+            let mut saved = LiveWorkspaceSaved::from_document(file, index);
+            saved.transition = transition;
+            saved
+        },
+    ));
     if result.is_err()
         && let Some(created) = created
     {
-        // Only our newly-created, still empty folder can be removed on failure.
-        // Never remove user files which appeared while the save was in flight.
-        if let Err(error) = std::fs::remove_dir(&created) {
-            eprintln!("Remove unsaved workspace {}: {error}", created.display());
-        }
+        cleanup_created_workspace_folder(store, &created);
     }
     result
+}
+
+fn cleanup_created_workspace_folder(
+    store: &gitterm_core::desktop_store::DesktopStore,
+    created: &Path,
+) {
+    // Another edit may have saved a workspace using the folder before cleanup.
+    let snapshot = match store.snapshot().wait() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!(
+                "Check saved workspace {} before cleanup: {error}",
+                created.display()
+            );
+            return;
+        }
+    };
+    let owns_folder = |file: &gitterm_core::workspace_config::WorkspacesFile| {
+        file.workspaces
+            .iter()
+            .any(|workspace| Path::new(&workspace.dir) == created)
+    };
+    let committed = matches!(&snapshot.workspaces.loaded, gitterm_core::desktop_store::LoadState::Valid(file) if owns_folder(file));
+    // Never remove user files which appeared while the save was in flight.
+    if !committed && let Err(error) = std::fs::remove_dir(created) {
+        eprintln!("Remove unsaved workspace {}: {error}", created.display());
+    }
 }
 
 // Iced's FolderSelected/open_local_folder_tab and WorkspaceCreated saved effects.
@@ -1309,6 +2314,7 @@ fn open_local_folder(
         Option<String>,
     )>,
     session_uid: String,
+    transition: &mut Option<SavedWorkspaceTarget>,
 ) -> Result<gitterm_core::workspace_config::WorkspaceConfig, String> {
     use gitterm_core::{settings::WorkspaceColor as C, workspace_config::WorkspaceTabConfig};
     // Iced normalizes legacy repo settings before registering open workspaces.
@@ -1320,38 +2326,48 @@ fn open_local_folder(
         ) && !w.is_legacy_remote()
     };
     let selected = if new_workspace {
-        file.workspaces
+        let mut candidates = file.workspaces.iter().enumerate().filter(|(_, w)| {
+            !w.active && local(w) && w.chats.is_empty() && Path::new(&w.dir) == dir
+        });
+        let first = candidates.next().map(|(index, _)| index);
+        if candidates.next().is_some() {
+            return Err("Workspace identity is ambiguous".into());
+        }
+        first
+    } else if let Some((target, uid)) = active.filter(|(target, _)| {
+        !file
+            .workspaces
             .iter()
-            .position(|w| !w.active && w.chats.is_empty() && Path::new(&w.dir) == dir)
+            .any(|row| row.active && target.matches(row) && !local(row))
+    }) {
+        let index = target.index_for_session(file, uid.as_deref())?;
+        if !local(&file.workspaces[index]) {
+            return Err("Workspace changed machine".into());
+        }
+        Some(index)
     } else {
-        active
-            .filter(|(target, _)| {
-                file.workspaces
-                    .iter()
-                    .any(|w| w.active && local(w) && target.matches(w))
-            })
-            .map(|(target, uid)| target.index_for_session(file, uid.as_deref()))
-            .transpose()?
-            .or_else(|| {
-                file.workspaces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| {
-                        w.active && local(w) && w.chats.is_empty() && dir.starts_with(&w.dir)
-                    })
-                    .max_by_key(|(_, w)| Path::new(&w.dir).components().count())
-                    .map(|(i, _)| i)
-            })
-            .or_else(|| {
-                file.workspaces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| {
-                        !w.active && local(w) && w.chats.is_empty() && dir.starts_with(&w.dir)
-                    })
-                    .max_by_key(|(_, w)| Path::new(&w.dir).components().count())
-                    .map(|(i, _)| i)
-            })
+        let mut selected = None;
+        let mut rank = None;
+        let mut tied = false;
+        for (index, row) in file
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| local(row) && row.chats.is_empty() && dir.starts_with(&row.dir))
+        {
+            let candidate = (row.active, Path::new(&row.dir).components().count());
+            if rank.is_none_or(|prior| candidate > prior) {
+                rank = Some(candidate);
+                selected = Some(index);
+                tied = false;
+            } else if rank == Some(candidate) {
+                tied = true;
+            }
+        }
+        if tied {
+            return Err("Workspace identity is ambiguous".into());
+        }
+        selected
     };
     let open_at = selected.filter(|&index| file.workspaces[index].active && !new_workspace);
     let mut workspace = if let Some(index) = selected {
@@ -1403,11 +2419,16 @@ fn open_local_folder(
                 .collect();
         }
         if new_workspace {
+            let before = SavedWorkspaceTarget::of(&saved);
+            let old_location = saved.location.clone();
             saved.location = Some(
                 gitterm_core::remote::config::WorkspaceLocationConfig::Local {
                     root: dir.to_string_lossy().into_owned(),
                 },
             );
+            if saved.location != old_location {
+                *transition = Some(before);
+            }
             saved.remote_session = None;
             saved.home = Some(saved.dir.clone());
         }
@@ -1721,6 +2742,85 @@ mod live_workspace_tests {
         });
     }
     #[test]
+    fn stage_a_publishes_retained_rows_from_the_committed_document() {
+        isolated(
+            "stage_a_publishes_retained_rows_from_the_committed_document",
+            |root, _| {
+                let key = fixture(root);
+                let store = DesktopStore::open(root).unwrap();
+                let path = root.join("workspaces.json");
+                let mut disk: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                disk["workspaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "name":"Unseen", "abbrev":"U", "dir":"/fixture/unseen", "color":"blue",
+                        "active":false, "tabs":[]
+                    }));
+                disk["repos"] = serde_json::json!([{"dir":"/fixture/unseen","future_repo":true}]);
+                std::fs::write(&path, disk.to_string()).unwrap();
+                let published =
+                    save_live_workspace(&store, LiveWorkspaceAction::Done(key), None).unwrap();
+                assert!(
+                    document(root)
+                        .workspaces
+                        .iter()
+                        .any(|row| row.name == "Unseen")
+                );
+                assert!(published.closed.iter().any(|row| row.name == "Unseen"));
+                assert!(
+                    published
+                        .repos
+                        .iter()
+                        .any(|repo| repo.extra.get("future_repo").is_some())
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn stage_a_create_timeout_discards_transaction_and_cleans_up_folder() {
+        isolated(
+            "stage_a_create_timeout_discards_transaction_and_cleans_up_folder",
+            |root, home| {
+                fixture(root);
+                let store = DesktopStore::open(root).unwrap();
+                let repo = home.join("repo");
+                let lock =
+                    gitterm_core::state_lock::StateLock::acquire_named(root, ".workspaces.lock")
+                        .unwrap();
+                let result = save_live_workspace(
+                    &store,
+                    LiveWorkspaceAction::Create {
+                        name: "Retried work".into(),
+                        home: home.into(),
+                        start: gitterm_core::work::catalog::WorkStart::new(
+                            vec![repo.clone()],
+                            Some(repo),
+                        )
+                        .unwrap(),
+                    },
+                    None,
+                );
+                assert!(matches!(result, Err(error) if error.contains("busy")));
+                let folder = home.join("Work/retried-work");
+                assert!(
+                    !folder.exists(),
+                    "a failed transaction leaves no workspace folder"
+                );
+                drop(lock);
+                store.drain().wait().unwrap();
+                assert!(
+                    !document(root)
+                        .workspaces
+                        .iter()
+                        .any(|workspace| Path::new(&workspace.dir) == folder)
+                );
+            },
+        );
+    }
+    #[test]
     fn failed_save_keeps_old_file_and_owner_snapshot() {
         isolated(
             "failed_save_keeps_old_file_and_owner_snapshot",
@@ -1932,10 +3032,10 @@ pub(crate) fn persist_auto_repo_joins(
     desktop: &gitterm_core::desktop_store::DesktopStore,
     target: gitterm_core::workspace_config::WorkspaceTarget,
     dirs: Vec<PathBuf>,
-) -> Result<gitterm_core::workspace_config::WorkspacesFile, String> {
+) -> Result<WorkspaceAcknowledgement, String> {
     desktop
         .try_edit_workspaces(move |file| file.join_discovered_repos(&target, dirs))
-        .wait()
+        .wait_ordered()
 }
 
 #[cfg(test)]
@@ -1968,7 +3068,7 @@ mod review_regressions {
         metadata.iced = Some(IcedCatalog::from_document(root.path(), file.clone()));
         let saved = &file.workspaces[0];
         let key = metadata.layout_key(saved);
-        let sessions = crate::data::iced_sessions_with_key(saved, &key);
+        let layout_hint = crate::layout::imported_tab_layout_id(&key, saved, 0);
         let path = crate::layout::workspace_layout_path(&root.path().join("gpui"), &key);
         let mut layout = crate::layout::LayoutStore::new(path.clone());
         layout.regions.sidebar_width = 421.;
@@ -2003,14 +3103,11 @@ mod review_regressions {
         let mut restarted = WorkspaceStore::new(&root.path().join("gpui"));
         restarted.load().unwrap();
         let catalog = IcedCatalog::read(root.path()).unwrap();
-        let renamed = &catalog.workspaces[0];
+        let renamed = &catalog.workspaces()[0];
         assert_eq!(restarted.layout_key(renamed), key);
         assert_eq!(
-            crate::data::iced_sessions_with_key(renamed, &restarted.layout_key(renamed))
-                .iter()
-                .map(|s| s.id)
-                .collect::<Vec<_>>(),
-            sessions.iter().map(|s| s.id).collect::<Vec<_>>()
+            crate::layout::imported_tab_layout_id(&restarted.layout_key(renamed), renamed, 0),
+            layout_hint
         );
         let mut restored = crate::layout::LayoutStore::new(crate::layout::workspace_layout_path(
             &root.path().join("gpui"),
@@ -2082,7 +3179,7 @@ mod review_regressions {
         .unwrap();
         let desktop = DesktopStore::open(root.path()).unwrap();
         let target = WorkspaceTarget::of(&file.workspaces[0]);
-        let joined = persist_auto_repo_joins(
+        let (_, joined) = persist_auto_repo_joins(
             &desktop,
             target.clone(),
             vec!["/fixture/joined".into(), "/fixture/removed".into()],
@@ -2156,12 +3253,65 @@ mod folder_parity_tests {
             ..Default::default()
         };
         file.normalize_repos();
-        let opened =
-            open_local_folder(&mut file, root.path(), true, None, "new-tab".into()).unwrap();
+        let opened = open_local_folder(
+            &mut file,
+            root.path(),
+            true,
+            None,
+            "new-tab".into(),
+            &mut None,
+        )
+        .unwrap();
         assert!(opened.env.is_empty());
         assert_eq!(
             opened.run_command,
             gitterm_core::workspace_config::detect_run_command(root.path())
+        );
+    }
+
+    #[test]
+    fn local_folder_save_finds_workspace_when_existing_tabs_have_no_session_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let folder = root.path().join("fixture");
+        std::fs::create_dir(&folder).unwrap();
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Existing", "abbrev": "EX", "dir": folder, "color": "blue",
+                "tabs": [{"dir": folder}], "active_tab": 0
+            }]
+        }))
+        .unwrap();
+        assert!(file.workspaces[0].tabs[0].session_uid.is_none());
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let active = WorkspaceTarget::of(&file.workspaces[0]);
+        let store = DesktopStore::open(root.path()).unwrap();
+        let saved = save_live_workspace(
+            &store,
+            LiveWorkspaceAction::LocalFolder {
+                dir: folder,
+                new_workspace: false,
+                active: Some((active, None)),
+                session_uid: "new-folder-tab".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.workspace.name, "Existing");
+        assert_eq!(saved.workspace.tabs.len(), 2);
+        assert!(saved.workspace.tabs[0].session_uid.is_none());
+        assert_eq!(saved.workspace.active_tab, Some(1));
+        assert_eq!(
+            saved.workspace.tabs[1].session_uid.as_deref(),
+            Some("new-folder-tab")
+        );
+        let committed: WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(committed.workspaces.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&committed.workspaces[0]).unwrap(),
+            serde_json::to_value(&saved.workspace).unwrap()
         );
     }
 
@@ -2253,7 +3403,7 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
             .and_then(|owner| owner.upgrade())
             .and_then(|owner| {
                 let catalog = owner.read(cx).iced_catalog()?;
-                Some(crate::phone_host::native_session_ids(&catalog.workspaces))
+                Some(crate::phone_host::native_session_ids(catalog.workspaces()))
             })
             .unwrap_or_default();
         phone.0.read(cx).host.indexed(index, &native_ids);
@@ -2267,8 +3417,8 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
                 catalog
                     .claims
                     .iter()
-                    .filter_map(|index| catalog.workspaces.get(*index))
-                    .map(|workspace| (workspace.name.clone(), workspace.dir.clone()))
+                    .filter_map(|id| catalog.get(*id))
+                    .map(SavedWorkspaceTarget::of)
                     .collect::<Vec<_>>(),
             )
         })
@@ -2282,9 +3432,7 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
         match read {
             Ok(Some((root, file))) => {
                 if let Some(owner) = owner {
-                    _ = owner.update(cx, |owner, cx| {
-                        owner.apply_desktop_document(&root, file, cx)
-                    });
+                    _ = owner.update(cx, |owner, cx| owner.apply_desktop_ack(&root, file, cx));
                 }
             }
             Ok(None) => {}
@@ -2299,8 +3447,8 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
 pub(crate) fn sync_index_repos(
     desktop: &gitterm_core::desktop_store::DesktopStore,
     index: &[gitterm_core::chats::ChatIndexEntry],
-    claims: &[(String, String)],
-) -> Result<Option<(PathBuf, gitterm_core::workspace_config::WorkspacesFile)>, String> {
+    claims: &[SavedWorkspaceTarget],
+) -> Result<Option<(PathBuf, WorkspaceAcknowledgement)>, String> {
     use gitterm_core::{desktop_store::LoadState, work::summary, workspace_repos as repos};
     let root = desktop.root().to_path_buf();
     let snapshot = desktop.snapshot().wait()?;
@@ -2321,9 +3469,7 @@ pub(crate) fn sync_index_repos(
             && workspace_remote_id(workspace).is_none()
             && gitterm_core::work::catalog::is_work(
                 &workspace.chats,
-                claims
-                    .iter()
-                    .any(|(name, dir)| *name == workspace.name && *dir == workspace.dir),
+                claims.iter().any(|target| target.matches(workspace)),
             )
     }) {
         let work = if workspace.chats.is_empty() {
@@ -2387,7 +3533,7 @@ pub(crate) fn sync_index_repos(
             }
             Ok(())
         })
-        .wait()?;
+        .wait_ordered()?;
     Ok(Some((root, file)))
 }
 
@@ -2430,12 +3576,80 @@ mod w6b_tests {
                 ..Default::default()
             }),
         }];
-        let (_, saved) = sync_index_repos(&desktop, &index, &[]).unwrap().unwrap();
+        let (_, (_, saved)) = sync_index_repos(&desktop, &index, &[]).unwrap().unwrap();
         assert!(
             saved.workspaces[0]
                 .repos
                 .contains(&repo.to_string_lossy().to_string())
         );
         assert!(saved.workspaces[0].repos_added.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod runtime_identity_tests {
+    use super::*;
+
+    #[test]
+    fn tru150_one_unwitnessed_twin_keeps_its_handle_by_elimination() {
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
+                {"name":"Twin","abbrev":"T","color":"blue","dir":"/fixture/twin","tabs":[]},
+                {"name":"Twin","abbrev":"T","color":"green","dir":"/fixture/twin",
+                 "tabs":[{"dir":"/fixture/twin","session_uid":"witness"}]}
+            ]}))
+            .unwrap();
+        let path = Path::new("/fixture/config");
+        let before = IcedCatalog::from_document(path, file.clone());
+        let empty = before.active.unwrap();
+        let empty_tab = before.tab_ids(empty).to_vec();
+        file.workspaces.swap(0, 1);
+        let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
+        assert!(next.get(empty).unwrap().tabs.is_empty());
+        assert_eq!(next.tab_ids(empty), empty_tab);
+        assert!(!next.unresolved.contains(&empty));
+        assert!(
+            next.is_ambiguous(empty),
+            "an empty twin has no write address"
+        );
+    }
+
+    #[test]
+    fn duplicate_workspaces_need_agreeing_unique_tab_witnesses() {
+        let mut file: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace":0,"workspaces":[
+                {"name":"Work","abbrev":"W","color":"blue","dir":"/fixture/work",
+                 "tabs":[{"dir":"/fixture/work","session_uid":"a"},{"dir":"/fixture/work","session_uid":"b"}]},
+                {"name":"Work","abbrev":"W","color":"green","dir":"/fixture/work",
+                 "tabs":[{"dir":"/fixture/work","session_uid":"c"}]}
+            ]
+        })).unwrap();
+        let path = Path::new("/fixture/config");
+        let before = IcedCatalog::from_document(path, file.clone());
+        let [(first, _), (second, _)] = before.open().collect::<Vec<_>>().try_into().unwrap();
+        let target = SavedWorkspaceTarget::of(before.get(first).unwrap());
+        let mut repeated = file.clone();
+        let shared = repeated.workspaces[0].tabs[0].clone();
+        repeated.workspaces[1].tabs.push(shared);
+        assert_eq!(target.write_address(&repeated).unwrap(), (0, Some("b")));
+        let tabs = before.tab_ids(first).to_vec();
+        file.workspaces.swap(0, 1);
+        file.workspaces[1].tabs.swap(0, 1);
+        let reordered = IcedCatalog::from_document_after(path, file.clone(), Some(&before), None);
+        assert_eq!(
+            reordered.open().map(|(id, _)| id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert_eq!(reordered.tab_ids(first), [tabs[1], tabs[0]]);
+        let moved = file.workspaces[1].tabs.pop().unwrap();
+        file.workspaces[0].tabs.push(moved);
+        assert_eq!(
+            target.index(&file).unwrap_err(),
+            "Workspace identity is ambiguous"
+        );
+        let disputed = IcedCatalog::from_document_after(path, file, Some(&reordered), None);
+        assert!(disputed.get(first).is_none());
+        assert!(disputed.get(second).is_none());
+        assert!(disputed.open().all(|(id, _)| disputed.is_ambiguous(id)));
     }
 }

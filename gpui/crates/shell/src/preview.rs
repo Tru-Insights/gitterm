@@ -610,8 +610,9 @@ pub(crate) mod tests {
         cx.read(|cx| {
             let shell = shell.read(cx);
             let state = shell.active(cx);
-            assert_eq!(state.sessions[0].id.0, 999);
-            let terminal = state.panes.get("session-999").unwrap().read(cx);
+            let session = state.sessions[0].id;
+            assert_eq!(state.store.layout_id(session), Some(999));
+            let terminal = state.panes[&crate::session_pane_id(session)].read(cx);
             assert!(matches!(
                 terminal.content,
                 crate::pane::PaneContent::Terminal(_)

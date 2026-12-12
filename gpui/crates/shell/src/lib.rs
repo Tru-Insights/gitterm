@@ -291,6 +291,15 @@ pub struct Shell {
     #[cfg(test)]
     dock_fixture: bool,
 }
+impl WorkspaceDock {
+    fn resolve_session_token(&self, token: u64) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find(|session| session.id.token() == token)
+            .map(|session| session.id)
+    }
+}
+
 impl Shell {
     #[cfg(test)]
     pub fn new(
@@ -516,10 +525,50 @@ impl Shell {
                     pane.update(cx, |_, cx| cx.notify());
                 }
             }
-            this.refresh_saved_facts_if_catalog_changed(cx);
             this.sync_work_running(cx);
             cx.notify();
         }));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &owner::CatalogPublished, window, cx| {
+                if let Some((id, name)) = &event.renamed
+                    && let Some(state) = shell
+                        .workspaces
+                        .iter_mut()
+                        .find(|state| state.workspace.id == *id)
+                {
+                    state.workspace.name.clone_from(name);
+                }
+                if event.mount_new {
+                    let existing: HashSet<_> = shell
+                        .workspaces
+                        .iter()
+                        .map(|state| state.workspace.id)
+                        .collect();
+                    let new_rows: Vec<_> = shell
+                        .owner
+                        .read(cx)
+                        .iced_catalog()
+                        .into_iter()
+                        .flat_map(|catalog| {
+                            catalog.open().filter(|(id, _)| !catalog.is_ambiguous(*id))
+                        })
+                        .map(|(id, _)| id)
+                        .filter(|id| !existing.contains(id))
+                        .collect();
+                    for id in new_rows {
+                        if let Err(error) = shell.mount_workspace(id, window, cx) {
+                            shell.bar_error(format!("Open workspace: {error:#}"), cx);
+                        }
+                    }
+                }
+                shell.refresh_saved_facts_if_catalog_changed(cx);
+                shell.sync_phone_workspaces(cx);
+                shell.sync_task_panes(cx);
+                cx.notify();
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &owner,
             window,
@@ -1176,7 +1225,7 @@ impl Shell {
             let mut session_ids = self
                 .workspaces
                 .iter()
-                .flat_map(|w| w.sessions.iter().map(|s| s.id.0))
+                .flat_map(|w| w.sessions.iter().map(|s| s.id.token()))
                 .collect();
             let mut state = build_workspace(
                 workspace,
@@ -1547,7 +1596,7 @@ impl Shell {
                     chat::resume::tab(&saved.cwd, saved.uid.clone(), Some(id.clone()))
                 });
             if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
-                chat::saved_history_config(&catalog.workspaces, Some(id)).cloned()
+                chat::saved_history_config(catalog.workspaces(), Some(id)).cloned()
             }) {
                 tab.agent_config = Some(config);
             }
@@ -1595,15 +1644,8 @@ impl Shell {
             owner.chats.insert(target.session_uid.clone(), view.clone());
             cx.notify();
         });
-        let mut id = layout::stable_path_hash(Path::new(&target.session_uid));
-        while self
-            .workspaces
-            .iter()
-            .any(|w| w.sessions.iter().any(|s| s.id.0 == id))
-        {
-            id = id.wrapping_add(1);
-        }
-        let pane_id = session_pane_id(SessionId(id));
+        let id = SessionId::allocate();
+        let pane_id = session_pane_id(id);
         let pane = cx.new(|cx| {
             Pane::new(
                 pane_id.clone(),
@@ -1614,6 +1656,7 @@ impl Shell {
                 window,
                 cx,
             )
+            .with_runtime_session(id)
         });
         self._subscriptions
             .push(sessions::subscribe(&pane, window, cx));
@@ -1627,61 +1670,60 @@ impl Shell {
             .expect("selected workspace");
         state.panes.insert(pane_id.clone(), pane);
         state.sessions.push(Session {
-            id: SessionId(id),
+            id,
             title: "Claude preview".into(),
             kind: data::SessionKind::Chat,
         });
-        self.activate_session_context(workspace, SessionId(id), cx);
-        self.workspace_mut_for_context(workspace).active_session = Some(SessionId(id));
+        self.activate_session_context(workspace, id, cx);
+        self.workspace_mut_for_context(workspace).active_session = Some(id);
         self.show_pane(&pane_id, window, cx);
     }
+    fn active_saved_workspace_target(
+        &self,
+        cx: &App,
+    ) -> Option<workspace_config::SavedWorkspaceTarget> {
+        let workspace = self.active_workspace(cx)?;
+        let saved = self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .ok()?;
+        Some(workspace_config::SavedWorkspaceTarget::of(saved))
+    }
+
     fn persist_live_selection(
         &mut self,
         workspace: WorkspaceId,
         session: Option<SessionId>,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .is_err()
+        {
+            return;
+        }
         let tab = if let Some(session) = session {
-            let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
-                return;
-            };
             let state = self.workspace(workspace);
             if bottom_pane_ids(state, cx).contains(&session_pane_id(session))
                 || self.run_tabs.contains_key(&session_pane_id(session))
             {
                 return;
             }
-            let uid = state.panes.get(&session_pane_id(session)).and_then(|pane| {
-                pane.read(cx)
-                    .session
-                    .as_ref()
-                    .map(|t| t.session_uid.clone())
-            });
-            let index = uid
-                .as_ref()
-                .and_then(|uid| {
-                    saved
-                        .tabs
-                        .iter()
-                        .position(|tab| tab.session_uid.as_ref() == Some(uid))
-                })
-                .or_else(|| {
-                    self.owner
-                        .read(cx)
-                        .iced_sessions(saved)
-                        .iter()
-                        .position(|s| s.id == session)
-                });
-            let Some(index) = index.filter(|&i| i < saved.tabs.len()) else {
+            let owner = self.owner.read(cx);
+            let Some(tab) = owner.iced_tab(workspace, session) else {
                 return;
             };
-            Some(index)
+            Some(workspace_config::SavedTabTarget::of(tab))
         } else {
             None
         };
         self.save_live_session_edit(
             workspace,
-            gitterm_core::workspace_config::DesktopSessionEdit::Select(tab),
+            gitterm_core::workspace_config::DesktopSessionEdit::Select(None),
+            tab,
             cx,
         );
     }
@@ -1745,44 +1787,45 @@ impl Shell {
             tabs.push(tab);
             DesktopSessionEdit::OpenTabs(tabs)
         };
-        self.save_live_session_edit(workspace, edit, cx);
+        self.save_live_session_edit(workspace, edit, None, cx);
     }
 
     fn live_mounted_tab_updates(
         &self,
         workspace: WorkspaceId,
         cx: &App,
-    ) -> Vec<(usize, gitterm_core::workspace_config::WorkspaceTabConfig)> {
-        let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
+    ) -> Vec<workspace_config::TabUpdate> {
+        let owner = self.owner.read(cx);
+        let Some(saved) = owner.iced_workspace(workspace) else {
             return vec![];
         };
         let state = self.workspace(workspace);
-        let imported = self.owner.read(cx).iced_sessions(saved);
         self.live_workspace_tabs(state.runtime_uid, cx)
             .into_iter()
             .filter_map(|tab| {
-                let pane_session = state.sessions.iter().find(|session| {
-                    state
-                        .panes
-                        .get(&session_pane_id(session.id))
-                        .is_some_and(|pane| {
-                            let pane = pane.read(cx);
-                            pane.session.as_ref().is_some_and(|target| {
-                                tab.session_uid.as_ref() == Some(&target.session_uid)
-                            })
-                        })
-                });
-                let at = saved
-                    .tabs
-                    .iter()
-                    .position(|saved| {
-                        saved.session_uid.is_some() && saved.session_uid == tab.session_uid
+                let at = tab
+                    .session_uid
+                    .as_ref()
+                    .and_then(|uid| {
+                        saved
+                            .tabs
+                            .iter()
+                            .find(|saved| saved.session_uid.as_ref() == Some(uid))
                     })
                     .or_else(|| {
-                        pane_session
-                            .and_then(|session| imported.iter().position(|s| s.id == session.id))
-                    });
-                at.filter(|&at| at < saved.tabs.len()).map(|at| (at, tab))
+                        let pane_session = state.sessions.iter().find(|session| {
+                            state
+                                .panes
+                                .get(&session_pane_id(session.id))
+                                .is_some_and(|pane| {
+                                    pane.read(cx).session.as_ref().is_some_and(|target| {
+                                        tab.session_uid.as_ref() == Some(&target.session_uid)
+                                    })
+                                })
+                        })?;
+                        owner.iced_tab(workspace, pane_session.id)
+                    })?;
+                Some((workspace_config::SavedTabTarget::of(at), tab))
             })
             .collect()
     }
@@ -1791,16 +1834,23 @@ impl Shell {
         &mut self,
         workspace: WorkspaceId,
         edit: gitterm_core::workspace_config::DesktopSessionEdit,
+        selected: Option<workspace_config::SavedTabTarget>,
         cx: &mut Context<Self>,
     ) {
         if !self.live_chat_enabled(cx) {
             return;
         }
-        let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
-            return;
+        let saved = match self.owner.read(cx).saved_workspace_for_edit(workspace) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Save workspace sessions: {error}"));
+                    cx.notify();
+                });
+                return;
+            }
         };
-        let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
-        let session_uid = saved.tabs.iter().find_map(|tab| tab.session_uid.clone());
+        let binding = workspace_config::SavedWorkspaceTarget::of(saved);
         let Some(store) = cx
             .try_global::<workspace_config::LiveWorkspaces>()
             .map(|s| s.0.clone())
@@ -1831,14 +1881,27 @@ impl Shell {
         let root = store.root().to_path_buf();
         // Enqueue on the UI turn so a later action cannot overtake this edit.
         let receipt = store.edit_runtime_workspaces(move |file| {
+            use gitterm_core::workspace_config::DesktopSessionEdit;
+            let (index, witness) = binding.write_address(file)?;
+            let witness = witness.map(str::to_owned);
+            let tabs = &file.workspaces[index].tabs;
+            let edit = if let Some(selected) = selected {
+                let at = selected
+                    .index(tabs)?
+                    .ok_or("Selected main tab is no longer open")?;
+                DesktopSessionEdit::Select(Some(at))
+            } else {
+                edit
+            };
+            let mounted = workspace_config::resolve_tab_updates(tabs, mounted)?;
             if !mounted.is_empty() {
                 file.edit_desktop_sessions_for_session(
-                    &target,
-                    session_uid.as_deref(),
-                    gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
+                    binding.target(),
+                    witness.as_deref(),
+                    DesktopSessionEdit::RefreshTabs(mounted),
                 )?;
             }
-            file.edit_desktop_sessions_for_session(&target, session_uid.as_deref(), edit)
+            file.edit_desktop_sessions_for_session(binding.target(), witness.as_deref(), edit)
         });
         // Iced add_bottom_terminal also saves the expanded console setting.
         let settings = expand_console
@@ -1848,7 +1911,7 @@ impl Shell {
                 .update(cx, |owner, _| owner.workspace_save_pending = true);
         }
         let saved = cx.background_executor().spawn(async move {
-            let file = receipt.wait();
+            let file = receipt.wait_ordered();
             let settings = settings.map(|receipt| receipt.wait()).transpose();
             (file, settings)
         });
@@ -1863,7 +1926,9 @@ impl Shell {
                         // Selection already lives in the runtime model. Applying
                         // its old full snapshot could revert a later inventory
                         // acknowledgement, and Iced never blocks rapid picks.
-                        Ok(file) if !selection => owner.apply_desktop_document(&root, file, cx),
+                        Ok(file) if !selection => {
+                            owner.apply_desktop_ack(&root, file, cx);
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             owner.error = Some(format!("Save workspace sessions: {error}"));
@@ -1961,7 +2026,7 @@ impl Shell {
         let used: HashSet<_> = self
             .workspaces
             .iter()
-            .flat_map(|w| w.sessions.iter().map(|s| s.id.0))
+            .flat_map(|w| w.sessions.iter().map(|s| s.id.token()))
             .collect();
         let inherited = (placement == DockPlacement::Center && launch.is_none())
             .then(|| self.session_working_directory(workspace, cx))
@@ -1993,11 +2058,11 @@ impl Shell {
                         let saved = owner.iced_workspace(state.workspace.id)?;
                         self.owner
                             .read(cx)
-                            .iced_sessions(saved)
+                            .iced_sessions(state.workspace.id)
                             .into_iter()
                             .zip(&saved.tabs)
                             .find(|(session, tab)| {
-                                !used.contains(&session.id.0)
+                                !used.contains(&session.id.token())
                                     && match &launch {
                                         Some(PaneStart::Adopt { target, .. }) => {
                                             tab.session_uid.as_deref() == Some(&target.session_uid)
@@ -2008,7 +2073,7 @@ impl Shell {
                                         &tab.dir,
                                     )) == gitterm_core::workspace_config::RepoKey::local(&cwd)
                             })
-                            .map(|(session, tab)| (session.id.0, tab.clone()))
+                            .map(|(session, tab)| (session.id, tab.clone()))
                     })
             })
             .flatten();
@@ -2021,28 +2086,34 @@ impl Shell {
                 .clone()
                 .unwrap_or_else(|| sessions::fresh_target().session_uid),
         };
-        let mut id = imported.as_ref().map(|(id, _)| *id).unwrap_or_else(|| {
-            if placement == DockPlacement::Center
-                && let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
-                && live
-            {
-                layout::stable_path_hash(Path::new(&format!(
-                    "{}:tab:{session_uid}",
-                    self.owner.read(cx).layout_key(saved)
-                )))
-            } else {
-                layout::stable_path_hash(&cwd)
+        let id = imported
+            .as_ref()
+            .map(|(id, _)| *id)
+            .unwrap_or_else(SessionId::allocate);
+        let layout_seed = if placement == DockPlacement::Center && live {
+            format!("{}:tab:{session_uid}", state.workspace.layout_key)
+        } else {
+            cwd.to_string_lossy().into_owned()
+        };
+        let layout_id = state.store.layout_id(id).unwrap_or_else(|| {
+            let mut layout_id = layout::stable_path_hash(Path::new(&layout_seed));
+            while state.store.has_layout_id(layout_id) {
+                layout_id = layout_id.wrapping_add(1);
             }
+            layout_id
         });
-        while used.contains(&id) {
-            id = id.wrapping_add(1);
+        if !transient_run {
+            state.store.bind_session(layout_id, id);
+            if placement == DockPlacement::Bottom {
+                state.store.bind_bottom_source(id, cwd.clone());
+            }
         }
         let title = cwd
             .file_name()
             .unwrap_or(cwd.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let pane_id = session_pane_id(SessionId(id));
+        let pane_id = session_pane_id(id);
         let pane = cx.new(|cx| {
             Pane::new(
                 pane_id.clone(),
@@ -2062,6 +2133,7 @@ impl Shell {
                 window,
                 cx,
             )
+            .with_runtime_session(id)
         });
         if placement == DockPlacement::Bottom {
             pane.update(cx, |pane, _| {
@@ -2083,7 +2155,7 @@ impl Shell {
             .insert(pane_id.clone(), pane.downgrade());
         state.panes.insert(pane_id.clone(), pane);
         state.sessions.push(Session {
-            id: SessionId(id),
+            id,
             title,
             kind: data::SessionKind::Terminal,
         });
@@ -2100,7 +2172,7 @@ impl Shell {
                         target,
                         ..
                     }) => layout::TerminalSession {
-                        id,
+                        id: layout_id,
                         cwd,
                         startup_command: startup_command.clone(),
                         task_id: target.task_id.clone(),
@@ -2110,7 +2182,7 @@ impl Shell {
                         chat_session_id: None,
                     },
                     _ => layout::TerminalSession {
-                        id,
+                        id: layout_id,
                         cwd,
                         startup_command: None,
                         task_id: None,
@@ -2126,7 +2198,7 @@ impl Shell {
                 });
         }
         if focus && placement == DockPlacement::Center {
-            state.active_session = Some(SessionId(id));
+            state.active_session = Some(id);
         }
         if placement == DockPlacement::Bottom {
             let pane = state.panes[&pane_id].clone();
@@ -2150,8 +2222,8 @@ impl Shell {
         }
         if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
-            self.activate_session_context(workspace, SessionId(id), cx);
-            self.workspace_mut_for_context(workspace).active_session = Some(SessionId(id));
+            self.activate_session_context(workspace, id, cx);
+            self.workspace_mut_for_context(workspace).active_session = Some(id);
         }
         if !focus {
             // A background worker belongs in the strip, outside the visible dock.
@@ -2166,13 +2238,13 @@ impl Shell {
                 dock.add_panel_view(panel_handle(pane), placement, None, window, cx);
             });
         }
+        if placement == DockPlacement::Center && !transient_run {
+            self.owner.update(cx, |owner, _| {
+                owner.bind_mounted_caller(workspace, session_uid, id)
+            });
+        }
         if plain && persisted_identity.is_none() {
-            self.persist_live_local_terminal(
-                workspace,
-                SessionId(id),
-                placement == DockPlacement::Bottom,
-                cx,
-            );
+            self.persist_live_local_terminal(workspace, id, placement == DockPlacement::Bottom, cx);
         }
     }
     /// Iced opens a tab for a launched task session; GPUI adopts the task
@@ -2414,7 +2486,12 @@ fn save_layout(state: &mut WorkspaceDock, cx: &mut Context<Shell>) {
     }
     if let Some(terminals) = &mut state.store.terminals {
         for terminal in terminals {
-            if let Some(pane) = state.panes.get(&session_pane_id(SessionId(terminal.id))) {
+            if let Some(pane) = state
+                .store
+                .session_names
+                .get(&terminal.id)
+                .and_then(|id| state.panes.get(&session_pane_id(*id)))
+            {
                 let pane = pane.read(cx);
                 if let Some(cwd) = pane.task_folder(cx) {
                     terminal.cwd = cwd;
@@ -2482,7 +2559,7 @@ fn subscribe_dock(state: &WorkspaceDock, cx: &mut Context<Shell>) -> Subscriptio
         let Some(state) = this.workspaces.iter_mut().find(|w| w.workspace.id == id) else {
             eprintln!(
                 "Deliver dock layout for workspace {}: workspace was removed",
-                id.0
+                id.token()
             );
             return;
         };
@@ -2492,11 +2569,19 @@ fn subscribe_dock(state: &WorkspaceDock, cx: &mut Context<Shell>) -> Subscriptio
             terminals.sort_by_key(|session| {
                 order
                     .iter()
-                    .position(|id| *id == session_pane_id(SessionId(session.id)))
+                    .position(|id| {
+                        state
+                            .store
+                            .session_names
+                            .get(&session.id)
+                            .is_some_and(|session| *id == session_pane_id(*session))
+                    })
                     .unwrap_or(usize::MAX)
             });
             state.sessions.sort_by_key(|session| {
-                let position = terminals.iter().position(|t| t.id == session.id.0);
+                let position = terminals
+                    .iter()
+                    .position(|t| state.store.session_names.get(&t.id) == Some(&session.id));
                 if imported {
                     (position.is_some(), position.unwrap_or(0))
                 } else {
@@ -2530,7 +2615,7 @@ fn subscribe_dock(state: &WorkspaceDock, cx: &mut Context<Shell>) -> Subscriptio
     })
 }
 fn content_pane_id(workspace: WorkspaceId, path: &Path) -> String {
-    format!("workspace-{}-content-{:?}", workspace.0, path)
+    format!("workspace-{}-content-{:?}", workspace.token(), path)
 }
 fn content_pane_visible(state: &WorkspaceDock, id: &str, cx: &App) -> bool {
     let dock = state.dock.read(cx);
@@ -2625,32 +2710,66 @@ fn build_workspace(
     let imported = data
         .local_owner()
         .is_some_and(|owner| owner.read(cx).iced_workspace(workspace.id).is_some());
+    if local {
+        store.enable_runtime_bindings();
+    }
     let live_remote = cx.try_global::<task_host::GpuiTaskHost>().is_some_and(|host| host.0.read(cx).is_live())
         && data.local_owner().is_some_and(|owner| owner.read(cx).iced_workspace(workspace.id).is_some_and(|saved| {
             saved.is_legacy_remote() || matches!(saved.location, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
         }));
-    let sessions = if imported {
-        let mut sessions = data.sessions(workspace.id, cx);
+    let sessions = if local {
+        let mut sessions = if imported {
+            data.sessions(workspace.id, cx)
+        } else {
+            Vec::new()
+        };
         let mut terminals = store
             .load_terminals()
             .unwrap_or_else(|error| {
-                eprintln!(
-                    "load preview terminal sessions {}: {error:#}",
-                    store.path.display()
-                );
+                eprintln!("load terminal sessions {}: {error:#}", store.path.display());
                 None
             })
             .unwrap_or_default();
+        if imported {
+            let owner = data.local_owner().expect("local workspace");
+            let saved = owner
+                .read(cx)
+                .iced_workspace(workspace.id)
+                .expect("imported workspace");
+            for (index, session) in sessions.iter().enumerate() {
+                let hint = layout::imported_tab_layout_id(&workspace.layout_key, saved, index);
+                // Duplicate legacy hints cannot establish which pane owns the geometry.
+                store.bind_imported_session(hint, session.id);
+            }
+        }
+        let owner = data.local_owner();
+        let imported_callers: HashSet<_> = owner
+            .as_ref()
+            .and_then(|owner| owner.read(cx).iced_workspace(workspace.id))
+            .into_iter()
+            .flat_map(|saved| {
+                saved
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.session_uid.as_deref())
+            })
+            .collect();
         terminals.retain(|terminal| {
-            // Live remote main tabs restore only from Iced's saved DTOs.
-            // Dock copies use different ids and would attach a second bridge.
             (!live_remote || terminal.bottom)
-                && !session_ids.contains(&terminal.id)
-                && !sessions.iter().any(|s| s.id.0 == terminal.id)
+                && !store.has_layout_id(terminal.id)
+                && (terminal.bottom
+                    || !terminal
+                        .session_uid
+                        .as_deref()
+                        .is_some_and(|uid| imported_callers.contains(uid)))
         });
         sessions.extend(terminals.iter().map(|terminal| {
+            let id = store.bind_restored_terminal(terminal.id);
+            if terminal.bottom {
+                store.bind_bottom_source(id, terminal.cwd.clone());
+            }
             Session {
-                id: SessionId(terminal.id),
+                id,
                 title: terminal
                     .cwd
                     .file_name()
@@ -2660,29 +2779,6 @@ fn build_workspace(
                 kind: data::SessionKind::Terminal,
             }
         }));
-        store.terminals = Some(terminals);
-        sessions
-    } else if local {
-        let restored = store.load_terminals().unwrap_or_else(|error| {
-            eprintln!("load terminal sessions {}: {error:#}", store.path.display());
-            None
-        });
-        let mut terminals = restored.unwrap_or_default();
-        // An identity already owned elsewhere cannot construct a second pane.
-        terminals.retain(|session| !session_ids.contains(&session.id));
-        let sessions = terminals
-            .iter()
-            .map(|terminal| Session {
-                id: SessionId(terminal.id),
-                title: terminal
-                    .cwd
-                    .file_name()
-                    .unwrap_or(terminal.cwd.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: data::SessionKind::Terminal,
-            })
-            .collect();
         store.terminals = Some(terminals);
         sessions
     } else {
@@ -2695,12 +2791,13 @@ fn build_workspace(
     let mut adopted = Vec::new();
     for session in &sessions {
         ensure!(
-            session_ids.insert(session.id.0),
+            session_ids.insert(session.id.token()),
             "duplicate session ID {:?}",
             session.id
         );
         let id = session_pane_id(session.id);
         let imported = data.imported_session(workspace.id, session.id, cx);
+        let saved_id = store.layout_id(session.id);
         let saved = store
             .terminals
             .as_ref()
@@ -2708,7 +2805,7 @@ fn build_workspace(
             .map(|terminals| {
                 terminals
                     .iter()
-                    .find(|t| t.id == session.id.0)
+                    .find(|t| Some(t.id) == saved_id)
                     .unwrap()
                     .clone()
             });
@@ -2754,6 +2851,7 @@ fn build_workspace(
                 window,
                 cx,
             )
+            .with_runtime_session(session.id)
         });
         if safe_mode::active(cx)
             && let Some(saved) = &saved
@@ -2801,7 +2899,7 @@ fn build_workspace(
             if let Some(entry) = store
                 .terminals
                 .as_mut()
-                .and_then(|terminals| terminals.iter_mut().find(|t| t.id == session.id.0))
+                .and_then(|terminals| terminals.iter_mut().find(|t| Some(t.id) == saved_id))
             {
                 entry.cwd = restored.cwd;
                 entry.startup_command = restored.startup_command;
@@ -2830,8 +2928,12 @@ fn build_workspace(
             }),
         );
     }
-    let (dock, skin) =
-        DockSkin::dock_area(format!("workspace-{}", workspace.id.0), Some(1), window, cx);
+    let (dock, skin) = DockSkin::dock_area(
+        format!("workspace-{}", workspace.id.token()),
+        Some(1),
+        window,
+        cx,
+    );
     skin.set_panel_style(PanelStyle::TabBar, cx);
     skin.set_close_button_visible(true, cx);
     Ok(WorkspaceDock {
@@ -2907,7 +3009,7 @@ fn adopt_view(
     subscription
 }
 fn session_pane_id(id: SessionId) -> String {
-    format!("session-{}", id.0)
+    format!("session-{}", id.token())
 }
 /// Whether session `id` of `state` is a launched task terminal needing the
 /// user (Iced's tab attention `HumanInputRequired`).
@@ -2930,10 +3032,17 @@ fn default_layout(state: &WorkspaceDock, window: &mut Window, cx: &mut App) {
 impl Shell {
     fn visible_workspace_indices(&self, cx: &App) -> Vec<usize> {
         if let Some(catalog) = self.owner.read(cx).iced_catalog() {
-            let visible = catalog.visible_order(self.active_workspace(cx));
-            return visible
+            let on_bar: HashMap<_, _> = self
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| state.on_bar())
+                .map(|(index, state)| (state.workspace.id, index))
+                .collect();
+            return catalog
+                .visible_order(self.active_workspace(cx))
                 .into_iter()
-                .filter(|&i| self.workspaces[i].on_bar())
+                .filter_map(|id| on_bar.get(&id).copied())
                 .collect();
         }
         self.workspaces
@@ -2988,9 +3097,10 @@ impl Shell {
                             crate::remote_workspaces::name(w).is_some()
                                 || gitterm_core::work::catalog::is_work(
                                     &w.chats,
-                                    self.owner.read(cx).iced_catalog().is_some_and(|c| {
-                                        c.claims.contains(&(state.workspace.id.0 as usize - 1))
-                                    }),
+                                    self.owner
+                                        .read(cx)
+                                        .iced_catalog()
+                                        .is_some_and(|c| c.claims.contains(&state.workspace.id)),
                                 )
                         }),
                         parked: !state.on_bar(),
@@ -3019,11 +3129,11 @@ impl Shell {
             })
             .collect();
         if let Some(catalog) = self.owner.read(cx).iced_catalog() {
-            let order = catalog.ordered_indices();
+            let order = catalog.ordered_ids();
             workspaces.sort_by_key(|w| {
                 order
                     .iter()
-                    .position(|&i| i as u64 + 1 == w.id.0)
+                    .position(|&id| id == w.id)
                     .unwrap_or(usize::MAX)
             });
         }
@@ -3187,7 +3297,15 @@ impl Shell {
         format!(
             "{}:{}",
             catalog.source.display(),
-            serde_json::to_string(&(&catalog.workspaces, &catalog.repos)).unwrap_or_default()
+            serde_json::to_string(&(
+                catalog
+                    .open()
+                    .map(|(id, row)| (id.token(), row))
+                    .collect::<Vec<_>>(),
+                catalog.closed(),
+                &catalog.repos
+            ))
+            .unwrap_or_default()
         )
     }
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
@@ -3213,7 +3331,7 @@ impl Shell {
             return;
         };
         let source = catalog.source.clone();
-        let workspaces = catalog.workspaces.clone();
+        let snapshot = catalog.clone();
         let key = Self::saved_facts_catalog_key(catalog);
         self.saved_facts_catalog_key = Some(key);
         self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
@@ -3226,7 +3344,7 @@ impl Shell {
                     (
                         workspace.workspace.id,
                         state
-                            .pane(workspace.workspace.id.0)
+                            .pane(workspace.workspace.id.token())
                             .map(|pane| {
                                 pane.summary
                                     .coordinators
@@ -3253,13 +3371,9 @@ impl Shell {
                 .spawn(async move {
                     cache.scope(|| {
                         let facts = workspace_bar::SavedFacts::read_from(
-                            &source,
-                            &workspaces,
-                            &roots,
-                            colors,
-                            &tasks,
+                            &source, &snapshot, &roots, colors, &tasks,
                         );
-                        let roster = data::RosterFacts::read(&source, &tasks);
+                        let roster = data::RosterFacts::read(&snapshot, &tasks);
                         let facts_error = facts.as_ref().err().map(|error| workspace_bar::News {
                             label: format!("Workspace bar: {error:#}"),
                             color: colors.red,
@@ -3350,7 +3464,7 @@ impl Shell {
                     let kind = facts.kind?;
                     Some(spine::AttentionRow {
                         workspace: state.workspace.id,
-                        target: spine::Target::Tab(session.id.0),
+                        target: spine::Target::Tab(session.id.token()),
                         title: state.panes[&session_pane_id(session.id)]
                             .read(cx)
                             .tab_title(),
@@ -3458,7 +3572,7 @@ impl Shell {
                 .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
                 .and_then(|w| {
                     w.active_session
-                        .map(|s| (w.workspace.id, spine::Target::Tab(s.0)))
+                        .map(|s| (w.workspace.id, spine::Target::Tab(s.token())))
                 }),
             running: self
                 .workspaces
@@ -3467,7 +3581,7 @@ impl Shell {
                     state.sessions.iter().filter_map(|session| {
                         self.projected_session_attention(state, session.id, cx, attention)
                             .running
-                            .then_some((state.workspace.id, spine::Target::Tab(session.id.0)))
+                            .then_some((state.workspace.id, spine::Target::Tab(session.id.token())))
                     })
                 })
                 .collect(),
@@ -3507,14 +3621,7 @@ impl Shell {
                 .filter(|s| !bottom_pane_ids(state.unwrap(), cx).contains(&session_pane_id(s.id)))
                 .filter(|s| self.session_task(s.id, cx) == self.selected_task)
                 .map(|s| {
-                    let tab = saved.and_then(|saved| {
-                        self.owner
-                            .read(cx)
-                            .iced_sessions(saved)
-                            .iter()
-                            .position(|session| session.id == s.id)
-                            .and_then(|index| saved.tabs.get(index))
-                    });
+                    let tab = state.and_then(|state| self.owner.read(cx).iced_tab(state.workspace.id, s.id));
                     // Imported UUIDs are identities, never chat titles. Until the
                     // index resolves one, use Iced's ordinary folder fallback.
                     let untitled = tab.is_some_and(|tab| {
@@ -3704,7 +3811,7 @@ impl Shell {
                 if active {
                     "sidebar".into()
                 } else {
-                    format!("workspace-sidebar-{}", id.0)
+                    format!("workspace-sidebar-{}", id.token())
                 }
             })
             .w(px(regions.sidebar_size()))
@@ -3886,7 +3993,7 @@ impl Shell {
                 if active {
                     "sidebar-divider".into()
                 } else {
-                    format!("workspace-divider-{}", id.0)
+                    format!("workspace-divider-{}", id.token())
                 }
             })
             .w(px(if collapsed { 1. } else { 4. }))
@@ -3940,7 +4047,9 @@ impl Shell {
                                 .child(
                                     div()
                                         .id("workspace-main")
-                                        .debug_selector(move || format!("workspace-main-{}", id.0))
+                                        .debug_selector(move || {
+                                            format!("workspace-main-{}", id.token())
+                                        })
                                         .flex_1()
                                         .min_w_0()
                                         .h_full()
@@ -4021,7 +4130,7 @@ impl Shell {
             .map(|s| {
                 let pane = state.panes[&session_pane_id(s.id)].read(cx);
                 bottom_panel::TerminalTab {
-                    id: s.id.0 as usize,
+                    id: s.id.token() as usize,
                     title: Some(pane.tab_title()),
                     alive: terminal_alive(pane, cx),
                     run_repo: self
@@ -4035,7 +4144,7 @@ impl Shell {
             .sessions
             .iter()
             .find(|s| selected == Some(&session_pane_id(s.id)))
-            .map(|s| s.id.0 as usize);
+            .map(|s| s.id.token() as usize);
         input.repos = self.bottom_repos(cx);
         let content = selected
             .and_then(|id| state.panes.get(id))
@@ -4200,7 +4309,10 @@ impl Shell {
                 self.new_terminal_at(DockPlacement::Bottom, Some(cwd), window, cx);
             }
             O::SelectTab { id } | O::CloseTab { id } => {
-                let pane_id = session_pane_id(SessionId(id as u64));
+                let Some(session) = self.active(cx).resolve_session_token(id as u64) else {
+                    return;
+                };
+                let pane_id = session_pane_id(session);
                 if !bottom_pane_ids(self.active(cx), cx).contains(&pane_id) {
                     return;
                 }
@@ -4227,31 +4339,13 @@ impl Shell {
                         .contains_focused(window, cx);
                     let target = self.active(cx).panes[&pane_id].read(cx).session.clone();
                     if let Some(target) = target {
-                        if self.active(cx).sessions.len() > 1 {
-                            self.close_target(&target, window, cx);
-                        } else {
-                            // Iced permits the last bottom terminal to close; its main-session guard does not apply here.
-                            let state = self
-                                .workspaces
-                                .iter_mut()
-                                .find(|w| w.panes.contains_key(&pane_id))
-                                .unwrap();
-                            let pane = state.panes.remove(&pane_id).unwrap();
-                            pane.update(cx, |p, cx| p.stop_target(&target, cx));
-                            self.registry.borrow_mut().remove(&pane_id);
-                            if let Some(terminals) = &mut state.store.terminals {
-                                terminals.retain(|t| t.id != id as u64);
-                            }
-                            state.sessions.clear();
-                            state.active_session = None;
-                            state
-                                .dock
-                                .update(cx, |dock, cx| dock.remove_panel(pane, window, cx));
-                            save_layout(state, cx);
-                        }
+                        self.close_target(&target, window, cx);
                         self.run_tabs.remove(&pane_id);
                         if let Some(id) = after.and_then(|index| remaining.get(index)) {
-                            self.show_pane(&session_pane_id(SessionId(*id as u64)), window, cx);
+                            if let Some(session) = self.active(cx).resolve_session_token(*id as u64)
+                            {
+                                self.show_pane(&session_pane_id(session), window, cx);
+                            }
                             if selected == Some(closed) && closed_had_focus {
                                 self.focus_main_terminal(window, cx);
                             } else if let Some(focus) = previous_focus {
@@ -4355,7 +4449,11 @@ impl Shell {
             .input
             .tabs
             .iter()
-            .map(|tab| session_pane_id(SessionId(tab.id as u64)))
+            .filter_map(|tab| {
+                self.active(cx)
+                    .resolve_session_token(tab.id as u64)
+                    .map(session_pane_id)
+            })
             .collect();
         if let RunTabAction::Focus(index) = action {
             self.update_regions(
@@ -4579,7 +4677,10 @@ impl Shell {
                 let Some(id) = panel.active else {
                     return;
                 };
-                self.active(cx).panes[&session_pane_id(SessionId(id as u64))].clone()
+                let Some(session) = self.active(cx).resolve_session_token(id as u64) else {
+                    return;
+                };
+                self.active(cx).panes[&session_pane_id(session)].clone()
             }
             QuickCommandTarget::Spawn { cwd } => {
                 self.new_terminal_at(DockPlacement::Bottom, Some(cwd), window, cx);
@@ -6017,7 +6118,7 @@ impl Render for Shell {
                 content
                     .child(self.workspace_slide(cx))
                     .child(self.bottom.clone())
-                    .children(self.owner.read(cx).error.clone().map(|error| {
+                    .children(self.owner.read(cx).notice().map(|error| {
                         div()
                             .id("preview-notice")
                             .debug_selector(|| "preview-notice".into())
@@ -6028,16 +6129,14 @@ impl Render for Shell {
                             .gap_2()
                             .text_size(px(12.))
                             .text_color(rgb(p.red))
-                            .child(div().flex_1().child(error))
+                            .child(div().flex_1().child(error.to_owned()))
                             .child(
                                 Button::new("dismiss-preview-notice")
                                     .ghost()
                                     .label("×")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.owner.update(cx, |owner, cx| {
-                                            owner.error = None;
-                                            cx.notify();
-                                        });
+                                        this.owner.update(cx, |owner, _| owner.dismiss_notice());
+                                        cx.notify();
                                     })),
                             )
                     }))
@@ -6162,6 +6261,9 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let app_shutdown = shutdown.clone();
     let config = preview.roots.layout();
     let mut store = workspace_config::WorkspaceStore::guarded(preview.writer());
+    let workspace_recovery = live_desktop
+        .as_ref()
+        .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
     let (mut model, startup_save) = if let Some(snapshot) = live_snapshot {
         let mut file = match snapshot.workspaces.loaded {
             gitterm_core::desktop_store::LoadState::Valid(file) => file,
@@ -6208,13 +6310,15 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
         if catalog.source.as_os_str().is_empty() {
             catalog.source = workspace_config::iced_config_dir()?;
         }
-        catalog
-            .workspaces
-            .push(gitterm_core::workspace_config::initial_workspace(
-                &gitterm_core::workspace_config::initial_directory(),
-            ));
-        catalog.order = vec![0];
-        catalog.active = 0;
+        *catalog = workspace_config::IcedCatalog::from_document(
+            &catalog.source,
+            gitterm_core::workspace_config::WorkspacesFile {
+                workspaces: vec![gitterm_core::workspace_config::initial_workspace(
+                    &gitterm_core::workspace_config::initial_directory(),
+                )],
+                ..Default::default()
+            },
+        );
         model = WorkspaceStatus::from_iced(catalog);
     }
     let (title_workspace, title_tab) = model
@@ -6364,6 +6468,15 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             data, owner, &config, true, &settings, window, cx,
                         )
                         .expect("create local shell");
+                        if let Some(notices) = workspace_recovery {
+                            shell._subscriptions.push(cx.subscribe(
+                                &shell.owner,
+                                |_, _, _: &owner::WorkspaceRecoveryNotice, cx| cx.notify(),
+                            ));
+                            shell.owner.update(cx, |owner, cx| {
+                                owner.watch_workspace_recovery(notices, cx)
+                            });
+                        }
                         if empty_preview_start && !safe_mode::active(cx) {
                             terminal_setup::start_initial_terminal(&mut shell, window, cx);
                         }
@@ -6413,14 +6526,7 @@ impl Shell {
             .workspaces
             .iter()
             .find(|w| w.sessions.iter().any(|s| s.id == id))?;
-        let saved = self.owner.read(cx).iced_workspace(state.workspace.id)?;
-        let index = self
-            .owner
-            .read(cx)
-            .iced_sessions(saved)
-            .iter()
-            .position(|s| s.id == id)?;
-        saved.tabs.get(index)
+        self.owner.read(cx).iced_tab(state.workspace.id, id)
     }
 
     fn session_task(&self, id: SessionId, cx: &App) -> Option<String> {
@@ -6457,7 +6563,7 @@ impl Shell {
         // Navigation and attention use the existing host/roster snapshot; a
         // collapsed Work pane must not scan transcripts just to list tasks.
         if let Some(facts) = &self.roster_facts
-            && let Some(members) = facts.workspace_tasks.get(&workspace.0)
+            && let Some(members) = facts.workspace_tasks.get(&workspace)
         {
             return self
                 .roster_tasks(facts, cx)
@@ -6730,7 +6836,7 @@ impl Shell {
         if let Some(inputs) = self
             .work_state
             .borrow()
-            .inputs(self.workspaces[active].workspace.id.0)
+            .inputs(self.workspaces[active].workspace.id.token())
         {
             candidates.sort_by_key(|id| {
                 inputs
@@ -6766,7 +6872,7 @@ impl Shell {
             .owner
             .read(cx)
             .iced_catalog()
-            .map(|c| c.workspaces.as_slice())
+            .map(|c| c.workspaces())
             .unwrap_or_default();
         let local = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
             !w.is_legacy_remote()
@@ -8015,7 +8121,7 @@ mod tests {
             shell.update(cx, |s, cx| {
                 s.select_workspace(1, window, cx);
                 s.select_session(1, window, cx);
-                assert_eq!(s.active(cx).active_session, Some(SessionId(22)));
+                assert_eq!(s.active(cx).active_session, Some(SessionId::fixture(22)));
                 s.select_workspace(0, window, cx);
             });
             assert_eq!(
@@ -8051,9 +8157,14 @@ mod tests {
             cx.read(|cx| terminal(&shell.read(cx).active(cx).panes["session-12"], cx).downgrade());
         cx.update(|window, cx| {
             shell.update(cx, |s, cx| {
-                s.close_session(SessionId(12), window, cx);
+                s.close_session(SessionId::fixture(12), window, cx);
                 assert!(!s.active(cx).panes.contains_key("session-12"));
-                assert!(s.active(cx).sessions.iter().all(|s| s.id != SessionId(12)));
+                assert!(
+                    s.active(cx)
+                        .sessions
+                        .iter()
+                        .all(|s| s.id != SessionId::fixture(12))
+                );
                 s.show_pane("session-12", window, cx);
             })
         });
@@ -8080,7 +8191,7 @@ mod tests {
         });
         shell.update(cx, |shell, cx| {
             shell.dock_fixture = true;
-            shell.workspaces[0].active_session = Some(SessionId(12));
+            shell.workspaces[0].active_session = Some(SessionId::fixture(12));
             cx.notify();
         });
         let (first, second, dock) = cx.read(|cx| {
@@ -8191,7 +8302,7 @@ mod tests {
             gpui::Modifiers::none(),
         );
         shell.update(cx, |shell, cx| {
-            shell.workspaces[0].active_session = Some(SessionId(11));
+            shell.workspaces[0].active_session = Some(SessionId::fixture(11));
             cx.notify();
         });
         let chat = cx.read(|cx| chat(&chat_pane, cx));
@@ -8322,6 +8433,34 @@ impl Shell {
                     && w.store.regions.sidebar_mode == SidebarMode::Tasks
             })
     }
+    fn active_window_title(&self, cx: &App) -> String {
+        let state = self.active(cx);
+        let active_tab = state
+            .active_session
+            .map(|_| self.data.repository(state.workspace.id, cx));
+        let machine = self
+            .owner
+            .read(cx)
+            .iced_workspace(state.workspace.id)
+            .and_then(workspace_config::workspace_remote_id)
+            .map(|id| {
+                self.configured_remotes()
+                    .iter()
+                    .find(|remote| remote.id == id)
+                    .map(|remote| remote.name.clone())
+                    .unwrap_or(id)
+            });
+        let title = window_title(
+            if chat::policy::is_live(cx) {
+                "GitTerm V6 Development"
+            } else {
+                "GitTerm GPUI Preview"
+            },
+            &state.workspace.name,
+            active_tab.as_deref(),
+        );
+        title_with_machine(title, machine.as_deref())
+    }
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome
             .set_task_rail_visible(self.task_rail_visible(cx), cx);
@@ -8329,33 +8468,7 @@ impl Shell {
         typing_redraw_tests::PREPARES.set(typing_redraw_tests::PREPARES.get() + 1);
         self.ensure_task_panel(window, cx);
         if self.active_workspace(cx).is_some() {
-            let state = self.active(cx);
-            let active_tab = state
-                .active_session
-                .map(|_| self.data.repository(state.workspace.id, cx));
-            let machine = self
-                .owner
-                .read(cx)
-                .iced_workspace(state.workspace.id)
-                .and_then(workspace_config::workspace_remote_id)
-                .map(|id| {
-                    self.configured_remotes()
-                        .iter()
-                        .find(|remote| remote.id == id)
-                        .map(|remote| remote.name.clone())
-                        .unwrap_or(id)
-                });
-            let mut title = window_title(
-                if chat::policy::is_live(cx) {
-                    "GitTerm V6 Development"
-                } else {
-                    "GitTerm GPUI Preview"
-                },
-                &state.workspace.name,
-                active_tab.as_deref(),
-            );
-            title = title_with_machine(title, machine.as_deref());
-            window.set_window_title(&title);
+            window.set_window_title(&self.active_window_title(cx));
         }
         for state in &self.workspaces {
             terminal_setup::sync_workspace_insets(state, cx);
@@ -8417,8 +8530,10 @@ impl Shell {
                         }
                         if let work_sidebar::WorkSidebarOutcome::OpenDocument { workspace, path } =
                             outcome
+                            && let Some(id) =
+                                shell.owner.read(cx).resolve_workspace_token(*workspace)
                         {
-                            shell.open_work_document(WorkspaceId(*workspace), path, window, cx);
+                            shell.open_work_document(id, path, window, cx);
                         }
                         shell.repo_outcome(outcome, window, cx);
                         // The repo row's ▶ is an explicit Run, as in Iced (RunRepoCommand).

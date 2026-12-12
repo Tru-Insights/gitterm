@@ -32,6 +32,76 @@ fn worker_key(remote: &RemoteAgentConfig, workspace: &str) -> WorkerKey {
     )
 }
 
+type WorkerRows = Vec<gitterm_core::remote::protocol::v6::WorkerSummary>;
+type WorkerResults = Vec<(String, Result<WorkerRows, String>)>;
+
+// Runs once per background poll, never for a frame or chat event.
+fn poll_workers(
+    client: &dyn crate::remote_client::RemoteClient,
+    remote: &RemoteAgentConfig,
+    capabilities: &[String],
+    catalog: &[AgentWorkspace],
+    names: HashSet<String>,
+) -> WorkerResults {
+    let mut names = names.into_iter().collect::<Vec<_>>();
+    names.sort();
+    let batch = capabilities.iter().any(|c| c == "worker_summaries_batch");
+    if !batch && !capabilities.iter().any(|c| c == "worker_summaries") {
+        return names.into_iter().map(|name| (name, Ok(vec![]))).collect();
+    }
+    let mut enabled = HashMap::new();
+    for host in catalog {
+        enabled
+            .entry(host.name.as_str())
+            .and_modify(|value| *value = false)
+            .or_insert(host.agent_enabled);
+    }
+    let mut results = vec![];
+    let mut requested = vec![];
+    for name in names {
+        if enabled.get(name.as_str()) == Some(&true) {
+            requested.push(name);
+        } else {
+            // Retain the existing empty result for catalog-ineligible mirrors.
+            results.push((name, Ok(vec![])));
+        }
+    }
+    if requested.is_empty() {
+        return results;
+    }
+    if !batch {
+        results.extend(requested.into_iter().map(|name| {
+            let rows = client.list_worker_summaries(remote, name.clone());
+            (name, rows)
+        }));
+        return results;
+    }
+    let response = client
+        .list_worker_summaries_batch(remote, requested.clone())
+        .and_then(|groups| {
+            let mut by_name = HashMap::new();
+            for group in groups {
+                if by_name.insert(group.workspace, group.workers).is_some() {
+                    return Err("Host returned duplicate worker summary groups".into());
+                }
+            }
+            if by_name.len() != requested.len()
+                || requested.iter().any(|name| !by_name.contains_key(name))
+            {
+                return Err("Host returned incomplete worker summary groups".into());
+            }
+            Ok(by_name)
+        });
+    match response {
+        Ok(mut groups) => results.extend(requested.into_iter().map(|name| {
+            let rows = groups.remove(&name).expect("validated summary group");
+            (name, Ok(rows))
+        })),
+        Err(error) => results.extend(requested.into_iter().map(|name| (name, Err(error.clone())))),
+    }
+    results
+}
+
 #[derive(Default)]
 struct ClosedChats(Vec<(Option<WorkerKey>, String)>);
 impl gpui::Global for ClosedChats {}
@@ -73,32 +143,34 @@ pub(crate) fn closed_on_host(uid: String, cx: &mut Context<crate::task_host::Tas
         return;
     };
     let closed = uid.clone();
-    let receipt = store.transact_workspaces(move |file| {
-        let mut changed = vec![];
-        for (i, w) in file.workspaces.iter_mut().enumerate() {
-            if remote_id(w).is_none()
-                && w.tabs.iter().any(|t| {
-                    crate::local_agent::is_agent_tab(t) && t.session_uid.as_ref() == Some(&closed)
-                })
-            {
-                remove_closed_tabs(w, std::slice::from_ref(&closed));
-                changed.push(i);
+    let receipt = store.transact_workspaces_with(
+        move |file| {
+            let mut changed = false;
+            for w in &mut file.workspaces {
+                if remote_id(w).is_none()
+                    && w.tabs.iter().any(|t| {
+                        crate::local_agent::is_agent_tab(t)
+                            && t.session_uid.as_ref() == Some(&closed)
+                    })
+                {
+                    remove_closed_tabs(w, std::slice::from_ref(&closed));
+                    changed = true;
+                }
             }
-        }
-        Ok(changed
-            .into_iter()
-            .map(|i| saved(file, i))
-            .collect::<Vec<_>>())
-    });
+            Ok(changed)
+        },
+        |file, changed| changed.then(|| file.clone()),
+    );
+    let root = store.root().to_path_buf();
     cx.spawn(async move |_, cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { receipt.wait() })
+            .spawn(async move { receipt.wait_ordered() })
             .await;
         _ = owner.update(cx, |owner, cx| match result {
-            Ok(updates) => {
-                for update in updates {
-                    owner.publish_workspace(update, false, cx);
+            Ok((order, document)) => {
+                if let Some(document) = document {
+                    owner.apply_desktop_ack(&root, (order, document), cx);
                 }
                 if cx.try_global::<ClosedChats>().is_none() {
                     cx.set_global(ClosedChats::default());
@@ -121,7 +193,36 @@ pub(crate) struct State {
     workers: HashMap<WorkerKey, Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
     busy_chats: HashSet<WorkerKey>,
     worker_errors: HashSet<WorkerKey>,
+    activating: HashMap<WorkerKey, (u64, Vec<gitterm_core::session::Target>)>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn mirror_publication_rows<'a>(
+    remote: &str,
+    rows: impl Iterator<Item = &'a gitterm_core::workspace_config::WorkspaceConfig>,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+    let mut open = Vec::new();
+    let mut closed = Vec::new();
+    for row in rows.filter(|row| remote_id(row) == Some(remote) && detaches(row)) {
+        // The catalog normalizes repo fields. Compare only row identity and the
+        // fields the host poll can change, in either the saved or published row.
+        let fields = serde_json::to_value((
+            &row.name,
+            &row.dir,
+            &row.location,
+            &row.tabs,
+            row.active_tab,
+            row.extra.get("agent_enabled"),
+            row.extra.get(SUPPRESSED),
+        ))
+        .map_err(|error| error.to_string())?;
+        if row.active {
+            open.push(fields);
+        } else {
+            closed.push(fields);
+        }
+    }
+    Ok((open, closed))
 }
 impl State {
     pub(crate) fn chat_is_working(
@@ -146,6 +247,31 @@ impl State {
                     )
             })
         })
+    }
+
+    fn apply_workers(&mut self, remote: &RemoteAgentConfig, results: WorkerResults) {
+        for (name, result) in results {
+            let key = worker_key(remote, &name);
+            match result {
+                Ok(rows) => {
+                    self.worker_errors.remove(&key);
+                    if self.workers.get(&key) != Some(&rows) {
+                        self.workers.insert(key, rows);
+                    }
+                }
+                Err(error) => {
+                    if self.worker_errors.insert(key) {
+                        eprintln!("List workers for {name}: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn retain_workers(&mut self, active: &HashSet<WorkerKey>) {
+        self.workers.retain(|key, _| active.contains(key));
+        self.worker_errors.retain(|key| active.contains(key));
+        self.activating.retain(|key, _| active.contains(key));
     }
 
     pub(crate) fn invalidate(&self) {
@@ -356,18 +482,6 @@ fn reconcile(
         }
     }
 }
-fn saved(file: &WorkspacesFile, index: usize) -> LiveWorkspaceSaved {
-    LiveWorkspaceSaved {
-        workspace: file.workspaces[index].clone(),
-        repos: file.repos.clone(),
-        closed: file
-            .workspaces
-            .iter()
-            .filter(|w| !w.active)
-            .cloned()
-            .collect(),
-    }
-}
 fn open_mirror(
     file: &mut WorkspacesFile,
     remote: &RemoteAgentConfig,
@@ -417,8 +531,9 @@ fn fallback_workspace(
     file: &mut WorkspacesFile,
     remote: &RemoteAgentConfig,
     entry: &gitterm_core::chats::ChatIndexEntry,
+    active: Option<usize>,
 ) -> Result<usize, String> {
-    use gitterm_core::remote::folders::{ChatWorkspace, chat_workspace};
+    use gitterm_core::remote::folders::{ChatWorkspace, chat_workspace_prefer_active};
     let locations = |open| {
         file.workspaces
             .iter()
@@ -432,9 +547,10 @@ fn fallback_workspace(
                 _ => None,
             })
     };
-    let index = match chat_workspace(
+    let index = match chat_workspace_prefer_active(
         locations(true),
         locations(false),
+        active,
         &remote.id,
         &entry.cwd,
         entry.repo_root.as_deref(),
@@ -516,9 +632,9 @@ impl Shell {
                     for host in hosts {
                         let already_here = catalog.is_some_and(|catalog| {
                             catalog
-                                .workspaces
+                                .workspaces()
                                 .iter()
-                                .chain(&catalog.closed)
+                                .chain(catalog.closed())
                                 .any(|saved| {
                                     remote_id(saved) == Some(&remote.id)
                                         && name(saved) == Some(&host.name)
@@ -567,21 +683,53 @@ impl Shell {
         .detach();
     }
     pub(crate) fn poll_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_mirrors_for(None, window, cx);
+    }
+    fn poll_mirrors_for(
+        &mut self,
+        host: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.live_chat_enabled(cx)
             || crate::safe_mode::active(cx)
             || self.owner.read(cx).workspace_save_pending
         {
             return;
         }
-        for remote in self.remote.remotes.clone() {
+        self.prune_mirror_workers(cx);
+        for remote in self
+            .remote
+            .remotes
+            .iter()
+            .filter(|remote| host.is_none_or(|host| remote.id == host))
+            .cloned()
+        {
             if !matches!(self.remote.connections.get(&remote.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|c| c == "workspaces"))
+                || self
+                    .remote
+                    .mirrors
+                    .activating
+                    .keys()
+                    .any(|key| key.0 == remote.id)
                 || !self.remote.mirrors.pending.insert(remote.id.clone())
             {
                 continue;
             }
-            let summaries_supported = matches!(self.remote.connections.get(&remote.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|c| c == "worker_summaries"));
+            let capabilities = match self.remote.connections.get(&remote.id) {
+                Some(crate::remote_shell::Connection::Connected { capabilities }) => {
+                    capabilities.clone()
+                }
+                _ => unreachable!("connected workspace host checked above"),
+            };
             let client = self.remote.client.clone();
             let store = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone());
+            let (open, closed_rows) = self
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .map(|catalog| (catalog.shared_open(), catalog.shared_closed()))
+                .unwrap_or_default();
             let request = remote.clone();
             let revision = self.remote.mirrors.revision.clone();
             let generation = revision.load(std::sync::atomic::Ordering::SeqCst);
@@ -596,7 +744,7 @@ impl Shell {
                         let mirrored = file
                             .workspaces
                             .iter()
-                            .filter(|w| remote_id(w) == Some(&request.id))
+                            .filter(|w| w.active && remote_id(w) == Some(&request.id))
                             .filter_map(name)
                             .map(str::to_owned)
                             .collect::<HashSet<_>>();
@@ -620,77 +768,74 @@ impl Shell {
                     })
                     .map(|c| key(c).to_owned())
                     .collect::<Vec<_>>();
-                let workers = mirrored
-                    .into_iter()
-                    .map(|name| {
-                        let rows = if summaries_supported
-                            && unique(&catalog, &name).is_ok_and(|w| w.agent_enabled)
-                        {
-                            client.list_worker_summaries(&request, name.clone())
-                        } else {
-                            Ok(vec![])
-                        };
-                        (name, rows)
-                    })
-                    .collect::<Vec<_>>();
+                let workers =
+                    poll_workers(client.as_ref(), &request, &capabilities, &catalog, mirrored);
                 let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
                 let copy = catalog.clone();
                 let id = request.id.clone();
-                let updates = if let Some(store) = store {
-                    store
-                        .transact_workspaces(move |file| {
-                            if revision.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                                return Ok(vec![]);
-                            }
-                            let mut indices = vec![];
-                            for (index, w) in file.workspaces.iter_mut().enumerate() {
-                                if remote_id(w) != Some(&id) || !detaches(w) {
-                                    continue;
+                let update = if let Some(store) = store {
+                    let root = store.root().to_path_buf();
+                    let previous =
+                        mirror_publication_rows(&id, open.iter().chain(closed_rows.iter()))?;
+                    let (order, document) = store
+                        .transact_workspaces_with(
+                            move |file| {
+                                if revision.load(std::sync::atomic::Ordering::SeqCst) != generation
+                                {
+                                    return Ok(false);
                                 }
-                                remove_closed_tabs(w, &closed_copy);
-                                let clearable = known
-                                    .get(name(w).unwrap_or(&w.name))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if let Some(n) = name(w) {
-                                    let host = unique(&copy, n)?;
-                                    w.extra
-                                        .insert("agent_enabled".into(), host.agent_enabled.into());
-                                    let matching: Vec<_> = chats
-                                        .iter()
-                                        .filter(|c| c.workspace == host.name)
+                                for w in &mut file.workspaces {
+                                    if remote_id(w) != Some(&id) || !detaches(w) {
+                                        continue;
+                                    }
+                                    remove_closed_tabs(w, &closed_copy);
+                                    let clearable = known
+                                        .get(name(w).unwrap_or(&w.name))
                                         .cloned()
-                                        .collect();
-                                    reconcile(w, &matching, &active, &clearable, None);
-                                } else {
-                                    let ids: HashSet<_> = w
-                                        .tabs
-                                        .iter()
-                                        .filter_map(|t| {
-                                            t.extra
-                                                .get(crate::local_agent::CHAT_ID)
-                                                .and_then(|v| v.as_str())
-                                        })
-                                        .collect();
-                                    let matching = chats
-                                        .iter()
-                                        .filter(|c| ids.contains(c.chat_id.as_str()))
-                                        .cloned()
-                                        .collect::<Vec<_>>();
-                                    reconcile(w, &matching, &active, &clearable, None);
+                                        .unwrap_or_default();
+                                    if let Some(n) = name(w) {
+                                        let host = unique(&copy, n)?;
+                                        w.extra.insert(
+                                            "agent_enabled".into(),
+                                            host.agent_enabled.into(),
+                                        );
+                                        let matching: Vec<_> = chats
+                                            .iter()
+                                            .filter(|c| c.workspace == host.name)
+                                            .cloned()
+                                            .collect();
+                                        reconcile(w, &matching, &active, &clearable, None);
+                                    } else {
+                                        let ids: HashSet<_> = w
+                                            .tabs
+                                            .iter()
+                                            .filter_map(|t| {
+                                                t.extra
+                                                    .get(crate::local_agent::CHAT_ID)
+                                                    .and_then(|v| v.as_str())
+                                            })
+                                            .collect();
+                                        let matching = chats
+                                            .iter()
+                                            .filter(|c| ids.contains(c.chat_id.as_str()))
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        reconcile(w, &matching, &active, &clearable, None);
+                                    }
                                 }
-                                indices.push(index);
-                            }
-                            Ok(indices
-                                .into_iter()
-                                .map(|i| saved(file, i))
-                                .collect::<Vec<_>>())
-                        })
-                        .wait()?
+                                // A prior poll can commit while its UI publication is deferred.
+                                // Compare against the published mirror, rather than the starting file.
+                                let current = mirror_publication_rows(&id, file.workspaces.iter())?;
+                                Ok(current != previous)
+                            },
+                            |file, changed| changed.then(|| file.clone()),
+                        )
+                        .wait_ordered()?;
+                    document.map(|document| (root, (order, document)))
                 } else {
-                    vec![]
+                    None
                 };
-                Ok::<_, String>((catalog, updates, workers, closed, busy))
+                Ok::<_, String>((catalog, update, workers, closed, busy))
             });
             cx.spawn_in(window, async move |shell, cx| {
                 let result = job.await;
@@ -711,41 +856,27 @@ impl Shell {
                             return;
                         }
                         let error_prefix = format!("Host workspaces {}: ", remote.name);
+                        let mut changed = false;
+                        let mut mirror_changed = false;
                         match result {
-                            Ok((catalog, updates, workers, closed, busy)) => {
+                            Ok((catalog, update, workers, closed, busy)) => {
                                 s.remote.mirrors.busy_chats.retain(|key| key.0 != remote.id);
                                 s.remote
                                     .mirrors
                                     .busy_chats
                                     .extend(busy.into_iter().map(|uid| worker_key(&remote, &uid)));
-                                for (name, result) in workers {
-                                    let key = worker_key(&remote, &name);
-                                    match result {
-                                        Ok(rows) => {
-                                            s.remote.mirrors.worker_errors.remove(&key);
-                                            s.remote.mirrors.workers.insert(key, rows);
-                                        }
-                                        Err(error) => {
-                                            eprintln!(
-                                                "List workers for {} on {}: {error}",
-                                                key.1, remote.name
-                                            );
-                                            s.remote.mirrors.worker_errors.insert(key);
-                                        }
-                                    }
-                                }
+                                s.remote.mirrors.apply_workers(&remote, workers);
                                 s.owner.update(cx, |o, _| {
                                     if o.error
                                         .as_ref()
                                         .is_some_and(|e| e.starts_with(&error_prefix))
                                     {
                                         o.error = None;
+                                        changed = true;
                                     }
                                 });
-                                s.remote
-                                    .mirrors
-                                    .catalogs
-                                    .insert(remote.id.clone(), Ok(catalog));
+                                changed |= !matches!(s.remote.mirrors.catalogs.get(&remote.id), Some(Ok(old)) if old == &catalog);
+                                s.remote.mirrors.catalogs.insert(remote.id.clone(), Ok(catalog));
                                 if s.owner.read(cx).workspace_save_pending {
                                     return;
                                 }
@@ -757,43 +888,212 @@ impl Shell {
                                         .into_iter()
                                         .map(|uid| (Some(worker_key(&remote, "")), uid)),
                                 );
-                                for update in updates {
-                                    let unchanged = s
-                                        .owner
-                                        .read(cx)
-                                        .iced_catalog()
-                                        .and_then(|catalog| {
-                                            catalog.workspaces.iter().position(|w| {
-                                                serde_json::to_value(w).ok()
-                                                    == serde_json::to_value(&update.workspace).ok()
-                                            })
-                                        })
-                                        .map(|i| WorkspaceId(i as u64 + 1));
-                                    let id = unchanged.or_else(|| {
-                                        s.owner.update(cx, |o, cx| {
-                                            o.publish_workspace(update, false, cx)
-                                        })
+                                if let Some((root, document)) = update {
+                                    mirror_changed = s.owner.update(cx, |owner, cx| {
+                                        owner.apply_desktop_ack(&root, document, cx)
                                     });
-                                    if let Some(id) = id {
-                                        s.mount_saved_mirror_tabs(id, window, cx);
-                                    }
+                                    changed |= mirror_changed;
+                                }
+                                let mirrors: Vec<_> = s
+                                    .owner
+                                    .read(cx)
+                                    .iced_catalog()
+                                    .into_iter()
+                                    .flat_map(|catalog| {
+                                        catalog.open().filter(|(id, _)| !catalog.is_ambiguous(*id))
+                                    })
+                                    .filter(|(_, row)| {
+                                        remote_id(row) == Some(&remote.id) && detaches(row)
+                                    })
+                                    .map(|(id, _)| id)
+                                    .collect();
+                                for id in mirrors {
+                                    s.mount_saved_mirror_tabs(id, window, cx);
                                 }
                             }
                             Err(error) => {
+                                let message = format!("{error_prefix}{error}");
                                 s.owner.update(cx, |o, cx| {
-                                    o.error = Some(format!("{error_prefix}{error}"));
-                                    cx.notify();
+                                    if o.error.as_ref() != Some(&message) {
+                                        o.error = Some(message);
+                                        cx.notify();
+                                    }
                                 });
-                                s.remote.mirrors.catalogs.insert(remote.id, Err(error));
+                                changed |= s.remote.mirrors.catalogs.get(&remote.id) != Some(&Err(error.clone()));
+                                s.remote.mirrors.catalogs.insert(remote.id.clone(), Err(error));
                             }
                         }
+                        s.prune_mirror_workers(cx);
                         s.sync_mirror_workers(cx);
-                        s.refresh_find(window, cx);
-                        cx.notify();
+                        if changed {
+                            s.refresh_find(window, cx);
+                            cx.notify();
+                        }
+                        if mirror_changed {
+                            s.poll_mirrors_for(Some(&remote.id), window, cx);
+                        }
                     });
             })
             .detach();
         }
+    }
+    pub(crate) fn poll_activating_mirror(
+        &mut self,
+        workspace: &WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = name(workspace).filter(|_| workspace.active) else {
+            return;
+        };
+        let Some(remote) = self
+            .remote
+            .remotes
+            .iter()
+            .find(|r| Some(r.id.as_str()) == remote_id(workspace))
+            .cloned()
+        else {
+            return;
+        };
+        if !self.live_chat_enabled(cx)
+            || crate::safe_mode::active(cx)
+            || self.owner.read(cx).iced_catalog().is_some_and(|catalog| {
+                catalog
+                    .open()
+                    .any(|(_, w)| self::name(w) == Some(name) && remote_id(w) == Some(&remote.id))
+            })
+        {
+            return;
+        }
+        let Some(crate::remote_shell::Connection::Connected { capabilities }) =
+            self.remote.connections.get(&remote.id)
+        else {
+            return;
+        };
+        if !capabilities.iter().any(|c| c == "workspaces") {
+            return;
+        }
+        let capabilities = capabilities.clone();
+        let name = name.to_owned();
+        let key = worker_key(&remote, &name);
+        let revision = self
+            .remote
+            .mirrors
+            .revision
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.remote
+            .mirrors
+            .activating
+            .insert(key.clone(), (revision, vec![]));
+        let client = self.remote.client.clone();
+        let request = remote.clone();
+        let job = cx.background_executor().spawn(async move {
+            match client.list_workspaces(&request) {
+                Ok(catalog) => poll_workers(
+                    client.as_ref(),
+                    &request,
+                    &capabilities,
+                    &catalog,
+                    [name].into_iter().collect(),
+                ),
+                Err(error) => vec![(name, Err(error))],
+            }
+        });
+        cx.spawn_in(window, async move |shell, cx| {
+            let results = job.await;
+            _ = shell.update_in(cx, |s, window, cx| {
+                if !s
+                    .remote
+                    .mirrors
+                    .activating
+                    .get(&key)
+                    .is_some_and(|(generation, _)| *generation == revision)
+                {
+                    return;
+                }
+                let (_, closes) = s
+                    .remote
+                    .mirrors
+                    .activating
+                    .remove(&key)
+                    .expect("activation checked");
+                if !s
+                    .remote
+                    .remotes
+                    .iter()
+                    .any(|r| worker_key(r, &key.1) == key)
+                {
+                    return;
+                }
+                if s.remote
+                    .mirrors
+                    .revision
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == revision
+                {
+                    s.remote.mirrors.apply_workers(&remote, results);
+                    s.prune_mirror_workers(cx);
+                    s.sync_mirror_workers(cx);
+                }
+                for target in closes {
+                    s.close_target(&target, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn defer_activating_mirror_close(
+        &mut self,
+        target: &gitterm_core::session::Target,
+        cx: &gpui::App,
+    ) -> bool {
+        if self.remote.mirrors.activating.is_empty() {
+            return false;
+        }
+        let key = self.workspaces.iter().find_map(|state| {
+            if !state.panes.values().any(|pane| {
+                let pane = pane.read(cx);
+                pane.session.as_ref() == Some(target)
+                    && !pane.worker_attach
+                    && matches!(pane.content, crate::pane::PaneContent::PreviewChat(_))
+            }) {
+                return None;
+            }
+            let w = self.owner.read(cx).iced_workspace(state.workspace.id)?;
+            let remote = self
+                .remote
+                .remotes
+                .iter()
+                .find(|r| Some(r.id.as_str()) == remote_id(w))?;
+            Some(worker_key(remote, name(w)?))
+        });
+        let Some((_, closes)) = key.and_then(|key| self.remote.mirrors.activating.get_mut(&key))
+        else {
+            return false;
+        };
+        // Unknown worker data is not evidence of busy or idle. Decide once the
+        // activation poll completes, using the usual close checks and fences.
+        if !closes.contains(target) {
+            closes.push(target.clone());
+        }
+        true
+    }
+    pub(crate) fn prune_mirror_workers(&mut self, cx: &gpui::App) {
+        let Some(catalog) = self.owner.read(cx).iced_catalog() else {
+            return;
+        };
+        let remotes = self
+            .remote
+            .remotes
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect::<HashMap<_, _>>();
+        let active = catalog
+            .open()
+            .filter_map(|(_, w)| Some(worker_key(remotes.get(remote_id(w)?)?, name(w)?)))
+            .collect();
+        self.remote.mirrors.retain_workers(&active);
     }
     pub(crate) fn sync_mirror_workers(&self, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
@@ -925,7 +1225,7 @@ impl Shell {
                 .or_else(|| {
                     self.owner
                         .read(cx)
-                        .iced_sessions(saved)
+                        .iced_sessions(source.0)
                         .iter()
                         .position(|s| s.id == source.1)
                         .and_then(|index| saved.tabs.get(index))
@@ -964,6 +1264,7 @@ impl Shell {
         let Some(store) = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone()) else {
             return;
         };
+        let active = self.active_saved_workspace_target(cx);
         let moved_target = moving.as_ref().map(|m| m.target.clone());
         let client = self.remote.client.clone();
         let sheet_open = name
@@ -1006,81 +1307,117 @@ impl Shell {
                 return Err("Chat no longer belongs to a listed host workspace".into());
             }
             let activate = running.as_ref().map(|c| key(c).to_string());
-            let update = store
-                .transact_workspaces(move |file| {
-                    let index = if let Some(host) = host {
-                        open_mirror(file, &remote, &host)?
-                    } else {
-                        let e = entry.as_ref().ok_or("Chat metadata is missing")?;
-                        fallback_workspace(file, &remote, e)?
-                    };
-                    let detached = moving
-                        .as_ref()
-                        .map(|moving| detach_root_chat(file, moving, &remote.id))
-                        .transpose()?;
-                    let w = &mut file.workspaces[index];
-                    let mut matching: Vec<_> = if let Some(n) = crate::remote_workspaces::name(w) {
-                        chats.iter().filter(|c| c.workspace == n).cloned().collect()
-                    } else {
-                        running.clone().into_iter().collect()
-                    };
-                    if let Some(requested) = &running
-                        && !matching.iter().any(|c| c.chat_id == requested.chat_id)
-                    {
-                        matching.push(requested.clone());
-                    }
-                    let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
-                    // This fresh complete list also authoritatively retires ended markers.
-                    let clearable = suppression_ids(w);
-                    reconcile(w, &matching, &active, &clearable, activate.as_deref());
-                    if running.is_none()
-                        && let Some(entry) = &entry
-                        && !w
-                            .tabs
-                            .iter()
-                            .any(|t| t.chat_session_id.as_deref() == Some(&entry.id))
-                    {
-                        w.tabs.push(crate::chat::resume::tab(
-                            &entry.cwd,
-                            uuid::Uuid::new_v4().to_string(),
-                            Some(entry.id.clone()),
-                        ));
-                    }
-                    let selected = activate.or_else(|| {
-                        entry
+            let (order, (mut update, selected, mut detached)) = store
+                .transact_workspaces_with(
+                    move |file| {
+                        let mut transition = None;
+                        let index = if let Some(host) = host {
+                            let before = file
+                                .workspaces
+                                .iter()
+                                .find(|row| {
+                                    remote_id(row) == Some(&remote.id)
+                                        && crate::remote_workspaces::name(row) == Some(&host.name)
+                                })
+                                .map(|row| {
+                                    (
+                                        row.dir.clone(),
+                                        row.location.clone(),
+                                        crate::workspace_config::SavedWorkspaceTarget::of(row),
+                                    )
+                                });
+                            let index = open_mirror(file, &remote, &host)?;
+                            if let Some((dir, location, target)) = before
+                                && (file.workspaces[index].dir != dir
+                                    || file.workspaces[index].location != location)
+                            {
+                                transition = Some(target);
+                            }
+                            index
+                        } else {
+                            let e = entry.as_ref().ok_or("Chat metadata is missing")?;
+                            let active = active.and_then(|target| target.index(file).ok());
+                            fallback_workspace(file, &remote, e, active)?
+                        };
+                        let detached = moving
                             .as_ref()
-                            .and_then(|e| {
-                                w.tabs
-                                    .iter_mut()
-                                    .find(|t| t.chat_session_id.as_deref() == Some(&e.id))
-                            })
-                            .map(|t| {
-                                t.extra.remove(crate::local_agent::CHAT_ID);
-                                t.extra.insert("agent_chat_ended".into(), true.into());
-                                t.session_uid
-                                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
-                                    .clone()
-                            })
-                    });
-                    if let Some(uid) = &selected {
-                        if let Some(list) =
-                            w.extra.get_mut(SUPPRESSED).and_then(|v| v.as_array_mut())
+                            .map(|moving| detach_root_chat(file, moving, &remote.id))
+                            .transpose()?;
+                        let w = &mut file.workspaces[index];
+                        let mut matching: Vec<_> =
+                            if let Some(n) = crate::remote_workspaces::name(w) {
+                                chats.iter().filter(|c| c.workspace == n).cloned().collect()
+                            } else {
+                                running.clone().into_iter().collect()
+                            };
+                        if let Some(requested) = &running
+                            && !matching.iter().any(|c| c.chat_id == requested.chat_id)
                         {
-                            list.retain(|v| v.as_str() != Some(uid));
+                            matching.push(requested.clone());
                         }
-                        w.active_tab = w
-                            .tabs
-                            .iter()
-                            .position(|t| t.session_uid.as_ref() == Some(uid));
-                    }
-                    Ok((
-                        saved(file, index),
-                        selected,
-                        detached.map(|i| saved(file, i)),
-                    ))
-                })
-                .wait()?;
-            Ok::<_, String>(update)
+                        let active: HashSet<String> =
+                            chats.iter().map(|c| key(c).to_owned()).collect();
+                        // This fresh complete list also authoritatively retires ended markers.
+                        let clearable = suppression_ids(w);
+                        reconcile(w, &matching, &active, &clearable, activate.as_deref());
+                        if running.is_none()
+                            && let Some(entry) = &entry
+                            && !w
+                                .tabs
+                                .iter()
+                                .any(|t| t.chat_session_id.as_deref() == Some(&entry.id))
+                        {
+                            w.tabs.push(crate::chat::resume::tab(
+                                &entry.cwd,
+                                uuid::Uuid::new_v4().to_string(),
+                                Some(entry.id.clone()),
+                            ));
+                        }
+                        let selected = activate.or_else(|| {
+                            entry
+                                .as_ref()
+                                .and_then(|e| {
+                                    w.tabs
+                                        .iter_mut()
+                                        .find(|t| t.chat_session_id.as_deref() == Some(&e.id))
+                                })
+                                .map(|t| {
+                                    t.extra.remove(crate::local_agent::CHAT_ID);
+                                    t.extra.insert("agent_chat_ended".into(), true.into());
+                                    t.session_uid
+                                        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                                        .clone()
+                                })
+                        });
+                        if let Some(uid) = &selected {
+                            if let Some(list) =
+                                w.extra.get_mut(SUPPRESSED).and_then(|v| v.as_array_mut())
+                            {
+                                list.retain(|v| v.as_str() != Some(uid));
+                            }
+                            w.active_tab = w
+                                .tabs
+                                .iter()
+                                .position(|t| t.session_uid.as_ref() == Some(uid));
+                        }
+                        Ok((index, selected, detached, transition))
+                    },
+                    |file, (index, selected, detached, transition)| {
+                        let mut saved = LiveWorkspaceSaved::from_document(file, index);
+                        saved.transition = transition;
+                        (
+                            saved,
+                            selected,
+                            detached.map(|index| LiveWorkspaceSaved::from_document(file, index)),
+                        )
+                    },
+                )
+                .wait_ordered()?;
+            update.order = Some(order);
+            if let Some(detached) = &mut detached {
+                detached.order = Some(order);
+            }
+            Ok::<_, String>((update, selected, detached))
         });
         cx.spawn_in(window, async move |shell, cx| {
             let result = job.await;
@@ -1167,7 +1504,7 @@ impl Shell {
         let Some(saved) = self.owner.read(cx).iced_workspace(id).cloned() else {
             return;
         };
-        let imported = self.owner.read(cx).iced_sessions(&saved);
+        let imported = self.owner.read(cx).iced_sessions(id);
         for (i, tab) in saved.tabs.iter().enumerate() {
             if tab.tab_kind.as_deref() != Some("agent") {
                 continue;
@@ -1276,17 +1613,21 @@ pub(crate) fn adopt_registered(
         return;
     };
     let recipient = recipient.clone();
-    let receipt = store.transact_workspaces(move |file| adopt(file, &recipient));
+    let receipt = store.transact_workspaces_with(
+        move |file| adopt(file, &recipient),
+        |file, index| index.map(|index| LiveWorkspaceSaved::from_document(file, index)),
+    );
     cx.spawn(async move |_, cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { receipt.wait() })
+            .spawn(async move { receipt.wait_ordered() })
             .await;
         _ = owner.update(cx, |owner, cx| match result {
-            Ok(Some(update)) => {
+            Ok((order, Some(mut update))) => {
+                update.order = Some(order);
                 owner.publish_workspace(update, false, cx);
             }
-            Ok(None) => {}
+            Ok((_, None)) => {}
             Err(error) => {
                 owner.error = Some(format!("Adopt agent chat: {error}"));
                 cx.notify();
@@ -1298,7 +1639,7 @@ pub(crate) fn adopt_registered(
 fn adopt(
     file: &mut WorkspacesFile,
     recipient: &gitterm_core::tasks::AgentDeliveryRecipient,
-) -> Result<Option<LiveWorkspaceSaved>, String> {
+) -> Result<Option<usize>, String> {
     let candidates: Vec<_> = file
         .workspaces
         .iter()
@@ -1370,7 +1711,7 @@ fn adopt(
     } else {
         w.tabs.push(next);
     }
-    Ok(Some(saved(file, i)))
+    Ok(Some(i))
 }
 
 #[cfg(test)]
@@ -1531,10 +1872,10 @@ mod tests {
                     false,
                     std::time::Instant::now(),
                 );
-                assert_eq!(catalog.workspaces.len(), 2);
-                assert!(catalog.workspaces[1].active);
-                let visible = catalog.visible_order(selection.active().map(WorkspaceId));
-                let position = visible.iter().position(|&index| index == 1).unwrap_or_else(|| {
+                assert_eq!(catalog.workspaces().len(), 2);
+                assert!(catalog.workspaces()[1].active);
+                let visible = catalog.visible_order(selection.active().map(WorkspaceId::fixture));
+                let position = visible.iter().position(|&id| id == WorkspaceId::fixture(2)).unwrap_or_else(|| {
                     panic!("opened remote workspace left the bar: mirrored={mirrored}, selected={id}")
                 });
                 assert_eq!(
@@ -1600,7 +1941,7 @@ mod tests {
         let (_root, shell, cx) = remote_bar_fixture(cx);
         shell.read_with(cx, |shell, cx| {
             let mut input = shell.bar_input(cx);
-            assert_eq!(input.active, Some(WorkspaceId(1)));
+            assert_eq!(input.active, Some(WorkspaceId::fixture(1)));
             // Give only the picker news: false must mean it is on the bar,
             // rather than simply having no attention to hide.
             input.workspaces[3].pr_news = Some(crate::workspace_bar::News {
@@ -1627,7 +1968,7 @@ mod tests {
         shell.update(cx, |shell, cx| {
             shell.owner.update(cx, |owner, _| {
                 for id in [2, 4, 1, 3, 5] {
-                    owner.resumed_workspace_order(WorkspaceId(id));
+                    owner.resumed_workspace_order(WorkspaceId::fixture(id));
                 }
             });
         });
@@ -1635,10 +1976,16 @@ mod tests {
             let input = shell.bar_input(cx);
             let catalog = shell.owner.read(cx).iced_catalog().unwrap();
             let expected = vec![3, 2, 0];
-            assert_eq!(catalog.visible_order(input.active), expected);
+            assert_eq!(
+                catalog.visible_order(input.active),
+                expected
+                    .iter()
+                    .map(|&index| WorkspaceId::fixture(index as u64 + 1))
+                    .collect::<Vec<_>>()
+            );
             let chrome_order: Vec<_> = gitterm_core::workspace::visible_order(&input.layout())
                 .iter()
-                .map(|&i| input.workspaces[i].id.0 as usize - 1)
+                .map(|&i| input.workspaces[i].id.token() as usize - 1)
                 .collect();
             assert_eq!(chrome_order, expected);
             let chips: Vec<_> = input
@@ -1654,7 +2001,7 @@ mod tests {
             let slide: Vec<_> =
                 gitterm_core::workspace::slide_order(&chips, active, None, input.repos_on_bar)
                     .iter()
-                    .map(|&i| input.workspaces[i].id.0 as usize - 1)
+                    .map(|&i| input.workspaces[i].id.token() as usize - 1)
                     .collect();
             assert_eq!(slide, expected);
             assert_eq!(shell.visible_workspace_indices(cx), expected);
@@ -1662,12 +2009,12 @@ mod tests {
                 .spine_input(cx)
                 .dots(crate::workspace_bar::Colors::new(true))
                 .iter()
-                .map(|dot| dot.workspace.0 as usize - 1)
+                .map(|dot| dot.workspace.token() as usize - 1)
                 .collect();
             assert_eq!(dots, expected);
         });
         // Ctrl+digit uses the same visible slots, even after selection changes.
-        for (slot, id) in [(0, WorkspaceId(4)), (1, WorkspaceId(3))] {
+        for (slot, id) in [(0, WorkspaceId::fixture(4)), (1, WorkspaceId::fixture(3))] {
             shell.update_in(cx, |shell, window, cx| {
                 shell.select_workspace(slot, window, cx);
                 assert_eq!(shell.active_workspace(cx), Some(id));
@@ -1691,11 +2038,15 @@ mod tests {
                         .items()
                         .contains(&crate::workspace_bar::Item::Workspace(index))
                 );
-                assert!(!catalog.visible_order(input.active).contains(&index));
+                assert!(
+                    !catalog
+                        .visible_order(input.active)
+                        .contains(&input.workspaces[index].id)
+                );
                 assert!(
                     catalog
-                        .visible_order(Some(WorkspaceId(index as u64 + 1)))
-                        .contains(&index)
+                        .visible_order(Some(input.workspaces[index].id))
+                        .contains(&input.workspaces[index].id)
                 );
             }
         });
@@ -1714,7 +2065,7 @@ mod tests {
                 shell.set_remote_client(std::sync::Arc::new(Fake::default()))
             });
         });
-        for id in [WorkspaceId(3), WorkspaceId(4)] {
+        for id in [WorkspaceId::fixture(3), WorkspaceId::fixture(4)] {
             let target = shell.read_with(cx, |s, cx| s.workspace(id).park_target(cx));
             shell.update_in(cx, |s, window, cx| {
                 s.park_workspace(&target, Mode::KeepRunning, window, cx)
@@ -1726,11 +2077,7 @@ mod tests {
                 let input = s.bar_input(cx);
                 let index = input.workspaces.iter().position(|w| w.id == id).unwrap();
                 let catalog = s.owner.read(cx).iced_catalog().unwrap();
-                assert!(
-                    !catalog
-                        .visible_order(input.active)
-                        .contains(&(id.0 as usize - 1))
-                );
+                assert!(!catalog.visible_order(input.active).contains(&id));
                 assert!(
                     !input
                         .layout()
@@ -1764,7 +2111,7 @@ mod tests {
                 shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
             });
             shell.update_in(cx, |s, window, cx| {
-                s.select_workspace_id(WorkspaceId(1), window, cx)
+                s.select_workspace_id(WorkspaceId::fixture(1), window, cx)
             });
             shell.read_with(cx, |s, cx| {
                 let input = s.bar_input(cx);
@@ -1774,12 +2121,14 @@ mod tests {
                         .iced_catalog()
                         .unwrap()
                         .visible_order(input.active)
-                        .contains(&(id.0 as usize - 1))
+                        .contains(&id)
                 );
                 assert!(
                     input
                         .items()
-                        .contains(&crate::workspace_bar::Item::Workspace(id.0 as usize - 1))
+                        .contains(&crate::workspace_bar::Item::Workspace(
+                            id.token() as usize - 1
+                        ))
                 );
             });
             let target = shell.read_with(cx, |s, cx| s.workspace(id).park_target(cx));
@@ -1797,12 +2146,14 @@ mod tests {
                         .iced_catalog()
                         .unwrap()
                         .visible_order(input.active)
-                        .contains(&(id.0 as usize - 1))
+                        .contains(&id)
                 );
                 assert!(
                     !input
                         .items()
-                        .contains(&crate::workspace_bar::Item::Workspace(id.0 as usize - 1))
+                        .contains(&crate::workspace_bar::Item::Workspace(
+                            id.token() as usize - 1
+                        ))
                 );
             });
             let file: WorkspacesFile =
@@ -1812,8 +2163,8 @@ mod tests {
             assert!(!closed.active);
             assert!(closed.done_at.is_some());
             let reloaded = crate::workspace_config::IcedCatalog::from_document(&source, file);
-            assert!(!reloaded.workspaces.iter().any(|w| w.name == name));
-            assert!(reloaded.closed.iter().any(|w| w.name == name));
+            assert!(!reloaded.workspaces().iter().any(|w| w.name == name));
+            assert!(reloaded.closed().iter().any(|w| w.name == name));
         }
         desktop.drain().wait().unwrap();
         drop(_cleanup);
@@ -1949,6 +2300,11 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         catalog: Option<Vec<AgentWorkspace>>,
+        summary_requests: std::sync::Mutex<Vec<Vec<String>>>,
+        summary_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        summary_response: Option<
+            Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String>,
+        >,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
         closed: std::sync::Mutex<Vec<String>>,
         history_index: Vec<gitterm_core::chats::ChatIndexEntry>,
@@ -1963,9 +2319,37 @@ mod tests {
         fn list_worker_summaries(
             &self,
             _: &RemoteAgentConfig,
-            _: String,
+            workspace: String,
         ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
+            self.summary_requests.lock().unwrap().push(vec![workspace]);
             Ok(vec![])
+        }
+
+        fn list_worker_summaries_batch(
+            &self,
+            _: &RemoteAgentConfig,
+            workspaces: Vec<String>,
+        ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String>
+        {
+            self.summary_requests
+                .lock()
+                .unwrap()
+                .push(workspaces.clone());
+            if let Some(gate) = self.summary_gate.lock().unwrap().take() {
+                _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(response) = &self.summary_response {
+                return response.clone();
+            }
+            Ok(workspaces
+                .into_iter()
+                .map(
+                    |workspace| gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries {
+                        workspace,
+                        workers: vec![],
+                    },
+                )
+                .collect())
         }
 
         fn handshake(
@@ -2127,6 +2511,601 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[test]
+    fn old_host_summary_fallbacks_do_not_report_conservative_busy() {
+        let remote = remote();
+        let fake = Fake::default();
+        for capabilities in [vec!["worker_summaries".into()], vec![]] {
+            fake.summary_requests.lock().unwrap().clear();
+            let results = poll_workers(
+                &fake,
+                &remote,
+                &capabilities,
+                &[host()],
+                ["Garden".into()].into_iter().collect(),
+            );
+            let mut state = State::default();
+            state.apply_workers(&remote, results);
+            assert!(!state.chat_is_working(&remote, "Garden", "idle-chat"));
+            assert!(state.worker_errors.is_empty());
+            assert_eq!(
+                fake.summary_requests.lock().unwrap().len(),
+                usize::from(!capabilities.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn batch_names_are_deduplicated_and_ineligible_catalog_names_are_not_polled() {
+        let remote = remote();
+        let fake = Fake::default();
+        let mut disabled = host();
+        disabled.name = "Disabled".into();
+        disabled.agent_enabled = false;
+        let mut duplicate = host();
+        duplicate.name = "Duplicate".into();
+        let results = poll_workers(
+            &fake,
+            &remote,
+            &["worker_summaries_batch".into()],
+            &[host(), disabled, duplicate.clone(), duplicate],
+            ["Garden", "Garden", "Missing", "Disabled", "Duplicate"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        let mut state = State::default();
+        state.apply_workers(&remote, results);
+        assert_eq!(
+            *fake.summary_requests.lock().unwrap(),
+            [vec!["Garden".to_string()]]
+        );
+        assert!(!state.chat_is_working(&remote, "Garden", "idle-chat"));
+        for name in ["Missing", "Disabled", "Duplicate"] {
+            assert!(!state.chat_is_working(&remote, name, "idle-chat"));
+        }
+    }
+
+    #[test]
+    fn failed_incomplete_or_duplicate_batch_results_stay_conservative() {
+        use gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries;
+        let remote = remote();
+        let group = WorkspaceWorkerSummaries {
+            workspace: "Garden".into(),
+            workers: vec![],
+        };
+        for response in [
+            Err("fixture failure".into()),
+            Ok(vec![]),
+            Ok(vec![group.clone(), group]),
+            Ok(vec![WorkspaceWorkerSummaries {
+                workspace: "Unexpected".into(),
+                workers: vec![],
+            }]),
+        ] {
+            let fake = Fake {
+                summary_response: Some(response),
+                ..Default::default()
+            };
+            let results = poll_workers(
+                &fake,
+                &remote,
+                &["worker_summaries_batch".into()],
+                &[host()],
+                ["Garden".into()].into_iter().collect(),
+            );
+            let mut state = State::default();
+            state.workers.insert(worker_key(&remote, "Garden"), vec![]);
+            state.apply_workers(&remote, results);
+            assert!(state.chat_is_working(&remote, "Garden", "idle-chat"));
+            assert_eq!(fake.summary_requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    fn summary_poll_case(cx: &mut gpui::TestAppContext, active: usize, expected: usize) {
+        summary_poll_case_with_capabilities(
+            cx,
+            active,
+            expected,
+            vec!["worker_summaries".into(), "worker_summaries_batch".into()],
+        );
+    }
+
+    fn summary_poll_case_with_capabilities(
+        cx: &mut gpui::TestAppContext,
+        active: usize,
+        expected: usize,
+        mut capabilities: Vec<String>,
+    ) {
+        capabilities.push("workspaces".into());
+        let mut file = WorkspacesFile::default();
+        let catalog = (0..50)
+            .map(|i| AgentWorkspace {
+                name: format!("Workspace {i}"),
+                ..host()
+            })
+            .collect::<Vec<_>>();
+        for (i, host) in catalog.iter().enumerate() {
+            let index = open_mirror(&mut file, &remote(), host).unwrap();
+            file.workspaces[index].active = i < active;
+        }
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |fixture| {
+            fixture["remote_agents"] = serde_json::json!([remote()]);
+            fixture["workspaces"] = serde_json::to_value(&file.workspaces).unwrap();
+        });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        let fake = std::sync::Arc::new(Fake {
+            catalog: Some(catalog),
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(store.clone()));
+            crate::chat::policy::install_live(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &state,
+                    "summary-fixture",
+                )
+                .unwrap()
+                .for_gpui_live(),
+                cx,
+            )
+            .unwrap();
+        });
+        shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote.connections.insert(
+                "mini".into(),
+                crate::remote_shell::Connection::Connected { capabilities },
+            );
+            s.poll_mirrors(window, cx);
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+        });
+        let requests = fake.summary_requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            expected,
+            "summary requests for active mirrors"
+        );
+        if expected > 0 {
+            assert!(
+                requests
+                    .iter()
+                    .all(|names| names.len() == active / expected)
+            );
+            assert_eq!(
+                requests.iter().flatten().cloned().collect::<HashSet<_>>(),
+                (0..active).map(|i| format!("Workspace {i}")).collect()
+            );
+        }
+        drop(requests);
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.remote.mirrors.workers.len(), active);
+            assert!(s.remote.mirrors.worker_errors.is_empty());
+            for i in 0..active {
+                assert!(!s.remote.mirrors.chat_is_working(
+                    &remote(),
+                    &format!("Workspace {i}"),
+                    "idle-chat"
+                ));
+            }
+        });
+        if active == 50 {
+            let path = state.join("workspaces.json");
+            let before = std::fs::read(&path).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let panes = shell.read_with(cx, |s, _| {
+                s.workspaces
+                    .iter()
+                    .map(|w| w.panes.len())
+                    .collect::<Vec<_>>()
+            });
+            let owner = shell.read_with(cx, |s, _| s.owner.clone());
+            let publications = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = publications.clone();
+            let observer = cx.update(|_, cx| {
+                cx.subscribe(&owner, move |_, _: &crate::owner::CatalogPublished, _| {
+                    count.set(count.get() + 1);
+                })
+            });
+            shell.update_in(cx, |s, window, cx| s.poll_mirrors(window, cx));
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            });
+            assert_eq!(
+                publications.get(),
+                0,
+                "unchanged poll must not publish workspaces"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified
+            );
+            shell.read_with(cx, |s, _| {
+                assert_eq!(
+                    s.workspaces
+                        .iter()
+                        .map(|w| w.panes.len())
+                        .collect::<Vec<_>>(),
+                    panes
+                )
+            });
+            drop(observer);
+            // Use the real workspace-save completion, without waiting for a poll.
+            for close in [false, true] {
+                let name = if close { "Workspace 1" } else { "Workspace 0" };
+                shell.update_in(cx, |s, window, cx| {
+                    let id = s
+                        .owner
+                        .read(cx)
+                        .iced_catalog()
+                        .unwrap()
+                        .open()
+                        .find_map(|(id, row)| (self::name(row) == Some(name)).then_some(id))
+                        .unwrap();
+                    let target = s.workspace(id).park_target(cx);
+                    s.remote
+                        .mirrors
+                        .worker_errors
+                        .insert(worker_key(&remote(), name));
+                    if close {
+                        s.park_intent(
+                            Some(&target),
+                            gitterm_core::park::Intent::Close(target.uid),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        s.park_workspace(
+                            &target,
+                            gitterm_core::park::Mode::KeepRunning,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                settle(cx, |cx| {
+                    shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+                });
+                shell.read_with(cx, |s, _| {
+                    assert!(
+                        !s.remote
+                            .mirrors
+                            .workers
+                            .contains_key(&worker_key(&remote(), name)),
+                        "park/close must drop workers immediately"
+                    );
+                    assert!(
+                        !s.remote
+                            .mirrors
+                            .worker_errors
+                            .contains(&worker_key(&remote(), name))
+                    );
+                });
+            }
+            shell.read_with(cx, |s, _| assert_eq!(s.remote.mirrors.workers.len(), 48));
+            // Positive control: the same poll publishes when its fences match.
+            shell.update_in(cx, |s, window, cx| {
+                s.remote.mirrors.catalogs.clear();
+                s.remote.mirrors.workers.clear();
+                s.poll_mirrors(window, cx);
+            });
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            });
+            shell.read_with(cx, |s, _| {
+                assert_eq!(s.remote.mirrors.workers.len(), 48);
+                assert!(matches!(s.remote.mirrors.catalogs.get("mini"), Some(Ok(_))));
+            });
+            // Results from changed credentials or an invalidated revision cannot publish.
+            for credentials in [false, true] {
+                let requests_before = fake.summary_requests.lock().unwrap().len();
+                shell.update_in(cx, |s, window, cx| {
+                    s.remote.mirrors.catalogs.clear();
+                    s.poll_mirrors(window, cx);
+                    assert!(s.remote.mirrors.pending.contains("mini"));
+                    s.remote.mirrors.workers.clear();
+                    if credentials {
+                        s.remote.remotes[0].endpoint = "http://127.0.0.1:2".into();
+                    } else {
+                        s.remote.mirrors.invalidate();
+                    }
+                });
+                settle(cx, |cx| {
+                    shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+                });
+                assert_eq!(
+                    fake.summary_requests.lock().unwrap().len(),
+                    requests_before + 1
+                );
+                shell.read_with(cx, |s, _| {
+                    assert!(s.remote.mirrors.workers.is_empty());
+                    assert!(s.remote.mirrors.catalogs.is_empty());
+                });
+            }
+        }
+        store.drain().wait().unwrap();
+    }
+    #[gpui::test]
+    fn fifty_active_mirrors_use_one_summary_request(cx: &mut gpui::TestAppContext) {
+        summary_poll_case(cx, 50, 1);
+    }
+    #[gpui::test]
+    fn parked_mirrors_are_not_polled(cx: &mut gpui::TestAppContext) {
+        summary_poll_case(cx, 5, 1);
+    }
+    #[gpui::test]
+    fn inactive_mirrors_use_no_summary_request(cx: &mut gpui::TestAppContext) {
+        summary_poll_case(cx, 0, 0);
+    }
+    #[gpui::test]
+    fn old_host_poll_mirrors_uses_active_single_name_fallback(cx: &mut gpui::TestAppContext) {
+        summary_poll_case_with_capabilities(cx, 5, 5, vec!["worker_summaries".into()]);
+    }
+    #[gpui::test]
+    fn old_host_poll_mirrors_without_summaries_is_idle(cx: &mut gpui::TestAppContext) {
+        summary_poll_case_with_capabilities(cx, 5, 0, vec![]);
+    }
+
+    fn unpark_then_close_case(cx: &mut gpui::TestAppContext, outcome: &str) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let prompt_context = cx.clone();
+        let mut running = chat();
+        running.claude_session_id = uuid::Uuid::new_v4().to_string();
+        running.session_uid = uuid::Uuid::new_v4().to_string();
+        let mut file = WorkspacesFile::default();
+        let index = open_mirror(&mut file, &remote(), &host()).unwrap();
+        reconcile(
+            &mut file.workspaces[index],
+            std::slice::from_ref(&running),
+            &[running.session_uid.clone()].into_iter().collect(),
+            &[],
+            None,
+        );
+        let (root, shell, cx) =
+            crate::h2_tests::fixture_with(cx, false, |fixture| {
+                fixture["remote_agents"] = serde_json::json!([remote()]);
+                fixture["workspaces"] = serde_json::to_value(&file.workspaces).unwrap();
+                fixture["workspaces"].as_array_mut().unwrap().push(serde_json::json!({
+                "name":"Other", "abbrev":"O", "dir":"/fixture/other", "color":"blue", "tabs":[]
+            }));
+            });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        let response = match outcome {
+            "error" => Err("fixture summary failure".into()),
+            _ => Ok(vec![
+                gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries {
+                    workspace: "Garden".into(),
+                    workers: if outcome == "busy" {
+                        vec![gitterm_core::remote::protocol::v6::WorkerSummary {
+                            parent_session_uid: running.session_uid.clone(),
+                            delegation_status: "running".into(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        vec![]
+                    },
+                },
+            ]),
+        };
+        let (release, gate) = std::sync::mpsc::channel();
+        let fake = std::sync::Arc::new(Fake {
+            summary_response: Some(response),
+            summary_gate: std::sync::Mutex::new(Some(gate)),
+            observations: std::sync::Mutex::new(Some(vec![running])),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(store.clone()));
+            crate::chat::policy::install_live(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &state,
+                    "unpark-summary-fixture",
+                )
+                .unwrap()
+                .for_gpui_live(),
+                cx,
+            )
+            .unwrap();
+        });
+        let workspace = shell.read_with(cx, |s, cx| {
+            s.owner
+                .read(cx)
+                .iced_catalog()
+                .unwrap()
+                .open()
+                .find_map(|(id, w)| (name(w) == Some("Garden")).then_some(id))
+                .unwrap()
+        });
+        let target = shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote.connections.insert(
+                "mini".into(),
+                crate::remote_shell::Connection::Connected {
+                    capabilities: vec![
+                        "workspaces".into(),
+                        "worker_summaries_batch".into(),
+                        "claude_chat".into(),
+                        "remote_tools_start".into(),
+                    ],
+                },
+            );
+            s.mount_workspace(workspace, window, cx).unwrap();
+            for pane in s.workspace(workspace).panes.values() {
+                pane.update(cx, |pane, _| {
+                    pane.content = crate::pane::PaneContent::Error("Restoring fixture chat".into());
+                    pane.session = None;
+                });
+            }
+            s.restore_live_workspace_sessions(workspace, window, cx);
+            let target = s
+                .workspace(workspace)
+                .panes
+                .values()
+                .find_map(|pane| match &pane.read(cx).content {
+                    crate::pane::PaneContent::PreviewChat(view) => Some(view.read(cx).target()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("live mirror chat: {:?}", s.owner.read(cx).error));
+            let park_target = s.workspace(workspace).park_target(cx);
+            s.park_workspace(
+                &park_target,
+                gitterm_core::park::Mode::KeepRunning,
+                window,
+                cx,
+            );
+            target
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+        });
+        // Close from the save publication, before the held summary can finish.
+        // Waiting for the headless executor to settle would release the race.
+        let issued = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed = issued.clone();
+        let requested = target.clone();
+        let port = fake.clone();
+        let change_credentials = outcome == "credentials";
+        let invalidate = outcome == "revision";
+        let mut release = Some(release);
+        let observer = shell.update_in(cx, |s, window, cx| {
+            cx.subscribe_in(
+                &s.owner,
+                window,
+                move |s, _, _: &crate::owner::CatalogPublished, window, cx| {
+                    if closed.get()
+                        || s.owner.read(cx).workspace_save_pending
+                        || !s.owner.read(cx).iced_workspace(workspace).unwrap().active
+                    {
+                        return;
+                    }
+                    closed.set(true);
+                    s.close_target(&requested, window, cx);
+                    assert!(
+                        !prompt_context.has_pending_prompt(),
+                        "immediate close after unpark must wait for summaries"
+                    );
+                    assert!(
+                        !s.owner.read(cx).workspace_save_pending,
+                        "close must not save before summaries arrive"
+                    );
+                    assert!(
+                        port.stops
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .all(|rx| rx.try_recv().is_err())
+                    );
+                    if change_credentials {
+                        s.remote.remotes[0].endpoint = "http://127.0.0.1:2".into();
+                    } else if invalidate {
+                        s.remote.mirrors.invalidate();
+                    }
+                    release.take().unwrap().send(()).unwrap();
+                },
+            )
+        });
+        shell.update_in(cx, |s, window, cx| {
+            assert!(
+                s.owner.read(cx).error.is_none(),
+                "{:?}",
+                s.owner.read(cx).error
+            );
+            assert!(!s.owner.read(cx).iced_workspace(workspace).unwrap().active);
+            assert!(
+                !s.remote
+                    .mirrors
+                    .workers
+                    .contains_key(&worker_key(&remote(), "Garden"))
+            );
+            let target = s.workspace(workspace).park_target(cx);
+            s.park_intent(
+                Some(&target),
+                gitterm_core::park::Intent::Return {
+                    uid: target.uid,
+                    woke: None,
+                },
+                window,
+                cx,
+            );
+        });
+        settle(cx, |_| issued.get());
+        drop(observer);
+        settle(cx, |_| !fake.summary_requests.lock().unwrap().is_empty());
+        assert_eq!(
+            *fake.summary_requests.lock().unwrap(),
+            [vec!["Garden".to_string()]]
+        );
+        if change_credentials {
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, _| s.remote.mirrors.activating.is_empty())
+            });
+            assert!(!cx.has_pending_prompt());
+            assert!(
+                fake.stops
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .all(|rx| rx.try_recv().is_err())
+            );
+            shell.read_with(cx, |s, _| {
+                assert!(s.remote.mirrors.workers.is_empty());
+                assert!(s.remote.mirrors.worker_errors.is_empty());
+            });
+        } else if outcome == "idle" {
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, cx| {
+                    !s.owner.read(cx).workspace_save_pending
+                        && !s.workspaces.iter().any(|w| {
+                            w.panes
+                                .values()
+                                .any(|p| p.read(cx).session.as_ref() == Some(&target))
+                        })
+                })
+            });
+            assert!(
+                !cx.has_pending_prompt(),
+                "idle mirror closes without Stop and close"
+            );
+        } else {
+            settle(cx, |cx| cx.has_pending_prompt());
+            assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
+            if invalidate {
+                shell.read_with(cx, |s, _| {
+                    assert!(s.remote.mirrors.workers.is_empty());
+                    assert!(s.remote.mirrors.worker_errors.is_empty());
+                });
+            }
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+        }
+        store.drain().wait().unwrap();
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_idle_mirror_does_not_prompt(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "idle");
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_busy_mirror_still_prompts(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "busy");
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_failed_summary_still_prompts(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "error");
+    }
+    #[gpui::test]
+    fn unpark_summary_discards_changed_credentials_and_queued_close(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "credentials");
+    }
+    #[gpui::test]
+    fn unpark_summary_discards_invalidated_revision(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "revision");
+    }
     struct FindMoveCase {
         root: &'static str,
         source_mirror: bool,
@@ -2224,14 +3203,14 @@ mod tests {
                 Ok(if case.listed { vec![host()] } else { vec![] }),
             );
             // The fixture starts in Preview. Restore the legacy tab under Live with the fake port.
-            for pane in s.workspace(WorkspaceId(1)).panes.values() {
+            for pane in s.workspace(WorkspaceId::fixture(1)).panes.values() {
                 pane.update(cx, |pane, _| {
                     pane.content = crate::pane::PaneContent::Error("Restoring fixture chat".into());
                     pane.session = None;
                 });
             }
-            s.restore_live_workspace_sessions(WorkspaceId(1), window, cx);
-            for pane in s.workspace(WorkspaceId(1)).panes.values() {
+            s.restore_live_workspace_sessions(WorkspaceId::fixture(1), window, cx);
+            for pane in s.workspace(WorkspaceId::fixture(1)).panes.values() {
                 let view = match &pane.read(cx).content {
                     crate::pane::PaneContent::PreviewChat(view) => Some(view.clone()),
                     _ => None,
@@ -2299,17 +3278,17 @@ mod tests {
                     "{:?}",
                     s.owner.read(cx).error
                 );
-                assert!(s.workspace(WorkspaceId(1)).sessions.is_empty());
+                assert!(s.workspace(WorkspaceId::fixture(1)).sessions.is_empty());
                 assert!(
                     s.owner
                         .read(cx)
-                        .iced_workspace(WorkspaceId(1))
+                        .iced_workspace(WorkspaceId::fixture(1))
                         .unwrap()
                         .tabs
                         .is_empty()
                 );
                 let selected = s.active_workspace(cx).unwrap();
-                assert_ne!(selected, WorkspaceId(1));
+                assert_ne!(selected, WorkspaceId::fixture(1));
                 assert!(s.workspace(selected).on_bar());
                 assert_eq!(s.workspace(selected).sessions.len(), 1);
                 let session = s.workspace(selected).active_session.unwrap();
@@ -2328,8 +3307,8 @@ mod tests {
             assert_eq!(disk.workspaces[0].tabs.len(), 1);
             assert_eq!(disk.workspaces.len(), 1 + usize::from(case.existing_mirror));
             shell.read_with(cx, |s, cx| {
-                assert_eq!(s.active_workspace(cx), Some(WorkspaceId(1)));
-                assert_eq!(s.workspace(WorkspaceId(1)).sessions.len(), 1);
+                assert_eq!(s.active_workspace(cx), Some(WorkspaceId::fixture(1)));
+                assert_eq!(s.workspace(WorkspaceId::fixture(1)).sessions.len(), 1);
                 if eligible {
                     assert!(s.owner.read(cx).error.as_ref().unwrap().contains("missing"));
                 }
@@ -2645,7 +3624,7 @@ mod tests {
         });
         assert!(
             shell
-                .read_with(cx, |s, cx| s.mirror_root(WorkspaceId(1), cx))
+                .read_with(cx, |s, cx| s.mirror_root(WorkspaceId::fixture(1), cx))
                 .is_none()
         );
         cx.update(|_, cx| {
@@ -2673,7 +3652,10 @@ mod tests {
                     ],
                 },
             );
-            assert_eq!(s.mirror_root(WorkspaceId(1), cx).as_deref(), Some("mini"));
+            assert_eq!(
+                s.mirror_root(WorkspaceId::fixture(1), cx).as_deref(),
+                Some("mini")
+            );
             s.poll_mirrors(window, cx);
         });
         settle(cx, |cx| {
@@ -2845,12 +3827,13 @@ mod tests {
             .is_empty()
         );
 
-        // F2: a committed poll discarded while another save is pending is republished.
+        // A committed poll discarded while another save is pending is republished.
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
         });
         let mut second = chat();
-        second.session_uid = "10000000-0000-4000-8000-000000000002".into();
+        let second_uid = "10000000-0000-4000-8000-000000000002";
+        second.session_uid = second_uid.into();
         second.chat_id = "second-handle".into();
         second.claude_session_id = "second-claude".into();
         *fake.observations.lock().unwrap() = Some(vec![chat(), second]);
@@ -2864,7 +3847,7 @@ mod tests {
                     .position(|w| name(w) == Some("Garden"))
                     .unwrap();
                 let mut second = observed.clone();
-                second.session_uid = "10000000-0000-4000-8000-000000000002".into();
+                second.session_uid = second_uid.into();
                 second.chat_id = "second-handle".into();
                 second.claude_session_id = "second-claude".into();
                 poll(&mut file.workspaces[i], &[observed, second]);
@@ -2883,21 +3866,34 @@ mod tests {
             1
         );
         shell.update_in(cx, |s, w, cx| {
+            let Some(crate::remote_shell::Connection::Connected { capabilities }) =
+                s.remote.connections.get_mut("mini")
+            else {
+                panic!("expected a connected mirror host");
+            };
+            capabilities.push("worker_summaries".into());
             s.owner.update(cx, |o, _| o.workspace_save_pending = false);
             s.poll_mirrors(w, cx);
         });
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
         });
+        shell.read_with(cx, |s, cx| {
+            assert_eq!(
+                s.owner.read(cx).iced_workspace(mirror).unwrap().tabs.len(),
+                2
+            );
+            assert!(s.workspace(mirror).panes.values().any(|pane| {
+                pane.read(cx)
+                    .session
+                    .as_ref()
+                    .is_some_and(|target| target.session_uid == second_uid)
+            }));
+        });
         assert_eq!(
-            shell.read_with(cx, |s, cx| s
-                .owner
-                .read(cx)
-                .iced_workspace(mirror)
-                .unwrap()
-                .tabs
-                .len()),
-            2
+            fake.summary_requests.lock().unwrap().len(),
+            2,
+            "a changed row triggers one immediate poll and an unchanged row ends the chain"
         );
 
         // F3/F4/F5: folder fallback can reuse a mirror, and both running and
@@ -2963,7 +3959,7 @@ mod tests {
                     capabilities: vec!["claude_chat".into()],
                 },
             );
-            assert!(s.mirror_root(WorkspaceId(1), cx).is_none());
+            assert!(s.mirror_root(WorkspaceId::fixture(1), cx).is_none());
         });
     }
     #[test]
@@ -3008,10 +4004,13 @@ mod tests {
             facts: None,
             root_id: None,
         };
-        let i = fallback_workspace(&mut file, &remote(), &entry).unwrap();
+        let i = fallback_workspace(&mut file, &remote(), &entry, None).unwrap();
         assert_ne!(i, 0);
         assert_eq!(file.workspaces[i].name, "Mac Mini:repo");
-        assert_eq!(i, fallback_workspace(&mut file, &remote(), &entry).unwrap());
+        assert_eq!(
+            i,
+            fallback_workspace(&mut file, &remote(), &entry, None).unwrap()
+        );
         assert!(detaches(&file.workspaces[i]));
         assert!(!detaches(&file.workspaces[0]));
         let mut chat = chat();

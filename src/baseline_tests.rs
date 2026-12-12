@@ -187,8 +187,10 @@ fn headless(fixture: &Path) -> App {
         terminal_redraws: TerminalRedrawQueue::default(),
         bottom_panel_focused: false,
         closed_workspace_configs: Vec::new(),
+        workspace_writer: Default::default(),
         workspaces_dirty: false,
         next_workspace_save_at: None,
+        workspace_save_pending: None,
         terminal_mirror_dirty: false,
         next_terminal_mirror_sync_at: Instant::now(),
         next_perf_report_at: Instant::now() + Duration::from_millis(PERF_REPORT_INTERVAL_MS),
@@ -1458,7 +1460,7 @@ fn app_drop_drains_admitted_jobs_and_late_session_writers_before_final_save() {
                 "late snapshot writer",
                 move || {
                     std::thread::sleep(Duration::from_millis(40));
-                    std::fs::write(late, "stale snapshot").map_err(|e| e.to_string())
+                    std::fs::write(late, b"stale snapshot").map_err(|e| e.to_string())
                 },
             );
             Ok(())
@@ -1488,6 +1490,17 @@ fn app_drop_drains_admitted_jobs_and_late_session_writers_before_final_save() {
     assert!(gitterm::shutdown::operations().unfinished().is_empty());
     let file: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(file.workspaces[0].name, "alpha");
+    let backup = std::fs::read_dir(WorkspacesFile::file_path().parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspaces.json.corrupt-")
+        })
+        .expect("preserved corrupt workspace bytes");
+    assert_eq!(std::fs::read(backup.path()).unwrap(), b"stale snapshot");
     assert_eq!(std::fs::read(watch_path).unwrap(), b"previous watch state");
 }
 
@@ -1702,6 +1715,8 @@ fn workspace_saves_replace_the_file_without_truncating_existing_readers() {
     let fixture = tempfile::tempdir().unwrap();
     let app = app_with_tabs(fixture.path());
     let mut file = WorkspacesFile {
+        extra: Default::default(),
+        writer: Default::default(),
         workspaces: app.workspace_configs(),
         repos: Vec::new(),
         active_workspace: 0,
@@ -1918,7 +1933,9 @@ fn shutdown_remote_refusal_still_saves_pending_workspaces() {
         "auth":{"type":"token","token_ref":"env:SYNTHETIC_TOKEN"}
     }]))
     .unwrap();
-    app.save_workspace_configs(app.workspace_configs());
+    let result = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(result, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(result)));
     app.workspaces[0].name = "Pending workspace change".into();
     let remote_path = RemoteAgentsFile::file_path();
     let malformed = b"{ malformed fixture\n";

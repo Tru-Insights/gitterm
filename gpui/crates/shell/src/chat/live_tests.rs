@@ -814,8 +814,8 @@ fn chat_facts_f5_resolution_context_matches_iced(cx: &mut gpui::TestAppContext) 
     cx.update(|cx| {
         cx.set_global(crate::work_sidebar::IcedWorkSource {
             config: root.clone(),
-            workspaces: vec![],
-            repos: vec![serde_json::from_value(serde_json::json!({"dir":repo})).unwrap()],
+            workspaces: vec![].into(),
+            repos: vec![serde_json::from_value(serde_json::json!({"dir":repo})).unwrap()].into(),
             owner: owner.downgrade(),
         })
     });

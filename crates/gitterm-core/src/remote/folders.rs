@@ -38,19 +38,19 @@ pub fn folder_workspace<'a>(
 /// Iced's indexed-chat ownership rule. Remote paths are compared lexically;
 /// they must never be canonicalized against the desktop's filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatWorkspace {
-    Open(usize),
-    Closed(usize),
+pub enum ChatWorkspace<T> {
+    Open(T),
+    Closed(T),
     Create,
 }
 
-pub fn chat_workspace<'a>(
-    open: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
-    closed: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
+pub fn chat_workspace<'a, T>(
+    open: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    closed: impl IntoIterator<Item = (T, &'a str, &'a str)>,
     remote_id: &str,
     cwd: &Path,
     repo_root: Option<&Path>,
-) -> ChatWorkspace {
+) -> ChatWorkspace<T> {
     let contains = |id: &str, root: &str| {
         id == remote_id
             && Path::new(root) != Path::new("/")
@@ -71,6 +71,40 @@ pub fn chat_workspace<'a>(
         })
 }
 
+/// GPUI preserves the active handle among equally deep open owners.
+pub fn chat_workspace_prefer_active<'a, T: PartialEq>(
+    open: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    closed: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    active: Option<T>,
+    remote_id: &str,
+    cwd: &Path,
+    repo_root: Option<&Path>,
+) -> ChatWorkspace<T> {
+    let contains = |id: &str, root: &str| {
+        id == remote_id
+            && Path::new(root) != Path::new("/")
+            && (cwd.starts_with(root) || repo_root.is_some_and(|path| path.starts_with(root)))
+    };
+    if let Some((id, _, _)) = open
+        .into_iter()
+        .filter(|(_, id, root)| contains(id, root))
+        .max_by_key(|(id, _, root)| {
+            (
+                Path::new(root).components().count(),
+                active.as_ref() == Some(id),
+            )
+        })
+    {
+        return ChatWorkspace::Open(id);
+    }
+    closed
+        .into_iter()
+        .find(|(_, id, root)| contains(id, root))
+        .map_or(ChatWorkspace::Create, |(id, _, _)| {
+            ChatWorkspace::Closed(id)
+        })
+}
+
 pub fn workspace_name(remote_name: &str, root: &str) -> String {
     let name = root
         .trim_end_matches('/')
@@ -88,6 +122,7 @@ impl WorkspacesFile {
         remote_id: &str,
         cwd: &Path,
         repo_root: Option<&Path>,
+        active: Option<usize>,
         running: &[WorkspaceTarget],
     ) -> Result<WorkspaceConfig, String> {
         let open = |w: &WorkspaceConfig| w.active || running.iter().any(|t| t.matches(w));
@@ -102,15 +137,21 @@ impl WorkspacesFile {
                     _ => None,
                 })
         };
-        let root =
-            match chat_workspace(locations(true), locations(false), remote_id, cwd, repo_root) {
-                ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
-                ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
-                    Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
-                    _ => unreachable!(),
-                },
-                ChatWorkspace::Create => repo_root.unwrap_or(cwd).to_string_lossy().into_owned(),
-            };
+        let root = match chat_workspace_prefer_active(
+            locations(true),
+            locations(false),
+            active,
+            remote_id,
+            cwd,
+            repo_root,
+        ) {
+            ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
+            ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
+                Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
+                _ => unreachable!(),
+            },
+            ChatWorkspace::Create => repo_root.unwrap_or(cwd).to_string_lossy().into_owned(),
+        };
         // No open owner matched either path, so the picker cannot prefer a
         // broader active workspace. It supplies Iced's fresh browser tab.
         self.open_remote_folder(remote_id, "", &root, false, usize::MAX, running)
@@ -131,24 +172,27 @@ impl WorkspacesFile {
         if !folder.is_absolute() {
             return Err("Remote folder must be absolute".into());
         }
-        let existing = (!create)
-            .then(|| {
-                folder_workspace(
-                    self.workspaces
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, w)| w.active || running.iter().any(|target| target.matches(w)))
-                        .map(|(i, w)| (i, w.location.as_ref())),
-                    active,
-                    remote_id,
-                    folder,
-                )
-            })
-            .flatten();
+        let existing = if create {
+            None
+        } else {
+            folder_workspace(
+                self.workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.active || running.iter().any(|target| target.matches(w)))
+                    .map(|(i, w)| (i, w.location.as_ref())),
+                active,
+                remote_id,
+                folder,
+            )
+        };
         let closed = if create || existing.is_some() {
             None
         } else {
-            self.workspaces.iter().position(|w| !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. }) if id == remote_id && Path::new(root) != Path::new("/") && folder.starts_with(root)))
+            self.workspaces.iter().position(|w| {
+                !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. })
+                    if id == remote_id && Path::new(root) != Path::new("/") && folder.starts_with(root))
+            })
         };
         let index = if let Some(index) = existing {
             index
@@ -245,6 +289,7 @@ impl WorkspacesFile {
             Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
             _ => unreachable!(),
         };
+        let caller = uuid::Uuid::new_v4().to_string();
         workspace.tabs.push(WorkspaceTabConfig {
             extra: Default::default(),
             dir: dir.into(),
@@ -256,7 +301,7 @@ impl WorkspacesFile {
             task_id: None,
             task_session_id: None,
             worker_shutdown_refused: false,
-            session_uid: Some(uuid::Uuid::new_v4().to_string()),
+            session_uid: Some(caller.clone()),
         });
         workspace.active_tab = Some(workspace.tabs.len() - 1);
         let target = WorkspaceTarget::of(workspace);
@@ -282,7 +327,7 @@ impl WorkspacesFile {
                 },
             )
         });
-        let index = target.index(self)?;
+        let index = target.index_for_session(self, Some(&caller))?;
         self.active_workspace = self.workspaces[..index].iter().filter(|w| w.active).count();
         self.normalize_repos();
         for workspace in self.workspaces.iter_mut().filter(|w| w.active) {
@@ -510,7 +555,7 @@ mod chat_tests {
                 None
             );
             let owner = file
-                .open_remote_chat_workspace("mini", cwd, None, &[])
+                .open_remote_chat_workspace("mini", cwd, None, None, &[])
                 .unwrap();
             assert_eq!(owner.dir, "/srv/project/topic");
             assert_eq!(file.workspaces.len(), 2);
@@ -581,6 +626,70 @@ mod chat_tests {
         );
     }
 
+    fn tied_workspace_roots() -> WorkspacesFile {
+        let mut file = WorkspacesFile::default();
+        for (name, root) in [
+            ("First", "/srv/project"),
+            ("Last", "/srv/project"),
+            ("Broader", "/srv"),
+        ] {
+            let i = file.workspaces.len();
+            file.open_remote_folder("fixture", "Example", root, true, usize::MAX, &[])
+                .unwrap();
+            file.workspaces[i].name = name.into();
+        }
+        file
+    }
+
+    #[test]
+    fn tru150_remote_folder_ties_prefer_active_then_last() {
+        let folder = "/srv/project/sub";
+        let mut file = tied_workspace_roots();
+        assert_eq!(
+            file.open_remote_folder("fixture", "Example", folder, false, 0, &[])
+                .unwrap()
+                .name,
+            "First"
+        );
+        assert_eq!(
+            file.open_remote_folder("fixture", "Example", folder, false, usize::MAX, &[])
+                .unwrap()
+                .name,
+            "Last"
+        );
+        // Legacy rows can have identical saved names as well as identical roots.
+        file.workspaces[0].name = file.workspaces[1].name.clone();
+        let count = file.workspaces[1].tabs.len();
+        file.open_remote_folder("fixture", "Example", folder, false, usize::MAX, &[])
+            .unwrap();
+        assert_eq!(file.active_workspace, 1);
+        assert_eq!(file.workspaces[1].tabs.len(), count + 1);
+    }
+
+    #[test]
+    fn tru150_remote_chat_ties_prefer_active_then_last() {
+        let cwd = Path::new("/srv/project/sub");
+        let mut file = tied_workspace_roots();
+        for (active, expected) in [(0, "First"), (2, "Last")] {
+            assert_eq!(
+                file.open_remote_chat_workspace("fixture", cwd, None, Some(active), &[])
+                    .unwrap()
+                    .name,
+                expected
+            );
+        }
+        for row in &mut file.workspaces {
+            row.active = false;
+        }
+        assert_eq!(
+            file.open_remote_chat_workspace("fixture", cwd, None, None, &[])
+                .unwrap()
+                .name,
+            "First",
+            "closed workspaces retain the original first match"
+        );
+    }
+
     #[test]
     fn remote_chat_workspace_reopen_resets_tabs_but_keeps_iced_settings() {
         let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{
@@ -594,6 +703,7 @@ mod chat_tests {
                 "remote-mac",
                 Path::new("/srv/worktrees/topic"),
                 Some(Path::new("/srv/project")),
+                None,
                 &[],
             )
             .unwrap();

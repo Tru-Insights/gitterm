@@ -191,7 +191,7 @@ impl Shell {
 
     fn load_plans(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         let origin = content::Origin {
-            workspace: request.workspace.0,
+            workspace: request.workspace.token(),
             pane: 0,
             source: request.root(),
         };

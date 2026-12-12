@@ -63,6 +63,7 @@ fn chat(id: &str, latest: Option<&str>, seconds: u64, root: Option<&str>) -> Cha
 }
 fn row() -> ParkedRow {
     ParkedRow {
+        workspace: None,
         id: state().open[0].key.clone(),
         chats: 1,
         info: Some(park::Info::new("Last line", "2026-11-20T00:00:00Z".into())),
@@ -333,8 +334,20 @@ fn parked_rows_keep_stable_key_and_offer_resume_then_done_consequences() {
     assert_eq!(row.note(), "Last line");
     let mut state = state();
     state.open[0].running = row.info.clone();
-    assert_eq!(row.resume(), Outcome::Resume { id: row.id.clone() });
-    assert_eq!(row.done(), Outcome::Done { id: row.id.clone() });
+    assert_eq!(
+        row.resume(),
+        Outcome::Resume {
+            id: row.id.clone(),
+            workspace: None
+        }
+    );
+    assert_eq!(
+        row.done(),
+        Outcome::Done {
+            id: row.id.clone(),
+            workspace: None
+        }
+    );
     assert!(matches!(
         state.reduce(row.resume().intent(None, "".into()).unwrap()),
         park::Effect::Return {

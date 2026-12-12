@@ -381,7 +381,7 @@ fn find_mount_select_close_filters_and_tab_owners(cx: &mut TestAppContext) {
     });
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.select_workspace_id(WorkspaceId(2), window, cx)
+            shell.select_workspace_id(WorkspaceId::fixture(2), window, cx)
         })
     });
     draw(cx);

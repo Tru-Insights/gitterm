@@ -489,7 +489,8 @@ fn golive10_review_f5_refused_layout_restore_keeps_task_metadata(cx: &mut TestAp
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     shell.read_with(vcx, |shell, cx| {
         let state = shell.active(cx);
-        let pane = state.panes[&crate::session_pane_id(crate::data::SessionId(17))].read(cx);
+        let id = state.store.session_names[&17];
+        let pane = state.panes[&crate::session_pane_id(id)].read(cx);
         assert!(
             matches!(&pane.content, crate::pane::PaneContent::Error(e) if e.contains("CODEX_HOME")),
             "restore refusal must stay visible"
@@ -702,14 +703,7 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
     // Closing a terminal revokes its issued caller before another operation.
     shell.update_in(vcx, |shell, _, cx| {
         let state = shell.active(cx);
-        let id = crate::data::iced_sessions(
-            shell
-                .owner
-                .read(cx)
-                .iced_workspace(state.workspace.id)
-                .unwrap(),
-        )[0]
-        .id;
+        let id = shell.owner.read(cx).iced_sessions(state.workspace.id)[0].id;
         state.panes[&crate::session_pane_id(id)].update(cx, |pane, cx| pane.close_terminal(cx));
     });
     assert!(
@@ -947,7 +941,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|t| crate::session_pane_id(crate::data::SessionId(t.id)) == *run)
+                .any(|t| crate::session_pane_id(crate::data::SessionId::fixture(t.id)) == *run)
         );
         state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
         let mut persisted = crate::layout::LayoutStore::new(state.store.path.clone());

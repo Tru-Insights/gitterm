@@ -839,7 +839,7 @@ fn review19_f5_legacy_agent_host_infers_launch_source(cx: &mut TestAppContext) {
     for (index, workspace_id) in ["legacy-workspace", "legacy-by-name"].iter().enumerate() {
         shell.update_in(vcx, |shell, window, cx| {
             shell.set_remote_client(remote.clone());
-            shell.select_workspace_id(crate::WorkspaceId(index as u64 + 1), window, cx);
+            shell.select_workspace_id(crate::WorkspaceId::fixture(index as u64 + 1), window, cx);
             assert!(shell.launch_remote_agent_terminal(None, window, cx));
         });
         wait_until(vcx, |cx| {
@@ -867,7 +867,7 @@ fn review19_f5_legacy_agent_host_infers_launch_source(cx: &mut TestAppContext) {
             .iter()
             .all(|w| w.get("location").is_none())
     );
-    for id in [crate::WorkspaceId(1), crate::WorkspaceId(2)] {
+    for id in [crate::WorkspaceId::fixture(1), crate::WorkspaceId::fixture(2)] {
         shell.update_in(vcx, |shell, window, cx| {
             shell.select_workspace_id(id, window, cx)
         });
@@ -974,7 +974,7 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
             assert_eq!(shell.resume_indexed_chat(&missing, Some(entry.clone()), ResumeMode::Session, None, window, cx).unwrap_err().to_string(), format!("no config for remote remote-missing; cannot resume {}", id.id));
             return;
         }
-        if case == "reuse" { shell.select_workspace_id(crate::WorkspaceId(3), window, cx); }
+        if case == "reuse" { shell.select_workspace_id(crate::WorkspaceId::fixture(3), window, cx); }
         if matches!(case, "open" | "injected") {
             use gitterm_core::find::state::{Intent, Effect};
             let mut state = shell.find_state.borrow_mut();

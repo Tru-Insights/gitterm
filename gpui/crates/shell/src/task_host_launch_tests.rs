@@ -22,7 +22,7 @@ impl FakeAgent {
 echo run >> 'DIR/runs'
 n=$(wc -l < 'DIR/runs' | tr -d ' ')
 echo $$ > "DIR/pid-$n"
-env > "DIR/env-$n"
+/usr/bin/env > "DIR/env-$n"
 printf '%s\n' "$@" > "DIR/args-$n"
 pwd -P > "DIR/pwd-$n"
 sleep 600 >/dev/null 2>&1 &
@@ -585,13 +585,33 @@ fn launched_terminal_env_has_only_the_fixture_env(cx: &mut TestAppContext) {
         .into_iter()
         .collect();
     let mut env = launches.agent.env(1);
-    // sh sets these itself, and macOS strips DYLD_* when it execs the
-    // protected /usr/bin/env and /bin/sh.
+    // sh sets these itself.
     for name in ["PWD", "SHLVL", "OLDPWD", "_"] {
         env.remove(name);
         expected.remove(name);
     }
+    // macOS can strip DYLD_* when starting protected executables. Measure
+    // what this host passes through the same shell and env used by the probe.
+    let shell_env = std::process::Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/env"])
+        .current_dir(&worktree)
+        .env_clear()
+        .envs(&expected)
+        .output()
+        .unwrap();
+    assert!(
+        shell_env.status.success(),
+        "could not read shell environment"
+    );
     expected.retain(|name, _| !name.starts_with("DYLD_"));
+    expected.extend(
+        String::from_utf8(shell_env.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter(|(name, _)| name.starts_with("DYLD_"))
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    );
     // The terminal's own TERM/COLORTERM, whatever the parent has.
     for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")] {
         expected.insert(name.into(), value.into());
@@ -847,8 +867,8 @@ fn adopted_terminal_saves_its_startup_command_on_its_layout_pane(cx: &mut TestAp
                 .sessions
                 .iter()
                 .find(|s| crate::session_pane_id(s.id) == pane.read(cx).id)?
-                .id
-                .0;
+                .id;
+            let id = state.store.layout_id(id)?;
             let terminals = state.store.terminals.as_ref()?;
             Some(
                 terminals
@@ -1510,7 +1530,7 @@ fn launch_adds_documents_note_and_workspace_chrome(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let source = cx.global_mut::<crate::work_sidebar::IcedWorkSource>();
         // The fixture's workspace, under the name the task was given.
-        let ws = &mut source.workspaces[0];
+        let ws = &mut Arc::make_mut(&mut source.workspaces)[0];
         ws.name = name;
         ws.chats = vec!["root-chat".into()];
         ws.claude_in_chrome = true;

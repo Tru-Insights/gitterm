@@ -14,6 +14,108 @@ std::thread_local! {
 }
 
 #[test]
+fn antigravity_workspace_add_dirs_are_scoped_and_emitted() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let other = root.path().join("other");
+    let cwd = home.join("nested");
+    let file = root.path().join("not-a-directory");
+    for dir in [&home, &other, &cwd] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&file, "file").unwrap();
+    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name":"Synthetic", "abbrev":"S", "color":"blue", "dir":home,
+        "home":home, "repos":[home, other, cwd, file, "relative/repo"], "tabs":[]
+    }))
+    .unwrap();
+    let mut config = gitterm_core::harness::acp_launch::session_config(
+        &AgentBackendConfig::Acp {
+            agent: AcpAgent::Antigravity,
+            model: String::new(),
+            mode: None,
+            effort: None,
+        },
+        cwd.clone(),
+        None,
+        vec![],
+        None,
+    )
+    .unwrap();
+    super::add_workspace_dirs(&mut config, Some(&workspace));
+    assert_eq!(
+        config.add_dirs,
+        vec![home.canonicalize().unwrap(), other.canonicalize().unwrap()]
+    );
+    let args = config.args();
+    assert_eq!(
+        args,
+        vec![
+            "acp",
+            "--add-dir",
+            home.canonicalize().unwrap().to_str().unwrap(),
+            "--add-dir",
+            other.canonicalize().unwrap().to_str().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn workspace_add_dirs_skip_other_agents_missing_and_remote_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let other = root.path().join("other");
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name":"Synthetic", "abbrev":"S", "color":"blue", "dir":home,
+        "home":home, "repos":[home, other, root.path().join("missing")], "tabs":[]
+    }))
+    .unwrap();
+    let mut config = gitterm_core::harness::acp_launch::session_config(
+        &AgentBackendConfig::Acp {
+            agent: AcpAgent::OpenCode,
+            model: String::new(),
+            mode: None,
+            effort: None,
+        },
+        cwd.clone(),
+        None,
+        vec![],
+        None,
+    )
+    .unwrap();
+    config.add_dirs = vec![cwd.clone()];
+    let original_add_dirs = config.add_dirs.clone();
+    super::add_workspace_dirs(&mut config, Some(&workspace));
+    assert_eq!(config.add_dirs, original_add_dirs);
+
+    let remote: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name":"Remote", "abbrev":"R", "color":"blue", "dir":home,
+        "home":home, "repos":[home, other], "location":{"kind":"remote_agent","remote_id":"machine","workspace_id":"work","root":"/remote"}, "tabs":[]
+    })).unwrap();
+    let mut antigravity = gitterm_core::harness::acp_launch::session_config(
+        &AgentBackendConfig::Acp {
+            agent: AcpAgent::Antigravity,
+            model: String::new(),
+            mode: None,
+            effort: None,
+        },
+        cwd.clone(),
+        None,
+        vec![],
+        None,
+    )
+    .unwrap();
+    super::add_workspace_dirs(&mut antigravity, Some(&remote));
+    assert!(antigravity.add_dirs.is_empty());
+    super::add_workspace_dirs(&mut antigravity, None);
+    assert!(antigravity.add_dirs.is_empty());
+}
+
+#[test]
 fn acp_live_regressions_in_isolated_process() {
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
     for name in ["home", "bin", "state", "temp"] {
@@ -486,17 +588,18 @@ fn case_f2_background_restore_launches_only_selected_acp(cx: &mut gpui::TestAppC
     background.done_at = Some("2026-01-01T00:00:00Z".into());
     let (shell, cx) = shell(cx, &root, serde_json::json!([workspace, background]));
     shell.update_in(cx, |shell, window, cx| {
-        shell.restore_live_workspace_sessions(crate::WorkspaceId(2), window, cx)
+        shell.restore_live_workspace_sessions(crate::WorkspaceId::fixture(2), window, cx)
     });
     cx.run_until_parked();
-    let (selected, first_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(2), 0, cx));
-    let (_, second_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(2), 1, cx));
+    let (selected, first_chat) =
+        cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 0, cx));
+    let (_, second_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 1, cx));
     assert!(first_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
     assert!(second_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
     assert_eq!(launches(&first) + launches(&second), 0);
     shell.update_in(cx, |shell, window, cx| {
-        shell.reopen_workspace(crate::WorkspaceId(2), window, cx);
-        shell.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        shell.reopen_workspace(crate::WorkspaceId::fixture(2), window, cx);
+        shell.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
         shell.select_session_id(selected, window, cx);
     });
     wait(&first_chat, cx, |pane| pane.controller.ready);
@@ -521,13 +624,13 @@ fn case_f3_startup_selection_resumes_saved_acp(cx: &mut gpui::TestAppContext) {
     workspace.tabs = vec![terminal, saved(&root, Some("placeholder-startup-session"))];
     let (shell, cx) = shell(cx, &root, serde_json::json!([workspace]));
     let selected = shell.read_with(cx, |shell, _| {
-        shell.workspace(crate::WorkspaceId(1)).sessions[1].id
+        shell.workspace(crate::WorkspaceId::fixture(1)).sessions[1].id
     });
     assert_eq!(launches(&root), 0);
     shell.update_in(cx, |shell, window, cx| {
         shell.select_session_id(selected, window, cx)
     });
-    let (_, pane) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(1), 1, cx));
+    let (_, pane) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(1), 1, cx));
     wait(&pane, cx, |pane| pane.controller.ready);
     assert_eq!(launches(&root), 1);
     assert!(wire(&root).iter().any(|f| f["method"] == "session/load"

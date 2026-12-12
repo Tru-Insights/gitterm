@@ -84,7 +84,7 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
         .unwrap()
     });
     let owner = cx.read(|cx| shell.read(cx).owner.clone());
-    let workspace = WorkspaceId(1);
+    let workspace = WorkspaceId::fixture(1);
     wait(cx, |cx| {
         owner.read(cx).model.status_view(workspace).files.len() == 2
     });

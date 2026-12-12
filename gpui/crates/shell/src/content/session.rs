@@ -21,7 +21,7 @@ pub(super) struct ViewerVisit {
 }
 
 fn page_pane_id(workspace: WorkspaceId) -> String {
-    format!("workspace-{}-page", workspace.0)
+    format!("workspace-{}-page", workspace.token())
 }
 
 enum AggregateReview {
@@ -127,7 +127,7 @@ impl Shell {
                 let owner = self.owner.read(cx);
                 let saved = owner.iced_workspace(workspace)?;
                 owner
-                    .iced_sessions(saved)
+                    .iced_sessions(workspace)
                     .iter()
                     .position(|session| session.id == id)
                     .and_then(|i| saved.tabs.get(i))
@@ -226,7 +226,10 @@ impl Shell {
 
     fn tab_viewer_pane_id(&self, workspace: WorkspaceId, base: String, cx: &App) -> String {
         let session = self.workspace(workspace).active_session;
-        let suffix = format!("{base}-session-{}", session.map(|id| id.0).unwrap_or(0));
+        let suffix = format!(
+            "{base}-session-{}",
+            session.map(|id| id.token()).unwrap_or(0)
+        );
         let visits = &self.content.read(cx).visits;
         if visits
             .get(&workspace)
@@ -321,7 +324,7 @@ impl Shell {
             })
             .clone();
         let origin = super::Origin {
-            workspace: workspace.0,
+            workspace: workspace.token(),
             pane: pane.entity_id().as_u64(),
             source: url.clone().into(),
         };
@@ -824,7 +827,7 @@ impl Shell {
                     remote,
                     root: root.clone(),
                     relative: relative.to_owned(),
-                    workspace: event.workspace.0,
+                    workspace: event.workspace.token(),
                     pane: state.panes[&id].entity_id().as_u64(),
                     dark,
                 },
@@ -1217,7 +1220,7 @@ mod tab_context_tests {
                 shell.select_session_id(first, window, cx);
                 shell.open_file_viewer(
                     &FileOpen {
-                        workspace: WorkspaceId(1),
+                        workspace: WorkspaceId::fixture(1),
                         path: root.join("file.txt"),
                         from_files: true,
                         changed: None,
@@ -1230,7 +1233,11 @@ mod tab_context_tests {
         });
         let second = cx.read(|cx| {
             let shell = shell.read(cx);
-            assert!(shell.session_viewer_pane(WorkspaceId(1), cx).is_none());
+            assert!(
+                shell
+                    .session_viewer_pane(WorkspaceId::fixture(1), cx)
+                    .is_none()
+            );
             shell.active(cx).active_session.unwrap()
         });
         assert_ne!(first, second);
@@ -1238,7 +1245,7 @@ mod tab_context_tests {
             shell.update(cx, |shell, cx| {
                 shell.open_file_viewer(
                     &FileOpen {
-                        workspace: WorkspaceId(1),
+                        workspace: WorkspaceId::fixture(1),
                         path: root.join("file.txt"),
                         from_files: true,
                         changed: None,
@@ -1247,20 +1254,20 @@ mod tab_context_tests {
                     cx,
                 );
                 assert_ne!(
-                    shell.session_viewer_pane(WorkspaceId(1), cx),
+                    shell.session_viewer_pane(WorkspaceId::fixture(1), cx),
                     Some(crate::content_pane_id(
-                        WorkspaceId(1),
+                        WorkspaceId::fixture(1),
                         &root.join("file.txt")
                     ))
                 );
-                shell.close_file_viewer(WorkspaceId(1), window, cx);
+                shell.close_file_viewer(WorkspaceId::fixture(1), window, cx);
             })
         });
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell.open_file_viewer(
                     &FileOpen {
-                        workspace: WorkspaceId(1),
+                        workspace: WorkspaceId::fixture(1),
                         path: root.join("file.txt"),
                         from_files: false,
                         changed: Some(crate::data::ChangedFile {
@@ -1275,7 +1282,7 @@ mod tab_context_tests {
             })
         });
         let diff = cx.read(|cx| {
-            shell.read(cx).content.read(cx).visits[&WorkspaceId(1)]
+            shell.read(cx).content.read(cx).visits[&WorkspaceId::fixture(1)]
                 .review
                 .as_ref()
                 .unwrap()
@@ -1286,9 +1293,9 @@ mod tab_context_tests {
         });
         cx.read(|cx| {
             let shell = shell.read(cx);
-            let id = crate::content_pane_id(WorkspaceId(1), &root.join("file.txt"));
+            let id = crate::content_pane_id(WorkspaceId::fixture(1), &root.join("file.txt"));
             assert_eq!(
-                shell.session_viewer_pane(WorkspaceId(1), cx),
+                shell.session_viewer_pane(WorkspaceId::fixture(1), cx),
                 Some(id.clone())
             );
             assert_eq!(shell.content.read(cx).selected, Some(id));
@@ -1299,7 +1306,7 @@ mod tab_context_tests {
         cx.read(|cx| {
             let shell = shell.read(cx);
             assert_eq!(
-                shell.content.read(cx).visits[&WorkspaceId(1)]
+                shell.content.read(cx).visits[&WorkspaceId::fixture(1)]
                     .review
                     .as_ref()
                     .unwrap()
@@ -1312,7 +1319,7 @@ mod tab_context_tests {
                 shell.select_session_id(first, window, cx);
                 shell.open_file_viewer(
                     &FileOpen {
-                        workspace: WorkspaceId(1),
+                        workspace: WorkspaceId::fixture(1),
                         path: root.join("file.txt"),
                         from_files: false,
                         changed: Some(crate::data::ChangedFile {
@@ -1327,7 +1334,7 @@ mod tab_context_tests {
             })
         });
         let first_diff = cx.read(|cx| {
-            shell.read(cx).content.read(cx).visits[&WorkspaceId(1)]
+            shell.read(cx).content.read(cx).visits[&WorkspaceId::fixture(1)]
                 .review
                 .as_ref()
                 .unwrap()
@@ -1337,13 +1344,13 @@ mod tab_context_tests {
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell.select_session_id(second, window, cx);
-                shell.close_file_viewer(WorkspaceId(1), window, cx);
+                shell.close_file_viewer(WorkspaceId::fixture(1), window, cx);
                 shell.select_session_id(first, window, cx);
             })
         });
         cx.read(|cx| {
             assert_eq!(
-                shell.read(cx).content.read(cx).visits[&WorkspaceId(1)]
+                shell.read(cx).content.read(cx).visits[&WorkspaceId::fixture(1)]
                     .review
                     .as_ref()
                     .unwrap()

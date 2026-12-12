@@ -503,8 +503,10 @@ pub(crate) fn forward_turn_ends(
             .tab_context()
             .and_then(|(workspace, _)| {
                 cx.try_global::<crate::work_sidebar::IcedWorkSource>()?
-                    .workspaces
-                    .get(workspace.0.saturating_sub(1) as usize)
+                    .owner
+                    .upgrade()?
+                    .read(cx)
+                    .iced_workspace(workspace)
             })
             .is_some_and(crate::work_background::local)
             && !view.read(cx).is_remote()

@@ -6,7 +6,7 @@ use std::time::Instant;
 fn workspace() -> LocalWorkspace {
     let mut model = WorkspaceStatus::default();
     model.add("/fixture".into(), Instant::now());
-    assert_eq!(model.workspaces[0].id, WorkspaceId(1));
+    assert_eq!(model.workspaces[0].id, WorkspaceId::fixture(1));
     let mut workspace = model.workspaces.pop().unwrap();
     workspace.status.unstaged = vec![GitFileStatus {
         path: "file.txt".into(),

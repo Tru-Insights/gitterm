@@ -160,33 +160,49 @@ impl NativeHost {
             chat.workspace = Some(workspace);
         }
     }
-    fn set_workspaces(&self, catalog: &crate::workspace_config::IcedCatalog, visible: &[usize]) {
+    fn set_workspaces(
+        &self,
+        catalog: &crate::workspace_config::IcedCatalog,
+        visible: &[crate::WorkspaceId],
+    ) {
         let by_id: HashMap<_, _> = catalog
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, w)| {
-                let id = index as u64 + 1;
-                (id, json!({"id": id, "name": w.name}))
+            .open()
+            .map(|(id, w)| {
+                let token = id.token();
+                (token, json!({"id": token, "name": w.name}))
             })
             .collect();
         let mut by_session = HashMap::new();
-        for (index, workspace) in catalog.workspaces.iter().enumerate() {
-            for id in native_session_ids(std::slice::from_ref(workspace)) {
+        for (workspace, saved) in catalog.open() {
+            for id in native_session_ids(std::slice::from_ref(saved)) {
                 by_session
                     .entry(id)
-                    .or_insert_with(|| by_id[&(index as u64 + 1)].clone());
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(workspace));
             }
         }
         *self.workspaces.lock().expect("phone workspaces poisoned") = Workspaces {
             ordered: visible
                 .iter()
-                .map(|index| by_id[&(*index as u64 + 1)].clone())
+                .filter_map(|id| by_id.get(&id.token()).cloned())
+                .collect(),
+            by_session: by_session
+                .into_iter()
+                .filter_map(|(uid, owner)| Some((uid, by_id.get(&owner?.token())?.clone())))
                 .collect(),
             by_id,
-            by_session,
         };
     }
+    #[cfg(test)]
+    pub(crate) fn listing_for_catalog(
+        catalog: &crate::workspace_config::IcedCatalog,
+        visible: &[crate::WorkspaceId],
+    ) -> Vec<Value> {
+        let host = Self::default();
+        host.set_workspaces(catalog, visible);
+        host.workspaces.lock().unwrap().ordered.clone()
+    }
+
     pub fn remove(&self, id: &str) {
         if let Some(chat) = self.chats.lock().expect("phone chats poisoned").remove(id) {
             chat.chat
@@ -783,11 +799,14 @@ impl crate::Shell {
             return;
         };
         if let Some(catalog) = self.owner.read(cx).iced_catalog() {
-            service
-                .0
-                .read(cx)
-                .host
-                .set_workspaces(catalog, &self.visible_workspace_indices(cx));
+            service.0.read(cx).host.set_workspaces(
+                catalog,
+                &self
+                    .visible_workspace_indices(cx)
+                    .into_iter()
+                    .map(|index| self.workspaces[index].workspace.id)
+                    .collect::<Vec<_>>(),
+            );
         }
     }
     pub(crate) fn open_local_phone_panel(
@@ -1132,7 +1151,13 @@ mod tests {
         let catalog =
             crate::workspace_config::IcedCatalog::from_document(Path::new("/fixture/config"), file);
         let host = NativeHost::default();
-        host.set_workspaces(&catalog, &[0, 1]);
+        host.set_workspaces(
+            &catalog,
+            &[
+                crate::WorkspaceId::fixture(1),
+                crate::WorkspaceId::fixture(2),
+            ],
+        );
         let entry = |id: &str, title: &str, workspace: &str| ChatIndexEntry {
             id: id.into(),
             backend: ChatBackend::Claude,
@@ -1154,7 +1179,7 @@ mod tests {
                 entry("running-session", "Running fixture", "product"),
                 entry("recent-session", "Recent fixture", "archive"),
             ],
-            &native_session_ids(&catalog.workspaces),
+            &native_session_ids(catalog.workspaces()),
         );
         let (commands, _receiver) = mpsc::unbounded_channel();
         host.register(
@@ -1235,7 +1260,7 @@ mod tests {
     }
     #[test]
     fn remote_bar_phone_listing_keeps_picker_and_mirror_when_local_is_active() {
-        use crate::{data::WorkspaceId, workspace_config::IcedCatalog};
+        use crate::workspace_config::IcedCatalog;
         use gitterm_core::workspace_config::WorkspacesFile;
         let file: WorkspacesFile = serde_json::from_value(json!({
             "active_workspace":0, "workspaces":[
@@ -1248,7 +1273,10 @@ mod tests {
         })).unwrap();
         let catalog = IcedCatalog::from_document(Path::new("/fixture/config"), file);
         let host = NativeHost::default();
-        host.set_workspaces(&catalog, &catalog.visible_order(Some(WorkspaceId(1))));
+        host.set_workspaces(
+            &catalog,
+            &catalog.visible_order(Some(crate::WorkspaceId::fixture(1))),
+        );
         assert_eq!(
             host.listing().unwrap()["workspaces"],
             json!([
@@ -1271,7 +1299,10 @@ mod tests {
         ]})).unwrap();
         let mut catalog =
             crate::workspace_config::IcedCatalog::from_document(Path::new("/fixture/config"), file);
-        catalog.order = vec![1, 0];
+        catalog.set_order_for_test(vec![
+            crate::WorkspaceId::fixture(2),
+            crate::WorkspaceId::fixture(1),
+        ]);
         let host = NativeHost::default();
         host.set_workspaces(&catalog, &catalog.visible_order(None));
         let entry = ChatIndexEntry {
@@ -1290,7 +1321,7 @@ mod tests {
             facts: None,
             root_id: None,
         };
-        host.indexed(&[entry], &native_session_ids(&catalog.workspaces));
+        host.indexed(&[entry], &native_session_ids(catalog.workspaces()));
         let (commands, _receiver) = mpsc::unbounded_channel();
         host.register(
             "native-pi",
@@ -1310,9 +1341,12 @@ mod tests {
         // Running ownership takes precedence over an older saved tab identity.
         assert_eq!(listing["recent"][0]["workspace"], listing["workspaces"][0]);
         host.remove("native-pi");
-        catalog.workspaces[0].name = "Renamed".into();
-        catalog.order = vec![0, 1];
-        host.set_workspaces(&catalog, &[0]);
+        catalog.row_for_test(0).name = "Renamed".into();
+        catalog.set_order_for_test(vec![
+            crate::WorkspaceId::fixture(1),
+            crate::WorkspaceId::fixture(2),
+        ]);
+        host.set_workspaces(&catalog, &[crate::WorkspaceId::fixture(1)]);
         let listing = host.listing().unwrap();
         assert!(listing["running"].as_array().unwrap().is_empty());
         assert_eq!(listing["workspaces"], json!([{"id":1,"name":"Renamed"}]));

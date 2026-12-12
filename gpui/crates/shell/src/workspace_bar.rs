@@ -41,6 +41,7 @@ pub(crate) struct SavedFacts {
 /// A closed, parked workspace of Iced's file, as the Parked list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedParked {
+    pub workspace: WorkspaceId,
     pub key: gitterm_core::park::Key,
     pub color: u32,
     pub chats: usize,
@@ -50,7 +51,7 @@ pub(crate) struct SavedParked {
 impl SavedFacts {
     pub(crate) fn read_from(
         source: &std::path::Path,
-        workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+        catalog: &crate::workspace_config::IcedCatalog,
         roots: &std::collections::HashMap<WorkspaceId, Vec<String>>,
         colors: Colors,
         tasks: &crate::data::TaskSource,
@@ -80,8 +81,8 @@ impl SavedFacts {
             prs::NewsKind::RequiredChecksPassed | prs::NewsKind::Merged => colors.green,
             prs::NewsKind::NewActivity => colors.blue,
         };
-        let mut parked_news: HashMap<(String, String), News> = HashMap::new();
-        result.attention_counts = iced_tab_attention_counts(workspaces, &tasks);
+        let mut parked_news: HashMap<WorkspaceId, News> = HashMap::new();
+        result.attention_counts = iced_tab_attention_counts(catalog.open(), &tasks);
         // Iced's machines: remote-agents.json, then workspaces.json's copies.
         result.repo_machines = crate::remote_client::read_remotes(source)?
             .iter()
@@ -114,17 +115,11 @@ impl SavedFacts {
                 name: format!("{}:{}", session.host_name, session.label),
             })
             .collect();
-        let homes = workspaces
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (Some(WorkspaceId(i as u64 + 1)), w))
-            .chain(
-                file.workspaces
-                    .iter()
-                    .filter(|w| w.is_parked())
-                    .map(|w| (None, w)),
-            );
-        for (id, saved) in homes {
+        let homes = catalog
+            .open()
+            .chain(catalog.closed_rows().filter(|(_, row)| row.is_parked()));
+        for (workspace, saved) in homes {
+            let id = saved.active.then_some(workspace);
             if saved.is_legacy_remote()
                 || matches!(
                     saved.location,
@@ -222,7 +217,7 @@ impl SavedFacts {
                     label.push_str(&format!(" \u{00B7} +{} more", home_news.len() - 1));
                 }
                 parked_news.insert(
-                    (saved.name.clone(), saved.dir.clone()),
+                    workspace,
                     News {
                         label,
                         color: first.color,
@@ -234,10 +229,7 @@ impl SavedFacts {
                     name: saved.name.clone(),
                     home: match id {
                         Some(id) => crate::park_sheet::ReadyHome::Open(id),
-                        None => crate::park_sheet::ReadyHome::Parked(gitterm_core::park::Key {
-                            name: saved.name.clone(),
-                            dir: saved.dir.clone(),
-                        }),
+                        None => crate::park_sheet::ReadyHome::Parked(workspace),
                     },
                     next: next_rows,
                     news: home_news,
@@ -255,22 +247,22 @@ impl SavedFacts {
         }
         // Iced's `parked_order`: most recently parked first; stamp-less entries
         // keep file order after them.
-        let mut parked: Vec<_> = file
-            .workspaces
-            .iter()
-            .filter(|w| w.is_parked())
-            .map(|w| {
+        let mut parked: Vec<_> = catalog
+            .closed_rows()
+            .filter(|(_, w)| w.is_parked())
+            .map(|(id, w)| {
                 let at = w
                     .parked
                     .as_ref()
                     .and_then(|p| gitterm_core::work::summary::parse_stamp(&p.parked_at));
-                (at, w)
+                (at, id, w)
             })
             .collect();
-        parked.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        parked.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
         result.parked_rows = parked
             .into_iter()
-            .map(|(_, w)| SavedParked {
+            .map(|(_, id, w)| SavedParked {
+                workspace: id,
                 key: gitterm_core::park::Key {
                     name: w.name.clone(),
                     dir: w.dir.clone(),
@@ -281,7 +273,7 @@ impl SavedFacts {
                     .parked
                     .as_ref()
                     .map(|p| gitterm_core::park::Info::new(&p.note, p.parked_at.clone())),
-                news: parked_news.remove(&(w.name.clone(), w.dir.clone())),
+                news: parked_news.remove(&id),
             })
             .collect();
         Ok(result)
@@ -291,13 +283,18 @@ impl SavedFacts {
 /// Iced's workspace chip counts tabs whose live `TabState.attention` is set.
 /// GPUI projects the durable equivalent per configured tab: task attention and
 /// completed/failed/blocked workers both belong to that tab, so they count once.
-fn iced_tab_attention_counts(
-    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
+fn iced_tab_attention_counts<'a>(
+    workspaces: impl Iterator<
+        Item = (
+            WorkspaceId,
+            &'a gitterm_core::workspace_config::WorkspaceConfig,
+        ),
+    >,
     tasks: &gitterm_core::tasks::TaskStore,
 ) -> std::collections::HashMap<WorkspaceId, usize> {
     use gitterm_core::tasks::{DelegationStatus, TaskAttentionReason};
     let mut counts = std::collections::HashMap::new();
-    for (index, workspace) in workspaces.iter().enumerate() {
+    for (id, workspace) in workspaces {
         if !workspace.active {
             continue;
         }
@@ -329,7 +326,7 @@ fn iced_tab_attention_counts(
             })
             .count();
         if count > 0 {
-            counts.insert(WorkspaceId(index as u64 + 1), count);
+            counts.insert(id, count);
         }
     }
     counts
@@ -522,8 +519,9 @@ mod attention_count_tests {
                 ]
             }))
             .unwrap();
-        let counts = iced_tab_attention_counts(&[workspace], &store);
-        assert_eq!(counts.get(&WorkspaceId(1)), Some(&6));
+        let counts =
+            iced_tab_attention_counts([(WorkspaceId::fixture(1), &workspace)].into_iter(), &store);
+        assert_eq!(counts.get(&WorkspaceId::fixture(1)), Some(&6));
     }
 }
 
@@ -1072,8 +1070,11 @@ pub fn render(
                 let on_select = emit.clone();
                 let hint = w.hint();
                 let mut chip = div()
-                    .id(SharedString::from(format!("pstrip-workspace-{}", id.0)))
-                    .debug_selector(move || format!("pstrip-workspace-{}", id.0))
+                    .id(SharedString::from(format!(
+                        "pstrip-workspace-{}",
+                        id.token()
+                    )))
+                    .debug_selector(move || format!("pstrip-workspace-{}", id.token()))
                     .role(gpui::Role::Tab)
                     .aria_label(w.name.clone())
                     .aria_selected(active)
@@ -1113,7 +1114,7 @@ pub fn render(
                 if active {
                     chip = chip.child(
                         control(
-                            format!("pstrip-settings-{}", id.0),
+                            format!("pstrip-settings-{}", id.token()),
                             "⚙",
                             "Workspace settings",
                             colors.muted,
@@ -1136,7 +1137,7 @@ pub fn render(
                             .rounded(px(6.))
                             .px(px(4.))
                             .child(a.count.to_string())
-                            .debug_selector(move || format!("pstrip-attention-{}", id.0)),
+                            .debug_selector(move || format!("pstrip-attention-{}", id.token())),
                     );
                 }
                 if let Some(label) = w.wake_label(active) {
@@ -1150,13 +1151,13 @@ pub fn render(
                             .text_size(px(9.))
                             .text_color(rgb(color))
                             .child(label)
-                            .debug_selector(move || format!("pstrip-wake-{}", id.0)),
+                            .debug_selector(move || format!("pstrip-wake-{}", id.token())),
                     );
                 }
                 if let Some(news) = &w.pr_news {
                     chip = chip.child(
                         dot(news.color, 6., 6.)
-                            .debug_selector(move || format!("pstrip-pr-news-{}", id.0)),
+                            .debug_selector(move || format!("pstrip-pr-news-{}", id.token())),
                     );
                 }
                 chips = chips.child(chip);
@@ -1284,7 +1285,7 @@ pub fn render(
                                     let emit = menu_emit.clone();
                                     menu = menu.child(
                                         control(
-                                            format!("pstrip-repo-{}", id.0),
+                                            format!("pstrip-repo-{}", id.token()),
                                             "",
                                             workspace.hint(),
                                             colors.text,
@@ -1330,7 +1331,9 @@ pub fn render(
                                                     div().child(attention.count.to_string())
                                                 })),
                                         )
-                                        .debug_selector(move || format!("pstrip-repo-{}", id.0)),
+                                        .debug_selector(
+                                            move || format!("pstrip-repo-{}", id.token()),
+                                        ),
                                     );
                                 }
                                 for (index, label) in menu_input
@@ -1671,7 +1674,7 @@ impl crate::Shell {
                             file.toggle_repos_zone(&key);
                             Ok(())
                         })
-                        .wait()
+                        .wait_ordered()
                 });
                 cx.spawn(async move |shell, cx| {
                     let result = save.await;
@@ -1695,25 +1698,26 @@ impl crate::Shell {
                     .update(cx, |owner, _| owner.workspace_save_pending = true);
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
                 let save = cx.background_executor().spawn(async move {
-                    store
-                        .transact_workspaces(move |file| {
-                            let workspace = file.open_remote_workspace(&session_name, &home)?;
-                            // Catalog reads normalize legacy repo records in memory.
-                            // Keep that projection without rewriting unrelated entries.
-                            let mut projected = file.clone();
-                            projected.normalize_repos();
-                            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                                workspace,
-                                repos: projected.repos,
-                                closed: file
-                                    .workspaces
-                                    .iter()
-                                    .filter(|w| !w.active)
-                                    .cloned()
-                                    .collect(),
-                            })
-                        })
-                        .wait()
+                    crate::workspace_config::LiveWorkspaceSaved::wait(
+                        store.transact_workspaces_with(
+                            move |file| {
+                                let workspace = file.open_remote_workspace(&session_name, &home)?;
+                                gitterm_core::workspace_config::WorkspaceTarget::of(&workspace)
+                                    .index(file)
+                            },
+                            |file, index| {
+                                let mut saved =
+                                    crate::workspace_config::LiveWorkspaceSaved::from_document(
+                                        file, index,
+                                    );
+                                // Catalog reads normalize legacy repo records in memory.
+                                let mut projected = file.clone();
+                                projected.normalize_repos();
+                                saved.repos = projected.repos;
+                                saved
+                            },
+                        ),
+                    )
                 });
                 cx.spawn_in(window, async move |shell, cx| {
                     let result = save.await;
@@ -1753,7 +1757,7 @@ impl crate::Shell {
         }
     }
 
-    fn bar_error(&self, error: String, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn bar_error(&self, error: String, cx: &mut gpui::Context<Self>) {
         self.owner.update(cx, |owner, cx| {
             owner.error = Some(error);
             cx.notify();
@@ -1792,7 +1796,7 @@ pub(crate) mod tests {
         parked: bool,
     ) -> Workspace {
         Workspace {
-            id: WorkspaceId(id),
+            id: WorkspaceId::fixture(id),
             name: name.into(),
             color: WorkspaceColor::Lavender,
             placement: workspace::BarChip {
@@ -1814,7 +1818,7 @@ pub(crate) mod tests {
                 workspace(3, "Remote", "agent:mac", true, false),
                 workspace(4, "Parked", "local", true, true),
             ],
-            active: Some(WorkspaceId(2)),
+            active: Some(WorkspaceId::fixture(2)),
             repos_on_bar: false,
             repos_open: false,
             machine_news: vec![],
@@ -1888,7 +1892,7 @@ pub(crate) mod tests {
             vec![Item::Workspace(1), Item::Repos, Item::NewWork]
         );
         i.repos_on_bar = true;
-        i.active = Some(WorkspaceId(3));
+        i.active = Some(WorkspaceId::fixture(3));
         assert_eq!(
             i.items(),
             vec![
@@ -2206,8 +2210,8 @@ pub(crate) mod tests {
         assert_eq!(
             *events.borrow(),
             vec![
-                Outcome::SelectWorkspace(WorkspaceId(1)),
-                Outcome::OpenSettings(WorkspaceId(2)),
+                Outcome::SelectWorkspace(WorkspaceId::fixture(1)),
+                Outcome::OpenSettings(WorkspaceId::fixture(2)),
                 Outcome::NewWork,
                 Outcome::OpenReady,
                 Outcome::OpenParked,
@@ -2221,7 +2225,7 @@ pub(crate) mod tests {
         click(cx, "pstrip-repo-1");
         assert_eq!(
             events.borrow().last(),
-            Some(&Outcome::SelectWorkspace(WorkspaceId(1)))
+            Some(&Outcome::SelectWorkspace(WorkspaceId::fixture(1)))
         );
         events.borrow_mut().clear();
         view.update(cx, |v, cx| {
@@ -2265,7 +2269,7 @@ pub(crate) mod tests {
         click(cx, "pstrip-repo-1");
         assert_eq!(
             events.borrow().last(),
-            Some(&Outcome::SelectWorkspace(WorkspaceId(1)))
+            Some(&Outcome::SelectWorkspace(WorkspaceId::fixture(1)))
         );
         events.borrow_mut().clear();
         view.update(cx, |v, cx| {

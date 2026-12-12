@@ -103,7 +103,7 @@ fn region_order_sizes_and_explicit_bottom_terminal(cx: &mut TestAppContext) {
         shell.update(cx, |shell, cx| {
             shell.bottom_outcome(
                 bottom_panel::Outcome::SelectTab {
-                    id: shell.active(cx).sessions[0].id.0 as usize,
+                    id: shell.active(cx).sessions[0].id.token() as usize,
                 },
                 window,
                 cx,
@@ -130,7 +130,7 @@ fn region_order_sizes_and_explicit_bottom_terminal(cx: &mut TestAppContext) {
                 .active(cx)
                 .sessions
                 .iter()
-                .map(|s| s.id.0 as usize)
+                .map(|s| s.id.token() as usize)
                 .collect();
             for id in ids {
                 shell.bottom_outcome(bottom_panel::Outcome::CloseTab { id }, window, cx);
@@ -173,9 +173,9 @@ fn workspace_bar_lists_names_and_click_selects(cx: &mut TestAppContext) {
                 ))
                 .collect::<Vec<_>>(),
             vec![
-                (0, WorkspaceId(1), "acme-api".into()),
-                (1, WorkspaceId(2), "web-app".into()),
-                (2, WorkspaceId(3), "design-system".into()),
+                (0, WorkspaceId::fixture(1), "acme-api".into()),
+                (1, WorkspaceId::fixture(2), "web-app".into()),
+                (2, WorkspaceId::fixture(3), "design-system".into()),
             ]
         )
     });
@@ -184,7 +184,7 @@ fn workspace_bar_lists_names_and_click_selects(cx: &mut TestAppContext) {
     draw(cx);
     cx.read(|cx| {
         let shell = shell.read(cx);
-        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(2)));
+        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(2)));
         assert_eq!(shell.bar_input(cx).workspaces[1].label(true), "web-app");
         assert_eq!(shell.bar_input(cx).workspaces[0].label(false), "acme-api");
     });

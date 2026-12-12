@@ -125,13 +125,18 @@ fn indexed_shortcuts_sidebar_console_sheets_and_escape_reach_host(cx: &mut TestA
     let (_root, shell, cx) = sample(cx);
     cx.simulate_keystrokes("ctrl-2");
     draw(cx);
-    cx.read(|cx| assert_eq!(shell.read(cx).active_workspace(cx), Some(WorkspaceId(2))));
+    cx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).active_workspace(cx),
+            Some(WorkspaceId::fixture(2))
+        )
+    });
     cx.simulate_keystrokes("cmd-2");
     draw(cx);
     cx.read(|cx| {
         assert_eq!(
             shell.read(cx).active(cx).active_session,
-            Some(SessionId(22))
+            Some(SessionId::fixture(22))
         )
     });
     cx.simulate_keystrokes("cmd-b");
@@ -385,7 +390,7 @@ fn file_navigation_edit_and_escape_use_existing_file_open_route(cx: &mut TestApp
     owner.update(cx, |owner, cx| {
         owner.dispatch(
             Intent::Completed(GitStatusSnapshot {
-                tab_id: workspace.0 as usize,
+                tab_id: workspace.token() as usize,
                 repo_path: work.clone(),
                 repo_name: "fixture".into(),
                 branch_name: "fixture".into(),

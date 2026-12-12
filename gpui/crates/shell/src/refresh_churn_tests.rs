@@ -296,7 +296,7 @@ fn refresh_churn_child() {
     )
     .unwrap();
     let catalog = crate::workspace_config::IcedCatalog::read(&config).unwrap();
-    let saved = &catalog.workspaces[0];
+    let saved = &catalog.workspaces()[0];
     clear(&root, "git.log");
     clear(&root, "gh.log");
     let (gpui_gh, iced_gh) = crate::pr_live::run_refresh_churn(&config, &root);
@@ -345,7 +345,7 @@ fn refresh_churn_child() {
         crate::workspace_config::sync_index_repos(
             &desktop,
             &indexed,
-            &[(saved.name.clone(), saved.dir.clone())]
+            &[crate::workspace_config::SavedWorkspaceTarget::of(saved)]
         )
         .unwrap()
         .is_none()

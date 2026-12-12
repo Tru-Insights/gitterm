@@ -610,7 +610,12 @@ message BrowserUiRequest { string request_json = 1; }
 message BrowserUiResponse { string result_json = 1; }
 
 // Read-only, workspace-scoped projection. Never carries task documents or paths.
-message ListWorkerSummariesRequest { string workspace = 1; }
+message ListWorkerSummariesRequest {
+  string workspace = 1;
+  // Requires worker_summaries_batch; mutually exclusive with workspace.
+  // At most 256 distinct, nonempty names. No wildcard selection.
+  repeated string workspaces = 2;
+}
 message WorkerSummary {
   string task_id = 1;
   string title = 2;
@@ -628,7 +633,15 @@ message WorkerSummary {
   // Opaque chat identity, used to warn before closing a worker's parent.
   string parent_session_uid = 13;
 }
-message ListWorkerSummariesResponse { repeated WorkerSummary workers = 1; }
+message WorkspaceWorkerSummaries {
+  string workspace = 1;
+  repeated WorkerSummary workers = 2;
+}
+message ListWorkerSummariesResponse {
+  // Single-name callers keep the original response shape.
+  repeated WorkerSummary workers = 1;
+  repeated WorkspaceWorkerSummaries groups = 2;
+}
 
 // Absent enabled reads current state. Only the local operator can change it.
 message PhoneHostRequest { optional bool enabled = 1; }

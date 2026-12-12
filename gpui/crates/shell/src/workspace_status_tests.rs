@@ -11,7 +11,7 @@ fn model(now: Instant) -> WorkspaceStatus {
     for name in ["alpha", "beta", "gamma"] {
         model.add(PathBuf::from(format!("/fixture/{name}")), now);
     }
-    model.dispatch(Intent::Activate(WorkspaceId(1)), now);
+    model.dispatch(Intent::Activate(WorkspaceId::fixture(1)), now);
     for workspace in &mut model.workspaces {
         workspace.status.last_poll = now;
     }
@@ -83,7 +83,7 @@ fn bar_and_keyboard_selection_match_iced_baseline_and_core_replay() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(model.selection, baseline);
-        assert_eq!(model.active(), Some(WorkspaceId(selected)));
+        assert_eq!(model.active(), Some(WorkspaceId::fixture(selected)));
         assert!(!model.usage_open);
         assert!(
             model
@@ -151,7 +151,7 @@ fn git_entry_context_wake_and_completion_replay_keep_identical_core_state() {
     assert_eq!(
         model.dispatch(
             Intent::ContextChanged {
-                workspace: WorkspaceId(1),
+                workspace: WorkspaceId::fixture(1),
                 root: root.clone()
             },
             at
@@ -178,7 +178,7 @@ fn git_entry_context_wake_and_completion_replay_keep_identical_core_state() {
     }
     assert_eq!(
         model
-            .status_view(WorkspaceId(1))
+            .status_view(WorkspaceId::fixture(1))
             .files
             .iter()
             .map(|f| f.path.as_str())
@@ -224,7 +224,7 @@ fn unpolled_workspace_is_not_checked_until_its_first_result() {
     assert!(!model.status_view(id).checked);
     model.dispatch(
         Intent::Completed(gitterm_core::status::GitStatusSnapshot {
-            tab_id: id.0 as usize,
+            tab_id: id.token() as usize,
             repo_path: "/fixture/repo".into(),
             repo_name: "repo".into(),
             branch_name: "feature".into(),

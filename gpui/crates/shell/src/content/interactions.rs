@@ -68,7 +68,7 @@ fn open(shell: &Entity<Shell>, path: PathBuf, cx: &mut VisualTestContext) {
         shell.update(cx, |shell, cx| {
             shell.open_file_viewer(
                 &FileOpen {
-                    workspace: WorkspaceId(1),
+                    workspace: WorkspaceId::fixture(1),
                     path: path.clone(),
                     changed: None,
                     from_files: true,
@@ -191,7 +191,7 @@ fn editor_controls_request_each_route_and_nonlocal_header_is_disabled(cx: &mut T
         shell.update(cx, |shell, cx| {
             shell.owner.update(cx, |owner, _| owner.error = None);
             shell.git_action(
-                WorkspaceId(1),
+                WorkspaceId::fixture(1),
                 &pane::git_view::GitAction::EditFile(edit_path.clone()),
                 window,
                 cx,
@@ -244,7 +244,7 @@ fn diff_navigation_back_and_edit_notice_are_mounted(cx: &mut TestAppContext) {
         let snapshot = GitStatusSnapshot { is_git_repo: true, repo_path: "/fixture".into(), unstaged: ["a.txt", "b.txt", "c.txt"].map(|path| GitFileStatus { path: path.into(), status: "M".into(), is_staged: false }).into(), tab_id: 0, repo_name: "Fixture".into(), branch_name: "feature".into(), staged: vec![], untracked: vec![], error: None };
         let patches: Patches = snapshot.unstaged.iter().map(|file| ((Group::Unstaged, file.path.clone()), format!("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-before\n+after\n", file.path).into())).collect();
         let changed = data::ChangedFile { path: "a.txt".into(), status: "M".into(), staged: false };
-        shell.open_file_viewer(&FileOpen { workspace: WorkspaceId(1), path: "/fixture/a.txt".into(), changed: Some(changed), from_files: false }, window, cx);
+        shell.open_file_viewer(&FileOpen { workspace: WorkspaceId::fixture(1), path: "/fixture/a.txt".into(), changed: Some(changed), from_files: false }, window, cx);
         let pane = shell.active(cx).panes.values().find(|pane| matches!(pane.read(cx).content, pane::PaneContent::Review(_))).unwrap();
         let pane::PaneContent::Review(review) = &pane.read(cx).content else { unreachable!() };
         let review = review.clone();
@@ -286,7 +286,7 @@ fn diff_navigation_back_and_edit_notice_are_mounted(cx: &mut TestAppContext) {
         shell.update(cx, |shell, cx| {
             shell.open_file_viewer(
                 &FileOpen {
-                    workspace: WorkspaceId(1),
+                    workspace: WorkspaceId::fixture(1),
                     path: "/fixture/a.txt".into(),
                     changed: Some(data::ChangedFile {
                         path: "a.txt".into(),
@@ -298,7 +298,7 @@ fn diff_navigation_back_and_edit_notice_are_mounted(cx: &mut TestAppContext) {
                 window,
                 cx,
             );
-            let review = shell.owner.read(cx).reviews[&WorkspaceId(1)].clone();
+            let review = shell.owner.read(cx).reviews[&WorkspaceId::fixture(1)].clone();
             assert_ne!(review.entity_id(), retained_review);
             review.focus_handle(cx).focus(window, cx);
         })
@@ -320,7 +320,7 @@ fn work_branch_review_marks_the_sidebar_checkout_until_the_review_closes(cx: &mu
             shell
                 .read(cx)
                 .work_sidebars
-                .get(&WorkspaceId(1))
+                .get(&WorkspaceId::fixture(1))
                 .and_then(|sidebar| sidebar.read(cx).review_checkout().map(PathBuf::from))
         })
     };
@@ -340,7 +340,7 @@ fn work_branch_review_marks_the_sidebar_checkout_until_the_review_closes(cx: &mu
     assert_eq!(marked(cx), Some(checkout.clone()));
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.close_file_viewer(WorkspaceId(1), window, cx)
+            shell.close_file_viewer(WorkspaceId::fixture(1), window, cx)
         })
     });
     assert_eq!(marked(cx), None, "closing the review clears the highlight");
@@ -360,6 +360,9 @@ fn work_branch_outcome_reviews_given_checkout_with_given_source(cx: &mut TestApp
                 "user.name=Fixture",
                 "-c",
                 "user.email=fixture@example.test",
+                // Detached maintenance from a fixture commit can outlive setup.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()
@@ -393,7 +396,7 @@ fn work_branch_outcome_reviews_given_checkout_with_given_source(cx: &mut TestApp
         });
         let review = cx.read(|cx| {
             let shell = shell.read(cx);
-            let visit = &shell.content.read(cx).visits[&WorkspaceId(1)];
+            let visit = &shell.content.read(cx).visits[&WorkspaceId::fixture(1)];
             let pane = &shell.active(cx).panes[&visit.pane];
             let pane::PaneContent::Review(review) = &pane.read(cx).content else {
                 panic!("Work route did not open Review")
@@ -479,6 +482,9 @@ fn chat_edit_review(cx: &mut TestAppContext, committed: bool) {
                 "user.name=Fixture",
                 "-c",
                 "user.email=fixture@example.test",
+                // A linked-worktree commit can lock the common object directory.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()
@@ -532,7 +538,7 @@ fn chat_edit_review(cx: &mut TestAppContext, committed: bool) {
         draw(cx);
         let loaded = cx.read(|cx| {
             let shell = shell.read(cx);
-            let Some(visit) = shell.content.read(cx).visits.get(&WorkspaceId(1)) else {
+            let Some(visit) = shell.content.read(cx).visits.get(&WorkspaceId::fixture(1)) else {
                 return false;
             };
             let pane = &shell.active(cx).panes[&visit.pane];
@@ -625,7 +631,9 @@ fn review_host_saves_marks_under_the_preview_root_and_opens_files_like_the_tree(
                 .push((event.workspace, event.path.clone(), event.from_files))
         });
         std::mem::forget(subscription);
-        shell.update(cx, |shell, cx| shell.review_host(WorkspaceId(1), cx))
+        shell.update(cx, |shell, cx| {
+            shell.review_host(WorkspaceId::fixture(1), cx)
+        })
     });
     // No Iced catalog here: nothing of Iced's is read, so no turn source either.
     assert!(host.iced_marks_dir.is_none() && host.snapshot_roots.is_none());
@@ -643,7 +651,11 @@ fn review_host_saves_marks_under_the_preview_root_and_opens_files_like_the_tree(
     cx.update(|_, cx| (host.open_file.unwrap())("/fixture/a.rs".into(), cx));
     assert_eq!(
         *opened.borrow(),
-        [(WorkspaceId(1), PathBuf::from("/fixture/a.rs"), true)]
+        [(
+            WorkspaceId::fixture(1),
+            PathBuf::from("/fixture/a.rs"),
+            true
+        )]
     );
 }
 
@@ -785,7 +797,9 @@ fn review_host_marks_mode(live: bool, cx: &mut TestAppContext) {
             .unwrap();
             crate::chat::policy::install_live(services, cx).unwrap();
         }
-        shell.update(cx, |shell, cx| shell.review_host(WorkspaceId(1), cx))
+        shell.update(cx, |shell, cx| {
+            shell.review_host(WorkspaceId::fixture(1), cx)
+        })
     });
     let repo = edit_card_repo();
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -904,7 +918,7 @@ fn review_git(root: &Path, args: &[&str]) {
 }
 
 fn wait_for_document(shell: &Entity<Shell>, path: &Path, cx: &mut VisualTestContext) {
-    let id = crate::content_pane_id(WorkspaceId(1), path);
+    let id = crate::content_pane_id(WorkspaceId::fixture(1), path);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         cx.executor().advance_clock(Duration::from_millis(30));
@@ -929,7 +943,7 @@ fn clicking_open_file_reuses_unchanged_snapshot_and_reloads_iced_change_signatur
     let (folder, _config, shell, cx) = fixture(cx);
     let path = folder.path().join("reload.txt");
     std::fs::write(&path, "before").unwrap();
-    let id = crate::content_pane_id(WorkspaceId(1), &path);
+    let id = crate::content_pane_id(WorkspaceId::fixture(1), &path);
     open(&shell, path.clone(), cx);
     let (signature, address, panes) = cx.read(|cx| {
         let shell = shell.read(cx);
@@ -1002,13 +1016,13 @@ fn closing_file_viewer_clears_files_row_selection(cx: &mut TestAppContext) {
     let owner = shell.read_with(cx, |shell, _| shell.owner.clone());
     let files = cx.new(|cx| {
         crate::files_view::FilesView::new(
-            WorkspaceId(1),
+            WorkspaceId::fixture(1),
             Rc::new(data::LocalData(owner.clone())),
             cx,
         )
     });
     owner.update(cx, |owner, cx| {
-        owner.open_file(WorkspaceId(1), path.clone(), cx)
+        owner.open_file(WorkspaceId::fixture(1), path.clone(), cx)
     });
     wait_for_document(&shell, &path, cx);
     assert_eq!(

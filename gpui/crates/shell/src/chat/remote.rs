@@ -281,7 +281,7 @@ impl ChatPane {
                     owner
                         .read(cx)
                         .iced_catalog()?
-                        .workspaces
+                        .workspaces()
                         .iter()
                         .find(|workspace| {
                             workspace.name == tab.workspace_name

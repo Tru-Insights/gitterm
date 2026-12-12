@@ -94,6 +94,9 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if !confirmed && self.defer_activating_mirror_close(requested, cx) {
+            return;
+        }
         self.remote.mirrors.invalidate();
         self.close_target_saved(
             requested,
@@ -220,7 +223,10 @@ impl crate::Shell {
         if !can_close(
             pane.read(cx).session.as_ref().unwrap(),
             requested,
-            state.sessions.len() <= 1 && !detach && chat.is_none(),
+            state.sessions.len() <= 1
+                && !detach
+                && chat.is_none()
+                && !crate::bottom_pane_ids(state, cx).contains(&pane_id),
         ) {
             // Dock removal precedes the close decision; keep a protected last tab visible.
             let workspace = state.workspace.id;
@@ -229,26 +235,11 @@ impl crate::Shell {
         }
         if persistence == ClosePersistence::Pending && live {
             let workspace = state.workspace.id;
-            // Bottom descriptors have no UID. Their append/restore order is
-            // the local inventory order, independent of dock rearrangements.
-            let bottom_index = state.store.terminals.as_ref().and_then(|terminals| {
-                terminals
-                    .iter()
-                    .filter(|terminal| {
-                        terminal.bottom
-                            && !self.run_tabs.contains_key(&crate::session_pane_id(
-                                crate::SessionId(terminal.id),
-                            ))
-                    })
-                    .position(|terminal| terminal.id == id.0)
-            });
-            let save = self.owner.read(cx).close_live_tab(
-                state.workspace.id,
-                id,
-                requested,
-                bottom_index,
-                cx,
-            );
+            let bottom = state.store.bottom_source(id);
+            let save =
+                self.owner
+                    .read(cx)
+                    .close_live_tab(state.workspace.id, id, requested, bottom, cx);
             match save {
                 Err(error) => {
                     self.owner.update(cx, |owner, cx| {
@@ -263,7 +254,9 @@ impl crate::Shell {
                 Ok(Some(save)) => {
                     self.owner
                         .update(cx, |owner, _| owner.workspace_save_pending = true);
-                    let work = cx.background_executor().spawn(async move { save.wait() });
+                    let work = cx.background_executor().spawn(async move {
+                        crate::workspace_config::LiveWorkspaceSaved::wait_close(save)
+                    });
                     let requested = requested.clone();
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = work.await;
@@ -273,9 +266,16 @@ impl crate::Shell {
                                 .update(cx, |owner, _| owner.workspace_save_pending = false);
                             match result {
                                 Ok(saved) => {
-                                    shell.owner.update(cx, |owner, cx| {
-                                        owner.publish_workspace(saved, false, cx);
-                                    });
+                                    if let Some(saved) = saved {
+                                        shell.owner.update(cx, |owner, cx| {
+                                            owner.publish_workspace_for(
+                                                saved,
+                                                false,
+                                                Some(workspace),
+                                                cx,
+                                            );
+                                        });
+                                    }
                                     shell.close_target_saved(
                                         &requested,
                                         true,
@@ -332,13 +332,15 @@ impl crate::Shell {
             }
         });
         self.owner.update(cx, |owner, _| {
+            owner.unbind_mounted_caller(state.workspace.id, &requested.session_uid);
             owner.chats.remove(&requested.session_uid);
         });
         let pane = state.panes.remove(&pane_id).unwrap();
         self.registry.borrow_mut().remove(&pane_id);
         if let Some(terminals) = &mut state.store.terminals {
-            terminals.retain(|terminal| terminal.id != id.0);
+            terminals.retain(|terminal| state.store.session_names.get(&terminal.id) != Some(&id));
         }
+        state.store.forget_bottom_source(id);
         // Iced's `TabClose` keeps the closed tab's index, so the tab to its
         // right becomes active, or the last when it was the last.
         let closed_at = state.sessions.iter().position(|session| session.id == id);
@@ -638,7 +640,7 @@ impl crate::Shell {
             self.work_state
                 .borrow_mut()
                 .reduce(Intent::SetInputs(Inputs {
-                    workspace: id.0,
+                    workspace: id.token(),
                     source: Source::Folder(dir.clone()),
                     tasks: vec![],
                     focus: Default::default(),
@@ -646,7 +648,7 @@ impl crate::Shell {
                 }));
             created.push((id, dir.clone()));
             let facts = crate::work_sidebar::WorkspaceFacts {
-                id: id.0,
+                id: id.token(),
                 name: workspace.workspace.name.clone(),
                 home: dir.clone(),
                 dir,
@@ -706,8 +708,11 @@ impl crate::Shell {
             }
             O::IndexOlderChats => self.index_older_chats(window, cx),
             O::Focus { workspace, focus } => {
-                self.select_workspace_id(crate::WorkspaceId(*workspace), window, cx);
-                if let Some(dir) = self.data.terminal_cwd(crate::WorkspaceId(*workspace), cx) {
+                let Some(id) = self.owner.read(cx).resolve_workspace_token(*workspace) else {
+                    return;
+                };
+                self.select_workspace_id(id, window, cx);
+                if let Some(dir) = self.data.terminal_cwd(id, cx) {
                     self.work_state.borrow_mut().reduce(
                         gitterm_core::work::state::Intent::SetInputs(
                             gitterm_core::work::state::Inputs {
@@ -741,7 +746,9 @@ impl crate::Shell {
                 cx.notify();
             }
             O::OpenAgentConfig { workspace } => {
-                self.show_agent_sidebar(crate::WorkspaceId(*workspace), true, cx)
+                if let Some(id) = self.owner.read(cx).resolve_workspace_token(*workspace) {
+                    self.show_agent_sidebar(id, true, cx);
+                }
             }
             O::OpenPage { url, store } => self.open_page(url.clone(), store.clone(), window, cx),
             // Write/launch controls stop at the sidebar's preview notice.
@@ -755,6 +762,9 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        let Some(workspace) = self.owner.read(cx).resolve_workspace_token(workspace) else {
+            return;
+        };
         let id = gitterm_core::chats::ChatRef::local(chat);
         let indexed = self.indexed_chat(&id, cx);
         let mode = if indexed.as_ref().is_some_and(|entry| {
@@ -764,14 +774,9 @@ impl crate::Shell {
         } else {
             crate::find_sidebar::ResumeMode::Session
         };
-        if let Err(error) = self.resume_indexed_chat(
-            &id,
-            indexed,
-            mode,
-            Some(crate::WorkspaceId(workspace)),
-            window,
-            cx,
-        ) {
+        if let Err(error) =
+            self.resume_indexed_chat(&id, indexed, mode, Some(workspace), window, cx)
+        {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some(format!("Open chat: {error:#}"));
                 cx.notify();
@@ -853,7 +858,9 @@ impl crate::Shell {
                 if self.active_workspace(cx) == Some(workspace) {
                     match target {
                         crate::spine::Target::Tab(id) => {
-                            self.select_session_id(crate::data::SessionId(id), window, cx)
+                            if let Some(session) = self.active(cx).resolve_session_token(id) {
+                                self.select_session_id(session, window, cx);
+                            }
                         }
                         crate::spine::Target::Task(_) => self.unavailable("Task", cx),
                     }
@@ -913,37 +920,43 @@ impl crate::Shell {
         self.settings_sheet = None;
         self.settings_subscription = None;
         let owner = self.owner.read(cx);
-        let saved = owner
-            .iced_catalog()
-            .map(|c| c.workspaces.as_slice())
-            .unwrap_or_default();
-        let order = owner
-            .iced_catalog()
-            .map(|c| c.ordered_indices())
-            .unwrap_or_default();
-        let machines: Vec<_> = saved
-            .iter()
-            .map(crate::workspace_config::iced_group)
+        let catalog = owner.iced_catalog();
+        let ordered: Vec<_> = catalog
+            .into_iter()
+            .flat_map(|catalog| {
+                catalog.ordered_ids().iter().filter_map(|&id| {
+                    let row = catalog.get(id)?;
+                    let state = self
+                        .workspaces
+                        .iter()
+                        .find(|state| state.workspace.id == id)?;
+                    state
+                        .parked
+                        .as_ref()
+                        .is_none_or(|p| !p.done)
+                        .then_some((id, row, state))
+                })
+            })
             .collect();
-        let open: Vec<_> = order
+        let machines: Vec<_> = ordered
             .iter()
-            .map(|&i| (i, &saved[i]))
-            .filter(|(i, _)| self.workspaces[*i].parked.as_ref().is_none_or(|p| !p.done))
-            .map(|(i, w)| OpenWork {
-                machine: &machines[i],
+            .map(|(_, row, _)| crate::workspace_config::iced_group(row))
+            .collect();
+        let open: Vec<_> = ordered
+            .iter()
+            .zip(&machines)
+            .map(|(&(id, w, state), machine)| OpenWork {
+                machine,
                 parked_at: w.parked.as_ref().map(|p| p.parked_at.as_str()),
-                uid: i as u64 + 1,
+                uid: id.token(),
                 name: &w.name,
                 dir: &w.dir,
                 chats: &w.chats,
-                claims_new_chats: owner.iced_catalog().is_some_and(|c| c.claims.contains(&i)),
-                running_park: self.workspaces[i].parked.is_some(),
+                claims_new_chats: catalog.is_some_and(|catalog| catalog.claims.contains(&id)),
+                running_park: state.parked.is_some(),
             })
             .collect();
-        let closed = owner
-            .iced_catalog()
-            .map(|c| c.closed.as_slice())
-            .unwrap_or_default();
+        let closed = catalog.map(|catalog| catalog.closed()).unwrap_or_default();
         let closed_machines: Vec<_> = closed
             .iter()
             .map(crate::workspace_config::iced_group)
@@ -952,11 +965,8 @@ impl crate::Shell {
             .iter()
             .zip(&closed_machines)
             .filter(|(w, machine)| {
-                !saved.iter().enumerate().any(|(i, open)| {
-                    machines[i] == **machine
-                        && open.name == w.name
-                        && open.dir == w.dir
-                        && self.workspaces[i].parked.as_ref().is_none_or(|p| !p.done)
+                !open.iter().any(|open| {
+                    open.machine == *machine && open.name == w.name && open.dir == w.dir
                 })
             })
             .map(|(w, machine)| gitterm_core::work::catalog::ClosedWork {
@@ -970,6 +980,18 @@ impl crate::Shell {
             })
             .collect();
         let existing = existing_work(&open, &closed);
+        let targets: Vec<_> = catalog
+            .into_iter()
+            .flat_map(|catalog| catalog.all())
+            .map(|(id, row)| {
+                (
+                    crate::workspace_config::iced_group(row),
+                    row.name.clone(),
+                    row.dir.clone(),
+                    id,
+                )
+            })
+            .collect();
         let candidates = self.recent_repo_candidates(cx);
         let draft = NewWorkSheet {
             recent: new_work_recent_repos(candidates, |p| p.join(".git").is_dir()),
@@ -977,13 +999,15 @@ impl crate::Shell {
         };
         let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let sheet = cx.new(|cx| {
-            crate::workspace_sheet::WorkspaceSheet::new(
+            let mut sheet = crate::workspace_sheet::WorkspaceSheet::new(
                 draft,
                 existing,
                 dirs::home_dir(),
                 window,
                 cx,
-            )
+            );
+            sheet.set_workspace_targets(targets.into_iter());
+            sheet
         });
         self.new_work_subscription = Some(cx.subscribe_in(
             &sheet,
@@ -1042,6 +1066,23 @@ impl crate::Shell {
                     });
                 }
             }
+            O::OpenSaved { workspace, reopen }
+                if cx
+                    .try_global::<crate::workspace_config::LiveWorkspaces>()
+                    .is_some() =>
+            {
+                self.resume_live_workspace_id(*workspace, *reopen, window, cx);
+            }
+            O::OpenSaved { workspace, .. } => {
+                self.reopen_workspace(*workspace, window, cx);
+            }
+            O::AmbiguousWorkspace => {
+                if let Some(sheet) = &self.new_work_sheet {
+                    sheet.update(cx, |sheet, cx| {
+                        sheet.show_error("Workspace identity is ambiguous".into(), cx)
+                    });
+                }
+            }
             O::OpenExisting {
                 id: A::Resume(key) | A::Reopen(key),
             } if cx
@@ -1053,7 +1094,7 @@ impl crate::Shell {
             }
             O::OpenExisting { id } => {
                 let id = match id {
-                    A::Switch(id) => Some(crate::WorkspaceId(*id)),
+                    A::Switch(id) => self.owner.read(cx).resolve_workspace_token(*id),
                     A::Resume(key) | A::Reopen(key) => self
                         .workspaces
                         .iter()
@@ -1129,7 +1170,7 @@ impl crate::Shell {
             for (session, tab) in self
                 .owner
                 .read(cx)
-                .iced_sessions(saved)
+                .iced_sessions(state.workspace.id)
                 .iter()
                 .zip(&saved.tabs)
             {
@@ -1273,7 +1314,7 @@ impl crate::Shell {
                     self.owner.update(cx, |owner, cx| {
                         owner.error = Some(format!(
                             "Resume chat in workspace {}: {error:#}",
-                            workspace.0
+                            workspace.token()
                         ));
                         cx.notify();
                     });
@@ -1317,7 +1358,7 @@ impl crate::Shell {
         let card_source = self.owner.read(cx).iced_catalog().map(|catalog| {
             let source = catalog.source.clone();
             let tasks = crate::data::TaskSource::resolve(&source, cx);
-            (source, tasks, tab.clone())
+            (catalog.clone(), tasks, tab.clone())
         });
         let Some(conversation) = tab.chat_session_id else {
             return;
@@ -1349,8 +1390,8 @@ impl crate::Shell {
                         let projects =
                             projects.ok_or_else(|| "transcript source unavailable".to_string())?;
                         let delegations = card_source
-                            .and_then(|(source, tasks, tab)| {
-                                match crate::data::RosterFacts::read(&source, &tasks) {
+                            .and_then(|(catalog, tasks, tab)| {
+                                match crate::data::RosterFacts::read(&catalog, &tasks) {
                                     Ok(facts) => Some(chat_delegation_times(&facts, &tab)),
                                     Err(error) => {
                                         // The chat still opens; its cards go at the end.
@@ -1762,12 +1803,13 @@ impl crate::Shell {
         };
         let mut error = None;
         let view = cx.new(|cx| {
-            match crate::chat::ChatPane::resume(
+            match crate::chat::ChatPane::resume_for_workspace(
                 shutdown.clone(),
                 preview,
                 saved,
                 tab,
                 remote,
+                Some(workspace),
                 window,
                 cx,
             ) {
@@ -1804,19 +1846,10 @@ impl crate::Shell {
         let title = view.read(cx).backend_label();
         self._subscriptions
             .push(crate::task_host::forward_turn_ends(&view, cx));
-        let id = existing.unwrap_or_else(|| {
-            let mut id = crate::layout::stable_path_hash(std::path::Path::new(&target.session_uid));
-            while self
-                .workspaces
-                .iter()
-                .any(|w| w.sessions.iter().any(|s| s.id.0 == id))
-            {
-                id = id.wrapping_add(1);
-            }
-            crate::data::SessionId(id)
-        });
+        let id = existing.unwrap_or_else(crate::SessionId::allocate);
         view.update(cx, |view, cx| view.bind_tab_context(workspace, id, cx));
         self.owner.update(cx, |owner, cx| {
+            owner.bind_mounted_caller(workspace, target.session_uid.clone(), id);
             owner.chats.insert(target.session_uid.clone(), view.clone());
             cx.notify();
         });
@@ -1838,6 +1871,7 @@ impl crate::Shell {
                     window,
                     cx,
                 )
+                .with_runtime_session(id)
             });
             self._subscriptions.push(subscribe(&pane, window, cx));
             self.registry
@@ -1912,7 +1946,7 @@ impl crate::Shell {
             let existing = self
                 .owner
                 .read(cx)
-                .iced_sessions(&saved)
+                .iced_sessions(workspace)
                 .iter()
                 .zip(&saved.tabs)
                 .find(|(_, tab)| tab.chat_session_id.as_deref() == Some(id))
@@ -1933,24 +1967,20 @@ impl crate::Shell {
         // A closed tab can still carry the recorded configuration in another
         // workspace. Prefer it over the index's backend/cwd-only metadata.
         let recorded = self.owner.read(cx).iced_catalog().and_then(|catalog| {
-            catalog
-                .workspaces
-                .iter()
-                .enumerate()
-                .find_map(|(index, workspace)| {
-                    if workspace.is_legacy_remote() != saved.is_legacy_remote()
-                        || crate::workspace_config::workspace_remote_id(workspace)
-                            != crate::workspace_config::workspace_remote_id(&saved)
-                    {
-                        return None;
-                    }
-                    workspace
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.chat_session_id.as_deref() == Some(id))
-                        .cloned()
-                        .map(|tab| (crate::WorkspaceId(index as u64 + 1), tab))
-                })
+            catalog.open().find_map(|(workspace_id, workspace)| {
+                if workspace.is_legacy_remote() != saved.is_legacy_remote()
+                    || crate::workspace_config::workspace_remote_id(workspace)
+                        != crate::workspace_config::workspace_remote_id(&saved)
+                {
+                    return None;
+                }
+                workspace
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.chat_session_id.as_deref() == Some(id))
+                    .cloned()
+                    .map(|tab| (workspace_id, tab))
+            })
         });
         if let Some((workspace, tab)) = recorded {
             return self.mount_opened_live_chat(workspace, tab, None, window, cx);
@@ -2055,6 +2085,17 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.change_live_workspace_for(action, completion, None, window, cx);
+    }
+
+    pub(crate) fn change_live_workspace_for(
+        &mut self,
+        action: crate::workspace_config::LiveWorkspaceAction,
+        completion: WorkspaceCompletion,
+        target: Option<crate::WorkspaceId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let Some(store) = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .map(|s| s.0.clone())
@@ -2064,6 +2105,21 @@ impl crate::Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
+        let binding = if let Some(target) = target {
+            match self.owner.read(cx).saved_workspace_for_edit(target) {
+                Ok(saved) => Some(crate::workspace_config::SavedWorkspaceTarget::of(saved)),
+                Err(error) => {
+                    self.owner.update(cx, |owner, cx| {
+                        owner.error = Some(format!("Save workspace: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.remote.mirrors.invalidate();
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
         let folder_session = match &action {
@@ -2097,7 +2153,7 @@ impl crate::Shell {
                 }),
         };
         let save = cx.background_executor().spawn(async move {
-            crate::workspace_config::save_live_workspace(&store, action, selected)
+            crate::workspace_config::save_live_workspace_for(&store, action, selected, binding)
         });
         cx.spawn_in(window, async move |shell, cx| {
             let saved = save.await;
@@ -2117,6 +2173,8 @@ impl crate::Shell {
                     }
                     Ok(saved) => {
                         shell.cleanup_done_snapshots(&saved, cx);
+                        // Register before publication: an immediate close must await summaries.
+                        shell.poll_activating_mirror(&saved.workspace, window, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {
@@ -2129,9 +2187,11 @@ impl crate::Shell {
                                     cx,
                                 )
                             } else {
-                                owner.publish_workspace(saved, claims_new_chats, cx)
+                                owner.publish_workspace_for(saved, claims_new_chats, target, cx)
                             }
                         });
+                        shell.prune_mirror_workers(cx);
+                        shell.sync_mirror_workers(cx);
                         match completion {
                             WorkspaceCompletion::Park(effect) => {
                                 let close_sheet = matches!(
@@ -2152,7 +2212,7 @@ impl crate::Shell {
                                         .map(|w| w.workspace.id),
                                     _ => None,
                                 };
-                                shell.apply_park(effect, window, cx);
+                                shell.apply_park_to(effect, target, window, cx);
                                 shell.select_bar_workspace(cx);
                                 if let Some(id) = activate {
                                     shell.select_workspace_id(id, window, cx);
@@ -2346,6 +2406,7 @@ impl crate::Shell {
                     window,
                     cx,
                 )
+                .with_runtime_session(session.id)
             });
             self._subscriptions.push(subscribe(&pane, window, cx));
             self._subscriptions
@@ -2398,7 +2459,7 @@ impl crate::Shell {
         if remote && !crate::safe_mode::active(cx) {
             self.restore_remote_terminals(workspace, &saved, window, cx);
         }
-        let imported = self.owner.read(cx).iced_sessions(&saved);
+        let imported = self.owner.read(cx).iced_sessions(workspace);
         if !remote
             && !crate::safe_mode::active(cx)
             && saved.done_at.is_none()
@@ -2698,7 +2759,7 @@ impl crate::Shell {
         let Some(saved) = self.owner.read(cx).iced_workspace(state.workspace.id) else {
             return vec![];
         };
-        let imported = self.owner.read(cx).iced_sessions(saved);
+        let imported = self.owner.read(cx).iced_sessions(state.workspace.id);
         let bottom = crate::bottom_pane_ids(state, cx);
         state
             .sessions
@@ -2892,24 +2953,20 @@ impl crate::Shell {
         }
         // ACP sessions have recorded tab configuration, not Claude index metadata.
         let acp_workspace = self.owner.read(cx).iced_catalog().and_then(|catalog| {
-            catalog
-                .workspaces
-                .iter()
-                .enumerate()
-                .find_map(|(index, workspace)| {
-                    (crate::workspace_config::workspace_remote_id(workspace).is_none()
-                        && !workspace.is_legacy_remote()
-                        && workspace.tabs.iter().any(|tab| {
-                            tab.chat_session_id.as_deref() == Some(&id.id)
-                                && tab.agent_config.as_ref().is_some_and(|config| {
-                                    matches!(
-                                        config.backend(),
-                                        gitterm_core::chat::types::AgentBackend::Acp(_)
-                                    )
-                                })
-                        }))
-                    .then_some(crate::WorkspaceId(index as u64 + 1))
-                })
+            catalog.open().find_map(|(workspace_id, workspace)| {
+                (crate::workspace_config::workspace_remote_id(workspace).is_none()
+                    && !workspace.is_legacy_remote()
+                    && workspace.tabs.iter().any(|tab| {
+                        tab.chat_session_id.as_deref() == Some(&id.id)
+                            && tab.agent_config.as_ref().is_some_and(|config| {
+                                matches!(
+                                    config.backend(),
+                                    gitterm_core::chat::types::AgentBackend::Acp(_)
+                                )
+                            })
+                    }))
+                .then_some(workspace_id)
+            })
         });
         if let Some(workspace) = acp_workspace {
             return self.open_saved_live_chat(workspace, &id.id, indexed, window, cx);
@@ -2951,7 +3008,6 @@ impl crate::Shell {
                     )
                 })
         };
-        let all: Vec<_> = catalog.workspaces.iter().chain(&catalog.closed).collect();
         let canonical = |path: &std::path::Path| {
             gitterm_core::task_host::canonical_task_workspace_directory(
                 crate::task_panel::host(cx).and_then(|host| host.store().as_ref()),
@@ -2964,46 +3020,52 @@ impl crate::Shell {
             .as_deref()
             .map(canonical)
             .unwrap_or_else(|| cwd.clone());
-        let folder = || {
-            let matches = |w: &&gitterm_core::workspace_config::WorkspaceConfig| {
-                local(w)
-                    && w.chats.is_empty()
-                    && (cwd.starts_with(&w.dir) || root.starts_with(&w.dir))
-            };
-            all.iter()
-                .enumerate()
-                .filter(|(i, w)| *i < catalog.workspaces.len() && matches(w))
-                .max_by_key(|(_, w)| std::path::Path::new(&w.dir).components().count())
-                .or_else(|| {
-                    all.iter()
-                        .enumerate()
-                        .filter(|(i, w)| *i >= catalog.workspaces.len() && matches(w))
-                        .max_by_key(|(_, w)| std::path::Path::new(&w.dir).components().count())
+        let matches = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
+            local(w) && w.chats.is_empty() && (cwd.starts_with(&w.dir) || root.starts_with(&w.dir))
+        };
+        let owns = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
+            local(w)
+                && w.chats.iter().any(|owned| {
+                    owned == &id.id || Some(owned.as_str()) == entry.root_id.as_deref()
                 })
-                .map(|(i, _)| i)
         };
-        use gitterm_core::work::summary::{ResumeTarget, resume_target};
-        let index = match resume_target(
-            catalog
-                .workspaces
-                .iter()
-                .map(|w| if local(w) { w.chats.as_slice() } else { &[] }),
-            catalog
-                .closed
-                .iter()
-                .map(|w| if local(w) { w.chats.as_slice() } else { &[] }),
-            &id.id,
-            entry.root_id.as_deref(),
-            into.map(|id| id.0.saturating_sub(1) as usize),
-        ) {
-            ResumeTarget::OwnerOpen(i) | ResumeTarget::Into(i) => Some(i),
-            ResumeTarget::OwnerClosed(i) => Some(catalog.workspaces.len() + i),
-            ResumeTarget::ByFolder => folder(),
-        };
-        let saved = index.and_then(|i| all.get(i)).map(|w| (*w).clone());
-        let target = index
-            .filter(|i| *i < catalog.workspaces.len())
-            .map(|i| crate::WorkspaceId(i as u64 + 1));
+        let mut owners = catalog.all().filter(|(_, w)| owns(w));
+        let owner = owners.next();
+        anyhow::ensure!(owners.next().is_none(), "Workspace identity is ambiguous");
+        drop(owners);
+        let mut folder = None;
+        if owner.is_none() && into.is_none() {
+            let mut best = None;
+            let mut tied = false;
+            for (id, row) in catalog.all().filter(|(_, w)| matches(w)) {
+                let rank = (
+                    row.active,
+                    std::path::Path::new(&row.dir).components().count(),
+                );
+                if best.is_none_or(|previous| rank > previous) {
+                    best = Some(rank);
+                    folder = Some((id, row));
+                    tied = false;
+                } else if best == Some(rank) {
+                    tied = true;
+                }
+            }
+            anyhow::ensure!(!tied, "Workspace identity is ambiguous");
+        }
+        let into = into
+            .map(|id| {
+                catalog
+                    .get(id)
+                    .map(|row| (id, row))
+                    .ok_or_else(|| anyhow::anyhow!("Workspace is no longer in the saved catalog"))
+            })
+            .transpose()?;
+        let selected = owner.or(into).or(folder);
+        if let Some((id, _)) = selected {
+            anyhow::ensure!(!catalog.is_ambiguous(id), "Workspace identity is ambiguous");
+        }
+        let saved = selected.map(|(_, w)| w.clone());
+        let target = selected.filter(|(_, w)| w.active).map(|(id, _)| id);
         let needs_open = target.is_none_or(|target| {
             !self
                 .workspaces
@@ -3140,24 +3202,22 @@ impl crate::Shell {
                 .read(cx)
                 .iced_catalog()
                 .ok_or_else(|| anyhow::anyhow!("Workspace catalog unavailable"))?;
-            let owner = gitterm_core::work::summary::owning_workspace(
-                catalog
-                    .workspaces
-                    .iter()
-                    .chain(&catalog.closed)
-                    .map(|w| w.chats.as_slice()),
-                &id.id,
-                entry.root_id.as_deref(),
-            )
-            .ok_or_else(|| anyhow::anyhow!("No workspace owns chat {}", id.id))?;
-            let saved = catalog
-                .workspaces
-                .iter()
-                .chain(&catalog.closed)
-                .nth(owner)
-                .expect("owner index");
-            let workspace = crate::WorkspaceId(owner as u64 + 1);
-            if owner < catalog.workspaces.len()
+            let mut owners = catalog.all().filter(|(_, w)| {
+                !w.is_legacy_remote()
+                    && crate::workspace_config::workspace_remote_id(w).is_none()
+                    && w.chats.iter().any(|owned| {
+                        owned == &id.id || Some(owned.as_str()) == entry.root_id.as_deref()
+                    })
+            });
+            let (workspace, saved) = owners
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("No workspace owns chat {}", id.id))?;
+            anyhow::ensure!(
+                owners.next().is_none() && !catalog.is_ambiguous(workspace),
+                "Workspace identity is ambiguous"
+            );
+            drop(owners);
+            if saved.active
                 && self
                     .workspaces
                     .iter()
@@ -3251,7 +3311,7 @@ impl crate::Shell {
             })
             .chain(
                 catalog
-                    .workspaces
+                    .workspaces()
                     .iter()
                     .filter(|w| {
                         w.active && !w.is_legacy_remote() && w.location.as_ref().is_none_or(|l| {
@@ -3283,7 +3343,7 @@ impl crate::Shell {
                 let home = home.ok_or_else(|| "Cannot locate local transcript source".to_string())?;
                 let targets = gitterm_core::find::shared_local_index(&home).refresh()?.entries.as_ref().clone().into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
                 let task_store = tasks.load().map_err(|error| error.to_string())?;
-                let links = crate::data::iced_chat_links(&catalog.workspaces, &task_store);
+                let links = crate::data::iced_chat_links(catalog.workspaces(), &task_store);
                 let repos: Vec<_> = catalog.repos.iter().filter(|r| r.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|r| std::path::PathBuf::from(&r.dir)).collect();
                 Ok::<_, String>(facts::backfill_claude(targets, &facts::facts_dir(&config), &hosted, &links, facts::BACKFILL_BATCH, facts::FactPaths { home: Some(&home), repos: &repos }))
             }).await;
@@ -3421,7 +3481,10 @@ mod tests {
             }
         });
         shell.read_with(cx, |shell, cx| {
-            assert_eq!(shell.active_workspace(cx), Some(crate::WorkspaceId(2)));
+            assert_eq!(
+                shell.active_workspace(cx),
+                Some(crate::WorkspaceId::fixture(2))
+            );
             let state = shell.active(cx);
             let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].read(cx);
             let crate::pane::PaneContent::PreviewChat(view) = &pane.content else {

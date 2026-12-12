@@ -301,7 +301,7 @@ fn workspace_bar_live_remote_session_opens_and_refreshes_with_iced_ssh_argv(
         ]
     );
     shell.read_with(cx, |shell, cx| {
-        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(3)));
+        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(3)));
         assert!(shell.bar_input(cx).remote_workspaces.is_empty());
         assert_eq!(shell.owner.read(cx).iced_catalog().unwrap().repos.len(), 2);
         assert_eq!(shell.remote.sessions.sessions[0].name, "box-app");
@@ -323,7 +323,7 @@ fn workspace_bar_live_remote_reopens_saved_settings_like_iced(cx: &mut TestAppCo
     let saved = &file.workspaces[2];
     assert!(saved.active && saved.parked.is_none() && saved.done_at.is_none());
     shell.read_with(cx, |shell, cx| {
-        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(3)))
+        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(3)))
     });
     assert_eq!(saved.name, "Saved remote");
     assert_eq!(saved.color, WorkspaceColor::Pink);

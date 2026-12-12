@@ -95,11 +95,22 @@ struct PendingRefresh {
 #[derive(Clone)]
 pub(crate) struct IcedWorkSource {
     pub config: PathBuf,
-    pub workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
-    pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
+    pub workspaces: std::sync::Arc<[gitterm_core::workspace_config::WorkspaceConfig]>,
+    pub repos: std::sync::Arc<[gitterm_core::workspace_config::RepoConfig]>,
     pub owner: gpui::WeakEntity<crate::WorkspaceOwner>,
 }
 impl gpui::Global for IcedWorkSource {}
+impl IcedWorkSource {
+    fn saved<'a>(
+        &self,
+        token: u64,
+        cx: &'a gpui::App,
+    ) -> Option<&'a gitterm_core::workspace_config::WorkspaceConfig> {
+        let owner = self.owner.upgrade()?;
+        let owner = owner.read(cx);
+        owner.iced_workspace(owner.resolve_workspace_token(token)?)
+    }
+}
 
 /// Workspace/repository facts unavailable from the read-only Work reducer.
 /// Paths are the same canonical repo paths supplied to the core summary.
@@ -396,6 +407,11 @@ fn default_login_reader() -> LoginReader {
 }
 
 impl WorkSidebar {
+    #[cfg(test)]
+    pub(crate) fn workspace_label_and_locality(&self) -> (&str, bool) {
+        (&self.workspace.name, self.workspace.local)
+    }
+
     /// Iced `overview_review_target`: prefer the Work row's owner and chosen base.
     pub(crate) fn review_target(
         &self,
@@ -508,6 +524,11 @@ impl WorkSidebar {
 
     pub fn has_loaded(&self) -> bool {
         self.loaded_at.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initial_load_complete(&self) -> bool {
+        self.has_loaded() && !self.loading
     }
 
     /// Iced's chat index as last read for this workspace (empty until loaded).
@@ -666,9 +687,10 @@ impl WorkSidebar {
             .and_then(|source| source.owner.upgrade())
             .is_some_and(|owner| {
                 owner.read(cx).iced_catalog().is_some_and(|catalog| {
-                    catalog
-                        .claims
-                        .contains(&(self.workspace.id.saturating_sub(1) as usize))
+                    owner
+                        .read(cx)
+                        .resolve_workspace_token(self.workspace.id)
+                        .is_some_and(|id| catalog.claims.contains(&id))
                 })
             });
         self.notes_note = cx
@@ -686,13 +708,7 @@ impl WorkSidebar {
         let Some(source) = self.source.clone() else {
             return;
         };
-        let Some(saved) = self
-            .workspace
-            .id
-            .checked_sub(1)
-            .and_then(|id| source.workspaces.get(id as usize))
-            .cloned()
-        else {
+        let Some(saved) = source.saved(self.workspace.id, cx).cloned() else {
             let message = format!(
                 "Load Iced Work {}: workspace {} is missing from the imported catalog",
                 source.config.display(),
@@ -762,7 +778,12 @@ impl WorkSidebar {
             source
                 .owner
                 .upgrade()
-                .map(|owner| owner.read(cx).remote_source(crate::WorkspaceId(id), cx))
+                .map(|owner| {
+                    owner.read(cx).resolve_workspace_token(id).map_or(
+                        Err("Workspace is no longer in the saved catalog".into()),
+                        |id| owner.read(cx).remote_source(id, cx),
+                    )
+                })
                 .transpose()
         } else {
             Ok(None)
@@ -836,7 +857,7 @@ impl WorkSidebar {
                         })
                         .await;
                     match saved {
-                        Ok(file) => {
+                        Ok((order, file)) => {
                             if let Ok(data) = &mut result
                                 && let Ok(index) = join_target.index(&file)
                             {
@@ -864,7 +885,7 @@ impl WorkSidebar {
                                 }
                             }
                             let _ = owner.update(cx, |owner, cx| {
-                                owner.apply_desktop_document(&root, file, cx)
+                                owner.apply_desktop_ack(&root, (order, file), cx)
                             });
                         }
                         Err(error) => {
@@ -2099,11 +2120,10 @@ impl WorkSidebar {
             if let Some(desktop) = cx
                 .try_global::<crate::workspace_config::LiveWorkspaces>()
                 .cloned()
-                && let Some(saved) = self.source.as_ref().and_then(|source| {
-                    source
-                        .workspaces
-                        .get(self.workspace.id.saturating_sub(1) as usize)
-                })
+                && let Some(saved) = self
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.saved(self.workspace.id, cx))
             {
                 let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
                 let save_target = target.clone();
@@ -2122,17 +2142,17 @@ impl WorkSidebar {
                 cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { receipt.wait() })
+                        .spawn(async move { receipt.wait_ordered() })
                         .await;
                     _ = view.update(cx, |view, cx| match result {
-                        Ok(file) => {
+                        Ok((order, file)) => {
                             if let Ok(index) = target.index(&file) {
                                 view.collapsed_issue_groups =
                                     file.workspaces[index].collapsed_issue_groups.clone();
                             }
                             if let Some(owner) = &owner {
                                 _ = owner.update(cx, |owner, cx| {
-                                    owner.apply_desktop_document(&root, file, cx)
+                                    owner.apply_desktop_ack(&root, (order, file), cx)
                                 });
                             }
                             if let Some(source) = cx.try_global::<IcedWorkSource>() {
@@ -2347,11 +2367,7 @@ impl WorkSidebar {
             let groups = self
                 .source
                 .as_ref()
-                .and_then(|source| {
-                    source
-                        .workspaces
-                        .get(self.workspace.id.saturating_sub(1) as usize)
-                })
+                .and_then(|source| source.saved(self.workspace.id, cx))
                 .and_then(|saved| {
                     snapshot
                         .groups
@@ -3242,16 +3258,26 @@ impl crate::Shell {
             WorkSidebarOutcome::RemoveRepo { workspace, .. }
             | WorkSidebarOutcome::UndoAutoRepo { workspace, .. }
             | WorkSidebarOutcome::Rename { workspace, .. }
-            | WorkSidebarOutcome::DismissAutoRepos { workspace } => crate::WorkspaceId(*workspace),
+            | WorkSidebarOutcome::DismissAutoRepos { workspace } => {
+                let Some(id) = self.owner.read(cx).resolve_workspace_token(*workspace) else {
+                    self.repo_error("Workspace is no longer in the saved catalog".into(), cx);
+                    return;
+                };
+                id
+            }
             _ => match self.active_workspace(cx) {
                 Some(id) => id,
                 None => return,
             },
         };
-        let Some(saved) = self.owner.read(cx).iced_workspace(workspace).cloned() else {
-            return;
+        let saved = match self.owner.read(cx).saved_workspace_for_edit(workspace) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.repo_error(error, cx);
+                return;
+            }
         };
-        let target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
+        let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
         let edit = match outcome {
             WorkSidebarOutcome::AddRepo => {
                 self.pick_repo(workspace, target, window, cx);
@@ -3275,11 +3301,12 @@ impl crate::Shell {
             }
             _ => return,
         };
-        self.save_repo_edit(target, edit, cx);
+        self.save_repo_edit(workspace, target, edit, cx);
     }
 
     fn save_repo_edit(
         &mut self,
+        workspace: crate::WorkspaceId,
         target: gitterm_core::workspace_config::WorkspaceTarget,
         edit: gitterm_core::workspace_config::RepoEdit,
         cx: &mut Context<Self>,
@@ -3293,6 +3320,18 @@ impl crate::Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
+        let renamed = matches!(&edit, gitterm_core::workspace_config::RepoEdit::Rename(_));
+        match self.owner.read(cx).saved_workspace_for_edit(workspace) {
+            Ok(saved) if target.matches(saved) => {}
+            Ok(_) => {
+                self.repo_error("Workspace changed while this action was open".into(), cx);
+                return;
+            }
+            Err(error) => {
+                self.repo_error(error, cx);
+                return;
+            }
+        }
         let alias = if let gitterm_core::workspace_config::RepoEdit::Rename(draft) = &edit {
             match self.owner.read(cx).prepare_rename_alias(&target, draft) {
                 Ok(alias) => alias,
@@ -3304,9 +3343,10 @@ impl crate::Shell {
         } else {
             None
         };
-        self.owner.update(cx, |owner, cx| {
+        let pending = self.owner.update(cx, |owner, cx| {
             owner.workspace_save_pending = true;
             cx.notify();
+            renamed.then(|| owner.register_workspace_rename(workspace))
         });
         let root = store.0.root().to_path_buf();
         let work = cx.background_executor().spawn(async move {
@@ -3320,22 +3360,47 @@ impl crate::Shell {
             };
             let result = store
                 .0
-                .try_edit_workspaces(move |file| file.edit_repo(&target, edit))
-                .wait();
+                .transact_workspaces_with_order(
+                    move |file| {
+                        let index = target.index(file)?;
+                        file.edit_repo(&target, edit)?;
+                        Ok(index)
+                    },
+                    move |file, index, order| {
+                        if let Some(pending) = pending {
+                            let _ = pending.set((order, file.workspaces[index].clone()));
+                        }
+                        file.clone()
+                    },
+                )
+                .wait_ordered();
             (result, aliases)
         });
         cx.spawn(async move |shell, cx| {
             let (result, aliases) = work.await;
             _ = shell.update(cx, |shell, cx| {
-                shell.owner.update(cx, |owner, cx| {
-                    owner.workspace_save_pending = false;
+                let saved = shell.owner.update(cx, |owner, cx| {
                     if let Some(aliases) = aliases {
                         owner.install_aliases(aliases);
                     }
-                    cx.notify();
+                    let order = match result {
+                        Ok(ack) => {
+                            let order = ack.0;
+                            owner.apply_desktop_ack(&root, ack, cx);
+                            Ok(order)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if renamed {
+                        owner.finish_workspace_rename(order.as_ref().ok().copied(), cx);
+                    } else {
+                        owner.workspace_save_pending = false;
+                        cx.notify();
+                    }
+                    order
                 });
-                match result {
-                    Ok(file) => shell.repo_document_saved(&root, file, cx),
+                match saved {
+                    Ok(_) => shell.work_catalog_saved(cx),
                     Err(error) => shell.repo_error(error, cx),
                 }
             });
@@ -3346,33 +3411,33 @@ impl crate::Shell {
     pub(crate) fn repo_document_saved(
         &mut self,
         root: &std::path::Path,
-        file: gitterm_core::workspace_config::WorkspacesFile,
+        acknowledgement: crate::workspace_config::WorkspaceAcknowledgement,
         cx: &mut Context<Self>,
     ) {
-        self.owner
-            .update(cx, |owner, cx| owner.apply_desktop_document(root, file, cx));
+        self.owner.update(cx, |owner, cx| {
+            owner.apply_desktop_ack(root, acknowledgement, cx)
+        });
         self.work_catalog_saved(cx);
     }
 
     pub(super) fn work_catalog_saved(&mut self, cx: &mut Context<Self>) {
         let source = cx.global::<IcedWorkSource>().clone();
         for state in &mut self.workspaces {
-            if let Some(saved) = source
-                .workspaces
-                .get(state.workspace.id.0.saturating_sub(1) as usize)
-            {
+            if let Some(saved) = self.owner.read(cx).iced_workspace(state.workspace.id) {
                 state.workspace.name = saved.name.clone();
             }
         }
         if let Some(sheet) = &self.settings_sheet {
             let id = sheet.read(cx).workspace_id;
-            if let Some(saved) =
-                id.and_then(|id| source.workspaces.get(id.0.saturating_sub(1) as usize))
+            if let Some(name) = id
+                .and_then(|id| self.owner.read(cx).iced_workspace(id))
+                .map(|saved| saved.name.clone())
             {
-                sheet.update(cx, |sheet, cx| sheet.saved_name(saved.name.clone(), cx));
+                sheet.update(cx, |sheet, cx| sheet.saved_name(name, cx));
             }
         }
-        for sidebar in self.work_sidebars.values() {
+        let active = self.active_workspace(cx);
+        for (&id, sidebar) in &self.work_sidebars {
             sidebar.update(cx, |sidebar, cx| {
                 sidebar.catalog_generation += 1;
                 sidebar.source = Some(source.clone());
@@ -3381,10 +3446,7 @@ impl crate::Shell {
                 // The completed full read replaces these retained rows.
                 sidebar.loaded_at = None;
                 sidebar.loading = false;
-                if let Some(saved) = source
-                    .workspaces
-                    .get(sidebar.workspace.id.saturating_sub(1) as usize)
-                {
+                if let Some(saved) = source.saved(sidebar.workspace.id, cx) {
                     sidebar.workspace.name = saved.name.clone();
                     sidebar.workspace.owned_chats = saved.chats.clone();
                     sidebar.workspace.open_chats = saved
@@ -3395,7 +3457,9 @@ impl crate::Shell {
                     sidebar.workspace.removed =
                         saved.repos_removed.iter().map(PathBuf::from).collect();
                 }
-                cx.notify();
+                if active == Some(id) {
+                    cx.notify();
+                }
             });
         }
         cx.notify();
@@ -3423,7 +3487,7 @@ impl crate::Shell {
         let owner = self.owner.read(cx);
         let saved = owner
             .iced_catalog()
-            .map(|c| c.workspaces.as_slice())
+            .map(|c| c.workspaces())
             .unwrap_or_default();
         let find = self.find_state.borrow();
         let recents = std::iter::once(None).chain(remotes.iter().map(|r| Some(r.id.clone())))
@@ -3440,7 +3504,7 @@ impl crate::Shell {
         drop(find);
         let picker = cx.new(|cx| {
             FolderPicker::new(
-                FolderPickerPurpose::AddRepo(workspace.0),
+                FolderPickerPurpose::AddRepo(workspace.token()),
                 None,
                 PickerFacts {
                     remotes,
@@ -3469,7 +3533,7 @@ impl crate::Shell {
                             .last_dirs
                             .borrow_mut()
                             .insert(None, dir.clone());
-                        shell.add_picked_repo(target.clone(), dir.into(), cx);
+                        shell.add_picked_repo(workspace, target.clone(), dir.into(), cx);
                     }
                     FolderPickerOutcome::Confirm {
                         remote_id: Some(id),
@@ -3495,7 +3559,7 @@ impl crate::Shell {
                             _ = shell.update(cx, |shell, cx| match picked {
                                 Ok(Ok(Some(paths))) => {
                                     if let Some(path) = paths.first() {
-                                        shell.add_picked_repo(target, path.clone(), cx);
+                                        shell.add_picked_repo(workspace, target, path.clone(), cx);
                                     }
                                 }
                                 Ok(Ok(None)) => {}
@@ -3527,6 +3591,7 @@ impl crate::Shell {
 
     fn add_picked_repo(
         &mut self,
+        workspace: crate::WorkspaceId,
         target: gitterm_core::workspace_config::WorkspaceTarget,
         path: PathBuf,
         cx: &mut Context<Self>,
@@ -3543,7 +3608,7 @@ impl crate::Shell {
         cx.spawn(async move |shell, cx| {
             let result = work.await;
             _ = shell.update(cx, |shell, cx| match result {
-                Ok(edit) => shell.save_repo_edit(target, edit, cx),
+                Ok(edit) => shell.save_repo_edit(workspace, target, edit, cx),
                 Err(error) => shell.repo_error(error, cx),
             });
         })
@@ -3585,9 +3650,9 @@ impl crate::Shell {
             return;
         };
         if self.owner.read(cx).iced_catalog().is_some_and(|c| {
-            c.workspaces
+            c.workspaces()
                 .iter()
-                .chain(&c.closed)
+                .chain(c.closed())
                 .any(|w| w.chats.contains(&entry.id))
         }) {
             self.go_to_chat_owner(&chats::ChatRef::local(chat), window, cx);
@@ -3661,7 +3726,7 @@ impl crate::Shell {
                 .iced_workspace(workspace.workspace.id)
                 .cloned()
             {
-                let imported = self.owner.read(cx).iced_sessions(&saved);
+                let imported = self.owner.read(cx).iced_sessions(workspace.workspace.id);
                 for (tab, session) in saved.tabs.iter().zip(imported) {
                     if let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id)) {
                         pane.update(cx, |pane, _| {
@@ -3700,15 +3765,15 @@ impl crate::Shell {
         }
         self.owner
             .update(cx, |o, _| o.workspace_save_pending = true);
+        let root = store.0.root().to_path_buf();
         let save = cx.background_executor().spawn(async move {
             store
                 .0
-                .transact_workspaces(move |file| {
-                    let target = file.chat_workspace(edit)?;
-                    let index = target.index(file)?;
-                    Ok((file.clone(), file.workspaces[index].clone()))
-                })
-                .wait()
+                .transact_workspaces_with(
+                    move |file| file.chat_workspace(edit)?.index(file),
+                    |file, index| (file.clone(), file.workspaces[index].clone()),
+                )
+                .wait_ordered()
         });
         cx.spawn_in(window, async move |shell, cx| {
             let result = save.await;
@@ -3716,36 +3781,19 @@ impl crate::Shell {
                 shell
                     .owner
                     .update(cx, |o, _| o.workspace_save_pending = false);
-                let (file, target) = match result {
+                let (order, (file, target)) = match result {
                     Ok(saved) => saved,
                     Err(error) => {
                         shell.repo_error(error, cx);
                         return;
                     }
                 };
-                let mut destination = None;
-                for workspace in file.workspaces.iter().filter(|w| w.active) {
-                    let selected = workspace.dir == target.dir && workspace.name == target.name;
-                    let id = shell.owner.update(cx, |owner, cx| {
-                        owner.publish_workspace(
-                            crate::workspace_config::LiveWorkspaceSaved {
-                                workspace: workspace.clone(),
-                                repos: file.repos.clone(),
-                                closed: file
-                                    .workspaces
-                                    .iter()
-                                    .filter(|w| !w.active)
-                                    .cloned()
-                                    .collect(),
-                            },
-                            made && selected,
-                            cx,
-                        )
-                    });
-                    if selected {
-                        destination = id;
+                let destination = shell.owner.update(cx, |owner, cx| {
+                    if !owner.apply_desktop_ack(&root, (order, file), cx) {
+                        return None;
                     }
-                }
+                    owner.claim_chat_workspace(&target, made, cx)
+                });
                 let Some(destination) = destination else {
                     return;
                 };
@@ -3871,6 +3919,11 @@ impl crate::Shell {
                 });
             }
         });
+        let saved_index = conversation.as_deref().and_then(|conversation| {
+            self.owner.update(cx, |owner, _| {
+                owner.transfer_saved_tab(from, to, session, conversation)
+            })
+        });
         let target = self
             .workspaces
             .iter_mut()
@@ -3895,6 +3948,11 @@ impl crate::Shell {
         .then(|| pane.read(cx).imported_tab.clone())
         .flatten()
         .filter(|tab| tab.tab_kind.as_deref() == Some("agent"));
+        if let Some(index) = saved_index {
+            let hint =
+                crate::layout::imported_tab_layout_id(&target.workspace.layout_key, next, index);
+            target.store.bind_session(hint, session);
+        }
         target.sessions.push(session_info);
         target.active_session = Some(session);
         target.panes.insert(id, pane);
@@ -3907,7 +3965,7 @@ impl crate::Shell {
             let replacement = self.owner.read(cx).iced_workspace(from).and_then(|saved| {
                 self.owner
                     .read(cx)
-                    .iced_sessions(saved)
+                    .iced_sessions(from)
                     .first()
                     .cloned()
                     .zip(saved.tabs.first().cloned())
@@ -3925,6 +3983,7 @@ impl crate::Shell {
                         window,
                         cx,
                     )
+                    .with_runtime_session(info.id)
                 });
                 pane.update(cx, |pane, _| pane.imported_tab = Some(tab));
                 self.registry
