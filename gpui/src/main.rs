@@ -4,6 +4,8 @@ extern crate gpui_kit as gpui;
 #[cfg(target_os = "macos")]
 mod macos;
 
+mod stderr_log;
+
 #[cfg(target_os = "macos")]
 use gitterm_gpui_shell::launch;
 
@@ -112,6 +114,7 @@ mod text_smoothing {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    stderr_log::initialize();
     text_smoothing::initialize();
     if let Err(error) = run() {
         eprintln!("{error}");

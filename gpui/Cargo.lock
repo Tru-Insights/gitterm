@@ -2620,6 +2620,7 @@ dependencies = [
 name = "gitterm-gpui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gitterm-core",
  "gitterm-gpui-chat",
  "gitterm-gpui-review",
@@ -2628,6 +2629,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit",
  "gpui-pre",
+ "libc",
 ]
 
 [[package]]
