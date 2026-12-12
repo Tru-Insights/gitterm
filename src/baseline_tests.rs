@@ -720,6 +720,50 @@ fn add_task(app: &mut App, fixture: &Path, root: &Path) {
     app.task_host.replace_store(Some(store));
     app.selected_task_id = Some("fixture-task".into());
 }
+#[test]
+fn iced_task_launch_refuses_antigravity_and_ordinary_tabs_keep_plain_agy() {
+    if isolated("iced_task_launch_refuses_antigravity_and_ordinary_tabs_keep_plain_agy") {
+        return;
+    }
+    let _trace = Trace::start();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let mut app = app_with_tabs(root);
+    add_task(&mut app, root, root);
+    Trace::take();
+    let index = app
+        .agent_presets
+        .iter()
+        .position(|preset| preset.command == "agy")
+        .unwrap();
+    let failure = app.try_launch_task_child(
+        "fixture-task",
+        Some(index),
+        false,
+        TaskLaunchOrigin::User,
+        false,
+    );
+    let notice = "Antigravity workers can't reach GitTerm's task tools yet";
+    assert!(matches!(failure, Err(error) if error == notice));
+    assert!(Trace::take().is_empty());
+
+    let restored =
+        app.create_tab_with_session_uid(root.into(), Some("agy".into()), None, None, true);
+    assert!(restored.terminal().is_none());
+    assert_eq!(app.task_ui_error.as_deref(), Some(notice));
+    assert!(Trace::take().is_empty());
+
+    let ordinary = app.create_tab_for_workspace(root.into(), Some("agy".into()), None);
+    assert_eq!(
+        Trace::take(),
+        [format!("session-launch:{}:agy", ordinary.session_uid)]
+    );
+    assert_eq!(
+        terminal_command_with_guidelines("agy", root, false, None, true),
+        "agy"
+    );
+}
+
 fn follow(tab: &mut TabState, root: &Path) {
     tab.worktree_follow.apply(
         worktree_follow::FollowDecision::Follow(worktree_follow::ActiveWorktree {

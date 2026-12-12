@@ -210,7 +210,6 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     .agent_presets
                     .get(index)
                     .ok_or("The selected agent preset is unavailable")?;
-                crate::workers::require_task_tools(&preset.command)?;
                 (
                     Some(preset.command.clone()),
                     preset.name.clone(),

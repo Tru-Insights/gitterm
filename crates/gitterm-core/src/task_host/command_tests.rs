@@ -281,87 +281,99 @@ fn ordinary_antigravity_preset_command_stays_plain_with_task_mcp() {
 
 #[cfg(unix)]
 #[test]
-fn worker_command_pins_sibling_through_zsh_startup() {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+fn worker_command_pins_sibling_through_zsh_and_bash_startup() {
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
     const CHILD: &str = "GITTERM_PINNED_AGENT_TEST";
     if std::env::var_os(CHILD).is_none() {
-        if !Path::new("/bin/zsh").is_file() {
-            return;
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            if !Path::new(shell).is_file() {
+                continue;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "task_host::command::tests::worker_command_pins_sibling_through_zsh_and_bash_startup",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", temp.path())
+                .env("SHELL", shell)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
-        let temp = tempfile::tempdir().unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "task_host::command::tests::worker_command_pins_sibling_through_zsh_startup",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("HOME", temp.path())
-            .env("SHELL", "/bin/zsh")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
         return;
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let bundle = home.join("GitTerm's binaries");
-    let decoy = home.join("local-bin");
-    for dir in [&bundle, &decoy] {
-        std::fs::create_dir(dir).unwrap();
-    }
-    let exe = bundle.join("gitterm-v6");
-    let sibling = bundle.join("gitterm-v6-agent");
-    let decoy_agent = decoy.join("gitterm-v6-agent");
-    std::fs::write(&decoy_agent, "#!/bin/sh\nprintf 'decoy called\\n'\n").unwrap();
-    std::fs::set_permissions(&decoy_agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(home.join(".zprofile"), "export TRU273_PROFILE=loaded\n").unwrap();
-    std::fs::write(
-        home.join(".zshrc"),
-        r#"export PATH="$HOME/local-bin:$PATH"
-"#,
-    )
-    .unwrap();
 
-    let worker = || worker_startup_command_at("agy", || Ok(exe.clone()));
-    assert!(worker().unwrap_err().contains(&*sibling.to_string_lossy()));
-    std::fs::write(
-        &sibling,
-        r#"#!/bin/sh
-printf 'sibling called: %s %s\n' "$TRU273_PROFILE" "$1"
-command -v gitterm-v6-agent
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let terminal = terminal_command(
-        &home,
-        Some(&worker().unwrap()),
-        &[],
-        &home.join("config"),
-        |cmd, _| cmd.into(),
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let decoy = home.join("local-bin");
+    std::fs::create_dir(&decoy).unwrap();
+    let decoy_agent = decoy.join("gitterm-v6-agent");
+    let write_executable = |path: &Path, script: &str| {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write_executable(&decoy_agent, "#!/bin/sh\nprintf 'PATH decoy called\\n'\n");
+    let profile = "export TRU273_PROFILE=loaded\nexport PATH=\"$HOME/local-bin:$PATH\"\n";
+    std::fs::write(home.join(".zprofile"), profile).unwrap();
+    std::fs::write(home.join(".bash_profile"), profile).unwrap();
+    let brace_decoy = home.join("a");
+    std::fs::create_dir(&brace_decoy).unwrap();
+    write_executable(
+        &brace_decoy.join("gitterm-v6-agent"),
+        "#!/bin/sh\nprintf 'brace decoy called\\n'\n",
     );
-    let output = Command::new(terminal.program)
-        .args(terminal.args)
-        .args(["-i", "-c", ":"])
-        .env_clear()
-        .envs(terminal.env)
-        .current_dir(terminal.cwd)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout.contains("sibling called: loaded acp-worker"),
-        "{stdout:?}"
-    );
-    assert!(stdout.contains(decoy_agent.to_str().unwrap()), "{stdout:?}");
-    assert!(!stdout.contains("decoy called"), "{stdout:?}");
+
+    // Spaces already trigger shell_words quoting. Also exercise a brace
+    // path with no spaces, which would expand if that quoting were restored.
+    for name in ["{a,b}", "GitTerm's {a,b} binaries"] {
+        let bundle = home.join(name);
+        std::fs::create_dir(&bundle).unwrap();
+        let exe = bundle.join("gitterm-v6");
+        let sibling = bundle.join("gitterm-v6-agent");
+        let worker = || worker_startup_command_at("agy", || Ok(exe.clone()));
+        assert!(worker().unwrap_err().contains(&*sibling.to_string_lossy()));
+        write_executable(
+            &sibling,
+            "#!/bin/sh\nprintf 'sibling called: %s %s\\n' \"$TRU273_PROFILE\" \"$1\"\ncommand -v gitterm-v6-agent\n",
+        );
+        let terminal = terminal_command(
+            &home,
+            Some(&worker().unwrap()),
+            &[],
+            &home.join("config"),
+            |cmd, _| cmd.into(),
+        );
+        let mut child = Command::new(&terminal.program)
+            .args(terminal.args)
+            .arg("-i")
+            .env_clear()
+            .envs(terminal.env)
+            .current_dir(terminal.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("sibling called: loaded acp-worker"),
+            "{} {name}: {stdout:?} {}",
+            terminal.program,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(stdout.contains(decoy_agent.to_str().unwrap()), "{stdout:?}");
+        assert!(!stdout.contains("decoy called"), "{stdout:?}");
+    }
 }

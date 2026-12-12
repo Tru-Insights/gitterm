@@ -600,7 +600,6 @@ impl TaskHostOwner {
                     .agent_presets
                     .get(index)
                     .ok_or("The selected agent preset is unavailable")?;
-                gitterm_core::workers::require_task_tools(&preset.command)?;
                 (
                     Some(preset.command.clone()),
                     preset.name.clone(),

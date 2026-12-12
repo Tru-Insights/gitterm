@@ -1256,67 +1256,6 @@ pub fn configure_task_command(command: &str, endpoint: &str) -> String {
     }
 }
 
-/// Replace the generated shell brief substitution with a file argument. All
-/// credentials stay in the environment and ACP session/new, never argv.
-pub(crate) fn antigravity_worker_args(command: &str) -> Result<Vec<String>, String> {
-    let unsupported =
-        |detail: &str| format!("Unsupported Antigravity worker command form: {detail}");
-    let words = shell_words::split(command).map_err(|e| unsupported(&e.to_string()))?;
-    let Some(exe) = words
-        .first()
-        .filter(|exe| crate::workers::executable_basename(exe).eq_ignore_ascii_case("agy"))
-    else {
-        return Err(unsupported("expected an agy executable"));
-    };
-    let mut model = None;
-    let mut effort = None;
-    let mut dirs = Vec::new();
-    let mut brief = None;
-    let mut rest = words[1..].iter().map(String::as_str);
-    while let Some(word) = rest.next() {
-        let (flag, inline) = match word.split_once('=') {
-            Some((flag @ ("--model" | "--effort"), value)) => (flag, Some(value)),
-            _ => (word, None),
-        };
-        let mut value = || {
-            inline
-                .or_else(|| rest.next())
-                .filter(|s| !s.is_empty() && !s.starts_with("--"))
-                .ok_or_else(|| unsupported(&format!("{flag} requires a value")))
-        };
-        match flag {
-            "--model" => model = Some(value()?),
-            "--effort" => effort = Some(value()?),
-            "--add-dir" => dirs.push(value()?),
-            "--prompt-interactive" => {
-                brief = value()?
-                    .strip_prefix("$(cat '")
-                    .and_then(|s| s.strip_suffix("')"));
-                if brief.is_none() || rest.next().is_some() {
-                    return Err(unsupported(
-                        "expected the generated brief after --prompt-interactive",
-                    ));
-                }
-            }
-            _ => return Err(unsupported(&format!("unexpected argument {word:?}"))),
-        }
-    }
-    let mut args = vec!["acp-worker".into(), "--agy".into(), exe.clone()];
-    for (flag, value) in [("--model", model), ("--effort", effort)] {
-        if let Some(value) = value {
-            args.extend([flag.into(), value.into()]);
-        }
-    }
-    for dir in dirs {
-        args.extend(["--add-dir".into(), dir.into()]);
-    }
-    if let Some(brief) = brief {
-        args.extend(["--brief-file".into(), brief.into()]);
-    }
-    args.push("--auto-approve".into());
-    Ok(args)
-}
-
 pub fn configure_codex_command(command: &str, endpoint: &str) -> String {
     let (executable, executable_name, rest) = split_executable(command);
     if executable_name != "codex" || command.contains("mcp_servers.gitterm_tasks.url=") {
@@ -2843,40 +2782,5 @@ mod owner_descriptor_tests {
             descriptor.acp_mcp_server(Some("pane")).url,
             "http://127.0.0.1:1234/mcp?caller=pane"
         );
-    }
-}
-
-#[cfg(test)]
-mod antigravity_worker_tests {
-    use super::*;
-
-    #[test]
-    fn task_mcp_antigravity_worker_args_preserve_quoted_paths_and_options() {
-        for (exe, expected) in [
-            ("agy", "agy"),
-            ("'/opt/Antigravity CLI/agy'", "/opt/Antigravity CLI/agy"),
-            ("\"/opt/Antigravity CLI/agy\"", "/opt/Antigravity CLI/agy"),
-        ] {
-            let command = format!("{exe} --model gemini-4-neon-high --effort high --add-dir '/extra one' --add-dir '/extra two' --prompt-interactive \"$(cat '/brief dir/worker.md')\"");
-            assert_eq!(
-                antigravity_worker_args(&command).unwrap(),
-                [
-                    "acp-worker",
-                    "--agy",
-                    expected,
-                    "--model",
-                    "gemini-4-neon-high",
-                    "--effort",
-                    "high",
-                    "--add-dir",
-                    "/extra one",
-                    "--add-dir",
-                    "/extra two",
-                    "--brief-file",
-                    "/brief dir/worker.md",
-                    "--auto-approve"
-                ]
-            );
-        }
     }
 }

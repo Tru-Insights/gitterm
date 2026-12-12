@@ -438,6 +438,10 @@ impl Session {
         self.stdin = None;
     }
 
+    fn rpc_error_text(&self, error: &Value) -> String {
+        rpc_error_text(error, |text| self.secrets.redact(text))
+    }
+
     async fn on_response(&mut self, id: u64, msg: &Value) -> Result<(), String> {
         let Some(call) = self.calls.remove(&id) else {
             self.secrets
@@ -452,7 +456,7 @@ impl Session {
                     self.fail(format!(
                         "{} refused the ACP handshake: {}",
                         self.config.agent.label(),
-                        rpc_error_text(error)
+                        self.rpc_error_text(error)
                     ));
                     return Ok(());
                 }
@@ -480,7 +484,7 @@ impl Session {
             }
             Call::NewSession => {
                 if let Some(error) = error {
-                    let text = rpc_error_text(error);
+                    let text = self.rpc_error_text(error);
                     let msg = if error["code"].as_i64() == Some(ERR_AUTH_REQUIRED) {
                         format!(
                             "{} could not start a session: {text}{}",
@@ -513,7 +517,7 @@ impl Session {
                     self.error(format!(
                         "Could not resume {} session {resume}: {}. Starting a new session.",
                         self.config.agent.label(),
-                        rpc_error_text(error)
+                        self.rpc_error_text(error)
                     ));
                     self.history = HistoryBuilder::default();
                     return self.create_session().await;
@@ -530,7 +534,7 @@ impl Session {
                     "Could not change the {} to {}: {}",
                     setting.label(),
                     value.as_deref().unwrap_or("default"),
-                    rpc_error_text(error.unwrap_or(&Value::Null))
+                    self.rpc_error_text(error.unwrap_or(&Value::Null))
                 ));
                 if during_setup {
                     return self.next_setup().await;
@@ -583,17 +587,18 @@ impl Session {
                 if let Some(error) = error.filter(|_| self.interrupted) {
                     self.secrets.log(&format!(
                         "prompt failed after cancel: {}",
-                        rpc_error_text(error)
+                        self.rpc_error_text(error)
                     ));
                 }
-                let (status, usage) = prompt_reply(msg, self.interrupted);
+                let (status, usage) =
+                    prompt_reply(msg, self.interrupted, |error| self.rpc_error_text(error));
                 self.end_turn(status, usage).await;
                 self.pump_queue().await
             }
         }
     }
 
-    async fn on_agent_request(&mut self, msg: &Value) -> Result<(), String> {
+    async fn on_agent_request(&mut self, msg: &Value, params: &Value) -> Result<(), String> {
         let method = msg["method"].as_str().unwrap_or("");
         let id = msg["id"].clone();
         if method != "session/request_permission" {
@@ -608,7 +613,6 @@ impl Session {
                 ))
                 .await;
         }
-        let params = &msg["params"];
         let (items, tool_use_id, kind) = self.mapper.permission(params);
         for item in items {
             self.emit(item);
@@ -628,7 +632,10 @@ impl Session {
             request_id.clone(),
             PendingPermission {
                 rpc_id: id,
-                options: params["options"].as_array().cloned().unwrap_or_default(),
+                options: msg["params"]["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
             },
         );
         self.emit(HarnessEvent::RuntimeRequest {
@@ -689,8 +696,9 @@ impl Session {
     }
 
     async fn on_line(&mut self, line: &str) -> Result<(), String> {
+        let redacted = self.secrets.redact(line);
         if let Some(wire) = self.wire.as_mut() {
-            if let Err(e) = writeln!(wire.stdout, "{}", self.secrets.redact(line)) {
+            if let Err(e) = writeln!(wire.stdout, "{redacted}") {
                 self.secrets.log(&format!("wire log write failed: {e}"));
             }
         }
@@ -699,19 +707,44 @@ impl Session {
             Err(_) => {
                 self.secrets.log(&format!(
                     "non-JSON stdout: {}",
-                    trim_for_log(&self.secrets.redact(line), 200)
+                    trim_for_log(&redacted, 200)
                 ));
                 return Ok(());
             }
         };
-        let has_method = msg["method"].is_string();
+        let method = msg["method"].as_str();
         let has_id = msg.get("id").is_some_and(|id| !id.is_null());
-        match (has_method, has_id) {
-            (true, true) => self.on_agent_request(&msg).await,
-            (true, false) => {
-                let method = msg["method"].as_str().unwrap_or("");
+        let sanitized: Value;
+        let params = match (method, has_id, &redacted) {
+            (Some("session/update"), false, Cow::Owned(line))
+            | (Some("session/request_permission"), true, Cow::Owned(line)) => {
+                // Use the original envelope for routing and RPC identifiers.
+                sanitized = match serde_json::from_str(line) {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        self.secrets.log(
+                            "ignoring session update or permission with invalid redacted JSON",
+                        );
+                        if has_id {
+                            return self
+                                .write(response_frame(
+                                    &msg["id"],
+                                    json!({"outcome": {"outcome": "cancelled"}}),
+                                ))
+                                .await;
+                        }
+                        return Ok(());
+                    }
+                };
+                &sanitized["params"]
+            }
+            _ => &msg["params"],
+        };
+        match (method, has_id) {
+            (Some(_), true) => self.on_agent_request(&msg, params).await,
+            (Some(method), false) => {
                 if method == "session/update" {
-                    self.on_update(&msg["params"]);
+                    self.on_update(params);
                 } else if self.logged_methods.insert(method.to_string()) {
                     self.secrets.log(&format!(
                         "ignoring notification {method:?} (logged once per session)"
@@ -719,7 +752,7 @@ impl Session {
                 }
                 Ok(())
             }
-            (false, true) => match msg["id"].as_u64() {
+            (None, true) => match msg["id"].as_u64() {
                 Some(id) => self.on_response(id, &msg).await,
                 None => {
                     self.secrets
@@ -727,10 +760,10 @@ impl Session {
                     Ok(())
                 }
             },
-            (false, false) => {
+            (None, false) => {
                 self.secrets.log(&format!(
                     "unrecognized frame: {}",
-                    trim_for_log(&self.secrets.redact(line), 200)
+                    trim_for_log(&redacted, 200)
                 ));
                 Ok(())
             }

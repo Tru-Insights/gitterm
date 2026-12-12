@@ -67,7 +67,7 @@ fn split_executable(command: &str) -> (&str, &str) {
     (command, "")
 }
 
-pub(crate) fn executable_basename(executable: &str) -> &str {
+fn executable_basename(executable: &str) -> &str {
     executable.rsplit(['/', '\\']).next().unwrap_or(executable)
 }
 
@@ -81,6 +81,13 @@ fn executable_name(command: &str) -> String {
 }
 
 pub fn provider_for_command(command: &str) -> WorkerProvider {
+    // Catch shell-dependent agy spellings before the executable scanner can
+    // split them at shell operators. The worker allowlist rejects them later.
+    if command.split_whitespace().next().is_some_and(|word| {
+        executable_basename(word.trim_matches(['\'', '"'])).eq_ignore_ascii_case("agy")
+    }) {
+        return WorkerProvider::Antigravity;
+    }
     match executable_name(command).as_str() {
         "claude" => WorkerProvider::Claude,
         "codex" => WorkerProvider::Codex,
@@ -89,9 +96,121 @@ pub fn provider_for_command(command: &str) -> WorkerProvider {
     }
 }
 
-/// Task MCP is process-scoped for supported harnesses, including agy ACP workers.
-pub fn require_task_tools(_command: &str) -> Result<(), String> {
-    Ok(())
+/// Translate only the worker command forms GitTerm can safely turn into ACP
+/// arguments. The brief substitution is recognized as a literal file reference.
+pub(crate) fn antigravity_worker_args(command: &str) -> Result<Vec<String>, String> {
+    let unsupported =
+        |detail: &str| format!("Unsupported Antigravity worker command form: {detail}");
+    let (exe, mut rest) = if let Some(rest) = command
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("agy")
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        ("agy", rest)
+    } else {
+        let (exe, rest) = antigravity_path(command)
+            .filter(|(exe, _)| exe.ends_with("/agy"))
+            .ok_or_else(|| {
+                unsupported(
+                    "expected bare agy or an absolute path to agy, optionally in single quotes",
+                )
+            })?;
+        (exe, rest)
+    };
+    let mut model = None;
+    let mut effort = None;
+    let mut dirs = Vec::new();
+    let mut brief = None;
+    while !rest.trim_start_matches([' ', '\t']).is_empty() {
+        let (word, tail) = antigravity_word(rest);
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag @ ("--model" | "--effort"), value)) => (flag, Some(value)),
+            _ => (word, None),
+        };
+        rest = tail;
+        match flag {
+            "--model" | "--effort" => {
+                let value = if let Some(value) = inline {
+                    value
+                } else {
+                    let (value, tail) = antigravity_word(rest);
+                    rest = tail;
+                    value
+                };
+                if !is_model_name(value) || value.starts_with('-') {
+                    return Err(unsupported(&format!(
+                        "{flag} requires a plain value without quotes"
+                    )));
+                }
+                if flag == "--model" {
+                    model = Some(value);
+                } else {
+                    effort = Some(value);
+                }
+            }
+            "--add-dir" => {
+                let (dir, tail) = antigravity_path(rest).ok_or_else(|| {
+                    unsupported("--add-dir requires an absolute path, optionally in single quotes")
+                })?;
+                dirs.push(dir);
+                rest = tail;
+            }
+            "--prompt-interactive" => {
+                brief = Some(tail
+                    .strip_prefix(" \"$(cat '")
+                    .and_then(|path| path.strip_suffix("')\""))
+                    .filter(|path| !path.is_empty() && !path.contains(['\'', '\0']))
+                    .ok_or_else(|| unsupported("expected the exact generated brief at the end of --prompt-interactive"))?);
+                break;
+            }
+            _ => return Err(unsupported(&format!("unexpected argument {word:?}"))),
+        }
+    }
+    let mut args = vec!["acp-worker".into(), "--agy".into(), exe.into()];
+    for (flag, value) in [("--model", model), ("--effort", effort)] {
+        if let Some(value) = value {
+            args.extend([flag.into(), value.into()]);
+        }
+    }
+    for dir in dirs {
+        args.extend(["--add-dir".into(), dir.into()]);
+    }
+    if let Some(brief) = brief {
+        args.extend(["--brief-file".into(), brief.into()]);
+    }
+    args.push("--auto-approve".into());
+    Ok(args)
+}
+
+fn antigravity_word(command: &str) -> (&str, &str) {
+    let command = command.trim_start_matches([' ', '\t']);
+    command.split_at(command.find([' ', '\t']).unwrap_or(command.len()))
+}
+
+fn antigravity_path(command: &str) -> Option<(&str, &str)> {
+    let command = command.trim_start_matches([' ', '\t']);
+    let (path, rest) = if let Some(quoted) = command.strip_prefix('\'') {
+        let (path, rest) = quoted.split_once('\'')?;
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        (path, rest)
+    } else {
+        let (path, rest) = antigravity_word(command);
+        if path.contains(char::is_whitespace) {
+            return None;
+        }
+        (path, rest)
+    };
+    if !Path::new(path).is_absolute()
+        || path.contains([
+            '$', '\x60', '(', ')', '{', '}', '[', ']', '~', '#', ';', '|', '&', '<', '>', '*', '?',
+            '!', '\\', '"', '\'', '\0',
+        ])
+    {
+        return None;
+    }
+    Some((path, rest))
 }
 
 /// One provider's model per role. A missing role means the CLI's own
@@ -289,7 +408,6 @@ pub fn resolve_worker(
         })?,
     };
     let preset = presets[preset_index];
-    require_task_tools(preset.command)?;
     let provider = provider_for_command(preset.command);
     let role = role.unwrap_or_default();
     let requested = model.map(str::trim).filter(|model| !model.is_empty());
@@ -357,6 +475,9 @@ pub fn with_model_flag(command: &str, model: &str) -> Result<String, String> {
             executable_name(command)
         ));
     };
+    if provider == WorkerProvider::Antigravity {
+        antigravity_worker_args(command)?;
+    }
     if command_pins_model(command) {
         return Err(format!("the command already names a model: {command}"));
     }
@@ -401,6 +522,9 @@ fn with_launch_options_for_shell(
         return Ok(command.to_string());
     }
     let provider = provider_for_command(command);
+    if provider == WorkerProvider::Antigravity {
+        antigravity_worker_args(command)?;
+    }
     let mut options: Vec<String> = Vec::new();
     match (provider, effort) {
         (_, None) => {}
@@ -752,10 +876,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(choice.model.as_deref(), Some("gemini-4-neon-high"));
-            assert!(require_task_tools(command).is_ok());
         }
-        assert!(require_task_tools("claude").is_ok());
-        assert!(require_task_tools("codex").is_ok());
     }
 
     #[test]
@@ -2454,5 +2575,39 @@ pub fn task_trust_command(
             }
         }
         _ => Ok(command.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod antigravity_worker_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_worker_args_preserve_quoted_paths_and_options() {
+        for (exe, expected) in [
+            ("agy", "agy"),
+            ("'/opt/Antigravity CLI/agy'", "/opt/Antigravity CLI/agy"),
+        ] {
+            let command = format!("{exe} --model gemini-4-neon-high --effort high --add-dir '/extra one' --add-dir '/extra two' --prompt-interactive \"$(cat '/brief dir/worker.md')\"");
+            assert_eq!(
+                antigravity_worker_args(&command).unwrap(),
+                [
+                    "acp-worker",
+                    "--agy",
+                    expected,
+                    "--model",
+                    "gemini-4-neon-high",
+                    "--effort",
+                    "high",
+                    "--add-dir",
+                    "/extra one",
+                    "--add-dir",
+                    "/extra two",
+                    "--brief-file",
+                    "/brief dir/worker.md",
+                    "--auto-approve"
+                ]
+            );
+        }
     }
 }

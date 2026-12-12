@@ -182,6 +182,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
         wire_log_dir: None,
         guidelines: None,
     };
+    // The host drains the worker PTY, and AgentWorkerTerminals::terminate kills the whole process group.
     let signal = shutdown_signal()?;
     tokio::pin!(signal);
     let (commands, command_rx) = mpsc::unbounded_channel();

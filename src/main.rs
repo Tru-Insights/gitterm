@@ -4300,6 +4300,15 @@ fn command_accepts_initial_prompt(
             == gitterm::workers::WorkerProvider::Antigravity
 }
 
+fn require_iced_task_tools(command: &str) -> Result<(), String> {
+    if gitterm::workers::provider_for_command(command)
+        == gitterm::workers::WorkerProvider::Antigravity
+    {
+        return Err("Antigravity workers can't reach GitTerm's task tools yet".to_string());
+    }
+    Ok(())
+}
+
 /// Writes the composed brief for one task session and returns its path, or a
 /// launch-safe error. Refuses paths containing a single quote — the path is
 /// embedded single-quoted in the launch command. `report_back` as in
@@ -13886,7 +13895,7 @@ impl App {
             let Some(preset) = self.agent_presets.get(index) else {
                 return Err("The selected agent preset is unavailable".to_string());
             };
-            gitterm::workers::require_task_tools(&preset.command)?;
+            require_iced_task_tools(&preset.command)?;
             (
                 Some(preset.command.clone()),
                 preset.name.clone(),
@@ -21894,6 +21903,15 @@ impl App {
         .identity
         .session_uid;
         tab.set_startup_command(startup_command.clone());
+        if let Some(error) = startup_command
+            .as_deref()
+            .filter(|_| task_launch)
+            .and_then(|command| require_iced_task_tools(command).err())
+        {
+            eprintln!("[tasks] refuse worker launch: {error}");
+            self.task_ui_error = Some(error);
+            return tab;
+        }
 
         // Read env fresh from the global workspaces.json. Caller passes the workspace name
         // explicitly so this works correctly during init (before active_workspace is set).
@@ -22046,19 +22064,6 @@ impl App {
             );
             gitterm::harness::claude::configure_terminal_chrome(&command, claude_in_chrome)
         });
-        let launch_command = match launch_command {
-            Some(command) if task_launch => {
-                match gitterm_core::task_host::command::worker_startup_command(&command) {
-                    Ok(command) => Some(command),
-                    Err(error) => {
-                        eprintln!("[tasks] refuse worker launch: {error}");
-                        self.task_ui_error = Some(error);
-                        return tab;
-                    }
-                }
-            }
-            other => other,
-        };
         let settings = Self::build_terminal_settings(
             &repo_path,
             launch_command.as_deref(),

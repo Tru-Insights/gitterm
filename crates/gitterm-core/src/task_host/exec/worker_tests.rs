@@ -1197,6 +1197,7 @@ async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_name
     assert!(executor.host.launch_queue().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn acp_worker_launch_binds_notify_and_brief_for_quoted_executable() {
     let (root, mut executor, mut settings) = fixture();
@@ -1274,61 +1275,117 @@ async fn acp_worker_launch_binds_notify_and_brief_for_quoted_executable() {
     assert!(!command.contains("fixture-secret") && !command.contains("http://"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn acp_worker_launch_preserves_inline_pinned_model_and_effort() {
-    let (root, mut executor, mut settings) = fixture();
-    let command = "agy --model=gemini-4-neon-high --effort=high";
-    assert!(crate::workers::command_pins_model(command));
-    settings.agent_presets[0].command = command.into();
-    let env = [(
-        crate::task_mcp::TASK_MCP_TOKEN_ENV.into(),
-        "fixture-secret".into(),
-    )];
-    let mut context = context(root.path(), &settings, &env);
-    let (exe, sibling) = fixture_worker_executables(root.path());
-    context.test_executable = Some(&exe);
-    executor
-        .launch_worker(&request("first"), &context)
-        .await
-        .unwrap();
-    let state = executor.terminals.0.lock().unwrap();
-    let argv = shell_words::split(&state.commands[0].0.env["GITTERM_STARTUP_CMD"]).unwrap();
-    assert_eq!(
-        argv[..8],
-        [
-            sibling.to_str().unwrap(),
-            "acp-worker",
-            "--agy",
-            "agy",
-            "--model",
-            "gemini-4-neon-high",
-            "--effort",
-            "high",
-        ]
-    );
-}
-
-#[tokio::test]
-async fn acp_worker_launch_refuses_unsupported_presets_before_spawning() {
-    for (command, detail) in [
-        ("agy --unknown option", "--unknown"),
-        ("agy --model='unterminated", "quote"),
-        ("agy; echo unexpected", "expected an agy executable"),
+async fn acp_worker_launch_accepts_only_git_term_command_forms() {
+    for (command, expected) in [
+        ("agy", &["agy"][..]),
+        ("/opt/bin/agy", &["/opt/bin/agy"][..]),
+        (
+            "'/opt/Antigravity CLI/agy'",
+            &["/opt/Antigravity CLI/agy"][..],
+        ),
+        (
+            "agy --model x --effort=high",
+            &["agy", "--model", "x", "--effort", "high"][..],
+        ),
+        (
+            "agy --model=x --effort high",
+            &["agy", "--model", "x", "--effort", "high"][..],
+        ),
+        (
+            "agy --add-dir '/extra one' --add-dir /extra-two",
+            &["agy", "--add-dir", "/extra one", "--add-dir", "/extra-two"][..],
+        ),
     ] {
         let (root, mut executor, mut settings) = fixture();
         settings.agent_presets[0].command = command.into();
-        let env = [(
-            crate::task_mcp::TASK_MCP_TOKEN_ENV.into(),
-            "fixture-secret".into(),
-        )];
+        let (exe, sibling) = fixture_worker_executables(root.path());
+        let mut context = context(root.path(), &settings, &[]);
+        context.test_executable = Some(&exe);
+        let Started::Session(value) = executor
+            .launch_worker(&request("first"), &context)
+            .await
+            .unwrap()
+        else {
+            panic!("expected launch for {command}");
+        };
+        let session = value["session_id"].as_str().unwrap();
+        let brief = root
+            .path()
+            .join("task-briefs")
+            .join(format!("{session}.md"));
+        let state = executor.terminals.0.lock().unwrap();
+        let argv = shell_words::split(&state.commands[0].0.env["GITTERM_STARTUP_CMD"]).unwrap();
+        assert_eq!(
+            argv[..3],
+            [sibling.to_str().unwrap(), "acp-worker", "--agy"]
+        );
+        assert_eq!(&argv[3..][..expected.len()], expected, "{command}");
+        assert_eq!(
+            &argv[3 + expected.len()..],
+            ["--brief-file", brief.to_str().unwrap(), "--auto-approve"],
+            "{command}",
+        );
+        assert!(brief.is_file(), "{command}");
+    }
+
+    for command in [
+        "$(pwd)/agy",
+        "~/bin/agy",
+        "agy # default",
+        "agy --unknown option",
+        "agy --model='unterminated",
+        "agy; echo unexpected",
+        "\"/opt/Antigravity CLI/agy\"",
+        "/opt/{a,b}/agy",
+        "agy --add-dir relative",
+        "agy --add-dir '/extra; unsafe'",
+        "agy --prompt-interactive \"$(cat '/unexpected.md')\"",
+    ] {
+        let (root, mut executor, mut settings) = fixture();
+        settings.agent_presets[0].command = command.into();
+        let (exe, _) = fixture_worker_executables(root.path());
+        let mut context = context(root.path(), &settings, &[]);
+        context.test_executable = Some(&exe);
         let error = executor
-            .launch_worker(&request("first"), &context(root.path(), &settings, &env))
+            .launch_worker(&request("first"), &context)
             .await
             .unwrap_err();
-        assert!(error.contains("Antigravity worker command form"), "{error}");
-        assert!(error.contains(detail), "{error}");
-        assert!(executor.terminals.0.lock().unwrap().commands.is_empty());
+        assert!(
+            error.contains("Antigravity worker command form"),
+            "{command}: {error}"
+        );
+        assert!(
+            executor.terminals.0.lock().unwrap().commands.is_empty(),
+            "{command}"
+        );
+        let store = executor.host.store().as_ref().unwrap();
+        assert!(store.get("first").unwrap().sessions.is_empty(), "{command}");
     }
+}
+
+#[tokio::test]
+async fn acp_worker_launch_refuses_unsupported_preset_before_inserting_worker_options() {
+    let (root, mut executor, mut settings) = fixture();
+    settings.agent_presets[0].command = "$(pwd)/agy".into();
+    configured_worker(
+        &mut executor,
+        "first",
+        Some("gemini-4-neon-high"),
+        crate::tasks::DelegationRunOptions::default(),
+    );
+    let (exe, _) = fixture_worker_executables(root.path());
+    let mut context = context(root.path(), &settings, &[]);
+    context.test_executable = Some(&exe);
+    let error = executor
+        .launch_worker(&request("first"), &context)
+        .await
+        .unwrap_err();
+    assert!(error.contains("Antigravity worker command form"), "{error}");
+    assert!(executor.terminals.0.lock().unwrap().commands.is_empty());
+    let store = executor.host.store().as_ref().unwrap();
+    assert!(store.get("first").unwrap().sessions.is_empty());
 }
 
 fn fixture_worker_executables(root: &Path) -> (PathBuf, PathBuf) {

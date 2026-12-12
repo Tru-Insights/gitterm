@@ -829,10 +829,14 @@ pub fn turn_status(stop_reason: Option<&str>, interrupted: bool) -> TurnStatus {
 /// CLI turns a model API failure, such as 402 "prepayment credits are
 /// depleted", into an error reply carrying the API's status and message),
 /// unless GitTerm had cancelled the turn.
-pub fn prompt_reply(msg: &Value, interrupted: bool) -> (TurnStatus, Value) {
+pub fn prompt_reply(
+    msg: &Value,
+    interrupted: bool,
+    format_error: impl FnOnce(&Value) -> String,
+) -> (TurnStatus, Value) {
     match msg.get("error").filter(|e| !e.is_null()) {
         Some(_) if interrupted => (TurnStatus::Interrupted, Value::Null),
-        Some(error) => (TurnStatus::Failed(rpc_error_text(error)), Value::Null),
+        Some(error) => (TurnStatus::Failed(format_error(error)), Value::Null),
         None => (
             turn_status(msg["result"]["stopReason"].as_str(), interrupted),
             turn_usage(&msg["result"]["usage"]),
@@ -1032,13 +1036,19 @@ pub fn error_frame(id: &Value, code: i64, message: &str) -> Value {
 }
 
 /// A JSON-RPC error object as a sentence.
-pub fn rpc_error_text(error: &Value) -> String {
-    let message = error["message"].as_str().unwrap_or("unknown error");
+pub fn rpc_error_text(
+    error: &Value,
+    redact: impl for<'a> Fn(&'a str) -> std::borrow::Cow<'a, str>,
+) -> String {
+    let message = redact(error["message"].as_str().unwrap_or("unknown error"));
     match error["data"].get("details").and_then(Value::as_str) {
-        Some(details) => format!("{message} ({details})"),
+        Some(details) => format!("{message} ({})", redact(details)),
         None => match &error["data"] {
-            Value::Null => message.to_string(),
-            data => format!("{message} ({})", trim_for_log(&data.to_string(), 200)),
+            Value::Null => message.into_owned(),
+            data => format!(
+                "{message} ({})",
+                trim_for_log(&redact(&data.to_string()), 200)
+            ),
         },
     }
 }
@@ -1533,7 +1543,8 @@ mod tests {
         let reply = json!({"jsonrpc": "2.0", "id": 5, "error": {
             "code": 402,
             "message": "[402 RESOURCE_EXHAUSTED] Your prepayment credits are depleted."}});
-        let (status, usage) = prompt_reply(&reply, false);
+        let format_error = |error: &Value| rpc_error_text(error, |text| text.into());
+        let (status, usage) = prompt_reply(&reply, false, format_error);
         assert_eq!(
             status,
             TurnStatus::Failed(
@@ -1542,16 +1553,22 @@ mod tests {
         );
         assert_eq!(usage, Value::Null);
         // After a cancel, the error is the cancel's.
-        assert_eq!(prompt_reply(&reply, true).0, TurnStatus::Interrupted);
+        assert_eq!(
+            prompt_reply(&reply, true, format_error).0,
+            TurnStatus::Interrupted
+        );
         let details = json!({"error": {"code": -32603, "message": "Internal error",
             "data": {"details": "Directory does not exist: /x"}}});
         assert_eq!(
-            prompt_reply(&details, false).0,
+            prompt_reply(&details, false, format_error).0,
             TurnStatus::Failed("Internal error (Directory does not exist: /x)".into())
         );
         let ok = json!({"result": {"stopReason": "end_turn", "usage": {"outputTokens": 3}}});
-        assert_eq!(prompt_reply(&ok, false).0, TurnStatus::Completed);
-        assert_eq!(prompt_reply(&ok, false).1["output_tokens"], 3);
+        assert_eq!(
+            prompt_reply(&ok, false, format_error).0,
+            TurnStatus::Completed
+        );
+        assert_eq!(prompt_reply(&ok, false, format_error).1["output_tokens"], 3);
     }
 
     #[test]

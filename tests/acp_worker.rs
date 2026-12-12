@@ -482,6 +482,193 @@ async fn acp_worker_redacts_reflected_mcp_headers_from_logs_errors_and_turn_stat
     }
 }
 
+const REFLECTED_TASK_TOKEN: &str = "task-token-3f3dba84-9e12-41f1-8b3e-069058290e04";
+const REFLECTED_BROWSER_TOKEN: &str = "browser-token-7ee02aea-cb8f-4418-b3db-3e16fade22a4";
+
+fn assert_no_reflected_credentials(text: &str) {
+    for token in [REFLECTED_TASK_TOKEN, REFLECTED_BROWSER_TOKEN] {
+        // Check a prefix too: the old formatter exposed only part of the token.
+        assert!(!text.contains(&token[..18]), "exposed credential prefix");
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_redacts_reflected_updates_and_rpc_error_data() {
+    for behavior in [
+        "reflect-startup-data",
+        "reflect-setup-data",
+        "reflect-updates",
+    ] {
+        let fixture = Fixture::new();
+        let child = fixture
+            .command("http://127.0.0.1:1")
+            .env(TASK_MCP_TOKEN_ENV, REFLECTED_TASK_TOKEN)
+            .env(BROWSER_MCP_TOKEN_ENV, REFLECTED_BROWSER_TOKEN)
+            .env("ACP_WORKER_FAIL", behavior)
+            .env_remove(WORKER_NOTIFY_URL_ENV)
+            .spawn()
+            .unwrap();
+        let result = output(child).await;
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_no_reflected_credentials(&stdout);
+        assert_no_reflected_credentials(&stderr);
+        if behavior == "reflect-updates" {
+            assert!(
+                stdout.contains("message: <redacted> / <redacted>"),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(r#""reflection": String("<redacted> / <redacted>")"#),
+                "{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.contains("reflected prompt data")
+                        && line.contains("<redacted>")),
+                "{stdout}"
+            );
+            assert!(
+                stderr.contains(r#""malformed":"<redacted> / <redacted>""#),
+                "{stderr}",
+            );
+        } else {
+            let expected = behavior.replace("reflect-", "reflected ").replace('-', " ");
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains(&expected) && line.contains("<redacted>")),
+                "{stderr}"
+            );
+        }
+        assert_reaped(&fixture.frames()[0]["pid"]);
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_fixture_redacts_the_shared_interactive_harness_events() {
+    use gitterm_core::{
+        chat::types::{
+            AcpAgent, HarnessCommand, HarnessEvent, ItemKind, RuntimeDecision, TurnStatus,
+            UserPrompt,
+        },
+        harness::{
+            acp::{run_session_harness, AcpMcpServer},
+            acp_launch::{local_launch, AcpSessionConfig},
+        },
+    };
+    let fixture = Fixture::new();
+    let config = AcpSessionConfig {
+        agent: AcpAgent::Antigravity,
+        cwd: fixture.root.path().to_path_buf(),
+        resume: None,
+        model: Some("gemini-4-neon-high".into()),
+        mode: None,
+        effort: None,
+        mcp_servers: [
+            ("gitterm-tasks", REFLECTED_TASK_TOKEN),
+            ("gitterm-browser", REFLECTED_BROWSER_TOKEN),
+        ]
+        .map(|(name, token)| AcpMcpServer {
+            name: name.into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {token}"))],
+        })
+        .to_vec(),
+        env: vec![
+            ("ACP_WORKER_FAIL".into(), "reflect-interactive".into()),
+            (
+                "ACP_WORKER_TRACE".into(),
+                fixture.trace.to_string_lossy().into_owned(),
+            ),
+        ],
+        env_remove: Vec::new(),
+        add_dirs: Vec::new(),
+        dangerously_skip_permissions: false,
+        wire_log_dir: None,
+        guidelines: None,
+        snapshot_facts_dir: None,
+    };
+    let (commands, rx) = mpsc::unbounded_channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let session = tokio::spawn(run_session_harness(
+        local_launch(
+            env!("CARGO_PKG_VERSION"),
+            config,
+            fixture.agy.clone(),
+            Box::new(gitterm::turn_snapshots::Recorder::default()),
+        ),
+        rx,
+        tx,
+    ));
+    let (mut message, mut tool, mut permission, mut setup) = (false, false, false, false);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(event) = events.recv().await {
+            assert_no_reflected_credentials(&serde_json::to_string(&event).unwrap());
+            match event {
+                HarnessEvent::Error(error) if error.contains("reflected setup data") => {
+                    assert!(error.contains("<redacted>"), "{error}");
+                    setup = true;
+                }
+                HarnessEvent::Ready { .. } => commands
+                    .send(HarnessCommand::SendUserMessage(UserPrompt {
+                        text: "Inspect fixture".into(),
+                        images: Vec::new(),
+                        id: None,
+                    }))
+                    .unwrap(),
+                HarnessEvent::TextDelta(text) => {
+                    assert_eq!(text, "message: <redacted> / <redacted>");
+                    message = true;
+                }
+                HarnessEvent::ItemStarted {
+                    id,
+                    kind: ItemKind::ToolCall { input, .. },
+                } => {
+                    if id == "reflected-tool" {
+                        assert_eq!(input["reflection"], "<redacted> / <redacted>");
+                        tool = true;
+                    }
+                }
+                HarnessEvent::RuntimeRequest {
+                    request_id,
+                    tool_use_id,
+                    ..
+                } => {
+                    assert_eq!(tool_use_id, "reflected-permission");
+                    permission = true;
+                    commands
+                        .send(HarnessCommand::Answer {
+                            request_id,
+                            decision: RuntimeDecision::Deny {
+                                message: "Synthetic denial".into(),
+                            },
+                        })
+                        .unwrap();
+                }
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed(error),
+                    ..
+                } => {
+                    assert!(
+                        error.contains("reflected prompt data") && error.contains("<redacted>"),
+                        "{error}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(message && tool && permission && setup);
+        drop(commands);
+        session.await.unwrap();
+    })
+    .await
+    .expect("shared ACP harness stalled");
+    assert_reaped(&fixture.frames()[0]["pid"]);
+}
+
 #[tokio::test]
 async fn acp_worker_sigterm_interrupts_blocked_prompt_write_and_reaps_child() {
     let fixture = Fixture::new();

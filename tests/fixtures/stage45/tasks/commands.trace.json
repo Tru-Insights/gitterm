@@ -24,7 +24,7 @@
       "mcp": "agy",
       "preset": "agy",
       "prompt": "agy --prompt-interactive \"$(cat '/fixture/task-briefs/fixture-session.md')\"",
-      "require_task_tools_accepts": true
+      "require_task_tools_accepts": false
     },
     {
       "mcp": "unknown-agent",
