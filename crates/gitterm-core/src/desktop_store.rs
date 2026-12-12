@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 #[derive(Debug, Clone)]
 pub enum LoadState<T> {
@@ -52,9 +53,10 @@ impl<T> Receipt<T> {
     }
 }
 
-type Operation = Box<dyn FnOnce(&mut Snapshot, &Path) + Send>;
+type Operation = Box<dyn FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>) + Send>;
 enum Command {
     Run(Operation),
+    WatchWorkspaceRecovery(UnboundedSender<String>),
     Stop,
 }
 struct Inner {
@@ -107,8 +109,17 @@ impl DesktopStore {
             .spawn(move || {
                 let (_lock, _claim) = (lock, claim);
                 let mut snapshot = snapshot;
-                while let Ok(Command::Run(operation)) = receiver.recv() {
-                    operation(&mut snapshot, &worker_root);
+                let mut workspace_recovery = None;
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        Command::Run(operation) => {
+                            operation(&mut snapshot, &worker_root, workspace_recovery.as_ref())
+                        }
+                        Command::WatchWorkspaceRecovery(sender) => {
+                            workspace_recovery = Some(sender)
+                        }
+                        Command::Stop => break,
+                    }
                 }
             })
             .map_err(|e| format!("start desktop persistence owner: {e}"))?;
@@ -125,25 +136,20 @@ impl DesktopStore {
 
     fn submit<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut Snapshot, &Path) -> Result<T, String> + Send + 'static,
-    ) -> Receipt<T> {
-        self.submit_ordered(move |state, root, _| operation(state, root))
-    }
-
-    fn submit_ordered<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut Snapshot, &Path, u64) -> Result<T, String> + Send + 'static,
+        operation: impl FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>, u64) -> Result<T, String>
+            + Send
+            + 'static,
     ) -> Receipt<T> {
         let (sender, receiver) = mpsc::channel();
         // On send failure, dropping the boxed operation disconnects its reply.
         let _ = self
             .0
             .sender
-            .send(Command::Run(Box::new(move |state, root| {
+            .send(Command::Run(Box::new(move |state, root, notices| {
                 static NEXT_ACK: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
                 let order = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let result = operation(state, root, order).map(|value| (order, value));
+                let result = operation(state, root, notices, order).map(|value| (order, value));
                 let _ = sender.send(result);
             })));
         Receipt(receiver)
@@ -151,19 +157,26 @@ impl DesktopStore {
 
     /// Shared routing owner writes through the same serialized V6 store.
     pub fn save_plan_limits(&self, file: crate::plan_limits::PlanLimitsFile) -> Receipt<()> {
-        self.submit(move |_, root| {
+        self.submit(move |_, root, _, _| {
             let path = crate::plan_limits::PlanLimitsFile::path_in(root);
             write_plan_limits(&path, &file)
         })
     }
 
     pub fn snapshot(&self) -> Receipt<Snapshot> {
-        self.submit(|state, _| Ok(state.clone()))
+        self.submit(|state, _, _, _| Ok(state.clone()))
+    }
+
+    /// Install the recovery notice listener before submitting workspace edits.
+    pub fn watch_workspace_recovery(&self) -> UnboundedReceiver<String> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _ = self.0.sender.send(Command::WatchWorkspaceRecovery(sender));
+        receiver
     }
 
     /// Read the last committed catalog in the same order as workspace edits.
     pub fn committed_workspaces(&self) -> Receipt<WorkspacesFile> {
-        self.submit(|state, root| {
+        self.submit(|state, root, _, _| {
             state.workspaces.baseline.clone().ok_or_else(|| {
                 state
                     .workspaces
@@ -181,7 +194,7 @@ impl DesktopStore {
         control: crate::work::pr_actions::LocalControl,
         at: String,
     ) -> Receipt<()> {
-        self.submit(move |_, root| control.save(root, &at))
+        self.submit(move |_, root, _, _| control.save(root, &at))
     }
 
     /// Missing or damaged workspace files gain defaults through an explicit
@@ -190,9 +203,13 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
     ) -> Receipt<()> {
-        self.submit(move |state, root| {
+        self.submit(move |state, root, notices, _| {
             mutate(&mut state.workspaces, edit)?;
-            save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"))
+            save_workspace_document(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+            )
         })
     }
 
@@ -231,10 +248,11 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
     ) -> Receipt<U> {
-        self.submit_ordered(move |state, root, order| {
+        self.submit(move |state, root, notices, order| {
             let result = commit_workspace_edit(
                 &mut state.workspaces,
                 &root.join("workspaces.json"),
+                notices,
                 |file| edit(file).map(Some),
             )?
             .expect("unconditional workspace edit");
@@ -252,9 +270,13 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<Option<U>> {
-        self.submit(move |state, root| {
-            let result =
-                commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
+        self.submit(move |state, root, notices, _| {
+            let result = commit_workspace_edit(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+                edit,
+            )?;
             Ok(result.map(|result| {
                 let LoadState::Valid(file) = &state.workspaces.loaded else {
                     unreachable!()
@@ -270,12 +292,15 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
-        self.submit(move |state, root| {
-            let mut candidate = workspace_candidate(&state.workspaces)?;
-            edit(&mut candidate)?;
+        self.submit(move |state, root, notices, _| {
+            let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
-            save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"))?;
+            save_workspace_document(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+            )?;
             let LoadState::Valid(committed) = &state.workspaces.loaded else {
                 unreachable!()
             };
@@ -294,7 +319,7 @@ impl DesktopStore {
             edit,
             Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
         ) {
-            return self.submit(move |state, root| {
+            return self.submit(move |state, root, _, _| {
                 let file = match &state.workspaces.loaded {
                     LoadState::Valid(file) => file,
                     LoadState::Refused(error) => return Err(error.clone()),
@@ -379,7 +404,7 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut DesktopSettings) + Send + 'static,
     ) -> Receipt<()> {
-        self.submit(move |state, root| {
+        self.submit(move |state, root, _, _| {
             mutate(&mut state.settings, edit)?;
             // Iced omits the current root's default, even when explicitly set.
             if let LoadState::Valid(settings) = &mut state.settings.loaded {
@@ -392,22 +417,29 @@ impl DesktopStore {
     }
 
     pub fn save_workspaces(&self) -> Receipt<()> {
-        self.submit(|state, root| {
-            save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"))
+        self.submit(|state, root, notices, _| {
+            save_workspace_document(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+            )
         })
     }
 
     pub fn save_settings(&self) -> Receipt<()> {
-        self.submit(|state, root| save_settings(&mut state.settings, &root.join("settings.json")))
+        self.submit(|state, root, _, _| {
+            save_settings(&mut state.settings, &root.join("settings.json"))
+        })
     }
 
     pub fn drain(&self) -> Receipt<()> {
-        self.submit(|state, root| {
+        self.submit(|state, root, notices, _| {
             // Try both files even if one writer is blocked.
             let workspaces = save_workspace_document_with(
                 &mut state.workspaces,
                 &root.join("workspaces.json"),
                 true,
+                notices,
             )
             .map_err(|error| error.to_string());
             let settings = save_settings(&mut state.settings, &root.join("settings.json"));
@@ -424,21 +456,32 @@ impl DesktopStore {
     }
 }
 
-fn workspace_candidate(state: &FileState<WorkspacesFile>) -> Result<WorkspacesFile, String> {
-    match &state.loaded {
-        LoadState::Refused(error) => Err(error.clone()),
-        LoadState::Valid(file) => Ok(file.clone()),
-        LoadState::Missing => Ok(WorkspacesFile::default()),
-    }
+fn edit_workspace_candidate<T>(
+    state: &FileState<WorkspacesFile>,
+    edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
+) -> Result<(WorkspacesFile, T), String> {
+    let mut candidate = match &state.loaded {
+        LoadState::Refused(error) => return Err(error.clone()),
+        LoadState::Valid(file) => file.clone(),
+        LoadState::Missing => WorkspacesFile::default(),
+    };
+    let result = edit(&mut candidate).map_err(|error| match (&state.loaded, &state.error) {
+        // An edit that needs a saved row can fail against the empty recovery
+        // candidate. Include why those rows could not be loaded.
+        (LoadState::Missing, Some(load_error)) => format!("{load_error}. {error}"),
+        _ => error,
+    })?;
+    Ok((candidate, result))
 }
 
 fn commit_workspace_edit<T>(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
+    notices: Option<&UnboundedSender<String>>,
     edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
 ) -> Result<Option<T>, String> {
-    let mut candidate = workspace_candidate(state)?;
-    let Some(result) = edit(&mut candidate)? else {
+    let (candidate, result) = edit_workspace_candidate(state, edit)?;
+    let Some(result) = result else {
         return Ok(None);
     };
     let unchanged = match &state.loaded {
@@ -458,7 +501,7 @@ fn commit_workspace_edit<T>(
         unknown: Default::default(),
         baseline: state.baseline.clone(),
     };
-    save_workspace_document(&mut pending, path)?;
+    save_workspace_document(&mut pending, path, notices)?;
     *state = pending;
     Ok(Some(result))
 }
@@ -688,14 +731,16 @@ fn mutate<T: Default>(state: &mut FileState<T>, edit: impl FnOnce(&mut T)) -> Re
 fn save_workspace_document(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
+    notices: Option<&UnboundedSender<String>>,
 ) -> Result<(), String> {
-    save_workspace_document_with(state, path, false).map_err(|error| error.to_string())
+    save_workspace_document_with(state, path, false, notices).map_err(|error| error.to_string())
 }
 
 fn save_workspace_document_with(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
     shutdown: bool,
+    notices: Option<&UnboundedSender<String>>,
 ) -> Result<(), crate::workspace_document::CommitError> {
     if let LoadState::Refused(error) = &state.loaded {
         return Err(error.clone().into());
@@ -722,6 +767,9 @@ fn save_workspace_document_with(
             state.dirty = false;
             if let Some(warning) = &committed.recovery_warning {
                 eprintln!("{warning}");
+                if let Some(notices) = notices {
+                    let _ = notices.send(warning.clone());
+                }
             }
             state.error = committed.recovery_warning;
             Ok(())
@@ -1143,7 +1191,7 @@ mod tests {
         let owner = DesktopStore::open(temp.path()).unwrap();
         let (entered, started) = mpsc::channel();
         let (release, gate) = mpsc::channel();
-        let save = owner.submit(move |_, root| {
+        let save = owner.submit(move |_, root, _, _| {
             let mut file = FileState {
                 baseline: None,
                 loaded: LoadState::Valid(GatedDocument {
