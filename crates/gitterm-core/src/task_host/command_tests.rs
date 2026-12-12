@@ -264,3 +264,104 @@ read _fixture_release
         assert_eq!(records[0], records[1], "{command}");
     }
 }
+
+#[test]
+fn ordinary_antigravity_preset_command_stays_plain_with_task_mcp() {
+    let root = tempfile::tempdir().unwrap();
+    let command = "agy";
+    let terminal = terminal_command(
+        root.path(),
+        Some(command),
+        &[(crate::task_mcp::TASK_MCP_URL_ENV, "http://127.0.0.1:1/mcp")],
+        root.path(),
+        |cmd, _| cmd.into(),
+    );
+    assert_eq!(terminal.env["GITTERM_STARTUP_CMD"], command);
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_command_pins_sibling_through_zsh_startup() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "GITTERM_PINNED_AGENT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        if !Path::new("/bin/zsh").is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_host::command::tests::worker_command_pins_sibling_through_zsh_startup",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", temp.path())
+            .env("SHELL", "/bin/zsh")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let bundle = home.join("GitTerm's binaries");
+    let decoy = home.join("local-bin");
+    for dir in [&bundle, &decoy] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let exe = bundle.join("gitterm-v6");
+    let sibling = bundle.join("gitterm-v6-agent");
+    let decoy_agent = decoy.join("gitterm-v6-agent");
+    std::fs::write(&decoy_agent, "#!/bin/sh\nprintf 'decoy called\\n'\n").unwrap();
+    std::fs::set_permissions(&decoy_agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(home.join(".zprofile"), "export TRU273_PROFILE=loaded\n").unwrap();
+    std::fs::write(
+        home.join(".zshrc"),
+        r#"export PATH="$HOME/local-bin:$PATH"
+"#,
+    )
+    .unwrap();
+
+    let worker = || worker_startup_command_at("agy", || Ok(exe.clone()));
+    assert!(worker().unwrap_err().contains(&*sibling.to_string_lossy()));
+    std::fs::write(
+        &sibling,
+        r#"#!/bin/sh
+printf 'sibling called: %s %s\n' "$TRU273_PROFILE" "$1"
+command -v gitterm-v6-agent
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let terminal = terminal_command(
+        &home,
+        Some(&worker().unwrap()),
+        &[],
+        &home.join("config"),
+        |cmd, _| cmd.into(),
+    );
+    let output = Command::new(terminal.program)
+        .args(terminal.args)
+        .args(["-i", "-c", ":"])
+        .env_clear()
+        .envs(terminal.env)
+        .current_dir(terminal.cwd)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("sibling called: loaded acp-worker"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains(decoy_agent.to_str().unwrap()), "{stdout:?}");
+    assert!(!stdout.contains("decoy called"), "{stdout:?}");
+}

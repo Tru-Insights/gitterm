@@ -209,6 +209,7 @@ fn context<'a>(
         caller: None,
         codex_runs: 0,
         configure_browser: |command, _| command.to_string(),
+        test_executable: None,
     }
 }
 fn request(task: &str) -> SessionLaunch {
@@ -236,6 +237,23 @@ async fn launch(
     }
 }
 fn worker(executor: &mut TestExecutor, task: &str, minutes: Option<u32>) -> String {
+    configured_worker(
+        executor,
+        task,
+        None,
+        crate::tasks::DelegationRunOptions {
+            time_limit_minutes: minutes,
+            ..Default::default()
+        },
+    )
+}
+
+fn configured_worker(
+    executor: &mut TestExecutor,
+    task: &str,
+    model: Option<&str>,
+    options: crate::tasks::DelegationRunOptions,
+) -> String {
     let root = executor.host.services().state_root().to_path_buf();
     let delegation = Delegation::new_requested(
         NewDelegation {
@@ -251,16 +269,13 @@ fn worker(executor: &mut TestExecutor, task: &str, minutes: Option<u32>) -> Stri
                 task_session_id: None,
                 conversation: None,
                 preset_name: Some("Worker".into()),
-                model: None,
+                model: model.map(str::to_string),
                 role: None,
             },
             brief: "Run fixture".into(),
             target: None,
             previous: None,
-            options: crate::tasks::DelegationRunOptions {
-                time_limit_minutes: minutes,
-                ..Default::default()
-            },
+            options,
         },
         chrono::Utc::now().to_rfc3339(),
     );
@@ -1183,10 +1198,22 @@ async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_name
 }
 
 #[tokio::test]
-async fn acp_worker_launch_binds_notify_to_task_session_and_rewrites_brief() {
+async fn acp_worker_launch_binds_notify_and_brief_for_quoted_executable() {
     let (root, mut executor, mut settings) = fixture();
-    settings.agent_presets[0].command = "agy --model gemini-4-neon-high".into();
-    worker(&mut executor, "first", None);
+    let agy = "/opt/Antigravity CLI/agy";
+    settings.agent_presets[0].command = format!("'{agy}'");
+    let extra = root.path().join("extra dir");
+    std::fs::create_dir(&extra).unwrap();
+    configured_worker(
+        &mut executor,
+        "first",
+        Some("gemini-4-neon-high"),
+        crate::tasks::DelegationRunOptions {
+            effort: Some(crate::workers::ReasoningEffort::High),
+            add_dirs: vec![extra.clone()],
+            ..Default::default()
+        },
+    );
     let env = [
         ("HOME".into(), root.path().to_string_lossy().into_owned()),
         (
@@ -1199,6 +1226,8 @@ async fn acp_worker_launch_binds_notify_to_task_session_and_rewrites_brief() {
         ),
     ];
     let mut context = context(root.path(), &settings, &env);
+    let (exe, sibling) = fixture_worker_executables(root.path());
+    context.test_executable = Some(&exe);
     context.notify_endpoint = "http://127.0.0.1:1234/notify";
     let Started::Session(value) = executor
         .launch_worker(&request("first"), &context)
@@ -1219,8 +1248,94 @@ async fn acp_worker_launch_binds_notify_to_task_session_and_rewrites_brief() {
         format!("http://127.0.0.1:1234/mcp?caller={session}")
     );
     let command = &terminal.env["GITTERM_STARTUP_CMD"];
-    assert!(command.starts_with("gitterm-v6-agent acp-worker --agy agy"));
-    assert!(command.contains("--brief-file"));
-    assert!(command.contains("--auto-approve"));
+    let brief = root
+        .path()
+        .join("task-briefs")
+        .join(format!("{session}.md"));
+    assert_eq!(
+        shell_words::split(command).unwrap(),
+        [
+            sibling.to_str().unwrap(),
+            "acp-worker",
+            "--agy",
+            agy,
+            "--model",
+            "gemini-4-neon-high",
+            "--effort",
+            "high",
+            "--add-dir",
+            extra.to_str().unwrap(),
+            "--brief-file",
+            brief.to_str().unwrap(),
+            "--auto-approve",
+        ]
+    );
+    assert!(std::fs::read_to_string(brief).unwrap().contains(session));
     assert!(!command.contains("fixture-secret") && !command.contains("http://"));
+}
+
+#[tokio::test]
+async fn acp_worker_launch_preserves_inline_pinned_model_and_effort() {
+    let (root, mut executor, mut settings) = fixture();
+    let command = "agy --model=gemini-4-neon-high --effort=high";
+    assert!(crate::workers::command_pins_model(command));
+    settings.agent_presets[0].command = command.into();
+    let env = [(
+        crate::task_mcp::TASK_MCP_TOKEN_ENV.into(),
+        "fixture-secret".into(),
+    )];
+    let mut context = context(root.path(), &settings, &env);
+    let (exe, sibling) = fixture_worker_executables(root.path());
+    context.test_executable = Some(&exe);
+    executor
+        .launch_worker(&request("first"), &context)
+        .await
+        .unwrap();
+    let state = executor.terminals.0.lock().unwrap();
+    let argv = shell_words::split(&state.commands[0].0.env["GITTERM_STARTUP_CMD"]).unwrap();
+    assert_eq!(
+        argv[..8],
+        [
+            sibling.to_str().unwrap(),
+            "acp-worker",
+            "--agy",
+            "agy",
+            "--model",
+            "gemini-4-neon-high",
+            "--effort",
+            "high",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn acp_worker_launch_refuses_unsupported_presets_before_spawning() {
+    for (command, detail) in [
+        ("agy --unknown option", "--unknown"),
+        ("agy --model='unterminated", "quote"),
+        ("agy; echo unexpected", "expected an agy executable"),
+    ] {
+        let (root, mut executor, mut settings) = fixture();
+        settings.agent_presets[0].command = command.into();
+        let env = [(
+            crate::task_mcp::TASK_MCP_TOKEN_ENV.into(),
+            "fixture-secret".into(),
+        )];
+        let error = executor
+            .launch_worker(&request("first"), &context(root.path(), &settings, &env))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Antigravity worker command form"), "{error}");
+        assert!(error.contains(detail), "{error}");
+        assert!(executor.terminals.0.lock().unwrap().commands.is_empty());
+    }
+}
+
+fn fixture_worker_executables(root: &Path) -> (PathBuf, PathBuf) {
+    let dir = root.join("app binaries");
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("gitterm-v6");
+    let sibling = dir.join(format!("gitterm-v6-agent{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&sibling, "").unwrap();
+    (exe, sibling)
 }

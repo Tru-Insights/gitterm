@@ -85,25 +85,6 @@ pub fn terminal_command(
             .map(|endpoint| crate::task_mcp::configure_task_command(&command, endpoint))
             .unwrap_or(command)
     });
-    if runtime_startup_command.as_deref().is_some_and(|command| {
-        shell_words::split(command).ok().is_some_and(|words| {
-            words.first().is_some_and(|exe| exe == "gitterm-v6-agent")
-                && words.get(1).is_some_and(|arg| arg == "acp-worker")
-        })
-    }) {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe
-                .parent()
-                .filter(|dir| dir.join("gitterm-v6-agent").is_file())
-            {
-                let path = env.get("PATH").cloned().unwrap_or_default();
-                let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
-                if let Ok(path) = std::env::join_paths(paths) {
-                    env.insert("PATH".into(), path.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
     let runtime_startup_command = runtime_startup_command.map(|command| {
         env.get(crate::worker_process::PID_FILE_ENV)
             .map(|path| {
@@ -188,6 +169,38 @@ fi
         env,
         cwd: cwd.to_path_buf(),
     }
+}
+
+/// Only task worker launchers may opt into the auto-approving ACP adapter.
+pub fn worker_startup_command(command: &str) -> Result<String, String> {
+    worker_startup_command_at(command, std::env::current_exe)
+}
+
+pub(super) fn worker_startup_command_at(
+    command: &str,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<String, String> {
+    use crate::workers::{provider_for_command, WorkerProvider};
+    if provider_for_command(command) != WorkerProvider::Antigravity {
+        return Ok(command.to_string());
+    }
+
+    let args = crate::task_mcp::antigravity_worker_args(command)?;
+    let executable = current_exe().map_err(|e| format!("Locate GitTerm executable: {e}"))?;
+    let sibling =
+        executable.with_file_name(format!("gitterm-v6-agent{}", std::env::consts::EXE_SUFFIX));
+    if !sibling.is_absolute() || !sibling.is_file() {
+        return Err(format!(
+            "Antigravity worker requires the sibling gitterm-v6-agent at {}",
+            sibling.display()
+        ));
+    }
+    let path = sibling
+        .to_str()
+        .ok_or("The sibling gitterm-v6-agent path is not UTF-8")?;
+    Ok(shell_words::join(
+        std::iter::once(path).chain(args.iter().map(String::as_str)),
+    ))
 }
 
 pub fn check_delegation_run(

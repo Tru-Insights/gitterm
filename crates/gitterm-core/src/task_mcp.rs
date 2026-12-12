@@ -1249,13 +1249,6 @@ fn split_executable(command: &str) -> (&str, &str, &str) {
 /// endpoint from the terminal environment through its `gitterm-mcp`
 /// extension (see `pi-extensions/`). Other commands pass through unchanged.
 pub fn configure_task_command(command: &str, endpoint: &str) -> String {
-    if shell_words::split(command)
-        .ok()
-        .and_then(|words| words.into_iter().next())
-        .is_some_and(|exe| exe.rsplit('/').next() == Some("agy"))
-    {
-        return configure_antigravity_command(command);
-    }
     match split_executable(command).1 {
         "codex" => configure_codex_command(command, endpoint),
         "claude" => configure_claude_command(command, endpoint),
@@ -1265,59 +1258,63 @@ pub fn configure_task_command(command: &str, endpoint: &str) -> String {
 
 /// Replace the generated shell brief substitution with a file argument. All
 /// credentials stay in the environment and ACP session/new, never argv.
-pub fn configure_antigravity_command(command: &str) -> String {
-    let Ok(words) = shell_words::split(command) else {
-        return command.to_string();
-    };
+pub(crate) fn antigravity_worker_args(command: &str) -> Result<Vec<String>, String> {
+    let unsupported =
+        |detail: &str| format!("Unsupported Antigravity worker command form: {detail}");
+    let words = shell_words::split(command).map_err(|e| unsupported(&e.to_string()))?;
     let Some(exe) = words
         .first()
-        .filter(|exe| exe.rsplit('/').next() == Some("agy"))
+        .filter(|exe| crate::workers::executable_basename(exe).eq_ignore_ascii_case("agy"))
     else {
-        return command.to_string();
+        return Err(unsupported("expected an agy executable"));
     };
     let mut model = None;
     let mut effort = None;
     let mut dirs = Vec::new();
     let mut brief = None;
-    let mut rest = words[1..].iter();
-    while let Some(flag) = rest.next() {
-        let Some(value) = rest.next() else {
-            return command.to_string();
+    let mut rest = words[1..].iter().map(String::as_str);
+    while let Some(word) = rest.next() {
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag @ ("--model" | "--effort"), value)) => (flag, Some(value)),
+            _ => (word, None),
         };
-        match flag.as_str() {
-            "--model" => model = Some(value),
-            "--effort" => effort = Some(value),
-            "--add-dir" => dirs.push(value),
+        let mut value = || {
+            inline
+                .or_else(|| rest.next())
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| unsupported(&format!("{flag} requires a value")))
+        };
+        match flag {
+            "--model" => model = Some(value()?),
+            "--effort" => effort = Some(value()?),
+            "--add-dir" => dirs.push(value()?),
             "--prompt-interactive" => {
-                brief = value
+                brief = value()?
                     .strip_prefix("$(cat '")
                     .and_then(|s| s.strip_suffix("')"));
                 if brief.is_none() || rest.next().is_some() {
-                    return command.to_string();
+                    return Err(unsupported(
+                        "expected the generated brief after --prompt-interactive",
+                    ));
                 }
             }
-            _ => return command.to_string(),
+            _ => return Err(unsupported(&format!("unexpected argument {word:?}"))),
         }
     }
-    let mut args = vec![
-        "gitterm-v6-agent".to_string(),
-        "acp-worker".into(),
-        "--agy".into(),
-        exe.clone(),
-    ];
+    let mut args = vec!["acp-worker".into(), "--agy".into(), exe.clone()];
     for (flag, value) in [("--model", model), ("--effort", effort)] {
         if let Some(value) = value {
-            args.extend([flag.into(), value.clone()]);
+            args.extend([flag.into(), value.into()]);
         }
     }
     for dir in dirs {
-        args.extend(["--add-dir".into(), dir.clone()]);
+        args.extend(["--add-dir".into(), dir.into()]);
     }
     if let Some(brief) = brief {
         args.extend(["--brief-file".into(), brief.into()]);
     }
     args.push("--auto-approve".into());
-    shell_words::join(args)
+    Ok(args)
 }
 
 pub fn configure_codex_command(command: &str, endpoint: &str) -> String {
@@ -2854,19 +2851,16 @@ mod antigravity_worker_tests {
     use super::*;
 
     #[test]
-    fn task_mcp_antigravity_rewrite_quotes_options_brief_and_is_idempotent_without_secrets() {
+    fn task_mcp_antigravity_worker_args_preserve_quoted_paths_and_options() {
         for (exe, expected) in [
             ("agy", "agy"),
             ("'/opt/Antigravity CLI/agy'", "/opt/Antigravity CLI/agy"),
             ("\"/opt/Antigravity CLI/agy\"", "/opt/Antigravity CLI/agy"),
         ] {
             let command = format!("{exe} --model gemini-4-neon-high --effort high --add-dir '/extra one' --add-dir '/extra two' --prompt-interactive \"$(cat '/brief dir/worker.md')\"");
-            let configured =
-                configure_task_command(&command, "http://127.0.0.1:1/mcp?caller=endpoint-secret");
             assert_eq!(
-                shell_words::split(&configured).unwrap(),
+                antigravity_worker_args(&command).unwrap(),
                 [
-                    "gitterm-v6-agent",
                     "acp-worker",
                     "--agy",
                     expected,
@@ -2883,14 +2877,6 @@ mod antigravity_worker_tests {
                     "--auto-approve"
                 ]
             );
-            assert_eq!(configure_task_command(&configured, "changed"), configured);
-            assert!(!configured.contains("endpoint-secret"));
-            assert!(!configured.contains("GITTERM_V6_") && !configured.contains("http://"));
-            assert!(!configured.contains("$(cat"));
         }
-        assert_eq!(
-            configure_task_command("agy", "secret"),
-            "gitterm-v6-agent acp-worker --agy agy --auto-approve"
-        );
     }
 }

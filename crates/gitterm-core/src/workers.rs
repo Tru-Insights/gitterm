@@ -43,14 +43,41 @@ impl WorkerProvider {
     }
 }
 
+/// Split off the raw shell word so inserting flags leaves the rest of the
+/// preset's shell syntax intact.
+fn split_executable(command: &str) -> (&str, &str) {
+    let command = command.trim_start();
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None | Some('"'), '\\') => escaped = true,
+            (None, c) if c.is_ascii_whitespace() || ";|&<>()".contains(c) => {
+                return command.split_at(i);
+            }
+            _ => {}
+        }
+    }
+    (command, "")
+}
+
+pub(crate) fn executable_basename(executable: &str) -> &str {
+    executable.rsplit(['/', '\\']).next().unwrap_or(executable)
+}
+
 fn executable_name(command: &str) -> String {
-    let executable = command.split_whitespace().next().unwrap_or_default();
-    let executable = executable.trim_matches(['\'', '"']);
-    executable
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(executable)
-        .to_ascii_lowercase()
+    let (executable, _) = split_executable(command);
+    shell_words::split(executable)
+        .ok()
+        .and_then(|words| words.into_iter().next())
+        .map(|executable| executable_basename(&executable).to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 pub fn provider_for_command(command: &str) -> WorkerProvider {
@@ -214,8 +241,13 @@ pub fn default_worker_preset(presets: &[PresetRef<'_>]) -> Option<usize> {
 /// Whether the command already passes a model (`--model x`, `--model=x`,
 /// or `-m x`). Such a preset keeps its own model.
 pub fn command_pins_model(command: &str) -> bool {
-    command.split_whitespace().skip(1).any(|word| {
-        word == "--model" || word.starts_with("--model=") || word == "-m" || word.starts_with("-m=")
+    shell_words::split(command).is_ok_and(|words| {
+        words.iter().skip(1).any(|word| {
+            word == "--model"
+                || word.starts_with("--model=")
+                || word == "-m"
+                || word.starts_with("-m=")
+        })
     })
 }
 
@@ -328,13 +360,8 @@ pub fn with_model_flag(command: &str, model: &str) -> Result<String, String> {
     if command_pins_model(command) {
         return Err(format!("the command already names a model: {command}"));
     }
-    let trimmed = command.trim();
-    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    Ok(format!(
-        "{} {flag} {model}{}",
-        &trimmed[..end],
-        &trimmed[end..]
-    ))
+    let (executable, rest) = split_executable(command.trim());
+    Ok(format!("{executable} {flag} {model}{rest}"))
 }
 
 /// `command` with the worker's effort and extra writable folders added
@@ -407,14 +434,8 @@ fn with_launch_options_for_shell(
         options.push("--add-dir".to_string());
         options.push(shell_word(&dir.to_string_lossy()));
     }
-    let trimmed = command.trim();
-    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    Ok(format!(
-        "{} {}{}",
-        &trimmed[..end],
-        options.join(" "),
-        &trimmed[end..]
-    ))
+    let (executable, rest) = split_executable(command.trim());
+    Ok(format!("{executable} {}{rest}", options.join(" ")))
 }
 
 /// The extra writable folders a saved launch command passes with

@@ -831,13 +831,7 @@ pub fn turn_status(stop_reason: Option<&str>, interrupted: bool) -> TurnStatus {
 /// unless GitTerm had cancelled the turn.
 pub fn prompt_reply(msg: &Value, interrupted: bool) -> (TurnStatus, Value) {
     match msg.get("error").filter(|e| !e.is_null()) {
-        Some(error) if interrupted => {
-            acp_log(&format!(
-                "prompt failed after cancel: {}",
-                rpc_error_text(error)
-            ));
-            (TurnStatus::Interrupted, Value::Null)
-        }
+        Some(_) if interrupted => (TurnStatus::Interrupted, Value::Null),
         Some(error) => (TurnStatus::Failed(rpc_error_text(error)), Value::Null),
         None => (
             turn_status(msg["result"]["stopReason"].as_str(), interrupted),
@@ -1757,6 +1751,24 @@ pub async fn run_session_harness(
         launch,
         commands,
         crate::chat::runtime::EventSink::Harness(events),
+        None,
+    )
+    .await;
+}
+
+/// The worker's stop signal also interrupts a pending protocol write.
+#[cfg(feature = "runtime")]
+pub async fn run_worker_session_harness(
+    launch: super::acp_launch::Launch,
+    commands: tokio::sync::mpsc::UnboundedReceiver<crate::chat::types::HarnessCommand>,
+    events: tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
+    runtime::run_session(
+        launch,
+        commands,
+        crate::chat::runtime::EventSink::Harness(events),
+        Some(shutdown),
     )
     .await;
 }

@@ -210,8 +210,10 @@ impl Session {
                         rt.block_on(async move {
                             match prepare(close_token.clone()) {
                                 Ok(launch) => {
-                                    crate::harness::acp::runtime::run_session(launch, cmd_rx, sink)
-                                        .await
+                                    crate::harness::acp::runtime::run_session(
+                                        launch, cmd_rx, sink, None,
+                                    )
+                                    .await
                                 }
                                 Err(error) => {
                                     sink.emit(HarnessEvent::Error(error));

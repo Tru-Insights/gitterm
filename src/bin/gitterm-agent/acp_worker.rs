@@ -2,7 +2,7 @@
 use gitterm_core::{
     chat::types::{HarnessCommand, HarnessEvent, RuntimeDecision},
     harness::{
-        acp::{run_session_harness, AcpAgent, AcpMcpServer},
+        acp::{run_worker_session_harness, AcpAgent, AcpMcpServer},
         acp_launch::{self, AcpSessionConfig},
     },
     task_commands::mcp_protocol::*,
@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 type WorkerError = Box<dyn Error + Send + Sync>;
 
@@ -98,6 +98,29 @@ async fn notify(url: &str, token: &str) -> Result<(), WorkerError> {
     Ok(())
 }
 
+// Register both Unix handlers before returning the future. The ACP child
+// can start running as soon as the harness is spawned on another thread.
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
+}
+
 pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> {
     let options = Options::parse(args)?;
     let task_url = loopback_url(&required_env(TASK_MCP_URL_ENV)?, TASK_MCP_URL_ENV)?;
@@ -159,14 +182,13 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
         wire_log_dir: None,
         guidelines: None,
     };
-    // Register before spawning so a stop during the handshake still reaps the child.
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
+    let signal = shutdown_signal()?;
+    tokio::pin!(signal);
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (events, mut event_rx) = mpsc::unbounded_channel();
-    let harness = tokio::spawn(run_session_harness(
+    let (stop, shutdown) = oneshot::channel();
+    let mut stop = Some(stop);
+    let harness = tokio::spawn(run_worker_session_harness(
         acp_launch::local_launch(
             env!("CARGO_PKG_VERSION"),
             config,
@@ -175,6 +197,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
         ),
         command_rx,
         events,
+        shutdown,
     ));
     let (input, mut input_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -197,17 +220,8 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                 stopping = true;
             }
             tokio::select! {
-                _ = &mut interrupt, if !stopping => {
-                    commands.send(HarnessCommand::Shutdown)?;
-                    stopping = true;
-                }
-                _ = async {
-                    #[cfg(unix)]
-                    terminate.recv().await;
-                    #[cfg(not(unix))]
-                    std::future::pending::<()>().await;
-                }, if !stopping => {
-                    commands.send(HarnessCommand::Shutdown)?;
+                _ = &mut signal, if !stopping => {
+                    drop(stop.take());
                     stopping = true;
                 }
                 line = input_rx.recv(), if ready && !eof && !stopping => {
@@ -224,7 +238,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                 event = event_rx.recv() => {
                     let Some(event) = event else { failed = true; break };
                     match event {
-                        HarnessEvent::Ready { .. } => {
+                        HarnessEvent::Ready { .. } if !stopping => {
                             ready = true;
                             println!("[Antigravity ready]");
                             if let Some(brief) = brief.take() {
@@ -236,7 +250,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                         HarnessEvent::ItemStarted { kind, .. } => println!("\n[tool: {kind:?}]"),
                         HarnessEvent::ItemInputDelta { partial_json, .. } => print!("{partial_json}"),
                         HarnessEvent::ItemCompleted { output, .. } => println!("{output}"),
-                        HarnessEvent::RuntimeRequest { request_id, .. } => {
+                        HarnessEvent::RuntimeRequest { request_id, .. } if !stopping => {
                             let decision = if options.auto_approve {
                                 RuntimeDecision::Allow { updated_input: None, remember: None }
                             } else { RuntimeDecision::Deny { message: "acp-worker requires --auto-approve to allow tools".into() } };
@@ -246,19 +260,24 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
                             pending = pending.saturating_sub(1);
                             println!("\n[turn complete: {status:?}]");
                             print!("\n> ");
-                            if let Some(url) = &notify_url {
-                                if notify(url, &task_token).await.is_err() { eprintln!("acp-worker: turn-complete notification failed"); }
+                            if let Some(url) = notify_url.as_ref().filter(|_| !stopping) {
+                                tokio::select! {
+                                    _ = &mut signal => {
+                                        drop(stop.take());
+                                        stopping = true;
+                                    }
+                                    result = notify(url, &task_token) => {
+                                        if result.is_err() {
+                                            eprintln!("acp-worker: turn-complete notification failed");
+                                        }
+                                    }
+                                }
                             }
                         }
                         HarnessEvent::Error(error) => {
-                            // Do not propagate a reflected credential from an ACP error to the PTY.
-                            let mut error = error.replace(&task_token, "<redacted>");
-                            if let Ok(token) = std::env::var(BROWSER_MCP_TOKEN_ENV) {
-                                if !token.is_empty() { error = error.replace(&token, "<redacted>"); }
-                            }
                             eprintln!("acp-worker: {error}");
                             failed = true;
-                            let _ = commands.send(HarnessCommand::Shutdown);
+                            drop(stop.take());
                             stopping = true;
                         }
                         HarnessEvent::ProcessExited { code } => {
@@ -273,7 +292,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
         }
         Ok(())
     }.await;
-    let _ = commands.send(HarnessCommand::Shutdown);
+    drop(stop);
     let harness_result = harness.await;
     outcome?;
     harness_result?;
@@ -286,6 +305,31 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<(), WorkerError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_worker_catches_sigint_before_first_poll() {
+        // The unfixed code would apply the default SIGINT disposition here.
+        // Use a subprocess so the regression cannot kill the whole suite.
+        const CHILD: &str = "GITTERM_ACP_SIGINT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "acp_worker::tests::acp_worker_catches_sigint_before_first_poll",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        let signal = shutdown_signal().unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        tokio::time::timeout(Duration::from_secs(3), signal)
+            .await
+            .expect("SIGINT was not registered synchronously");
+    }
 
     #[test]
     fn acp_worker_urls_only_allow_http_loopback_without_credentials() {

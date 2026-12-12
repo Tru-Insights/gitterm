@@ -34,6 +34,8 @@ pub struct LaunchContext<'a> {
     pub codex_runs: usize,
     /// Existing browser command adapter; core has no browser dependency.
     pub configure_browser: fn(&str, &str) -> String,
+    #[cfg(test)]
+    pub(crate) test_executable: Option<&'a Path>,
 }
 
 #[derive(Debug)]
@@ -620,6 +622,17 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     &command,
                     saved.is_some_and(|workspace| workspace.claude_in_chrome),
                 ))
+            })
+            .transpose()?;
+        let command = command
+            .map(|command| {
+                #[cfg(test)]
+                if let Some(exe) = context.test_executable {
+                    return crate::task_host::command::worker_startup_command_at(&command, || {
+                        Ok(exe.to_path_buf())
+                    });
+                }
+                crate::task_host::command::worker_startup_command(&command)
             })
             .transpose()?;
         let refs: Vec<_> = env

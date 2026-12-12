@@ -2,6 +2,7 @@
 """Synthetic ACP peer; never loads an account or runs tools."""
 import json
 import os
+import signal
 import sys
 
 def record(value):
@@ -18,25 +19,45 @@ record(dict(pid=os.getpid(), args=sys.argv[1:], env={key: os.environ.get(key) fo
     'GITTERM_V6_TASK_MCP_TOKEN', 'GITTERM_V6_BROWSER_MCP_TOKEN', 'GITTERM_V6_WORKER_NOTIFY_URL']}))
 prompt_id = None
 turn = 0
+behavior = os.environ.get('ACP_WORKER_FAIL')
+reflected = ''
 for line in sys.stdin:
     frame = json.loads(line)
     record(frame)
     method = frame.get('method')
     ident = frame.get('id')
     if method == 'initialize':
-        if os.environ.get('ACP_WORKER_FAIL') == 'handshake':
+        if behavior == 'handshake':
             send(dict(id=ident, error=dict(code=-32603, message='synthetic startup failure')))
-        elif os.environ.get('ACP_WORKER_FAIL') == 'exit':
+        elif behavior == 'exit':
             sys.exit(7)
-        else:
+        elif behavior != 'stall-handshake':
             reply(ident, dict(protocolVersion=1, agentCapabilities=dict(mcpCapabilities=dict(http=True))))
     elif method == 'session/new':
+        if behavior in ['reflect-error', 'reflect-failed-turn']:
+            task, browser = [server['headers'][0]['value'] for server in frame['params']['mcpServers']]
+            reflected = task + ' / ' + browser.split(' ', 1)[1]
+            print('reflected stderr: ' + reflected, file=sys.stderr, flush=True)
+            if behavior == 'reflect-error':
+                send(dict(id=ident, error=dict(code=-32603, message='reflected startup error: ' + reflected)))
+                continue
         reply(ident, dict(sessionId='fake-session', configOptions=[dict(
             id='thought_level', category='thought_level', currentValue='low',
             options=[dict(value='low', name='Low'), dict(value='high', name='High')])]))
     elif method in ['session/set_model', 'session/set_config_option']:
         reply(ident, {})
+        if behavior == 'stall-prompt' and method == 'session/set_config_option':
+            # Read one byte to prove the large prompt write has started,
+            # then leave the rest blocked in the pipe until the worker kills us.
+            signal.alarm(25)
+            if os.read(sys.stdin.fileno(), 1) == b'{':
+                record(dict(blocked_prompt=True))
+                while True:
+                    signal.pause()
     elif method == 'session/prompt':
+        if behavior == 'reflect-failed-turn':
+            send(dict(id=ident, error=dict(code=-32603, message='reflected failed turn: ' + reflected)))
+            continue
         prompt_id = ident
         turn += 1
         for update, text in [('agent_thought_chunk', 'synthetic thinking'), ('agent_message_chunk', 'synthetic answer')]:

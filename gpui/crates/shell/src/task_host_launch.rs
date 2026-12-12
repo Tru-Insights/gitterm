@@ -2209,9 +2209,8 @@ impl TaskHostOwner {
         };
         let chrome =
             saved_workspace(&task.workspace.name, cx).is_some_and(|ws| ws.claude_in_chrome);
-        Ok(gitterm_core::harness::claude::configure_terminal_chrome(
-            &command, chrome,
-        ))
+        let command = gitterm_core::harness::claude::configure_terminal_chrome(&command, chrome);
+        gitterm_core::task_host::command::worker_startup_command(&command)
     }
 
     /// Iced's `launch_instructions`: the change guidelines, the documents

@@ -22046,6 +22046,19 @@ impl App {
             );
             gitterm::harness::claude::configure_terminal_chrome(&command, claude_in_chrome)
         });
+        let launch_command = match launch_command {
+            Some(command) if task_launch => {
+                match gitterm_core::task_host::command::worker_startup_command(&command) {
+                    Ok(command) => Some(command),
+                    Err(error) => {
+                        eprintln!("[tasks] refuse worker launch: {error}");
+                        self.task_ui_error = Some(error);
+                        return tab;
+                    }
+                }
+            }
+            other => other,
+        };
         let settings = Self::build_terminal_settings(
             &repo_path,
             launch_command.as_deref(),

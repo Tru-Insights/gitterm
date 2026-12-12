@@ -50,6 +50,7 @@ impl Fixture {
             .arg(self.root.path().join("extra two"))
             .arg("--brief-file")
             .arg(&self.brief)
+            .current_dir(self.root.path())
             .env(
                 TASK_MCP_URL_ENV,
                 format!("{endpoint}/mcp?caller=fixture-session"),
@@ -147,6 +148,25 @@ async fn output(child: Child) -> std::process::Output {
         .await
         .expect("worker did not exit")
         .unwrap()
+}
+
+async fn wait_for_peer(fixture: &Fixture, predicate: impl Fn(&Value) -> bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let trace = std::fs::read_to_string(&fixture.trace).unwrap_or_default();
+            if trace
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|frame| predicate(&frame))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fake ACP peer did not reach the expected state");
 }
 fn assert_reaped(pid: &Value) {
     assert_eq!(
@@ -366,6 +386,31 @@ async fn acp_worker_startup_failure_is_nonzero_and_reaps_child() {
         assert!(!result.status.success());
         assert_reaped(&fixture.frames()[0]["pid"]);
     }
+
+    use std::os::unix::process::ExitStatusExt;
+    let fixture = Fixture::new();
+    let child = fixture
+        .command("http://127.0.0.1:1")
+        .env("ACP_WORKER_FAIL", "stall-handshake")
+        .spawn()
+        .unwrap();
+    wait_for_peer(&fixture, |frame| frame["method"] == "initialize").await;
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) },
+        0
+    );
+    let result = output(child).await;
+    assert!(
+        !result.status.success(),
+        "the ACP handshake never completed"
+    );
+    assert_eq!(
+        result.status.signal(),
+        None,
+        "SIGINT killed the worker directly"
+    );
+    assert!(fixture.frames().last().unwrap()["eof"] == true);
+    assert_reaped(&fixture.frames()[0]["pid"]);
 }
 
 #[tokio::test]
@@ -402,4 +447,85 @@ async fn acp_worker_browser_and_notify_are_optional_and_bare_agy_resolves_on_pat
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0]["name"], "gitterm-tasks");
     assert_reaped(&frames[0]["pid"]);
+}
+
+#[tokio::test]
+async fn acp_worker_redacts_reflected_mcp_headers_from_logs_errors_and_turn_status() {
+    for (behavior, diagnostic) in [
+        ("reflect-error", "reflected startup error:"),
+        ("reflect-failed-turn", "reflected failed turn:"),
+    ] {
+        let fixture = Fixture::new();
+        let child = fixture
+            .command("http://127.0.0.1:1")
+            .env("ACP_WORKER_FAIL", behavior)
+            .env_remove(WORKER_NOTIFY_URL_ENV)
+            .spawn()
+            .unwrap();
+        let result = output(child).await;
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("reflected stderr: <redacted> / <redacted>"),
+            "{stderr}"
+        );
+        let redacted = format!("{diagnostic} <redacted> / <redacted>");
+        assert!(stderr.contains(&redacted), "{stderr}");
+        if behavior == "reflect-failed-turn" {
+            assert!(stdout.contains(&redacted), "{stdout}");
+        }
+        for secret in ["fixture-task-secret", "fixture-browser-secret"] {
+            assert!(!stdout.contains(secret), "exposed credential in stdout");
+            assert!(!stderr.contains(secret), "exposed credential in stderr");
+        }
+        assert_reaped(&fixture.frames()[0]["pid"]);
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_sigterm_interrupts_blocked_prompt_write_and_reaps_child() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.brief, "x".repeat(1024 * 1024)).unwrap();
+    let child = fixture
+        .command("http://127.0.0.1:1")
+        .env("ACP_WORKER_FAIL", "stall-prompt")
+        .env_remove(WORKER_NOTIFY_URL_ENV)
+        .spawn()
+        .unwrap();
+    wait_for_peer(&fixture, |frame| frame["blocked_prompt"] == true).await;
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let result = tokio::time::timeout(Duration::from_secs(8), child.wait_with_output())
+        .await
+        .expect("SIGTERM did not stop a worker with a blocked ACP write")
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_reaped(&fixture.frames()[0]["pid"]);
+}
+
+#[tokio::test]
+async fn acp_worker_eof_reaps_child_even_when_initial_brief_write_stalls() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.brief, "x".repeat(1024 * 1024)).unwrap();
+    let mut child = fixture
+        .command("http://127.0.0.1:1")
+        .env("ACP_WORKER_FAIL", "stall-prompt")
+        .env_remove(WORKER_NOTIFY_URL_ENV)
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    wait_for_peer(&fixture, |frame| frame["blocked_prompt"] == true).await;
+    let result = tokio::time::timeout(Duration::from_secs(13), child.wait_with_output())
+        .await
+        .expect("EOF did not stop a worker with a blocked ACP write")
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("timed out writing"));
+    assert_reaped(&fixture.frames()[0]["pid"]);
 }
