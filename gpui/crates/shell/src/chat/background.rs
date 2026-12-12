@@ -72,7 +72,7 @@ impl ChatPane {
         };
         let workspaces = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map(|s| s.workspaces.clone())
+            .map(|s| s.workspaces.to_vec())
             .unwrap_or_default();
         if let Err(error) = self.shutdown.enqueue_snapshot_maintenance(snapshot_job(
             tab.services.state_root().into(),
@@ -180,7 +180,7 @@ impl crate::Shell {
                 runtime.close_turn_snapshots();
             }
         }
-        let mut workspaces = source.workspaces.clone();
+        let mut workspaces = source.workspaces.to_vec();
         workspaces.extend(saved.closed.clone());
         workspaces.push(workspace.clone());
         if let Err(error) = self
@@ -207,7 +207,7 @@ impl crate::Shell {
             .chat_shutdown
             .enqueue_snapshot_maintenance(snapshot_job(
                 source.config.clone(),
-                source.workspaces.clone(),
+                source.workspaces.to_vec(),
                 None,
             ))
         {

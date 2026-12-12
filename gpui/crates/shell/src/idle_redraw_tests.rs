@@ -329,10 +329,11 @@ fn measure_fixture_files(source: &std::path::Path) {
         .save(&prs::WatchFile::path_in(source))
         .unwrap();
     std::fs::write(source.join("remote-agents.json"), b"{}").unwrap();
+    let catalog = workspace_config::IcedCatalog::from_document(source, file.clone());
     let saved_round = || {
         workspace_bar::SavedFacts::read_from(
             source,
-            &file.workspaces,
+            &catalog,
             &Default::default(),
             workspace_bar::Colors::new(true),
             &data::TaskSource::iced(source),
@@ -452,7 +453,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
                     chat::ChatPane::history(
                         shutdown.clone(),
                         chat::SavedChat {
-                            uid: format!("budget-{}", session.id.0),
+                            uid: format!("budget-{}", session.id.token()),
                             cwd: root.path().into(),
                             provider: root.path().join("provider"),
                             session_id: Some("fixture-chat".into()),

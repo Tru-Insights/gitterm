@@ -130,7 +130,7 @@ impl ChatPane {
         if let Some((workspace, _)) = self.tab_context {
             binding
                 .host
-                .set_chat_workspace(binding.chat.chat_id(), workspace.0);
+                .set_chat_workspace(binding.chat.chat_id(), workspace.token());
         }
         let conversation = &self.controller.adapter.state().conversation;
         let previous_len = binding.cursor;

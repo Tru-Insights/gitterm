@@ -134,6 +134,15 @@ impl FilesView {
         };
         if let Some(owner) = this.owner.clone() {
             cx.observe(&owner, |this, _, cx| this.sync(cx)).detach();
+            cx.subscribe(
+                &owner,
+                |this, _, published: &crate::owner::CatalogPublished, cx| {
+                    if published.changed_files.contains(&this.workspace) {
+                        this.sync(cx);
+                    }
+                },
+            )
+            .detach();
             cx.subscribe(&owner, |this, _, event: &crate::FileOpen, cx| {
                 if event.workspace == this.workspace {
                     this.selected_file = event.from_files.then(|| event.path.clone());
@@ -268,57 +277,36 @@ impl FilesView {
         let Some(owner) = self.owner.clone() else {
             return;
         };
-        let Some((key, tab, index)) = self.session.and_then(|id| {
+        let Some((binding, tab)) = self.session.and_then(|id| {
             let owner = owner.read(cx);
-            let saved = owner.iced_workspace(self.workspace)?;
-            let index = owner
-                .iced_sessions(saved)
-                .iter()
-                .position(|session| session.id == id)?;
+            let row = owner.saved_workspace_for_edit(self.workspace).ok()?;
+            let tab = owner.iced_tab(self.workspace, id)?;
             Some((
-                gitterm_core::park::Key {
-                    name: saved.name.clone(),
-                    dir: saved.dir.clone(),
-                },
-                saved.tabs.get(index)?.clone(),
-                index,
+                crate::workspace_config::SavedWorkspaceTarget::of(row),
+                crate::workspace_config::SavedTabTarget::of(tab),
             ))
         }) else {
             return;
         };
         let root = store.root().to_path_buf();
         let save = store.try_edit_workspaces(move |file| {
-            let mut matches = file
-                .workspaces
-                .iter_mut()
-                .filter(|saved| key.matches(saved));
-            let workspace = matches
-                .next()
-                .ok_or("Browse directory: workspace is no longer saved")?;
-            if matches.next().is_some() {
-                return Err("Browse directory: workspace identity is ambiguous".into());
-            }
-            let saved = if let Some(uid) = &tab.session_uid {
-                workspace
-                    .tabs
-                    .iter_mut()
-                    .find(|saved| saved.session_uid.as_ref() == Some(uid))
-            } else {
-                workspace.tabs.get_mut(index).filter(|saved| {
-                    saved.dir == tab.dir
-                        && saved.repo_dir == tab.repo_dir
-                        && saved.chat_session_id == tab.chat_session_id
-                })
-            }
-            .ok_or("Browse directory: session is no longer saved")?;
-            saved.dir = directory.to_string_lossy().into_owned();
+            let index = binding.index(file)?;
+            let tabs = &mut file.workspaces[index].tabs;
+            let index = tab
+                .index(tabs)?
+                .ok_or("Browse directory: session is no longer saved")?;
+            tabs[index].dir = directory.to_string_lossy().into_owned();
             Ok(())
         });
-        let work = cx.background_executor().spawn(async move { save.wait() });
+        let work = cx
+            .background_executor()
+            .spawn(async move { save.wait_ordered() });
         cx.spawn(async move |_, cx| {
             let saved = work.await;
             owner.update(cx, |owner, cx| match saved {
-                Ok(file) => owner.apply_desktop_document(&root, file, cx),
+                Ok(file) => {
+                    owner.apply_desktop_ack(&root, file, cx);
+                }
                 Err(error) => {
                     owner.error = Some(format!("Save session directory: {error}"));
                     cx.notify();

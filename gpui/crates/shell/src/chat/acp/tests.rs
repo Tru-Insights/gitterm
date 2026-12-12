@@ -588,17 +588,18 @@ fn case_f2_background_restore_launches_only_selected_acp(cx: &mut gpui::TestAppC
     background.done_at = Some("2026-01-01T00:00:00Z".into());
     let (shell, cx) = shell(cx, &root, serde_json::json!([workspace, background]));
     shell.update_in(cx, |shell, window, cx| {
-        shell.restore_live_workspace_sessions(crate::WorkspaceId(2), window, cx)
+        shell.restore_live_workspace_sessions(crate::WorkspaceId::fixture(2), window, cx)
     });
     cx.run_until_parked();
-    let (selected, first_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(2), 0, cx));
-    let (_, second_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(2), 1, cx));
+    let (selected, first_chat) =
+        cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 0, cx));
+    let (_, second_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 1, cx));
     assert!(first_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
     assert!(second_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
     assert_eq!(launches(&first) + launches(&second), 0);
     shell.update_in(cx, |shell, window, cx| {
-        shell.reopen_workspace(crate::WorkspaceId(2), window, cx);
-        shell.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        shell.reopen_workspace(crate::WorkspaceId::fixture(2), window, cx);
+        shell.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
         shell.select_session_id(selected, window, cx);
     });
     wait(&first_chat, cx, |pane| pane.controller.ready);
@@ -623,13 +624,13 @@ fn case_f3_startup_selection_resumes_saved_acp(cx: &mut gpui::TestAppContext) {
     workspace.tabs = vec![terminal, saved(&root, Some("placeholder-startup-session"))];
     let (shell, cx) = shell(cx, &root, serde_json::json!([workspace]));
     let selected = shell.read_with(cx, |shell, _| {
-        shell.workspace(crate::WorkspaceId(1)).sessions[1].id
+        shell.workspace(crate::WorkspaceId::fixture(1)).sessions[1].id
     });
     assert_eq!(launches(&root), 0);
     shell.update_in(cx, |shell, window, cx| {
         shell.select_session_id(selected, window, cx)
     });
-    let (_, pane) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId(1), 1, cx));
+    let (_, pane) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(1), 1, cx));
     wait(&pane, cx, |pane| pane.controller.ready);
     assert_eq!(launches(&root), 1);
     assert!(wire(&root).iter().any(|f| f["method"] == "session/load"

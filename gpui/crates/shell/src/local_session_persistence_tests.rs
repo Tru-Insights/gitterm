@@ -179,7 +179,7 @@ fn tru274_live_selection_matches_iced_and_restart_restores(cx: &mut TestAppConte
     golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
     shell.update_in(cx, |s, window, cx| {
-        s.select_workspace_id(crate::WorkspaceId(2), window, cx)
+        s.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx)
     });
     tru274_wait(&shell, cx);
     expected.active_workspace = 1; // Iced selection Persist: open ordinal.
@@ -187,8 +187,8 @@ fn tru274_live_selection_matches_iced_and_restart_restores(cx: &mut TestAppConte
     shell.update_in(cx, |s, window, cx| {
         let id = s.active(cx).sessions[1].id;
         s.select_session_id(id, window, cx);
-        s.select_workspace_id(crate::WorkspaceId(1), window, cx);
-        s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        s.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
+        s.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
         let first = s.active(cx).sessions[0].id;
         s.select_session_id(first, window, cx);
         s.select_session_id(id, window, cx);
@@ -201,7 +201,7 @@ fn tru274_live_selection_matches_iced_and_restart_restores(cx: &mut TestAppConte
     // selection input is V6; GPUI layout files contain no workspace selection.
     let (restored, cx) = golive19_shell(&fixture, &host, cx);
     restored.read_with(cx, |s, cx| {
-        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId(2)));
+        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId::fixture(2)));
         let state = s.active(cx);
         assert_eq!(state.active_session, Some(state.sessions[1].id));
         assert!(crate::pane_id_visible(
@@ -241,7 +241,7 @@ fn tru274_preview_local_tabs_and_selection_never_write_v6(cx: &mut TestAppContex
         .unwrap()
     });
     shell.update_in(cx, |s, window, cx| {
-        s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+        s.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
         let id = s.active(cx).sessions[1].id;
         s.select_session_id(id, window, cx);
         s.new_terminal(window, cx);
@@ -373,7 +373,7 @@ fn tru274_f2_close_bottom_removes_descriptor_and_does_not_restore(cx: &mut TestA
         shell.update_in(cx, |s, window, cx| {
             let state = s.active(cx);
             let terminal = state.store.terminals.as_ref().unwrap().iter().rev().find(|t| t.bottom).unwrap();
-            let target = state.panes[&crate::session_pane_id(crate::SessionId(terminal.id))].read(cx).session.clone().unwrap();
+            let target = state.panes[&crate::session_pane_id(state.store.session_names[&terminal.id])].read(cx).session.clone().unwrap();
             s.close_target_with(&target, true, window, cx);
         });
         tru274_wait(&shell, cx);
@@ -539,10 +539,10 @@ fn tru274_open_folder_case(name: &str, picker: bool, cx: &mut TestAppContext) {
     wait_until(cx, |cx| shell.read_with(cx, |s, cx| {
         let owner = s.owner.read(cx);
         assert!(owner.error.is_none(), "{:?}", owner.error);
-        owner.iced_workspace(crate::WorkspaceId(1)).unwrap().tabs.len() == 3
+        owner.iced_workspace(crate::WorkspaceId::fixture(1)).unwrap().tabs.len() == 3
     }));
     tru274_wait(&shell, cx);
-    let tab = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId(1)).unwrap().tabs[2].clone());
+    let tab = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId::fixture(1)).unwrap().tabs[2].clone());
     assert_eq!(tab.dir, folder.to_string_lossy());
     assert_eq!(tab.startup_command, None);
     assert_eq!(tab.repo_dir.as_deref(), Some(folder.to_str().unwrap()));
@@ -595,10 +595,10 @@ fn tru274_ev128_workspace_created_restores_folder_settings_and_claude(cx: &mut T
     wait_until(cx, |cx| shell.read_with(cx, |s, cx| {
         let owner = s.owner.read(cx);
         assert!(owner.error.is_none(), "{:?}", owner.error);
-        owner.iced_catalog().unwrap().workspaces.len() == 3
+        owner.iced_catalog().unwrap().workspaces().len() == 3
     }));
     tru274_wait(&shell, cx);
-    let saved = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId(3)).unwrap().clone());
+    let saved = shell.read_with(cx, |s, cx| s.owner.read(cx).iced_workspace(crate::WorkspaceId::fixture(3)).unwrap().clone());
     assert_eq!(saved.name, "Closed");
     assert_eq!(saved.tabs.len(), 1);
     assert_eq!(saved.tabs[0].startup_command.as_deref(), Some("claude"));
@@ -619,9 +619,9 @@ fn tru274_ev128_workspace_created_restores_folder_settings_and_claude(cx: &mut T
         picker.update_in(cx, |p, window, cx| p.navigate(gitterm_core::remote::source::SourcePath::Local(duplicate.clone()), window, cx));
         wait_until(cx, |cx| picker.read_with(cx, |p, _| !p.files().loading && p.files().error.is_none()));
         picker.update(cx, |p, cx| p.confirm(cx));
-        wait_until(cx, |cx| shell.read_with(cx, |s, cx| s.owner.read(cx).iced_catalog().unwrap().workspaces.len() == count));
+        wait_until(cx, |cx| shell.read_with(cx, |s, cx| s.owner.read(cx).iced_catalog().unwrap().workspaces().len() == count));
         tru274_wait(&shell, cx);
-        assert_eq!(shell.read_with(cx, |s, cx| s.active_workspace(cx)), Some(crate::WorkspaceId(count as u64)));
+        assert_eq!(shell.read_with(cx, |s, cx| s.active_workspace(cx)), Some(crate::WorkspaceId::fixture(count as u64)));
     }
     golive19_stop(&shell, cx);
     host.update(cx, |host, _| host.shutdown());
@@ -669,7 +669,7 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
         assert_eq!(o.model.session_contexts[&session].terminal_dir.as_ref(), Some(&cwd));
         assert_eq!(o.model.workspaces[0].root, other);
         assert!(o.model.workspaces[0].status.is_git_repo);
-        assert_eq!(o.files[&crate::WorkspaceId(1)].root, cwd);
+        assert_eq!(o.files[&crate::WorkspaceId::fixture(1)].root, cwd);
     });
     // A duplicate title must not reset an already completed poll.
     tru274_terminal_title(&terminal, &cwd.to_string_lossy(), cx);
@@ -684,7 +684,7 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
         owner.read_with(cx, |o, _| {
             let expected = if destination.starts_with(&git.repo) { &git.repo } else { &other };
             assert_eq!(&o.model.workspaces[0].root, expected);
-            assert_eq!(&o.files[&crate::WorkspaceId(1)].root, destination);
+            assert_eq!(&o.files[&crate::WorkspaceId::fixture(1)].root, destination);
         });
     }
     golive19_stop(&shell, cx);
@@ -743,13 +743,13 @@ fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut Test
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
     // Both duplicates have live panes before publication; preserve the first one's entities.
     shell.update_in(cx, |s, window, cx| {
-        s.select_workspace_id(crate::WorkspaceId(1), window, cx);
-        s.restore_live_workspace_sessions(crate::WorkspaceId(1), window, cx);
-        s.select_workspace_id(crate::WorkspaceId(2), window, cx);
-        s.restore_live_workspace_sessions(crate::WorkspaceId(2), window, cx);
+        s.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId::fixture(1), window, cx);
+        s.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
+        s.restore_live_workspace_sessions(crate::WorkspaceId::fixture(2), window, cx);
     });
     let first_live = shell.read_with(cx, |s, cx| {
-        let state = s.workspace(crate::WorkspaceId(1));
+        let state = s.workspace(crate::WorkspaceId::fixture(1));
         assert!(!state.panes.is_empty());
         (state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(),
          state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(),
@@ -762,15 +762,15 @@ fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut Test
     assert_eq!(saved.workspaces[1].tabs.len(), 3);
     assert_eq!(saved.active_workspace, 1);
     shell.read_with(cx, |s, cx| {
-        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId(2)));
-        let state = s.workspace(crate::WorkspaceId(1));
+        assert_eq!(s.active_workspace(cx), Some(crate::WorkspaceId::fixture(2)));
+        let state = s.workspace(crate::WorkspaceId::fixture(1));
         assert_eq!(state.sessions.iter().map(|session| session.id).collect::<Vec<_>>(), first_live.0);
         assert_eq!(state.panes.iter().map(|(id, pane)| (id.clone(), pane.entity_id(), pane.read(cx).session.clone(), pane.read(cx).terminal_alive())).collect::<Vec<_>>(), first_live.1);
         assert_eq!(state.active_session, first_live.2);
         let catalog = s.owner.read(cx).iced_catalog().unwrap();
-        assert_eq!(catalog.active, saved.active_workspace);
-        assert_eq!(serde_json::to_value(&catalog.workspaces).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
-        assert_eq!(serde_json::to_value(&catalog.closed).unwrap(), serde_json::json!([]));
+        assert_eq!(catalog.active, catalog.open().nth(saved.active_workspace).map(|(id, _)| id));
+        assert_eq!(serde_json::to_value(catalog.workspaces()).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
+        assert_eq!(serde_json::to_value(catalog.closed()).unwrap(), serde_json::json!([]));
         assert_eq!(serde_json::to_value(&catalog.repos).unwrap(), serde_json::to_value(&saved.repos).unwrap());
     });
     expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
@@ -855,7 +855,7 @@ fn tru274_final_worker_close_keeps_active_chat_after_live_save(cx: &mut TestAppC
     golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
     let chat = add_caller_chat(&shell, &host, &fixture, cx);
-    let chat_id = crate::SessionId(chat.read_with(cx, |chat, _| chat.target().tab_id as u64));
+    let chat_id = crate::SessionId::fixture(chat.read_with(cx, |chat, _| chat.target().tab_id as u64));
     let target = shell.update_in(cx, |shell, window, cx| {
         shell.activate_session_id(chat_id, window, cx).unwrap();
         let state = shell.active(cx);
@@ -917,7 +917,7 @@ fn tru274_final_worker_close_keeps_active_chat_after_live_save(cx: &mut TestAppC
     });
     assert!(
         cx.debug_bounds(Box::leak(
-            format!("pstrip-session-{}", chat_id.0).into_boxed_str()
+            format!("pstrip-session-{}", chat_id.token()).into_boxed_str()
         ))
         .is_some()
     );

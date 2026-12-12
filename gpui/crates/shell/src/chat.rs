@@ -1143,7 +1143,7 @@ impl ChatPane {
             .and_then(|owner| {
                 let owner = owner.read(cx);
                 let catalog = owner.iced_catalog()?;
-                saved_history_config(&catalog.workspaces, saved.session_id.as_deref()).cloned()
+                saved_history_config(catalog.workspaces(), saved.session_id.as_deref()).cloned()
             });
         let view = cx.new(|cx| {
             let mut view = ChatView::new(saved.records.clone(), window, cx);

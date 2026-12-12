@@ -411,7 +411,7 @@ while True:
                 })
             });
             shell.update_in(cx, |shell, window, cx| {
-                let id = SessionId(shell.active_workspace(cx).unwrap().0 * 10 + 2);
+                let id = shell.active(cx).sessions[1].id;
                 shell.select_session_id(id, window, cx);
                 let pane = shell.active(cx).panes[&session_pane_id(id)].clone();
                 pane.update(cx, |pane, _| {

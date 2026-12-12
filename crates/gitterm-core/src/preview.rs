@@ -217,7 +217,7 @@ impl Preview {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|name| {
-                name == "local-workspaces.json"
+                matches!(name, "local-workspaces.json" | "workspace-identities.json")
                     // The native review's own viewed marks (never Iced's file).
                     || name == crate::review::viewed::VIEWED_FILE
                     || name

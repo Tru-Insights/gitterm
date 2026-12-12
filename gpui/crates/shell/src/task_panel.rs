@@ -3846,7 +3846,7 @@ impl crate::Shell {
                     }
                     Err(error) => eprintln!(
                         "Read task rail worktrees for workspace {}: {error}",
-                        workspace.0
+                        workspace.token()
                     ),
                 }
                 cx.notify();

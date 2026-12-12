@@ -183,7 +183,7 @@ fn fixture(
                 let data = data::IcedWorkData::read_with_home(
                     &source,
                     Some(&home),
-                    id.0,
+                    id.token(),
                     saved,
                     Default::default(),
                 )
@@ -419,7 +419,7 @@ fn tru274_new_gpui_parent_keeps_late_consult_and_worker_after_save(cx: &mut Test
             // The real indexed-chat open path mints fresh_target's gpui-<pid>-<n> UID.
             shell
                 .open_saved_live_chat(
-                    WorkspaceId(1),
+                    WorkspaceId::fixture(1),
                     conversation,
                     Some(gitterm_core::chats::ChatIndexEntry {
                         id: conversation.into(),
@@ -457,8 +457,7 @@ fn tru274_new_gpui_parent_keeps_late_consult_and_worker_after_save(cx: &mut Test
     // the periodic roster read observe it on disk while the original pane stays open.
     cx.update(|_, cx| {
         shell.read(cx).owner.clone().update(cx, |owner, cx| {
-            let workspace = owner.iced_workspace(WorkspaceId(1)).unwrap().clone();
-            owner.confirm_live_tab(&workspace.name, &workspace.dir, tab.clone(), cx);
+            owner.confirm_live_tab(WorkspaceId::fixture(1), tab.clone(), cx);
         })
     });
     let path = fixture.source.join("workspaces.json");
@@ -526,8 +525,8 @@ fn tru274_restored_gpui_parent_keeps_saved_uid_and_delegations(cx: &mut TestAppC
             serde_json::json!("restored-gpui-placeholder-chat");
     });
     cx.update(|window, cx| shell.update(cx, |shell, cx| {
-        shell.restore_live_workspace_sessions(WorkspaceId(2), window, cx);
-        let state = shell.workspace(WorkspaceId(2));
+        shell.restore_live_workspace_sessions(WorkspaceId::fixture(2), window, cx);
+        let state = shell.workspace(WorkspaceId::fixture(2));
         let session = state.sessions.iter().find(|session| {
             shell.session_tab(session.id, cx)
                 .is_some_and(|tab| tab.session_uid.as_deref() == Some(uid))
@@ -550,7 +549,7 @@ fn tru274_restored_gpui_parent_keeps_saved_uid_and_delegations(cx: &mut TestAppC
             "child":{"runner":"task_session","task_id":"placeholder-task"}, "brief":"Placeholder task",
             "status":{"state":"running"}, "created_at":"2026-11-20T12:00:00Z", "updated_at":"2026-11-20T12:01:00Z"
         })).unwrap();
-        let tabs = shell.owner.read(cx).iced_workspace(WorkspaceId(2)).unwrap().tabs.clone();
+        let tabs = shell.owner.read(cx).iced_workspace(WorkspaceId::fixture(2)).unwrap().tabs.clone();
         shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts { workers: vec![consult, worker], tabs, ..Default::default() }));
         shell.sync_rosters(cx);
         assert_eq!(chat.read(cx).test_cards().len(), 2);
@@ -667,7 +666,7 @@ fn roster_is_fed_from_worker_fixture_and_row_click_stays_in_place(cx: &mut TestA
                 .collect();
             s.workspaces
                 .iter_mut()
-                .find(|w| w.workspace.id == WorkspaceId(1))
+                .find(|w| w.workspace.id == WorkspaceId::fixture(1))
                 .unwrap()
                 .sessions
                 .retain(|t| ordinary.contains(&t.id));

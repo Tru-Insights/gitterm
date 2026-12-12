@@ -546,9 +546,9 @@ impl LivePrs {
         let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
-            .workspaces
+            .workspaces()
             .iter()
-            .chain(&catalog.closed)
+            .chain(catalog.closed())
             .cloned()
             .collect();
         let links = crate::data::iced_chat_links(&workspaces, &store);
@@ -768,9 +768,8 @@ impl LivePrs {
         let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
-            .workspaces
-            .into_iter()
-            .chain(catalog.closed)
+            .all()
+            .map(|(_, workspace)| workspace.clone())
             .collect();
         #[cfg(not(test))]
         if let Some(home) = dirs::home_dir()
@@ -2556,9 +2555,9 @@ impl LivePrs {
         let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
-            .workspaces
+            .workspaces()
             .iter()
-            .chain(&catalog.closed)
+            .chain(catalog.closed())
             .cloned()
             .collect();
         let links = crate::data::iced_chat_links(&workspaces, &store);

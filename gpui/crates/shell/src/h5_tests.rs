@@ -177,7 +177,7 @@ fn explicit_bottom_toggle_add_select_last_close_and_restore(cx: &mut TestAppCont
         let id = input.tabs[0].id;
         (
             id,
-            shell.active(cx).panes[&session_pane_id(SessionId(id as u64))].downgrade(),
+            shell.active(cx).panes[&session_pane_id(SessionId::fixture(id as u64))].downgrade(),
         )
     });
     let main = cx.read(|cx| shell.read(cx).active(cx).active_session);
@@ -191,7 +191,7 @@ fn explicit_bottom_toggle_add_select_last_close_and_restore(cx: &mut TestAppCont
             "bottom tabs stay out of the main session strip"
         );
         assert!(
-            shell.active(cx).panes[&session_pane_id(SessionId(id as u64))]
+            shell.active(cx).panes[&session_pane_id(SessionId::fixture(id as u64))]
                 .focus_handle(cx)
                 .contains_focused(window, cx)
         );

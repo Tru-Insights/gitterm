@@ -405,10 +405,7 @@ fn open_live_caller(
     let workspace = req(
         json!({"name": "FX", "abbrev": "FX", "color": "blue", "dir": git.root, "repos": [git.repo], "tabs": []}),
     );
-    cx.update(|cx| {
-        cx.global_mut::<crate::work_sidebar::IcedWorkSource>()
-            .workspaces = vec![workspace]
-    });
+    chats.set_workspaces(vec![workspace], cx);
     let caller = chats.open_in(fixture, Some("placeholder-chat"), &git.repo, cx);
     (chats, caller)
 }
@@ -1236,7 +1233,7 @@ fn tru274_w6a_ev53_selected_missing_worktree_records_missing(cx: &mut TestAppCon
     });
     let (shell, vcx) = golive10_shell(&fixture, &owner, cx);
     shell.update_in(vcx, |shell, window, cx| {
-        shell.activate_task_in(crate::WorkspaceId(1), id, window, cx);
+        shell.activate_task_in(crate::WorkspaceId::fixture(1), id, window, cx);
     });
     assert_eq!(TaskStore::load(fixture.source()).unwrap().get(id).unwrap().worktree.state, gitterm_core::tasks::TaskWorktreeState::Missing);
     owner.update(vcx, |owner, cx| owner.quit(cx));
@@ -1479,7 +1476,7 @@ fn tru274_w6a_ev53_discovery_saves_bytes_and_draft_behind_copy(cx: &mut TestAppC
         }),
     }));
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
-    shell.update_in(vcx, |shell, window, cx| shell.activate_task_in(crate::WorkspaceId(1), id, window, cx));
+    shell.update_in(vcx, |shell, window, cx| shell.activate_task_in(crate::WorkspaceId::fixture(1), id, window, cx));
     wait_until(vcx, |_| TaskStore::load(fixture.source()).unwrap().get(id).unwrap().delivery.commit_sha.is_some());
     shell.read_with(vcx, |shell, cx| {
         let saved = TaskStore::load(fixture.source()).unwrap().get(id).unwrap().clone();

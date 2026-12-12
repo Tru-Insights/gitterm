@@ -326,8 +326,8 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
         let (icon, icon_color) = session.icon(active, input.pulse_bright, c);
         let select = emit.clone();
         let mut tab = div()
-            .id(SharedString::from(format!("pstrip-session-{}", id.0)))
-            .debug_selector(move || format!("pstrip-session-{}", id.0))
+            .id(SharedString::from(format!("pstrip-session-{}", id.token())))
+            .debug_selector(move || format!("pstrip-session-{}", id.token()))
             .role(gpui::Role::Tab)
             .aria_selected(active)
             .aria_label(
@@ -379,9 +379,9 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                 div()
                     .id(SharedString::from(format!(
                         "pstrip-session-shortcut-{}",
-                        id.0
+                        id.token()
                     )))
-                    .debug_selector(move || format!("pstrip-session-shortcut-{}", id.0))
+                    .debug_selector(move || format!("pstrip-session-shortcut-{}", id.token()))
                     .text_size(px(10.))
                     .font_family("Menlo")
                     .text_color(rgb(c.surface2))
@@ -391,7 +391,7 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
         tabs = tabs.child(
             div().flex().flex_none().items_center().child(tab).child(
                 control(
-                    format!("pstrip-session-close-{}", id.0),
+                    format!("pstrip-session-close-{}", id.token()),
                     "×",
                     "Close session",
                     c.muted,
@@ -401,7 +401,7 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                 )
                 .text_size(px(14.))
                 .px(px(4.))
-                .debug_selector(move || format!("pstrip-session-close-{}", id.0)),
+                .debug_selector(move || format!("pstrip-session-close-{}", id.token())),
             ),
         );
     }
@@ -528,7 +528,7 @@ mod tests {
 
     fn session(id: u64) -> Session {
         Session {
-            id: SessionId(id),
+            id: SessionId::fixture(id),
             kind: SessionKind::Chat,
             display_title: "/tmp/repo".into(),
             chat_title: Some("Fix login".into()),
@@ -541,12 +541,12 @@ mod tests {
     fn input() -> Input {
         Input {
             new_session_notice: None,
-            workspace: Some(WorkspaceId(1)),
+            workspace: Some(WorkspaceId::fixture(1)),
             workspace_name: "GitTerm".into(),
             workspace_color: WorkspaceColor::Lavender,
             visible_workspace_count: 2,
             sessions: vec![session(11), session(12)],
-            active: Some(SessionId(11)),
+            active: Some(SessionId::fixture(11)),
             remote: false,
             task: None,
             branch: "v6".into(),
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(
             i.new_session(),
             Some(Outcome::NewSession {
-                workspace: WorkspaceId(1),
+                workspace: WorkspaceId::fixture(1),
                 task: None
             })
         );
@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(
             i.new_session(),
             Some(Outcome::NewSession {
-                workspace: WorkspaceId(1),
+                workspace: WorkspaceId::fixture(1),
                 task: Some("task-1".into())
             })
         );
@@ -787,13 +787,13 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             vec![
-                Outcome::SelectSession(SessionId(12)),
-                Outcome::CloseSession(SessionId(11)),
+                Outcome::SelectSession(SessionId::fixture(12)),
+                Outcome::CloseSession(SessionId::fixture(11)),
                 Outcome::NewSession {
-                    workspace: WorkspaceId(1),
+                    workspace: WorkspaceId::fixture(1),
                     task: None
                 },
-                Outcome::CloseWorkspace(WorkspaceId(1))
+                Outcome::CloseWorkspace(WorkspaceId::fixture(1))
             ]
         );
         events.borrow_mut().clear();
@@ -829,7 +829,7 @@ mod tests {
                 Outcome::TaskOverview,
                 Outcome::ToggleWorktreeFollow,
                 Outcome::NewSession {
-                    workspace: WorkspaceId(1),
+                    workspace: WorkspaceId::fixture(1),
                     task: Some("task-1".into())
                 }
             ]

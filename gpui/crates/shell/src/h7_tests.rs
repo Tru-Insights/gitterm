@@ -135,7 +135,7 @@ fn run_spawns_focuses_restarts_and_quick_command_uses_plain_terminal(cx: &mut Te
         assert_eq!(tabs.repos[0].run_state, bottom_panel::RunState::Focus);
         let id = tabs.tabs[0].id;
         let pane::PaneContent::Terminal(view) = &shell.active(cx).panes
-            [&session_pane_id(SessionId(id as u64))]
+            [&session_pane_id(SessionId::fixture(id as u64))]
             .read(cx)
             .content
         else {
@@ -165,7 +165,7 @@ fn run_spawns_focuses_restarts_and_quick_command_uses_plain_terminal(cx: &mut Te
         let shell = shell.read(cx);
         assert_eq!(shell.bottom.read(cx).input.tabs.len(), 1);
         let pane::PaneContent::Terminal(view) = &shell.active(cx).panes
-            [&session_pane_id(SessionId(id as u64))]
+            [&session_pane_id(SessionId::fixture(id as u64))]
             .read(cx)
             .content
         else {
@@ -342,9 +342,17 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
     let nested = root.path().join("work/nested");
     std::fs::create_dir(&nested).unwrap();
     let saved = [
-        (WorkspaceId(1), SessionId(42), root.path().join("work")),
-        (WorkspaceId(1), SessionId(43), nested),
-        (WorkspaceId(2), SessionId(44), root.path().join("second")),
+        (
+            WorkspaceId::fixture(1),
+            SessionId::fixture(42),
+            root.path().join("work"),
+        ),
+        (WorkspaceId::fixture(1), SessionId::fixture(43), nested),
+        (
+            WorkspaceId::fixture(2),
+            SessionId::fixture(44),
+            root.path().join("second"),
+        ),
     ];
     let (owner, config) = cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
@@ -372,13 +380,14 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
                     title: "printf x >> h7-run.txt".into(),
                     kind: data::SessionKind::Terminal,
                 });
+                state.store.bind_session(id.token(), *id);
                 state
                     .store
                     .terminals
                     .as_mut()
                     .unwrap()
                     .push(layout::TerminalSession {
-                        id: id.0,
+                        id: id.token(),
                         cwd: cwd.clone(),
                         startup_command: None,
                         task_id: None,
@@ -409,6 +418,17 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
             )
             .unwrap()
         })
+    });
+    let saved = cx.read(|cx| {
+        let shell = restored.read(cx);
+        saved
+            .iter()
+            .map(|(workspace, hint, cwd)| {
+                let runtime = shell.workspace(*workspace).store.session_names[&hint.token()];
+                assert_ne!(runtime, *hint);
+                (*workspace, runtime, cwd.clone())
+            })
+            .collect::<Vec<_>>()
     });
     // All saved tabs, including the hidden workspace's, already own live PTYs.
     let originals = cx.read(|cx| {
@@ -441,23 +461,28 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
             view.backend_mut().handle(gitterm_terminal::Command::Write(
                 format!(
                     "printf '%s\\n' \"$$\" > h7-pid-{}.txt; printf '%s' \"$PWD\" > h7-cwd-{}.txt\r",
-                    id.0, id.0
+                    id.token(),
+                    id.token()
                 )
                 .into_bytes(),
             ));
         });
         wait_file(
-            &cwd.join(format!("h7-cwd-{}.txt", id.0)),
+            &cwd.join(format!("h7-cwd-{}.txt", id.token())),
             cwd.to_str().unwrap(),
             cx,
         );
-        let pid = std::fs::read_to_string(cwd.join(format!("h7-pid-{}.txt", id.0))).unwrap();
+        let pid = std::fs::read_to_string(cwd.join(format!("h7-pid-{}.txt", id.token()))).unwrap();
         assert!(pid.trim().parse::<u32>().unwrap() > 0);
         pids.push(pid);
         assert!(!cwd.join("h7-run.txt").exists());
     }
     assert_eq!(pids.iter().collect::<HashSet<_>>().len(), saved.len());
-    for workspace in [WorkspaceId(1), WorkspaceId(2), WorkspaceId(1)] {
+    for workspace in [
+        WorkspaceId::fixture(1),
+        WorkspaceId::fixture(2),
+        WorkspaceId::fixture(1),
+    ] {
         cx.update(|window, cx| {
             restored.update(cx, |shell, cx| {
                 shell.select_workspace_id(workspace, window, cx);
@@ -465,7 +490,9 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
                 shell.open_bottom_terminal(window, cx);
                 for (_, id, _) in saved.iter().filter(|(ws, _, _)| *ws == workspace) {
                     shell.bottom_outcome(
-                        bottom_panel::Outcome::SelectTab { id: id.0 as usize },
+                        bottom_panel::Outcome::SelectTab {
+                            id: id.token() as usize,
+                        },
                         window,
                         cx,
                     );
@@ -501,11 +528,11 @@ fn saved_run_inventory_restores_plain_shells_once_before_panel_or_workspace_sele
     for (((_, id, cwd), (view, _)), pid) in saved.iter().zip(&originals).zip(&pids) {
         view.update(cx, |view, _| {
             view.backend_mut().handle(gitterm_terminal::Command::Write(
-                format!("printf '%s\\n' \"$$\" >> h7-pid-{}.txt\r", id.0).into_bytes(),
+                format!("printf '%s\\n' \"$$\" >> h7-pid-{}.txt\r", id.token()).into_bytes(),
             ));
         });
         wait_file(
-            &cwd.join(format!("h7-pid-{}.txt", id.0)),
+            &cwd.join(format!("h7-pid-{}.txt", id.token())),
             &format!("{pid}{pid}"),
             cx,
         );
@@ -518,7 +545,7 @@ fn work_repo_row_run_launches_like_iced_without_a_notice(cx: &mut TestAppContext
     let _test_app = crate::test_app::Cleanup::new(cx);
     // Owner decision 2026-11-20: the sidebar ▶ runs, exactly like Iced's RunRepoCommand.
     let (root, shell, cx) = fixture(cx);
-    let sidebar = cx.read(|cx| shell.read(cx).work_sidebars[&WorkspaceId(1)].clone());
+    let sidebar = cx.read(|cx| shell.read(cx).work_sidebars[&WorkspaceId::fixture(1)].clone());
     sidebar.update(cx, |_, cx| {
         cx.emit(work_sidebar::WorkSidebarOutcome::RunRepoCommand {
             repo: root.path().join("work"),
@@ -557,7 +584,7 @@ fn title_tracks_workspace_and_sidebar_and_tabs_use_iced_label_alignment(cx: &mut
     }
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.select_workspace_id(WorkspaceId(2), window, cx);
+            shell.select_workspace_id(WorkspaceId::fixture(2), window, cx);
         })
     });
     draw(cx);

@@ -2842,7 +2842,7 @@ impl crate::Shell {
                 && let Some(index) = self
                     .owner
                     .read(cx)
-                    .iced_sessions(saved)
+                    .iced_sessions(workspace.workspace.id)
                     .iter()
                     .position(|s| s.id == session)
                 && let Some(uid) = saved
@@ -2888,7 +2888,7 @@ impl crate::Shell {
             && let Some(index) = self
                 .owner
                 .read(cx)
-                .iced_sessions(saved)
+                .iced_sessions(workspace.workspace.id)
                 .iter()
                 .position(|s| s.id == session.id)
             && let Some(id) = saved
@@ -3047,7 +3047,7 @@ impl crate::Shell {
                         digests.push((id.clone(), summary));
                         overview::tab_snapshot(
                             overview::TabInput {
-                                tab_id: session.id.0 as usize,
+                                tab_id: session.id.token() as usize,
                                 chat: Some(id.clone()),
                                 index_title: indexed.as_ref().map(|e| e.title.as_str()),
                                 display_title: &title,
@@ -3100,7 +3100,7 @@ impl crate::Shell {
                         });
                         overview::tab_snapshot(
                             overview::TabInput {
-                                tab_id: session.id.0 as usize,
+                                tab_id: session.id.token() as usize,
                                 chat: Some(id.clone()),
                                 index_title: indexed.as_ref().map(|e| e.title.as_str()),
                                 display_title: &title,
@@ -3205,9 +3205,15 @@ impl crate::Shell {
             .chain(self.configured_remotes().iter().map(|remote| {
                 let id = Some(remote.id.clone());
                 let state = self.find_state.borrow();
-                let index = state.index(&id).filter(|i| i.loaded_at.is_some() || state.loading_index(&id));
+                let index = state
+                    .index(&id)
+                    .filter(|i| i.loaded_at.is_some() || state.loading_index(&id));
                 let status = gitterm_core::find::state::RemoteIndexStatus::of(index.map(|i| {
-                    (state.loading_index(&id), i.error.is_some(), !i.entries.is_empty())
+                    (
+                        state.loading_index(&id),
+                        i.error.is_some(),
+                        !i.entries.is_empty(),
+                    )
                 }));
                 MachineFacts {
                     reachable: status == gitterm_core::find::state::RemoteIndexStatus::Connected,
@@ -3221,7 +3227,36 @@ impl crate::Shell {
             open_sessions: sessions.into_iter().map(|(_, session)| session).collect(),
             running_remote,
             remote_chat_moves,
-            workspaces: self.owner.read(cx).iced_catalog().map(|catalog| catalog.workspaces.iter().chain(&catalog.closed).enumerate().filter(|(_, w)| w.remote_session.is_none() && w.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|(index,w)| WorkspaceFacts { id: index as u64 + 1, name: w.name.clone(), chats: w.chats.clone(), open: w.active }).collect()).unwrap_or_else(|| self.workspaces.iter().map(|w| WorkspaceFacts { id: w.workspace.id.0, name: w.workspace.name.clone(), chats: vec![], open: true }).collect()),
+            workspaces: self
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .map(|catalog| {
+                    catalog
+                        .all()
+                        .filter(|(_, w)| {
+                            !w.is_legacy_remote()
+                                && crate::workspace_config::workspace_remote_id(w).is_none()
+                        })
+                        .map(|(id, w)| WorkspaceFacts {
+                            id: id.token(),
+                            name: w.name.clone(),
+                            chats: w.chats.clone(),
+                            open: w.active,
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    self.workspaces
+                        .iter()
+                        .map(|w| WorkspaceFacts {
+                            id: w.workspace.id.token(),
+                            name: w.workspace.name.clone(),
+                            chats: vec![],
+                            open: true,
+                        })
+                        .collect()
+                }),
             relevance_available: ranking_key().is_some(),
             relevance_down: false,
             indexing_older: self.chat_backfill_running,
@@ -3257,7 +3292,7 @@ impl crate::Shell {
                         _ => None,
                     };
                     Some(PaneFactsKey {
-                        session: session.id.0,
+                        session: session.id.token(),
                         title: pane.tab_title(),
                         chat,
                     })
@@ -3279,7 +3314,7 @@ impl crate::Shell {
                 .iter()
                 .map(|w| {
                     (
-                        w.workspace.id.0,
+                        w.workspace.id.token(),
                         w.workspace.name.clone(),
                         self.data.status(w.workspace.id, cx).branch,
                         self.data.terminal_cwd(w.workspace.id, cx),
@@ -3541,18 +3576,15 @@ impl crate::Shell {
                                 let mut entries = crate::data::read_local_chat_index(&home);
                                 if let Some(source) = source {
                                     if live {
-                                        let catalog = crate::workspace_config::IcedCatalog::read(
-                                            &source.config,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        let all: Vec<_> = catalog
-                                            .workspaces
-                                            .into_iter()
-                                            .chain(catalog.closed)
-                                            .collect();
+                                        let mut document =
+                                            crate::workspace_config::read_iced_document(
+                                                &source.config,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                        document.normalize_repos();
                                         crate::data::catch_up_workspace_index(
                                             &source.config,
-                                            &all,
+                                            &document.workspaces,
                                             &home,
                                             &mut entries,
                                         );
@@ -3700,13 +3732,10 @@ impl crate::Shell {
         if let FindOutcome::OverviewGo(target) = outcome {
             match target.as_ref() {
                 overview::NavTarget::Tab(tab_id) | overview::NavTarget::Roster { tab_id, .. } => {
-                    let session = crate::SessionId(*tab_id as u64);
-                    if let Some(workspace) = self
-                        .workspaces
-                        .iter()
-                        .find(|w| w.sessions.iter().any(|s| s.id == session))
-                        .map(|w| w.workspace.id)
-                    {
+                    if let Some((workspace, session)) = self.workspaces.iter().find_map(|w| {
+                        w.resolve_session_token(*tab_id as u64)
+                            .map(|id| (w.workspace.id, id))
+                    }) {
                         self.select_workspace_id(workspace, window, cx);
                         self.select_session_id(session, window, cx);
                     }
@@ -3731,7 +3760,8 @@ impl crate::Shell {
                 && let Some(target) = self
                     .owner
                     .read(cx)
-                    .iced_workspace(crate::WorkspaceId(*workspace))
+                    .resolve_workspace_token(*workspace)
+                    .and_then(|id| self.owner.read(cx).saved_workspace_for_edit(id).ok())
                     .cloned()
             {
                 self.save_chat_workspace(

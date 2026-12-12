@@ -1,4 +1,4 @@
-use crate::pane::PANEL_NAME;
+use crate::{SessionId, pane::PANEL_NAME};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_component::dock::{DockAreaState, DockPlacement, PanelInfo, PanelState};
 #[cfg(test)]
@@ -131,6 +131,10 @@ pub struct TerminalSession {
 
 pub struct LayoutStore {
     pub terminals: Option<Vec<TerminalSession>>,
+    pub(crate) session_names: std::collections::HashMap<u64, SessionId>,
+    ambiguous_hints: HashSet<u64>,
+    runtime_panes: bool,
+    bottom_sources: Vec<(SessionId, PathBuf)>,
     pub regions: RegionLayout,
     pub path: PathBuf,
     refused: Option<String>,
@@ -142,6 +146,10 @@ impl LayoutStore {
         Self {
             path,
             terminals: None,
+            session_names: Default::default(),
+            ambiguous_hints: Default::default(),
+            runtime_panes: false,
+            bottom_sources: Vec::new(),
             regions: RegionLayout::default(),
             refused: None,
             guard: None,
@@ -151,10 +159,60 @@ impl LayoutStore {
         Self {
             path,
             terminals: None,
+            session_names: Default::default(),
+            ambiguous_hints: Default::default(),
+            runtime_panes: false,
+            bottom_sources: Vec::new(),
             regions: RegionLayout::default(),
             refused: None,
             guard: Some(guard),
         }
+    }
+    pub(crate) fn enable_runtime_bindings(&mut self) {
+        self.runtime_panes = true;
+    }
+    pub(crate) fn bind_bottom_source(&mut self, id: SessionId, dir: PathBuf) {
+        self.bottom_sources.push((id, dir));
+    }
+    pub(crate) fn bottom_source(&self, id: SessionId) -> Option<(PathBuf, usize)> {
+        let (index, (_, dir)) = self
+            .bottom_sources
+            .iter()
+            .enumerate()
+            .find(|(_, (candidate, _))| *candidate == id)?;
+        let occurrence = self.bottom_sources[..index]
+            .iter()
+            .filter(|(_, prior)| prior == dir)
+            .count();
+        Some((dir.clone(), occurrence))
+    }
+    pub(crate) fn forget_bottom_source(&mut self, id: SessionId) {
+        self.bottom_sources
+            .retain(|(candidate, _)| *candidate != id);
+    }
+    pub(crate) fn bind_session(&mut self, saved: u64, runtime: SessionId) {
+        self.session_names.insert(saved, runtime);
+    }
+    pub(crate) fn bind_imported_session(&mut self, saved: u64, runtime: SessionId) {
+        if !self.ambiguous_hints.contains(&saved)
+            && self.session_names.insert(saved, runtime).is_some()
+        {
+            self.session_names.remove(&saved);
+            self.ambiguous_hints.insert(saved);
+        }
+    }
+    pub(crate) fn bind_restored_terminal(&mut self, saved: u64) -> SessionId {
+        let runtime = SessionId::allocate();
+        self.bind_session(saved, runtime);
+        runtime
+    }
+    pub(crate) fn has_layout_id(&self, saved: u64) -> bool {
+        self.ambiguous_hints.contains(&saved) || self.session_names.contains_key(&saved)
+    }
+    pub(crate) fn layout_id(&self, runtime: SessionId) -> Option<u64> {
+        self.session_names
+            .iter()
+            .find_map(|(&saved, &id)| (id == runtime).then_some(saved))
     }
     fn check(&self) -> Result<()> {
         if let Some(guard) = &self.guard {
@@ -226,6 +284,12 @@ impl LayoutStore {
             }
             regions.validate()?;
             self.regions = regions;
+            let names = self
+                .session_names
+                .iter()
+                .map(|(&saved, &id)| (format!("session-{saved}"), crate::session_pane_id(id)))
+                .collect();
+            translate_sessions(&mut state, &names, self.runtime_panes);
             let mut seen = HashSet::new();
             prune_unknown(&mut state.center, known, &mut seen);
             for dock in [
@@ -260,6 +324,13 @@ impl LayoutStore {
         if let Some(reason) = &self.refused {
             bail!("refusing to overwrite {}: {reason}", self.path.display());
         }
+        let mut state = state.clone();
+        let names = self
+            .session_names
+            .iter()
+            .map(|(&saved, &id)| (crate::session_pane_id(id), format!("session-{saved}")))
+            .collect();
+        translate_sessions(&mut state, &names, self.runtime_panes);
         let mut value = serde_json::to_value(state)?;
         value["regions"] = serde_json::to_value(&self.regions)?;
         if let Some(terminals) = &self.terminals {
@@ -307,6 +378,98 @@ impl LayoutStore {
             Ok(())
         })()
         .with_context(|| format!("save dock layout {}", self.path.display()))
+    }
+}
+
+pub(crate) fn imported_tab_layout_id(
+    key: &str,
+    saved: &gitterm_core::workspace_config::WorkspaceConfig,
+    index: usize,
+) -> u64 {
+    let identity = match saved.tabs.get(index) {
+        Some(tab) => tab
+            .session_uid
+            .as_ref()
+            .map(|uid| format!("{key}:tab:{uid}"))
+            .unwrap_or_else(|| format!("{key}:tab-index:{index}")),
+        None => format!("{key}:default"),
+    };
+    stable_path_hash(Path::new(&identity))
+}
+
+fn translate_sessions(
+    state: &mut DockAreaState,
+    names: &std::collections::HashMap<String, String>,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    fn translate(panel: &mut PanelState, names: &std::collections::HashMap<String, String>) {
+        if let PanelInfo::Panel(value) = &mut panel.info
+            && let Some(name) = value.as_str().filter(|name| {
+                name.starts_with("session-")
+                    || name
+                        .strip_prefix("workspace-")
+                        .and_then(|rest| rest.split_once('-'))
+                        .is_some_and(|(id, _)| id.parse::<u64>().is_ok())
+            })
+        {
+            // An unbound runtime pane is transient. Drop it from the saved tree.
+            *value = names.get(name).cloned().unwrap_or_default().into();
+        }
+        for child in &mut panel.children {
+            translate(child, names);
+        }
+    }
+    translate(&mut state.center, names);
+    for dock in [
+        &mut state.left_dock,
+        &mut state.right_dock,
+        &mut state.bottom_dock,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut panel = dock.panel().clone();
+        translate(&mut panel, names);
+        *dock =
+            gpui_component::dock::DockState::new(panel, dock.placement(), dock.size(), dock.open());
+    }
+    let mut seen = HashSet::new();
+    // Unknown pane names are removed by load's normal pruning. Omit transient
+    // runtime panes immediately so no runtime token is serialized.
+    fn retain_names(panel: &PanelState, names: &mut HashSet<String>) {
+        if let PanelInfo::Panel(value) = &panel.info
+            && let Some(name) = value.as_str().filter(|name| !name.is_empty())
+        {
+            names.insert(name.to_owned());
+        }
+        for child in &panel.children {
+            retain_names(child, names);
+        }
+    }
+    retain_names(&state.center, &mut seen);
+    for dock in [&state.left_dock, &state.right_dock, &state.bottom_dock]
+        .into_iter()
+        .flatten()
+    {
+        retain_names(dock.panel(), &mut seen);
+    }
+    let mut used = HashSet::new();
+    prune_unknown(&mut state.center, &seen, &mut used);
+    for dock in [
+        &mut state.left_dock,
+        &mut state.right_dock,
+        &mut state.bottom_dock,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut panel = dock.panel().clone();
+        prune_unknown(&mut panel, &seen, &mut used);
+        *dock =
+            gpui_component::dock::DockState::new(panel, dock.placement(), dock.size(), dock.open());
     }
 }
 

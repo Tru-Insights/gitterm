@@ -197,7 +197,7 @@ mod interaction_tests {
         fn sessions(&self, workspace: WorkspaceId, _: &App) -> Vec<data::Session> {
             if self.chat {
                 vec![data::Session {
-                    id: data::SessionId(workspace.0 * 10 + 1),
+                    id: data::SessionId::fixture(workspace.token() * 10 + 1),
                     title: "Fixture chat".into(),
                     kind: data::SessionKind::Chat,
                 }]

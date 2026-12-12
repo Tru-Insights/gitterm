@@ -122,8 +122,7 @@ impl Shell {
                 .iter()
                 .find(|w| w.workspace.id == id && w.parked.is_some())
             {
-                let key = state.park_key(cx);
-                self.resume_live_workspace(key, true, window, cx);
+                self.resume_live_workspace_id(state.workspace.id, true, window, cx);
             }
             return;
         }
@@ -265,21 +264,29 @@ impl Shell {
             self.owner
                 .read(cx)
                 .iced_catalog()
-                .map(|c| c.ordered_indices())
+                .map(|c| c.ordered_ids().to_vec())
                 .unwrap_or_default()
         } else {
-            (0..self.workspaces.len()).collect()
+            self.workspaces
+                .iter()
+                .map(|state| state.workspace.id)
+                .collect()
         };
         let from = order
             .iter()
-            .position(|&i| Some(self.workspaces[i].workspace.id) == self.active_workspace(cx))
+            .position(|&i| Some(i) == self.active_workspace(cx))
             .unwrap_or(0);
         let parked: Vec<_> = order
             .iter()
-            .map(|&i| !self.workspaces[i].on_bar())
+            .map(|&id| {
+                self.workspaces
+                    .iter()
+                    .find(|state| state.workspace.id == id)
+                    .is_none_or(|state| !state.on_bar())
+            })
             .collect();
-        if let Some(id) = gitterm_core::workspace::next_on_bar(from, &parked)
-            .map(|index| self.workspaces[order[index]].workspace.id)
+        if let Some(id) =
+            gitterm_core::workspace::next_on_bar(from, &parked).map(|index| order[index])
         {
             self.owner.update(cx, |owner, cx| {
                 owner.dispatch(crate::Intent::Activate(id), Instant::now(), cx)
@@ -338,7 +345,16 @@ impl Shell {
             self.save_live_park(effect, window, cx);
             return;
         }
-        self.apply_park(effect, window, cx);
+        let restored = if let Effect::RestoreStopped { index } = &effect {
+            self.workspaces
+                .iter()
+                .filter(|state| state.parked.as_ref().is_some_and(|parked| !parked.running))
+                .nth(*index)
+                .map(|state| state.workspace.id)
+        } else {
+            None
+        };
+        self.apply_park_to(effect, restored, window, cx);
         self.select_bar_workspace(cx);
         self.save_parked(cx);
         self.sync_git_visibility(false, cx);
@@ -349,6 +365,16 @@ impl Shell {
     pub(crate) fn apply_park(
         &mut self,
         effect: Effect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_park_to(effect, None, window, cx);
+    }
+
+    pub(crate) fn apply_park_to(
+        &mut self,
+        effect: Effect,
+        workspace: Option<crate::WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -368,9 +394,10 @@ impl Shell {
                 {
                     work.parked(
                         saved,
-                        self.owner.read(cx).iced_catalog().is_some_and(|c| {
-                            c.claims.contains(&(state.workspace.id.0 as usize - 1))
-                        }),
+                        self.owner
+                            .read(cx)
+                            .iced_catalog()
+                            .is_some_and(|c| c.claims.contains(&state.workspace.id)),
                     );
                 }
                 // Live has just promoted this inventory into the shared DTOs.
@@ -455,13 +482,11 @@ impl Shell {
                     });
                 }
             }
-            Effect::RestoreStopped { index } => {
-                let Some(state) = self
-                    .workspaces
-                    .iter_mut()
-                    .filter(|state| state.parked.as_ref().is_some_and(|p| !p.running))
-                    .nth(index)
-                else {
+            Effect::RestoreStopped { .. } => {
+                let Some(state) = self.workspaces.iter_mut().find(|state| {
+                    Some(state.workspace.id) == workspace
+                        && state.parked.as_ref().is_some_and(|p| !p.running)
+                }) else {
                     return;
                 };
                 // Only explicit resume can create fresh ordinary terminals. There
@@ -498,20 +523,21 @@ impl Shell {
                 });
             }
             Effect::Done { stop, finish } => {
-                let finish_id = self
-                    .workspaces
-                    .iter()
-                    .filter(|state| state.parked.as_ref().is_some_and(|p| !p.running))
-                    .nth(finish)
-                    .map(|state| state.workspace.id)
-                    .or_else(|| {
-                        stop.as_ref().and_then(|(target, _)| {
-                            self.workspaces
-                                .iter()
-                                .find(|state| state.runtime_uid == target.uid)
-                                .map(|state| state.workspace.id)
+                let finish_id = workspace.or_else(|| {
+                    self.workspaces
+                        .iter()
+                        .filter(|state| state.parked.as_ref().is_some_and(|p| !p.running))
+                        .nth(finish)
+                        .map(|state| state.workspace.id)
+                        .or_else(|| {
+                            stop.as_ref().and_then(|(target, _)| {
+                                self.workspaces
+                                    .iter()
+                                    .find(|state| state.runtime_uid == target.uid)
+                                    .map(|state| state.workspace.id)
+                            })
                         })
-                    });
+                });
                 if let Some((target, info)) = stop {
                     if self.park_projection(cx).resolve(&target).is_none() {
                         return;
@@ -746,6 +772,7 @@ impl Shell {
             let saved = owner.iced_workspace(state.workspace.id);
             let row = ParkedRow {
                 id: state.park_key(cx),
+                workspace: Some(state.workspace.id),
                 chats: saved.map_or_else(|| state.chat_count(), |saved| saved.chats.len()),
                 info: Some(parked.info.clone()),
                 running: parked.running,
@@ -769,19 +796,19 @@ impl Shell {
             if cx
                 .try_global::<crate::workspace_config::LiveWorkspaces>()
                 .is_some()
-                && self.own_parked(&saved.key, cx)
+                && self
+                    .workspaces
+                    .iter()
+                    .any(|state| state.parked.is_some() && state.workspace.id == saved.workspace)
             {
                 continue;
             }
             if cx
                 .try_global::<crate::workspace_config::LiveWorkspaces>()
                 .is_some()
-                && !owner.iced_catalog().is_some_and(|catalog| {
-                    catalog
-                        .closed
-                        .iter()
-                        .any(|w| saved.key.matches(w) && w.is_parked())
-                })
+                && !owner
+                    .iced_workspace(saved.workspace)
+                    .is_some_and(|row| row.is_parked())
             {
                 continue;
             }
@@ -793,6 +820,7 @@ impl Shell {
                 at,
                 ParkedRow {
                     id: saved.key,
+                    workspace: Some(saved.workspace),
                     chats: saved.chats,
                     info: saved.info,
                     running: false,
@@ -828,16 +856,27 @@ impl Shell {
                 if cx
                     .try_global::<crate::workspace_config::LiveWorkspaces>()
                     .is_some()
-                    && let Outcome::Resume { id }
+                    && let Outcome::Resume {
+                        workspace: Some(id),
+                        ..
+                    }
                     | Outcome::ReadyGo(crate::park_sheet::ReadyHome::Parked(id)) = outcome
                 {
-                    shell.resume_live_workspace(id.clone(), false, window, cx);
+                    shell.resume_live_workspace_id(*id, false, window, cx);
                     return;
                 }
                 if matches!(outcome, Outcome::Done { .. }) {
                     // Iced keeps the list open and refreshes its rows.
-                    if let Outcome::Done { id } = outcome {
-                        shell.done_parked(id.clone(), window, cx);
+                    if let Outcome::Done { id, workspace } = outcome {
+                        if cx
+                            .try_global::<crate::workspace_config::LiveWorkspaces>()
+                            .is_some()
+                            && let Some(workspace) = workspace
+                        {
+                            shell.done_live_park(*workspace, window, cx);
+                        } else {
+                            shell.done_parked(id.clone(), window, cx);
+                        }
                     }
                     let rows = shell.parked_list_rows(cx);
                     sheet.update(cx, |sheet, cx| sheet.set_rows(rows, cx));
@@ -848,7 +887,7 @@ impl Shell {
                 shell.cover_sheet(false, window, cx);
                 previous_focus.focus(window, cx);
                 match outcome {
-                    Outcome::Resume { id } => shell.resume_parked(id.clone(), window, cx),
+                    Outcome::Resume { id, .. } => shell.resume_parked(id.clone(), window, cx),
                     Outcome::ReadyGo(crate::park_sheet::ReadyHome::Open(id)) => {
                         shell.pick_workspace_id(*id, window, cx);
                         shell.update_regions(
@@ -916,6 +955,51 @@ impl Shell {
             self.chrome_unavailable("Resume chats", cx);
         }
     }
+    fn done_live_park(
+        &mut self,
+        id: crate::WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = match self.owner.read(cx).saved_workspace_for_edit(id) {
+            Ok(saved) => Key {
+                name: saved.name.clone(),
+                dir: saved.dir.clone(),
+            },
+            Err(error) => {
+                self.bar_error(error, cx);
+                return;
+            }
+        };
+        if let Some(state) = self
+            .workspaces
+            .iter()
+            .find(|state| state.workspace.id == id)
+            && let Some(parked) = &state.parked
+            && parked.running
+        {
+            self.save_live_park(
+                Effect::Done {
+                    stop: Some((state.park_target(cx), parked.info.clone())),
+                    finish: 0,
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.change_live_workspace_for(
+                crate::workspace_config::LiveWorkspaceAction::Done(key),
+                crate::sessions::WorkspaceCompletion::Park(Effect::Done {
+                    stop: None,
+                    finish: 0,
+                }),
+                Some(id),
+                window,
+                cx,
+            );
+        }
+    }
+
     fn done_parked(&mut self, id: Key, window: &mut Window, cx: &mut Context<Self>) {
         if cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -951,15 +1035,53 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(state) = self
-            .workspaces
-            .iter()
-            .find(|w| w.park_key(cx) == key && w.parked.as_ref().is_some_and(|p| p.running))
-        {
-            let effect = self
-                .park_projection(cx)
-                .reduce(Intent::Resume(state.park_key(cx)));
-            self.save_live_park(effect, window, cx);
+        let owner = self.owner.read(cx);
+        let mut rows = owner
+            .iced_catalog()
+            .into_iter()
+            .flat_map(|catalog| catalog.all())
+            .filter(|(_, row)| key.matches(row));
+        let id = rows.next().map(|(id, _)| id);
+        let ambiguous = rows.next().is_some();
+        drop(rows);
+        if ambiguous {
+            self.bar_error("Workspace identity is ambiguous".into(), cx);
+        } else if let Some(id) = id {
+            self.resume_live_workspace_id(id, reopen, window, cx);
+        } else {
+            self.bar_error("Workspace is no longer in the saved catalog".into(), cx);
+        }
+    }
+
+    pub(crate) fn resume_live_workspace_id(
+        &mut self,
+        id: crate::WorkspaceId,
+        reopen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = match self.owner.read(cx).saved_workspace_for_edit(id) {
+            Ok(saved) => Key {
+                name: saved.name.clone(),
+                dir: saved.dir.clone(),
+            },
+            Err(error) => {
+                self.bar_error(error, cx);
+                return;
+            }
+        };
+        if let Some(state) = self.workspaces.iter().find(|state| {
+            state.workspace.id == id && state.parked.as_ref().is_some_and(|p| p.running)
+        }) {
+            self.save_live_park(
+                Effect::Return {
+                    uid: state.runtime_uid,
+                    woke: None,
+                    activate: true,
+                },
+                window,
+                cx,
+            );
         } else {
             let open = self
                 .workspaces
@@ -967,7 +1089,7 @@ impl Shell {
                 .filter(|w| w.on_bar() || w.parked.as_ref().is_some_and(|p| p.running))
                 .map(|w| w.park_key(cx))
                 .collect();
-            self.change_live_workspace(
+            self.change_live_workspace_for(
                 crate::workspace_config::LiveWorkspaceAction::Resume {
                     key,
                     reopen,
@@ -975,6 +1097,7 @@ impl Shell {
                     open,
                 },
                 crate::sessions::WorkspaceCompletion::Open { created: false },
+                Some(id),
                 window,
                 cx,
             );
@@ -1002,14 +1125,17 @@ impl Shell {
                     .owner
                     .read(cx)
                     .iced_catalog()
-                    .map(|c| c.ordered_indices())
+                    .map(|c| c.ordered_ids().to_vec())
                     .unwrap_or_default();
                 let ordinal = order
                     .iter()
-                    .filter(|&&i| {
-                        self.workspaces[i].on_bar() || self.workspaces[i].runtime_uid == *uid
+                    .filter_map(|&id| {
+                        self.workspaces
+                            .iter()
+                            .find(|state| state.workspace.id == id)
                     })
-                    .position(|&i| self.workspaces[i].runtime_uid == *uid)
+                    .filter(|state| state.on_bar() || state.runtime_uid == *uid)
+                    .position(|state| state.runtime_uid == *uid)
                     .unwrap_or(0);
                 A::Return { key, ordinal }
             }),
@@ -1040,10 +1166,35 @@ impl Shell {
             }),
             _ => None,
         };
-        if let Some(action) = action {
-            self.change_live_workspace(
+        let target = match &effect {
+            Effect::Park { target, .. }
+            | Effect::Close { target, .. }
+            | Effect::Done {
+                stop: Some((target, _)),
+                ..
+            } => self
+                .workspaces
+                .iter()
+                .find(|state| state.runtime_uid == target.uid)
+                .map(|state| state.workspace.id),
+            Effect::Return { uid, .. } => self
+                .workspaces
+                .iter()
+                .find(|state| state.runtime_uid == *uid)
+                .map(|state| state.workspace.id),
+            Effect::Done { stop: None, finish } => self
+                .workspaces
+                .iter()
+                .filter(|state| state.parked.as_ref().is_some_and(|parked| !parked.running))
+                .nth(*finish)
+                .map(|state| state.workspace.id),
+            _ => None,
+        };
+        if let (Some(action), Some(target)) = (action, target) {
+            self.change_live_workspace_for(
                 action,
                 crate::sessions::WorkspaceCompletion::Park(effect),
+                Some(target),
                 window,
                 cx,
             );
@@ -1249,8 +1400,10 @@ mod live_tests {
         let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
         let mut store = crate::workspace_config::WorkspaceStore::new(root.path());
         let saved = crate::workspace_config::LiveWorkspaceSaved {
-            workspace: catalog.closed[0].clone(),
-            closed: catalog.closed.clone(),
+            transition: None,
+            order: None,
+            workspace: catalog.closed()[0].clone(),
+            closed: catalog.closed().to_vec(),
             repos: catalog.repos.clone(),
         };
         store.iced = Some(catalog);
@@ -1259,9 +1412,9 @@ mod live_tests {
             let id = owner.update(cx, |owner, cx| owner.publish_workspace(saved, false, cx));
             assert!(id.is_none());
             assert_eq!(owner.read(cx).model.workspaces.len(), 1);
-            assert_eq!(owner.read(cx).iced_catalog().unwrap().workspaces.len(), 1);
+            assert_eq!(owner.read(cx).iced_catalog().unwrap().workspaces().len(), 1);
             assert!(
-                owner.read(cx).iced_catalog().unwrap().closed[0]
+                owner.read(cx).iced_catalog().unwrap().closed()[0]
                     .done_at
                     .is_some()
             );
@@ -1291,10 +1444,10 @@ mod live_tests {
             cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone()));
             let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
             owner.update(cx, |owner, cx| {
-                owner.confirm_live_tab("Open", "/fixture/open", tab.clone(), cx)
+                owner.confirm_live_tab(crate::WorkspaceId::fixture(1), tab.clone(), cx)
             });
             assert!(
-                owner.read(cx).iced_catalog().unwrap().workspaces[0]
+                owner.read(cx).iced_catalog().unwrap().workspaces()[0]
                     .tabs
                     .is_empty()
             );
@@ -1303,7 +1456,7 @@ mod live_tests {
         cx.run_until_parked();
         cx.read(|cx| {
             assert_eq!(
-                owner.read(cx).iced_catalog().unwrap().workspaces[0].tabs[0]
+                owner.read(cx).iced_catalog().unwrap().workspaces()[0].tabs[0]
                     .chat_session_id
                     .as_deref(),
                 Some("owned")
@@ -1315,7 +1468,7 @@ mod live_tests {
         changed.chat_session_id = Some("changed".into());
         cx.update(|cx| {
             owner.update(cx, |owner, cx| {
-                owner.confirm_live_tab("Open", "/fixture/open", changed, cx)
+                owner.confirm_live_tab(crate::WorkspaceId::fixture(1), changed, cx)
             })
         });
         cx.run_until_parked();
@@ -1323,7 +1476,7 @@ mod live_tests {
         cx.read(|cx| {
             assert!(owner.read(cx).error.is_some());
             assert_eq!(
-                owner.read(cx).iced_catalog().unwrap().workspaces[0].tabs[0]
+                owner.read(cx).iced_catalog().unwrap().workspaces()[0].tabs[0]
                     .chat_session_id
                     .as_deref(),
                 Some("owned")

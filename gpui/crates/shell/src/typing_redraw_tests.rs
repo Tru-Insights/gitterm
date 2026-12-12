@@ -112,7 +112,7 @@ fn cached_spine_updates_task_attention_and_ages_on_iced_tick(cx: &mut TestAppCon
     ));
     shell.update(cx, |shell, cx| {
         shell.roster_facts = Some(std::sync::Arc::new(data::RosterFacts {
-            workspace_tasks: [(1, [task.task_id.clone()].into())].into(),
+            workspace_tasks: [(WorkspaceId::fixture(1), [task.task_id.clone()].into())].into(),
             tasks: vec![task],
             ..Default::default()
         }));
@@ -319,7 +319,12 @@ fn chat_notify_projection_budget_and_legacy_inputs(cx: &mut TestAppContext) {
     let chat = shell.update_in(cx, |shell, window, cx| {
         shell.roster_facts = Some(Arc::new(data::RosterFacts {
             workspace_tasks: (1..=7)
-                .map(|w| (w, tasks.iter().map(|t| t.task_id.clone()).collect()))
+                .map(|w| {
+                    (
+                        WorkspaceId::fixture(w),
+                        tasks.iter().map(|t| t.task_id.clone()).collect(),
+                    )
+                })
                 .collect(),
             tasks,
             workers,
@@ -500,7 +505,7 @@ fn repo_catalog_edits_discard_old_run_settings_before_refresh(cx: &mut TestAppCo
     shell.update(cx, |shell, cx| {
         assert!(!shell.bottom_repos(cx).is_empty());
         shell.owner.update(cx, |owner, _| {
-            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
             workspaces[0].dir = "/fixture/changed-repo".into();
             workspaces[0].home = Some("/fixture/changed-repo".into());
             workspaces[0].repos = vec!["/fixture/changed-repo".into()];
@@ -538,7 +543,7 @@ fn tab_only_catalog_edits_reuse_repo_snapshot(cx: &mut TestAppContext) {
             let key = shell.repo_snapshot_key.clone();
             let resolves = REPO_KEY_RESOLVES.get();
             shell.owner.update(cx, |owner, cx| {
-                let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+                let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
                 match edit {
                     0 => {
                         let tab = workspaces[0].tabs[0].clone();
@@ -595,7 +600,7 @@ fn repo_edit_immediately_preserves_run_focus_restart_and_shortcut(cx: &mut TestA
     shell.update(cx, |shell, cx| {
         let resolves = REPO_KEY_RESOLVES.get();
         shell.owner.update(cx, |owner, cx| {
-            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
             workspaces[0].dir = changed.to_string_lossy().into();
             workspaces[0].home = Some(changed.to_string_lossy().into());
             workspaces[0].repos = vec![changed.to_string_lossy().into()];
@@ -813,7 +818,7 @@ fn background_repo_refresh_uses_only_repo_key(cx: &mut TestAppContext) {
     std::os::unix::fs::symlink(&first, &alias).unwrap();
     let (key, old) = shell.update(cx, |shell, cx| {
         shell.owner.update(cx, |owner, _| {
-            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
             workspaces[0].dir = alias.to_string_lossy().into();
             workspaces[0].home = Some(alias.to_string_lossy().into());
             workspaces[0].repos = vec![alias.to_string_lossy().into()];
@@ -833,7 +838,7 @@ fn background_repo_refresh_uses_only_repo_key(cx: &mut TestAppContext) {
         // obsolete a repo refresh. Do this before the background job completes.
         shell.saved_facts_generation = shell.saved_facts_generation.wrapping_add(1);
         shell.owner.update(cx, |owner, _| {
-            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
             workspaces[0].chats.push("fixture-chat".into());
             owner.set_iced_workspaces_for_test(workspaces, 0);
         });
@@ -849,7 +854,7 @@ fn background_repo_refresh_uses_only_repo_key(cx: &mut TestAppContext) {
             gitterm_core::workspace_config::RepoKey::local(&second)
         );
         shell.owner.update(cx, |owner, _| {
-            let mut workspaces = owner.iced_catalog().unwrap().workspaces.clone();
+            let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();
             workspaces[0].run_command = Some("new command".into());
             owner.set_iced_workspaces_for_test(workspaces, 0);
         });

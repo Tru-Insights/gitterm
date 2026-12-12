@@ -38,9 +38,15 @@ pub struct Snapshot {
 }
 
 /// A queued command's acknowledgement. Dropping it does not cancel the command.
-pub struct Receipt<T>(mpsc::Receiver<Result<T, String>>);
+pub struct Receipt<T>(mpsc::Receiver<Result<(u64, T), String>>);
 impl<T> Receipt<T> {
     pub fn wait(self) -> Result<T, String> {
+        self.wait_ordered().map(|(_, value)| value)
+    }
+
+    /// The serialized owner's completion order, for clients that publish
+    /// acknowledged snapshots from several independent async waiters.
+    pub fn wait_ordered(self) -> Result<(u64, T), String> {
         self.0
             .recv()
             .map_err(|_| "desktop persistence owner stopped before acknowledgement".to_string())?
@@ -130,7 +136,7 @@ impl DesktopStore {
 
     fn submit<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>) -> Result<T, String>
+        operation: impl FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>, u64) -> Result<T, String>
             + Send
             + 'static,
     ) -> Receipt<T> {
@@ -140,7 +146,10 @@ impl DesktopStore {
             .0
             .sender
             .send(Command::Run(Box::new(move |state, root, notices| {
-                let result = operation(state, root, notices);
+                static NEXT_ACK: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let order = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let result = operation(state, root, notices, order).map(|value| (order, value));
                 let _ = sender.send(result);
             })));
         Receipt(receiver)
@@ -148,14 +157,14 @@ impl DesktopStore {
 
     /// Shared routing owner writes through the same serialized V6 store.
     pub fn save_plan_limits(&self, file: crate::plan_limits::PlanLimitsFile) -> Receipt<()> {
-        self.submit(move |_, root, _| {
+        self.submit(move |_, root, _, _| {
             let path = crate::plan_limits::PlanLimitsFile::path_in(root);
             write_plan_limits(&path, &file)
         })
     }
 
     pub fn snapshot(&self) -> Receipt<Snapshot> {
-        self.submit(|state, _, _| Ok(state.clone()))
+        self.submit(|state, _, _, _| Ok(state.clone()))
     }
 
     /// Install the recovery notice listener before submitting workspace edits.
@@ -165,6 +174,19 @@ impl DesktopStore {
         receiver
     }
 
+    /// Read the last committed catalog in the same order as workspace edits.
+    pub fn committed_workspaces(&self) -> Receipt<WorkspacesFile> {
+        self.submit(|state, root, _, _| {
+            state.workspaces.baseline.clone().ok_or_else(|| {
+                state
+                    .workspaces
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("No saved workspace catalog at {}", root.display()))
+            })
+        })
+    }
+
     /// Local Work controls share the desktop writer queue. The PR owner holds
     /// its poll lock until this receipt completes, then reloads its projection.
     pub fn pr_control(
@@ -172,7 +194,7 @@ impl DesktopStore {
         control: crate::work::pr_actions::LocalControl,
         at: String,
     ) -> Receipt<()> {
-        self.submit(move |_, root, _| control.save(root, &at))
+        self.submit(move |_, root, _, _| control.save(root, &at))
     }
 
     /// Missing or damaged workspace files gain defaults through an explicit
@@ -181,7 +203,7 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
     ) -> Receipt<()> {
-        self.submit(move |state, root, notices| {
+        self.submit(move |state, root, notices, _| {
             mutate(&mut state.workspaces, edit)?;
             save_workspace_document(
                 &mut state.workspaces,
@@ -216,17 +238,51 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<U> {
-        self.submit(move |state, root, notices| {
+        self.transact_workspaces_with_order(edit, move |file, result, _| publish(file, result))
+    }
+
+    /// Make the committed row and its queue order available before any later
+    /// transaction can publish an acknowledgement.
+    pub fn transact_workspaces_with_order<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
+    ) -> Receipt<U> {
+        self.submit(move |state, root, notices, order| {
+            let result = commit_workspace_edit(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+                |file| edit(file).map(Some),
+            )?
+            .expect("unconditional workspace edit");
+            let LoadState::Valid(file) = &state.workspaces.loaded else {
+                unreachable!()
+            };
+            Ok(publish(file, result, order))
+        })
+    }
+
+    /// A missing edit target can be a successful no-op even if the document
+    /// is missing or has unsaved changes from an earlier action.
+    pub fn transact_workspaces_if<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+    ) -> Receipt<Option<U>> {
+        self.submit(move |state, root, notices, _| {
             let result = commit_workspace_edit(
                 &mut state.workspaces,
                 &root.join("workspaces.json"),
                 notices,
                 edit,
             )?;
-            let LoadState::Valid(file) = &state.workspaces.loaded else {
-                unreachable!()
-            };
-            Ok(publish(file, result))
+            Ok(result.map(|result| {
+                let LoadState::Valid(file) = &state.workspaces.loaded else {
+                    unreachable!()
+                };
+                publish(file, result)
+            }))
         })
     }
 
@@ -236,7 +292,7 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
-        self.submit(move |state, root, notices| {
+        self.submit(move |state, root, notices, _| {
             let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
@@ -263,7 +319,7 @@ impl DesktopStore {
             edit,
             Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
         ) {
-            return self.submit(move |state, root, _| {
+            return self.submit(move |state, root, _, _| {
                 let file = match &state.workspaces.loaded {
                     LoadState::Valid(file) => file,
                     LoadState::Refused(error) => return Err(error.clone()),
@@ -348,7 +404,7 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut DesktopSettings) + Send + 'static,
     ) -> Receipt<()> {
-        self.submit(move |state, root, _| {
+        self.submit(move |state, root, _, _| {
             mutate(&mut state.settings, edit)?;
             // Iced omits the current root's default, even when explicitly set.
             if let LoadState::Valid(settings) = &mut state.settings.loaded {
@@ -361,7 +417,7 @@ impl DesktopStore {
     }
 
     pub fn save_workspaces(&self) -> Receipt<()> {
-        self.submit(|state, root, notices| {
+        self.submit(|state, root, notices, _| {
             save_workspace_document(
                 &mut state.workspaces,
                 &root.join("workspaces.json"),
@@ -371,13 +427,13 @@ impl DesktopStore {
     }
 
     pub fn save_settings(&self) -> Receipt<()> {
-        self.submit(|state, root, _| {
+        self.submit(|state, root, _, _| {
             save_settings(&mut state.settings, &root.join("settings.json"))
         })
     }
 
     pub fn drain(&self) -> Receipt<()> {
-        self.submit(|state, root, notices| {
+        self.submit(|state, root, notices, _| {
             // Try both files even if one writer is blocked.
             let workspaces = save_workspace_document_with(
                 &mut state.workspaces,
@@ -422,9 +478,12 @@ fn commit_workspace_edit<T>(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
     notices: Option<&UnboundedSender<String>>,
-    edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
-) -> Result<T, String> {
+    edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
     let (candidate, result) = edit_workspace_candidate(state, edit)?;
+    let Some(result) = result else {
+        return Ok(None);
+    };
     let unchanged = match &state.loaded {
         LoadState::Valid(previous) => serde_json::to_value(previous)
             .and_then(|previous| serde_json::to_value(&candidate).map(|next| previous == next))
@@ -433,7 +492,7 @@ fn commit_workspace_edit<T>(
     };
     // No-op controls must preserve the original serialized bytes too.
     if unchanged && !state.dirty {
-        return Ok(result);
+        return Ok(Some(result));
     }
     let mut pending = FileState {
         loaded: LoadState::Valid(candidate),
@@ -444,7 +503,7 @@ fn commit_workspace_edit<T>(
     };
     save_workspace_document(&mut pending, path, notices)?;
     *state = pending;
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// Retain newer fields while using Iced's exact known-field serialization.
@@ -1132,7 +1191,7 @@ mod tests {
         let owner = DesktopStore::open(temp.path()).unwrap();
         let (entered, started) = mpsc::channel();
         let (release, gate) = mpsc::channel();
-        let save = owner.submit(move |_, root, _| {
+        let save = owner.submit(move |_, root, _, _| {
             let mut file = FileState {
                 baseline: None,
                 loaded: LoadState::Valid(GatedDocument {

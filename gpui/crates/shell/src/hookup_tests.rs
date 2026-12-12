@@ -186,7 +186,7 @@ fn work_outcomes_select_existing_chat_and_other_controls_do_not_mutate(cx: &mut 
     cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
             shell.new_claude_chat(None, window, cx);
-            let workspace = shell.active_workspace(cx).unwrap().0;
+            let workspace = shell.active_workspace(cx).unwrap().token();
             let chat = shell.owner.read(cx).chats.keys().next().unwrap().clone();
             let session = shell.active(cx).active_session;
             shell.select_workspace(1, window, cx);
@@ -217,7 +217,7 @@ fn work_outcomes_select_existing_chat_and_other_controls_do_not_mutate(cx: &mut 
                 window,
                 cx,
             );
-            assert_eq!(shell.active_workspace(cx).unwrap().0, workspace);
+            assert_eq!(shell.active_workspace(cx).unwrap().token(), workspace);
             shell.work_outcome(&work_sidebar::WorkSidebarOutcome::AddRepo, window, cx);
             assert_eq!(shell.workspaces.len(), 2);
             assert_eq!(shell.active(cx).sessions.len(), 1);

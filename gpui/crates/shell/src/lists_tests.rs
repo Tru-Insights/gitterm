@@ -62,7 +62,7 @@ fn ready_count_opens_iced_list_with_open_resume_close(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let shell = shell.read(cx);
         assert!(shell.park_sheet.is_none());
-        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId(2)));
+        assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(2)));
     });
     // Close and Escape dismiss.
     click(cx, "pstrip-ready");

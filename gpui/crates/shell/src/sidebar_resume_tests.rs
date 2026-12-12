@@ -51,7 +51,7 @@ fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppC
         let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else { panic!("native chat expected") };
         assert!(chat.read(cx).matches_chat("placeholder-chat"));
         assert_eq!(chat.read(cx).cwd(), cwd.as_path());
-        shell.select_work_chat(shell.active(cx).workspace.id.0, "placeholder-chat", window, cx);
+        shell.select_work_chat(shell.active(cx).workspace.id.token(), "placeholder-chat", window, cx);
         assert_eq!(shell.active(cx).active_session, Some(id));
         assert_eq!(shell.active(cx).sessions.len(), before + 1);
         // Ordinary resume must not silently recreate a deleted directory.
@@ -100,7 +100,7 @@ fn work_sidebar_find_sidebar_live_go_to_closed_owner_and_focus_child(cx: &mut Te
         let owner_id = shell.active(cx).workspace.id;
         let session = shell.active(cx).active_session;
         let before = shell.active(cx).sessions.len();
-        shell.select_workspace_id(crate::WorkspaceId(1), window, cx);
+        shell.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
         shell.work_outcome(&crate::work_sidebar::WorkSidebarOutcome::GoToChatOwner { chat: "placeholder-child".into() }, window, cx);
         assert_eq!(shell.active(cx).workspace.id, owner_id);
         assert_eq!(shell.active(cx).active_session, session);
@@ -263,7 +263,7 @@ fn find_sidebar_review_f3_parked_owner_focuses_requested_chat_after_save(cx: &mu
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     for mode in [gitterm_core::park::Mode::Stop, gitterm_core::park::Mode::KeepRunning] {
         shell.update_in(vcx, |shell, window, cx| {
-            let workspace = crate::WorkspaceId(1);
+            let workspace = crate::WorkspaceId::fixture(1);
             for id in ["placeholder-wanted", "placeholder-other"] {
                 let entry = sidebar_entry(id, &git.repo, ChatBackend::Claude);
                 sidebar_index(shell, vec![entry.clone()]);
@@ -319,7 +319,7 @@ fn find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace(cx: &mut
         assert_eq!(s.active(cx).workspace.name, "Placeholder");
         let saved = s.owner.read(cx).iced_workspace(s.active(cx).workspace.id).unwrap();
         assert_eq!(saved.dir, git.repo.to_str().unwrap());
-        assert_eq!(s.owner.read(cx).iced_catalog().unwrap().workspaces.len(), 1);
+        assert_eq!(s.owner.read(cx).iced_catalog().unwrap().workspaces().len(), 1);
     });
     assert!(deleted.is_dir());
     assert_eq!(fake.text("pwd", 1).trim(), deleted.canonicalize().unwrap().to_str().unwrap());
@@ -344,7 +344,7 @@ fn work_sidebar_review_f5_missing_cwd_still_navigates_to_open_or_parked_owner(cx
     for parked in [false, true] {
         shell.update_in(vcx, |shell, window, cx| {
             sidebar_index(shell, vec![sidebar_entry("placeholder-missing", &missing, ChatBackend::Claude)]);
-            shell.select_workspace_id(crate::WorkspaceId(1), window, cx);
+            shell.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
             shell.go_to_chat_owner(&ChatRef::local("placeholder-missing"), window, cx);
         });
         wait_until(vcx, |cx| shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending));

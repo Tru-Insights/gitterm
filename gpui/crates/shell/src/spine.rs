@@ -334,8 +334,8 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
         let pulse = input.pulse_bright;
         dots = dots.child(
             div()
-                .id(SharedString::from(format!("pstrip-dot-{}", id.0)))
-                .debug_selector(move || format!("pstrip-dot-{}", id.0))
+                .id(SharedString::from(format!("pstrip-dot-{}", id.token())))
+                .debug_selector(move || format!("pstrip-dot-{}", id.token()))
                 .role(gpui::Role::Button)
                 .aria_label(model.name.clone())
                 .aria_description(
@@ -437,7 +437,7 @@ mod tests {
 
     fn row(workspace: u64, target: Target, priority: u8, seconds: u64) -> AttentionRow {
         AttentionRow {
-            workspace: WorkspaceId(workspace),
+            workspace: WorkspaceId::fixture(workspace),
             target,
             title: "Fix login".into(),
             priority,
@@ -472,7 +472,7 @@ mod tests {
         let dots = i.dots(c);
         assert_eq!(
             dots.iter().map(|d| d.workspace).collect::<Vec<_>>(),
-            [WorkspaceId(2), WorkspaceId(1)]
+            [WorkspaceId::fixture(2), WorkspaceId::fixture(1)]
         );
         let d = &dots[1];
         assert_eq!(
@@ -486,19 +486,26 @@ mod tests {
         assert_eq!(
             d.click(false),
             Outcome::Jump {
-                workspace: WorkspaceId(1),
+                workspace: WorkspaceId::fixture(1),
                 target: Target::Tab(12)
             }
         );
-        assert_eq!(d.click(true), Outcome::SelectWorkspace(WorkspaceId(1)));
+        assert_eq!(
+            d.click(true),
+            Outcome::SelectWorkspace(WorkspaceId::fixture(1))
+        );
         assert_eq!((d.width, d.height, d.color), (6., 6., c.yellow));
         let mut i = i;
         i.attention.push(row(1, Target::Tab(10), 0, 20));
         assert_eq!(i.dots(c)[1].rows[0].target, Target::Tab(10));
-        i.active = Some(WorkspaceId(3));
+        i.active = Some(WorkspaceId::fixture(3));
         assert_eq!(
             i.dots(c).iter().map(|d| d.workspace).collect::<Vec<_>>(),
-            [WorkspaceId(2), WorkspaceId(1), WorkspaceId(3)]
+            [
+                WorkspaceId::fixture(2),
+                WorkspaceId::fixture(1),
+                WorkspaceId::fixture(3)
+            ]
         );
     }
     #[test]
@@ -506,8 +513,8 @@ mod tests {
         let mut i = input();
         let c = Colors::new(false);
         i.attention = vec![row(2, Target::Tab(21), 0, 10)];
-        i.frontmost = Some((WorkspaceId(2), Target::Tab(21)));
-        i.running = vec![(WorkspaceId(2), Target::Tab(21))];
+        i.frontmost = Some((WorkspaceId::fixture(2), Target::Tab(21)));
+        i.running = vec![(WorkspaceId::fixture(2), Target::Tab(21))];
         let active = i.dots(c).remove(0);
         assert!(active.rows.is_empty());
         assert!(!active.running);
@@ -516,13 +523,13 @@ mod tests {
         assert_eq!(active.color, c.workspace(i.workspaces[1].color));
         assert_eq!(
             active.click(false),
-            Outcome::SelectWorkspace(WorkspaceId(2))
+            Outcome::SelectWorkspace(WorkspaceId::fixture(2))
         );
         i.frontmost = None;
         i.attention.clear();
         assert_eq!(i.dots(c)[0].urgency, Some(Urgency::Running));
         assert_eq!(i.dots(c)[0].color, active.color);
-        i.running.push((WorkspaceId(1), Target::Tab(11)));
+        i.running.push((WorkspaceId::fixture(1), Target::Tab(11)));
         assert_eq!(i.dots(c)[1].color, c.blue);
         for (priority, urgency, color) in [
             (0, Urgency::NeedsYou, c.yellow),
@@ -554,7 +561,7 @@ mod tests {
         i.pulse_bright = true;
         let dot = i.dots(c).remove(1);
         assert_eq!((dot.width, dot.height, dot.color), (6., 6., c.peach));
-        i.active = Some(WorkspaceId(1));
+        i.active = Some(WorkspaceId::fixture(1));
         let dot = i.dots(c).remove(1);
         assert_eq!((dot.width, dot.height, dot.color), (4., 18., c.peach));
     }
@@ -580,32 +587,32 @@ mod tests {
             (R::ReadyForReview, 3, "✓", "Ready to review"),
         ] {
             task.attention.reason = Some(reason);
-            let rows = task_rows(WorkspaceId(2), std::iter::once(&task), now);
+            let rows = task_rows(WorkspaceId::fixture(2), std::iter::once(&task), now);
             let row = &rows[0];
             assert_eq!(
                 (row.priority, row.icon.as_str(), row.label.as_str()),
                 (priority, icon, label)
             );
             assert_eq!(row.waiting, Duration::from_secs(120));
-            assert_eq!(row.workspace, WorkspaceId(2));
+            assert_eq!(row.workspace, WorkspaceId::fixture(2));
             assert_eq!(row.target, Target::Task(task.task_id.clone()));
         }
         task.attention.since = None;
         task.updated_at = "2023-11-14T22:13:20Z".into();
         assert_eq!(
-            task_rows(WorkspaceId(2), std::iter::once(&task), now)[0].waiting,
+            task_rows(WorkspaceId::fixture(2), std::iter::once(&task), now)[0].waiting,
             Duration::from_secs(120)
         );
         task.attention.since = Some("invalid".into());
         assert_eq!(
-            task_rows(WorkspaceId(2), std::iter::once(&task), now)[0].waiting,
+            task_rows(WorkspaceId::fixture(2), std::iter::once(&task), now)[0].waiting,
             Duration::ZERO
         );
         task.lifecycle = TaskLifecycle::Archived;
-        assert!(task_rows(WorkspaceId(2), std::iter::once(&task), now).is_empty());
+        assert!(task_rows(WorkspaceId::fixture(2), std::iter::once(&task), now).is_empty());
         task.lifecycle = TaskLifecycle::Ready;
         task.attention.reason = None;
-        assert!(task_rows(WorkspaceId(2), std::iter::once(&task), now).is_empty());
+        assert!(task_rows(WorkspaceId::fixture(2), std::iter::once(&task), now).is_empty());
     }
 
     #[test]
@@ -664,11 +671,11 @@ mod tests {
             *events.borrow(),
             [
                 Outcome::Jump {
-                    workspace: WorkspaceId(1),
+                    workspace: WorkspaceId::fixture(1),
                     target: Target::Tab(12)
                 },
-                Outcome::SelectWorkspace(WorkspaceId(1)),
-                Outcome::SelectWorkspace(WorkspaceId(2)),
+                Outcome::SelectWorkspace(WorkspaceId::fixture(1)),
+                Outcome::SelectWorkspace(WorkspaceId::fixture(2)),
                 Outcome::ToggleUsage
             ]
         );

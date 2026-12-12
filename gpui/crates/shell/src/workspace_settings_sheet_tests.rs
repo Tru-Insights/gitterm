@@ -550,7 +550,7 @@ fn live_failed_save_keeps_sheet_and_owner_at_acknowledged_settings(cx: &mut Test
             shell
                 .owner
                 .read(cx)
-                .iced_workspace(WorkspaceId(1))
+                .iced_workspace(WorkspaceId::fixture(1))
                 .unwrap()
                 .claude_in_chrome
         );
@@ -573,12 +573,12 @@ fn live_guidelines_repo_follows_current_session_and_survives_model_refresh(
             shell
                 .owner
                 .read(cx)
-                .iced_workspace(WorkspaceId(1))
+                .iced_workspace(WorkspaceId::fixture(1))
                 .unwrap()
                 .active_tab,
             Some(0)
         );
-        shell.open_settings_sheet(WorkspaceId(1), window, cx);
+        shell.open_settings_sheet(WorkspaceId::fixture(1), window, cx);
     });
     draw(cx);
     // An unrelated save rebuilds the model too: it must still use B.
@@ -718,7 +718,7 @@ fn live_env_add_acknowledgement_preserves_a_newer_draft(cx: &mut TestAppContext)
     // Start the real save and edit the draft before yielding to the executor.
     f.shell.update_in(cx, |shell, window, cx| {
         shell.save_sheet_edit(
-            WorkspaceId(1),
+            WorkspaceId::fixture(1),
             super::Edit::Env(super::EnvEdit::Set {
                 key: "FIRST".into(),
                 value: Some("one".into()),

@@ -48,6 +48,7 @@ pub enum PaneContent {
 }
 pub struct Pane {
     pub(crate) session: Option<gitterm_core::session::Target>,
+    runtime_session: Option<crate::SessionId>,
     pub id: String,
     pub title: String,
     pub(crate) notification_chat_title: Option<String>,
@@ -97,11 +98,7 @@ impl Pane {
     pub(crate) fn terminal_input(&mut self, cx: &mut Context<Self>) {
         self.terminal_input_answered = true;
         if let Some(owner) = self.data.local_owner()
-            && let Some(session) = self
-                .id
-                .strip_prefix("session-")
-                .and_then(|s| s.parse().ok())
-                .map(crate::SessionId)
+            && let Some(session) = self.runtime_session
         {
             owner.update(cx, |owner, cx| {
                 owner.dispatch(
@@ -145,11 +142,7 @@ impl Pane {
         self.terminal_cwd = Some(cwd.into());
         self.terminal_saved_dir = None;
         if let Some(owner) = self.data.local_owner()
-            && let Some(session) = self
-                .id
-                .strip_prefix("session-")
-                .and_then(|id| id.parse::<u64>().ok())
-                .map(crate::SessionId)
+            && let Some(session) = self.runtime_session
         {
             owner.update(cx, |owner, cx| {
                 owner.terminal_directory_changed(self.workspace, session, cwd.into(), cx)
@@ -168,6 +161,11 @@ impl Pane {
             })
             .or_else(|| self.data.terminal_cwd(self.workspace, cx))
     }
+    pub(crate) fn with_runtime_session(mut self, id: crate::SessionId) -> Self {
+        self.runtime_session = Some(id);
+        self
+    }
+
     pub fn new(
         id: String,
         title: String,
@@ -347,6 +345,7 @@ impl Pane {
             None
         };
         Self {
+            runtime_session: None,
             session: match &kind {
                 PaneKind::PreviewChat(view) => Some(view.read(cx).target()),
                 _ => session,

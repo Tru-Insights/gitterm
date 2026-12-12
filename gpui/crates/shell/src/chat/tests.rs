@@ -1057,7 +1057,7 @@ fn preview_pane_focus_forwards_to_the_native_chat(cx: &mut gpui::TestAppContext)
             "preview-focus".into(),
             "Claude preview".into(),
             crate::pane::PaneKind::PreviewChat(chat),
-            crate::data::WorkspaceId(1),
+            crate::data::WorkspaceId::fixture(1),
             Rc::new(crate::data::SampleData),
             window,
             cx,
@@ -1980,6 +1980,7 @@ fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
             workspace_name: "Facts".into(),
             workspace_dir: dir.path().display().to_string(),
             location: None,
+            legacy_session: None,
             previous_uid: None,
             tab: resume::tab(dir.path(), "facts-caller".into(), Some("facts-chat".into())),
         });

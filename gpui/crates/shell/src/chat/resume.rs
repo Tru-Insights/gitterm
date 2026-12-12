@@ -23,6 +23,7 @@ pub(super) struct LiveTab {
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
     pub previous_uid: Option<String>,
+    pub(super) legacy_session: Option<String>,
 }
 impl LiveTab {
     pub fn new(
@@ -37,6 +38,10 @@ impl LiveTab {
             tab,
             location: workspace.location.clone(),
             previous_uid: None,
+            legacy_session: workspace
+                .remote_session
+                .as_ref()
+                .map(|session| session.session_name.clone()),
         }
     }
     /// Submit before queuing receipt waits behind process shutdown. Tab removal
@@ -70,31 +75,54 @@ impl LiveTab {
         &self,
         file: &mut gitterm_core::workspace_config::WorkspacesFile,
     ) -> Result<()> {
-        // A start-with-resume gets a fresh MCP caller. Replace only the exact
-        // saved tab it came from, before the ordinary ownership checks.
-        if let Some(previous) = &self.previous_uid {
-            for workspace in &mut file.workspaces {
-                if workspace.name == self.workspace_name && workspace.dir == self.workspace_dir {
-                    for tab in &mut workspace.tabs {
-                        if tab.session_uid.as_ref() == Some(previous)
-                            && tab.chat_session_id == self.tab.chat_session_id
-                        {
-                            tab.session_uid = self.tab.session_uid.clone();
-                        }
-                    }
-                }
-            }
-        }
         let uid = self.tab.session_uid.as_deref();
-        let bound = uid.is_some_and(|uid| {
-            file.workspaces.iter().any(|workspace| {
-                workspace.dir == self.workspace_dir
-                    && workspace
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.session_uid.as_deref() == Some(uid))
-            })
-        });
+        let same_location = |workspace: &WorkspaceConfig| {
+            workspace.dir == self.workspace_dir
+                && workspace.location == self.location
+                && workspace
+                    .remote_session
+                    .as_ref()
+                    .map(|session| &session.session_name)
+                    == self.legacy_session.as_ref()
+        };
+        let witness = self.previous_uid.as_deref().or(uid);
+        let mut bound = file
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| same_location(row))
+            .flat_map(|(index, row)| {
+                row.tabs
+                    .iter()
+                    .filter(|tab| witness.is_some() && tab.session_uid.as_deref() == witness)
+                    .map(move |_| index)
+            });
+        let index = if let Some(index) = bound.next() {
+            anyhow::ensure!(bound.next().is_none(), "Workspace identity is ambiguous");
+            index
+        } else {
+            let mut candidates = file
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| same_location(row) && row.name == self.workspace_name);
+            let Some((index, _)) = candidates.next() else {
+                if file
+                    .workspaces
+                    .iter()
+                    .any(|row| row.name == self.workspace_name && row.dir == self.workspace_dir)
+                {
+                    anyhow::bail!("Live chat workspace machine changed before saving");
+                }
+                anyhow::bail!("Live chat workspace disappeared");
+            };
+            anyhow::ensure!(
+                candidates.next().is_none(),
+                "Workspace identity is ambiguous"
+            );
+            index
+        };
+        drop(bound);
         let owned = self.tab.chat_session_id.as_deref().is_some_and(|id| {
             gitterm_core::work::summary::owning_workspace(
                 file.workspaces.iter().map(|w| w.chats.as_slice()),
@@ -103,28 +131,18 @@ impl LiveTab {
             )
             .is_some()
         });
-        let mut matches = file.workspaces.iter_mut().filter(|workspace| {
-            workspace.dir == self.workspace_dir
-                && if bound {
-                    workspace
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.session_uid.as_deref() == uid)
-                } else {
-                    workspace.name == self.workspace_name
-                }
-        });
-        let workspace = matches
-            .next()
-            .context("Live chat workspace no longer exists")?;
-        anyhow::ensure!(
-            matches.next().is_none(),
-            "Several saved workspaces have the same name and folder; this workspace cannot be changed in Live."
-        );
-        anyhow::ensure!(
-            workspace.location == self.location,
-            "Live chat workspace machine changed before saving"
-        );
+        let workspace = &mut file.workspaces[index];
+        // A resumed agent may transfer the caller within its validated tab.
+        if let Some(previous) = &self.previous_uid {
+            let mut matching = workspace.tabs.iter_mut().filter(|tab| {
+                tab.session_uid.as_ref() == Some(previous)
+                    && tab.chat_session_id == self.tab.chat_session_id
+            });
+            if let Some(tab) = matching.next() {
+                anyhow::ensure!(matching.next().is_none(), "Tab identity is ambiguous");
+                tab.session_uid.clone_from(&self.tab.session_uid);
+            }
+        }
         // A delayed identity/history save must not resurrect a detached tab.
         if crate::remote_workspaces::is_suppressed(workspace, &self.tab) {
             return Ok(());
@@ -225,6 +243,11 @@ impl ChatPane {
         {
             live.workspace_name = next.name.clone();
             live.workspace_dir = next.dir.clone();
+            live.location = next.location.clone();
+            live.legacy_session = next
+                .remote_session
+                .as_ref()
+                .map(|session| session.session_name.clone());
         }
     }
 
@@ -283,9 +306,17 @@ impl ChatPane {
         if let Some(owner) = cx
             .try_global::<crate::work_sidebar::IcedWorkSource>()
             .and_then(|source| source.owner.upgrade())
+            && let Some(workspace) =
+                self.tab_context
+                    .map(|(workspace, _)| workspace)
+                    .or_else(|| {
+                        self.deferred_live
+                            .as_ref()
+                            .and_then(|launch| launch.workspace)
+                    })
         {
             owner.update(cx, |owner, cx| {
-                owner.confirm_live_tab(&tab.workspace_name, &tab.workspace_dir, tab.tab.clone(), cx)
+                owner.confirm_live_tab(workspace, tab.tab.clone(), cx)
             });
         }
         cx.spawn(async move |pane, cx| {
@@ -315,12 +346,42 @@ impl ChatPane {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn resume(
         shutdown: Arc<RuntimeShutdown>,
         preview: Arc<gitterm_core::preview::Preview>,
         workspace: WorkspaceConfig,
         tab: WorkspaceTabConfig,
         remote: Option<remote::Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self> {
+        let handle = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .and_then(|source| source.owner.upgrade())
+            .and_then(|owner| {
+                let catalog = owner.read(cx).iced_catalog()?;
+                let target = gitterm_core::workspace_config::WorkspaceTarget::of(&workspace);
+                let mut matches = catalog.open().filter(|(_, row)| target.matches(row));
+                let (id, _) = matches.next()?;
+                matches.next().is_none().then_some(id)
+            });
+        Self::resume_for_workspace(
+            shutdown, preview, workspace, tab, remote, handle, window, cx,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "restore carries the source workspace handle"
+    )]
+    pub(crate) fn resume_for_workspace(
+        shutdown: Arc<RuntimeShutdown>,
+        preview: Arc<gitterm_core::preview::Preview>,
+        workspace: WorkspaceConfig,
+        tab: WorkspaceTabConfig,
+        remote: Option<remote::Binding>,
+        workspace_handle: Option<crate::WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
@@ -339,7 +400,15 @@ impl ChatPane {
             None
         };
         Self::resume_configured(
-            shutdown, preview, workspace, tab, projects, remote, window, cx,
+            shutdown,
+            preview,
+            workspace,
+            tab,
+            projects,
+            remote,
+            workspace_handle,
+            window,
+            cx,
         )
     }
     #[cfg(test)]
@@ -353,7 +422,7 @@ impl ChatPane {
         cx: &mut Context<Self>,
     ) -> Result<Self> {
         let mut pane = Self::resume_configured(
-            shutdown, preview, workspace, tab, projects, None, window, cx,
+            shutdown, preview, workspace, tab, projects, None, None, window, cx,
         )?;
         pane.load_saved_history(cx);
         Ok(pane)
@@ -366,6 +435,7 @@ impl ChatPane {
         tab: WorkspaceTabConfig,
         projects: Option<PathBuf>,
         remote: Option<remote::Binding>,
+        workspace_handle: Option<crate::WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
@@ -429,14 +499,7 @@ impl ChatPane {
             .as_mut()
             .context("Live launch policy missing")?;
         launch.caller = pane.saved.uid.clone();
-        launch.workspace =
-            cx.try_global::<crate::work_sidebar::IcedWorkSource>()
-                .and_then(|source| {
-                    source.workspaces.iter().position(|saved| {
-                        saved.name == workspace.name && saved.dir == workspace.dir
-                    })
-                })
-                .map(|index| crate::data::WorkspaceId(index as u64 + 1));
+        launch.workspace = workspace_handle;
         let launch_settings = launch.settings.clone();
         let claim = Arc::new(provider::ConversationClaim::claim(
             &services,
@@ -507,7 +570,7 @@ impl ChatPane {
         // History can finish before the async roster read. Iced uses its task
         // store here too, with original-tab preference over a resumed copy.
         let source = cx.try_global::<crate::work_sidebar::IcedWorkSource>();
-        let mut tabs: Vec<_> = source.into_iter().flat_map(|source| &source.workspaces)
+        let mut tabs: Vec<_> = source.into_iter().flat_map(|source| source.workspaces.iter())
             .flat_map(|workspace| workspace.tabs.iter().filter_map(move |tab| {
                 (tab.tab_kind.as_deref() == Some("agent")).then_some((
                     tab.session_uid.as_deref()?, tab.chat_session_id.as_deref(),
@@ -910,6 +973,7 @@ mod tests {
                 ),
                 Some(projects),
                 None,
+                None,
                 window,
                 cx,
             )
@@ -973,6 +1037,7 @@ mod tests {
                     Some("placeholder-history-f3".into()),
                 ),
                 Some(projects),
+                None,
                 None,
                 window,
                 cx,
@@ -1418,7 +1483,7 @@ mod anchor_tests {
             "agent_config":{"backend":"claude", "model":"placeholder"}
         })).unwrap();
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            let mut pane = ChatPane::resume_configured(RuntimeShutdown::new(), preview, workspace, tab, Some(projects), None, window, cx).unwrap();
+            let mut pane = ChatPane::resume_configured(RuntimeShutdown::new(), preview, workspace, tab, Some(projects), None, None, window, cx).unwrap();
             pane.cards = vec![serde_json::from_value(serde_json::json!({
                 "delegation":{"delegation_id":"placeholder-worker", "kind":"implement", "parent":{"session_uid":"placeholder-parent", "workspace":"Placeholder", "cwd":dir.path()}, "child":{"runner":"task_session", "task_id":"placeholder-task", "preset_name":"Codex"}, "brief":"Placeholder", "status":{"state":"running"}, "created_at":"2026-01-01T10:00:01Z", "updated_at":"2026-01-01T10:00:01Z"}
             })).unwrap()];

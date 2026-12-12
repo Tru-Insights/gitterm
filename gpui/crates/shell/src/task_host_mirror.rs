@@ -735,9 +735,7 @@ impl TaskHostOwner {
                     return None;
                 }
                 let (workspace, session) = pane.tab_context()?;
-                let workspace_config = source
-                    .workspaces
-                    .get(workspace.0.checked_sub(1)? as usize)?;
+                let workspace_config = owner.iced_workspace(workspace)?;
                 let target = pane.target();
                 let cwd = pane.cwd().to_path_buf();
                 let home = PathBuf::from(workspace_config.home_dir());

@@ -130,6 +130,7 @@ impl RemoteState {
 }
 
 struct RemoteTabSave {
+    binding: Option<crate::workspace_config::SavedWorkspaceTarget>,
     key: gitterm_core::park::Key,
     location: Option<WorkspaceLocationConfig>,
     tabs: Vec<gitterm_core::workspace_config::WorkspaceTabConfig>,
@@ -151,11 +152,11 @@ fn remote_workspace_index(
     if indices.is_empty() && file.workspaces.iter().any(|w| key.matches(w)) {
         return Err("Remote workspace changed before saving its terminals".into());
     }
-    if indices.len() != 1 {
-        return Err(format!(
-            "Remote workspace {} is missing or ambiguous",
-            key.name
-        ));
+    if indices.len() > 1 {
+        return Err("Workspace identity is ambiguous".into());
+    }
+    if indices.is_empty() {
+        return Err(format!("Remote workspace {} is missing", key.name));
     }
     let index = indices[0];
     Ok(index)
@@ -178,18 +179,20 @@ fn save_remote_tabs(
     store: &gitterm_core::desktop_store::DesktopStore,
     save: RemoteTabSave,
 ) -> Result<crate::workspace_config::LiveWorkspaceSaved, String> {
-    store
-        .transact_workspaces_with(
-            move |file| {
-                let index = remote_workspace_index(file, &save.key, &save.location)?;
-                let workspace = &mut file.workspaces[index];
-                workspace.tabs = save.tabs;
-                workspace.active_tab = save.active_tab;
-                Ok(index)
-            },
-            crate::workspace_config::LiveWorkspaceSaved::from_document,
-        )
-        .wait()
+    crate::workspace_config::LiveWorkspaceSaved::wait(store.transact_workspaces_with(
+        move |file| {
+            let index = if let Some(binding) = &save.binding {
+                binding.index(file)?
+            } else {
+                remote_workspace_index(file, &save.key, &save.location)?
+            };
+            let workspace = &mut file.workspaces[index];
+            workspace.tabs = save.tabs;
+            workspace.active_tab = save.active_tab;
+            Ok(index)
+        },
+        crate::workspace_config::LiveWorkspaceSaved::from_document,
+    ))
 }
 
 impl Shell {
@@ -269,7 +272,7 @@ impl Shell {
         let owner = self.owner.read(cx);
         let saved = owner
             .iced_catalog()
-            .map(|c| c.workspaces.as_slice())
+            .map(|c| c.workspaces())
             .unwrap_or_default();
         let find = self.find_state.borrow();
         std::iter::once(None)
@@ -490,10 +493,7 @@ impl Shell {
             });
             return;
         };
-        let active = self
-            .active_workspace(cx)
-            .and_then(|id| self.owner.read(cx).iced_workspace(id))
-            .map(gitterm_core::workspace_config::WorkspaceTarget::of);
+        let active = self.active_saved_workspace_target(cx);
         let running: Vec<_> = self
             .workspaces
             .iter()
@@ -532,7 +532,7 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { receipt.wait() })
+                .spawn(async move { crate::workspace_config::LiveWorkspaceSaved::wait(receipt) })
                 .await;
             _ = shell.update_in(cx, |shell, window, cx| {
                 shell
@@ -602,6 +602,7 @@ impl Shell {
                     window,
                     cx,
                 )
+                .with_runtime_session(id)
             });
             self._subscriptions
                 .push(crate::sessions::subscribe(&pane, window, cx));
@@ -1228,7 +1229,11 @@ impl Shell {
         if !self.live_chat_enabled(cx) {
             return None;
         }
-        let saved = self.owner.read(cx).iced_workspace(workspace)?;
+        let saved = self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .ok()?;
         if !saved.is_legacy_remote()
             && !matches!(
                 self.remote_agent_location(saved),
@@ -1242,6 +1247,10 @@ impl Shell {
             return None;
         }
         Some(RemoteTabSave {
+            binding: Some(
+                crate::workspace_config::SavedWorkspaceTarget::of(saved)
+                    .with_active(state.parked.is_none() && saved.active),
+            ),
             key: gitterm_core::park::Key {
                 name: saved.name.clone(),
                 dir: saved.dir.clone(),
@@ -1257,6 +1266,12 @@ impl Shell {
         workspace: crate::WorkspaceId,
         cx: &mut Context<Self>,
     ) {
+        if self.live_chat_enabled(cx)
+            && let Err(error) = self.owner.read(cx).saved_workspace_for_edit(workspace)
+        {
+            self.bar_error(format!("Save remote terminals: {error}"), cx);
+            return;
+        }
         let Some(save) = self.remote_tab_save(workspace, cx) else {
             return;
         };
@@ -1283,7 +1298,7 @@ impl Shell {
                     owner.workspace_save_pending = false;
                     match saved {
                         Ok(saved) => {
-                            owner.publish_workspace(saved, false, cx);
+                            owner.publish_workspace_for(saved, false, Some(workspace), cx);
                         }
                         Err(error) => {
                             owner.error = Some(format!("Save remote terminals: {error}"));
@@ -1321,16 +1336,14 @@ impl Shell {
                 if state.parked.as_ref().is_some_and(|p| !p.running) {
                     return None;
                 }
-                let saved = self.owner.read(cx).iced_workspace(state.workspace.id)?;
+                let id = state.workspace.id;
+                let saved = self.owner.read(cx).iced_workspace(id)?;
                 Some((
-                    gitterm_core::park::Key {
-                        name: saved.name.clone(),
-                        dir: saved.dir.clone(),
-                    },
+                    crate::workspace_config::SavedWorkspaceTarget::of(saved)
+                        .with_active(state.parked.is_none() && saved.active),
                     saved.location.clone(),
-                    self.live_workspace_tabs(state.runtime_uid, cx),
+                    self.live_mounted_tab_updates(id, cx),
                     self.live_workspace_bottom_terminals(state.runtime_uid, cx),
-                    saved.tabs.clone(),
                     saved.bottom_terminals.clone(),
                 ))
             })
@@ -1339,24 +1352,21 @@ impl Shell {
             if let Some(store) = store {
                 let save = store
                     .edit_runtime_workspaces(move |file| {
-                        for (key, location, tabs, bottom, previous_tabs, previous_bottom) in saves {
-                            if !file
-                                .workspaces
-                                .iter()
-                                .any(|w| key.matches(w) && w.location == location)
-                            {
+                        for (binding, location, tabs, bottom, previous_bottom) in saves {
+                            if !file.workspaces.iter().any(|row| binding.matches(row)) {
                                 continue;
                             }
-                            let index = remote_workspace_index(file, &key, &location)?;
+                            let index = binding.index(file)?;
                             let workspace = &mut file.workspaces[index];
                             // A saved close can precede its UI completion. Update only
                             // still-present identities, so quit cannot resurrect a tab.
-                            for (index, tab) in tabs.into_iter().enumerate() {
-                                let target = workspace.tabs.iter_mut().find(|saved| {
-                                    tab.session_uid.is_some()
-                                        && saved.session_uid == tab.session_uid
-                                });
-                                if let Some(saved) = target {
+                            for (binding, tab) in tabs {
+                                if let Some(index) = binding.index(&workspace.tabs)? {
+                                    let saved = &mut workspace.tabs[index];
+                                    if saved.session_uid.is_none() {
+                                        *saved = tab;
+                                        continue;
+                                    }
                                     saved.dir = tab.dir;
                                     if matches!(
                                         location,
@@ -1366,14 +1376,6 @@ impl Shell {
                                         saved.startup_command = tab.startup_command;
                                         saved.chat_session_id = tab.chat_session_id;
                                     }
-                                } else if let Some(previous) = previous_tabs.get(index)
-                                    && previous.session_uid.is_none()
-                                    && let Some(saved) = workspace.tabs.get_mut(index)
-                                    && serde_json::to_value(&*saved).map_err(|e| e.to_string())?
-                                        == serde_json::to_value(previous)
-                                            .map_err(|e| e.to_string())?
-                                {
-                                    *saved = tab;
                                 }
                             }
                             // Bottom terminals have no stable UID. Preserve an accepted
@@ -1657,7 +1659,7 @@ impl Shell {
         // A terminal bridge browses locally. The Files tab's saved directory
         // is remote-native, just as Iced's SourcePath::Remote ownership test.
         // Session ids follow the owner's rename alias (go-live 12).
-        let imported = self.owner.read(cx).iced_sessions(&saved);
+        let imported = self.owner.read(cx).iced_sessions(workspace);
         let state = self.active(cx);
         let remote_dir = state.active_session.and_then(|id| {
             let pane = state.panes.get(&crate::session_pane_id(id))?.read(cx);
@@ -1699,7 +1701,7 @@ impl Shell {
         use crate::find_sidebar::ResumeMode;
         use gitterm_core::{
             chats::{ChatEntryResume, ChatMachine, can_resume_as_chat},
-            remote::folders::{ChatWorkspace, chat_workspace},
+            remote::folders::{ChatWorkspace, chat_workspace_prefer_active},
         };
         let remote_id = id.remote_id.as_deref().expect("remote indexed chat");
         let agent = self
@@ -1741,46 +1743,32 @@ impl Shell {
             .ok_or_else(|| anyhow::anyhow!("Workspace catalog unavailable"))?;
         let states = &self.workspaces;
         let locations = |open| {
-            catalog
-                .workspaces
-                .iter()
-                .enumerate()
-                .filter_map(move |(i, w)| {
-                    let on_bar = states.iter().any(|s| {
-                        s.workspace.id == crate::WorkspaceId(i as u64 + 1)
-                            && (s.on_bar() || s.parked.as_ref().is_some_and(|p| p.running))
-                    });
-                    match &w.location {
-                        Some(WorkspaceLocationConfig::RemoteAgent {
-                            remote_id, root, ..
-                        }) if on_bar == open => Some((i, remote_id.as_str(), root.as_str())),
-                        _ => None,
-                    }
-                })
+            catalog.all().filter_map(move |(id, w)| {
+                let on_bar = states.iter().any(|s| {
+                    s.workspace.id == id
+                        && (s.on_bar() || s.parked.as_ref().is_some_and(|p| p.running))
+                });
+                match &w.location {
+                    Some(WorkspaceLocationConfig::RemoteAgent {
+                        remote_id, root, ..
+                    }) if on_bar == open => Some((id, remote_id.as_str(), root.as_str())),
+                    _ => None,
+                }
+            })
         };
-        let closed = catalog
-            .closed
-            .iter()
-            .enumerate()
-            .filter_map(|(i, w)| match &w.location {
-                Some(WorkspaceLocationConfig::RemoteAgent {
-                    remote_id, root, ..
-                }) => Some((
-                    catalog.workspaces.len() + i,
-                    remote_id.as_str(),
-                    root.as_str(),
-                )),
-                _ => None,
-            });
-        let target = chat_workspace(
+        let target = chat_workspace_prefer_active(
             locations(true),
-            locations(false).chain(closed),
+            locations(false),
+            self.active_workspace(cx),
             remote_id,
             &entry.cwd,
             entry.repo_root.as_deref(),
         );
         let workspace = match target {
-            ChatWorkspace::Open(i) => crate::WorkspaceId(i as u64 + 1),
+            ChatWorkspace::Open(id) => {
+                anyhow::ensure!(!catalog.is_ambiguous(id), "Workspace identity is ambiguous");
+                id
+            }
             ChatWorkspace::Closed(_) | ChatWorkspace::Create => {
                 anyhow::ensure!(
                     cx.try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -1799,6 +1787,7 @@ impl Shell {
                         remote_id: remote_id.into(),
                         cwd: entry.cwd.clone(),
                         repo_root: entry.repo_root.clone(),
+                        active: self.active_saved_workspace_target(cx),
                         running,
                     },
                     crate::sessions::WorkspaceCompletion::ResumeChat(Box::new(
@@ -2013,7 +2002,7 @@ impl Shell {
             self.remote_agent_location(saved),
             Some(WorkspaceLocationConfig::RemoteAgent { .. })
         );
-        let imported = self.owner.read(cx).iced_sessions(saved);
+        let imported = self.owner.read(cx).iced_sessions(workspace);
         let sessions = self.workspace(workspace).sessions.clone();
         for session in sessions {
             let pane = self.workspace(workspace).panes[&crate::session_pane_id(session.id)].clone();
@@ -2269,6 +2258,7 @@ mod connect_tests {
         let result = save_remote_tabs(
             &store,
             RemoteTabSave {
+                binding: None,
                 key: gitterm_core::park::Key {
                     name: "Placeholder".into(),
                     dir: "/srv/root".into(),
@@ -2599,7 +2589,7 @@ mod parity_live_controls_tests {
         assert!(remote.tabs[0].startup_command.is_none());
         f.shell.update_in(cx, |s, window, cx| {
             let workspace = s.active(cx).workspace.id;
-            let id = crate::data::SessionId(u64::MAX - 7);
+            let id = crate::data::SessionId::fixture(u64::MAX - 7);
             let pane_id = crate::session_pane_id(id);
             let pane = cx.new(|cx| {
                 crate::pane::Pane::new(
@@ -3052,7 +3042,7 @@ mod parity_tests {
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
-        f.shell.update(cx, |s, cx| {
+        let remote = f.shell.update(cx, |s, cx| {
             s.owner
                 .update(cx, |o, cx| o.apply_desktop_document(&source, file, cx));
             s.set_remote_client(fake.clone());
@@ -3060,27 +3050,38 @@ mod parity_tests {
             s.connect_remotes(cx);
             // Automatic triggers while connecting must not supersede the attempt.
             s.connect_remotes(cx);
+            s.owner
+                .read(cx)
+                .iced_catalog()
+                .unwrap()
+                .open()
+                .find(|(_, workspace)| {
+                    crate::workspace_config::workspace_remote_id(workspace).as_deref()
+                        == Some("mini")
+                })
+                .unwrap()
+                .0
         });
         settle(&f, 1, &fake, cx);
         f.shell.update_in(cx, |s, window, cx| {
-            s.select_workspace_id(crate::WorkspaceId(2), window, cx)
+            s.select_workspace_id(remote, window, cx)
         });
         settle(&f, 2, &fake, cx);
         if reselect {
             f.shell.update_in(cx, |s, window, cx| {
-                s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+                s.select_workspace_id(remote, window, cx);
             });
             settle(&f, 2, &fake, cx);
         }
         fake.fail.store(false, Ordering::SeqCst);
         f.shell.update_in(cx, |s, window, cx| {
-            s.select_workspace_id(crate::WorkspaceId(1), window, cx);
-            s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+            s.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
+            s.select_workspace_id(remote, window, cx);
         });
         settle(&f, 3, &fake, cx);
         f.shell.update_in(cx, |s, window, cx| {
-            s.select_workspace_id(crate::WorkspaceId(1), window, cx);
-            s.select_workspace_id(crate::WorkspaceId(2), window, cx);
+            s.select_workspace_id(crate::WorkspaceId::fixture(1), window, cx);
+            s.select_workspace_id(remote, window, cx);
         });
         draw(cx);
         assert_eq!(fake.attempts.load(Ordering::SeqCst), 3);

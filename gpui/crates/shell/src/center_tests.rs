@@ -81,12 +81,11 @@ fn ordered_sessions_restore_fresh_shells_and_prune_stale_ids(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     let before = cx.read(|cx| {
-        shell
-            .read(cx)
-            .active(cx)
+        let state = shell.read(cx).active(cx);
+        state
             .sessions
             .iter()
-            .map(|s| s.id.0)
+            .map(|session| (session.id, state.store.layout_id(session.id).unwrap()))
             .collect::<Vec<_>>()
     });
     // A user reorder is persisted in the same order as the dock tabs.
@@ -118,7 +117,11 @@ fn ordered_sessions_restore_fresh_shells_and_prune_stale_ids(cx: &mut TestAppCon
     });
     assert_eq!(
         expected.iter().map(|s| s.id).collect::<Vec<_>>(),
-        before.into_iter().rev().collect::<Vec<_>>()
+        before
+            .iter()
+            .rev()
+            .map(|(_, saved)| *saved)
+            .collect::<Vec<_>>()
     );
     assert_eq!(expected.len(), 3);
     let first = cx.read(|cx| view(&shell, 0, cx));
@@ -165,8 +168,18 @@ fn ordered_sessions_restore_fresh_shells_and_prune_stale_ids(cx: &mut TestAppCon
         assert!(state.error.is_none());
         assert!(!state.store.is_refused());
         assert_eq!(
-            state.sessions.iter().map(|s| s.id.0).collect::<Vec<_>>(),
+            state
+                .sessions
+                .iter()
+                .map(|s| state.store.layout_id(s.id).unwrap())
+                .collect::<Vec<_>>(),
             expected.iter().map(|s| s.id).collect::<Vec<_>>()
+        );
+        assert!(
+            state
+                .sessions
+                .iter()
+                .all(|session| before.iter().all(|(old, _)| *old != session.id))
         );
         let ids = layout::pane_order(&state.dock.read(cx).dump(cx));
         assert!(!ids.iter().any(|id| id == "session-stale"));
