@@ -7,50 +7,140 @@ use gitterm_core::tasks::{
     WorkspaceLocationIdentity,
 };
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct SummaryReads {
+    catalogs: std::sync::atomic::AtomicUsize,
+    stores: std::sync::atomic::AtomicUsize,
+    tasks: std::sync::atomic::AtomicUsize,
+    delegations: std::sync::atomic::AtomicUsize,
+}
+
 impl GitTermAgentService {
-    #[allow(clippy::result_large_err)] // Matches the tonic service error contract.
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
     pub(super) fn worker_summaries(&self, name: &str) -> Result<Vec<WorkerSummary>, Status> {
-        let matches: Vec<_> = self
-            .host_workspaces()?
-            .into_iter()
-            .filter(|w| w.name == name)
-            .collect();
-        if matches.len() != 1 {
-            return Err(Status::permission_denied(
-                "workspace is missing or has a duplicate name",
+        Ok(self
+            .worker_summary_response(
+                gitterm_core::remote::protocol::v6::ListWorkerSummariesRequest {
+                    workspace: name.into(),
+                    ..Default::default()
+                },
+            )?
+            .workers)
+    }
+
+    #[allow(clippy::result_large_err)] // Matches the tonic service error contract.
+    pub(super) fn worker_summary_response(
+        &self,
+        request: gitterm_core::remote::protocol::v6::ListWorkerSummariesRequest,
+    ) -> Result<gitterm_core::remote::protocol::v6::ListWorkerSummariesResponse, Status> {
+        use gitterm_core::remote::protocol::v6::{
+            ListWorkerSummariesResponse, WorkspaceWorkerSummaries,
+        };
+        use std::collections::{HashMap, HashSet};
+        let single = !request.workspace.is_empty();
+        if single && !request.workspaces.is_empty() {
+            return Err(Status::invalid_argument(
+                "mixed single and batch workspace selection",
             ));
         }
-        let workspace = &matches[0];
-        if !workspace.agent_enabled {
-            return Err(Status::permission_denied("workspace is not agent-enabled"));
+        let names = if single {
+            vec![request.workspace]
+        } else {
+            request.workspaces
+        };
+        let selected: HashSet<_> = names.iter().map(String::as_str).collect();
+        if names.is_empty()
+            || names.len() > 256
+            || selected.len() != names.len()
+            || selected.contains("")
+        {
+            return Err(Status::invalid_argument(
+                "select 1 to 256 distinct nonempty workspace names",
+            ));
+        }
+        #[cfg(test)]
+        self.summary_reads
+            .catalogs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let catalog = self.host_workspaces()?;
+        let mut by_name = HashMap::new();
+        for workspace in &catalog {
+            by_name
+                .entry(workspace.name.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(workspace));
+        }
+        let mut roots = Vec::with_capacity(names.len());
+        let mut directories = Vec::with_capacity(names.len());
+        let mut groups = Vec::with_capacity(names.len());
+        let mut indices = HashMap::new();
+        for name in &names {
+            let workspace = by_name.get(name.as_str()).and_then(|w| *w).ok_or_else(|| {
+                Status::permission_denied("workspace is missing or has a duplicate name")
+            })?;
+            if !workspace.agent_enabled {
+                return Err(Status::permission_denied("workspace is not agent-enabled"));
+            }
+            indices.insert(name.as_str(), groups.len());
+            directories.push(Path::new(&workspace.dir));
+            roots.push(
+                std::iter::once(&workspace.dir)
+                    .chain(workspace.repos.iter())
+                    .filter_map(|root| provenance_path(Path::new(root)))
+                    .collect::<Vec<_>>(),
+            );
+            groups.push(WorkspaceWorkerSummaries {
+                workspace: name.clone(),
+                workers: vec![],
+            });
         }
         let root = match &self.workspace_config_root {
             Some(root) => root.as_path(),
             None => gitterm_core::config_paths::desktop_config_dir()
                 .map_err(|_| Status::internal("resolve worker store root failed"))?,
         };
-        // load is read-only: no TaskStore mutations, task-host writer or task lock.
+        // One read-only snapshot for the whole request, with no writer/host lock.
+        #[cfg(test)]
+        self.summary_reads
+            .stores
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let store = TaskStore::load(TaskStore::path_for_config_root(root)).map_err(|e| {
             eprintln!("[agent] list worker summaries: {e}");
             Status::internal("read host worker store failed")
         })?;
-        let tasks: Vec<_> = store.tasks().iter().filter(|t| {
-            t.workspace.name == name
-                && matches!(&t.workspace.location, WorkspaceLocationIdentity::Local { directory } if directory == Path::new(&workspace.dir))
-        }).collect();
-        let mut rows: Vec<_> = tasks.iter().map(|task| task_summary(task)).collect();
-        let roots: Vec<_> = std::iter::once(&workspace.dir)
-            .chain(workspace.repos.iter())
-            .filter_map(|root| provenance_path(Path::new(root)))
-            .collect();
-        for delegation in store.delegations().iter().filter(|d| {
-            d.parent.workspace == name
-                && provenance_path(&d.parent.cwd)
-                    .is_some_and(|cwd| roots.iter().any(|root| cwd.starts_with(root)))
-        }) {
+        let mut tasks = HashMap::new();
+        for task in store.tasks() {
+            #[cfg(test)]
+            self.summary_reads
+                .tasks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Keep the first ID match, as the single-name projection did.
+            tasks.entry(task.task_id.as_str()).or_insert(task);
+            if let Some(&i) = indices.get(task.workspace.name.as_str()) {
+                if matches!(&task.workspace.location, WorkspaceLocationIdentity::Local { directory } if directory == directories[i])
+                {
+                    groups[i].workers.push(task_summary(task));
+                }
+            }
+        }
+        for delegation in store.delegations() {
+            #[cfg(test)]
+            self.summary_reads
+                .delegations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&i) = indices.get(delegation.parent.workspace.as_str()) else {
+                continue;
+            };
+            if !provenance_path(&delegation.parent.cwd)
+                .is_some_and(|cwd| roots[i].iter().any(|root| cwd.starts_with(root)))
+            {
+                continue;
+            }
             let task = match &delegation.child {
                 DelegationChild::TaskSession { task_id, .. } => {
-                    store.tasks().iter().find(|t| t.task_id == *task_id)
+                    tasks.get(task_id.as_str()).copied()
                 }
                 _ => None,
             };
@@ -67,9 +157,19 @@ impl GitTermAgentService {
             row.needs_input |= delegation.status == DelegationStatus::Blocked;
             row.attention |= row.needs_input;
             row.updated_at = safe_text(&delegation.updated_at);
-            rows.push(row);
+            groups[i].workers.push(row);
         }
-        Ok(rows)
+        if single {
+            Ok(ListWorkerSummariesResponse {
+                workers: groups.remove(0).workers,
+                groups: vec![],
+            })
+        } else {
+            Ok(ListWorkerSummariesResponse {
+                workers: vec![],
+                groups,
+            })
+        }
     }
 }
 
@@ -159,10 +259,10 @@ fn safe_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::protocol::v6::{
+    use super::*;
+    use gitterm_core::remote::protocol::v6::{
         ListWorkerSummariesRequest, ListWorkerSummariesResponse,
     };
-    use super::*;
     use gitterm_core::tasks::*;
     use prost::Message;
     use serde_json::json;
@@ -272,6 +372,136 @@ mod tests {
     }
 
     #[test]
+    fn fifty_workspace_batch_reads_catalog_and_store_once_and_scans_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let root = tempfile::tempdir().unwrap();
+        let rows = (0..50).map(|i| json!({
+            "name":format!("Workspace {i}"), "abbrev":"W", "color":"blue",
+            "dir":format!("/host/work-{i}"), "repos":[], "tabs":[], "run_chats_in_agent":true
+        })).collect::<Vec<_>>();
+        std::fs::write(
+            root.path().join("workspaces.json"),
+            json!({"active_workspace":0,"workspaces":rows}).to_string(),
+        )
+        .unwrap();
+        let mut document = document();
+        let template = document.tasks[0].clone();
+        document.tasks = (0..50)
+            .map(|i| {
+                let mut task = template.clone();
+                task.task_id = format!("task-{i}");
+                task.workspace.name = format!("Workspace {i}");
+                task.workspace.location = WorkspaceLocationIdentity::Local {
+                    directory: format!("/host/work-{i}").into(),
+                };
+                task
+            })
+            .collect();
+        std::fs::write(
+            root.path().join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        for count in [5, 50] {
+            let response = service
+                .worker_summary_response(ListWorkerSummariesRequest {
+                    workspaces: (0..count).map(|i| format!("Workspace {i}")).collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(response.workers.is_empty());
+            assert_eq!(response.groups.len(), count);
+            for (i, group) in response.groups.iter().enumerate() {
+                assert_eq!(group.workspace, format!("Workspace {i}"));
+                assert_eq!(group.workers.len(), 1);
+                assert_eq!(group.workers[0].task_id, format!("task-{i}"));
+            }
+            assert_eq!(service.summary_reads.catalogs.swap(0, Relaxed), 1);
+            assert_eq!(service.summary_reads.stores.swap(0, Relaxed), 1);
+            assert_eq!(service.summary_reads.tasks.swap(0, Relaxed), 50);
+            assert_eq!(
+                service.summary_reads.delegations.swap(0, Relaxed),
+                document.delegations.len()
+            );
+        }
+        for i in 0..50 {
+            service.worker_summaries(&format!("Workspace {i}")).unwrap();
+        }
+        assert_eq!(service.summary_reads.catalogs.load(Relaxed), 50);
+        assert_eq!(service.summary_reads.stores.load(Relaxed), 50);
+        assert_eq!(service.summary_reads.tasks.load(Relaxed), 2500);
+        assert_eq!(
+            service.summary_reads.delegations.load(Relaxed),
+            50 * document.delegations.len()
+        );
+    }
+
+    #[test]
+    fn invalid_batches_are_rejected_before_loading_tasks() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let root = tempfile::tempdir().unwrap();
+        workspace(root.path(), true, false);
+        std::fs::write(root.path().join("tasks.json"), "invalid").unwrap();
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(root.path().into());
+        for request in [
+            ListWorkerSummariesRequest::default(),
+            ListWorkerSummariesRequest {
+                workspace: "Orchard".into(),
+                workspaces: vec!["Orchard".into()],
+            },
+            ListWorkerSummariesRequest {
+                workspaces: vec!["Orchard".into(); 2],
+                ..Default::default()
+            },
+            ListWorkerSummariesRequest {
+                workspaces: vec!["".into()],
+                ..Default::default()
+            },
+            ListWorkerSummariesRequest {
+                workspaces: (0..257).map(|i| format!("Workspace {i}")).collect(),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                service.worker_summary_response(request).unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+        for (enabled, duplicate, names) in [
+            (true, false, vec!["Orchard", "Missing"]),
+            (false, false, vec!["Orchard"]),
+            (true, true, vec!["Orchard"]),
+        ] {
+            workspace(root.path(), enabled, duplicate);
+            assert_eq!(
+                service
+                    .worker_summary_response(ListWorkerSummariesRequest {
+                        workspaces: names.into_iter().map(str::to_owned).collect(),
+                        ..Default::default()
+                    })
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert_eq!(service.summary_reads.stores.load(Relaxed), 0);
+        workspace(root.path(), true, false);
+        assert_eq!(
+            service
+                .worker_summary_response(ListWorkerSummariesRequest {
+                    workspaces: vec!["Orchard".into()],
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .code(),
+            tonic::Code::Internal
+        );
+    }
+
+    #[test]
     fn worker_summaries_redact_paths_in_display_fields() {
         for path in [
             "/private/file",
@@ -321,7 +551,11 @@ mod tests {
         assert_eq!(rows[1].parent_session_uid, "parent");
         assert_eq!(rows[2].parent_session_uid, "parent");
         assert!(rows[0].parent_session_uid.is_empty());
-        let wire = ListWorkerSummariesResponse { workers: rows }.encode_to_vec();
+        let wire = ListWorkerSummariesResponse {
+            workers: rows,
+            ..Default::default()
+        }
+        .encode_to_vec();
         let wire = String::from_utf8_lossy(&wire);
         for private in [
             "private-objective",
@@ -588,7 +822,7 @@ mod tests {
                 .unwrap();
         });
         let mut client =
-            super::super::super::protocol::v6::git_term_agent_client::GitTermAgentClient::connect(
+            gitterm_core::remote::protocol::v6::git_term_agent_client::GitTermAgentClient::connect(
                 format!("http://{addr}"),
             )
             .await
@@ -596,7 +830,8 @@ mod tests {
         assert_eq!(
             client
                 .list_worker_summaries(Request::new(ListWorkerSummariesRequest {
-                    workspace: "Orchard".into()
+                    workspace: "Orchard".into(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()
@@ -626,6 +861,17 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].title, "Fix orchard");
         assert!(rows[0].needs_input);
+        assert!(handshake
+            .capabilities
+            .iter()
+            .any(|c| c == "worker_summaries_batch"));
+        let groups = backend
+            .list_worker_summaries_batch(vec!["Orchard".into()])
+            .await
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].workspace, "Orchard");
+        assert_eq!(groups[0].workers, rows);
         server.abort();
     }
 }

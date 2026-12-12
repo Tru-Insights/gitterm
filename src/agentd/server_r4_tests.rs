@@ -166,6 +166,7 @@ for line in sys.stdin:
         workspace_config_root: Some(config.clone()),
         tasks: None,
         task_host_error: String::new(),
+        summary_reads: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();
