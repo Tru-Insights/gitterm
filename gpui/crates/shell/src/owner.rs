@@ -1,5 +1,5 @@
 use crate::{
-    workspace_config::WorkspaceStore,
+    workspace_config::{LiveWorkspaceSaved, WorkspaceStore},
     workspace_status::{Command, Intent, WorkspaceStatus},
 };
 use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
@@ -19,6 +19,7 @@ pub struct WorkspaceOwner {
     pub(crate) notifications: Option<crate::notifications::Notifications>,
     pub model: WorkspaceStatus,
     pub error: Option<String>,
+    workspace_recovery_notice: Option<String>,
     pub(crate) workspace_save_pending: bool,
     pub(crate) chat_shutdown: Arc<crate::chat::RuntimeShutdown>,
     _chat_quit: Subscription,
@@ -44,7 +45,42 @@ pub struct WorkspaceOwner {
     _tasks: Vec<Task<()>>,
     _quit: Option<Subscription>,
 }
+pub(crate) struct WorkspaceRecoveryNotice;
+impl EventEmitter<WorkspaceRecoveryNotice> for WorkspaceOwner {}
+
 impl WorkspaceOwner {
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.workspace_recovery_notice
+            .as_deref()
+            .or(self.error.as_deref())
+    }
+
+    pub(crate) fn dismiss_notice(&mut self) {
+        if self.workspace_recovery_notice.take().is_none() {
+            self.error = None;
+        }
+    }
+
+    pub(crate) fn watch_workspace_recovery(
+        &mut self,
+        mut notices: tokio::sync::mpsc::UnboundedReceiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self._tasks.push(cx.spawn(async move |owner, cx| {
+            while let Some(notice) = notices.recv().await {
+                if owner
+                    .update(cx, |owner, cx| {
+                        owner.workspace_recovery_notice = Some(notice);
+                        cx.emit(WorkspaceRecoveryNotice);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub fn new(
         model: WorkspaceStatus,
         store: Option<WorkspaceStore>,
@@ -236,6 +272,7 @@ impl WorkspaceOwner {
             source_client: Arc::new(crate::remote_client::Offline),
             file_sender,
             error: startup_error,
+            workspace_recovery_notice: None,
             workspace_save_pending: false,
             chats: Default::default(),
             chat_shutdown,
@@ -415,23 +452,16 @@ impl WorkspaceOwner {
                 .0
                 .clone();
             let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
-            return Ok(Some(desktop.transact_workspaces(move |file| {
-                file.edit_desktop_sessions(
-                    &target,
-                    gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(index),
-                )?;
-                let index = target.index(file)?;
-                Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    workspace: file.workspaces[index].clone(),
-                    repos: file.repos.clone(),
-                    closed: file
-                        .workspaces
-                        .iter()
-                        .filter(|w| !w.active)
-                        .cloned()
-                        .collect(),
-                })
-            })));
+            return Ok(Some(desktop.transact_workspaces_with(
+                move |file| {
+                    file.edit_desktop_sessions(
+                        &target,
+                        gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(index),
+                    )?;
+                    target.index(file)
+                },
+                LiveWorkspaceSaved::from_document,
+            )));
         }
         let at = saved
             .tabs
@@ -468,9 +498,9 @@ impl WorkspaceOwner {
             .then(|| target.session_uid.clone())
             .or_else(|| at.and_then(|i| saved.tabs[i].session_uid.clone()))
             .or_else(|| detach.then(|| target.session_uid.clone()));
-        Ok(Some(desktop.transact_workspaces(move |file| {
-            let mut matches = file.workspaces.iter_mut().filter(|w| key.matches(w) && w.location == location);
-            let workspace = matches.next().ok_or("Terminal workspace no longer exists")?;
+        Ok(Some(desktop.transact_workspaces_with(move |file| {
+            let mut matches = file.workspaces.iter_mut().enumerate().filter(|(_, w)| key.matches(w) && w.location == location);
+            let (workspace_index, workspace) = matches.next().ok_or("Terminal workspace no longer exists")?;
             if matches.next().is_some() {
                 return Err("Several saved workspaces have the same name and folder; terminal was kept open".into());
             }
@@ -489,11 +519,8 @@ impl WorkspaceOwner {
             } else if detach || chat {
                 crate::remote_workspaces::clear_suppression(workspace, uid.as_deref().ok_or("Closing remote chat has no identity")?);
             } else { return Err("Saved terminal changed before close; terminal was kept open".into()); }
-            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                workspace: workspace.clone(), repos: file.repos.clone(),
-                closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
-            })
-        })))
+            Ok(workspace_index)
+        }, LiveWorkspaceSaved::from_document)))
     }
     pub(crate) fn chat_history(
         &self,
@@ -536,7 +563,7 @@ impl WorkspaceOwner {
                     .position(|w| w.name == name && w.dir == dir)
                     .is_some_and(|i| c.claims.contains(&i))
             });
-            let save = desktop.transact_workspaces(move |file| {
+            let save = desktop.transact_workspaces_with(move |file| {
                 let owned = tab.chat_session_id.as_deref().is_some_and(|id| {
                     gitterm_core::work::summary::owning_workspace(
                         file.workspaces.iter().map(|w| w.chats.as_slice()), id, None,
@@ -545,8 +572,9 @@ impl WorkspaceOwner {
                 let mut matches = file
                     .workspaces
                     .iter_mut()
-                    .filter(|w| w.name == name && w.dir == dir);
-                let workspace = matches.next().ok_or("Live chat workspace no longer exists")?;
+                    .enumerate()
+                    .filter(|(_, w)| w.name == name && w.dir == dir);
+                let (index, workspace) = matches.next().ok_or("Live chat workspace no longer exists")?;
                 if matches.next().is_some() {
                     return Err("Several saved workspaces have the same name and folder; this workspace cannot be changed in Live.".into());
                 }
@@ -578,18 +606,8 @@ impl WorkspaceOwner {
                 } else {
                     workspace.tabs.push(tab);
                 }
-                let workspace = workspace.clone();
-                Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    workspace,
-                    repos: file.repos.clone(),
-                    closed: file
-                        .workspaces
-                        .iter()
-                        .filter(|w| !w.active)
-                        .cloned()
-                        .collect(),
-                })
-            });
+                Ok(index)
+            }, LiveWorkspaceSaved::from_document);
             let work = cx.background_executor().spawn(async move { save.wait() });
             cx.spawn(async move |owner, cx| {
                 let result = work.await;
@@ -1670,6 +1688,80 @@ impl WorkspaceOwner {
 mod executor_failure_tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn damaged_live_workspaces_show_backup_paths_on_startup_and_during_use(
+        cx: &mut TestAppContext,
+    ) {
+        use gitterm_core::{desktop_store::DesktopStore, workspace_config::initial_workspace};
+
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.background_executor.allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let startup_damage = b"{damaged at startup";
+        std::fs::write(&path, startup_damage).unwrap();
+        let store = DesktopStore::open(root.path()).unwrap();
+        let notices = store.watch_workspace_recovery();
+        let initial = initial_workspace(root.path());
+        let file = store
+            .try_edit_workspaces(move |file| {
+                file.workspaces.push(initial);
+                file.active_workspace = 0;
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(file.workspaces.len(), 1);
+
+        let owner = cx.new(|cx| WorkspaceOwner::new(Default::default(), None, cx));
+        owner.update(cx, |owner, cx| owner.watch_workspace_recovery(notices, cx));
+        let assert_notice = |cx: &mut TestAppContext, damaged: &[u8]| {
+            cx.run_until_parked();
+            let backup = std::fs::read_dir(store.root())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("workspaces.json.corrupt-")
+                        && std::fs::read(path).unwrap() == damaged
+                })
+                .expect("damaged bytes moved to a backup");
+            owner.read_with(cx, |owner, _| {
+                let notice = owner.notice().expect("visible recovery notice");
+                assert!(notice.contains(backup.to_str().unwrap()), "{notice}");
+            });
+        };
+        assert_notice(cx, startup_damage);
+
+        let runtime_damage = b"{damaged during use";
+        std::fs::write(&path, runtime_damage).unwrap();
+        let file = store
+            .edit_runtime_workspaces(|file| {
+                file.workspaces[0].name = "Edited".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(file.workspaces[0].name, "Edited");
+        assert_notice(cx, runtime_damage);
+        // A successful workspace edit can clear owner.error after the writer sends the notice.
+        owner.update(cx, |owner, _| owner.error = None);
+        assert_notice(cx, runtime_damage);
+
+        owner.update(cx, |owner, _| owner.dismiss_notice());
+        store
+            .try_edit_workspaces(|file| {
+                file.workspaces[0].name = "Edited again".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        cx.run_until_parked();
+        owner.read_with(cx, |owner, _| assert!(owner.notice().is_none()));
+    }
 
     #[gpui::test]
     fn status_executor_failure_reaches_owner_error(cx: &mut gpui::TestAppContext) {

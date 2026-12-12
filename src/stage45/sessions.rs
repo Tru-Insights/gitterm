@@ -593,3 +593,238 @@ fn chat_receiver_survives_task_attachment_and_existing_tab_resume() {
     assert_eq!(chat.revision, 3);
     assert!(matches!(chat.state, tab::AgentSessionState::Idle));
 }
+
+#[test]
+fn stage_a_iced_restore_capture_save_keeps_extras_after_reordering() {
+    if isolated(
+        "stage_a_iced_restore_capture_save_keeps_extras_after_reordering",
+        "sessions",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _trace = Trace::start();
+    let mut app = app_with_tabs(dir.path());
+    app.workspaces.clear();
+    let missing = dir.path().join("missing");
+    let mut raw = json!({"active_workspace":0,"future_document":7,"repos":[{"dir":dir.path(),"location":{"kind":"local","root":dir.path()},"future_repo":{"keep":true}}],"workspaces":[{
+        "name":"Extras", "abbrev":"E", "dir":dir.path(), "color":"blue", "future_workspace":{"marker":true},
+        "agent_workspace":{"name":"fixture"}, "suppressed_chats":["fixture-chat"],
+        "tabs":[
+            {"dir":dir.path(),"session_uid":"extras-first","tab_kind":"agent","agent_config":{"backend":"claude","model":"default"},"future_tab":"first"},
+            {"dir":dir.path(),"session_uid":"extras-second","tab_kind":"agent","agent_config":{"backend":"claude","model":"default"},"future_tab":"second"}
+        ],
+        "bottom_terminals":[{"dir":missing.join("first"),"future_bottom":"first"},{"dir":missing.join("second"),"future_bottom":"second"}]
+    }]});
+    let path = WorkspacesFile::file_path();
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let loaded = WorkspacesFile::load().unwrap();
+    app.workspace_writer = loaded.writer.clone();
+    app.stored_repos = loaded.repos.clone();
+    let mut workspace = app.restore_workspace_from_config(&loaded.workspaces[0], false);
+    workspace.tabs.swap(0, 1);
+    workspace.bottom_terminals.swap(0, 1);
+    app.open_workspace(workspace);
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    raw = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["future_document"], 7);
+    let repo = raw["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["dir"].as_str() == dir.path().to_str())
+        .unwrap();
+    assert_eq!(repo["future_repo"]["keep"], true);
+    let row = &raw["workspaces"][0];
+    assert_eq!(row["future_workspace"]["marker"], true);
+    assert_eq!(row["agent_workspace"]["name"], "fixture");
+    assert_eq!(row["suppressed_chats"], json!(["fixture-chat"]));
+    assert_eq!(row["tabs"][0]["future_tab"], "second");
+    assert_eq!(row["tabs"][1]["future_tab"], "first");
+    assert_eq!(row["bottom_terminals"][0]["future_bottom"], "second");
+    assert_eq!(row["bottom_terminals"][1]["future_bottom"], "first");
+    let _: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_value(raw).unwrap();
+}
+
+#[test]
+fn stage_a_iced_rearms_failed_save_and_flushes_shutdown_under_lock() {
+    if isolated(
+        "stage_a_iced_rearms_failed_save_and_flushes_shutdown_under_lock",
+        "sessions",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _trace = Trace::start();
+    let mut app = app_with_tabs(dir.path());
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    let path = WorkspacesFile::file_path();
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let initial_len = disk["workspaces"].as_array().unwrap().len();
+    disk["workspaces"].as_array_mut().unwrap().push(json!({"name":"Inserted","abbrev":"I","dir":"/fixture/inserted","color":"blue","tabs":[],"future_row":true}));
+    std::fs::write(&path, disk.to_string()).unwrap();
+    app.workspaces[0].abbrev = "changed".into();
+    let lock = gitterm_core::state_lock::StateLock::acquire_named(
+        path.parent().unwrap(),
+        ".workspaces.lock",
+    )
+    .unwrap();
+    let dispatched_at = Instant::now();
+    let save = app.save_workspaces().unwrap();
+    assert!(
+        dispatched_at.elapsed() < Duration::from_secs(1),
+        "dispatch waited on the workspace lock on the UI thread"
+    );
+    let result = save.blocking_recv().unwrap();
+    assert!(result.as_ref().unwrap_err().contains("busy"));
+    drop(app.update(Event::WorkspaceSaveFinished(result)));
+    assert!(
+        app.workspaces_dirty,
+        "the debounce must retry a timed-out capture"
+    );
+    assert!(app.next_workspace_save_at.is_some());
+    drop(lock);
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    assert_eq!(saved, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(saved)));
+    assert!(!app.workspaces_dirty);
+    app.shutdown_phase = ShutdownPhase::FinalSave;
+    app.workspaces[0].abbrev = "shutdown".into();
+    let configs = app.workspace_configs();
+    let save = app.workspace_save(configs);
+    let lock = gitterm_core::state_lock::StateLock::acquire_named(
+        path.parent().unwrap(),
+        ".workspaces.lock",
+    )
+    .unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || sent.send(save()).unwrap());
+    assert!(received.recv_timeout(Duration::from_millis(2200)).is_err());
+    drop(lock);
+    received
+        .recv_timeout(Duration::from_secs(4))
+        .unwrap()
+        .unwrap();
+    join.join().unwrap();
+    let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["workspaces"][0]["abbrev"], "shutdown");
+    assert_eq!(
+        disk["workspaces"].as_array().unwrap().len(),
+        initial_len + 1
+    );
+    assert_eq!(disk["workspaces"][initial_len]["future_row"], true);
+}
+
+#[test]
+fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
+    if isolated(
+        "stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order",
+        "sessions",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_tabs(dir.path());
+    let path = WorkspacesFile::file_path();
+    let lock = || {
+        gitterm_core::state_lock::StateLock::acquire_named(
+            path.parent().unwrap(),
+            gitterm_core::workspace_document::LOCK_FILE,
+        )
+        .unwrap()
+    };
+    let guard = lock();
+    app.workspaces[0].abbrev = "first".into();
+    let first = app.save_workspaces().unwrap();
+    app.workspaces[0].abbrev = "second".into();
+    app.mark_workspaces_dirty();
+    assert!(
+        app.save_workspaces().is_none(),
+        "only one normal capture can be in flight"
+    );
+    drop(guard);
+
+    let result = first.blocking_recv().unwrap();
+    assert_eq!(result, Ok(None));
+    drop(app.update(Event::WorkspaceSaveFinished(result)));
+    assert!(
+        app.workspaces_dirty,
+        "a newer change must survive the first save completion"
+    );
+    assert_eq!(
+        WorkspacesFile::load().unwrap().workspaces[0].abbrev,
+        "first"
+    );
+
+    let guard = lock();
+    let second = app.save_workspaces().unwrap();
+    app.workspaces[0].abbrev = "shutdown".into();
+    drop(app.begin_shutdown());
+    assert_eq!(
+        WorkspacesFile::load().unwrap().workspaces[0].abbrev,
+        "first"
+    );
+    drop(guard);
+    assert_eq!(second.blocking_recv().unwrap(), Ok(None));
+    let operations = gitterm::shutdown::operations();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while operations.pending(gitterm::shutdown::Kind::Workspace) {
+        assert!(
+            Instant::now() < deadline,
+            "ordered workspace flush timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        WorkspacesFile::load().unwrap().workspaces[0].abbrev,
+        "shutdown"
+    );
+    gitterm::shutdown::activate_desktop();
+    drop(app);
+    assert!(operations.unfinished().is_empty());
+}
+
+#[test]
+fn stage_a_iced_corrupt_file_is_quarantined_and_schedules_a_visible_warning() {
+    if isolated(
+        "stage_a_iced_corrupt_file_is_quarantined_and_schedules_a_visible_warning",
+        "sessions",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_tabs(dir.path());
+    let path = WorkspacesFile::file_path();
+    let damaged = b"{damaged workspace";
+    std::fs::write(&path, damaged).unwrap();
+    let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
+    let backup = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspaces.json.corrupt-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), damaged);
+    assert!(saved
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains(&backup.path().display().to_string()));
+    let alert = app.update(Event::WorkspaceSaveFinished(saved));
+    assert!(
+        alert.units() > 0,
+        "the completion must schedule the warning dialog"
+    );
+    drop(alert);
+    assert_eq!(WorkspacesFile::load().unwrap().workspaces[0].name, "alpha");
+    assert!(!app.workspaces_dirty);
+}

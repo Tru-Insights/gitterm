@@ -73,23 +73,29 @@ pub(crate) fn closed_on_host(uid: String, cx: &mut Context<crate::task_host::Tas
         return;
     };
     let closed = uid.clone();
-    let receipt = store.transact_workspaces(move |file| {
-        let mut changed = vec![];
-        for (i, w) in file.workspaces.iter_mut().enumerate() {
-            if remote_id(w).is_none()
-                && w.tabs.iter().any(|t| {
-                    crate::local_agent::is_agent_tab(t) && t.session_uid.as_ref() == Some(&closed)
-                })
-            {
-                remove_closed_tabs(w, std::slice::from_ref(&closed));
-                changed.push(i);
+    let receipt = store.transact_workspaces_with(
+        move |file| {
+            let mut changed = vec![];
+            for (i, w) in file.workspaces.iter_mut().enumerate() {
+                if remote_id(w).is_none()
+                    && w.tabs.iter().any(|t| {
+                        crate::local_agent::is_agent_tab(t)
+                            && t.session_uid.as_ref() == Some(&closed)
+                    })
+                {
+                    remove_closed_tabs(w, std::slice::from_ref(&closed));
+                    changed.push(i);
+                }
             }
-        }
-        Ok(changed
-            .into_iter()
-            .map(|i| saved(file, i))
-            .collect::<Vec<_>>())
-    });
+            Ok(changed)
+        },
+        |file, changed| {
+            changed
+                .into_iter()
+                .map(|index| LiveWorkspaceSaved::from_document(file, index))
+                .collect::<Vec<_>>()
+        },
+    );
     cx.spawn(async move |_, cx| {
         let result = cx
             .background_executor()
@@ -354,18 +360,6 @@ fn reconcile(
         } else {
             workspace.tabs.push(tab(chat));
         }
-    }
-}
-fn saved(file: &WorkspacesFile, index: usize) -> LiveWorkspaceSaved {
-    LiveWorkspaceSaved {
-        workspace: file.workspaces[index].clone(),
-        repos: file.repos.clone(),
-        closed: file
-            .workspaces
-            .iter()
-            .filter(|w| !w.active)
-            .cloned()
-            .collect(),
     }
 }
 fn open_mirror(
@@ -638,54 +632,62 @@ impl Shell {
                 let id = request.id.clone();
                 let updates = if let Some(store) = store {
                     store
-                        .transact_workspaces(move |file| {
-                            if revision.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                                return Ok(vec![]);
-                            }
-                            let mut indices = vec![];
-                            for (index, w) in file.workspaces.iter_mut().enumerate() {
-                                if remote_id(w) != Some(&id) || !detaches(w) {
-                                    continue;
+                        .transact_workspaces_with(
+                            move |file| {
+                                if revision.load(std::sync::atomic::Ordering::SeqCst) != generation
+                                {
+                                    return Ok(vec![]);
                                 }
-                                remove_closed_tabs(w, &closed_copy);
-                                let clearable = known
-                                    .get(name(w).unwrap_or(&w.name))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if let Some(n) = name(w) {
-                                    let host = unique(&copy, n)?;
-                                    w.extra
-                                        .insert("agent_enabled".into(), host.agent_enabled.into());
-                                    let matching: Vec<_> = chats
-                                        .iter()
-                                        .filter(|c| c.workspace == host.name)
+                                let mut indices = vec![];
+                                for (index, w) in file.workspaces.iter_mut().enumerate() {
+                                    if remote_id(w) != Some(&id) || !detaches(w) {
+                                        continue;
+                                    }
+                                    remove_closed_tabs(w, &closed_copy);
+                                    let clearable = known
+                                        .get(name(w).unwrap_or(&w.name))
                                         .cloned()
-                                        .collect();
-                                    reconcile(w, &matching, &active, &clearable, None);
-                                } else {
-                                    let ids: HashSet<_> = w
-                                        .tabs
-                                        .iter()
-                                        .filter_map(|t| {
-                                            t.extra
-                                                .get(crate::local_agent::CHAT_ID)
-                                                .and_then(|v| v.as_str())
-                                        })
-                                        .collect();
-                                    let matching = chats
-                                        .iter()
-                                        .filter(|c| ids.contains(c.chat_id.as_str()))
-                                        .cloned()
-                                        .collect::<Vec<_>>();
-                                    reconcile(w, &matching, &active, &clearable, None);
+                                        .unwrap_or_default();
+                                    if let Some(n) = name(w) {
+                                        let host = unique(&copy, n)?;
+                                        w.extra.insert(
+                                            "agent_enabled".into(),
+                                            host.agent_enabled.into(),
+                                        );
+                                        let matching: Vec<_> = chats
+                                            .iter()
+                                            .filter(|c| c.workspace == host.name)
+                                            .cloned()
+                                            .collect();
+                                        reconcile(w, &matching, &active, &clearable, None);
+                                    } else {
+                                        let ids: HashSet<_> = w
+                                            .tabs
+                                            .iter()
+                                            .filter_map(|t| {
+                                                t.extra
+                                                    .get(crate::local_agent::CHAT_ID)
+                                                    .and_then(|v| v.as_str())
+                                            })
+                                            .collect();
+                                        let matching = chats
+                                            .iter()
+                                            .filter(|c| ids.contains(c.chat_id.as_str()))
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        reconcile(w, &matching, &active, &clearable, None);
+                                    }
+                                    indices.push(index);
                                 }
-                                indices.push(index);
-                            }
-                            Ok(indices
-                                .into_iter()
-                                .map(|i| saved(file, i))
-                                .collect::<Vec<_>>())
-                        })
+                                Ok(indices)
+                            },
+                            |file, indices| {
+                                indices
+                                    .into_iter()
+                                    .map(|index| LiveWorkspaceSaved::from_document(file, index))
+                                    .collect::<Vec<_>>()
+                            },
+                        )
                         .wait()?
                 } else {
                     vec![]
@@ -1007,78 +1009,85 @@ impl Shell {
             }
             let activate = running.as_ref().map(|c| key(c).to_string());
             let update = store
-                .transact_workspaces(move |file| {
-                    let index = if let Some(host) = host {
-                        open_mirror(file, &remote, &host)?
-                    } else {
-                        let e = entry.as_ref().ok_or("Chat metadata is missing")?;
-                        fallback_workspace(file, &remote, e)?
-                    };
-                    let detached = moving
-                        .as_ref()
-                        .map(|moving| detach_root_chat(file, moving, &remote.id))
-                        .transpose()?;
-                    let w = &mut file.workspaces[index];
-                    let mut matching: Vec<_> = if let Some(n) = crate::remote_workspaces::name(w) {
-                        chats.iter().filter(|c| c.workspace == n).cloned().collect()
-                    } else {
-                        running.clone().into_iter().collect()
-                    };
-                    if let Some(requested) = &running
-                        && !matching.iter().any(|c| c.chat_id == requested.chat_id)
-                    {
-                        matching.push(requested.clone());
-                    }
-                    let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
-                    // This fresh complete list also authoritatively retires ended markers.
-                    let clearable = suppression_ids(w);
-                    reconcile(w, &matching, &active, &clearable, activate.as_deref());
-                    if running.is_none()
-                        && let Some(entry) = &entry
-                        && !w
-                            .tabs
-                            .iter()
-                            .any(|t| t.chat_session_id.as_deref() == Some(&entry.id))
-                    {
-                        w.tabs.push(crate::chat::resume::tab(
-                            &entry.cwd,
-                            uuid::Uuid::new_v4().to_string(),
-                            Some(entry.id.clone()),
-                        ));
-                    }
-                    let selected = activate.or_else(|| {
-                        entry
+                .transact_workspaces_with(
+                    move |file| {
+                        let index = if let Some(host) = host {
+                            open_mirror(file, &remote, &host)?
+                        } else {
+                            let e = entry.as_ref().ok_or("Chat metadata is missing")?;
+                            fallback_workspace(file, &remote, e)?
+                        };
+                        let detached = moving
                             .as_ref()
-                            .and_then(|e| {
-                                w.tabs
-                                    .iter_mut()
-                                    .find(|t| t.chat_session_id.as_deref() == Some(&e.id))
-                            })
-                            .map(|t| {
-                                t.extra.remove(crate::local_agent::CHAT_ID);
-                                t.extra.insert("agent_chat_ended".into(), true.into());
-                                t.session_uid
-                                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
-                                    .clone()
-                            })
-                    });
-                    if let Some(uid) = &selected {
-                        if let Some(list) =
-                            w.extra.get_mut(SUPPRESSED).and_then(|v| v.as_array_mut())
+                            .map(|moving| detach_root_chat(file, moving, &remote.id))
+                            .transpose()?;
+                        let w = &mut file.workspaces[index];
+                        let mut matching: Vec<_> =
+                            if let Some(n) = crate::remote_workspaces::name(w) {
+                                chats.iter().filter(|c| c.workspace == n).cloned().collect()
+                            } else {
+                                running.clone().into_iter().collect()
+                            };
+                        if let Some(requested) = &running
+                            && !matching.iter().any(|c| c.chat_id == requested.chat_id)
                         {
-                            list.retain(|v| v.as_str() != Some(uid));
+                            matching.push(requested.clone());
                         }
-                        w.active_tab = w
-                            .tabs
-                            .iter()
-                            .position(|t| t.session_uid.as_ref() == Some(uid));
-                    }
-                    Ok((
-                        saved(file, index),
-                        selected,
-                        detached.map(|i| saved(file, i)),
-                    ))
-                })
+                        let active: HashSet<String> =
+                            chats.iter().map(|c| key(c).to_owned()).collect();
+                        // This fresh complete list also authoritatively retires ended markers.
+                        let clearable = suppression_ids(w);
+                        reconcile(w, &matching, &active, &clearable, activate.as_deref());
+                        if running.is_none()
+                            && let Some(entry) = &entry
+                            && !w
+                                .tabs
+                                .iter()
+                                .any(|t| t.chat_session_id.as_deref() == Some(&entry.id))
+                        {
+                            w.tabs.push(crate::chat::resume::tab(
+                                &entry.cwd,
+                                uuid::Uuid::new_v4().to_string(),
+                                Some(entry.id.clone()),
+                            ));
+                        }
+                        let selected = activate.or_else(|| {
+                            entry
+                                .as_ref()
+                                .and_then(|e| {
+                                    w.tabs
+                                        .iter_mut()
+                                        .find(|t| t.chat_session_id.as_deref() == Some(&e.id))
+                                })
+                                .map(|t| {
+                                    t.extra.remove(crate::local_agent::CHAT_ID);
+                                    t.extra.insert("agent_chat_ended".into(), true.into());
+                                    t.session_uid
+                                        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                                        .clone()
+                                })
+                        });
+                        if let Some(uid) = &selected {
+                            if let Some(list) =
+                                w.extra.get_mut(SUPPRESSED).and_then(|v| v.as_array_mut())
+                            {
+                                list.retain(|v| v.as_str() != Some(uid));
+                            }
+                            w.active_tab = w
+                                .tabs
+                                .iter()
+                                .position(|t| t.session_uid.as_ref() == Some(uid));
+                        }
+                        Ok((index, selected, detached))
+                    },
+                    |file, (index, selected, detached)| {
+                        (
+                            LiveWorkspaceSaved::from_document(file, index),
+                            selected,
+                            detached.map(|index| LiveWorkspaceSaved::from_document(file, index)),
+                        )
+                    },
+                )
                 .wait()?;
             Ok::<_, String>(update)
         });
@@ -1276,7 +1285,10 @@ pub(crate) fn adopt_registered(
         return;
     };
     let recipient = recipient.clone();
-    let receipt = store.transact_workspaces(move |file| adopt(file, &recipient));
+    let receipt = store.transact_workspaces_with(
+        move |file| adopt(file, &recipient),
+        |file, index| index.map(|index| LiveWorkspaceSaved::from_document(file, index)),
+    );
     cx.spawn(async move |_, cx| {
         let result = cx
             .background_executor()
@@ -1298,7 +1310,7 @@ pub(crate) fn adopt_registered(
 fn adopt(
     file: &mut WorkspacesFile,
     recipient: &gitterm_core::tasks::AgentDeliveryRecipient,
-) -> Result<Option<LiveWorkspaceSaved>, String> {
+) -> Result<Option<usize>, String> {
     let candidates: Vec<_> = file
         .workspaces
         .iter()
@@ -1370,7 +1382,7 @@ fn adopt(
     } else {
         w.tabs.push(next);
     }
-    Ok(Some(saved(file, i)))
+    Ok(Some(i))
 }
 
 #[cfg(test)]

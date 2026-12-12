@@ -3703,11 +3703,10 @@ impl crate::Shell {
         let save = cx.background_executor().spawn(async move {
             store
                 .0
-                .transact_workspaces(move |file| {
-                    let target = file.chat_workspace(edit)?;
-                    let index = target.index(file)?;
-                    Ok((file.clone(), file.workspaces[index].clone()))
-                })
+                .transact_workspaces_with(
+                    move |file| file.chat_workspace(edit)?.index(file),
+                    |file, index| (file.clone(), file.workspaces[index].clone()),
+                )
                 .wait()
         });
         cx.spawn_in(window, async move |shell, cx| {

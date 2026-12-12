@@ -1021,6 +1021,24 @@ pub(crate) struct LiveWorkspaceSaved {
     pub closed: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
 }
 
+impl LiveWorkspaceSaved {
+    pub(crate) fn from_document(
+        file: &gitterm_core::workspace_config::WorkspacesFile,
+        index: usize,
+    ) -> Self {
+        Self {
+            workspace: file.workspaces[index].clone(),
+            repos: file.repos.clone(),
+            closed: file
+                .workspaces
+                .iter()
+                .filter(|w| !w.active)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 pub(crate) fn workspace_remote_id(
     workspace: &gitterm_core::workspace_config::WorkspaceConfig,
 ) -> Option<String> {
@@ -1061,7 +1079,7 @@ pub(crate) fn save_live_workspace(
         _ => None,
     };
     let result = store
-        .transact_workspaces(move |file| {
+        .transact_workspaces_with(move |file| {
             let previous_active = active.as_ref().and_then(|key| file.workspaces.iter().filter(|w| w.active).position(|w| key.matches(w))).unwrap_or(file.active_workspace);
             let returning_at = if let LiveWorkspaceAction::Return { ordinal, .. } = &action { Some(*ordinal) } else { None };
             let target = match &action {
@@ -1071,7 +1089,7 @@ pub(crate) fn save_live_workspace(
             if let Some(key) = target && file.workspaces.iter().filter(|w| key.matches(w)).count() > 1 {
                 return Err(format!("Several saved workspaces are named {} in {}; this workspace cannot be changed in Live.", key.name, key.dir));
             }
-            let mut workspace = match action {
+            let workspace = match action {
                 LiveWorkspaceAction::LocalFolder { dir, new_workspace, active, session_uid } => {
                     open_local_folder(file, &dir, new_workspace, active.as_ref(), session_uid)?
                 }
@@ -1241,6 +1259,8 @@ pub(crate) fn save_live_workspace(
             } else {
                 file.workspaces.sort_by_key(|w| !w.active);
             }
+            // open_local_folder appends the new UID before insertion, even for legacy tabs.
+            // Repo normalization preserves tabs and the workspace target fields.
             let selected_workspace = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
                 local_uid.as_ref().map_or_else(|| identity.matches(w), |uid| w.tabs.iter().any(|tab| tab.session_uid.as_ref() == Some(uid)))
             };
@@ -1267,36 +1287,45 @@ pub(crate) fn save_live_workspace(
                     });
             }
             file.normalize_repos();
-            // Return the normalized wire DTO, including all tabs/settings/notes.
-            if let Some(saved) = file
-                .workspaces
+            file.workspaces
                 .iter()
-                .find(|w| selected_workspace(w) && w.active == workspace.active)
-            {
-                workspace = saved.clone();
-            }
-            Ok(LiveWorkspaceSaved {
-                workspace,
-                repos: file.repos.clone(),
-                closed: file
-                    .workspaces
-                    .iter()
-                    .filter(|w| !w.active)
-                    .cloned()
-                    .collect(),
-            })
-        })
+                .position(|w| selected_workspace(w) && w.active == workspace.active)
+                .ok_or_else(|| "Could not find the saved workspace".into())
+        }, LiveWorkspaceSaved::from_document)
         .wait();
     if result.is_err()
         && let Some(created) = created
     {
-        // Only our newly-created, still empty folder can be removed on failure.
-        // Never remove user files which appeared while the save was in flight.
-        if let Err(error) = std::fs::remove_dir(&created) {
-            eprintln!("Remove unsaved workspace {}: {error}", created.display());
-        }
+        cleanup_created_workspace_folder(store, &created);
     }
     result
+}
+
+fn cleanup_created_workspace_folder(
+    store: &gitterm_core::desktop_store::DesktopStore,
+    created: &Path,
+) {
+    // Another edit may have saved a workspace using the folder before cleanup.
+    let snapshot = match store.snapshot().wait() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!(
+                "Check saved workspace {} before cleanup: {error}",
+                created.display()
+            );
+            return;
+        }
+    };
+    let owns_folder = |file: &gitterm_core::workspace_config::WorkspacesFile| {
+        file.workspaces
+            .iter()
+            .any(|workspace| Path::new(&workspace.dir) == created)
+    };
+    let committed = matches!(&snapshot.workspaces.loaded, gitterm_core::desktop_store::LoadState::Valid(file) if owns_folder(file));
+    // Never remove user files which appeared while the save was in flight.
+    if !committed && let Err(error) = std::fs::remove_dir(created) {
+        eprintln!("Remove unsaved workspace {}: {error}", created.display());
+    }
 }
 
 // Iced's FolderSelected/open_local_folder_tab and WorkspaceCreated saved effects.
@@ -1719,6 +1748,85 @@ mod live_workspace_tests {
             assert!(!root.join("workspaces.json").exists());
             assert!(!home.join("Work").exists());
         });
+    }
+    #[test]
+    fn stage_a_publishes_retained_rows_from_the_committed_document() {
+        isolated(
+            "stage_a_publishes_retained_rows_from_the_committed_document",
+            |root, _| {
+                let key = fixture(root);
+                let store = DesktopStore::open(root).unwrap();
+                let path = root.join("workspaces.json");
+                let mut disk: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                disk["workspaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "name":"Unseen", "abbrev":"U", "dir":"/fixture/unseen", "color":"blue",
+                        "active":false, "tabs":[]
+                    }));
+                disk["repos"] = serde_json::json!([{"dir":"/fixture/unseen","future_repo":true}]);
+                std::fs::write(&path, disk.to_string()).unwrap();
+                let published =
+                    save_live_workspace(&store, LiveWorkspaceAction::Done(key), None).unwrap();
+                assert!(
+                    document(root)
+                        .workspaces
+                        .iter()
+                        .any(|row| row.name == "Unseen")
+                );
+                assert!(published.closed.iter().any(|row| row.name == "Unseen"));
+                assert!(
+                    published
+                        .repos
+                        .iter()
+                        .any(|repo| repo.extra.get("future_repo").is_some())
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn stage_a_create_timeout_discards_transaction_and_cleans_up_folder() {
+        isolated(
+            "stage_a_create_timeout_discards_transaction_and_cleans_up_folder",
+            |root, home| {
+                fixture(root);
+                let store = DesktopStore::open(root).unwrap();
+                let repo = home.join("repo");
+                let lock =
+                    gitterm_core::state_lock::StateLock::acquire_named(root, ".workspaces.lock")
+                        .unwrap();
+                let result = save_live_workspace(
+                    &store,
+                    LiveWorkspaceAction::Create {
+                        name: "Retried work".into(),
+                        home: home.into(),
+                        start: gitterm_core::work::catalog::WorkStart::new(
+                            vec![repo.clone()],
+                            Some(repo),
+                        )
+                        .unwrap(),
+                    },
+                    None,
+                );
+                assert!(matches!(result, Err(error) if error.contains("busy")));
+                let folder = home.join("Work/retried-work");
+                assert!(
+                    !folder.exists(),
+                    "a failed transaction leaves no workspace folder"
+                );
+                drop(lock);
+                store.drain().wait().unwrap();
+                assert!(
+                    !document(root)
+                        .workspaces
+                        .iter()
+                        .any(|workspace| Path::new(&workspace.dir) == folder)
+                );
+            },
+        );
     }
     #[test]
     fn failed_save_keeps_old_file_and_owner_snapshot() {
@@ -2162,6 +2270,52 @@ mod folder_parity_tests {
         assert_eq!(
             opened.run_command,
             gitterm_core::workspace_config::detect_run_command(root.path())
+        );
+    }
+
+    #[test]
+    fn local_folder_save_finds_workspace_when_existing_tabs_have_no_session_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let folder = root.path().join("fixture");
+        std::fs::create_dir(&folder).unwrap();
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Existing", "abbrev": "EX", "dir": folder, "color": "blue",
+                "tabs": [{"dir": folder}], "active_tab": 0
+            }]
+        }))
+        .unwrap();
+        assert!(file.workspaces[0].tabs[0].session_uid.is_none());
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let active = WorkspaceTarget::of(&file.workspaces[0]);
+        let store = DesktopStore::open(root.path()).unwrap();
+        let saved = save_live_workspace(
+            &store,
+            LiveWorkspaceAction::LocalFolder {
+                dir: folder,
+                new_workspace: false,
+                active: Some((active, None)),
+                session_uid: "new-folder-tab".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.workspace.name, "Existing");
+        assert_eq!(saved.workspace.tabs.len(), 2);
+        assert!(saved.workspace.tabs[0].session_uid.is_none());
+        assert_eq!(saved.workspace.active_tab, Some(1));
+        assert_eq!(
+            saved.workspace.tabs[1].session_uid.as_deref(),
+            Some("new-folder-tab")
+        );
+        let committed: WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(committed.workspaces.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&committed.workspaces[0]).unwrap(),
+            serde_json::to_value(&saved.workspace).unwrap()
         );
     }
 
