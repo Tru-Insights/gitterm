@@ -24,6 +24,12 @@ struct Record {
     start: RemoteClaudeChatStart,
     confirmed: bool,
 }
+
+impl Record {
+    fn is_persistable(&self) -> bool {
+        self.start.persist && self.confirmed && self.start.resume.is_some()
+    }
+}
 #[derive(Default)]
 struct LinkState {
     sender: Option<LinkSender>,
@@ -676,21 +682,35 @@ impl LocalHost {
             .start_local(self.config(&start)?, metadata(&start), after, allowed)
             .map_err(Status::already_exists)?;
         let chat_id = attachment.opened.chat_id.clone();
-        let mut write_error = None;
-        if let std::collections::hash_map::Entry::Vacant(entry) = records.entry(chat_id.clone()) {
-            // An anonymous process may already have sent Ready before we owned its record.
-            let confirmed =
-                start.resume.is_some() && (from_workspace || attachment.opened.attached);
-            let save = confirmed && start.persist;
-            entry.insert(Record {
-                chat_id: chat_id.clone(),
-                start,
-                confirmed,
-            });
-            if save {
-                write_error = self.write_records(&records).err();
+        use std::collections::hash_map::Entry;
+        let save = match records.entry(chat_id.clone()) {
+            Entry::Vacant(entry) => {
+                // An adopted process may have reported Ready before it had a record.
+                let confirmed = attachment.chat.has_reported_ready();
+                entry
+                    .insert(Record {
+                        chat_id: chat_id.clone(),
+                        start,
+                        confirmed,
+                    })
+                    .is_persistable()
             }
-        }
+            Entry::Occupied(mut entry) => {
+                let record = entry.get_mut();
+                if !from_workspace && record.start.allowed_tools != start.allowed_tools {
+                    // Claude reads --allowedTools at launch. Keep the latest list for restore.
+                    record.start.allowed_tools = start.allowed_tools;
+                    record.is_persistable()
+                } else {
+                    false
+                }
+            }
+        };
+        let write_error = if save {
+            self.write_records(&records).err()
+        } else {
+            None
+        };
         drop(records);
         drop(link);
         if let Some(error) = write_error {
@@ -718,7 +738,7 @@ impl LocalHost {
         let records = self.records.lock().expect("registry poisoned");
         let record = records
             .get(chat_id)
-            .filter(|record| record.start.persist && record.start.resume.is_some());
+            .filter(|record| record.is_persistable());
         if let Some(record) = record {
             let allowed = self.owns_tasks()
                 || !record.start.gitterm_tools
@@ -1123,10 +1143,7 @@ impl LocalHost {
         self.write_records(&records)
     }
     fn write_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
-        let rows: Vec<_> = records
-            .values()
-            .filter(|r| r.start.persist && r.confirmed && r.start.resume.is_some())
-            .collect();
+        let rows: Vec<_> = records.values().filter(|r| r.is_persistable()).collect();
         let bytes =
             serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
         atomic_write(&self.path, &bytes)
@@ -1156,16 +1173,19 @@ impl ChatEventWatcher for LocalHost {
         };
         let mut changed = false;
         match event {
-            HarnessEvent::Ready {
-                session_id: Some(id),
-                ..
-            }
-            | HarnessEvent::TurnStarted {
-                session_id: Some(id),
-                ..
-            } => {
-                record.start.resume = Some(id.clone());
+            HarnessEvent::Ready { session_id, .. } => {
+                if let Some(id) = session_id {
+                    changed = record.start.resume.as_ref() != Some(id);
+                    record.start.resume = Some(id.clone());
+                }
+                changed |= !record.confirmed;
                 record.confirmed = true;
+            }
+            HarnessEvent::TurnStarted {
+                session_id: Some(id),
+                ..
+            } if record.start.resume.as_ref() != Some(id) => {
+                record.start.resume = Some(id.clone());
                 changed = true;
             }
             HarnessEvent::ModelChanged(model) => {
@@ -1184,10 +1204,11 @@ impl ChatEventWatcher for LocalHost {
         }
         let uid = record.start.session_uid.clone();
         let tools = record.start.gitterm_tools;
-        if matches!(event, HarnessEvent::ProcessExited { .. }) && !record.start.persist {
+        let persistable = record.is_persistable();
+        if matches!(event, HarnessEvent::ProcessExited { .. }) && !persistable {
             rows.remove(chat_id);
         }
-        let write_error = if changed {
+        let write_error = if changed && persistable {
             self.write_records(&rows).err()
         } else {
             None
@@ -2337,6 +2358,16 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.path().join("chats.json")).unwrap(),
             "[]"
+        );
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: None,
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
         );
         event(
             &state,

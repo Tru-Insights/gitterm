@@ -17,6 +17,7 @@
 //! raised while nobody was watching can still be answered.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -485,7 +486,7 @@ impl ChatState {
 /// One agent-owned chat.
 pub struct Chat {
     chat_id: String,
-    cwd: String,
+    cwd: PathBuf,
     // An anonymous chat may adopt its saved identity without replacing the runtime.
     metadata: OnceLock<ChatMetadata>,
     command_gate: Mutex<()>,
@@ -513,7 +514,7 @@ impl Chat {
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
         Arc::new(Self {
             chat_id,
-            cwd,
+            cwd: cwd.into(),
             metadata: OnceLock::new(),
             command_gate: Mutex::new(()),
             created: now,
@@ -556,6 +557,10 @@ impl Chat {
 
     pub fn chat_id(&self) -> &str {
         &self.chat_id
+    }
+
+    pub fn has_reported_ready(&self) -> bool {
+        self.lock().standing.ready.is_some()
     }
 
     pub fn workspace(&self) -> &str {
@@ -832,7 +837,7 @@ impl Chat {
         Some(ChatInfo {
             chat_id: self.chat_id.clone(),
             claude_session_id: state.claude_session_id.clone(),
-            cwd: self.cwd.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
             workspace: metadata.map_or_else(String::new, |metadata| metadata.workspace.clone()),
             session_uid: metadata.map_or_else(String::new, |metadata| metadata.session_uid.clone()),
             activity: state.activity(),
@@ -855,13 +860,16 @@ impl Chat {
         self: &Arc<Self>,
         after_seq: Option<u64>,
         attached: bool,
-        metadata: Option<&ChatMetadata>,
+        adoption: Option<(&ChatMetadata, &str)>,
     ) -> Option<ChatAttachment> {
         let mut state = self.lock();
         if state.exited {
             return None;
         }
-        if let Some(metadata) = metadata {
+        if let Some((metadata, resume)) = adoption {
+            if state.claude_session_id.as_deref() != Some(resume) {
+                return None;
+            }
             self.metadata.get_or_init(|| metadata.clone());
         }
         let live = self.live.subscribe();
@@ -1071,7 +1079,8 @@ impl ClaudeChatRegistry {
         allowed: bool,
     ) -> Result<ChatAttachment, String> {
         let mut chats = self.lock();
-        let mut existing = None;
+        let mut identified = None;
+        let mut anonymous = None;
         for chat in chats.values() {
             let state = chat.lock();
             let same_session = state.claude_session_id == config.resume;
@@ -1084,21 +1093,33 @@ impl ClaudeChatRegistry {
                     if identity != &metadata || !same_session {
                         return Err("session_uid already belongs to another chat".into());
                     }
-                    existing = Some(chat);
+                    identified = Some(chat);
                 } else if let Some(resume) = active_resume {
                     return Err(format!(
                         "Claude session {resume} already belongs to session_uid {}",
                         identity.session_uid
                     ));
                 }
-            } else if active_resume.is_some() {
-                existing = Some(chat);
+            } else if let Some(resume) = active_resume {
+                anonymous = Some((chat, resume));
             }
         }
-        if let Some(chat) = existing {
+        if let Some(chat) = identified {
             return chat
-                .attach_with_identity(after_seq, true, Some(&metadata))
+                .attach(after_seq, true)
                 .ok_or_else(|| "chat exited".into());
+        }
+        if let Some((chat, resume)) = anonymous {
+            if chat.cwd != config.cwd {
+                return Err(format!(
+                    "Claude session {resume} is already running in another cwd"
+                ));
+            }
+            return chat
+                .attach_with_identity(after_seq, true, Some((&metadata, resume)))
+                .ok_or_else(|| {
+                    format!("Claude session {resume} changed or exited while attaching")
+                });
         }
         let chat = self.insert_chat(
             &mut chats,
@@ -1148,7 +1169,7 @@ impl ClaudeChatRegistry {
             config.permission_mode,
             config.resume
         );
-        let cwd = config.cwd.to_string_lossy().into_owned();
+        let cwd = config.cwd.clone();
         // A resumed session keeps its id, so it is known from the start
         // and a second start for it attaches even before Claude answers.
         let claude_session_id = config.resume.clone();
@@ -1733,6 +1754,37 @@ mod tests {
             phone.live.try_recv().unwrap();
         }
         assert_eq!(decode(&phone.live.try_recv().unwrap()), continued);
+    }
+
+    #[tokio::test]
+    async fn an_exited_identified_chat_takes_precedence_over_an_anonymous_chat() {
+        let h = Harness::new(ChatLimits::default());
+        let first = h.registry.start_or_attach(config(None), None);
+        let second = h.registry.start_or_attach(config(None), None);
+        let metadata = ChatMetadata {
+            workspace: "Example".into(),
+            session_uid: "saved-uid".into(),
+            persist: true,
+        };
+        // Place the identified runtime first in the registry's iteration order.
+        let (identified, anonymous) =
+            if h.registry.lock().values().next().unwrap().chat_id() == first.chat.chat_id() {
+                (&first.chat, &second.chat)
+            } else {
+                (&second.chat, &first.chat)
+            };
+        identified.metadata.set(metadata.clone()).unwrap();
+        identified.ingest(&turn_started("saved"));
+        // Model the window before the pump removes the exited runtime.
+        identified.ingest(&HarnessEvent::ProcessExited { code: Some(0) });
+        anonymous.ingest(&turn_started("saved"));
+
+        let result = h
+            .registry
+            .start_local(config(Some("saved")), metadata, None, true);
+        assert_eq!(result.err().as_deref(), Some("chat exited"));
+        assert!(anonymous.metadata.get().is_none());
+        assert_eq!(h.spawn_count(), 2);
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use tonic::Status;
 
 /// Read the same local workspace document used by ListWorkspaces. File order
 /// preserves sidebar order within this Mac; remote machines own their catalogs.
@@ -64,13 +65,48 @@ fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
         && matches!(tab.agent_config, Some(AgentBackendConfig::Claude { .. }))
 }
 
+#[allow(clippy::result_large_err)]
+pub fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(Status::invalid_argument(format!(
+            "{label} must be absolute"
+        )));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| Status::not_found(format!("could not resolve {label}: {err}")))?;
+    if !canonical.is_dir() {
+        return Err(Status::invalid_argument(format!(
+            "{label} is not a directory"
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Resolve a launch directory within the host workspace's directory or repos.
+#[allow(clippy::result_large_err)]
+pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, Status> {
+    let cwd = canonical_dir(cwd, "cwd")?;
+    let contained = std::iter::once(dir)
+        .chain(repos.iter().map(String::as_str))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| root.is_dir() && cwd.starts_with(root));
+    if !contained {
+        return Err(Status::permission_denied(
+            "cwd is outside workspace dir and repos",
+        ));
+    }
+    cwd.into_os_string()
+        .into_string()
+        .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))
+}
+
 /// Resolve recent phone opens against the same host-owned tabs as discovery.
 #[allow(clippy::result_large_err)]
 pub fn saved_claude_start(
     root: &Path,
     session: &str,
-) -> Result<Option<RemoteClaudeChatStart>, tonic::Status> {
-    use tonic::Status;
+) -> Result<Option<RemoteClaudeChatStart>, Status> {
     let workspaces = local_workspaces(root).map_err(Status::internal)?;
     let mut matches = agent_workspaces(&workspaces).flat_map(|workspace| {
         workspace.tabs.iter().filter_map(move |tab| {
@@ -100,8 +136,16 @@ pub fn saved_claude_start(
         unreachable!("filtered to Claude tabs");
     };
     let model = model.trim();
+    let cwd = workspace_cwd(&tab.dir, &workspace.dir, &workspace.repos)?;
+    let guidelines = crate::guidelines::for_launch(
+        root,
+        Path::new(&cwd),
+        workspace.guidelines_off,
+        crate::guidelines::InstructionFile::Unknown,
+    )
+    .map(|guidelines| guidelines.text);
     Ok(Some(RemoteClaudeChatStart {
-        cwd: tab.dir.clone(),
+        cwd,
         workspace: workspace.name.clone(),
         session_uid,
         gitterm_tools: true,
@@ -112,13 +156,7 @@ pub fn saved_claude_start(
         effort: effort.clone(),
         resume: Some(session.into()),
         chrome: workspace.claude_in_chrome,
-        guidelines: crate::guidelines::for_launch(
-            root,
-            Path::new(&tab.dir),
-            workspace.guidelines_off,
-            crate::guidelines::InstructionFile::Unknown,
-        )
-        .map(|guidelines| guidelines.text),
+        guidelines,
     }))
 }
 
@@ -159,7 +197,9 @@ impl AgentPhoneHost {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
             for tab in &workspace.tabs {
-                if is_agent_claude_tab(tab) {
+                if is_agent_claude_tab(tab)
+                    && tab.session_uid.as_ref().is_some_and(|uid| !uid.is_empty())
+                {
                     if let Some(id) = &tab.chat_session_id {
                         by_session.entry(id.clone()).or_insert_with(|| row.clone());
                     }
@@ -398,6 +438,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         for id in [
             "saved",
+            "missing-uid",
             "running",
             "terminal",
             "disabled",
@@ -412,7 +453,9 @@ mod tests {
             );
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
-        let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true});
+        let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
+        let mut missing_uid = tab("missing-uid");
+        missing_uid.as_object_mut().unwrap().remove("session_uid");
         let mut app_tab = tab("app-hosted");
         app_tab["agent_local"] = json!(false);
         let mut mirror_tab = tab("mirror");
@@ -420,7 +463,7 @@ mod tests {
         mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -476,6 +519,7 @@ mod tests {
         assert_eq!(listing["running"].as_array().unwrap().len(), 1);
         assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
         let recent = listing["recent"].as_array().unwrap();
+        assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
         assert_eq!(recent.len(), 2);
         assert!(recent
             .iter()
@@ -523,6 +567,7 @@ mod tests {
         assert!(registry.transcript_path("running").is_some());
         assert_eq!(owner.refresh().unwrap().generation, before);
         for id in [
+            "missing-uid",
             "terminal",
             "disabled",
             "foreign",
