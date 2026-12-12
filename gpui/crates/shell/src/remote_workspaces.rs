@@ -191,6 +191,7 @@ pub(crate) struct State {
     workers: HashMap<WorkerKey, Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
     busy_chats: HashSet<WorkerKey>,
     worker_errors: HashSet<WorkerKey>,
+    activating: HashMap<WorkerKey, (u64, Vec<gitterm_core::session::Target>)>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl State {
@@ -240,6 +241,7 @@ impl State {
     fn retain_workers(&mut self, active: &HashSet<WorkerKey>) {
         self.workers.retain(|key, _| active.contains(key));
         self.worker_errors.retain(|key| active.contains(key));
+        self.activating.retain(|key, _| active.contains(key));
     }
 
     pub(crate) fn invalidate(&self) {
@@ -670,6 +672,12 @@ impl Shell {
         self.prune_mirror_workers(cx);
         for remote in self.remote.remotes.clone() {
             if !matches!(self.remote.connections.get(&remote.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|c| c == "workspaces"))
+                || self
+                    .remote
+                    .mirrors
+                    .activating
+                    .keys()
+                    .any(|key| key.0 == remote.id)
                 || !self.remote.mirrors.pending.insert(remote.id.clone())
             {
                 continue;
@@ -877,6 +885,148 @@ impl Shell {
             })
             .detach();
         }
+    }
+    pub(crate) fn poll_activating_mirror(
+        &mut self,
+        workspace: &WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = name(workspace).filter(|_| workspace.active) else {
+            return;
+        };
+        let Some(remote) = self
+            .remote
+            .remotes
+            .iter()
+            .find(|r| Some(r.id.as_str()) == remote_id(workspace))
+            .cloned()
+        else {
+            return;
+        };
+        if !self.live_chat_enabled(cx)
+            || crate::safe_mode::active(cx)
+            || self.owner.read(cx).iced_catalog().is_some_and(|catalog| {
+                catalog.workspaces.iter().any(|w| {
+                    w.active && self::name(w) == Some(name) && remote_id(w) == Some(&remote.id)
+                })
+            })
+        {
+            return;
+        }
+        let Some(crate::remote_shell::Connection::Connected { capabilities }) =
+            self.remote.connections.get(&remote.id)
+        else {
+            return;
+        };
+        if !capabilities.iter().any(|c| c == "workspaces") {
+            return;
+        }
+        let capabilities = capabilities.clone();
+        let name = name.to_owned();
+        let key = worker_key(&remote, &name);
+        let revision = self
+            .remote
+            .mirrors
+            .revision
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.remote
+            .mirrors
+            .activating
+            .insert(key.clone(), (revision, vec![]));
+        let client = self.remote.client.clone();
+        let request = remote.clone();
+        let job = cx.background_executor().spawn(async move {
+            match client.list_workspaces(&request) {
+                Ok(catalog) => poll_workers(
+                    client.as_ref(),
+                    &request,
+                    &capabilities,
+                    &catalog,
+                    [name].into_iter().collect(),
+                ),
+                Err(error) => vec![(name, Err(error))],
+            }
+        });
+        cx.spawn_in(window, async move |shell, cx| {
+            let results = job.await;
+            _ = shell.update_in(cx, |s, window, cx| {
+                if !s
+                    .remote
+                    .mirrors
+                    .activating
+                    .get(&key)
+                    .is_some_and(|(generation, _)| *generation == revision)
+                {
+                    return;
+                }
+                let (_, closes) = s
+                    .remote
+                    .mirrors
+                    .activating
+                    .remove(&key)
+                    .expect("activation checked");
+                if !s
+                    .remote
+                    .remotes
+                    .iter()
+                    .any(|r| worker_key(r, &key.1) == key)
+                {
+                    return;
+                }
+                if s.remote
+                    .mirrors
+                    .revision
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == revision
+                {
+                    s.remote.mirrors.apply_workers(&remote, results);
+                    s.prune_mirror_workers(cx);
+                    s.sync_mirror_workers(cx);
+                }
+                for target in closes {
+                    s.close_target(&target, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn defer_activating_mirror_close(
+        &mut self,
+        target: &gitterm_core::session::Target,
+        cx: &gpui::App,
+    ) -> bool {
+        if self.remote.mirrors.activating.is_empty() {
+            return false;
+        }
+        let key = self.workspaces.iter().find_map(|state| {
+            if !state.panes.values().any(|pane| {
+                let pane = pane.read(cx);
+                pane.session.as_ref() == Some(target)
+                    && !pane.worker_attach
+                    && matches!(pane.content, crate::pane::PaneContent::PreviewChat(_))
+            }) {
+                return None;
+            }
+            let w = self.owner.read(cx).iced_workspace(state.workspace.id)?;
+            let remote = self
+                .remote
+                .remotes
+                .iter()
+                .find(|r| Some(r.id.as_str()) == remote_id(w))?;
+            Some(worker_key(remote, name(w)?))
+        });
+        let Some((_, closes)) = key.and_then(|key| self.remote.mirrors.activating.get_mut(&key))
+        else {
+            return false;
+        };
+        // Unknown worker data is not evidence of busy or idle. Decide once the
+        // activation poll completes, using the usual close checks and fences.
+        if !closes.contains(target) {
+            closes.push(target.clone());
+        }
+        true
     }
     pub(crate) fn prune_mirror_workers(&mut self, cx: &gpui::App) {
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
@@ -2051,6 +2201,7 @@ mod tests {
     struct Fake {
         catalog: Option<Vec<AgentWorkspace>>,
         summary_requests: std::sync::Mutex<Vec<Vec<String>>>,
+        summary_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         summary_response: Option<
             Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String>,
         >,
@@ -2084,6 +2235,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(workspaces.clone());
+            if let Some(gate) = self.summary_gate.lock().unwrap().take() {
+                _ = gate.recv_timeout(Duration::from_secs(5));
+            }
             if let Some(response) = &self.summary_response {
                 return response.clone();
             }
@@ -2349,6 +2503,21 @@ mod tests {
     }
 
     fn summary_poll_case(cx: &mut gpui::TestAppContext, active: usize, expected: usize) {
+        summary_poll_case_with_capabilities(
+            cx,
+            active,
+            expected,
+            vec!["worker_summaries".into(), "worker_summaries_batch".into()],
+        );
+    }
+
+    fn summary_poll_case_with_capabilities(
+        cx: &mut gpui::TestAppContext,
+        active: usize,
+        expected: usize,
+        mut capabilities: Vec<String>,
+    ) {
+        capabilities.push("workspaces".into());
         let mut file = WorkspacesFile::default();
         let catalog = (0..50)
             .map(|i| AgentWorkspace {
@@ -2388,13 +2557,7 @@ mod tests {
             s.set_remote_client(fake.clone());
             s.remote.connections.insert(
                 "mini".into(),
-                crate::remote_shell::Connection::Connected {
-                    capabilities: vec![
-                        "workspaces".into(),
-                        "worker_summaries".into(),
-                        "worker_summaries_batch".into(),
-                    ],
-                },
+                crate::remote_shell::Connection::Connected { capabilities },
             );
             s.poll_mirrors(window, cx);
         });
@@ -2405,15 +2568,31 @@ mod tests {
         assert_eq!(
             requests.len(),
             expected,
-            "one summary request per active remote"
+            "summary requests for active mirrors"
         );
-        if active > 0 {
+        if expected > 0 {
+            assert!(
+                requests
+                    .iter()
+                    .all(|names| names.len() == active / expected)
+            );
             assert_eq!(
-                requests[0].iter().cloned().collect::<HashSet<_>>(),
+                requests.iter().flatten().cloned().collect::<HashSet<_>>(),
                 (0..active).map(|i| format!("Workspace {i}")).collect()
             );
         }
         drop(requests);
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.remote.mirrors.workers.len(), active);
+            assert!(s.remote.mirrors.worker_errors.is_empty());
+            for i in 0..active {
+                assert!(!s.remote.mirrors.chat_is_working(
+                    &remote(),
+                    &format!("Workspace {i}"),
+                    "idle-chat"
+                ));
+            }
+        });
         if active == 50 {
             let path = state.join("workspaces.json");
             let before = std::fs::read(&path).unwrap();
@@ -2499,11 +2678,26 @@ mod tests {
                 });
             }
             shell.read_with(cx, |s, _| assert_eq!(s.remote.mirrors.workers.len(), 48));
+            // Positive control: the same poll publishes when its fences match.
+            shell.update_in(cx, |s, window, cx| {
+                s.remote.mirrors.catalogs.clear();
+                s.remote.mirrors.workers.clear();
+                s.poll_mirrors(window, cx);
+            });
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            });
+            shell.read_with(cx, |s, _| {
+                assert_eq!(s.remote.mirrors.workers.len(), 48);
+                assert!(matches!(s.remote.mirrors.catalogs.get("mini"), Some(Ok(_))));
+            });
             // Results from changed credentials or an invalidated revision cannot publish.
             for credentials in [false, true] {
+                let requests_before = fake.summary_requests.lock().unwrap().len();
                 shell.update_in(cx, |s, window, cx| {
                     s.remote.mirrors.catalogs.clear();
                     s.poll_mirrors(window, cx);
+                    assert!(s.remote.mirrors.pending.contains("mini"));
                     s.remote.mirrors.workers.clear();
                     if credentials {
                         s.remote.remotes[0].endpoint = "http://127.0.0.1:2".into();
@@ -2514,6 +2708,10 @@ mod tests {
                 settle(cx, |cx| {
                     shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
                 });
+                assert_eq!(
+                    fake.summary_requests.lock().unwrap().len(),
+                    requests_before + 1
+                );
                 shell.read_with(cx, |s, _| {
                     assert!(s.remote.mirrors.workers.is_empty());
                     assert!(s.remote.mirrors.catalogs.is_empty());
@@ -2533,6 +2731,269 @@ mod tests {
     #[gpui::test]
     fn inactive_mirrors_use_no_summary_request(cx: &mut gpui::TestAppContext) {
         summary_poll_case(cx, 0, 0);
+    }
+    #[gpui::test]
+    fn old_host_poll_mirrors_uses_active_single_name_fallback(cx: &mut gpui::TestAppContext) {
+        summary_poll_case_with_capabilities(cx, 5, 5, vec!["worker_summaries".into()]);
+    }
+    #[gpui::test]
+    fn old_host_poll_mirrors_without_summaries_is_idle(cx: &mut gpui::TestAppContext) {
+        summary_poll_case_with_capabilities(cx, 5, 0, vec![]);
+    }
+
+    fn unpark_then_close_case(cx: &mut gpui::TestAppContext, outcome: &str) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        let prompt_context = cx.clone();
+        let mut running = chat();
+        running.claude_session_id = uuid::Uuid::new_v4().to_string();
+        running.session_uid = uuid::Uuid::new_v4().to_string();
+        let mut file = WorkspacesFile::default();
+        let index = open_mirror(&mut file, &remote(), &host()).unwrap();
+        reconcile(
+            &mut file.workspaces[index],
+            std::slice::from_ref(&running),
+            &[running.session_uid.clone()].into_iter().collect(),
+            &[],
+            None,
+        );
+        let (root, shell, cx) =
+            crate::h2_tests::fixture_with(cx, false, |fixture| {
+                fixture["remote_agents"] = serde_json::json!([remote()]);
+                fixture["workspaces"] = serde_json::to_value(&file.workspaces).unwrap();
+                fixture["workspaces"].as_array_mut().unwrap().push(serde_json::json!({
+                "name":"Other", "abbrev":"O", "dir":"/fixture/other", "color":"blue", "tabs":[]
+            }));
+            });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        let response = match outcome {
+            "error" => Err("fixture summary failure".into()),
+            _ => Ok(vec![
+                gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries {
+                    workspace: "Garden".into(),
+                    workers: if outcome == "busy" {
+                        vec![gitterm_core::remote::protocol::v6::WorkerSummary {
+                            parent_session_uid: running.session_uid.clone(),
+                            delegation_status: "running".into(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        vec![]
+                    },
+                },
+            ]),
+        };
+        let (release, gate) = std::sync::mpsc::channel();
+        let fake = std::sync::Arc::new(Fake {
+            summary_response: Some(response),
+            summary_gate: std::sync::Mutex::new(Some(gate)),
+            observations: std::sync::Mutex::new(Some(vec![running])),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            cx.set_global(LiveWorkspaces(store.clone()));
+            crate::chat::policy::install_live(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &state,
+                    "unpark-summary-fixture",
+                )
+                .unwrap()
+                .for_gpui_live(),
+                cx,
+            )
+            .unwrap();
+        });
+        let workspace = shell.read_with(cx, |s, cx| {
+            let index = s
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .unwrap()
+                .workspaces
+                .iter()
+                .position(|w| name(w) == Some("Garden"))
+                .unwrap();
+            WorkspaceId(index as u64 + 1)
+        });
+        let target = shell.update_in(cx, |s, window, cx| {
+            s.set_remote_client(fake.clone());
+            s.remote.connections.insert(
+                "mini".into(),
+                crate::remote_shell::Connection::Connected {
+                    capabilities: vec![
+                        "workspaces".into(),
+                        "worker_summaries_batch".into(),
+                        "claude_chat".into(),
+                        "remote_tools_start".into(),
+                    ],
+                },
+            );
+            s.mount_workspace(workspace, window, cx).unwrap();
+            for pane in s.workspace(workspace).panes.values() {
+                pane.update(cx, |pane, _| {
+                    pane.content = crate::pane::PaneContent::Error("Restoring fixture chat".into());
+                    pane.session = None;
+                });
+            }
+            s.restore_live_workspace_sessions(workspace, window, cx);
+            let target = s
+                .workspace(workspace)
+                .panes
+                .values()
+                .find_map(|pane| match &pane.read(cx).content {
+                    crate::pane::PaneContent::PreviewChat(view) => Some(view.read(cx).target()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("live mirror chat: {:?}", s.owner.read(cx).error));
+            let park_target = s.workspace(workspace).park_target(cx);
+            s.park_workspace(
+                &park_target,
+                gitterm_core::park::Mode::KeepRunning,
+                window,
+                cx,
+            );
+            target
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+        });
+        // Close from the save publication, before the held summary can finish.
+        // Waiting for the headless executor to settle would release the race.
+        let issued = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed = issued.clone();
+        let requested = target.clone();
+        let port = fake.clone();
+        let change_credentials = outcome == "credentials";
+        let invalidate = outcome == "revision";
+        let mut release = Some(release);
+        let observer = shell.update_in(cx, |s, window, cx| {
+            cx.observe_in(&s.owner, window, move |s, _, window, cx| {
+                if closed.get()
+                    || s.owner.read(cx).workspace_save_pending
+                    || !s.owner.read(cx).iced_workspace(workspace).unwrap().active
+                {
+                    return;
+                }
+                closed.set(true);
+                s.close_target(&requested, window, cx);
+                assert!(
+                    !prompt_context.has_pending_prompt(),
+                    "immediate close after unpark must wait for summaries"
+                );
+                assert!(
+                    !s.owner.read(cx).workspace_save_pending,
+                    "close must not save before summaries arrive"
+                );
+                assert!(
+                    port.stops
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .all(|rx| rx.try_recv().is_err())
+                );
+                if change_credentials {
+                    s.remote.remotes[0].endpoint = "http://127.0.0.1:2".into();
+                } else if invalidate {
+                    s.remote.mirrors.invalidate();
+                }
+                release.take().unwrap().send(()).unwrap();
+            })
+        });
+        shell.update_in(cx, |s, window, cx| {
+            assert!(
+                s.owner.read(cx).error.is_none(),
+                "{:?}",
+                s.owner.read(cx).error
+            );
+            assert!(!s.owner.read(cx).iced_workspace(workspace).unwrap().active);
+            assert!(
+                !s.remote
+                    .mirrors
+                    .workers
+                    .contains_key(&worker_key(&remote(), "Garden"))
+            );
+            let target = s.workspace(workspace).park_target(cx);
+            s.park_intent(
+                Some(&target),
+                gitterm_core::park::Intent::Return {
+                    uid: target.uid,
+                    woke: None,
+                },
+                window,
+                cx,
+            );
+        });
+        settle(cx, |_| issued.get());
+        drop(observer);
+        settle(cx, |_| !fake.summary_requests.lock().unwrap().is_empty());
+        assert_eq!(
+            *fake.summary_requests.lock().unwrap(),
+            [vec!["Garden".to_string()]]
+        );
+        if change_credentials {
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, _| s.remote.mirrors.activating.is_empty())
+            });
+            assert!(!cx.has_pending_prompt());
+            assert!(
+                fake.stops
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .all(|rx| rx.try_recv().is_err())
+            );
+            shell.read_with(cx, |s, _| {
+                assert!(s.remote.mirrors.workers.is_empty());
+                assert!(s.remote.mirrors.worker_errors.is_empty());
+            });
+        } else if outcome == "idle" {
+            settle(cx, |cx| {
+                shell.read_with(cx, |s, cx| {
+                    !s.owner.read(cx).workspace_save_pending
+                        && !s.workspaces.iter().any(|w| {
+                            w.panes
+                                .values()
+                                .any(|p| p.read(cx).session.as_ref() == Some(&target))
+                        })
+                })
+            });
+            assert!(
+                !cx.has_pending_prompt(),
+                "idle mirror closes without Stop and close"
+            );
+        } else {
+            settle(cx, |cx| cx.has_pending_prompt());
+            assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
+            if invalidate {
+                shell.read_with(cx, |s, _| {
+                    assert!(s.remote.mirrors.workers.is_empty());
+                    assert!(s.remote.mirrors.worker_errors.is_empty());
+                });
+            }
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+        }
+        store.drain().wait().unwrap();
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_idle_mirror_does_not_prompt(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "idle");
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_busy_mirror_still_prompts(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "busy");
+    }
+    #[gpui::test]
+    fn unpark_then_immediately_close_failed_summary_still_prompts(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "error");
+    }
+    #[gpui::test]
+    fn unpark_summary_discards_changed_credentials_and_queued_close(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "credentials");
+    }
+    #[gpui::test]
+    fn unpark_summary_discards_invalidated_revision(cx: &mut gpui::TestAppContext) {
+        unpark_then_close_case(cx, "revision");
     }
     struct FindMoveCase {
         root: &'static str,

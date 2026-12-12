@@ -94,6 +94,9 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if !confirmed && self.defer_activating_mirror_close(requested, cx) {
+            return;
+        }
         self.remote.mirrors.invalidate();
         self.close_target_saved(
             requested,
@@ -2118,6 +2121,8 @@ impl crate::Shell {
                     }
                     Ok(saved) => {
                         shell.cleanup_done_snapshots(&saved, cx);
+                        // Register before publication: an immediate close must await summaries.
+                        shell.poll_activating_mirror(&saved.workspace, window, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {
