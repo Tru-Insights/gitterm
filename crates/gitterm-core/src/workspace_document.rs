@@ -61,7 +61,9 @@ fn acquire(path: &Path) -> Result<StateLock, CommitError> {
         .ok_or_else(|| format!("{} has no parent", path.display()))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
-        match StateLock::try_acquire(root, LOCK_FILE).map_err(|e| e.to_string())? {
+        match StateLock::try_acquire(root, LOCK_FILE)
+            .map_err(|error| format!("save {}: {error}", path.display()))?
+        {
             Some(lock) => return Ok(lock),
             None => {
                 let remaining = deadline.saturating_duration_since(Instant::now());

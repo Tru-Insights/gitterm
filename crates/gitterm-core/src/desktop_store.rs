@@ -237,8 +237,7 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
         self.submit(move |state, root, notices| {
-            let mut candidate = workspace_candidate(&state.workspaces)?;
-            edit(&mut candidate)?;
+            let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
             save_workspace_document(
@@ -401,12 +400,22 @@ impl DesktopStore {
     }
 }
 
-fn workspace_candidate(state: &FileState<WorkspacesFile>) -> Result<WorkspacesFile, String> {
-    match &state.loaded {
-        LoadState::Refused(error) => Err(error.clone()),
-        LoadState::Valid(file) => Ok(file.clone()),
-        LoadState::Missing => Ok(WorkspacesFile::default()),
-    }
+fn edit_workspace_candidate<T>(
+    state: &FileState<WorkspacesFile>,
+    edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
+) -> Result<(WorkspacesFile, T), String> {
+    let mut candidate = match &state.loaded {
+        LoadState::Refused(error) => return Err(error.clone()),
+        LoadState::Valid(file) => file.clone(),
+        LoadState::Missing => WorkspacesFile::default(),
+    };
+    let result = edit(&mut candidate).map_err(|error| match (&state.loaded, &state.error) {
+        // An edit that needs a saved row can fail against the empty recovery
+        // candidate. Include why those rows could not be loaded.
+        (LoadState::Missing, Some(load_error)) => format!("{load_error}. {error}"),
+        _ => error,
+    })?;
+    Ok((candidate, result))
 }
 
 fn commit_workspace_edit<T>(
@@ -415,8 +424,7 @@ fn commit_workspace_edit<T>(
     notices: Option<&UnboundedSender<String>>,
     edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut candidate = workspace_candidate(state)?;
-    let result = edit(&mut candidate)?;
+    let (candidate, result) = edit_workspace_candidate(state, edit)?;
     let unchanged = match &state.loaded {
         LoadState::Valid(previous) => serde_json::to_value(previous)
             .and_then(|previous| serde_json::to_value(&candidate).map(|next| previous == next))
