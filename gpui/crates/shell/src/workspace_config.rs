@@ -412,7 +412,9 @@ fn reconcile_rows<'a>(
                     .filter(|id| previous.is_some_and(|catalog| !catalog.is_ambiguous(*id))),
             );
             for (uid, next_index) in &next.witnesses {
-                if let (Some(index), Some(Some(id))) = (next_index, old.witnesses.get(uid)) {
+                if let (Some(index), Some(Some(id))) = (next_index, old.witnesses.get(uid))
+                    && receipt.is_none_or(|(_, target)| target != *index)
+                {
                     forward
                         .entry(*index)
                         .and_modify(|prior| {
@@ -432,27 +434,42 @@ fn reconcile_rows<'a>(
                 }
             }
         }
+        let mut unmatched = Vec::new();
+        let next_count = next.rows.len();
         for index in next.rows {
             if receipt.is_some_and(|(_, target)| target == index) {
+                if !witnessed.contains(&index) && next_count > 1 {
+                    ambiguous.insert(index);
+                }
                 continue;
             }
             if let Some(Some(id)) = forward.get(&index)
                 && reverse.get(id) == Some(&Some(index))
             {
                 matches.insert(index, *id);
-            } else if old.is_some_and(|group| !group.rows.is_empty()) || !witnessed.contains(&index)
-            {
-                // With no prior row, a unique caller is sufficient to address
-                // this duplicate in a transaction. Never bind old docks by order.
-                ambiguous.insert(index);
+            } else {
+                unmatched.push(index);
+                if old.is_some() || !witnessed.contains(&index) {
+                    ambiguous.insert(index);
+                }
+            }
+        }
+        if let ([index], Some(old)) = (unmatched.as_slice(), old) {
+            let mut remaining = old.rows.iter().copied().filter(|id| {
+                !matches!(reverse.get(id), Some(Some(index)) if matches.get(index) == Some(id))
+            });
+            if let (Some(id), None) = (remaining.next(), remaining.next()) {
+                // Elimination preserves the pane even when the duplicate
+                // still has no caller witness for a transaction.
+                matches.insert(*index, id);
+                if witnessed.contains(index) {
+                    ambiguous.remove(index);
+                }
             }
         }
     }
     if let Some((Some(id), index)) = receipt {
         matches.insert(index, id);
-    }
-    for id in matches.values() {
-        unresolved.remove(id);
     }
     (matches, ambiguous, unresolved)
 }
@@ -587,12 +604,15 @@ impl IcedCatalog {
         let active = open.iter().position(|(i, _)| *i == selected);
         let open: Vec<_> = open.into_iter().map(|(_, row)| row).collect();
         let receipt = transition.and_then(|(id, target)| {
-            let mut candidates = open.iter().chain(&closed).enumerate().filter(|(_, row)| {
-                RowKey::from(*row) == RowKey::from(target) && row.chats == target.chats
-            });
+            let mut candidates = open
+                .iter()
+                .chain(&closed)
+                .enumerate()
+                .filter(|(_, row)| RowKey::from(*row) == RowKey::from(target));
             let (index, _) = candidates.next()?;
-            (previous.is_some_and(|previous| previous.get(id).is_some())
-                && candidates.next().is_none())
+            (previous.is_some_and(|previous| {
+                previous.get(id).is_some() || previous.unresolved.contains(&id)
+            }) && candidates.next().is_none())
             .then_some((Some(id), index))
         });
         Self::bind(
@@ -626,6 +646,9 @@ impl IcedCatalog {
         let (mut matches, ambiguous, mut unresolved) = reconcile_rows(previous, incoming, receipt);
         if let Some(previous) = previous {
             unresolved.extend(previous.unresolved.iter().copied());
+        }
+        for id in matches.values() {
+            unresolved.remove(id);
         }
         let mut ids = previous.map(|old| old.ids.clone()).unwrap_or_default();
         let mut rows = HashMap::new();
@@ -1613,6 +1636,7 @@ pub(crate) enum LiveWorkspaceAction {
         remote_id: String,
         cwd: PathBuf,
         repo_root: Option<PathBuf>,
+        active: Option<SavedWorkspaceTarget>,
         running: Vec<gitterm_core::workspace_config::WorkspaceTarget>,
     },
     ChatFolder {
@@ -1768,6 +1792,8 @@ pub(crate) fn resolve_tab_updates(
 
 pub(crate) type WorkspaceAcknowledgement = (u64, gitterm_core::workspace_config::WorkspacesFile);
 
+pub(crate) type LiveCloseReceipt = gitterm_core::desktop_store::Receipt<Option<LiveWorkspaceSaved>>;
+
 pub(crate) struct LiveWorkspaceSaved {
     pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
     pub workspace: gitterm_core::workspace_config::WorkspaceConfig,
@@ -1783,6 +1809,14 @@ impl LiveWorkspaceSaved {
         let (order, mut saved) = receipt.wait_ordered()?;
         saved.order = Some(order);
         Ok(saved)
+    }
+
+    pub(crate) fn wait_close(receipt: LiveCloseReceipt) -> Result<Option<Self>, String> {
+        let (order, saved) = receipt.wait_ordered()?;
+        Ok(saved.map(|mut saved| {
+            saved.order = Some(order);
+            saved
+        }))
     }
 
     pub(crate) fn from_document(
@@ -1923,13 +1957,18 @@ pub(crate) fn save_live_workspace_for(
                     remote_id,
                     cwd,
                     repo_root,
+                    active,
                     running,
-                } => file.open_remote_chat_workspace(
-                    &remote_id,
-                    &cwd,
-                    repo_root.as_deref(),
-                    &running,
-                )?,
+                } => {
+                    let active = active.and_then(|target| target.index(file).ok());
+                    file.open_remote_chat_workspace(
+                        &remote_id,
+                        &cwd,
+                        repo_root.as_deref(),
+                        active,
+                        &running,
+                    )?
+                }
                 LiveWorkspaceAction::ChatFolder { name, dir } => {
                     use gitterm_core::settings::WorkspaceColor as C;
                     let colors = [
@@ -3503,6 +3542,30 @@ mod w6b_tests {
 #[cfg(test)]
 mod runtime_identity_tests {
     use super::*;
+
+    #[test]
+    fn tru150_one_unwitnessed_twin_keeps_its_handle_by_elimination() {
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
+                {"name":"Twin","abbrev":"T","color":"blue","dir":"/fixture/twin","tabs":[]},
+                {"name":"Twin","abbrev":"T","color":"green","dir":"/fixture/twin",
+                 "tabs":[{"dir":"/fixture/twin","session_uid":"witness"}]}
+            ]}))
+            .unwrap();
+        let path = Path::new("/fixture/config");
+        let before = IcedCatalog::from_document(path, file.clone());
+        let empty = before.active.unwrap();
+        let empty_tab = before.tab_ids(empty).to_vec();
+        file.workspaces.swap(0, 1);
+        let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
+        assert!(next.get(empty).unwrap().tabs.is_empty());
+        assert_eq!(next.tab_ids(empty), empty_tab);
+        assert!(!next.unresolved.contains(&empty));
+        assert!(
+            next.is_ambiguous(empty),
+            "an empty twin has no write address"
+        );
+    }
 
     #[test]
     fn duplicate_workspaces_need_agreeing_unique_tab_witnesses() {

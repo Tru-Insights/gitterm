@@ -127,6 +127,13 @@ impl DesktopStore {
         &self,
         operation: impl FnOnce(&mut Snapshot, &Path) -> Result<T, String> + Send + 'static,
     ) -> Receipt<T> {
+        self.submit_ordered(move |state, root, _| operation(state, root))
+    }
+
+    fn submit_ordered<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Snapshot, &Path, u64) -> Result<T, String> + Send + 'static,
+    ) -> Receipt<T> {
         let (sender, receiver) = mpsc::channel();
         // On send failure, dropping the boxed operation disconnects its reply.
         let _ = self
@@ -135,12 +142,8 @@ impl DesktopStore {
             .send(Command::Run(Box::new(move |state, root| {
                 static NEXT_ACK: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
-                let result = operation(state, root).map(|value| {
-                    (
-                        NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                        value,
-                    )
-                });
+                let order = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let result = operation(state, root, order).map(|value| (order, value));
                 let _ = sender.send(result);
             })));
         Receipt(receiver)
@@ -156,6 +159,19 @@ impl DesktopStore {
 
     pub fn snapshot(&self) -> Receipt<Snapshot> {
         self.submit(|state, _| Ok(state.clone()))
+    }
+
+    /// Read the last committed catalog in the same order as workspace edits.
+    pub fn committed_workspaces(&self) -> Receipt<WorkspacesFile> {
+        self.submit(|state, root| {
+            state.workspaces.baseline.clone().ok_or_else(|| {
+                state
+                    .workspaces
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("No saved workspace catalog at {}", root.display()))
+            })
+        })
     }
 
     /// Local Work controls share the desktop writer queue. The PR owner holds
@@ -205,13 +221,46 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<U> {
-        self.submit(move |state, root| {
-            let result =
-                commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
+        self.transact_workspaces_with_order(edit, move |file, result, _| publish(file, result))
+    }
+
+    /// Make the committed row and its queue order available before any later
+    /// transaction can publish an acknowledgement.
+    pub fn transact_workspaces_with_order<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
+    ) -> Receipt<U> {
+        self.submit_ordered(move |state, root, order| {
+            let result = commit_workspace_edit(
+                &mut state.workspaces,
+                &root.join("workspaces.json"),
+                |file| edit(file).map(Some),
+            )?
+            .expect("unconditional workspace edit");
             let LoadState::Valid(file) = &state.workspaces.loaded else {
                 unreachable!()
             };
-            Ok(publish(file, result))
+            Ok(publish(file, result, order))
+        })
+    }
+
+    /// A missing edit target can be a successful no-op even if the document
+    /// is missing or has unsaved changes from an earlier action.
+    pub fn transact_workspaces_if<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+    ) -> Receipt<Option<U>> {
+        self.submit(move |state, root| {
+            let result =
+                commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
+            Ok(result.map(|result| {
+                let LoadState::Valid(file) = &state.workspaces.loaded else {
+                    unreachable!()
+                };
+                publish(file, result)
+            }))
         })
     }
 
@@ -386,10 +435,12 @@ fn workspace_candidate(state: &FileState<WorkspacesFile>) -> Result<WorkspacesFi
 fn commit_workspace_edit<T>(
     state: &mut FileState<WorkspacesFile>,
     path: &Path,
-    edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String>,
-) -> Result<T, String> {
+    edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
     let mut candidate = workspace_candidate(state)?;
-    let result = edit(&mut candidate)?;
+    let Some(result) = edit(&mut candidate)? else {
+        return Ok(None);
+    };
     let unchanged = match &state.loaded {
         LoadState::Valid(previous) => serde_json::to_value(previous)
             .and_then(|previous| serde_json::to_value(&candidate).map(|next| previous == next))
@@ -398,7 +449,7 @@ fn commit_workspace_edit<T>(
     };
     // No-op controls must preserve the original serialized bytes too.
     if unchanged && !state.dirty {
-        return Ok(result);
+        return Ok(Some(result));
     }
     let mut pending = FileState {
         loaded: LoadState::Valid(candidate),
@@ -409,7 +460,7 @@ fn commit_workspace_edit<T>(
     };
     save_workspace_document(&mut pending, path)?;
     *state = pending;
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// Retain newer fields while using Iced's exact known-field serialization.

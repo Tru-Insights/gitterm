@@ -493,10 +493,7 @@ impl Shell {
             });
             return;
         };
-        let active = self
-            .active_workspace(cx)
-            .and_then(|id| self.owner.read(cx).iced_workspace(id))
-            .map(gitterm_core::workspace_config::WorkspaceTarget::of);
+        let active = self.active_saved_workspace_target(cx);
         let running: Vec<_> = self
             .workspaces
             .iter()
@@ -512,8 +509,7 @@ impl Shell {
                 // Iced stores the configured definitions with every workspace save.
                 file.remote_agents = remotes;
                 let active = active
-                    .map(|target| target.index(file))
-                    .transpose()?
+                    .and_then(|target| target.index(file).ok())
                     .unwrap_or(usize::MAX);
                 file.open_remote_folder(
                     &remote.id,
@@ -1705,7 +1701,7 @@ impl Shell {
         use crate::find_sidebar::ResumeMode;
         use gitterm_core::{
             chats::{ChatEntryResume, ChatMachine, can_resume_as_chat},
-            remote::folders::{ChatWorkspace, chat_workspace_checked},
+            remote::folders::{ChatWorkspace, chat_workspace_prefer_active},
         };
         let remote_id = id.remote_id.as_deref().expect("remote indexed chat");
         let agent = self
@@ -1760,14 +1756,14 @@ impl Shell {
                 }
             })
         };
-        let target = chat_workspace_checked(
+        let target = chat_workspace_prefer_active(
             locations(true),
             locations(false),
+            self.active_workspace(cx),
             remote_id,
             &entry.cwd,
             entry.repo_root.as_deref(),
-        )
-        .map_err(anyhow::Error::msg)?;
+        );
         let workspace = match target {
             ChatWorkspace::Open(id) => {
                 anyhow::ensure!(!catalog.is_ambiguous(id), "Workspace identity is ambiguous");
@@ -1791,6 +1787,7 @@ impl Shell {
                         remote_id: remote_id.into(),
                         cwd: entry.cwd.clone(),
                         repo_root: entry.repo_root.clone(),
+                        active: self.active_saved_workspace_target(cx),
                         running,
                     },
                     crate::sessions::WorkspaceCompletion::ResumeChat(Box::new(

@@ -1,14 +1,24 @@
 use crate::{
-    workspace_config::{LiveWorkspaceSaved, WorkspaceStore},
+    workspace_config::{
+        LiveCloseReceipt, LiveWorkspaceSaved, WorkspaceAcknowledgement, WorkspaceStore,
+    },
     workspace_status::{Command, Intent, WorkspaceStatus},
 };
 use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
 use gpui::*;
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+
+type CommittedRename = Arc<OnceLock<(u64, gitterm_core::workspace_config::WorkspaceConfig)>>;
+
+struct PendingRename {
+    workspace: crate::WorkspaceId,
+    committed: CommittedRename,
+    acknowledged: bool,
+}
 
 /// Process/window owner. Dock panels hold read handles only. The executor and
 /// outcome bridge survive every dock close, move, hide and reconstruction.
@@ -41,6 +51,9 @@ pub struct WorkspaceOwner {
     review_workers: Arc<std::sync::Mutex<ReviewWorkers>>,
     store: Option<WorkspaceStore>,
     publication_order: u64,
+    full_publication_order: u64,
+    pending_rename: Option<PendingRename>,
+    catalog_refresh_pending: bool,
     jobs: Arc<StatusRuntime>,
     status_contexts: std::collections::HashMap<crate::data::WorkspaceId, u64>,
     status_requests:
@@ -248,6 +261,9 @@ impl WorkspaceOwner {
             _chat_quit: chat_quit,
             store,
             publication_order: 0,
+            full_publication_order: 0,
+            pending_rename: None,
+            catalog_refresh_pending: false,
             jobs,
             status_contexts: Default::default(),
             status_requests: Default::default(),
@@ -421,7 +437,7 @@ impl WorkspaceOwner {
         self.apply_desktop_document_with_receipt(root, file, None, cx);
     }
 
-    pub(crate) fn accept_publication(&mut self, order: Option<u64>) -> bool {
+    fn accept_publication(&mut self, order: Option<u64>) -> bool {
         if let Some(order) = order {
             if order < self.publication_order {
                 return false;
@@ -431,15 +447,105 @@ impl WorkspaceOwner {
         true
     }
 
+    pub(crate) fn register_workspace_rename(
+        &mut self,
+        workspace: crate::WorkspaceId,
+    ) -> CommittedRename {
+        let committed = CommittedRename::default();
+        self.pending_rename = Some(PendingRename {
+            workspace,
+            committed: committed.clone(),
+            acknowledged: false,
+        });
+        committed
+    }
+
+    pub(crate) fn finish_workspace_rename(&mut self, order: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(rename) = &mut self.pending_rename
+            && order.is_some_and(|order| self.full_publication_order < order)
+        {
+            rename.acknowledged = true;
+            self.refresh_desktop_catalog(cx);
+        } else {
+            self.clear_workspace_rename(cx);
+        }
+    }
+
+    fn clear_workspace_rename(&mut self, cx: &mut Context<Self>) {
+        self.pending_rename = None;
+        self.workspace_save_pending = false;
+        cx.notify();
+    }
+
     pub(crate) fn apply_desktop_ack(
         &mut self,
         root: &std::path::Path,
-        (order, file): (u64, gitterm_core::workspace_config::WorkspacesFile),
+        (order, file): WorkspaceAcknowledgement,
         cx: &mut Context<Self>,
-    ) {
-        if self.accept_publication(Some(order)) {
-            self.apply_desktop_document(root, file, cx);
+    ) -> bool {
+        if !self.accept_publication(Some(order)) {
+            return false;
         }
+        self.full_publication_order = order;
+        self.apply_desktop_document(root, file, cx);
+        if self.pending_rename.as_ref().is_some_and(|rename| {
+            rename.acknowledged && rename.committed.get().is_some_and(|(at, _)| *at <= order)
+        }) {
+            self.clear_workspace_rename(cx);
+        }
+        true
+    }
+
+    fn refresh_desktop_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.catalog_refresh_pending {
+            return;
+        }
+        let Some(desktop) = cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .map(|live| live.0.clone())
+        else {
+            self.catalog_refresh_failed("Live workspace store is unavailable".into(), cx);
+            return;
+        };
+        self.catalog_refresh_pending = true;
+        cx.spawn(async move |owner, cx| {
+            loop {
+                let receipt = desktop.committed_workspaces();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { receipt.wait_ordered() })
+                    .await;
+                let complete = owner.update(cx, |owner, cx| {
+                    match result {
+                        Ok((order, _)) if order <= owner.full_publication_order => {}
+                        Ok(ack) => {
+                            if !owner.apply_desktop_ack(desktop.root(), ack, cx) {
+                                return false;
+                            }
+                        }
+                        Err(error) => owner.catalog_refresh_failed(error, cx),
+                    }
+                    owner.catalog_refresh_pending = false;
+                    true
+                });
+                if complete.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn catalog_refresh_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        if self
+            .pending_rename
+            .as_ref()
+            .is_some_and(|rename| rename.acknowledged)
+        {
+            self.clear_workspace_rename(cx);
+        }
+        self.error = Some(format!("Refresh saved workspaces: {error}"));
+        cx.notify();
     }
 
     pub(crate) fn apply_desktop_document_with_receipt(
@@ -452,6 +558,11 @@ impl WorkspaceOwner {
         )>,
         cx: &mut Context<Self>,
     ) {
+        let receipt = receipt.or_else(|| {
+            let rename = self.pending_rename.as_ref()?;
+            let (order, row) = rename.committed.get()?;
+            (*order <= self.full_publication_order).then_some((rename.workspace, row))
+        });
         let catalog = crate::workspace_config::IcedCatalog::from_document_after(
             root,
             file,
@@ -468,9 +579,14 @@ impl WorkspaceOwner {
         mount_new: bool,
         cx: &mut Context<Self>,
     ) {
+        let mut renamed = None;
         if let Some(id) = transitioned
             && let (Some(old), Some(next)) = (self.iced_workspace(id), catalog.get(id))
+            && (old.name != next.name || old.dir != next.dir || old.location != next.location)
         {
+            if old.name != next.name {
+                renamed = Some((id, next.name.clone()));
+            }
             for uid in old.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
                 if let Some(chat) = self.chats.get(uid) {
                     chat.update(cx, |chat, _| chat.rebind_live_workspace(old, next));
@@ -546,6 +662,7 @@ impl WorkspaceOwner {
         cx.emit(CatalogPublished {
             mount_new,
             changed_files,
+            renamed,
         });
     }
 
@@ -571,14 +688,10 @@ impl WorkspaceOwner {
         target: &gitterm_core::session::Target,
         bottom: Option<(PathBuf, usize)>,
         cx: &App,
-    ) -> Result<
-        Option<gitterm_core::desktop_store::Receipt<crate::workspace_config::LiveWorkspaceSaved>>,
-        String,
-    > {
-        if self.iced_catalog().is_none() {
+    ) -> Result<Option<LiveCloseReceipt>, String> {
+        let Ok(saved) = self.saved_workspace_for_edit(workspace) else {
             return Ok(None);
-        }
-        let saved = self.saved_workspace_for_edit(workspace)?;
+        };
         let binding = crate::workspace_config::SavedWorkspaceTarget::of(saved);
         if let Some((dir, occurrence)) = bottom.filter(|_| {
             !saved.is_legacy_remote()
@@ -589,10 +702,11 @@ impl WorkspaceOwner {
                 .ok_or("Live workspace store is unavailable; terminal was kept open")?
                 .0
                 .clone();
-            return Ok(Some(desktop.transact_workspaces_with(
+            return Ok(Some(desktop.transact_workspaces_if(
                 move |file| {
-                    let (index, witness) = binding.write_address(file)?;
-                    let witness = witness.map(str::to_owned);
+                    let Ok(index) = binding.index(file) else {
+                        return Ok(None);
+                    };
                     if file
                         .repos
                         .iter()
@@ -600,20 +714,16 @@ impl WorkspaceOwner {
                     {
                         file.normalize_repos();
                     }
-                    let terminals = &file.workspaces[index].bottom_terminals;
+                    let terminals = &mut file.workspaces[index].bottom_terminals;
                     if let Some((at, _)) = terminals
                         .iter()
                         .enumerate()
                         .filter(|(_, item)| std::path::Path::new(&item.dir) == dir)
                         .nth(occurrence)
                     {
-                        file.edit_desktop_sessions_for_session(
-                            binding.target(),
-                            witness.as_deref(),
-                            gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(at),
-                        )?;
+                        terminals.remove(at);
                     }
-                    Ok(index)
+                    Ok(Some(index))
                 },
                 LiveWorkspaceSaved::from_document,
             )));
@@ -638,9 +748,11 @@ impl WorkspaceOwner {
         // Resume may rotate the caller before its save is published. The pane
         // still addresses the same workspace and may close either caller.
         let mounted_uid = (chat || detach).then(|| target.session_uid.clone());
-        Ok(Some(desktop.transact_workspaces_with(
+        Ok(Some(desktop.transact_workspaces_if(
             move |file| {
-                let workspace_index = binding.index(file)?;
+                let Ok(workspace_index) = binding.index(file) else {
+                    return Ok(None);
+                };
                 let workspace = &mut file.workspaces[workspace_index];
                 let mounted = if let Some(uid) = &mounted_uid {
                     let mut matches = workspace
@@ -650,7 +762,7 @@ impl WorkspaceOwner {
                         .filter(|(_, tab)| tab.session_uid.as_ref() == Some(uid));
                     let first = matches.next().map(|(index, _)| index);
                     if matches.next().is_some() {
-                        return Err("Tab identity is ambiguous".into());
+                        return Ok(None);
                     }
                     first
                 } else {
@@ -659,7 +771,10 @@ impl WorkspaceOwner {
                 let index = if mounted.is_some() {
                     mounted
                 } else if let Some(at) = at {
-                    at.index(&workspace.tabs)?
+                    let Ok(index) = at.index(&workspace.tabs) else {
+                        return Ok(None);
+                    };
+                    index
                 } else {
                     None
                 };
@@ -679,19 +794,12 @@ impl WorkspaceOwner {
                             }
                         })
                     });
-                } else if detach || chat {
-                    crate::remote_workspaces::clear_suppression(
-                        workspace,
-                        mounted_uid
-                            .as_deref()
-                            .ok_or("Closing remote chat has no identity")?,
-                    );
+                } else if let Some(uid) = &mounted_uid {
+                    crate::remote_workspaces::clear_suppression(workspace, uid);
                 } else {
-                    return Err(
-                        "Saved terminal changed before close; terminal was kept open".into(),
-                    );
+                    return Ok(None);
                 }
-                Ok(workspace_index)
+                Ok(Some(workspace_index))
             },
             LiveWorkspaceSaved::from_document,
         )))
@@ -1464,6 +1572,7 @@ impl Drop for WorkspaceOwner {
 pub(crate) struct CatalogPublished {
     pub mount_new: bool,
     pub changed_files: std::collections::HashSet<crate::WorkspaceId>,
+    pub renamed: Option<(crate::WorkspaceId, String)>,
 }
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
 
@@ -1550,6 +1659,25 @@ impl WorkspaceOwner {
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
         if !self.accept_publication(saved.order) {
+            if saved
+                .order
+                .is_some_and(|order| self.full_publication_order < order)
+            {
+                self.refresh_desktop_catalog(cx);
+            }
+            return None;
+        }
+        // A row-only snapshot cannot reconcile a rename elsewhere in the document.
+        if self
+            .pending_rename
+            .as_ref()
+            .and_then(|rename| rename.committed.get())
+            .is_some_and(|(order, _)| {
+                self.full_publication_order < *order
+                    && saved.order.is_some_and(|saved| saved >= *order)
+            })
+        {
+            self.refresh_desktop_catalog(cx);
             return None;
         }
         let transition = saved.transition.is_some();

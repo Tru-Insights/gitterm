@@ -532,6 +532,14 @@ impl Shell {
             &owner,
             window,
             |shell, _, event: &owner::CatalogPublished, window, cx| {
+                if let Some((id, name)) = &event.renamed
+                    && let Some(state) = shell
+                        .workspaces
+                        .iter_mut()
+                        .find(|state| state.workspace.id == *id)
+                {
+                    state.workspace.name.clone_from(name);
+                }
                 if event.mount_new {
                     let existing: HashSet<_> = shell
                         .workspaces
@@ -1440,15 +1448,6 @@ impl Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
-        if self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .is_some_and(|catalog| catalog.is_ambiguous(id))
-        {
-            self.bar_error("Workspace identity is ambiguous".into(), cx);
-            return;
-        }
         if !self.settle_active_park(id, window, cx) {
             return;
         }
@@ -1679,12 +1678,33 @@ impl Shell {
         self.workspace_mut_for_context(workspace).active_session = Some(id);
         self.show_pane(&pane_id, window, cx);
     }
+    fn active_saved_workspace_target(
+        &self,
+        cx: &App,
+    ) -> Option<workspace_config::SavedWorkspaceTarget> {
+        let workspace = self.active_workspace(cx)?;
+        let saved = self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .ok()?;
+        Some(workspace_config::SavedWorkspaceTarget::of(saved))
+    }
+
     fn persist_live_selection(
         &mut self,
         workspace: WorkspaceId,
         session: Option<SessionId>,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .owner
+            .read(cx)
+            .saved_workspace_for_edit(workspace)
+            .is_err()
+        {
+            return;
+        }
         let tab = if let Some(session) = session {
             let state = self.workspace(workspace);
             if bottom_pane_ids(state, cx).contains(&session_pane_id(session))
@@ -1906,7 +1926,9 @@ impl Shell {
                         // Selection already lives in the runtime model. Applying
                         // its old full snapshot could revert a later inventory
                         // acknowledgement, and Iced never blocks rapid picks.
-                        Ok(file) if !selection => owner.apply_desktop_ack(&root, file, cx),
+                        Ok(file) if !selection => {
+                            owner.apply_desktop_ack(&root, file, cx);
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             owner.error = Some(format!("Save workspace sessions: {error}"));

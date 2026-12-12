@@ -304,7 +304,9 @@ impl FilesView {
         cx.spawn(async move |_, cx| {
             let saved = work.await;
             owner.update(cx, |owner, cx| match saved {
-                Ok(file) => owner.apply_desktop_ack(&root, file, cx),
+                Ok(file) => {
+                    owner.apply_desktop_ack(&root, file, cx);
+                }
                 Err(error) => {
                     owner.error = Some(format!("Save session directory: {error}"));
                     cx.notify();

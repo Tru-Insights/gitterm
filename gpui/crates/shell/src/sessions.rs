@@ -252,7 +252,7 @@ impl crate::Shell {
                     self.owner
                         .update(cx, |owner, _| owner.workspace_save_pending = true);
                     let work = cx.background_executor().spawn(async move {
-                        crate::workspace_config::LiveWorkspaceSaved::wait(save)
+                        crate::workspace_config::LiveWorkspaceSaved::wait_close(save)
                     });
                     let requested = requested.clone();
                     cx.spawn_in(window, async move |shell, cx| {
@@ -263,14 +263,16 @@ impl crate::Shell {
                                 .update(cx, |owner, _| owner.workspace_save_pending = false);
                             match result {
                                 Ok(saved) => {
-                                    shell.owner.update(cx, |owner, cx| {
-                                        owner.publish_workspace_for(
-                                            saved,
-                                            false,
-                                            Some(workspace),
-                                            cx,
-                                        );
-                                    });
+                                    if let Some(saved) = saved {
+                                        shell.owner.update(cx, |owner, cx| {
+                                            owner.publish_workspace_for(
+                                                saved,
+                                                false,
+                                                Some(workspace),
+                                                cx,
+                                            );
+                                        });
+                                    }
                                     shell.close_target_saved(
                                         &requested,
                                         true,

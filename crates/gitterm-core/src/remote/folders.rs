@@ -71,46 +71,38 @@ pub fn chat_workspace<'a, T>(
         })
 }
 
-/// Desktop transactions must resolve tied legacy folder owners explicitly.
-pub fn chat_workspace_checked<'a, T>(
+/// GPUI preserves the active handle among equally deep open owners.
+pub fn chat_workspace_prefer_active<'a, T: PartialEq>(
     open: impl IntoIterator<Item = (T, &'a str, &'a str)>,
     closed: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    active: Option<T>,
     remote_id: &str,
     cwd: &Path,
     repo_root: Option<&Path>,
-) -> Result<ChatWorkspace<T>, String> {
+) -> ChatWorkspace<T> {
     let contains = |id: &str, root: &str| {
         id == remote_id
             && Path::new(root) != Path::new("/")
             && (cwd.starts_with(root) || repo_root.is_some_and(|path| path.starts_with(root)))
     };
-    let mut best = None;
-    let mut tied = false;
-    for (id, _, root) in open.into_iter().filter(|(_, id, root)| contains(id, root)) {
-        let depth = Path::new(root).components().count();
-        if best.as_ref().is_none_or(|(prior, _)| depth > *prior) {
-            best = Some((depth, id));
-            tied = false;
-        } else if best.as_ref().is_some_and(|(prior, _)| depth == *prior) {
-            tied = true;
-        }
-    }
-    if tied {
-        return Err("Workspace identity is ambiguous".into());
-    }
-    if let Some((_, id)) = best {
-        return Ok(ChatWorkspace::Open(id));
-    }
-    let mut candidates = closed
+    if let Some((id, _, _)) = open
         .into_iter()
-        .filter(|(_, id, root)| contains(id, root));
-    let Some((id, _, root)) = candidates.next() else {
-        return Ok(ChatWorkspace::Create);
-    };
-    if candidates.any(|(_, _, other)| other == root) {
-        return Err("Workspace identity is ambiguous".into());
+        .filter(|(_, id, root)| contains(id, root))
+        .max_by_key(|(id, _, root)| {
+            (
+                Path::new(root).components().count(),
+                active.as_ref() == Some(id),
+            )
+        })
+    {
+        return ChatWorkspace::Open(id);
     }
-    Ok(ChatWorkspace::Closed(id))
+    closed
+        .into_iter()
+        .find(|(_, id, root)| contains(id, root))
+        .map_or(ChatWorkspace::Create, |(id, _, _)| {
+            ChatWorkspace::Closed(id)
+        })
 }
 
 pub fn workspace_name(remote_name: &str, root: &str) -> String {
@@ -130,6 +122,7 @@ impl WorkspacesFile {
         remote_id: &str,
         cwd: &Path,
         repo_root: Option<&Path>,
+        active: Option<usize>,
         running: &[WorkspaceTarget],
     ) -> Result<WorkspaceConfig, String> {
         let open = |w: &WorkspaceConfig| w.active || running.iter().any(|t| t.matches(w));
@@ -144,13 +137,14 @@ impl WorkspacesFile {
                     _ => None,
                 })
         };
-        let root = match chat_workspace_checked(
+        let root = match chat_workspace_prefer_active(
             locations(true),
             locations(false),
+            active,
             remote_id,
             cwd,
             repo_root,
-        )? {
+        ) {
             ChatWorkspace::Open(i) => return Ok(self.workspaces[i].clone()),
             ChatWorkspace::Closed(i) => match &self.workspaces[i].location {
                 Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
@@ -178,70 +172,27 @@ impl WorkspacesFile {
         if !folder.is_absolute() {
             return Err("Remote folder must be absolute".into());
         }
-        let mut existing = None;
-        let mut best_depth = None;
-        let mut tied = false;
-        if !create {
-            for (index, w) in self.workspaces.iter().enumerate() {
-                let Some(WorkspaceLocationConfig::RemoteAgent {
-                    remote_id: id,
-                    root,
-                    ..
-                }) = &w.location
-                else {
-                    continue;
-                };
-                if id != remote_id
-                    || Path::new(root) == Path::new("/")
-                    || !folder.starts_with(root)
-                    || (!w.active && !running.iter().any(|target| target.matches(w)))
-                {
-                    continue;
-                }
-                let depth = Path::new(root).components().count();
-                if index == active {
-                    existing = Some(index);
-                    tied = false;
-                    break;
-                }
-                if best_depth.is_none_or(|prior| depth > prior) {
-                    existing = Some(index);
-                    best_depth = Some(depth);
-                    tied = false;
-                } else if best_depth == Some(depth) {
-                    tied = true;
-                }
-            }
-        }
-        if tied {
-            return Err("Workspace identity is ambiguous".into());
-        }
-        let closed = if create || existing.is_some() {
+        let existing = if create {
             None
         } else {
-            let mut candidates =
+            folder_workspace(
                 self.workspaces
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, w)| match &w.location {
-                        Some(WorkspaceLocationConfig::RemoteAgent {
-                            remote_id: id,
-                            root,
-                            ..
-                        }) if !w.active
-                            && id == remote_id
-                            && Path::new(root) != Path::new("/")
-                            && folder.starts_with(root) =>
-                        {
-                            Some((index, root))
-                        }
-                        _ => None,
-                    });
-            let first = candidates.next();
-            if first.is_some_and(|(_, root)| candidates.any(|(_, candidate)| candidate == root)) {
-                return Err("Workspace identity is ambiguous".into());
-            }
-            first.map(|(index, _)| index)
+                    .filter(|(_, w)| w.active || running.iter().any(|target| target.matches(w)))
+                    .map(|(i, w)| (i, w.location.as_ref())),
+                active,
+                remote_id,
+                folder,
+            )
+        };
+        let closed = if create || existing.is_some() {
+            None
+        } else {
+            self.workspaces.iter().position(|w| {
+                !w.active && matches!(&w.location, Some(WorkspaceLocationConfig::RemoteAgent { remote_id: id, root, .. })
+                    if id == remote_id && Path::new(root) != Path::new("/") && folder.starts_with(root))
+            })
         };
         let index = if let Some(index) = existing {
             index
@@ -338,6 +289,7 @@ impl WorkspacesFile {
             Some(WorkspaceLocationConfig::RemoteAgent { root, .. }) => root.clone(),
             _ => unreachable!(),
         };
+        let caller = uuid::Uuid::new_v4().to_string();
         workspace.tabs.push(WorkspaceTabConfig {
             extra: Default::default(),
             dir: dir.into(),
@@ -349,7 +301,7 @@ impl WorkspacesFile {
             task_id: None,
             task_session_id: None,
             worker_shutdown_refused: false,
-            session_uid: Some(uuid::Uuid::new_v4().to_string()),
+            session_uid: Some(caller.clone()),
         });
         workspace.active_tab = Some(workspace.tabs.len() - 1);
         let target = WorkspaceTarget::of(workspace);
@@ -375,7 +327,7 @@ impl WorkspacesFile {
                 },
             )
         });
-        let index = target.index(self)?;
+        let index = target.index_for_session(self, Some(&caller))?;
         self.active_workspace = self.workspaces[..index].iter().filter(|w| w.active).count();
         self.normalize_repos();
         for workspace in self.workspaces.iter_mut().filter(|w| w.active) {
@@ -603,7 +555,7 @@ mod chat_tests {
                 None
             );
             let owner = file
-                .open_remote_chat_workspace("mini", cwd, None, &[])
+                .open_remote_chat_workspace("mini", cwd, None, None, &[])
                 .unwrap();
             assert_eq!(owner.dir, "/srv/project/topic");
             assert_eq!(file.workspaces.len(), 2);
@@ -674,6 +626,70 @@ mod chat_tests {
         );
     }
 
+    fn tied_workspace_roots() -> WorkspacesFile {
+        let mut file = WorkspacesFile::default();
+        for (name, root) in [
+            ("First", "/srv/project"),
+            ("Last", "/srv/project"),
+            ("Broader", "/srv"),
+        ] {
+            let i = file.workspaces.len();
+            file.open_remote_folder("fixture", "Example", root, true, usize::MAX, &[])
+                .unwrap();
+            file.workspaces[i].name = name.into();
+        }
+        file
+    }
+
+    #[test]
+    fn tru150_remote_folder_ties_prefer_active_then_last() {
+        let folder = "/srv/project/sub";
+        let mut file = tied_workspace_roots();
+        assert_eq!(
+            file.open_remote_folder("fixture", "Example", folder, false, 0, &[])
+                .unwrap()
+                .name,
+            "First"
+        );
+        assert_eq!(
+            file.open_remote_folder("fixture", "Example", folder, false, usize::MAX, &[])
+                .unwrap()
+                .name,
+            "Last"
+        );
+        // Legacy rows can have identical saved names as well as identical roots.
+        file.workspaces[0].name = file.workspaces[1].name.clone();
+        let count = file.workspaces[1].tabs.len();
+        file.open_remote_folder("fixture", "Example", folder, false, usize::MAX, &[])
+            .unwrap();
+        assert_eq!(file.active_workspace, 1);
+        assert_eq!(file.workspaces[1].tabs.len(), count + 1);
+    }
+
+    #[test]
+    fn tru150_remote_chat_ties_prefer_active_then_last() {
+        let cwd = Path::new("/srv/project/sub");
+        let mut file = tied_workspace_roots();
+        for (active, expected) in [(0, "First"), (2, "Last")] {
+            assert_eq!(
+                file.open_remote_chat_workspace("fixture", cwd, None, Some(active), &[])
+                    .unwrap()
+                    .name,
+                expected
+            );
+        }
+        for row in &mut file.workspaces {
+            row.active = false;
+        }
+        assert_eq!(
+            file.open_remote_chat_workspace("fixture", cwd, None, None, &[])
+                .unwrap()
+                .name,
+            "First",
+            "closed workspaces retain the original first match"
+        );
+    }
+
     #[test]
     fn remote_chat_workspace_reopen_resets_tabs_but_keeps_iced_settings() {
         let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{
@@ -687,6 +703,7 @@ mod chat_tests {
                 "remote-mac",
                 Path::new("/srv/worktrees/topic"),
                 Some(Path::new("/srv/project")),
+                None,
                 &[],
             )
             .unwrap();

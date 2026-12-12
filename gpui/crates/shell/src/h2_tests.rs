@@ -1014,7 +1014,9 @@ fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext)
                 .unwrap()
                 .unwrap()
         });
-        workspace_config::LiveWorkspaceSaved::wait(receipt).unwrap()
+        workspace_config::LiveWorkspaceSaved::wait_close(receipt)
+            .unwrap()
+            .unwrap()
     };
     let saved = close(cx, second, layout.bottom_source(second));
     let markers: Vec<_> = saved
@@ -1034,4 +1036,275 @@ fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext)
         before,
         "a missing bottom descriptor still permits close"
     );
+}
+
+fn identity_twins(file: &mut serde_json::Value) {
+    *file = serde_json::json!({"active_workspace":1,"workspaces":[
+        {"name":"Twin","abbrev":"T","dir":"/fixture/twin","color":"blue","tabs":[]},
+        {"name":"Twin","abbrev":"T","dir":"/fixture/twin","color":"green",
+         "tabs":[{"dir":"/fixture/twin","session_uid":"witness"}]}
+    ]});
+}
+
+#[gpui::test]
+fn tru150_close_skips_save_without_a_workspace_address(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture_with(cx, false, identity_twins);
+    let _cleanup = cleanup;
+    let source = root.path().join("iced");
+    let path = source.join("workspaces.json");
+    let before = std::fs::read(&path).unwrap();
+    let (ambiguous, removed) = shell.read_with(cx, |s, _| {
+        (s.workspaces[0].workspace.id, s.workspaces[1].workspace.id)
+    });
+    let close = |id, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let session = s.workspace(id).active_session.unwrap();
+            let result = s.owner.read(cx).close_live_tab(
+                id,
+                session,
+                &sessions::fresh_target(),
+                Some(("/fixture/twin".into(), 0)),
+                cx,
+            );
+            assert!(result.unwrap().is_none());
+        });
+    };
+    close(ambiguous, cx);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // The owner can still have a row while the writer has already removed it.
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    desktop
+        .try_edit_workspaces(|file| {
+            file.workspaces.clear();
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let after_removal = std::fs::read(&path).unwrap();
+    shell.read_with(cx, |s, cx| {
+        let session = s.workspace(removed).active_session.unwrap();
+        s.owner
+            .read(cx)
+            .close_live_tab(
+                removed,
+                session,
+                &sessions::fresh_target(),
+                Some(("/fixture/twin".into(), 0)),
+                cx,
+            )
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), after_removal);
+
+    shell.update(cx, |s, cx| {
+        s.owner.update(cx, |owner, cx| {
+            owner.apply_desktop_document(&source, Default::default(), cx)
+        });
+    });
+    close(removed, cx);
+    assert_eq!(std::fs::read(path).unwrap(), after_removal);
+}
+
+#[gpui::test]
+fn tru150_ambiguous_workspace_can_be_selected_without_persisting(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture_with(cx, false, identity_twins);
+    let _cleanup = cleanup;
+    let source = root.path().join("iced");
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop.clone()));
+        chat::policy::install_live(
+            gitterm_core::preview::service::ServiceContext::production(&source, "identity-test")
+                .unwrap(),
+            cx,
+        )
+        .unwrap();
+    });
+    shell.update_in(cx, |s, window, cx| {
+        let empty = s.workspaces[0].workspace.id;
+        let witnessed = s.workspaces[1].workspace.id;
+        assert!(s.owner.read(cx).iced_catalog().unwrap().is_ambiguous(empty));
+        for id in [empty, witnessed, empty] {
+            s.pick_workspace_id(id, window, cx);
+            assert_eq!(s.active_workspace(cx), Some(id));
+        }
+    });
+    desktop.drain().wait().unwrap();
+    draw(cx);
+    let file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap()).unwrap();
+    assert_eq!(file.active_workspace, 1);
+    assert!(file.workspaces[0].tabs.is_empty());
+    assert_eq!(
+        file.workspaces[1].tabs[0].session_uid.as_deref(),
+        Some("witness")
+    );
+    shell.read_with(cx, |s, cx| assert!(s.owner.read(cx).error.is_none()));
+}
+
+#[gpui::test]
+fn tru150_rename_survives_a_later_full_ack_delivered_first(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    let _cleanup = cleanup;
+    let source = root.path().join("iced");
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    let (id, session, pane) = shell.update_in(cx, |s, window, cx| {
+        let state = s.active(cx);
+        let id = state.workspace.id;
+        let session = state.active_session.unwrap();
+        let pane = state.panes[&session_pane_id(session)].clone();
+        s.repo_outcome(
+            &work_sidebar::WorkSidebarOutcome::Rename {
+                workspace: id.token(),
+                name: "Renamed".into(),
+            },
+            window,
+            cx,
+        );
+        (id, session, pane)
+    });
+
+    // Hold the foreground turn until the desktop writer commits the rename.
+    // The later acknowledgement is then delivered before its waiter can run.
+    let path = source.join("workspaces.json");
+    let mut later = None;
+    for _ in 0..400 {
+        let file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if file.workspaces[0].name == "Renamed" {
+            later = Some(
+                desktop
+                    .try_edit_workspaces(|file| {
+                        file.workspaces[0].chats.push("new-claim".into());
+                        Ok(())
+                    })
+                    .wait_ordered()
+                    .unwrap(),
+            );
+            break;
+        }
+        // A single scheduler step lets the writer finish without draining
+        // the newly runnable foreground acknowledgement.
+        if !cx.background_executor.tick() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let later = later.expect("desktop writer did not commit the rename");
+    shell.update(cx, |s, cx| {
+        assert!(
+            s.owner.read(cx).workspace_save_pending,
+            "rename already acknowledged"
+        );
+        s.repo_document_saved(&source, later, cx);
+    });
+    let assert_renamed = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let owner = s.owner.read(cx);
+            assert_eq!(s.workspaces.len(), 2);
+            let saved = owner
+                .iced_workspace(id)
+                .expect("original dock lost its saved row");
+            assert_eq!(saved.name, "Renamed");
+            assert_eq!(saved.chats, ["new-claim"]);
+            assert_eq!(s.workspace(id).workspace.name, "Renamed");
+            assert_eq!(s.workspace(id).panes[&session_pane_id(session)], pane);
+        });
+    };
+    assert_renamed(cx);
+    for _ in 0..400 {
+        draw(cx);
+        if shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending) {
+            assert_renamed(cx);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("rename acknowledgement did not finish");
+}
+
+#[gpui::test]
+fn tru150_rename_receipt_binds_after_chat_claims_change(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    let _cleanup = cleanup;
+    let source = root.path().join("iced");
+    let mut file: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap()).unwrap();
+    shell.update(cx, |s, cx| {
+        let state = s.active(cx);
+        let id = state.workspace.id;
+        let session = state.active_session.unwrap();
+        file.workspaces[0].name = "Renamed".into();
+        let receipt = file.workspaces[0].clone();
+        file.workspaces[0].chats.push("new-claim".into());
+        s.owner.update(cx, |owner, cx| {
+            owner.apply_desktop_document_with_receipt(&source, file, Some((id, &receipt)), cx);
+            assert_eq!(owner.iced_workspace(id).unwrap().name, "Renamed");
+            assert_eq!(owner.iced_catalog().unwrap().tab_ids(id), [session]);
+        });
+    });
+    draw(cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.workspaces.len(), 2));
+}
+
+#[gpui::test]
+fn tru150_stale_incremental_creation_mounts_from_the_writer(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    let _cleanup = cleanup;
+    let source = root.path().join("iced");
+    let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    let created =
+        workspace_config::LiveWorkspaceSaved::wait(desktop.transact_workspaces_with(
+            |file| {
+                file.workspaces.push(serde_json::from_value(serde_json::json!({
+                "name":"Created","abbrev":"C","dir":"/fixture/created","color":"blue","tabs":[]
+            })).unwrap());
+                Ok(file.workspaces.len() - 1)
+            },
+            workspace_config::LiveWorkspaceSaved::from_document,
+        ))
+        .unwrap();
+    let unrelated = workspace_config::LiveWorkspaceSaved::wait(desktop.transact_workspaces_with(
+        |file| {
+            file.workspaces[1].chats.push("new-claim".into());
+            Ok(1)
+        },
+        workspace_config::LiveWorkspaceSaved::from_document,
+    ))
+    .unwrap();
+    shell.update(cx, |s, cx| {
+        s.owner.update(cx, |owner, cx| {
+            owner.publish_workspace(unrelated, false, cx).unwrap();
+            owner.publish_workspace(created, true, cx);
+        });
+    });
+    for _ in 0..400 {
+        draw(cx);
+        if shell.read_with(cx, |s, _| {
+            s.workspaces.iter().any(|w| w.workspace.name == "Created")
+        }) {
+            shell.read_with(cx, |s, cx| {
+                assert_eq!(s.workspaces.len(), 3);
+                assert!(
+                    s.owner.read(cx).iced_catalog().unwrap().workspaces()[1]
+                        .chats
+                        .contains(&"new-claim".into())
+                );
+            });
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("acknowledged creation never mounted");
 }

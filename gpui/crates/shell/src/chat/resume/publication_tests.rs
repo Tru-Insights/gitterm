@@ -320,7 +320,9 @@ fn owner_tru274_queued_close_then_chat_setting(cx: &mut TestAppContext) {
         *model = "placeholder-model".into();
         pane.persist_live_tab(cx).unwrap();
     });
-    let saved = close.wait().unwrap();
+    let saved = crate::workspace_config::LiveWorkspaceSaved::wait_close(close)
+        .unwrap()
+        .unwrap();
     shell.update(cx, |s, cx| {
         s.owner.update(cx, |owner, cx| {
             owner.publish_workspace(saved, false, cx);

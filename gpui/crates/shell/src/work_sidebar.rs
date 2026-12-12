@@ -3338,9 +3338,10 @@ impl crate::Shell {
         } else {
             None
         };
-        self.owner.update(cx, |owner, cx| {
+        let pending = self.owner.update(cx, |owner, cx| {
             owner.workspace_save_pending = true;
             cx.notify();
+            renamed.then(|| owner.register_workspace_rename(workspace))
         });
         let root = store.0.root().to_path_buf();
         let work = cx.background_executor().spawn(async move {
@@ -3354,17 +3355,17 @@ impl crate::Shell {
             };
             let result = store
                 .0
-                .transact_workspaces_with(
+                .transact_workspaces_with_order(
                     move |file| {
                         let index = target.index(file)?;
                         file.edit_repo(&target, edit)?;
                         Ok(index)
                     },
-                    move |file, index| {
-                        (
-                            file.clone(),
-                            renamed.then(|| file.workspaces[index].clone()),
-                        )
+                    move |file, index, order| {
+                        if let Some(pending) = pending {
+                            let _ = pending.set((order, file.workspaces[index].clone()));
+                        }
+                        file.clone()
                     },
                 )
                 .wait_ordered();
@@ -3373,30 +3374,28 @@ impl crate::Shell {
         cx.spawn(async move |shell, cx| {
             let (result, aliases) = work.await;
             _ = shell.update(cx, |shell, cx| {
-                shell.owner.update(cx, |owner, cx| {
-                    owner.workspace_save_pending = false;
+                let saved = shell.owner.update(cx, |owner, cx| {
                     if let Some(aliases) = aliases {
                         owner.install_aliases(aliases);
                     }
-                    cx.notify();
+                    let order = match result {
+                        Ok(ack) => {
+                            let order = ack.0;
+                            owner.apply_desktop_ack(&root, ack, cx);
+                            Ok(order)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if renamed {
+                        owner.finish_workspace_rename(order.as_ref().ok().copied(), cx);
+                    } else {
+                        owner.workspace_save_pending = false;
+                        cx.notify();
+                    }
+                    order
                 });
-                match result {
-                    Ok((order, (file, Some(row)))) => {
-                        shell.owner.update(cx, |owner, cx| {
-                            if owner.accept_publication(Some(order)) {
-                                owner.apply_desktop_document_with_receipt(
-                                    &root,
-                                    file,
-                                    Some((workspace, &row)),
-                                    cx,
-                                );
-                            }
-                        });
-                        shell.work_catalog_saved(cx);
-                    }
-                    Ok((order, (file, None))) => {
-                        shell.repo_document_saved(&root, (order, file), cx)
-                    }
+                match saved {
+                    Ok(_) => shell.work_catalog_saved(cx),
                     Err(error) => shell.repo_error(error, cx),
                 }
             });
@@ -3785,10 +3784,9 @@ impl crate::Shell {
                     }
                 };
                 let destination = shell.owner.update(cx, |owner, cx| {
-                    if !owner.accept_publication(Some(order)) {
+                    if !owner.apply_desktop_ack(&root, (order, file), cx) {
                         return None;
                     }
-                    owner.apply_desktop_document(&root, file, cx);
                     owner.claim_chat_workspace(&target, made, cx)
                 });
                 let Some(destination) = destination else {

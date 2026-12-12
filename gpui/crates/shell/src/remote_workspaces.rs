@@ -424,8 +424,9 @@ fn fallback_workspace(
     file: &mut WorkspacesFile,
     remote: &RemoteAgentConfig,
     entry: &gitterm_core::chats::ChatIndexEntry,
+    active: Option<usize>,
 ) -> Result<usize, String> {
-    use gitterm_core::remote::folders::{ChatWorkspace, chat_workspace_checked};
+    use gitterm_core::remote::folders::{ChatWorkspace, chat_workspace_prefer_active};
     let locations = |open| {
         file.workspaces
             .iter()
@@ -439,13 +440,14 @@ fn fallback_workspace(
                 _ => None,
             })
     };
-    let index = match chat_workspace_checked(
+    let index = match chat_workspace_prefer_active(
         locations(true),
         locations(false),
+        active,
         &remote.id,
         &entry.cwd,
         entry.repo_root.as_deref(),
-    )? {
+    ) {
         ChatWorkspace::Open(i) | ChatWorkspace::Closed(i) => i,
         ChatWorkspace::Create => {
             let root = entry
@@ -985,6 +987,7 @@ impl Shell {
         let Some(store) = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone()) else {
             return;
         };
+        let active = self.active_saved_workspace_target(cx);
         let moved_target = moving.as_ref().map(|m| m.target.clone());
         let client = self.remote.client.clone();
         let sheet_open = name
@@ -1056,7 +1059,8 @@ impl Shell {
                             index
                         } else {
                             let e = entry.as_ref().ok_or("Chat metadata is missing")?;
-                            fallback_workspace(file, &remote, e)?
+                            let active = active.and_then(|target| target.index(file).ok());
+                            fallback_workspace(file, &remote, e, active)?
                         };
                         let detached = moving
                             .as_ref()
@@ -3081,10 +3085,13 @@ mod tests {
             facts: None,
             root_id: None,
         };
-        let i = fallback_workspace(&mut file, &remote(), &entry).unwrap();
+        let i = fallback_workspace(&mut file, &remote(), &entry, None).unwrap();
         assert_ne!(i, 0);
         assert_eq!(file.workspaces[i].name, "Mac Mini:repo");
-        assert_eq!(i, fallback_workspace(&mut file, &remote(), &entry).unwrap());
+        assert_eq!(
+            i,
+            fallback_workspace(&mut file, &remote(), &entry, None).unwrap()
+        );
         assert!(detaches(&file.workspaces[i]));
         assert!(!detaches(&file.workspaces[0]));
         let mut chat = chat();
