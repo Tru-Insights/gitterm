@@ -8,7 +8,7 @@ async fn pr_auto_tell_uses_agent_chat_and_deliver_to_pane_once_and_holds_closed_
     let chats = registry(&state);
     let host = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
     chats.add_watcher(host.clone());
-    let _chat = host.start(start(root.path()), None).unwrap();
+    let _chat = host.start(start(root.path()), None, true).unwrap();
     event(&state, HarnessEvent::Ready { session_id: Some("coordinator".into()), permission_mode: None, models: vec![], modes: vec![], commands: vec![] });
     settle().await;
     let live = live(root.path(), "coordinator");
