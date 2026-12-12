@@ -1904,23 +1904,23 @@ impl WorkspacesFile {
         let baseline = serde_json::from_slice(&bytes).ok()?;
         *file.writer.lock().ok()? = WorkspaceWriter {
             baseline: Some(baseline),
-            ..Default::default()
         };
         Some(file)
     }
 
     #[cfg(test)]
     pub fn save(&self) {
-        if let Err(error) = self.try_save() {
-            eprintln!("{error}");
+        match self.try_save() {
+            Ok(Some(warning)) | Err(warning) => eprintln!("{warning}"),
+            Ok(None) => {}
         }
     }
 
-    pub fn try_save(&self) -> Result<(), String> {
+    pub fn try_save(&self) -> Result<Option<String>, String> {
         self.save_to(&Self::file_path(), false)
     }
 
-    pub fn save_to(&self, path: &Path, shutdown: bool) -> Result<(), String> {
+    pub fn save_to(&self, path: &Path, shutdown: bool) -> Result<Option<String>, String> {
         self.writer
             .lock()
             .map_err(|_| "workspace writer poisoned".to_string())?
@@ -1941,38 +1941,33 @@ fn save_shutdown_json(path: &Path, value: &impl serde::Serialize) -> Result<(), 
 }
 
 impl WorkspacesFile {
-    pub fn save_for_shutdown(&self) -> Result<(), String> {
+    pub fn save_for_shutdown(&self) -> Result<Option<String>, String> {
         self.save_to(&Self::file_path(), true)
     }
 }
 
-/// The last acknowledged document plus rows retained from another writer that
-/// Iced has not mounted. They participate in later captures without becoming UI.
+/// The last acknowledged capture, scoped to rows Iced owns. Unknown rows are
+/// read fresh under the document lock on every save.
 #[derive(Debug, Default)]
 pub struct WorkspaceWriter {
     baseline: Option<gitterm_core::workspace_config::WorkspacesFile<WorkspaceColor>>,
-    retained: Vec<WorkspaceConfig>,
-    retained_repos: Vec<RepoConfig>,
 }
 impl WorkspaceWriter {
-    fn save(&mut self, path: &Path, file: &WorkspacesFile, shutdown: bool) -> Result<(), String> {
+    fn save(
+        &mut self,
+        path: &Path,
+        file: &WorkspacesFile,
+        shutdown: bool,
+    ) -> Result<Option<String>, String> {
         use gitterm_core::{
             workspace_config::WorkspacesFile as Document,
-            workspace_document::{commit, commit_for_shutdown, repo_identity, row_identity},
+            workspace_document::{commit, commit_for_shutdown, repo_identity},
         };
         let mut capture: Document<WorkspaceColor> = serde_json::to_value(file)
             .and_then(serde_json::from_value)
             .map_err(|e| format!("encode workspace capture: {e}"))?;
-        let captured: std::collections::HashSet<_> =
-            capture.workspaces.iter().map(row_identity).collect();
-        capture.workspaces.extend(
-            self.retained
-                .iter()
-                .filter(|row| !captured.contains(&row_identity(row)))
-                .cloned(),
-        );
-        // Native repo capture rebuilds known settings; opaque repo fields still
-        // belong to the loaded wire record, just as closed repos do.
+        // Native repo capture rebuilds known settings. Preserve metadata from
+        // the previously acknowledged records it owns.
         if let Some(baseline) = &self.baseline {
             let extras: HashMap<_, _> = baseline
                 .repos
@@ -1989,14 +1984,6 @@ impl WorkspaceWriter {
                 }
             }
         }
-        let captured_repos: std::collections::HashSet<_> =
-            capture.repos.iter().map(repo_identity).collect();
-        capture.repos.extend(
-            self.retained_repos
-                .iter()
-                .filter(|repo| !captured_repos.contains(&repo_identity(repo)))
-                .cloned(),
-        );
         if let Some(baseline) = &self.baseline {
             for (key, value) in &baseline.extra {
                 capture
@@ -2005,26 +1992,19 @@ impl WorkspaceWriter {
                     .or_insert_with(|| value.clone());
             }
         }
-        let committed = if shutdown {
+        let outcome = if shutdown {
             commit_for_shutdown(path, self.baseline.as_ref(), &capture)
         } else {
             commit(path, self.baseline.as_ref(), &capture)
         }
         .map_err(|e| e.to_string())?;
-        self.retained = committed
-            .workspaces
-            .iter()
-            .filter(|row| !captured.contains(&row_identity(row)))
-            .cloned()
-            .collect();
-        self.retained_repos = committed
-            .repos
-            .iter()
-            .filter(|repo| !captured_repos.contains(&repo_identity(repo)))
-            .cloned()
-            .collect();
-        self.baseline = Some(committed);
-        Ok(())
+        let mut baseline = outcome.document;
+        // The merge appends unseen rows after the capture. Including those in
+        // the next baseline would treat their absence as an intentional delete.
+        baseline.workspaces.truncate(capture.workspaces.len());
+        baseline.repos.truncate(capture.repos.len());
+        self.baseline = Some(baseline);
+        Ok(outcome.recovery_warning)
     }
 }
 
@@ -2290,6 +2270,23 @@ mod stage_a_tests {
         );
         assert_eq!(again["repos"][0]["future_repo"], true);
         assert_eq!(again["repos"][0]["env"]["FIXTURE"], "keep");
+        let mut edited = again;
+        edited["workspaces"][1]["abbrev"] = "other-writer".into();
+        edited["repos"][0]["env"]["FIXTURE"] = "other-writer".into();
+        std::fs::write(&path, edited.to_string()).unwrap();
+        writer.try_save().unwrap();
+        let mut edited: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(edited["workspaces"][1]["abbrev"], "other-writer");
+        assert_eq!(edited["repos"][0]["env"]["FIXTURE"], "other-writer");
+
+        edited["workspaces"].as_array_mut().unwrap().remove(1);
+        edited["repos"].as_array_mut().unwrap().clear();
+        std::fs::write(&path, edited.to_string()).unwrap();
+        writer.try_save().unwrap();
+        let saved = WorkspacesFile::load().unwrap();
+        assert_eq!(saved.workspaces.len(), 1);
+        assert!(saved.repos.is_empty());
     }
 }
 

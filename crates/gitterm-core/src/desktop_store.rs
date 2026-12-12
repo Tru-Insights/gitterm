@@ -28,16 +28,6 @@ pub struct FileState<T> {
     // persisted document, including across a failed save and retry.
     unknown: serde_json::Map<String, serde_json::Value>,
     baseline: Option<T>,
-    // A transactional lock timeout keeps intent private until a retry commits.
-    retry: Option<T>,
-}
-
-impl<T> FileState<T> {
-    /// Unacknowledged transactional intent retained after a lock timeout. Only
-    /// use this to protect associated resources; publish `loaded` after commit.
-    pub fn pending_commit(&self) -> Option<&T> {
-        self.retry.as_ref()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,8 +155,8 @@ impl DesktopStore {
         self.submit(move |_, root| control.save(root, &at))
     }
 
-    /// A Missing file gains defaults only through an explicit mutation. A
-    /// Refused file never gains defaults or write authority in this owner.
+    /// Missing or damaged workspace files gain defaults through an explicit
+    /// mutation. A file that could not be read remains refused.
     pub fn edit_workspaces(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
@@ -182,23 +172,33 @@ impl DesktopStore {
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
-        self.submit(move |state, root| {
-            commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
-            let LoadState::Valid(file) = &state.workspaces.loaded else {
-                unreachable!()
-            };
-            Ok(file.clone())
-        })
+        self.transact_workspaces_with(edit, |file, ()| file.clone())
     }
 
-    /// Save a candidate before publishing it. A rejected edit or failed atomic
-    /// replacement leaves both the owner snapshot and the previous file intact.
+    /// Discard a rejected edit or failed commit. In particular, an edit that
+    /// returns Busy can be safely resubmitted without applying it twice.
     pub fn transact_workspaces<T: Send + 'static>(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
     ) -> Receipt<T> {
+        self.transact_workspaces_with(edit, |_, result| result)
+    }
+
+    /// Project the acknowledged document on the owner thread, before another
+    /// queued edit can run. Merge only appends unseen rows, so indices from
+    /// the edit still refer to the same rows in the committed document.
+    pub fn transact_workspaces_with<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+    ) -> Receipt<U> {
         self.submit(move |state, root| {
-            commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)
+            let result =
+                commit_workspace_edit(&mut state.workspaces, &root.join("workspaces.json"), edit)?;
+            let LoadState::Valid(file) = &state.workspaces.loaded else {
+                unreachable!()
+            };
+            Ok(publish(file, result))
         })
     }
 
@@ -211,7 +211,6 @@ impl DesktopStore {
         self.submit(move |state, root| {
             let mut candidate = workspace_candidate(&state.workspaces)?;
             edit(&mut candidate)?;
-            state.workspaces.retry = None;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
             save_workspace_document(&mut state.workspaces, &root.join("workspaces.json"))?;
@@ -364,10 +363,10 @@ impl DesktopStore {
 }
 
 fn workspace_candidate(state: &FileState<WorkspacesFile>) -> Result<WorkspacesFile, String> {
-    match (&state.loaded, &state.retry) {
-        (LoadState::Refused(error), _) => Err(error.clone()),
-        (_, Some(retry)) | (LoadState::Valid(retry), _) => Ok(retry.clone()),
-        (LoadState::Missing, None) => Ok(WorkspacesFile::default()),
+    match &state.loaded {
+        LoadState::Refused(error) => Err(error.clone()),
+        LoadState::Valid(file) => Ok(file.clone()),
+        LoadState::Missing => Ok(WorkspacesFile::default()),
     }
 }
 
@@ -394,18 +393,8 @@ fn commit_workspace_edit<T>(
         error: None,
         unknown: Default::default(),
         baseline: state.baseline.clone(),
-        retry: None,
     };
-    if let Err(error) = save_workspace_document_with(&mut pending, path, false) {
-        if matches!(error, crate::workspace_document::CommitError::Busy(_)) {
-            if let LoadState::Valid(candidate) = pending.loaded {
-                state.retry = Some(candidate);
-            }
-            state.dirty = true;
-            state.error = Some(error.to_string());
-        }
-        return Err(error.to_string());
-    }
+    save_workspace_document(&mut pending, path)?;
     *state = pending;
     Ok(result)
 }
@@ -512,6 +501,7 @@ impl Drop for Claim {
 
 fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
     let mut unknown = serde_json::Map::new();
+    let mut damage = None;
     let loaded = match std::fs::read(path) {
         Ok(bytes) => match decode_document::<T>(
             &bytes,
@@ -520,6 +510,16 @@ fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
             Ok((document, fields)) => {
                 unknown = fields;
                 LoadState::Valid(document)
+            }
+            Err(error)
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "workspaces.json") =>
+            {
+                // Defer repair until an explicit edit has a replacement and holds
+                // the document lock. Live activation can back up the original first.
+                damage = Some(format!("parse {}: {error}", path.display()));
+                LoadState::Missing
             }
             Err(error) => LoadState::Refused(format!("parse {}: {error}", path.display())),
         },
@@ -535,14 +535,13 @@ fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
     };
     let error = match &loaded {
         LoadState::Refused(error) => Some(error.clone()),
-        _ => None,
+        _ => damage,
     };
     let baseline = match &loaded {
         LoadState::Valid(file) => Some(file.clone()),
         _ => None,
     };
     FileState {
-        retry: None,
         baseline,
         loaded,
         dirty: false,
@@ -611,9 +610,6 @@ fn mutate<T: Default>(state: &mut FileState<T>, edit: impl FnOnce(&mut T)) -> Re
     if let LoadState::Refused(error) = &state.loaded {
         return Err(error.clone());
     }
-    if let Some(retry) = state.retry.take() {
-        state.loaded = LoadState::Valid(retry);
-    }
     if matches!(state.loaded, LoadState::Missing) {
         state.loaded = LoadState::Valid(T::default());
     }
@@ -644,9 +640,8 @@ fn save_workspace_document_with(
         return Ok(());
     }
     let result = (|| {
-        let candidate = match (&state.retry, &state.loaded) {
-            (Some(retry), _) => retry,
-            (_, LoadState::Valid(candidate)) => candidate,
+        let candidate = match &state.loaded {
+            LoadState::Valid(candidate) => candidate,
             _ => return Err(format!("no document loaded for {}", path.display()).into()),
         };
         let commit = if shutdown {
@@ -658,11 +653,13 @@ fn save_workspace_document_with(
     })();
     match result {
         Ok(committed) => {
-            state.retry = None;
-            state.baseline = Some(committed.clone());
-            state.loaded = LoadState::Valid(committed);
+            state.baseline = Some(committed.document.clone());
+            state.loaded = LoadState::Valid(committed.document);
             state.dirty = false;
-            state.error = None;
+            if let Some(warning) = &committed.recovery_warning {
+                eprintln!("{warning}");
+            }
+            state.error = committed.recovery_warning;
             Ok(())
         }
         Err(error) => {
@@ -810,7 +807,7 @@ mod tests {
         assert_eq!(saved.active_workspace, 5);
         let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
         assert!(store
-            .try_edit_workspaces(|file| {
+            .edit_runtime_workspaces(|file| {
                 file.active_workspace = 6;
                 Ok(())
             })
@@ -820,8 +817,8 @@ mod tests {
         assert!(pending.dirty);
         assert_eq!(
             valid(pending).active_workspace,
-            5,
-            "transaction remains unpublished"
+            6,
+            "runtime inventory stays dirty"
         );
         let (sent, received) = mpsc::channel();
         let join = std::thread::spawn(move || sent.send(store.drain().wait()).unwrap());
@@ -863,44 +860,75 @@ mod tests {
     }
 
     #[test]
-    fn refused_files_never_gain_write_authority_but_other_files_can_save() {
-        for file in ["workspaces.json", "settings.json"] {
+    fn damaged_workspace_recovers_on_edit_even_if_unparseable_at_startup() {
+        for damaged_at_startup in [true, false] {
             let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join(file);
+            let path = temp.path().join("workspaces.json");
             let bytes = b"{ malformed fixture";
-            std::fs::write(&path, bytes).unwrap();
-            let owner = DesktopStore::open(temp.path()).unwrap();
-            let snapshot = owner.snapshot().wait().unwrap();
-            if file == "workspaces.json" {
-                assert!(matches!(snapshot.workspaces.loaded, LoadState::Refused(_)));
-                assert!(owner
-                    .edit_workspaces(|_| panic!("must not edit"))
-                    .wait()
-                    .is_err());
-                assert!(owner.save_workspaces().wait().is_err());
-                owner
-                    .edit_settings(|s| s.theme = "light".into())
-                    .wait()
-                    .unwrap();
-            } else {
-                assert!(matches!(snapshot.settings.loaded, LoadState::Refused(_)));
-                assert!(owner
-                    .edit_settings(|_| panic!("must not edit"))
-                    .wait()
-                    .is_err());
-                assert!(owner.save_settings().wait().is_err());
-                owner
-                    .edit_workspaces(|s| s.active_workspace = 7)
-                    .wait()
-                    .unwrap();
+            if damaged_at_startup {
+                std::fs::write(&path, bytes).unwrap();
             }
-            assert!(owner.drain().wait().is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            // Repairing externally cannot silently re-authorize a refused owner.
-            std::fs::write(&path, b"{}").unwrap();
-            assert!(owner.drain().wait().is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+            let owner = DesktopStore::open(temp.path()).unwrap();
+            owner.drain().wait().unwrap();
+            if damaged_at_startup {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            } else {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let saved = owner
+                .try_edit_workspaces(|file| {
+                    file.active_workspace = 7;
+                    Ok(())
+                })
+                .wait()
+                .unwrap();
+            assert_eq!(saved.active_workspace, 7);
+            let state = owner.snapshot().wait().unwrap().workspaces;
+            let backup = std::fs::read_dir(temp.path())
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("workspaces.json.corrupt-")
+                })
+                .unwrap();
+            assert_eq!(std::fs::read(backup.path()).unwrap(), bytes);
+            assert!(state
+                .error
+                .unwrap()
+                .contains(&backup.path().display().to_string()));
+            let disk: WorkspacesFile =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(disk.active_workspace, 7);
         }
+    }
+
+    #[test]
+    fn refused_settings_never_gain_write_authority_but_workspaces_can_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let bytes = b"{ malformed fixture";
+        std::fs::write(&path, bytes).unwrap();
+        let owner = DesktopStore::open(temp.path()).unwrap();
+        let snapshot = owner.snapshot().wait().unwrap();
+        assert!(matches!(snapshot.settings.loaded, LoadState::Refused(_)));
+        assert!(owner
+            .edit_settings(|_| panic!("must not edit"))
+            .wait()
+            .is_err());
+        assert!(owner.save_settings().wait().is_err());
+        owner
+            .edit_workspaces(|s| s.active_workspace = 7)
+            .wait()
+            .unwrap();
+        assert!(owner.drain().wait().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Repairing externally cannot silently re-authorize a refused owner.
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(owner.drain().wait().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
     }
 
     #[test]
@@ -1054,7 +1082,6 @@ mod tests {
         let save = owner.submit(move |_, root| {
             let mut file = FileState {
                 baseline: None,
-                retry: None,
                 loaded: LoadState::Valid(GatedDocument {
                     entered,
                     release: Mutex::new(gate),
@@ -1087,6 +1114,30 @@ mod tests {
 #[cfg(test)]
 mod transaction_tests {
     use super::*;
+
+    #[test]
+    fn busy_transaction_is_discarded_and_a_user_retry_applies_once() {
+        use crate::workspace_document::LOCK_FILE;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        std::fs::write(&path, br#"{"workspaces":[],"active_workspace":0}"#).unwrap();
+        let store = DesktopStore::open(root.path()).unwrap();
+        let increment = |file: &mut WorkspacesFile| {
+            file.active_workspace += 1;
+            Ok(())
+        };
+        let lock = StateLock::acquire_named(root.path(), LOCK_FILE).unwrap();
+        assert!(store
+            .transact_workspaces(increment)
+            .wait()
+            .unwrap_err()
+            .contains("busy"));
+        drop(lock);
+        store.drain().wait().unwrap();
+        store.transact_workspaces(increment).wait().unwrap();
+        let saved: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.active_workspace, 1);
+    }
 
     #[test]
     fn refused_candidate_leaves_file_and_snapshot_unchanged() {

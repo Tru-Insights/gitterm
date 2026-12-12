@@ -1,5 +1,5 @@
 use crate::{
-    workspace_config::WorkspaceStore,
+    workspace_config::{LiveWorkspaceSaved, WorkspaceStore},
     workspace_status::{Command, Intent, WorkspaceStatus},
 };
 use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
@@ -415,23 +415,16 @@ impl WorkspaceOwner {
                 .0
                 .clone();
             let target = gitterm_core::workspace_config::WorkspaceTarget::of(saved);
-            return Ok(Some(desktop.transact_workspaces(move |file| {
-                file.edit_desktop_sessions(
-                    &target,
-                    gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(index),
-                )?;
-                let index = target.index(file)?;
-                Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    workspace: file.workspaces[index].clone(),
-                    repos: file.repos.clone(),
-                    closed: file
-                        .workspaces
-                        .iter()
-                        .filter(|w| !w.active)
-                        .cloned()
-                        .collect(),
-                })
-            })));
+            return Ok(Some(desktop.transact_workspaces_with(
+                move |file| {
+                    file.edit_desktop_sessions(
+                        &target,
+                        gitterm_core::workspace_config::DesktopSessionEdit::CloseBottom(index),
+                    )?;
+                    target.index(file)
+                },
+                LiveWorkspaceSaved::from_document,
+            )));
         }
         let at = saved
             .tabs
@@ -468,9 +461,9 @@ impl WorkspaceOwner {
             .then(|| target.session_uid.clone())
             .or_else(|| at.and_then(|i| saved.tabs[i].session_uid.clone()))
             .or_else(|| detach.then(|| target.session_uid.clone()));
-        Ok(Some(desktop.transact_workspaces(move |file| {
-            let mut matches = file.workspaces.iter_mut().filter(|w| key.matches(w) && w.location == location);
-            let workspace = matches.next().ok_or("Terminal workspace no longer exists")?;
+        Ok(Some(desktop.transact_workspaces_with(move |file| {
+            let mut matches = file.workspaces.iter_mut().enumerate().filter(|(_, w)| key.matches(w) && w.location == location);
+            let (workspace_index, workspace) = matches.next().ok_or("Terminal workspace no longer exists")?;
             if matches.next().is_some() {
                 return Err("Several saved workspaces have the same name and folder; terminal was kept open".into());
             }
@@ -489,11 +482,8 @@ impl WorkspaceOwner {
             } else if detach || chat {
                 crate::remote_workspaces::clear_suppression(workspace, uid.as_deref().ok_or("Closing remote chat has no identity")?);
             } else { return Err("Saved terminal changed before close; terminal was kept open".into()); }
-            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                workspace: workspace.clone(), repos: file.repos.clone(),
-                closed: file.workspaces.iter().filter(|w| !w.active).cloned().collect(),
-            })
-        })))
+            Ok(workspace_index)
+        }, LiveWorkspaceSaved::from_document)))
     }
     pub(crate) fn chat_history(
         &self,
@@ -536,7 +526,7 @@ impl WorkspaceOwner {
                     .position(|w| w.name == name && w.dir == dir)
                     .is_some_and(|i| c.claims.contains(&i))
             });
-            let save = desktop.transact_workspaces(move |file| {
+            let save = desktop.transact_workspaces_with(move |file| {
                 let owned = tab.chat_session_id.as_deref().is_some_and(|id| {
                     gitterm_core::work::summary::owning_workspace(
                         file.workspaces.iter().map(|w| w.chats.as_slice()), id, None,
@@ -545,8 +535,9 @@ impl WorkspaceOwner {
                 let mut matches = file
                     .workspaces
                     .iter_mut()
-                    .filter(|w| w.name == name && w.dir == dir);
-                let workspace = matches.next().ok_or("Live chat workspace no longer exists")?;
+                    .enumerate()
+                    .filter(|(_, w)| w.name == name && w.dir == dir);
+                let (index, workspace) = matches.next().ok_or("Live chat workspace no longer exists")?;
                 if matches.next().is_some() {
                     return Err("Several saved workspaces have the same name and folder; this workspace cannot be changed in Live.".into());
                 }
@@ -578,18 +569,8 @@ impl WorkspaceOwner {
                 } else {
                     workspace.tabs.push(tab);
                 }
-                let workspace = workspace.clone();
-                Ok(crate::workspace_config::LiveWorkspaceSaved {
-                    workspace,
-                    repos: file.repos.clone(),
-                    closed: file
-                        .workspaces
-                        .iter()
-                        .filter(|w| !w.active)
-                        .cloned()
-                        .collect(),
-                })
-            });
+                Ok(index)
+            }, LiveWorkspaceSaved::from_document);
             let work = cx.background_executor().spawn(async move { save.wait() });
             cx.spawn(async move |owner, cx| {
                 let result = work.await;

@@ -179,22 +179,16 @@ fn save_remote_tabs(
     save: RemoteTabSave,
 ) -> Result<crate::workspace_config::LiveWorkspaceSaved, String> {
     store
-        .transact_workspaces(move |file| {
-            let index = remote_workspace_index(file, &save.key, &save.location)?;
-            let workspace = &mut file.workspaces[index];
-            workspace.tabs = save.tabs;
-            workspace.active_tab = save.active_tab;
-            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                workspace: workspace.clone(),
-                repos: file.repos.clone(),
-                closed: file
-                    .workspaces
-                    .iter()
-                    .filter(|workspace| !workspace.active)
-                    .cloned()
-                    .collect(),
-            })
-        })
+        .transact_workspaces_with(
+            move |file| {
+                let index = remote_workspace_index(file, &save.key, &save.location)?;
+                let workspace = &mut file.workspaces[index];
+                workspace.tabs = save.tabs;
+                workspace.active_tab = save.active_tab;
+                Ok(index)
+            },
+            crate::workspace_config::LiveWorkspaceSaved::from_document,
+        )
         .wait()
 }
 
@@ -510,31 +504,31 @@ impl Shell {
         let dir = dir.to_string();
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
-        let receipt = store.transact_workspaces(move |file| {
-            // Iced stores the configured definitions with every workspace save.
-            file.remote_agents = remotes;
-            let active = active
-                .and_then(|target| target.index(file).ok())
-                .unwrap_or(usize::MAX);
-            let workspace = file.open_remote_folder(
-                &remote.id,
-                &remote.name,
-                &dir,
-                purpose == FolderPickerPurpose::NewWorkspace,
-                active,
-                &running,
-            )?;
-            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                workspace,
-                repos: file.repos.clone(),
-                closed: file
-                    .workspaces
+        let receipt = store.transact_workspaces_with(
+            move |file| {
+                // Iced stores the configured definitions with every workspace save.
+                file.remote_agents = remotes;
+                let active = active
+                    .and_then(|target| target.index(file).ok())
+                    .unwrap_or(usize::MAX);
+                file.open_remote_folder(
+                    &remote.id,
+                    &remote.name,
+                    &dir,
+                    purpose == FolderPickerPurpose::NewWorkspace,
+                    active,
+                    &running,
+                )?;
+                file.workspaces
                     .iter()
-                    .filter(|w| !w.active)
-                    .cloned()
-                    .collect(),
-            })
-        });
+                    .enumerate()
+                    .filter(|(_, workspace)| workspace.active)
+                    .nth(file.active_workspace)
+                    .map(|(index, _)| index)
+                    .ok_or_else(|| "Could not find the opened remote workspace".into())
+            },
+            crate::workspace_config::LiveWorkspaceSaved::from_document,
+        );
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
@@ -2738,28 +2732,23 @@ mod parity_live_controls_tests {
                     .clone()
             });
             let saved = store
-                .transact_workspaces(|file| {
-                    let workspace = file
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.name == "project")
-                        .unwrap();
-                    workspace.active = false;
-                    workspace.parked = Some(gitterm_core::workspace_config::ParkedInfo {
-                        note: "placeholder".into(),
-                        parked_at: "2026-01-01T00:00:00Z".into(),
-                    });
-                    Ok(crate::workspace_config::LiveWorkspaceSaved {
-                        workspace: workspace.clone(),
-                        repos: file.repos.clone(),
-                        closed: file
+                .transact_workspaces_with(
+                    |file| {
+                        let (index, workspace) = file
                             .workspaces
-                            .iter()
-                            .filter(|w| !w.active)
-                            .cloned()
-                            .collect(),
-                    })
-                })
+                            .iter_mut()
+                            .enumerate()
+                            .find(|(_, w)| w.name == "project")
+                            .unwrap();
+                        workspace.active = false;
+                        workspace.parked = Some(gitterm_core::workspace_config::ParkedInfo {
+                            note: "placeholder".into(),
+                            parked_at: "2026-01-01T00:00:00Z".into(),
+                        });
+                        Ok(index)
+                    },
+                    crate::workspace_config::LiveWorkspaceSaved::from_document,
+                )
                 .wait()
                 .unwrap();
             f.shell.update_in(cx, |s, window, cx| {

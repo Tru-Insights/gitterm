@@ -6235,10 +6235,13 @@ fn collect_file_syntax_highlight(
     )
 }
 
+type WorkspaceSaveResult = Result<Option<String>, String>;
+
 #[derive(Debug, Clone)]
 pub enum Event {
     QuitRequested,
     ShutdownPoll,
+    WorkspaceSaveFinished(WorkspaceSaveResult),
     ShutdownWorkerIdentitiesSaved(Arc<WorkerIdentitySave>),
     ShutdownTracked(Arc<ShutdownJob>),
     Terminal(usize, iced_term::Event),
@@ -7537,6 +7540,7 @@ struct App {
     workspace_writer: Arc<Mutex<config::WorkspaceWriter>>,
     workspaces_dirty: bool,
     next_workspace_save_at: Option<Instant>,
+    workspace_save_pending: Option<std::sync::mpsc::Receiver<()>>,
     terminal_mirror_dirty: bool,
     next_terminal_mirror_sync_at: Instant,
     next_perf_report_at: Instant,
@@ -9258,6 +9262,7 @@ impl App {
     fn save_shutdown_workspaces(&mut self) {
         let configs = self.workspace_configs();
         let save = self.workspace_save(configs);
+        let pending = self.workspace_save_pending.take();
         let settings = self
             .settings_refused
             .is_none()
@@ -9266,8 +9271,17 @@ impl App {
             gitterm::shutdown::Kind::Workspace,
             "workspaces and settings save",
             move || {
+                // The worker can wait for an older capture while the UI
+                // proceeds with shutdown. The sender closes after all writes.
+                if let Some(pending) = pending {
+                    let _ = pending.recv();
+                }
                 // Attempt both independent writes even if one fails.
-                let workspace_result = save();
+                let workspace_result = save().map(|warning| {
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                });
                 let settings_result = settings.map_or(Ok(()), |config| config.save());
                 workspace_result.and(settings_result)
             },
@@ -10022,9 +10036,60 @@ impl App {
         }
     }
 
-    fn save_workspaces(&mut self) {
+    fn save_workspaces(&mut self) -> Option<tokio::sync::oneshot::Receiver<WorkspaceSaveResult>> {
+        if self.workspace_save_pending.is_some() {
+            return None;
+        }
         let configs = self.workspace_configs();
-        self.save_workspace_configs(configs);
+        let save = self.workspace_save(configs);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let (finished, pending) = std::sync::mpsc::channel();
+        gitterm::shutdown::spawn(
+            gitterm::shutdown::Kind::Workspace,
+            "workspace save",
+            move || {
+                let result = save();
+                drop(finished);
+                if let Err(Ok(Some(warning)) | Err(warning)) = send.send(result) {
+                    eprintln!("{warning}");
+                }
+                Ok(())
+            },
+        );
+        self.workspace_save_pending = Some(pending);
+        self.workspaces_dirty = false;
+        self.next_workspace_save_at = None;
+        Some(receive)
+    }
+
+    fn workspace_save_finished(&mut self, result: WorkspaceSaveResult) -> Task<Event> {
+        if self.shutdown_phase != ShutdownPhase::Running {
+            if let Ok(Some(warning)) | Err(warning) = result {
+                eprintln!("{warning}");
+            }
+            return Task::none();
+        }
+        self.workspace_save_pending = None;
+        match result {
+            Ok(Some(warning)) => Task::future(async move {
+                rfd::AsyncMessageDialog::new()
+                    .set_title("Workspace file recovered")
+                    .set_description(&warning)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show()
+                    .await;
+            })
+            .discard(),
+            Ok(None) => Task::none(),
+            Err(error) => {
+                eprintln!("{error}");
+                // A newer dirty capture has its own deadline. Keep it.
+                if !self.workspaces_dirty {
+                    self.mark_workspaces_dirty();
+                }
+                Task::none()
+            }
+        }
     }
 
     fn workspace_configs(&self) -> Vec<WorkspaceConfig> {
@@ -10139,25 +10204,12 @@ impl App {
         }
     }
 
-    fn save_workspace_configs(&mut self, configs: Vec<WorkspaceConfig>) {
-        match self.workspace_save(configs)() {
-            Ok(()) => {
-                self.workspaces_dirty = false;
-                self.next_workspace_save_at = None;
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                self.mark_workspaces_dirty();
-            }
-        }
-    }
-
     /// Capture UI state here; the same disk merge and formats are used by
     /// normal saves and by the final background save under the shutdown deadline.
     fn workspace_save(
         &mut self,
         configs: Vec<WorkspaceConfig>,
-    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    ) -> impl FnOnce() -> WorkspaceSaveResult + Send + 'static {
         let shutting_down = self.shutdown_phase != ShutdownPhase::Running;
         let writer = self.workspace_writer.clone();
         let mut sessions = self.remote_session_defs.clone();
@@ -10248,12 +10300,19 @@ impl App {
                 collapsed_repo_groups,
             };
             if shutting_down {
-                if let Err(error) = workspaces.save_for_shutdown() {
-                    errors.push(error);
-                }
+                let warning = match workspaces.save_for_shutdown() {
+                    Ok(warning) => warning,
+                    Err(error) => {
+                        errors.push(error);
+                        None
+                    }
+                };
                 if errors.is_empty() {
-                    Ok(())
+                    Ok(warning)
                 } else {
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
                     Err(errors.join("; "))
                 }
             } else {
@@ -21293,6 +21352,7 @@ impl App {
             workspace_writer: Default::default(),
             workspaces_dirty: false,
             next_workspace_save_at: None,
+            workspace_save_pending: None,
             terminal_mirror_dirty: terminal_log_mirroring_enabled,
             next_terminal_mirror_sync_at: Instant::now(),
             next_perf_report_at: Instant::now() + Duration::from_millis(PERF_REPORT_INTERVAL_MS),
@@ -21406,8 +21466,12 @@ impl App {
             }
         }
 
-        // Try to restore workspaces from saved config
-        if let Some(mut ws_file) = WorkspacesFile::load() {
+        // Try to restore workspaces from saved config.
+        let saved_workspaces = WorkspacesFile::load();
+        if saved_workspaces.is_none() && WorkspacesFile::file_path().is_file() {
+            app.mark_workspaces_dirty();
+        }
+        if let Some(mut ws_file) = saved_workspaces {
             app.workspace_writer = ws_file.writer.clone();
             // Key names only: env values can hold tokens.
             for (name, keys) in ws_file.stale_env_copies() {
@@ -24057,6 +24121,9 @@ impl App {
         if matches!(event, Event::ShutdownPoll) {
             return self.poll_shutdown();
         }
+        if let Event::WorkspaceSaveFinished(result) = event {
+            return self.workspace_save_finished(result);
+        }
         if self.shutdown_phase != ShutdownPhase::Running {
             // Only accepted completions may finish persistence. UI, ingress,
             // periodic polls and launch completions cannot admit new work.
@@ -24742,6 +24809,7 @@ impl App {
             Event::TaskStartupChecked(task_id, session_id, result) => {
                 self.task_startup_checked(&task_id, &session_id, result);
             }
+            Event::WorkspaceSaveFinished(result) => return self.workspace_save_finished(result),
             Event::Tick => {
                 let mut tasks: Vec<Task<Event>> = Vec::new();
                 if self.task_host.is_read_only() && !self.task_snapshot_loading {
@@ -24915,7 +24983,16 @@ impl App {
                         .next_workspace_save_at
                         .is_some_and(|deadline| now >= deadline)
                 {
-                    self.save_workspaces();
+                    if let Some(save) = self.save_workspaces() {
+                        tasks.push(Task::perform(
+                            async move {
+                                save.await.unwrap_or_else(|error| {
+                                    Err(format!("Workspace save worker stopped: {error}"))
+                                })
+                            },
+                            Event::WorkspaceSaveFinished,
+                        ));
+                    }
                 }
 
                 // Throttled/queued log server sync

@@ -803,13 +803,14 @@ mod tests {
         let prefs = temp.path().join("gpui/live-activation.json");
         let backups = temp.path().join("backups");
         let path = root.join("workspaces.json");
-        std::fs::write(&path, b"{").unwrap();
+        std::fs::create_dir(&path).unwrap();
         let error = admit(&root, &prefs, &backups).err().unwrap().to_string();
         assert!(error.contains("workspaces refused"), "{error}");
         assert!(!prefs.exists());
         assert!(!backups.exists());
         assert!(!root.join(".gpui-shutdown-pending").exists());
-        let bytes = b"{  \"workspaces\": [], \"active_workspace\": 0, \"future\": true }\n";
+        std::fs::remove_dir(&path).unwrap();
+        let bytes = b"{malformed workspace";
         std::fs::write(&path, bytes).unwrap();
         let admission = admit(&root, &prefs, &backups).unwrap();
         assert!(!root.join(".gpui-shutdown-pending").exists());
@@ -839,9 +840,35 @@ mod tests {
         );
         drop(store);
         lifetime.finish().unwrap();
-        drop(admit(&root, &prefs, &backups).unwrap());
+        let restarted = admit(&root, &prefs, &backups).unwrap();
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let (lifetime, store, _, _) = restarted.publish().unwrap();
+        let recovered = store
+            .try_edit_workspaces(|file| {
+                file.active_workspace = 1;
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(recovered.active_workspace, 1);
+        assert!(
+            store
+                .snapshot()
+                .wait()
+                .unwrap()
+                .workspaces
+                .error
+                .unwrap()
+                .contains("workspaces.json.corrupt-")
+        );
+        assert_eq!(
+            std::fs::read(activation.backup.join("state/workspaces.json")).unwrap(),
+            bytes
+        );
+        drop(store);
+        lifetime.finish().unwrap();
     }
     #[test]
     fn busy_live_root_names_the_locked_path_without_activation_or_backup() {

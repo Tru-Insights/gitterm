@@ -77,6 +77,12 @@ fn acquire(path: &Path) -> Result<StateLock, CommitError> {
     }
 }
 
+#[derive(Debug)]
+pub struct CommitOutcome<C> {
+    pub document: WorkspacesFile<C>,
+    pub recovery_warning: Option<String>,
+}
+
 /// Final flush retries contention with three bounded acquisitions (six seconds
 /// total), fitting both desktops' existing shutdown budgets. Other errors return
 /// immediately; callers keep the capture and report failure if the lock stays busy.
@@ -84,7 +90,7 @@ pub fn commit_for_shutdown<C: Clone + Serialize + DeserializeOwned>(
     path: &Path,
     baseline: Option<&WorkspacesFile<C>>,
     candidate: &WorkspacesFile<C>,
-) -> Result<WorkspacesFile<C>, CommitError> {
+) -> Result<CommitOutcome<C>, CommitError> {
     for attempt in 0..3 {
         match commit(path, baseline, candidate) {
             Err(CommitError::Busy(_)) if attempt < 2 => continue,
@@ -95,71 +101,78 @@ pub fn commit_for_shutdown<C: Clone + Serialize + DeserializeOwned>(
 }
 
 /// Known rows are writer-wins, including deletion. Only disk rows absent from
-/// the baseline AND capture are appended, in disk order. The caller must keep
-/// the returned document for subsequent captures, including unmounted rows.
+/// the baseline and capture are appended, in disk order. Writers that only
+/// own part of the document must keep their baseline scoped to that part.
 pub fn commit<C: Clone + Serialize + DeserializeOwned>(
     path: &Path,
     baseline: Option<&WorkspacesFile<C>>,
     candidate: &WorkspacesFile<C>,
-) -> Result<WorkspacesFile<C>, CommitError> {
+) -> Result<CommitOutcome<C>, CommitError> {
     let _lock = acquire(path)?;
     let mut merged = candidate.clone();
-    let mut raw = None;
-    match std::fs::read(path) {
+    let (disk, damage) = match std::fs::read(path) {
         Ok(bytes) => {
-            let original: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            let disk: WorkspacesFile<C> = serde_json::from_value(original.clone())
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            let known_rows: HashSet<_> = baseline
-                .into_iter()
-                .flat_map(|b| &b.workspaces)
-                .map(row_identity)
-                .collect();
-            let captured: HashSet<_> = candidate.workspaces.iter().map(row_identity).collect();
-            for row in &disk.workspaces {
-                let identity = row_identity(row);
-                if !known_rows.contains(&identity) && !captured.contains(&identity) {
-                    merged.workspaces.push(row.clone());
-                }
+            let decoded = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|raw| {
+                let disk = serde_json::from_value::<WorkspacesFile<C>>(raw.clone())?;
+                Ok((raw, disk))
+            });
+            match decoded {
+                Ok(disk) => (Some(disk), None),
+                Err(error) => (None, Some(error)),
             }
-            for (key, value) in &disk.extra {
-                merged
-                    .extra
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
-            }
-            // A retained workspace can reference repos this capture never saw.
-            // Preserve those settings with the same baseline deletion semantics.
-            let known_repos: HashSet<_> = baseline
-                .into_iter()
-                .flat_map(|b| &b.repos)
-                .map(repo_identity)
-                .collect();
-            let captured_repos: HashSet<_> = candidate.repos.iter().map(repo_identity).collect();
-            merged.repos.extend(
-                disk.repos
-                    .iter()
-                    .filter(|repo| {
-                        let key = repo_identity(repo);
-                        !known_repos.contains(&key) && !captured_repos.contains(&key)
-                    })
-                    .cloned(),
-            );
-            raw = Some((
-                original,
-                serde_json::to_value(disk).map_err(|e| e.to_string())?,
-            ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A dangling document link is not a missing document.
             match std::fs::symlink_metadata(path) {
-                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(format!("read {}: {e}", path.display()).into()),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => (None, None),
+                _ => return Err(format!("read {}: {error}", path.display()).into()),
             }
         }
-        Err(e) => return Err(format!("read {}: {e}", path.display()).into()),
-    }
+        Err(error) => return Err(format!("read {}: {error}", path.display()).into()),
+    };
+    let raw = if let Some((original, disk)) = disk {
+        let known_rows: HashSet<_> = baseline
+            .into_iter()
+            .flat_map(|b| &b.workspaces)
+            .map(row_identity)
+            .collect();
+        let captured: HashSet<_> = candidate.workspaces.iter().map(row_identity).collect();
+        for row in &disk.workspaces {
+            let identity = row_identity(row);
+            if !known_rows.contains(&identity) && !captured.contains(&identity) {
+                merged.workspaces.push(row.clone());
+            }
+        }
+        for (key, value) in &disk.extra {
+            merged
+                .extra
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        // A retained workspace can reference repos this capture never saw.
+        // Preserve those settings with the same baseline deletion semantics.
+        let known_repos: HashSet<_> = baseline
+            .into_iter()
+            .flat_map(|b| &b.repos)
+            .map(repo_identity)
+            .collect();
+        let captured_repos: HashSet<_> = candidate.repos.iter().map(repo_identity).collect();
+        merged.repos.extend(
+            disk.repos
+                .iter()
+                .filter(|repo| {
+                    let key = repo_identity(repo);
+                    !known_repos.contains(&key) && !captured_repos.contains(&key)
+                })
+                .cloned(),
+        );
+        Some((
+            original,
+            serde_json::to_value(disk).map_err(|e| e.to_string())?,
+        ))
+    } else {
+        None
+    };
     let typed = serde_json::to_value(&merged).map_err(|e| e.to_string())?;
     let mut next = typed.clone();
     if let Some((raw, known)) = raw {
@@ -173,8 +186,56 @@ pub fn commit<C: Clone + Serialize + DeserializeOwned>(
         serde_json::to_vec_pretty(&next)
     }
     .map_err(|e| format!("encode {}: {e}", path.display()))?;
-    crate::atomic_file::write_atomically(path, &bytes)?;
-    Ok(merged)
+    let write = crate::atomic_file::PreparedWrite::new(path, &bytes)?;
+    let recovery_warning = if let Some(error) = damage {
+        let backup = quarantine(path)?;
+        Some(format!(
+            "Could not parse {} ({error}). The damaged file was moved to {}.",
+            path.display(),
+            backup.display()
+        ))
+    } else {
+        None
+    };
+    if let Err(error) = write.commit() {
+        return Err(match recovery_warning {
+            Some(warning) => format!("{warning} {error}"),
+            None => error,
+        }
+        .into());
+    }
+    Ok(CommitOutcome {
+        document: merged,
+        recovery_warning,
+    })
+}
+
+// Called with the document lock held. Preserve any older backup if a timestamp
+// repeats, including if the system clock moved backwards.
+fn quarantine(path: &Path) -> Result<std::path::PathBuf, CommitError> {
+    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(format!(".corrupt-{timestamp}"));
+    let mut backup = path.with_file_name(name.clone());
+    for suffix in 1.. {
+        match std::fs::symlink_metadata(&backup) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(format!("inspect {}: {error}", backup.display()).into()),
+            Ok(_) => {
+                let mut name = name.clone();
+                name.push(format!("-{suffix}"));
+                backup.set_file_name(name);
+            }
+        }
+    }
+    std::fs::rename(path, &backup).map_err(|error| {
+        format!(
+            "move damaged {} to {}: {error}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    Ok(backup)
 }
 
 // Reinsert fields this version cannot deserialize, including a moved tab's
@@ -405,7 +466,7 @@ mod tests {
         let mut disk = raw;
         disk["workspaces"].as_array_mut().unwrap().push(row(70));
         std::fs::write(&path, disk.to_string()).unwrap();
-        let committed = commit(&path, Some(&baseline), &candidate).unwrap();
+        let committed = commit(&path, Some(&baseline), &candidate).unwrap().document;
         assert_eq!(committed.workspaces.len(), 70);
         assert_eq!(
             committed.workspaces[committed.active_workspace].name,
@@ -419,16 +480,33 @@ mod tests {
     }
 
     #[test]
-    fn malformed_documents_and_lock_links_do_not_commit() {
+    fn malformed_documents_are_quarantined_but_lock_links_are_refused() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("workspaces.json");
         let candidate = WorkspacesFile::<String>::default();
         std::fs::write(&path, b"malformed").unwrap();
-        assert!(commit(&path, None, &candidate).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+        let outcome = commit(&path, None, &candidate).unwrap();
+        let backup = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("workspaces.json.corrupt-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), b"malformed");
+        assert!(outcome
+            .recovery_warning
+            .unwrap()
+            .contains(&backup.path().display().to_string()));
+        let _: WorkspacesFile<String> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         #[cfg(unix)]
         {
             let lock = root.path().join(LOCK_FILE);
+            let saved = std::fs::read(&path).unwrap();
             std::fs::remove_file(&lock).unwrap();
             std::os::unix::fs::symlink(&path, &lock).unwrap();
             assert!(commit(&path, None, &candidate)
@@ -438,7 +516,7 @@ mod tests {
             std::fs::remove_file(&lock).unwrap();
             std::fs::hard_link(&path, &lock).unwrap();
             assert!(commit(&path, None, &candidate).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
         }
     }
 }

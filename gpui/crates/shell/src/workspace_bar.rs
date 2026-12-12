@@ -1696,23 +1696,24 @@ impl crate::Shell {
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
                 let save = cx.background_executor().spawn(async move {
                     store
-                        .transact_workspaces(move |file| {
-                            let workspace = file.open_remote_workspace(&session_name, &home)?;
-                            // Catalog reads normalize legacy repo records in memory.
-                            // Keep that projection without rewriting unrelated entries.
-                            let mut projected = file.clone();
-                            projected.normalize_repos();
-                            Ok(crate::workspace_config::LiveWorkspaceSaved {
-                                workspace,
-                                repos: projected.repos,
-                                closed: file
-                                    .workspaces
-                                    .iter()
-                                    .filter(|w| !w.active)
-                                    .cloned()
-                                    .collect(),
-                            })
-                        })
+                        .transact_workspaces_with(
+                            move |file| {
+                                let workspace = file.open_remote_workspace(&session_name, &home)?;
+                                gitterm_core::workspace_config::WorkspaceTarget::of(&workspace)
+                                    .index(file)
+                            },
+                            |file, index| {
+                                let mut saved =
+                                    crate::workspace_config::LiveWorkspaceSaved::from_document(
+                                        file, index,
+                                    );
+                                // Catalog reads normalize legacy repo records in memory.
+                                let mut projected = file.clone();
+                                projected.normalize_repos();
+                                saved.repos = projected.repos;
+                                saved
+                            },
+                        )
                         .wait()
                 });
                 cx.spawn_in(window, async move |shell, cx| {
