@@ -3,7 +3,12 @@ use super::{
     claude_chats::{Chat, ChatAttachment, ChatInfo, ClaudeChatRegistry},
     phone_http, PhoneHost,
 };
-use crate::{chats::ChatIndexEntry, workspace_config::WorkspaceConfig};
+use crate::{
+    chat::types::AgentBackendConfig,
+    chats::ChatIndexEntry,
+    harness::remote_chat::RemoteClaudeChatStart,
+    workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -34,6 +39,87 @@ pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, Str
                 )
         })
         .collect())
+}
+
+fn agent_workspaces(
+    workspaces: &[WorkspaceConfig<String>],
+) -> impl Iterator<Item = &WorkspaceConfig<String>> {
+    workspaces.iter().filter(|workspace| {
+        workspace
+            .extra
+            .get("run_chats_in_agent")
+            .and_then(Value::as_bool)
+            == Some(true)
+            && workspaces
+                .iter()
+                .filter(|w| w.name == workspace.name)
+                .nth(1)
+                .is_none()
+    })
+}
+
+fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
+    tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+        && tab.tab_kind.as_deref() == Some("agent")
+        && matches!(tab.agent_config, Some(AgentBackendConfig::Claude { .. }))
+}
+
+/// Resolve recent phone opens against the same host-owned tabs as discovery.
+#[allow(clippy::result_large_err)]
+pub fn saved_claude_start(
+    root: &Path,
+    session: &str,
+) -> Result<Option<RemoteClaudeChatStart>, tonic::Status> {
+    use tonic::Status;
+    let workspaces = local_workspaces(root).map_err(Status::internal)?;
+    let mut matches = agent_workspaces(&workspaces).flat_map(|workspace| {
+        workspace.tabs.iter().filter_map(move |tab| {
+            (tab.chat_session_id.as_deref() == Some(session) && is_agent_claude_tab(tab))
+                .then_some((workspace, tab))
+        })
+    });
+    let Some((workspace, tab)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|(other_workspace, other_tab)| {
+        other_workspace.name != workspace.name || other_tab.session_uid != tab.session_uid
+    }) {
+        return Err(Status::already_exists(format!(
+            "Claude session {session} has conflicting saved workspace identities"
+        )));
+    }
+    let session_uid = tab.session_uid.clone().ok_or_else(|| {
+        Status::failed_precondition(format!("saved Claude session {session} has no session_uid"))
+    })?;
+    let Some(AgentBackendConfig::Claude {
+        model,
+        permission_mode,
+        effort,
+    }) = &tab.agent_config
+    else {
+        unreachable!("filtered to Claude tabs");
+    };
+    let model = model.trim();
+    Ok(Some(RemoteClaudeChatStart {
+        cwd: tab.dir.clone(),
+        workspace: workspace.name.clone(),
+        session_uid,
+        gitterm_tools: true,
+        persist: true,
+        allowed_tools: Vec::new(),
+        model: (!model.is_empty() && model != "default").then(|| model.to_owned()),
+        permission_mode: permission_mode.clone().unwrap_or_else(|| "default".into()),
+        effort: effort.clone(),
+        resume: Some(session.into()),
+        chrome: workspace.claude_in_chrome,
+        guidelines: crate::guidelines::for_launch(
+            root,
+            Path::new(&tab.dir),
+            workspace.guidelines_off,
+            crate::guidelines::InstructionFile::Unknown,
+        )
+        .map(|guidelines| guidelines.text),
+    }))
 }
 
 pub struct AgentPhoneHost {
@@ -67,30 +153,13 @@ impl AgentPhoneHost {
 
     fn catalog(&self) -> Result<Catalog, String> {
         let workspaces = local_workspaces(&self.workspace_root)?;
-        // A name is the agent protocol's workspace identity. Ambiguous names
-        // cannot authorize sessions, just as they cannot authorize chat starts.
-        let unique = |name: &str| workspaces.iter().filter(|w| w.name == name).count() == 1;
         let mut by_session = HashMap::new();
         let mut ordered = Vec::new();
-        for workspace in &workspaces {
-            if !unique(&workspace.name)
-                || workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(Value::as_bool)
-                    != Some(true)
-            {
-                continue;
-            }
+        for workspace in agent_workspaces(&workspaces) {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
             for tab in &workspace.tabs {
-                if tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
-                    && tab.tab_kind.as_deref() == Some("agent")
-                    && tab.agent_config.as_ref().is_some_and(|config| {
-                        config.backend() == crate::chat::types::AgentBackend::Claude
-                    })
-                {
+                if is_agent_claude_tab(tab) {
                     if let Some(id) = &tab.chat_session_id {
                         by_session.entry(id.clone()).or_insert_with(|| row.clone());
                     }

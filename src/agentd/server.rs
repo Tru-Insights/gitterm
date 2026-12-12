@@ -118,29 +118,76 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        let root = match &self.workspace_config_root {
-            Some(root) => root.as_path(),
+    fn workspace_config_root(&self) -> Result<&Path, Status> {
+        match &self.workspace_config_root {
+            Some(root) => Ok(root.as_path()),
             None => gitterm_core::config_paths::desktop_config_dir()
-                .map_err(|e| Status::internal(format!("resolve workspace config root: {e}")))?,
-        };
+                .map_err(|e| Status::internal(format!("resolve workspace config root: {e}"))),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
         Ok(
-            gitterm_core::remote::phone::agent_host::local_workspaces(root)
-                .map_err(Status::internal)?
-                .into_iter()
-                .map(|workspace| super::protocol::v6::AgentWorkspace {
-                    agent_enabled: workspace
-                        .extra
-                        .get("run_chats_in_agent")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true),
-                    name: workspace.name,
-                    dir: workspace.dir,
-                    repos: workspace.repos,
-                    color: workspace.color,
-                })
-                .collect(),
+            gitterm_core::remote::phone::agent_host::local_workspaces(
+                self.workspace_config_root()?,
+            )
+            .map_err(Status::internal)?
+            .into_iter()
+            .map(|workspace| super::protocol::v6::AgentWorkspace {
+                agent_enabled: workspace
+                    .extra
+                    .get("run_chats_in_agent")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+                name: workspace.name,
+                dir: workspace.dir,
+                repos: workspace.repos,
+                color: workspace.color,
+            })
+            .collect(),
         )
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn open_saved_claude(
+        &self,
+        resume: String,
+        after: Option<u64>,
+    ) -> Result<Option<ChatAttachment>, Status> {
+        let Some((host, _)) = &self.local else {
+            return Ok(None);
+        };
+        if let Some(id) = host.restore_by_resume(&resume)? {
+            return self
+                .claude_chats
+                .attach(&id, after)
+                .map(Some)
+                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
+        }
+        // The desktop can save a tab before the agent has a confirmed launch.
+        // Discovery already advertises those workspace rows as resumable.
+        let root = self.workspace_config_root()?.to_path_buf();
+        let host = host.clone();
+        tokio::task::spawn_blocking(move || {
+            gitterm_core::remote::phone::agent_host::saved_claude_start(&root, &resume)?
+                .map(|start| host.start_saved(start, after))
+                .transpose()
+        })
+        .await
+        .map_err(|error| Status::internal(format!("resolve saved Claude chat: {error}")))?
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_legacy_claude(
+        &self,
+        config: ClaudeSessionConfig,
+        after: Option<u64>,
+    ) -> Result<ChatAttachment, Status> {
+        match &self.local {
+            Some((host, _)) if config.resume.is_some() => host.start_anonymous(config, after),
+            _ => Ok(self.claude_chats.start_or_attach(config, after)),
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -901,10 +948,11 @@ impl GitTermAgent for GitTermAgentService {
                         .start(start, after)?,
                     sequenced,
                 ))
+            } else if let Some(resume) = start.resume {
+                self.open_saved_claude(resume, after)
+                    .await?
+                    .map(|attachment| (attachment, sequenced))
             } else {
-                if let Some((host, _)) = &self.local {
-                    host.restore_by_resume(start.resume.as_deref())?;
-                }
                 None
             }
         } else {
@@ -914,11 +962,9 @@ impl GitTermAgent for GitTermAgentService {
             attachment
         } else {
             match claude_chat_opening(first)? {
-                ChatOpening::Start(config) => {
-                    (self.claude_chats.start_or_attach(config, None), false)
-                }
+                ChatOpening::Start(config) => (self.start_legacy_claude(config, None)?, false),
                 ChatOpening::StartOrAttach { config, after_seq } => {
-                    (self.claude_chats.start_or_attach(config, after_seq), true)
+                    (self.start_legacy_claude(config, after_seq)?, true)
                 }
                 ChatOpening::Attach { chat_id, after_seq } => {
                     if let Some((host, _)) = &self.local {
@@ -1650,7 +1696,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         ));
         let controller = super::phone_http::AgentPhoneController::new(
             phone_config,
-            root,
+            root.clone(),
             config.agent_name.clone(),
             host,
         )?;
@@ -1662,6 +1708,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             ));
         }
         service.phone_host = Some(controller);
+        service = service.with_workspace_config_root(root);
     }
 
     let claude_chats = service.claude_chats.clone();
@@ -2441,10 +2488,13 @@ mod tests {
     type FakeChat = (
         super::super::claude_chats::TestEvents,
         tokio::sync::mpsc::UnboundedReceiver<HarnessCommand>,
+        ClaudeSessionConfig,
     );
 
     /// A served agent whose Claude chats are fakes, and a client for it.
-    async fn fake_chat_agent() -> (
+    async fn fake_chat_agent(
+        local_root: Option<&Path>,
+    ) -> (
         GitTermAgentClient<tonic::transport::Channel>,
         Arc<ClaudeChatRegistry>,
         Arc<std::sync::Mutex<Vec<FakeChat>>>,
@@ -2455,10 +2505,10 @@ mod tests {
             let spawned = spawned.clone();
             ClaudeChatRegistry::with_parts(
                 ChatLimits::default(),
-                Arc::new(move |_config| {
+                Arc::new(move |config| {
                     let (event_tx, event_rx) = super::super::claude_chats::test_event_channel();
                     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
-                    spawned.lock().unwrap().push((event_tx, command_rx));
+                    spawned.lock().unwrap().push((event_tx, command_rx, config));
                     (
                         Box::new(FakeChatProcess(command_tx))
                             as Box<dyn super::super::claude_chats::ChatProcess>,
@@ -2468,7 +2518,7 @@ mod tests {
                 Arc::new(std::time::SystemTime::now),
             )
         };
-        let service = GitTermAgentService {
+        let mut service = GitTermAgentService {
             agent_name: "test-agent".to_string(),
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry.clone(),
@@ -2480,6 +2530,12 @@ mod tests {
             task_host_error: String::new(),
             summary_reads: Arc::default(),
         };
+        if let Some(root) = local_root {
+            service = service
+                .with_workspace_config_root(root.into())
+                .with_local_host(root, "own-token".into())
+                .unwrap();
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2502,6 +2558,7 @@ mod tests {
     async fn open_chat(
         client: &mut GitTermAgentClient<tonic::transport::Channel>,
         first: ClaudeChatClientMessage,
+        token: Option<&str>,
     ) -> Result<
         (
             tokio::sync::mpsc::UnboundedSender<ClaudeChatClientMessage>,
@@ -2511,12 +2568,13 @@ mod tests {
     > {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(first).unwrap();
-        let stream = client
-            .claude_chat(Request::new(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
-            ))
-            .await?
-            .into_inner();
+        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        if let Some(token) = token {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        let stream = client.claude_chat(request).await?.into_inner();
         Ok((tx, stream))
     }
 
@@ -2548,11 +2606,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_chat_phone_first_joins_saved_desktop_identity() {
+        assert_shared_saved_claude_chat(true).await;
+    }
+
+    #[tokio::test]
+    async fn claude_chat_desktop_first_joins_saved_desktop_identity() {
+        assert_shared_saved_claude_chat(false).await;
+    }
+
+    async fn assert_shared_saved_claude_chat(phone_first: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let uid = uuid::Uuid::new_v4().to_string();
+        let session = "saved-session";
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(dir.path())).await;
+        // The desktop saved the tab, but the agent has no confirmed launch to restore.
+        std::fs::write(
+            dir.path().join("workspaces.json"),
+            serde_json::json!({"active_workspace":0,"workspaces":[{
+                "name":"Example", "abbrev":"E", "color":"blue", "dir":cwd, "guidelines_off":true,
+                "run_chats_in_agent":true, "tabs":[{
+                    "dir":cwd, "tab_kind":"agent", "session_uid":uid,
+                    "chat_session_id":session, "agent_local":true,
+                    "agent_config":{"backend":"claude","model":"opus","permission_mode":"auto","effort":"high"}
+                }]
+            }]}).to_string(),
+        ).unwrap();
+        assert!(registry.list().is_empty());
+        let mut phone_start = start_json(cwd);
+        phone_start["resume"] = session.into();
+        let mut desktop_start = phone_start.clone();
+        desktop_start["workspace"] = "Example".into();
+        desktop_start["session_uid"] = uid.clone().into();
+        desktop_start["gitterm_tools"] = true.into();
+        desktop_start["persist"] = true.into();
+        desktop_start["model"] = "opus".into();
+        desktop_start["permission_mode"] = "auto".into();
+        desktop_start["effort"] = "high".into();
+        let phone = (attach_message("", None, &phone_start.to_string()), None);
+        let desktop = (
+            attach_message("", None, &desktop_start.to_string()),
+            Some("own-token"),
+        );
+        let ((first, first_token), (second, second_token)) = if phone_first {
+            (phone, desktop)
+        } else {
+            (desktop, phone)
+        };
+        let (_first_commands, mut first) =
+            open_chat(&mut client, first, first_token).await.unwrap();
+        let first_chat = next_message(&mut first).await.opened.unwrap();
+        assert!(!first_chat.attached);
+        {
+            let processes = spawned.lock().unwrap();
+            assert_eq!(processes.len(), 1);
+            let config = &processes[0].2;
+            assert_eq!(config.resume.as_deref(), Some(session));
+            assert_eq!(config.model.as_deref(), Some("opus"));
+            assert_eq!(config.permission_mode, "auto");
+            assert_eq!(config.effort.as_deref(), Some("high"));
+        }
+        if phone_first {
+            let persisted: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("chats.json")).unwrap())
+                    .unwrap();
+            assert_eq!(persisted[0]["chat_id"], first_chat.chat_id);
+            assert_eq!(persisted[0]["start"]["session_uid"], uid);
+        }
+        let (_second_commands, mut second) = open_chat(&mut client, second, second_token)
+            .await
+            .expect("the second client must join the saved Claude session");
+        let second_chat = next_message(&mut second).await.opened.unwrap();
+        assert_eq!(first_chat.chat_id, second_chat.chat_id);
+        assert!(second_chat.attached);
+        let mut conflicting = desktop_start;
+        let conflicting_uid = uuid::Uuid::new_v4().to_string();
+        conflicting["session_uid"] = conflicting_uid.into();
+        let conflict = open_chat(
+            &mut client,
+            attach_message("", None, &conflicting.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.code(), tonic::Code::AlreadyExists);
+        assert!(conflict.message().contains(session));
+        assert!(conflict.message().contains(&uid));
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        let chats = registry.list();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].attached_clients, 2);
+        assert_eq!(chats[0].session_uid, uid);
+        assert_eq!(chats[0].workspace, "Example");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_plain_start_from_an_older_client_gets_bare_events_and_only_detaches() {
-        let (mut client, registry, spawned, server) = fake_chat_agent().await;
+        let (mut client, registry, spawned, server) = fake_chat_agent(None).await;
         let dir = tempfile::tempdir().unwrap();
         let start = start_message(start_json(&dir.path().to_string_lossy())).unwrap();
-        let (commands, mut stream) = open_chat(&mut client, start).await.unwrap();
+        let (commands, mut stream) = open_chat(&mut client, start, None).await.unwrap();
         // The process starts before the stream is answered.
         let events = spawned.lock().unwrap()[0].0.clone();
         events.send(HarnessEvent::TextDelta("hi".into())).unwrap();
@@ -2573,11 +2728,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_stream_detaches_and_a_reattach_gets_the_open_request() {
-        let (mut client, registry, spawned, server) = fake_chat_agent().await;
+        let (mut client, registry, spawned, server) = fake_chat_agent(None).await;
         let dir = tempfile::tempdir().unwrap();
         let start = start_json(&dir.path().to_string_lossy()).to_string();
 
-        let (commands, mut stream) = open_chat(&mut client, attach_message("", None, &start))
+        let (commands, mut stream) = open_chat(&mut client, attach_message("", None, &start), None)
             .await
             .unwrap();
         let opened = next_message(&mut stream)
@@ -2630,10 +2785,13 @@ mod tests {
         assert_eq!(listed[0].state, ClaudeChatState::AwaitingInput as i32);
 
         // Back after seq 2: the open request is redelivered.
-        let (commands, mut stream) =
-            open_chat(&mut client, attach_message(&opened.chat_id, Some(2), ""))
-                .await
-                .unwrap();
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message(&opened.chat_id, Some(2), ""),
+            None,
+        )
+        .await
+        .unwrap();
         let reopened = next_message(&mut stream)
             .await
             .opened
@@ -2680,7 +2838,13 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(registry.list().is_empty());
-        match open_chat(&mut client, attach_message(&opened.chat_id, Some(3), "")).await {
+        match open_chat(
+            &mut client,
+            attach_message(&opened.chat_id, Some(3), ""),
+            None,
+        )
+        .await
+        {
             Ok(_) => panic!("attach to a stopped chat succeeded"),
             Err(status) => assert_eq!(status.code(), tonic::Code::NotFound),
         }
