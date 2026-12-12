@@ -6017,7 +6017,7 @@ impl Render for Shell {
                 content
                     .child(self.workspace_slide(cx))
                     .child(self.bottom.clone())
-                    .children(self.owner.read(cx).error.clone().map(|error| {
+                    .children(self.owner.read(cx).notice().map(|error| {
                         div()
                             .id("preview-notice")
                             .debug_selector(|| "preview-notice".into())
@@ -6028,16 +6028,14 @@ impl Render for Shell {
                             .gap_2()
                             .text_size(px(12.))
                             .text_color(rgb(p.red))
-                            .child(div().flex_1().child(error))
+                            .child(div().flex_1().child(error.to_owned()))
                             .child(
                                 Button::new("dismiss-preview-notice")
                                     .ghost()
                                     .label("×")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.owner.update(cx, |owner, cx| {
-                                            owner.error = None;
-                                            cx.notify();
-                                        });
+                                        this.owner.update(cx, |owner, _| owner.dismiss_notice());
+                                        cx.notify();
                                     })),
                             )
                     }))
@@ -6162,6 +6160,9 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let app_shutdown = shutdown.clone();
     let config = preview.roots.layout();
     let mut store = workspace_config::WorkspaceStore::guarded(preview.writer());
+    let workspace_recovery = live_desktop
+        .as_ref()
+        .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
     let (mut model, startup_save) = if let Some(snapshot) = live_snapshot {
         let mut file = match snapshot.workspaces.loaded {
             gitterm_core::desktop_store::LoadState::Valid(file) => file,
@@ -6364,6 +6365,15 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             data, owner, &config, true, &settings, window, cx,
                         )
                         .expect("create local shell");
+                        if let Some(notices) = workspace_recovery {
+                            shell._subscriptions.push(cx.subscribe(
+                                &shell.owner,
+                                |_, _, _: &owner::WorkspaceRecoveryNotice, cx| cx.notify(),
+                            ));
+                            shell.owner.update(cx, |owner, cx| {
+                                owner.watch_workspace_recovery(notices, cx)
+                            });
+                        }
                         if empty_preview_start && !safe_mode::active(cx) {
                             terminal_setup::start_initial_terminal(&mut shell, window, cx);
                         }

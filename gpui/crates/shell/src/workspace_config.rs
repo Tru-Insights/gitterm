@@ -1259,6 +1259,8 @@ pub(crate) fn save_live_workspace(
             } else {
                 file.workspaces.sort_by_key(|w| !w.active);
             }
+            // open_local_folder appends the new UID before insertion, even for legacy tabs.
+            // Repo normalization preserves tabs and the workspace target fields.
             let selected_workspace = |w: &gitterm_core::workspace_config::WorkspaceConfig| {
                 local_uid.as_ref().map_or_else(|| identity.matches(w), |uid| w.tabs.iter().any(|tab| tab.session_uid.as_ref() == Some(uid)))
             };
@@ -2268,6 +2270,52 @@ mod folder_parity_tests {
         assert_eq!(
             opened.run_command,
             gitterm_core::workspace_config::detect_run_command(root.path())
+        );
+    }
+
+    #[test]
+    fn local_folder_save_finds_workspace_when_existing_tabs_have_no_session_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let folder = root.path().join("fixture");
+        std::fs::create_dir(&folder).unwrap();
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Existing", "abbrev": "EX", "dir": folder, "color": "blue",
+                "tabs": [{"dir": folder}], "active_tab": 0
+            }]
+        }))
+        .unwrap();
+        assert!(file.workspaces[0].tabs[0].session_uid.is_none());
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let active = WorkspaceTarget::of(&file.workspaces[0]);
+        let store = DesktopStore::open(root.path()).unwrap();
+        let saved = save_live_workspace(
+            &store,
+            LiveWorkspaceAction::LocalFolder {
+                dir: folder,
+                new_workspace: false,
+                active: Some((active, None)),
+                session_uid: "new-folder-tab".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.workspace.name, "Existing");
+        assert_eq!(saved.workspace.tabs.len(), 2);
+        assert!(saved.workspace.tabs[0].session_uid.is_none());
+        assert_eq!(saved.workspace.active_tab, Some(1));
+        assert_eq!(
+            saved.workspace.tabs[1].session_uid.as_deref(),
+            Some("new-folder-tab")
+        );
+        let committed: WorkspacesFile =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(committed.workspaces.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&committed.workspaces[0]).unwrap(),
+            serde_json::to_value(&saved.workspace).unwrap()
         );
     }
 
