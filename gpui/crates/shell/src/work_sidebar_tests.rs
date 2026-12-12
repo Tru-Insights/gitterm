@@ -1579,6 +1579,9 @@ impl IcedFixture {
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            // Keep detached maintenance out of the source tree snapshots.
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "-q",
             "--allow-empty",
