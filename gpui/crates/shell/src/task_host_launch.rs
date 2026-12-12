@@ -600,7 +600,6 @@ impl TaskHostOwner {
                     .agent_presets
                     .get(index)
                     .ok_or("The selected agent preset is unavailable")?;
-                gitterm_core::workers::require_task_tools(&preset.command)?;
                 (
                     Some(preset.command.clone()),
                     preset.name.clone(),
@@ -778,7 +777,7 @@ impl TaskHostOwner {
                 }
                 other => (other, ObjectiveDeliveryState::NotDelivered),
             };
-            let env = if self.is_live() {
+            let mut env = if self.is_live() {
                 let mut env =
                     self.live_terminal_env(&task.workspace.name, &worktree, &session_id)?;
                 if let Some(process) = &process {
@@ -792,6 +791,15 @@ impl TaskHostOwner {
                 let fixture = self.fixture_of(&worktree, label)?;
                 self.terminal_child_env(&fixture, &session_id)?
             };
+            if command
+                .as_deref()
+                .is_some_and(|command| provider_for_command(command) == WorkerProvider::Antigravity)
+            {
+                env.push((
+                    gitterm_core::task_commands::mcp_protocol::WORKER_NOTIFY_URL_ENV.into(),
+                    format!("{notify}?task_id={task_id}&session_id={session_id}").into(),
+                ));
+            }
             let command = command
                 .map(|command| self.runtime_command(&command, &worktree, &env, &task, cx))
                 .transpose()?;
@@ -1639,6 +1647,22 @@ impl TaskHostOwner {
             .then(gitterm_core::worker_process::WorkerProcess::new)
             .transpose()?;
         let mut env = self.live_terminal_env(workspace, &cwd, &target.session_uid)?;
+        if command
+            .as_deref()
+            .is_some_and(|command| provider_for_command(command) == WorkerProvider::Antigravity)
+            && let (Some(task), Some(session)) = (&task, &task_session)
+        {
+            let notify = self
+                .servers
+                .as_ref()
+                .and_then(|servers| servers.task_mcp.as_ref())
+                .ok_or(SHUT_DOWN)?
+                .notify_endpoint();
+            env.push((
+                gitterm_core::task_commands::mcp_protocol::WORKER_NOTIFY_URL_ENV.into(),
+                format!("{notify}?task_id={}&session_id={session}", task.task_id).into(),
+            ));
+        }
         if let Some(process) = &process {
             env.push((
                 gitterm_core::worker_process::PID_FILE_ENV.into(),
@@ -2184,9 +2208,8 @@ impl TaskHostOwner {
         };
         let chrome =
             saved_workspace(&task.workspace.name, cx).is_some_and(|ws| ws.claude_in_chrome);
-        Ok(gitterm_core::harness::claude::configure_terminal_chrome(
-            &command, chrome,
-        ))
+        let command = gitterm_core::harness::claude::configure_terminal_chrome(&command, chrome);
+        gitterm_core::task_host::command::worker_startup_command(&command)
     }
 
     /// Iced's `launch_instructions`: the change guidelines, the documents

@@ -2,13 +2,15 @@
 use super::*;
 use crate::chat::{runtime::EventSink, types::HarnessCommand};
 use crate::harness::acp_launch::*;
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
-use tokio::sync::mpsc;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL_LINES: usize = 20;
 // session/load replay can arrive after its response; wait for quiet as Iced did.
@@ -68,9 +70,54 @@ impl WireLog {
     }
 }
 
+#[derive(Clone)]
+struct McpSecrets(std::sync::Arc<[String]>);
+
+impl McpSecrets {
+    fn new(servers: &[AcpMcpServer]) -> Self {
+        let mut values = Vec::new();
+        for (_, value) in servers.iter().flat_map(|server| &server.headers) {
+            // Some peers reflect the authorization header, others only its token.
+            let bare_token = value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token.trim());
+            for secret in [Some(value.as_str()), bare_token].into_iter().flatten() {
+                if !secret.is_empty() {
+                    values.push(secret.to_string());
+                    let encoded = json!(secret).to_string();
+                    let escaped = &encoded[1..encoded.len() - 1];
+                    if escaped != secret {
+                        values.push(escaped.to_string());
+                    }
+                }
+            }
+        }
+        values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+        Self(values.into())
+    }
+
+    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut text = Cow::Borrowed(text);
+        for secret in self.0.iter() {
+            if text.contains(secret) {
+                text = Cow::Owned(text.replace(secret, "<redacted>"));
+            }
+        }
+        text
+    }
+
+    fn log(&self, text: &str) {
+        acp_log(&self.redact(text));
+    }
+}
+
 struct Session {
     snapshots: Box<dyn crate::harness::claude::SnapshotRecorder>,
     config: AcpSessionConfig,
+    secrets: McpSecrets,
+    bound_worker_writes: bool,
     stdin: Option<ChildStdin>,
     wire: Option<WireLog>,
     events: EventSink,
@@ -104,33 +151,53 @@ impl Session {
     }
 
     fn error(&self, msg: String) {
+        let msg = self.secrets.redact(&msg);
         acp_log(&msg);
-        self.emit(HarnessEvent::Error(msg));
+        self.emit(HarnessEvent::Error(msg.into_owned()));
     }
 
     async fn write(&mut self, frame: Value) -> Result<(), String> {
         if let Some(wire) = self.wire.as_mut() {
-            if let Err(e) = writeln!(wire.stdin, "{}", redact_frame(&frame)) {
-                acp_log(&format!("wire log write failed: {e}"));
+            if let Err(e) = writeln!(
+                wire.stdin,
+                "{}",
+                self.secrets.redact(&redact_frame(&frame).to_string())
+            ) {
+                self.secrets.log(&format!("wire log write failed: {e}"));
             }
         }
         let stdin = self.stdin.as_mut().ok_or("the agent's stdin is closed")?;
         let mut bytes = frame.to_string().into_bytes();
         bytes.push(b'\n');
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("write to the agent's stdin: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush the agent's stdin: {e}"))
+        let write = async {
+            stdin
+                .write_all(&bytes)
+                .await
+                .map_err(|e| format!("write to the agent's stdin: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("flush the agent's stdin: {e}"))
+        };
+        if self.bound_worker_writes {
+            match tokio::time::timeout(SHUTDOWN_GRACE, write).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // A partial frame cannot be resumed. Close stdin so EOF
+                    // can finish even if the peer never reads the worker's brief.
+                    self.stdin = None;
+                    Err("timed out writing to the Antigravity worker's stdin".into())
+                }
+            }
+        } else {
+            write.await
+        }
     }
 
     async fn call(&mut self, method: &str, params: Value, call: Call) -> Result<(), String> {
         self.next_id += 1;
         let id = self.next_id;
-        acp_log(&format!("-> {method} ({id}) {call:?}"));
+        self.secrets.log(&format!("-> {method} ({id}) {call:?}"));
         self.calls.insert(id, call);
         self.write(request_frame(id, method, params)).await
     }
@@ -188,7 +255,7 @@ impl Session {
                 continue;
             }
             if !self.settings.supports(setting) {
-                acp_log(&format!(
+                self.secrets.log(&format!(
                     "{} has no {} setting; ignoring configured {value:?}",
                     self.config.agent.label(),
                     setting.label()
@@ -223,7 +290,7 @@ impl Session {
     async fn ready(&mut self) -> Result<(), String> {
         self.phase = Phase::Ready;
         let session_id = self.session_id.clone();
-        acp_log(&format!(
+        self.secrets.log(&format!(
             "{} session {} ready (model {:?}, mode {:?}, effort {:?})",
             self.config.agent.label(),
             session_id.as_deref().unwrap_or("?"),
@@ -284,7 +351,7 @@ impl Session {
                 prompt.images.len()
             ));
         }
-        acp_log(&format!(
+        self.secrets.log(&format!(
             "prompt ({} chars, {} images, id {:?})",
             prompt.text.len(),
             prompt.images.len(),
@@ -326,8 +393,12 @@ impl Session {
     }
 
     async fn end_turn(&mut self, status: TurnStatus, usage: Value) {
+        let status = match status {
+            TurnStatus::Failed(text) => TurnStatus::Failed(self.secrets.redact(&text).into_owned()),
+            other => other,
+        };
         self.snapshots.end().await;
-        acp_log(&format!(
+        self.secrets.log(&format!(
             "turn completed: {status:?} cost={:?}",
             self.mapper.cost_usd
         ));
@@ -351,7 +422,7 @@ impl Session {
     async fn finish_history(&mut self) -> Result<(), String> {
         self.history_deadline = None;
         let entries = std::mem::take(&mut self.history).finish();
-        acp_log(&format!(
+        self.secrets.log(&format!(
             "session {} replayed {} history entries",
             self.session_id.as_deref().unwrap_or("?"),
             entries.len()
@@ -367,9 +438,14 @@ impl Session {
         self.stdin = None;
     }
 
+    fn rpc_error_text(&self, error: &Value) -> String {
+        rpc_error_text(error, |text| self.secrets.redact(text))
+    }
+
     async fn on_response(&mut self, id: u64, msg: &Value) -> Result<(), String> {
         let Some(call) = self.calls.remove(&id) else {
-            acp_log(&format!("response to unknown request {id}"));
+            self.secrets
+                .log(&format!("response to unknown request {id}"));
             return Ok(());
         };
         let error = msg.get("error").filter(|e| !e.is_null());
@@ -380,7 +456,7 @@ impl Session {
                     self.fail(format!(
                         "{} refused the ACP handshake: {}",
                         self.config.agent.label(),
-                        rpc_error_text(error)
+                        self.rpc_error_text(error)
                     ));
                     return Ok(());
                 }
@@ -395,7 +471,7 @@ impl Session {
                     return Ok(());
                 }
                 self.images = caps["promptCapabilities"]["image"] == true;
-                acp_log(&format!(
+                self.secrets.log(&format!(
                     "initialized {} {} (protocol {}, loadSession {}, http MCP {}, images {})",
                     result["agentInfo"]["name"].as_str().unwrap_or("?"),
                     result["agentInfo"]["version"].as_str().unwrap_or("?"),
@@ -408,7 +484,7 @@ impl Session {
             }
             Call::NewSession => {
                 if let Some(error) = error {
-                    let text = rpc_error_text(error);
+                    let text = self.rpc_error_text(error);
                     let msg = if error["code"].as_i64() == Some(ERR_AUTH_REQUIRED) {
                         format!(
                             "{} could not start a session: {text}{}",
@@ -441,7 +517,7 @@ impl Session {
                     self.error(format!(
                         "Could not resume {} session {resume}: {}. Starting a new session.",
                         self.config.agent.label(),
-                        rpc_error_text(error)
+                        self.rpc_error_text(error)
                     ));
                     self.history = HistoryBuilder::default();
                     return self.create_session().await;
@@ -458,7 +534,7 @@ impl Session {
                     "Could not change the {} to {}: {}",
                     setting.label(),
                     value.as_deref().unwrap_or("default"),
-                    rpc_error_text(error.unwrap_or(&Value::Null))
+                    self.rpc_error_text(error.unwrap_or(&Value::Null))
                 ));
                 if during_setup {
                     return self.next_setup().await;
@@ -508,18 +584,25 @@ impl Session {
                 Ok(())
             }
             Call::Prompt => {
-                let (status, usage) = prompt_reply(msg, self.interrupted);
+                if let Some(error) = error.filter(|_| self.interrupted) {
+                    self.secrets.log(&format!(
+                        "prompt failed after cancel: {}",
+                        self.rpc_error_text(error)
+                    ));
+                }
+                let (status, usage) =
+                    prompt_reply(msg, self.interrupted, |error| self.rpc_error_text(error));
                 self.end_turn(status, usage).await;
                 self.pump_queue().await
             }
         }
     }
 
-    async fn on_agent_request(&mut self, msg: &Value) -> Result<(), String> {
+    async fn on_agent_request(&mut self, msg: &Value, params: &Value) -> Result<(), String> {
         let method = msg["method"].as_str().unwrap_or("");
         let id = msg["id"].clone();
         if method != "session/request_permission" {
-            acp_log(&format!(
+            self.secrets.log(&format!(
                 "agent called {method:?}, which GitTerm does not offer"
             ));
             return self
@@ -530,22 +613,29 @@ impl Session {
                 ))
                 .await;
         }
-        let params = &msg["params"];
         let (items, tool_use_id, kind) = self.mapper.permission(params);
         for item in items {
             self.emit(item);
         }
         self.next_request += 1;
         let request_id = format!("acp_{}_{}", self.pid, self.next_request);
-        acp_log(&format!(
+        self.secrets.log(&format!(
             "permission request {request_id} for {tool_use_id}: {}",
-            trim_for_log(&serde_json::to_string(&kind).unwrap_or_default(), 300)
+            trim_for_log(
+                &self
+                    .secrets
+                    .redact(&serde_json::to_string(&kind).unwrap_or_default()),
+                300
+            )
         ));
         self.permissions.insert(
             request_id.clone(),
             PendingPermission {
                 rpc_id: id,
-                options: params["options"].as_array().cloned().unwrap_or_default(),
+                options: msg["params"]["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
             },
         );
         self.emit(HarnessEvent::RuntimeRequest {
@@ -606,42 +696,75 @@ impl Session {
     }
 
     async fn on_line(&mut self, line: &str) -> Result<(), String> {
+        let redacted = self.secrets.redact(line);
         if let Some(wire) = self.wire.as_mut() {
-            if let Err(e) = writeln!(wire.stdout, "{line}") {
-                acp_log(&format!("wire log write failed: {e}"));
+            if let Err(e) = writeln!(wire.stdout, "{redacted}") {
+                self.secrets.log(&format!("wire log write failed: {e}"));
             }
         }
         let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
-                acp_log(&format!("non-JSON stdout: {}", trim_for_log(line, 200)));
+                self.secrets.log(&format!(
+                    "non-JSON stdout: {}",
+                    trim_for_log(&redacted, 200)
+                ));
                 return Ok(());
             }
         };
-        let has_method = msg["method"].is_string();
+        let method = msg["method"].as_str();
         let has_id = msg.get("id").is_some_and(|id| !id.is_null());
-        match (has_method, has_id) {
-            (true, true) => self.on_agent_request(&msg).await,
-            (true, false) => {
-                let method = msg["method"].as_str().unwrap_or("");
+        let sanitized: Value;
+        let params = match (method, has_id, &redacted) {
+            (Some("session/update"), false, Cow::Owned(line))
+            | (Some("session/request_permission"), true, Cow::Owned(line)) => {
+                // Use the original envelope for routing and RPC identifiers.
+                sanitized = match serde_json::from_str(line) {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        self.secrets.log(
+                            "ignoring session update or permission with invalid redacted JSON",
+                        );
+                        if has_id {
+                            return self
+                                .write(response_frame(
+                                    &msg["id"],
+                                    json!({"outcome": {"outcome": "cancelled"}}),
+                                ))
+                                .await;
+                        }
+                        return Ok(());
+                    }
+                };
+                &sanitized["params"]
+            }
+            _ => &msg["params"],
+        };
+        match (method, has_id) {
+            (Some(_), true) => self.on_agent_request(&msg, params).await,
+            (Some(method), false) => {
                 if method == "session/update" {
-                    self.on_update(&msg["params"]);
+                    self.on_update(params);
                 } else if self.logged_methods.insert(method.to_string()) {
-                    acp_log(&format!(
+                    self.secrets.log(&format!(
                         "ignoring notification {method:?} (logged once per session)"
                     ));
                 }
                 Ok(())
             }
-            (false, true) => match msg["id"].as_u64() {
+            (None, true) => match msg["id"].as_u64() {
                 Some(id) => self.on_response(id, &msg).await,
                 None => {
-                    acp_log(&format!("response with a foreign id {}", msg["id"]));
+                    self.secrets
+                        .log(&format!("response with a foreign id {}", msg["id"]));
                     Ok(())
                 }
             },
-            (false, false) => {
-                acp_log(&format!("unrecognized frame: {}", trim_for_log(line, 200)));
+            (None, false) => {
+                self.secrets.log(&format!(
+                    "unrecognized frame: {}",
+                    trim_for_log(&redacted, 200)
+                ));
                 Ok(())
             }
         }
@@ -664,14 +787,15 @@ impl Session {
                 match now {
                     Some(prompt) => self.send_prompt(prompt).await,
                     None => {
-                        acp_log(&format!("queued a prompt ({} waiting)", self.queue.len()));
+                        self.secrets
+                            .log(&format!("queued a prompt ({} waiting)", self.queue.len()));
                         Ok(())
                     }
                 }
             }
             HarnessCommand::WithdrawQueuedMessage(id) => {
                 let ev = self.queue.withdraw(&id);
-                acp_log(&format!("withdraw {id}: {ev:?}"));
+                self.secrets.log(&format!("withdraw {id}: {ev:?}"));
                 self.emit(ev);
                 Ok(())
             }
@@ -686,7 +810,7 @@ impl Session {
                 };
                 match permission_outcome(&decision, &pending.options) {
                     Ok(outcome) => {
-                        acp_log(&format!("answer {request_id}: {outcome}"));
+                        self.secrets.log(&format!("answer {request_id}: {outcome}"));
                         let written = self.write(response_frame(&pending.rpc_id, outcome)).await;
                         self.emit(HarnessEvent::RuntimeRequestResolved { request_id });
                         written
@@ -700,10 +824,11 @@ impl Session {
             }
             HarnessCommand::Interrupt => {
                 if !self.in_turn {
-                    acp_log("interrupt with no turn running; nothing to cancel");
+                    self.secrets
+                        .log("interrupt with no turn running; nothing to cancel");
                     return Ok(());
                 }
-                acp_log("session/cancel");
+                self.secrets.log("session/cancel");
                 self.interrupted = true;
                 let session_id = self.session_id.clone().unwrap_or_default();
                 let result = self
@@ -732,7 +857,8 @@ impl Session {
                 Err("Workspace SessionStart context is only supported by Claude".into())
             }
             HarnessCommand::Shutdown | HarnessCommand::CloseTab => {
-                acp_log(&format!("shutdown requested (pid {})", self.pid));
+                self.secrets
+                    .log(&format!("shutdown requested (pid {})", self.pid));
                 self.stdin = None;
                 Ok(())
             }
@@ -761,12 +887,85 @@ impl Session {
         self.call(method, params, Call::Change(setting, value))
             .await
     }
+    async fn drive(
+        &mut self,
+        stdout: ChildStdout,
+        mut commands: mpsc::UnboundedReceiver<HarnessCommand>,
+        client_version: &str,
+    ) -> Option<Instant> {
+        let label = self.config.agent.label();
+        if let Err(e) = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": false, "writeTextFile": false},
+                        "terminal": false,
+                    },
+                    "clientInfo": {"name": "gitterm", "version": client_version},
+                }),
+                Call::Initialize,
+            )
+            .await
+        {
+            self.error(e);
+        }
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut kill_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if self.stdin.is_none() && kill_deadline.is_none() {
+                // Shutdown, a dropped handle or a failed start: the agent gets
+                // a grace period to exit on its closed stdin.
+                kill_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_GRACE);
+            }
+            let history_deadline = self.history_deadline;
+            tokio::select! {
+                line = lines.next_line() => {
+                    let line = match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.error(format!("read {label} stdout: {e}"));
+                            break;
+                        }
+                    };
+                    if let Err(e) = self.on_line(&line).await {
+                        self.error(e);
+                    }
+                }
+                cmd = commands.recv(), if kill_deadline.is_none() => {
+                    let Some(cmd) = cmd else {
+                        // Handle dropped without an explicit Shutdown.
+                        self.stdin = None;
+                        continue;
+                    };
+                    if let Err(e) = self.on_command(cmd).await {
+                        self.error(e);
+                    }
+                }
+                _ = tokio::time::sleep_until(history_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if history_deadline.is_some() => {
+                    if let Err(e) = self.finish_history().await {
+                        self.error(e);
+                    }
+                }
+                _ = tokio::time::sleep_until(kill_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if kill_deadline.is_some() => {
+                    break;
+                }
+            }
+        }
+        kill_deadline
+    }
 }
 
 pub(crate) async fn run_session(
     launch: Launch,
-    mut commands: mpsc::UnboundedReceiver<HarnessCommand>,
+    commands: mpsc::UnboundedReceiver<HarnessCommand>,
     events: EventSink,
+    shutdown: Option<oneshot::Receiver<()>>,
 ) {
     let Launch {
         client_version,
@@ -775,9 +974,11 @@ pub(crate) async fn run_session(
         snapshots,
     } = launch;
     let label = config.agent.label();
+    let secrets = McpSecrets::new(&config.mcp_servers);
     let fail = |msg: String| {
+        let msg = secrets.redact(&msg);
         acp_log(&msg);
-        events.emit(HarnessEvent::Error(msg));
+        events.emit(HarnessEvent::Error(msg.into_owned()));
         events.emit(HarnessEvent::ProcessExited { code: None });
     };
     if config.agent == AcpAgent::Gemini {
@@ -795,9 +996,12 @@ pub(crate) async fn run_session(
         .env("PATH", crate::harness::local_launch::child_path());
     // Secrets (MCP tokens) travel only through the
     // environment and stdin.
+    for key in &config.env_remove {
+        cmd.env_remove(key);
+    }
     cmd.envs(agent_env.iter().map(|(k, v)| (k, v)));
     cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
-    acp_log(&format!(
+    secrets.log(&format!(
         "spawn: {} {} (cwd {}, env {:?})",
         program.display(),
         args.join(" "),
@@ -828,20 +1032,22 @@ pub(crate) async fn run_session(
         match WireLog::open(dir, config.agent, pid) {
             Ok(w) => Some(w),
             Err(e) => {
-                acp_log(&e);
+                secrets.log(&e);
                 None
             }
         }
     });
     let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new()));
-    let stderr_reader = {
+    let mut stderr_reader = {
         let tail = stderr_tail.clone();
         let agent = config.agent.program();
+        let secrets = secrets.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
+                        let line = secrets.redact(&line);
                         acp_log(&format!(
                             "{agent} stderr[{pid}]: {}",
                             trim_for_log(&line, 400)
@@ -850,7 +1056,7 @@ pub(crate) async fn run_session(
                             if t.len() == STDERR_TAIL_LINES {
                                 t.pop_front();
                             }
-                            t.push_back(line);
+                            t.push_back(line.into_owned());
                         }
                     }
                     Ok(None) => break,
@@ -863,9 +1069,12 @@ pub(crate) async fn run_session(
         })
     };
 
+    let bound_worker_writes = shutdown.is_some();
     let mut session = Session {
         snapshots,
         config,
+        secrets,
+        bound_worker_writes,
         stdin: Some(stdin),
         wire,
         events,
@@ -890,86 +1099,46 @@ pub(crate) async fn run_session(
         next_request: 0,
         logged_methods: HashSet::new(),
     };
-    if let Err(e) = session
-        .call(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false,
-                },
-                "clientInfo": {"name": "gitterm", "version": client_version},
-            }),
-            Call::Initialize,
-        )
-        .await
-    {
-        session.error(e);
-    }
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut shutting_down = false;
-    let mut kill_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        if session.stdin.is_none() && kill_deadline.is_none() {
-            // Shutdown, a dropped handle or a failed start: the agent gets
-            // a grace period to exit on its closed stdin.
-            shutting_down = true;
-            kill_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_GRACE);
-        }
-        let history_deadline = session.history_deadline;
-        tokio::select! {
-            line = lines.next_line() => {
-                let line = match line {
-                    Ok(Some(line)) => line,
-                    Ok(None) => break,
-                    Err(e) => {
-                        session.error(format!("read {label} stdout: {e}"));
-                        break;
-                    }
-                };
-                if let Err(e) = session.on_line(&line).await {
-                    session.error(e);
-                }
-            }
-            cmd = commands.recv(), if !shutting_down => {
-                let Some(cmd) = cmd else {
-                    // Handle dropped without an explicit Shutdown.
-                    session.stdin = None;
-                    continue;
-                };
-                if let Err(e) = session.on_command(cmd).await {
-                    session.error(e);
-                }
-            }
-            _ = tokio::time::sleep_until(history_deadline.unwrap_or_else(tokio::time::Instant::now)),
-                if history_deadline.is_some() => {
-                if let Err(e) = session.finish_history().await {
-                    session.error(e);
-                }
-            }
-            _ = tokio::time::sleep_until(kill_deadline.unwrap_or_else(tokio::time::Instant::now)),
-                if kill_deadline.is_some() => {
-                acp_log(&format!("{label} {pid} did not exit after stdin closed; killing"));
-                if let Err(e) = child.start_kill() {
-                    acp_log(&format!("kill {label} {pid}: {e}"));
-                }
-                break;
-            }
-        }
-    }
-
-    let code = match child.wait().await {
-        Ok(status) => status.code(),
-        Err(e) => {
-            acp_log(&format!("wait for {label} {pid}: {e}"));
-            None
-        }
+    let normal = async {
+        let deadline = session.drive(stdout, commands, client_version).await;
+        let code = wait_for_child(&mut child, label, pid, deadline).await;
+        (code, deadline)
     };
-    if let Err(error) = stderr_reader.await {
-        acp_log(&format!("{label} stderr reader: {error}"));
+    let (code, deadline) = tokio::select! {
+        biased;
+        _ = async {
+            match shutdown {
+                Some(stop) => { let _ = stop.await; }
+                None => std::future::pending().await,
+            }
+        } => {
+            // The protocol future can be inside write_all. Dropping it releases
+            // the borrow so stdin closes immediately and the grace starts here.
+            session.stdin = None;
+            let deadline = Some(Instant::now() + SHUTDOWN_GRACE);
+            (wait_for_child(&mut child, label, pid, deadline).await, deadline)
+        }
+        result = normal => result,
+    };
+    let stderr_result = if bound_worker_writes {
+        // Another process may have inherited stderr from the now-reaped child.
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
+        match tokio::time::timeout_at(deadline, &mut stderr_reader).await {
+            Ok(result) => result,
+            Err(_) => {
+                stderr_reader.abort();
+                stderr_reader.await
+            }
+        }
+    } else {
+        stderr_reader.await
+    };
+    if let Err(error) = stderr_result {
+        if !error.is_cancelled() {
+            acp_log(&format!("{label} stderr reader: {error}"));
+        }
     }
+    let shutting_down = deadline.is_some();
     acp_log(&format!("{label} {pid} exited with {code:?}"));
     let failed_start = session.phase == Phase::Failed;
     if !shutting_down && !failed_start && code != Some(0) {
@@ -994,4 +1163,35 @@ pub(crate) async fn run_session(
     session.snapshots.end().await;
     session.resolve_permissions();
     session.emit(HarnessEvent::ProcessExited { code });
+}
+
+async fn wait_for_child(
+    child: &mut Child,
+    label: &str,
+    pid: u32,
+    deadline: Option<Instant>,
+) -> Option<i32> {
+    let status = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                acp_log(&format!(
+                    "{label} {pid} did not exit after stdin closed; killing"
+                ));
+                if let Err(e) = child.start_kill() {
+                    acp_log(&format!("kill {label} {pid}: {e}"));
+                }
+                child.wait().await
+            }
+        }
+    } else {
+        child.wait().await
+    };
+    match status {
+        Ok(status) => status.code(),
+        Err(e) => {
+            acp_log(&format!("wait for {label} {pid}: {e}"));
+            None
+        }
+    }
 }

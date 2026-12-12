@@ -719,9 +719,6 @@ impl TaskAuthority {
                 path.display()
             ));
         }
-        if let Some(index) = preset_index {
-            crate::workers::require_task_tools(&facts.presets[index].command)?;
-        }
         if !matches!(
             task.workspace.location,
             WorkspaceLocationIdentity::Local { .. }

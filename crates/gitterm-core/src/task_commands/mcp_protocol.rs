@@ -3,6 +3,7 @@
 //! query, and the zsh wrapper that hands both servers to a manual Codex
 //! launch. Neither server owns these, so neither depends on the other.
 
+pub const WORKER_NOTIFY_URL_ENV: &str = "GITTERM_V6_WORKER_NOTIFY_URL";
 pub const TASK_MCP_TOKEN_ENV: &str = "GITTERM_V6_TASK_MCP_TOKEN";
 pub const TASK_MCP_URL_ENV: &str = "GITTERM_V6_TASK_MCP_URL";
 pub const BROWSER_MCP_TOKEN_ENV: &str = "GITTERM_V6_BROWSER_MCP_TOKEN";

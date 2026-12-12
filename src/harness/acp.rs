@@ -202,6 +202,9 @@ mod tests {
             effort: None,
             mcp_servers: vec![server],
             env: vec![("TEST_SECRET".into(), "key-value".into())],
+            env_remove: Vec::new(),
+            add_dirs: Vec::new(),
+            dangerously_skip_permissions: false,
             wire_log_dir: None,
             guidelines: None,
         };
@@ -221,6 +224,9 @@ mod tests {
             effort: None,
             mcp_servers: Vec::new(),
             env: Vec::new(),
+            env_remove: Vec::new(),
+            add_dirs: Vec::new(),
+            dangerously_skip_permissions: false,
             wire_log_dir: None,
             guidelines: None,
         }

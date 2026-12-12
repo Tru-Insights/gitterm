@@ -75,6 +75,9 @@ pub struct AcpSessionConfig {
     /// Extra child environment. Values may be secrets: they never reach
     /// logs or `Debug`.
     pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub add_dirs: Vec<PathBuf>,
+    pub dangerously_skip_permissions: bool,
     /// When set, every stdin/stdout frame is appended to
     /// `<dir>/acp-<agent>-<pid>-{stdin,stdout}.jsonl`.
     pub wire_log_dir: Option<PathBuf>,
@@ -104,7 +107,17 @@ impl std::fmt::Debug for AcpSessionConfig {
 
 impl AcpSessionConfig {
     pub fn args(&self) -> Vec<String> {
-        vec!["acp".to_string()]
+        let mut args = vec!["acp".to_string()];
+        if self.agent == AcpAgent::Antigravity {
+            if self.dangerously_skip_permissions {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            for dir in &self.add_dirs {
+                args.push("--add-dir".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        args
     }
 }
 
@@ -210,6 +223,9 @@ pub fn session_config(
         effort: effort.clone(),
         mcp_servers,
         env: Vec::new(),
+        env_remove: Vec::new(),
+        add_dirs: Vec::new(),
+        dangerously_skip_permissions: false,
         wire_log_dir: std::env::var_os(ACP_WIRE_LOG_ENV).map(PathBuf::from),
         guidelines,
     })
@@ -229,5 +245,45 @@ pub fn new_chat_config(
         model,
         mode: Some(agent.default_mode().to_string()),
         effort: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_launch_args_preserve_interactive_defaults_and_scope_worker_flags_to_antigravity() {
+        for agent in [AcpAgent::Antigravity, AcpAgent::OpenCode] {
+            let backend = AgentBackendConfig::Acp {
+                agent,
+                model: String::new(),
+                mode: None,
+                effort: None,
+            };
+            let mut config =
+                session_config(&backend, "/fixture".into(), None, vec![], None).unwrap();
+            assert_eq!(config.args(), ["acp"]);
+            assert!(config.env_remove.is_empty() && config.add_dirs.is_empty());
+            assert!(!config.dangerously_skip_permissions);
+            config.env_remove.push("SECRET".into());
+            config.add_dirs = vec!["/extra one".into(), "/extra-two".into()];
+            config.dangerously_skip_permissions = true;
+            if agent == AcpAgent::Antigravity {
+                assert_eq!(
+                    config.args(),
+                    [
+                        "acp",
+                        "--dangerously-skip-permissions",
+                        "--add-dir",
+                        "/extra one",
+                        "--add-dir",
+                        "/extra-two"
+                    ]
+                );
+            } else {
+                assert_eq!(config.args(), ["acp"]);
+            }
+        }
     }
 }

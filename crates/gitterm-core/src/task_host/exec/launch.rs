@@ -34,6 +34,8 @@ pub struct LaunchContext<'a> {
     pub codex_runs: usize,
     /// Existing browser command adapter; core has no browser dependency.
     pub configure_browser: fn(&str, &str) -> String,
+    #[cfg(test)]
+    pub(crate) test_executable: Option<&'a Path>,
 }
 
 #[derive(Debug)]
@@ -208,7 +210,6 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     .agent_presets
                     .get(index)
                     .ok_or("The selected agent preset is unavailable")?;
-                crate::workers::require_task_tools(&preset.command)?;
                 (
                     Some(preset.command.clone()),
                     preset.name.clone(),
@@ -507,6 +508,18 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 *value = crate::task_mcp::caller_endpoint(value, Some(session));
             }
         }
+        if command
+            .as_deref()
+            .is_some_and(|command| provider_for_command(command) == WorkerProvider::Antigravity)
+        {
+            env.push((
+                crate::task_commands::mcp_protocol::WORKER_NOTIFY_URL_ENV.into(),
+                format!(
+                    "{}?task_id={}&session_id={}",
+                    context.notify_endpoint, task.task_id, session
+                ),
+            ));
+        }
         let command = command.map(|command| {
             if backend == Some(HarnessConversationBackend::Codex) {
                 crate::task_mcp::configure_codex_notify(
@@ -608,6 +621,17 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     &command,
                     saved.is_some_and(|workspace| workspace.claude_in_chrome),
                 ))
+            })
+            .transpose()?;
+        let command = command
+            .map(|command| {
+                #[cfg(test)]
+                if let Some(exe) = context.test_executable {
+                    return crate::task_host::command::worker_startup_command_at(&command, || {
+                        Ok(exe.to_path_buf())
+                    });
+                }
+                crate::task_host::command::worker_startup_command(&command)
             })
             .transpose()?;
         let refs: Vec<_> = env

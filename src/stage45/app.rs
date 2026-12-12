@@ -438,7 +438,7 @@ fn launch_commands_brief_and_artifact_identity() {
     for command in ["codex", "claude", "pi", "agy", "unknown-agent"] {
         commands.push(json!({"preset":command,"mcp":task_mcp::configure_task_command(command,"http://127.0.0.1:1/mcp?caller=fixture-caller"),
             "prompt":command_with_initial_prompt(command,Path::new("/fixture/task-briefs/fixture-session.md")),
-            "require_task_tools_accepts":gitterm::workers::require_task_tools(command).is_ok()}));
+            "require_task_tools_accepts":require_iced_task_tools(command).is_ok()}));
     }
     golden(
         "tasks/commands.trace.json",
