@@ -360,6 +360,9 @@ fn work_branch_outcome_reviews_given_checkout_with_given_source(cx: &mut TestApp
                 "user.name=Fixture",
                 "-c",
                 "user.email=fixture@example.test",
+                // Detached maintenance from a fixture commit can outlive setup.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()
@@ -479,6 +482,9 @@ fn chat_edit_review(cx: &mut TestAppContext, committed: bool) {
                 "user.name=Fixture",
                 "-c",
                 "user.email=fixture@example.test",
+                // A linked-worktree commit can lock the common object directory.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()

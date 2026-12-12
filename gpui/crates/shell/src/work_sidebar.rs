@@ -510,6 +510,11 @@ impl WorkSidebar {
         self.loaded_at.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn initial_load_complete(&self) -> bool {
+        self.has_loaded() && !self.loading
+    }
+
     /// Iced's chat index as last read for this workspace (empty until loaded).
     pub fn indexed_chats(&self) -> &[gitterm_core::chats::ChatIndexEntry] {
         self.previous_data
