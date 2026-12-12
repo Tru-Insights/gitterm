@@ -1249,11 +1249,75 @@ fn split_executable(command: &str) -> (&str, &str, &str) {
 /// endpoint from the terminal environment through its `gitterm-mcp`
 /// extension (see `pi-extensions/`). Other commands pass through unchanged.
 pub fn configure_task_command(command: &str, endpoint: &str) -> String {
+    if shell_words::split(command)
+        .ok()
+        .and_then(|words| words.into_iter().next())
+        .is_some_and(|exe| exe.rsplit('/').next() == Some("agy"))
+    {
+        return configure_antigravity_command(command);
+    }
     match split_executable(command).1 {
         "codex" => configure_codex_command(command, endpoint),
         "claude" => configure_claude_command(command, endpoint),
         _ => command.to_string(),
     }
+}
+
+/// Replace the generated shell brief substitution with a file argument. All
+/// credentials stay in the environment and ACP session/new, never argv.
+pub fn configure_antigravity_command(command: &str) -> String {
+    let Ok(words) = shell_words::split(command) else {
+        return command.to_string();
+    };
+    let Some(exe) = words
+        .first()
+        .filter(|exe| exe.rsplit('/').next() == Some("agy"))
+    else {
+        return command.to_string();
+    };
+    let mut model = None;
+    let mut effort = None;
+    let mut dirs = Vec::new();
+    let mut brief = None;
+    let mut rest = words[1..].iter();
+    while let Some(flag) = rest.next() {
+        let Some(value) = rest.next() else {
+            return command.to_string();
+        };
+        match flag.as_str() {
+            "--model" => model = Some(value),
+            "--effort" => effort = Some(value),
+            "--add-dir" => dirs.push(value),
+            "--prompt-interactive" => {
+                brief = value
+                    .strip_prefix("$(cat '")
+                    .and_then(|s| s.strip_suffix("')"));
+                if brief.is_none() || rest.next().is_some() {
+                    return command.to_string();
+                }
+            }
+            _ => return command.to_string(),
+        }
+    }
+    let mut args = vec![
+        "gitterm-v6-agent".to_string(),
+        "acp-worker".into(),
+        "--agy".into(),
+        exe.clone(),
+    ];
+    for (flag, value) in [("--model", model), ("--effort", effort)] {
+        if let Some(value) = value {
+            args.extend([flag.into(), value.clone()]);
+        }
+    }
+    for dir in dirs {
+        args.extend(["--add-dir".into(), dir.clone()]);
+    }
+    if let Some(brief) = brief {
+        args.extend(["--brief-file".into(), brief.into()]);
+    }
+    args.push("--auto-approve".into());
+    shell_words::join(args)
 }
 
 pub fn configure_codex_command(command: &str, endpoint: &str) -> String {
@@ -2781,6 +2845,52 @@ mod owner_descriptor_tests {
         assert_eq!(
             descriptor.acp_mcp_server(Some("pane")).url,
             "http://127.0.0.1:1234/mcp?caller=pane"
+        );
+    }
+}
+
+#[cfg(test)]
+mod antigravity_worker_tests {
+    use super::*;
+
+    #[test]
+    fn task_mcp_antigravity_rewrite_quotes_options_brief_and_is_idempotent_without_secrets() {
+        for (exe, expected) in [
+            ("agy", "agy"),
+            ("'/opt/Antigravity CLI/agy'", "/opt/Antigravity CLI/agy"),
+            ("\"/opt/Antigravity CLI/agy\"", "/opt/Antigravity CLI/agy"),
+        ] {
+            let command = format!("{exe} --model gemini-4-neon-high --effort high --add-dir '/extra one' --add-dir '/extra two' --prompt-interactive \"$(cat '/brief dir/worker.md')\"");
+            let configured =
+                configure_task_command(&command, "http://127.0.0.1:1/mcp?caller=endpoint-secret");
+            assert_eq!(
+                shell_words::split(&configured).unwrap(),
+                [
+                    "gitterm-v6-agent",
+                    "acp-worker",
+                    "--agy",
+                    expected,
+                    "--model",
+                    "gemini-4-neon-high",
+                    "--effort",
+                    "high",
+                    "--add-dir",
+                    "/extra one",
+                    "--add-dir",
+                    "/extra two",
+                    "--brief-file",
+                    "/brief dir/worker.md",
+                    "--auto-approve"
+                ]
+            );
+            assert_eq!(configure_task_command(&configured, "changed"), configured);
+            assert!(!configured.contains("endpoint-secret"));
+            assert!(!configured.contains("GITTERM_V6_") && !configured.contains("http://"));
+            assert!(!configured.contains("$(cat"));
+        }
+        assert_eq!(
+            configure_task_command("agy", "secret"),
+            "gitterm-v6-agent acp-worker --agy agy --auto-approve"
         );
     }
 }

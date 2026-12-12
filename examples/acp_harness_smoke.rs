@@ -287,6 +287,9 @@ async fn main() {
             browser.acp_mcp_server(Some(CALLER)),
         ],
         env: Vec::new(),
+        env_remove: Vec::new(),
+        add_dirs: Vec::new(),
+        dangerously_skip_permissions: false,
         wire_log_dir: Some(workdir.with_extension("wire")),
         guidelines: (agent == AcpAgent::Antigravity).then(|| gitterm::guidelines::Guidelines {
             path: workdir.join("synthetic-instructions.md"),

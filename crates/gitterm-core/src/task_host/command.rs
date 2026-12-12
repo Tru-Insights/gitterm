@@ -85,6 +85,25 @@ pub fn terminal_command(
             .map(|endpoint| crate::task_mcp::configure_task_command(&command, endpoint))
             .unwrap_or(command)
     });
+    if runtime_startup_command.as_deref().is_some_and(|command| {
+        shell_words::split(command).ok().is_some_and(|words| {
+            words.first().is_some_and(|exe| exe == "gitterm-v6-agent")
+                && words.get(1).is_some_and(|arg| arg == "acp-worker")
+        })
+    }) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe
+                .parent()
+                .filter(|dir| dir.join("gitterm-v6-agent").is_file())
+            {
+                let path = env.get("PATH").cloned().unwrap_or_default();
+                let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+                if let Ok(path) = std::env::join_paths(paths) {
+                    env.insert("PATH".into(), path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
     let runtime_startup_command = runtime_startup_command.map(|command| {
         env.get(crate::worker_process::PID_FILE_ENV)
             .map(|path| {

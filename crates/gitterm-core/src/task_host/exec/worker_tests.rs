@@ -1181,3 +1181,46 @@ async fn queue_promotion_preserves_the_recorded_preset_index_with_duplicate_name
     );
     assert!(executor.host.launch_queue().is_empty());
 }
+
+#[tokio::test]
+async fn acp_worker_launch_binds_notify_to_task_session_and_rewrites_brief() {
+    let (root, mut executor, mut settings) = fixture();
+    settings.agent_presets[0].command = "agy --model gemini-4-neon-high".into();
+    worker(&mut executor, "first", None);
+    let env = [
+        ("HOME".into(), root.path().to_string_lossy().into_owned()),
+        (
+            crate::task_mcp::TASK_MCP_URL_ENV.into(),
+            "http://127.0.0.1:1234/mcp".into(),
+        ),
+        (
+            crate::task_mcp::TASK_MCP_TOKEN_ENV.into(),
+            "fixture-secret".into(),
+        ),
+    ];
+    let mut context = context(root.path(), &settings, &env);
+    context.notify_endpoint = "http://127.0.0.1:1234/notify";
+    let Started::Session(value) = executor
+        .launch_worker(&request("first"), &context)
+        .await
+        .unwrap()
+    else {
+        panic!("expected launch")
+    };
+    let session = value["session_id"].as_str().unwrap();
+    let state = executor.terminals.0.lock().unwrap();
+    let terminal = &state.commands[0].0;
+    assert_eq!(
+        terminal.env[crate::task_commands::mcp_protocol::WORKER_NOTIFY_URL_ENV],
+        format!("http://127.0.0.1:1234/notify?task_id=first&session_id={session}")
+    );
+    assert_eq!(
+        terminal.env[crate::task_mcp::TASK_MCP_URL_ENV],
+        format!("http://127.0.0.1:1234/mcp?caller={session}")
+    );
+    let command = &terminal.env["GITTERM_STARTUP_CMD"];
+    assert!(command.starts_with("gitterm-v6-agent acp-worker --agy agy"));
+    assert!(command.contains("--brief-file"));
+    assert!(command.contains("--auto-approve"));
+    assert!(!command.contains("fixture-secret") && !command.contains("http://"));
+}

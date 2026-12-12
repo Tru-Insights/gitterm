@@ -21,10 +21,10 @@
       "require_task_tools_accepts": true
     },
     {
-      "mcp": "agy",
+      "mcp": "gitterm-v6-agent acp-worker --agy agy --auto-approve",
       "preset": "agy",
       "prompt": "agy --prompt-interactive \"$(cat '/fixture/task-briefs/fixture-session.md')\"",
-      "require_task_tools_accepts": false
+      "require_task_tools_accepts": true
     },
     {
       "mcp": "unknown-agent",

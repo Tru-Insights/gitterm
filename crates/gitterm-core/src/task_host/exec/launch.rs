@@ -507,6 +507,18 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 *value = crate::task_mcp::caller_endpoint(value, Some(session));
             }
         }
+        if command
+            .as_deref()
+            .is_some_and(|command| provider_for_command(command) == WorkerProvider::Antigravity)
+        {
+            env.push((
+                crate::task_commands::mcp_protocol::WORKER_NOTIFY_URL_ENV.into(),
+                format!(
+                    "{}?task_id={}&session_id={}",
+                    context.notify_endpoint, task.task_id, session
+                ),
+            ));
+        }
         let command = command.map(|command| {
             if backend == Some(HarnessConversationBackend::Codex) {
                 crate::task_mcp::configure_codex_notify(

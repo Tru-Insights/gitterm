@@ -795,6 +795,9 @@ pub(crate) async fn run_session(
         .env("PATH", crate::harness::local_launch::child_path());
     // Secrets (MCP tokens) travel only through the
     // environment and stdin.
+    for key in &config.env_remove {
+        cmd.env_remove(key);
+    }
     cmd.envs(agent_env.iter().map(|(k, v)| (k, v)));
     cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
     acp_log(&format!(

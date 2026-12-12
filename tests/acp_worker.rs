@@ -1,0 +1,405 @@
+#![cfg(unix)]
+use gitterm_core::task_commands::mcp_protocol::*;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    sync::mpsc,
+};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    agy: PathBuf,
+    trace: PathBuf,
+    brief: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let agy = root.path().join("fake agy");
+        std::fs::write(&agy, include_str!("fixtures/acp-worker/agy.py")).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trace = root.path().join("trace.jsonl");
+        let brief = root.path().join("brief.md");
+        std::fs::write(&brief, "synthetic initial brief").unwrap();
+        Self {
+            root,
+            agy,
+            trace,
+            brief,
+        }
+    }
+    fn command(&self, endpoint: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"));
+        cmd.arg("acp-worker")
+            .arg("--agy")
+            .arg(&self.agy)
+            .arg("--model")
+            .arg("gemini-4-neon-high")
+            .arg("--effort")
+            .arg("high")
+            .arg("--add-dir")
+            .arg(self.root.path().join("extra one"))
+            .arg("--add-dir")
+            .arg(self.root.path().join("extra two"))
+            .arg("--brief-file")
+            .arg(&self.brief)
+            .env(
+                TASK_MCP_URL_ENV,
+                format!("{endpoint}/mcp?caller=fixture-session"),
+            )
+            .env(TASK_MCP_TOKEN_ENV, "fixture-task-secret")
+            .env(
+                BROWSER_MCP_URL_ENV,
+                format!("{endpoint}/browser?caller=fixture-session"),
+            )
+            .env(BROWSER_MCP_TOKEN_ENV, "fixture-browser-secret")
+            .env(
+                WORKER_NOTIFY_URL_ENV,
+                format!("{endpoint}/notify?task_id=fixture-task&session_id=fixture-session"),
+            )
+            .env("GITTERM_V6_CONFIG_DIR", self.root.path())
+            .env("ACP_WORKER_TRACE", &self.trace)
+            .env_remove("ACP_WORKER_FAIL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+    fn frames(&self) -> Vec<Value> {
+        frames(&self.trace)
+    }
+}
+fn frames(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+async fn mock_http() -> (
+    String,
+    mpsc::UnboundedReceiver<(String, Value)>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = String::from_utf8(request).unwrap();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::to_string)
+                })
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tx.send((headers, serde_json::from_slice(&body).unwrap()))
+                .unwrap();
+        }
+    });
+    (endpoint, rx, server)
+}
+async fn notification(rx: &mut mpsc::UnboundedReceiver<(String, Value)>) {
+    let (headers, body) = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        headers
+            .starts_with("POST /notify?task_id=fixture-task&session_id=fixture-session HTTP/1.1"),
+        "{headers}"
+    );
+    assert!(headers
+        .to_lowercase()
+        .contains("authorization: bearer fixture-task-secret\r\n"));
+    assert_eq!(body, json!({"type":"agent-turn-complete"}));
+}
+async fn output(child: Child) -> std::process::Output {
+    tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("worker did not exit")
+        .unwrap()
+}
+fn assert_reaped(pid: &Value) {
+    assert_eq!(
+        unsafe { libc::kill(pid.as_i64().unwrap() as i32, 0) },
+        -1,
+        "fake agy is still alive"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[tokio::test]
+async fn acp_worker_brief_followup_permissions_notify_and_sigterm_reaps_child() {
+    let fixture = Fixture::new();
+    let (endpoint, mut notifications, server) = mock_http().await;
+    let mut child = fixture
+        .command(&endpoint)
+        .arg("--auto-approve")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    notification(&mut notifications).await;
+    stdin.write_all(b"synthetic follow-up\n").await.unwrap();
+    notification(&mut notifications).await;
+    let pid = child.id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    let result = output(child).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    for text in [
+        "Antigravity ready",
+        "synthetic thinking",
+        "synthetic answer",
+        "Synthetic tool",
+        "turn complete",
+        "> ",
+    ] {
+        assert!(stdout.contains(text), "{stdout}");
+    }
+    assert!(!stdout.contains("fixture-task-secret") && !stdout.contains("fixture-browser-secret"));
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(!stderr.contains("fixture-task-secret") && !stderr.contains("fixture-browser-secret"));
+    let frames = fixture.frames();
+    assert_eq!(
+        frames[0]["args"],
+        json!([
+            "acp",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            fixture.root.path().join("extra one"),
+            "--add-dir",
+            fixture.root.path().join("extra two")
+        ])
+    );
+    assert!(frames[0]["env"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(Value::is_null));
+    let new = frames
+        .iter()
+        .find(|f| f["method"] == "session/new")
+        .unwrap();
+    let servers = new["params"]["mcpServers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    for (server, name, suffix, secret) in [
+        (
+            &servers[0],
+            "gitterm-tasks",
+            "/mcp?caller=fixture-session",
+            "fixture-task-secret",
+        ),
+        (
+            &servers[1],
+            "gitterm-browser",
+            "/browser?caller=fixture-session",
+            "fixture-browser-secret",
+        ),
+    ] {
+        assert_eq!(server["name"], name); // Existing Antigravity ACP wire-name normalization.
+        assert_eq!(server["url"], format!("{endpoint}{suffix}"));
+        assert_eq!(
+            server["headers"],
+            json!([{"name":"Authorization", "value":format!("Bearer {secret}")}])
+        );
+    }
+    let model = frames
+        .iter()
+        .find(|f| f["method"] == "session/set_model")
+        .unwrap();
+    assert_eq!(model["params"]["modelId"], "gemini-4-neon-high");
+    let effort = frames
+        .iter()
+        .find(|f| f["method"] == "session/set_config_option")
+        .unwrap();
+    assert_eq!(effort["params"]["configId"], "thought_level");
+    assert_eq!(effort["params"]["value"], "high");
+    let prompts: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "session/prompt")
+        .map(|f| f["params"]["prompt"][0]["text"].clone())
+        .collect();
+    assert_eq!(
+        prompts,
+        json!(["synthetic initial brief", "synthetic follow-up"])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    let decisions: Vec<_> = frames
+        .iter()
+        .filter(|f| {
+            f["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("permission-"))
+        })
+        .collect();
+    assert_eq!(decisions.len(), 2);
+    for decision in decisions {
+        assert_eq!(
+            decision["result"]["outcome"],
+            json!({"outcome":"selected", "optionId":"allow"})
+        );
+    }
+    assert_eq!(frames.last().unwrap()["eof"], true);
+    assert_reaped(&frames[0]["pid"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_worker_denies_without_auto_approve_and_finishes_brief_before_eof_shutdown() {
+    let fixture = Fixture::new();
+    let (endpoint, mut notifications, server) = mock_http().await;
+    let mut child = fixture.command(&endpoint).spawn().unwrap();
+    drop(child.stdin.take());
+    let result = output(child).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    notification(&mut notifications).await;
+    let frames = fixture.frames();
+    assert!(!frames[0]["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--dangerously-skip-permissions")));
+    let decision = frames.iter().find(|f| f["id"] == "permission-1").unwrap();
+    assert_eq!(
+        decision["result"]["outcome"],
+        json!({"outcome":"selected", "optionId":"deny"})
+    );
+    assert_eq!(frames.last().unwrap()["eof"], true);
+    assert_reaped(&frames[0]["pid"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn acp_worker_fails_closed_before_spawning_on_invalid_credentials_urls_or_brief() {
+    for (key, value) in [
+        (TASK_MCP_TOKEN_ENV, None),
+        (TASK_MCP_TOKEN_ENV, Some("")),
+        (TASK_MCP_URL_ENV, None),
+        (TASK_MCP_URL_ENV, Some(" ")),
+        (TASK_MCP_URL_ENV, Some("http://example.com/mcp")),
+        (TASK_MCP_URL_ENV, Some("https://127.0.0.1/mcp")),
+        (BROWSER_MCP_TOKEN_ENV, None),
+        (BROWSER_MCP_URL_ENV, None),
+        (BROWSER_MCP_TOKEN_ENV, Some("")),
+        (BROWSER_MCP_URL_ENV, Some("http://example.com/browser")),
+        (WORKER_NOTIFY_URL_ENV, Some("http://example.com/notify")),
+    ] {
+        let fixture = Fixture::new();
+        let mut cmd = fixture.command("http://127.0.0.1:1");
+        match value {
+            Some(value) => {
+                cmd.env(key, value);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+        let result = output(cmd.spawn().unwrap()).await;
+        assert!(!result.status.success(), "accepted {key} {value:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(key));
+        assert!(
+            !fixture.trace.exists(),
+            "spawned fake agy for invalid {key}"
+        );
+    }
+    for contents in [None, Some("")] {
+        let fixture = Fixture::new();
+        match contents {
+            None => std::fs::remove_file(&fixture.brief).unwrap(),
+            Some(text) => std::fs::write(&fixture.brief, text).unwrap(),
+        }
+        let result = output(fixture.command("http://127.0.0.1:1").spawn().unwrap()).await;
+        assert!(!result.status.success());
+        assert!(!fixture.trace.exists());
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_startup_failure_is_nonzero_and_reaps_child() {
+    for failure in ["handshake", "exit"] {
+        let fixture = Fixture::new();
+        let mut cmd = fixture.command("http://127.0.0.1:1");
+        cmd.env("ACP_WORKER_FAIL", failure)
+            .env_remove(WORKER_NOTIFY_URL_ENV);
+        let result = output(cmd.spawn().unwrap()).await;
+        assert!(!result.status.success());
+        assert_reaped(&fixture.frames()[0]["pid"]);
+    }
+}
+
+#[tokio::test]
+async fn acp_worker_browser_and_notify_are_optional_and_bare_agy_resolves_on_path() {
+    let fixture = Fixture::new();
+    let mut cmd = fixture.command("http://localhost:1");
+    cmd.arg("--agy")
+        .arg("fake agy")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fixture.root.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env_remove(BROWSER_MCP_URL_ENV)
+        .env_remove(BROWSER_MCP_TOKEN_ENV)
+        .env_remove(WORKER_NOTIFY_URL_ENV);
+    let mut child = cmd.spawn().unwrap();
+    drop(child.stdin.take());
+    let result = output(child).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let frames = fixture.frames();
+    let new = frames
+        .iter()
+        .find(|f| f["method"] == "session/new")
+        .unwrap();
+    let servers = new["params"]["mcpServers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "gitterm-tasks");
+    assert_reaped(&frames[0]["pid"]);
+}

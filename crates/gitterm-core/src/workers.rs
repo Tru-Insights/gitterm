@@ -62,13 +62,8 @@ pub fn provider_for_command(command: &str) -> WorkerProvider {
     }
 }
 
-/// agy 1.5.11 accepts session settings, but MCP servers live in a separate,
-/// persistent config. Refuse task launches until it supports per-process MCP
-/// without putting GitTerm's bearer token on argv or in saved settings.
-pub fn require_task_tools(command: &str) -> Result<(), String> {
-    if provider_for_command(command) == WorkerProvider::Antigravity {
-        return Err("Antigravity workers can't reach GitTerm's task tools yet".to_string());
-    }
+/// Task MCP is process-scoped for supported harnesses, including agy ACP workers.
+pub fn require_task_tools(_command: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -721,24 +716,22 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_workers_refuse_to_launch_without_process_scoped_task_tools() {
-        for command in ["agy", "/opt/bin/agy --model gemini-4-argon-high"] {
+    fn antigravity_workers_accept_process_scoped_task_tools() {
+        for command in ["agy", "/opt/bin/agy"] {
             let choices = [PresetRef {
                 name: "Antigravity",
                 command,
             }];
-            assert_eq!(
-                resolve_worker(
-                    &choices,
-                    Some("Antigravity"),
-                    None,
-                    None,
-                    &ModelPolicy::default()
-                )
-                .unwrap_err(),
-                "Antigravity workers can't reach GitTerm's task tools yet"
-            );
-            assert!(require_task_tools(command).is_err());
+            let choice = resolve_worker(
+                &choices,
+                Some("Antigravity"),
+                None,
+                Some("gemini-4-neon-high"),
+                &ModelPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(choice.model.as_deref(), Some("gemini-4-neon-high"));
+            assert!(require_task_tools(command).is_ok());
         }
         assert!(require_task_tools("claude").is_ok());
         assert!(require_task_tools("codex").is_ok());
