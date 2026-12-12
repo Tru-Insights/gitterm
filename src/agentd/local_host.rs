@@ -23,6 +23,19 @@ struct Record {
     chat_id: String,
     start: RemoteClaudeChatStart,
     confirmed: bool,
+    #[serde(default = "Record::legacy_allowed_tools_set")]
+    allowed_tools_set: bool,
+}
+
+impl Record {
+    fn legacy_allowed_tools_set() -> bool {
+        // Older rows do not record whether they came from a saved tab.
+        true
+    }
+
+    fn is_persistable(&self) -> bool {
+        self.start.persist && self.confirmed && self.start.resume.is_some()
+    }
 }
 #[derive(Default)]
 struct LinkState {
@@ -606,28 +619,115 @@ impl LocalHost {
         &self,
         start: RemoteClaudeChatStart,
         after: Option<u64>,
+        local: bool,
+    ) -> Result<ChatAttachment, Status> {
+        self.start_recorded(start, after, false, local)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn start_saved(
+        &self,
+        start: RemoteClaudeChatStart,
+        after: Option<u64>,
+    ) -> Result<ChatAttachment, Status> {
+        validate_start(&start, true)?;
+        self.start_recorded(start, after, true, false)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn start_anonymous(
+        &self,
+        config: ClaudeSessionConfig,
+        after: Option<u64>,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
-        self.restore_by_resume(start.resume.as_deref())?;
+        // An identified start may have recorded the session while the caller
+        // was reading workspaces.json. Serialize the fallback with that start.
+        let records = self.records.lock().expect("registry poisoned");
+        if let Some(id) = resumable_chat_id(&records, config.resume.as_deref()) {
+            drop(records);
+            self.restore_missing(&id)?;
+            chats
+                .attach(&id, after)
+                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))
+        } else {
+            Ok(chats.start_or_attach(config, after))
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_recorded(
+        &self,
+        start: RemoteClaudeChatStart,
+        after: Option<u64>,
+        from_workspace: bool,
+        local: bool,
+    ) -> Result<ChatAttachment, Status> {
+        let chats = self
+            .chats
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("agent shutting down"))?;
+        if let Some(resume) = start.resume.as_deref() {
+            self.restore_by_resume(resume)?;
+        }
         // A fast resumed process may report Ready on another runtime thread.
         // Reserve its record before the event watcher can observe that report.
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if from_workspace
+            && self
+                .closed
+                .lock()
+                .expect("requested closes poisoned")
+                .contains_key(&start.session_uid)
+        {
+            return Err(Status::not_found("saved Claude chat was closed"));
+        }
         let attachment = chats
             .start_local(self.config(&start)?, metadata(&start), after, allowed)
             .map_err(Status::already_exists)?;
         let chat_id = attachment.opened.chat_id.clone();
-        records.entry(chat_id.clone()).or_insert(Record {
-            chat_id: chat_id.clone(),
-            start,
-            confirmed: false,
-        });
+        use std::collections::hash_map::Entry;
+        let save = match records.entry(chat_id.clone()) {
+            Entry::Vacant(entry) => {
+                // An adopted process may have reported Ready before it had a record.
+                let confirmed = attachment.chat.has_reported_ready();
+                entry
+                    .insert(Record {
+                        chat_id: chat_id.clone(),
+                        start,
+                        confirmed,
+                        allowed_tools_set: !from_workspace,
+                    })
+                    .is_persistable()
+            }
+            Entry::Occupied(mut entry) => {
+                let record = entry.get_mut();
+                if local && !from_workspace && !record.allowed_tools_set {
+                    // Claude reads --allowedTools at launch. Save the owner's list for restore.
+                    record.start.allowed_tools = start.allowed_tools;
+                    record.allowed_tools_set = true;
+                    record.is_persistable()
+                } else {
+                    false
+                }
+            }
+        };
+        let write_error = if save {
+            self.write_records(&records).err()
+        } else {
+            None
+        };
         drop(records);
         drop(link);
+        if let Some(error) = write_error {
+            eprintln!("[agent] {error}");
+            attachment.chat.ingest(&HarnessEvent::Error(error));
+        }
         self.registered(&chat_id);
         Ok(attachment)
     }
@@ -642,56 +742,50 @@ impl LocalHost {
         if chats.get(chat_id).is_some() {
             return Ok(());
         }
-        let record = self
-            .records
-            .lock()
-            .expect("registry poisoned")
+        let link = self.link.lock().expect("task link poisoned");
+        if chats.get(chat_id).is_some() {
+            return Ok(());
+        }
+        let records = self.records.lock().expect("registry poisoned");
+        let record = records
             .get(chat_id)
-            .cloned();
+            .filter(|record| record.is_persistable());
         if let Some(record) = record {
-            if record.start.persist && record.start.resume.is_some() {
-                let link = self.link.lock().expect("task link poisoned");
-                let allowed = self.owns_tasks()
-                    || !record.start.gitterm_tools
-                    || link.sender.is_none()
-                    || self
-                        .app
-                        .state
-                        .lock()
-                        .expect("app link poisoned")
-                        .accepted
-                        .contains(&record.start.session_uid);
-                chats
-                    .restore_lazy(
-                        record.chat_id,
-                        self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
-                        metadata(&record.start),
-                        allowed,
-                    )
-                    .map_err(Status::internal)?;
-                drop(link);
-                self.registered(chat_id);
-            }
+            let allowed = self.owns_tasks()
+                || !record.start.gitterm_tools
+                || link.sender.is_none()
+                || self
+                    .app
+                    .state
+                    .lock()
+                    .expect("app link poisoned")
+                    .accepted
+                    .contains(&record.start.session_uid);
+            chats
+                .restore_lazy(
+                    record.chat_id.clone(),
+                    self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
+                    metadata(&record.start),
+                    allowed,
+                )
+                .map_err(Status::internal)?;
+            drop(records);
+            drop(link);
+            self.registered(chat_id);
         }
         Ok(())
     }
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
-    pub fn restore_by_resume(&self, resume: Option<&str>) -> Result<(), Status> {
-        let Some(resume) = resume else {
-            return Ok(());
-        };
-        let id = self
-            .records
-            .lock()
-            .expect("registry poisoned")
-            .values()
-            .find(|r| r.start.resume.as_deref() == Some(resume))
-            .map(|r| r.chat_id.clone());
-        if let Some(id) = id {
-            self.restore_missing(&id)?;
+    pub fn restore_by_resume(&self, resume: &str) -> Result<Option<String>, Status> {
+        let id = resumable_chat_id(
+            &self.records.lock().expect("registry poisoned"),
+            Some(resume),
+        );
+        if let Some(id) = &id {
+            self.restore_missing(id)?;
         }
-        Ok(())
+        Ok(id)
     }
 
     // Preserve the gRPC status code for the RPC boundary.
@@ -1060,15 +1154,21 @@ impl LocalHost {
         self.write_records(&records)
     }
     fn write_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
-        let rows: Vec<_> = records
-            .values()
-            .filter(|r| r.start.persist && r.confirmed && r.start.resume.is_some())
-            .collect();
+        let rows: Vec<_> = records.values().filter(|r| r.is_persistable()).collect();
         let bytes =
             serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
         atomic_write(&self.path, &bytes)
     }
 }
+
+fn resumable_chat_id(records: &HashMap<String, Record>, resume: Option<&str>) -> Option<String> {
+    let resume = resume?;
+    records
+        .values()
+        .find(|record| record.start.persist && record.start.resume.as_deref() == Some(resume))
+        .map(|record| record.chat_id.clone())
+}
+
 fn metadata(start: &RemoteClaudeChatStart) -> ChatMetadata {
     ChatMetadata {
         workspace: start.workspace.clone(),
@@ -1084,16 +1184,19 @@ impl ChatEventWatcher for LocalHost {
         };
         let mut changed = false;
         match event {
-            HarnessEvent::Ready {
-                session_id: Some(id),
-                ..
-            }
-            | HarnessEvent::TurnStarted {
-                session_id: Some(id),
-                ..
-            } => {
-                record.start.resume = Some(id.clone());
+            HarnessEvent::Ready { session_id, .. } => {
+                if let Some(id) = session_id {
+                    changed = record.start.resume.as_ref() != Some(id);
+                    record.start.resume = Some(id.clone());
+                }
+                changed |= !record.confirmed;
                 record.confirmed = true;
+            }
+            HarnessEvent::TurnStarted {
+                session_id: Some(id),
+                ..
+            } if record.start.resume.as_ref() != Some(id) => {
+                record.start.resume = Some(id.clone());
                 changed = true;
             }
             HarnessEvent::ModelChanged(model) => {
@@ -1112,10 +1215,11 @@ impl ChatEventWatcher for LocalHost {
         }
         let uid = record.start.session_uid.clone();
         let tools = record.start.gitterm_tools;
-        if matches!(event, HarnessEvent::ProcessExited { .. }) && !record.start.persist {
+        let persistable = record.is_persistable();
+        if matches!(event, HarnessEvent::ProcessExited { .. }) && !persistable {
             rows.remove(chat_id);
         }
-        let write_error = if changed {
+        let write_error = if changed && persistable {
             self.write_records(&rows).err()
         } else {
             None
@@ -1781,8 +1885,8 @@ mod tests {
         let a = start(root.path());
         let mut b = a.clone();
         b.session_uid = uuid::Uuid::new_v4().to_string();
-        let _a = host.start(a.clone(), None).unwrap();
-        let _b = host.start(b.clone(), None).unwrap();
+        let _a = host.start(a.clone(), None, true).unwrap();
+        let _b = host.start(b.clone(), None, true).unwrap();
         let profile = desktop.path().join("browser-profile");
         let cdp = fake_cdp(&profile).await;
         let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}});
@@ -1902,7 +2006,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         let sink = AgentDeliverySink(Arc::downgrade(&host));
         let request = DeliveryRequest {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2069,7 +2173,7 @@ mod tests {
             host.register(hello(), tx).err().unwrap().message(),
             "another GitTerm app is linked"
         );
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         host.ack("10000000-0000-4000-8000-000000000001").unwrap();
         event(
             &state,
@@ -2123,6 +2227,7 @@ mod tests {
                 chat_id: "fixture-chat".into(),
                 start,
                 confirmed: true,
+                allowed_tools_set: true,
             }])
             .unwrap(),
         )
@@ -2159,7 +2264,7 @@ mod tests {
             let chats = registry(&state);
             let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
             chats.add_watcher(host.clone());
-            let attached = host.start(start(root.path()), None).unwrap();
+            let attached = host.start(start(root.path()), None, true).unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let guard = host.register(hello(), tx).unwrap();
             attached.chat.send(HarnessCommand::Shutdown).unwrap();
@@ -2204,7 +2309,7 @@ mod tests {
         for uid in ["expired", "old-0000", "old-0001"] {
             assert!(!closed.contains_key(uid));
         }
-        let attached = host.start(start(root.path()), None).unwrap();
+        let attached = host.start(start(root.path()), None, true).unwrap();
         let registry_path = root.path().join("chats.json");
         std::fs::remove_file(&registry_path).unwrap();
         std::fs::create_dir(&registry_path).unwrap();
@@ -2232,7 +2337,7 @@ mod tests {
         let chats = registry(&state);
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
-        let attached = host.start(start(root.path()), None).unwrap();
+        let attached = host.start(start(root.path()), None, true).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(hello(), tx).unwrap();
         host.snapshot();
@@ -2253,6 +2358,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_registry_record_keeps_its_tool_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let record: Record = serde_json::from_value(json!({
+            "chat_id": "legacy-chat",
+            "start": start(root.path()),
+            "confirmed": true
+        }))
+        .unwrap();
+        assert!(record.allowed_tools_set);
+    }
+
     #[tokio::test]
     async fn registry_reloads_lazily_preserves_tools_is_not_reaped_and_close_removes() {
         let root = tempfile::tempdir().unwrap();
@@ -2260,11 +2377,21 @@ mod tests {
         let chats = registry(&state);
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         let id = attachment.opened.chat_id.clone();
         assert_eq!(
             std::fs::read_to_string(root.path().join("chats.json")).unwrap(),
             "[]"
+        );
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: None,
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
         );
         event(
             &state,
@@ -2336,7 +2463,7 @@ mod tests {
         let _guard = host.register(hello(), tx).unwrap();
         host.snapshot();
         host.ready().unwrap();
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         host.ack("10000000-0000-4000-8000-000000000001").unwrap();
         attachment
             .chat
@@ -2389,7 +2516,7 @@ mod tests {
         chats.add_watcher(host.clone());
         let mut options = start(root.path());
         options.persist = false;
-        let first = host.start(options.clone(), None).unwrap();
+        let first = host.start(options.clone(), None, true).unwrap();
         event(&state, HarnessEvent::ProcessExited { code: Some(0) });
         settle().await;
         assert!(!host
@@ -2397,7 +2524,7 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&first.opened.chat_id));
-        let second = host.start(options, None).unwrap();
+        let second = host.start(options, None, true).unwrap();
         assert_ne!(first.opened.chat_id, second.opened.chat_id);
         assert_eq!(host.records.lock().unwrap().len(), 1);
     }
@@ -2521,7 +2648,7 @@ mod tests {
             Some(task_host_event::Message::ReplayDone(_))
         ));
         host.ready().unwrap();
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         assert!(
             state.lock().unwrap().configs.is_empty(),
             "Claude waits for caller acknowledgement"
@@ -2560,7 +2687,7 @@ mod tests {
         let chats = registry(&state);
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
-        let _chat = host.start(start(root.path()), None).unwrap();
+        let _chat = host.start(start(root.path()), None, true).unwrap();
         event(
             &state,
             HarnessEvent::Ready {
@@ -2628,7 +2755,7 @@ mod tests {
         chats.add_watcher(host.clone());
         let mut options = start(root.path());
         options.gitterm_tools = false;
-        let first = host.start(options, None).unwrap();
+        let first = host.start(options, None, true).unwrap();
         let id = first.opened.chat_id.clone();
         event(
             &state,
@@ -2647,8 +2774,13 @@ mod tests {
         let _guard = host.register(hello(), tx).unwrap();
         host.snapshot();
         host.ready().unwrap();
-        host.restore_missing(&id).unwrap();
-        let _second = chats.attach(&id, None).unwrap();
+        assert!(chats.get(&id).is_none());
+        let mut opening = start(root.path());
+        opening.resume = Some("no-tools".into());
+        let second = host
+            .start_anonymous(opening.into_config(root.path().into()), None)
+            .unwrap();
+        assert_eq!(second.opened.chat_id, id);
         assert_eq!(state.lock().unwrap().configs.len(), 2);
         assert!(state.lock().unwrap().configs[1].mcp_servers.is_empty());
         assert!(
@@ -2666,7 +2798,7 @@ mod tests {
         let chats = registry(&state);
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
-        let attachment = host.start(start(root.path()), None).unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(hello(), tx).unwrap();
         host.snapshot();
@@ -2709,6 +2841,7 @@ mod tests {
                 chat_id: uuid::Uuid::new_v4().to_string(),
                 start: options,
                 confirmed: true,
+                allowed_tools_set: true,
             }])
             .unwrap(),
         )

@@ -142,7 +142,7 @@ async fn rehearse(root: &Path) {
     .unwrap()
     .unwrap();
     let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
-    let attachment = local.start(start, None).unwrap();
+    let attachment = local.start(start, None, true).unwrap();
     let chat = chats.get(&attachment.opened.chat_id).unwrap();
     chat.send(crate::harness::HarnessCommand::SendUserMessage(
         "delegate".into(),
