@@ -130,6 +130,8 @@ impl ChatPane {
             None,
         )
         .context("This recorded ACP backend is read-only")?;
+        let mut config = config;
+        add_workspace_dirs(&mut config, workspace.as_ref());
         let claim = match &self.live_claim {
             Some(claim) => claim.clone(),
             None => Arc::new(provider::ConversationClaim::claim(
@@ -160,6 +162,45 @@ impl ChatPane {
         self.attach_runtime(runtime, events, cx);
         Ok(())
     }
+}
+
+fn add_workspace_dirs(
+    config: &mut acp_launch::AcpSessionConfig,
+    workspace: Option<&gitterm_core::workspace_config::WorkspaceConfig>,
+) {
+    if config.agent == gitterm_core::chat::types::AcpAgent::Antigravity {
+        config.add_dirs = workspace_add_dirs(&config.cwd, workspace);
+    }
+}
+
+fn workspace_add_dirs(
+    cwd: &std::path::Path,
+    workspace: Option<&gitterm_core::workspace_config::WorkspaceConfig>,
+) -> Vec<PathBuf> {
+    use std::collections::HashSet;
+
+    let Some(workspace) = workspace.filter(|workspace| crate::work_background::local(workspace))
+    else {
+        return Vec::new();
+    };
+    let Ok(cwd) = cwd.canonicalize() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    std::iter::once(workspace.home_dir())
+        .chain(workspace.repos.iter().map(String::as_str))
+        .filter_map(|dir| {
+            let path = PathBuf::from(dir);
+            if !path.is_absolute() {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            if !path.is_dir() || path.starts_with(&cwd) || !seen.insert(path.clone()) {
+                return None;
+            }
+            Some(path)
+        })
+        .collect()
 }
 
 pub(super) fn start_live_acp(
