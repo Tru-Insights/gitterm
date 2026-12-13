@@ -715,7 +715,7 @@ impl LocalHost {
 
         if start.resume.is_some() {
             return Err(Status::failed_precondition(
-                "The saved Claude session must be adopted through an ownership fence",
+                gitterm_core::remote::phone::claude_chats::UNFENCED_RESUME,
             ));
         }
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
@@ -1183,11 +1183,11 @@ impl LocalHost {
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
         if uuid::Uuid::parse_str(&request.id).is_err()
-            || uuid::Uuid::parse_str(&request.session_uid).is_err()
+            || !valid_task_host_uid(&request.session_uid)
             || request.prompt.is_empty()
         {
             return Err(Status::invalid_argument(
-                "Deliver requires UUID id, UUID session_uid and prompt",
+                "Deliver requires a UUID id, a valid session_uid and a prompt",
             ));
         }
         let mut link = self.link.lock().expect("task link poisoned");
@@ -2908,7 +2908,11 @@ mod tests {
         let chats = registry(&state);
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
-        let _chat = host.start(start(root.path()), None, true).unwrap();
+        let mut start = start(root.path());
+        start.session_uid = "gpui-100-1".into();
+        start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+        let session_uid = start.session_uid.clone();
+        let _chat = host.open_durable(start, None, None, true).unwrap();
         event(
             &state,
             HarnessEvent::Ready {
@@ -2922,7 +2926,7 @@ mod tests {
         settle().await;
         let request = TaskHostDeliver {
             id: "30000000-0000-4000-8000-000000000001".into(),
-            session_uid: "10000000-0000-4000-8000-000000000001".into(),
+            session_uid,
             prompt: "result".into(),
         };
         host.deliver(request.clone()).unwrap();

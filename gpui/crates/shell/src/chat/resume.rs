@@ -22,7 +22,6 @@ pub(super) struct LiveTab {
     pub workspace_dir: String,
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
-    pub previous_uid: Option<String>,
     pub(super) legacy_session: Option<String>,
 }
 impl LiveTab {
@@ -37,7 +36,6 @@ impl LiveTab {
             workspace_dir: workspace.dir.clone(),
             tab,
             location: workspace.location.clone(),
-            previous_uid: None,
             legacy_session: workspace
                 .remote_session
                 .as_ref()
@@ -50,22 +48,57 @@ impl LiveTab {
         &self,
         store: &gitterm_core::desktop_store::DesktopStore,
     ) -> gitterm_core::desktop_store::Receipt<()> {
+        self.submit_with(store, true, |_, _| ())
+    }
+
+    pub(super) fn submit_durable_open(
+        &self,
+        store: &gitterm_core::desktop_store::DesktopStore,
+    ) -> gitterm_core::desktop_store::Receipt<Option<String>> {
+        let saved_caller = self.tab.session_uid.clone();
+        let registered_workspace = self
+            .tab
+            .extra
+            .get(crate::local_agent::HOST_WORKSPACE_UID)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        self.submit_with(store, false, move |document, index| {
+            let row = &document.workspaces[index];
+            row.tabs
+                .iter()
+                .any(|tab| saved_caller.is_some() && tab.session_uid == saved_caller)
+                .then(|| registered_workspace.or_else(|| row.workspace_uid.clone()))
+                .flatten()
+        })
+    }
+
+    fn submit_with<T: Send + 'static>(
+        &self,
+        store: &gitterm_core::desktop_store::DesktopStore,
+        record_chat_owner: bool,
+        acknowledge: impl FnOnce(&gitterm_core::workspace_config::WorkspacesFile, usize) -> T
+        + Send
+        + 'static,
+    ) -> gitterm_core::desktop_store::Receipt<T> {
         let live = self.clone();
         let root = store.root().to_path_buf();
-        store.transact_workspaces(move |file| {
-            (|| -> Result<()> {
-                anyhow::ensure!(
-                    !live.services.is_preview(),
-                    "Cannot persist Live chat in Preview"
-                );
-                anyhow::ensure!(
-                    std::fs::canonicalize(live.services.state_root())? == root,
-                    "Live chat persistence owner belongs to another state root"
-                );
-                live.update_document(file)
-            })()
-            .map_err(|error| format!("{error:#}"))
-        })
+        store.transact_workspaces_with(
+            move |file| {
+                (|| -> Result<usize> {
+                    anyhow::ensure!(
+                        !live.services.is_preview(),
+                        "Cannot persist Live chat in Preview"
+                    );
+                    anyhow::ensure!(
+                        std::fs::canonicalize(live.services.state_root())? == root,
+                        "Live chat persistence owner belongs to another state root"
+                    );
+                    live.update_document(file, record_chat_owner)
+                })()
+                .map_err(|error| format!("{error:#}"))
+            },
+            acknowledge,
+        )
     }
     #[cfg(test)]
     pub fn persist(&self, store: &gitterm_core::desktop_store::DesktopStore) -> Result<()> {
@@ -74,7 +107,8 @@ impl LiveTab {
     fn update_document(
         &self,
         file: &mut gitterm_core::workspace_config::WorkspacesFile,
-    ) -> Result<()> {
+        record_chat_owner: bool,
+    ) -> Result<usize> {
         let uid = self.tab.session_uid.as_deref();
         let same_location = |workspace: &WorkspaceConfig| {
             workspace.dir == self.workspace_dir
@@ -85,7 +119,6 @@ impl LiveTab {
                     .map(|session| &session.session_name)
                     == self.legacy_session.as_ref()
         };
-        let witness = self.previous_uid.as_deref().or(uid);
         let mut bound = file
             .workspaces
             .iter()
@@ -94,7 +127,7 @@ impl LiveTab {
             .flat_map(|(index, row)| {
                 row.tabs
                     .iter()
-                    .filter(|tab| witness.is_some() && tab.session_uid.as_deref() == witness)
+                    .filter(|tab| uid.is_some() && tab.session_uid.as_deref() == uid)
                     .map(move |_| index)
             });
         let index = if let Some(index) = bound.next() {
@@ -123,7 +156,12 @@ impl LiveTab {
             index
         };
         drop(bound);
-        let owned = self.tab.chat_session_id.as_deref().is_some_and(|id| {
+        let owner_to_record = self
+            .tab
+            .chat_session_id
+            .as_deref()
+            .filter(|_| record_chat_owner);
+        let owned = owner_to_record.is_some_and(|id| {
             gitterm_core::work::summary::owning_workspace(
                 file.workspaces.iter().map(|w| w.chats.as_slice()),
                 id,
@@ -132,20 +170,9 @@ impl LiveTab {
             .is_some()
         });
         let workspace = &mut file.workspaces[index];
-        // A resumed agent may transfer the caller within its validated tab.
-        if let Some(previous) = &self.previous_uid {
-            let mut matching = workspace.tabs.iter_mut().filter(|tab| {
-                tab.session_uid.as_ref() == Some(previous)
-                    && tab.chat_session_id == self.tab.chat_session_id
-            });
-            if let Some(tab) = matching.next() {
-                anyhow::ensure!(matching.next().is_none(), "Tab identity is ambiguous");
-                tab.session_uid.clone_from(&self.tab.session_uid);
-            }
-        }
         // A delayed identity/history save must not resurrect a detached tab.
         if crate::remote_workspaces::is_suppressed(workspace, &self.tab) {
-            return Ok(());
+            return Ok(index);
         }
         // A delayed provider confirmation cannot restore a handle retired by
         // an authoritative host observation.
@@ -155,7 +182,7 @@ impl LiveTab {
                     && tab.extra.get("agent_chat_ended").and_then(|v| v.as_bool()) == Some(true)
             })
         {
-            return Ok(());
+            return Ok(index);
         }
         let tabs = &mut workspace.tabs;
         let uid = self
@@ -197,14 +224,14 @@ impl LiveTab {
         } else {
             anyhow::bail!("Confirmed Claude session already belongs to another tab");
         }
-        if let Some(id) = id
+        if let Some(id) = owner_to_record
             && !owned
             && !workspace.chats.is_empty()
             && !workspace.chats.iter().any(|chat| chat == id)
         {
             workspace.chats.push(id.into());
         }
-        Ok(())
+        Ok(index)
     }
 }
 
@@ -389,7 +416,7 @@ impl ChatPane {
         #[cfg(test)]
         let projects = None;
         #[cfg(not(test))]
-        let projects = if remote.is_none()
+        let projects = if remote.as_ref().is_none_or(|binding| binding.agent_local)
             && tab
                 .agent_config
                 .as_ref()
@@ -439,11 +466,6 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            !crate::local_agent::is_agent_tab(&tab)
-                || remote.as_ref().is_some_and(|binding| binding.agent_local),
-            "Saved agent chat requires this Mac's agent; local launch is forbidden"
-        );
         let config = tab
             .agent_config
             .clone()
@@ -474,16 +496,10 @@ impl ChatPane {
         let mut pane = Self::new(shutdown, preview, cwd, window, cx);
         pane.defaults_loading = false;
         pane.bind_remote(remote, cx);
-        let starting_agent = pane.is_agent_local()
-            && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
-            && id.is_some();
-        pane.controller.target.session_uid = if starting_agent {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            tab.session_uid
-                .clone()
-                .unwrap_or_else(|| pane.saved.uid.clone())
-        };
+        pane.controller.target.session_uid = tab
+            .session_uid
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         pane.controller.target.task_id = tab.task_id.clone();
         pane.controller.target.task_session_id = tab.task_session_id.clone();
         pane.saved.uid = pane.controller.target.session_uid.clone();
@@ -513,10 +529,8 @@ impl ChatPane {
         }
         pane.live_claim = Some(claim);
         let mut tab = tab;
-        let previous_uid = starting_agent.then(|| tab.session_uid.clone()).flatten();
         tab.session_uid = Some(pane.saved.uid.clone());
         pane.live_tab = Some(LiveTab::new(services, &workspace, tab));
-        pane.live_tab.as_mut().unwrap().previous_uid = previous_uid;
         if let Some(host_uid) = pane.durable_host_workspace_uid() {
             pane.durable_open_saved = workspace.tabs.iter().any(|stored| {
                 stored.session_uid.as_ref() == Some(&pane.saved.uid)
@@ -524,6 +538,7 @@ impl ChatPane {
                         .extra
                         .get(crate::local_agent::HOST_WORKSPACE_UID)
                         .and_then(serde_json::Value::as_str)
+                        .or(workspace.workspace_uid.as_deref())
                         == Some(host_uid)
             });
         }
@@ -621,9 +636,27 @@ impl ChatPane {
     }
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
+        if self.remote.is_none()
+            && self.durable_host_workspace_uid().is_some()
+            && let Some(binding) = crate::local_agent::ready_binding(cx)
+        {
+            self.remote = Some(binding);
+            self.controller.remote = true;
+        }
+        if self.remote.is_none()
+            && self.durable_host_workspace_uid().is_some()
+            && self
+                .deferred_history
+                .as_ref()
+                .is_some_and(|(projects, _)| projects.is_none())
+        {
+            return;
+        }
         let Some((projects, config)) = self.deferred_history.take() else {
             if self.remote.is_some()
-                && self.agent_chat_id().is_some()
+                && (self.agent_chat_id().is_some()
+                    || (self.saved.session_id.is_some()
+                        && self.durable_host_workspace_uid().is_some()))
                 && self.controller.runtime.is_none()
             {
                 self.attach_running_remote(cx);
@@ -654,7 +687,10 @@ impl ChatPane {
         });
         self.history_loading = true;
         let cwd = self.saved.cwd.clone();
-        let remote = self.remote.clone();
+        let remote = self
+            .remote
+            .clone()
+            .filter(|binding| cfg!(test) || !binding.agent_local || self.agent_chat_id().is_some());
         let delegations = self.history_delegations(cx);
         let load = cx.background_executor().spawn(async move {
             if let Some(remote) = remote {
@@ -703,10 +739,11 @@ impl ChatPane {
         {
             return;
         }
+        self.detach_remote_runtime();
         self.shutdown_runtime(cx);
         self.deferred_history = None;
         // Keep the old provider session untouched; only this pane's binding is reset.
-        if self.remote.is_none() && !self.saved.cwd.is_dir() {
+        if !self.is_remote() && !self.saved.cwd.is_dir() {
             let Some(tab) = &self.live_tab else {
                 return;
             };
@@ -719,6 +756,9 @@ impl ChatPane {
                 return;
             }
             self.saved.cwd = cwd;
+            if let Some(tab) = &mut self.live_tab {
+                tab.tab.dir = self.saved.cwd.to_string_lossy().into_owned();
+            }
         }
         self.live_claim = None;
         let old_target = self.controller.target.clone();
@@ -730,6 +770,7 @@ impl ChatPane {
         self.controller.config = config;
         self.controller.live = true;
         self.controller.remote = self.remote.is_some();
+        self.controller.target.tab_id = old_target.tab_id;
         self.controller.target.task_id = old_target.task_id;
         self.controller.target.task_session_id = old_target.task_session_id;
         self.saved.uid = self.controller.target.session_uid.clone();
@@ -744,13 +785,12 @@ impl ChatPane {
             owner.update(cx, |owner, _| {
                 owner.chats.remove(&old_target.session_uid);
                 owner.chats.insert(self.saved.uid.clone(), entity);
-                if let Some((_, session)) = self.tab_context
-                    && let Some(tab) = owner.model.session_contexts.get_mut(&session)
-                {
-                    // The UI tab and follow choice survive; this conversation
-                    // starts a new event stream, even if its length is unchanged.
-                    tab.observed_events = 0;
-                    tab.follow.tracker = Default::default();
+                if let Some((workspace, session)) = self.tab_context {
+                    owner.bind_mounted_caller(workspace, self.saved.uid.clone(), session);
+                    if let Some(tab) = owner.model.session_contexts.get_mut(&session) {
+                        tab.observed_events = 0;
+                        tab.follow.tracker = Default::default();
+                    }
                 }
             });
         }
@@ -763,6 +803,7 @@ impl ChatPane {
         }
         self.persisted_id = None;
         self.durable_open_saved = false;
+        self.attach_after_save = false;
         self.durable_open_save = None;
         self.saved.session_id = None;
         self.saved.records.clear();
@@ -770,7 +811,6 @@ impl ChatPane {
         if let Some(tab) = &mut self.live_tab {
             tab.tab.chat_session_id = None;
             tab.tab.session_uid = Some(self.saved.uid.clone());
-            tab.tab.dir = self.saved.cwd.to_string_lossy().into_owned();
             tab.tab.repo_dir = Some(self.saved.cwd.to_string_lossy().into_owned());
         }
         self.pending.push(Update {

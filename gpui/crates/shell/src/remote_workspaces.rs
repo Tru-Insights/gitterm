@@ -1646,20 +1646,6 @@ fn adopt(
         return Err("Agent registration workspace is missing or ambiguous".into());
     }
     let i = candidates[0];
-    // Existing chats retain their tools after opt-out. Only new adoption requires opt-in.
-    let exists = file.workspaces[i].tabs.iter().any(|t| {
-        t.session_uid.as_deref() == Some(&recipient.session_uid)
-            || t.extra
-                .get(crate::local_agent::CHAT_ID)
-                .and_then(|v| v.as_str())
-                == Some(&recipient.agent_chat_id)
-            || (crate::local_agent::is_agent_tab(t)
-                && recipient.claude_session_id.is_some()
-                && t.chat_session_id == recipient.claude_session_id)
-    });
-    if !exists && !crate::local_agent::workspace_enabled(&file.workspaces[i]) {
-        return Ok(None);
-    }
     if file.workspaces.iter().enumerate().any(|(j, w)| {
         j != i
             && remote_id(w).is_none()
@@ -1675,8 +1661,6 @@ fn adopt(
         recipient.session_uid.clone(),
         recipient.claude_session_id.clone(),
     );
-    next.extra
-        .insert(crate::local_agent::TAB_FLAG.into(), true.into());
     next.extra.insert(
         crate::local_agent::CHAT_ID.into(),
         recipient.agent_chat_id.clone().into(),
@@ -1692,8 +1676,6 @@ fn adopt(
                 && t.chat_session_id == recipient.claude_session_id)
     }) {
         old.session_uid = Some(recipient.session_uid.clone());
-        old.extra
-            .insert(crate::local_agent::TAB_FLAG.into(), true.into());
         old.extra.insert(
             crate::local_agent::CHAT_ID.into(),
             recipient.agent_chat_id.clone().into(),
@@ -2260,7 +2242,7 @@ mod tests {
         assert_eq!(i, open_mirror(&mut file, &remote(), &host()).unwrap());
     }
     #[test]
-    fn host_adoption_merges_unmounted_saved_tabs_and_preserves_opted_out_chats() {
+    fn host_adoption_merges_unmounted_saved_tabs_regardless_of_legacy_flag() {
         let mut file: WorkspacesFile=serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Garden","abbrev":"A","dir":"/host/work","color":"blue","tabs":[],"run_chats_in_agent":true}]})).unwrap();
         let recipient = gitterm_core::tasks::AgentDeliveryRecipient {
             session_uid: chat().session_uid,
@@ -2277,7 +2259,7 @@ mod tests {
         ));
         file.workspaces[0]
             .extra
-            .insert(crate::local_agent::WORKSPACE_OPT_IN.into(), false.into());
+            .insert("run_chats_in_agent".into(), false.into());
         let mut ready = recipient.clone();
         ready.claude_session_id = Some("confirmed".into());
         adopt(&mut file, &ready).unwrap();
@@ -2288,8 +2270,8 @@ mod tests {
         let mut new = recipient;
         new.session_uid = "new".into();
         new.agent_chat_id = "new".into();
-        assert!(adopt(&mut file, &new).unwrap().is_none());
-        assert_eq!(file.workspaces[0].tabs.len(), 1);
+        assert_eq!(adopt(&mut file, &new).unwrap(), Some(0));
+        assert_eq!(file.workspaces[0].tabs.len(), 2);
     }
     #[derive(Default)]
     struct Fake {

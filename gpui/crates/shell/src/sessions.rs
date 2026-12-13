@@ -1283,23 +1283,6 @@ impl crate::Shell {
                         let tab = self
                             .data
                             .imported_chat(state.workspace.id, session.id, cx)?;
-                        // Startup mounts tabs before the asynchronous link is
-                        // Ready. Its Access notification retries these tabs.
-                        if crate::local_agent::is_agent_tab(&tab)
-                            && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
-                            && tab.chat_session_id.is_some()
-                            && self
-                                .owner
-                                .read(cx)
-                                .iced_workspace(state.workspace.id)
-                                .is_some_and(|workspace| {
-                                    crate::local_agent::workspace_enabled(workspace)
-                                        && crate::local_agent::new_binding(workspace, true, cx)
-                                            .is_none()
-                                })
-                        {
-                            return None;
-                        }
                         Some((state.workspace.id, session.id, tab))
                     })
                 })
@@ -1706,28 +1689,14 @@ impl crate::Shell {
         })
     }
 
-    /// User-requested opens follow the workspace preference; existing panes never migrate.
     pub(crate) fn mount_opened_live_chat(
         &mut self,
         workspace: crate::WorkspaceId,
-        mut tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        tab: gitterm_core::workspace_config::WorkspaceTabConfig,
         existing: Option<crate::data::SessionId>,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> anyhow::Result<()> {
-        if tab.agent_config.as_ref().is_some_and(|config| {
-            config.backend() == gitterm_core::chat::types::AgentBackend::Claude
-        }) && self
-            .owner
-            .read(cx)
-            .iced_workspace(workspace)
-            .is_some_and(|workspace| {
-                crate::local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx).is_some()
-            })
-        {
-            tab.extra
-                .insert(crate::local_agent::TAB_FLAG.into(), true.into());
-        }
         self.mount_live_chat(workspace, tab, existing, true, window, cx)
     }
 
@@ -1742,12 +1711,8 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) -> anyhow::Result<()> {
         use gpui::AppContext as _;
-        // A local start must acquire the provider claim below, including when
-        // another app-hosted pane already shows this conversation.
-        let starting_agent = crate::local_agent::is_agent_tab(&tab)
-            && !tab.extra.contains_key(crate::local_agent::CHAT_ID);
         if let Some(id) = &tab.chat_session_id
-            && let Some((workspace, session, agent_local)) = self.live_chat_location(
+            && let Some((workspace, session, _)) = self.live_chat_location(
                 id,
                 self.owner
                     .read(cx)
@@ -1756,7 +1721,6 @@ impl crate::Shell {
                     .as_deref(),
                 cx,
             )
-            && (!starting_agent || agent_local)
         {
             if activate {
                 self.reopen_workspace(workspace, window, cx);
@@ -1781,25 +1745,22 @@ impl crate::Shell {
             session_id: tab.chat_session_id.clone(),
             records: vec![],
         };
-        let remote = if crate::local_agent::is_agent_tab(&tab) {
-            anyhow::ensure!(self.live_chat_enabled(cx), "Agent chats require Live");
-            Some(if starting_agent && tab.chat_session_id.is_some() {
-                let binding = crate::local_agent::new_binding(&saved, true, cx);
-                if binding.is_none()
-                    && !activate
-                    && existing.is_some()
-                    && crate::local_agent::workspace_enabled(&saved)
-                {
-                    // The adoption poll also reaches this path before Ready.
-                    // Leave the saved placeholder for the Access retry.
-                    return Ok(());
-                }
-                binding.ok_or_else(|| anyhow::anyhow!("Saved agent chat has no attach identity; resume requires an enabled workspace and live agent link"))?
-            } else {
-                crate::local_agent::saved_binding().map_err(anyhow::Error::msg)?
-            })
+        let remote = self.remote_chat_binding(workspace, cx)?;
+        let local_claude = !saved.is_legacy_remote()
+            && crate::workspace_config::workspace_remote_id(&saved).is_none()
+            && tab.agent_config.as_ref().is_some_and(|config| {
+                config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+            });
+        let mut tab = tab;
+        let remote = if local_claude {
+            if let Some(uid) = &saved.workspace_uid {
+                tab.extra
+                    .entry(crate::local_agent::HOST_WORKSPACE_UID)
+                    .or_insert_with(|| uid.clone().into());
+            }
+            crate::local_agent::ready_binding(cx)
         } else {
-            self.remote_chat_binding(workspace, cx)?
+            remote
         };
         let mut error = None;
         let view = cx.new(|cx| {
@@ -1824,17 +1785,12 @@ impl crate::Shell {
             return Err(error);
         }
         self.install_live_pane(workspace, view.clone(), existing, activate, window, cx);
-        if activate {
+        if activate && !self.owner.read(cx).workspace_save_pending {
             view.update(cx, |pane, cx| {
                 if let Err(error) = pane.save_durable_open(cx) {
                     pane.show_notice(format!("Save Claude tab: {error:#}"), cx);
                 }
             });
-        }
-        if starting_agent {
-            // Migration resumes every flagged tab, including background chats
-            // when a terminal is selected at startup.
-            view.update(cx, |view, cx| view.load_saved_history(cx));
         }
         Ok(())
     }
@@ -1916,23 +1872,15 @@ impl crate::Shell {
             self.live_chat_enabled(cx),
             "Conversation resume not available in preview"
         );
-        if self
-            .owner
-            .read(cx)
-            .iced_workspace(workspace)
-            .is_none_or(|workspace| {
-                crate::local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx).is_none()
-            })
-            && let Some((workspace, session, _)) = self.live_chat_location(
-                id,
-                self.owner
-                    .read(cx)
-                    .iced_workspace(workspace)
-                    .and_then(crate::workspace_config::workspace_remote_id)
-                    .as_deref(),
-                cx,
-            )
-        {
+        if let Some((workspace, session, _)) = self.live_chat_location(
+            id,
+            self.owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(crate::workspace_config::workspace_remote_id)
+                .as_deref(),
+            cx,
+        ) {
             self.reopen_workspace(workspace, window, cx);
             self.select_workspace_id(workspace, window, cx);
             self.select_session_id(session, window, cx);

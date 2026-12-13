@@ -4,10 +4,9 @@ use anyhow::{Context, Result, ensure};
 use gitterm_core::harness::claude::ClaudeMcpServer;
 #[cfg(test)]
 use gitterm_core::{chat::context::ProbeSpec, preview::Preview};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
 
 #[cfg(test)]
 pub(crate) struct Provider {
@@ -385,8 +384,7 @@ impl Provider {
         }
     }
 }
-/// Live deliberately bypasses every Preview preparation, account probe and lease.
-/// The program and environment are composed by the same core policy as Iced.
+/// Test the shared provider loop against synthetic Live state.
 #[cfg(test)]
 pub(super) fn start_live(
     services: &gitterm_core::preview::service::ServiceContext,
@@ -410,6 +408,7 @@ pub(super) fn start_live(
     start_live_claimed(services, config, preview_root, claim, instructions)
 }
 
+#[cfg(test)]
 pub(super) fn start_live_claimed(
     services: &gitterm_core::preview::service::ServiceContext,
     mut config: gitterm_core::harness::claude::ClaudeSessionConfig,
@@ -499,6 +498,7 @@ pub(super) struct LiveInstructions {
     pub status: std::sync::mpsc::Sender<bool>,
 }
 
+#[cfg(test)]
 fn validate_live_cwd(cwd: &Path) -> Result<()> {
     ensure!(
         cwd.is_absolute() && cwd.is_dir(),
@@ -508,6 +508,7 @@ fn validate_live_cwd(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_live_environment(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
     preview_root: &Path,

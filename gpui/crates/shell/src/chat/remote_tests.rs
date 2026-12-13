@@ -311,7 +311,11 @@ impl Fixture {
         window: &mut Window,
         cx: &mut Context<ChatPane>,
     ) -> ChatPane {
-        let agent_local = crate::local_agent::is_agent_tab(&tab);
+        let agent_local = tab
+            .extra
+            .get(crate::local_agent::TAB_FLAG)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         let mut pane = ChatPane::resume(
             self.shutdown.clone(),
             self.preview.clone(),
@@ -365,6 +369,7 @@ fn opened(call: &Call, head: u64, gap: bool) {
             claude_session_id: "placeholder-session".into(),
             head_seq: head,
             gap,
+            read_only_reason: None,
         })))
         .unwrap();
 }
@@ -596,14 +601,16 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
     );
     wait(cx, |cx| {
         pane.read_with(cx, |pane, _| {
-            pane.saved.records.iter().any(
+            pane.project_records().iter().any(
                 |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "once"),
             )
         })
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(
-        |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "duplicate")
-    )));
+    assert!(
+        pane.read_with(cx, |pane, _| !pane.project_records().iter().any(
+            |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "duplicate")
+        ))
+    );
     drop(stream);
     let reconnect = call(&f, cx);
     assert_eq!(
@@ -627,9 +634,9 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
         false,
     );
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("after reconnect"))))
+        pane.read_with(cx, |pane, _| pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("after reconnect"))))
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("reconnect duplicate")))));
+    assert!(pane.read_with(cx, |pane, _| !pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("reconnect duplicate")))));
     drop(reconnect);
     let reconnect = call(&f, cx);
     assert_eq!(
@@ -654,9 +661,9 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
         false,
     );
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| pane.user_prompts() == ["repaired history"] && pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "new event")))
+        pane.read_with(cx, |pane, _| pane.user_prompts() == ["repaired history"] && pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "new event")))
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "too old" || s == "once"))));
+    assert!(pane.read_with(cx, |pane, _| !pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "too old" || s == "once"))));
     // Save actual confirmed Iced DTOs, detach, then reconstruct from disk.
     pane.update(cx, |pane, cx| {
         pane.persist_live_tab(cx).unwrap();
@@ -1593,6 +1600,7 @@ fn agent_hosted_reopen_places_late_roster_without_an_app_task_store(cx: &mut gpu
             claude_session_id: "late-roster-session".into(),
             head_seq: 0,
             gap: false,
+            read_only_reason: None,
         })))
         .unwrap();
     wait(cx, |cx| pane.read_with(cx, |pane, _| !pane.history_loading));

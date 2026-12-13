@@ -59,6 +59,9 @@ impl LiveDelivery {
             .read_with(cx, |owner, _| owner.chats[&self.parent].clone())
     }
     fn result(&self, id: &str, cx: &mut TestAppContext) {
+        self.insert_result(self.completed_result(id), cx);
+    }
+    fn completed_result(&self, id: &str) -> Delegation {
         let mut d = worker_delegation(id, "worker", &format!("child-{id}"));
         d.parent.session_uid = self.parent.clone();
         d.parent.chat_session_id = Some("placeholder-chat".into());
@@ -76,7 +79,7 @@ impl LiveDelivery {
             findings: None,
             reviewed: None,
         });
-        self.insert_result(d, cx);
+        d
     }
     fn insert_result(&self, mut d: Delegation, cx: &mut TestAppContext) {
         let result = d.result.take().unwrap();
@@ -330,15 +333,20 @@ fn safe_mode_keeps_held_restored_parent_result_undelivered(cx: &mut TestAppConte
 
 fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestAppContext) {
     let mut d = LiveDelivery::new(cx);
-    d.result("background-restart", cx);
+    let mut result = d.completed_result("background-restart");
+    result.parent.chat_session_id = None;
+    result.parent.workspace = "Background".into();
+    d.insert_result(result, cx);
     // Persist two open chats, with a different chat selected in another workspace.
     let tab = |uid: &str| crate::chat::resume::tab(&d.git.repo, uid.into(), None);
     std::fs::write(
         d.fixture.iced.join("workspaces.json"),
         serde_json::to_vec(&json!({"active_workspace": 0, "workspaces": [
             {"name":"Selected", "abbrev":"S", "dir":d.git.repo, "color":"blue",
-             "active_tab":0, "tabs":[tab("selected-caller")]},
+             "workspace_uid":"51000000-0000-4000-8000-000000000001",
+             "active_tab":0, "tabs":[tab("gpui-510-1")]},
             {"name":"Background", "abbrev":"B", "dir":d.git.repo, "color":"green",
+             "workspace_uid":"51000000-0000-4000-8000-000000000002",
              "active_tab":0, "tabs":[tab(&d.parent)]}
         ]}))
         .unwrap(),
@@ -357,6 +365,8 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         crate::chat::policy::install_live(services, cx).unwrap();
         cx.set_global(crate::task_host::GpuiTaskHost(d.owner.clone()));
     });
+    let desktop = d.owner.read_with(cx, |owner, _| owner.fixture_desktop());
+    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
     let mut store = crate::preview::tests::guarded_store(&d.fixture.roots.root().join("shell"));
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &d.fixture.iced);
     let layout = store.guard.as_ref().unwrap().preview().layout();
@@ -382,9 +392,25 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         .expect("restored background parent must be registered before any selection");
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
-    let program = super::delivery_tests::fake_claude(d.fixture.iced.parent().unwrap());
-    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/claude");
+    let temporary = d.fixture.iced.parent().unwrap();
+    let program = super::delivery_tests::fake_claude(temporary);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let bin = home.join(".local/bin/claude");
     std::fs::copy(program, bin).unwrap();
+    let mut agent = Some(crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary));
+    let connect = |cx: &mut gpui::VisualTestContext| {
+        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(cx));
+        let timeout = Instant::now() + Duration::from_secs(8);
+        while !cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some()) {
+            assert!(Instant::now() < timeout, "fixture task-host link failed to become ready");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    if !safe {
+        connect(cx);
+    }
     assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
     let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
     let chats = vec![
@@ -450,15 +476,33 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         }));
         // A normal launch uses the unchanged path and delivers the same held report.
         cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
+        connect(cx);
         d.tick(cx);
     }
-    assert!(d.record("background-restart", cx).is_delivered());
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        d.record("background-restart", cx).is_delivered()
+    });
     for _ in 0..3 {
         d.tick(cx);
     }
     wait_until(cx, |_| d.git.repo.join("prompts.jsonl").exists());
     assert!(d.record("background-restart", cx).is_delivered());
-    assert_eq!(pane.read_with(cx, |pane, _| pane.user_prompts().len()), 1);
+    let delivery_echoes = |cx: &mut TestAppContext| {
+        use gitterm_core::chat::{state::AgentEvent, types::HarnessEvent};
+        pane.read_with(cx, |pane, _| {
+            pane.conversation_events()
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    AgentEvent::Harness(HarnessEvent::UserMessageEcho { text, .. })
+                        if text.contains("Finished background-restart")
+                ))
+                .count()
+        })
+    };
+    wait_until(cx, |cx| delivery_echoes(cx) > 0);
+    assert_eq!(delivery_echoes(cx), 1);
     assert_eq!(
         std::fs::read_to_string(d.git.repo.join("prompts.jsonl"))
             .unwrap()
@@ -481,6 +525,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
     );
     pane.update(cx, |pane, cx| pane.close(cx));
     d.stop(cx);
+    agent.take();
 }
 
 #[gpui::test]

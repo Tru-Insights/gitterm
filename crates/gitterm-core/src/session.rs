@@ -5,8 +5,8 @@
 //! Process handles, UUID generation, task admission and serializers stay in
 //! the host. Interruption never predicts the process's eventual state.
 
-// App-owned GPUI panes have persisted process/counter IDs. They are opaque
-// caller keys, not agent-owned chat registrations (which still require UUIDs).
+// Older GPUI panes persisted process/counter IDs for their opaque caller
+// keys. Keep those identities when the agent takes over their conversations.
 pub fn valid_task_host_uid(uid: &str) -> bool {
     if uuid::Uuid::parse_str(uid).is_ok() {
         return true;

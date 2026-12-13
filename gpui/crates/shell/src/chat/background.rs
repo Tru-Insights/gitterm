@@ -61,7 +61,7 @@ impl RuntimeShutdown {
 
 impl ChatPane {
     pub(super) fn cleanup_turn_snapshots(&self, cx: &gpui::App) {
-        if !self.controller.live || self.remote.is_some() {
+        if !self.controller.live || self.is_remote() {
             return;
         }
         let Some(tab) = &self.live_tab else {
@@ -227,41 +227,30 @@ impl crate::Shell {
             if !watched.borrow_mut().insert(chat.entity_id()) {
                 continue;
             }
+            let mut watched_identity = {
+                let pane = chat.read(cx);
+                (pane.saved.uid.clone(), pane.saved.session_id.clone())
+            };
             self._subscriptions
                 .push(cx.observe_in(&chat, window, move |shell, chat, _, cx| {
-                    let (uid, current) = {
-                        let chat = chat.read(cx);
-                        (chat.target().session_uid, chat.chat_session_id())
-                    };
-                    shell.sync_chat_title_identity(&uid, current, cx);
+                    let pane = chat.read(cx);
+                    if (pane.saved.uid.as_str(), pane.saved.session_id.as_deref())
+                        != (watched_identity.0.as_str(), watched_identity.1.as_deref())
+                    {
+                        watched_identity = (pane.saved.uid.clone(), pane.saved.session_id.clone());
+                        shell.sync_chat_title_identity(&chat, cx);
+                    }
                 }));
             let titles = titles.clone();
             self._subscriptions.push(cx.subscribe_in(
                 &chat,
                 window,
                 move |shell, chat, _: &TurnEnded, window, cx| {
-                    let (remote, uid, current) = {
-                        let chat = chat.read(cx);
-                        (
-                            chat.is_remote(),
-                            chat.target().session_uid,
-                            chat.chat_session_id(),
-                        )
-                    };
-                    shell.sync_chat_title_identity(&uid, current.clone(), cx);
-                    if remote || current.is_none() {
+                    let pane = chat.read(cx);
+                    if pane.is_remote() || pane.saved.session_id.is_none() {
                         return;
                     }
-                    let untitled =
-                        shell
-                            .workspaces
-                            .iter()
-                            .flat_map(|w| w.panes.values())
-                            .any(|pane| {
-                                let pane = pane.read(cx);
-                                pane.session.as_ref().is_some_and(|t| t.session_uid == uid)
-                                    && pane.notification_chat_title.is_none()
-                            });
+                    let untitled = shell.sync_chat_title_identity(chat, cx);
                     if !untitled || !titles.borrow_mut().begin(Instant::now()) {
                         return;
                     }
@@ -275,41 +264,52 @@ impl crate::Shell {
         }
     }
 
-    fn sync_chat_title_identity(&mut self, uid: &str, current: Option<String>, cx: &mut gpui::App) {
-        for workspace in &mut self.workspaces {
-            for session in &mut workspace.sessions {
-                let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id)) else {
-                    continue;
-                };
-                if !pane
-                    .read(cx)
-                    .session
-                    .as_ref()
-                    .is_some_and(|t| t.session_uid == uid)
-                    || pane.read(cx).chat_session_id == current
-                {
-                    continue;
-                }
-                let fallback = match &pane.read(cx).content {
-                    crate::pane::PaneContent::PreviewChat(chat) => {
-                        let chat = chat.read(cx);
-                        let dir = chat
-                            .live_tab
-                            .as_ref()
-                            .map_or(chat.cwd(), |tab| Path::new(&tab.tab.dir));
-                        gitterm_core::checkout_name::repo_name(dir)
-                    }
-                    _ => continue,
-                };
-                session.title = fallback.clone();
-                pane.update(cx, |pane, cx| {
-                    pane.chat_session_id = current.clone();
-                    pane.notification_chat_title = None;
-                    pane.title = fallback;
-                    cx.notify();
-                });
-            }
+    fn sync_chat_title_identity(&mut self, chat: &Entity<ChatPane>, cx: &mut gpui::App) -> bool {
+        let view = chat.read(cx);
+        let Some((workspace_id, session_id)) = view.tab_context() else {
+            return false;
+        };
+        let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == workspace_id)
+        else {
+            return false;
+        };
+        let Some(pane) = workspace.panes.get(&crate::session_pane_id(session_id)) else {
+            return false;
+        };
+        let stored = pane.read(cx);
+        if !matches!(&stored.content, crate::pane::PaneContent::PreviewChat(current) if current == chat)
+        {
+            return false;
         }
+        if stored.chat_session_id == view.saved.session_id
+            && stored
+                .session
+                .as_ref()
+                .is_some_and(|t| t.session_uid == view.saved.uid)
+        {
+            return stored.notification_chat_title.is_none();
+        }
+        let fallback = view
+            .live_tab
+            .as_ref()
+            .map_or(view.cwd(), |tab| Path::new(&tab.tab.dir));
+        let fallback = gitterm_core::checkout_name::repo_name(fallback);
+        let target = view.target();
+        let id = view.saved.session_id.clone();
+        if let Some(session) = workspace.sessions.iter_mut().find(|s| s.id == session_id) {
+            session.title = fallback.clone();
+        }
+        pane.update(cx, |pane, cx| {
+            pane.chat_session_id = id;
+            pane.session = Some(target);
+            pane.notification_chat_title = None;
+            pane.title = fallback;
+            cx.notify();
+        });
+        true
     }
 
     fn refresh_turn_titles(

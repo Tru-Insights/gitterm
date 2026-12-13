@@ -72,6 +72,7 @@ pub struct ClaudeChatOpened {
     pub head_seq: u64,
     /// The events after the requested seq are gone: reload the history.
     pub gap: bool,
+    pub read_only_reason: Option<String>,
 }
 
 /// One message of an attached chat stream.
@@ -1009,6 +1010,7 @@ impl RemoteAgentBackend {
                     claude_session_id: opened.claude_session_id,
                     head_seq: opened.head_seq,
                     gap: opened.gap,
+                    read_only_reason: opened.read_only_reason,
                 }),
                 None => ClaudeChatFrame::Event {
                     json: message.event_json,
@@ -1160,9 +1162,13 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
             })?;
     }
 
-    builder.connect().await.map_err(|err| {
-        RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
-    })
+    builder
+        .connect()
+        .await
+        .map_err(|err| RemoteAgentClientError {
+            transport_unavailable: true,
+            ..RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
+        })
 }
 
 /// A channel for a stream that lives as long as its session or chat: a
@@ -1193,6 +1199,8 @@ pub struct RemoteAgentClientError {
     message: String,
     not_found: bool,
     failed_precondition: bool,
+    transport_unavailable: bool,
+    authentication: bool,
 }
 
 /// What an older agent answers a V6 desktop with: its gRPC router has no
@@ -1213,6 +1221,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
     }
     let mut error = RemoteAgentClientError::new(format!("{operation} failed: {status:?}"));
     error.failed_precondition = status.code() == tonic::Code::FailedPrecondition;
+    error.authentication = status.code() == tonic::Code::Unauthenticated;
+    error.transport_unavailable = status.code() == tonic::Code::Unavailable;
     error
 }
 
@@ -1222,6 +1232,8 @@ impl RemoteAgentClientError {
             message: message.into(),
             not_found: false,
             failed_precondition: false,
+            transport_unavailable: false,
+            authentication: false,
         }
     }
 
@@ -1230,7 +1242,18 @@ impl RemoteAgentClientError {
             message: message.into(),
             not_found: true,
             failed_precondition: false,
+            transport_unavailable: false,
+            authentication: false,
         }
+    }
+
+    /// The pinned service could not be reached or is currently unavailable.
+    pub fn is_transport_unavailable(&self) -> bool {
+        self.transport_unavailable
+    }
+
+    pub fn is_unauthenticated(&self) -> bool {
+        self.authentication
     }
 
     /// The server rejected the current ownership/state precondition.

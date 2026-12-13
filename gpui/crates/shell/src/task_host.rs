@@ -524,6 +524,16 @@ impl TaskHostOwner {
         Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_desktop(&self) -> gitterm_core::desktop_store::DesktopStore {
+        gitterm_core::desktop_store::DesktopStore::with_lock(self.lock.clone().unwrap()).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_fixture_agent_link(&mut self, cx: &mut Context<Self>) {
+        self._agent_link = self.start_agent_link(Arc::new(crate::local_agent::TransportLink), cx);
+    }
+
     /// Start live services in tests while keeping each local listener on an
     /// OS-assigned port. Production startup continues to use the V6 bands.
     #[cfg(test)]

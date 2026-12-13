@@ -1621,6 +1621,7 @@ async fn relay_claude_chat(
                 claude_session_id: opened.claude_session_id.clone().unwrap_or_default(),
                 head_seq: opened.head_seq,
                 gap: opened.gap,
+                read_only_reason: opened.read_only_reason.clone(),
             }),
             ..Default::default()
         };
@@ -3316,6 +3317,8 @@ mod tests {
         let opened = next_message(&mut retry).await.opened.unwrap();
         assert_eq!(opened.chat_id, id);
         assert_eq!(opened.claude_session_id, "provider-session");
+        let refusal = "This Claude session may be open in an older GitTerm; quit it, then reopen";
+        assert_eq!(opened.read_only_reason.as_deref(), Some(refusal));
         assert!(
             spawned.lock().unwrap().is_empty(),
             "retry must be process-free"
@@ -3331,7 +3334,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             event_of(&next_message(&mut retry).await),
-            HarnessEvent::Error(error) if error.contains("provider namespace is fenced")
+            HarnessEvent::Error(error) if error == refusal
         ));
         assert!(spawned.lock().unwrap().is_empty());
 

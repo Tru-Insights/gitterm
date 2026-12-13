@@ -14,7 +14,7 @@ impl ChatProcess for ClaudeSession {
     }
     fn close_tab(&self) -> Result<(), String> {
         self.close_turn_snapshots();
-        self.send(HarnessCommand::Shutdown)
+        self.send(HarnessCommand::CloseTab)
     }
     fn send_answer(
         &self,

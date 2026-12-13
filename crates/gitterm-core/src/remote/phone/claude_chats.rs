@@ -374,7 +374,11 @@ pub struct ChatOpened {
     pub claude_session_id: Option<String>,
     pub head_seq: u64,
     pub gap: bool,
+    pub read_only_reason: Option<String>,
 }
+
+pub const UNFENCED_RESUME: &str =
+    "This Claude session may be open in an older GitTerm; quit it, then reopen";
 
 /// Events still in force, kept outside the replay buffer.
 #[derive(Default)]
@@ -652,10 +656,7 @@ impl Chat {
             && !matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab)
         {
             if self.resume_requires_fence {
-                return Err(
-                    "Saved Claude session is read only until its provider namespace is fenced"
-                        .into(),
-                );
+                return Err(UNFENCED_RESUME.into());
             }
             let state = self.lock();
             if state.exited || state.stopping {
@@ -752,9 +753,7 @@ impl Chat {
             .expect("chat command gate poisoned");
         let (tx, rx) = oneshot::channel();
         if self.resume_requires_fence {
-            let _ = tx.send(DeliveryOutcome::Rejected(
-                "Saved Claude session is read only until its provider namespace is fenced".into(),
-            ));
+            let _ = tx.send(DeliveryOutcome::Rejected(UNFENCED_RESUME.into()));
             return (false, rx);
         }
         let mut state = self.lock();
@@ -963,6 +962,7 @@ impl Chat {
             claude_session_id: state.claude_session_id.clone(),
             head_seq: head,
             gap,
+            read_only_reason: self.resume_requires_fence.then(|| UNFENCED_RESUME.into()),
         };
         drop(state);
         if start && !self.resume_requires_fence {

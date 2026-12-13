@@ -87,7 +87,8 @@ impl ChatPane {
     pub(super) fn stop_restoring_remote(&self) -> Result<()> {
         let close_registered_chat = self.host_delivery_closing
             && self.durable_host_workspace_uid().is_some()
-            && self.agent_chat_id().is_some();
+            && (self.agent_chat_id().is_some()
+                || (self.is_agent_local() && self.durable_open_saved));
         if (!close_registered_chat && !self.history_loading && self.deferred_history.is_none())
             || self.controller.runtime.is_some()
         {
@@ -96,19 +97,15 @@ impl ChatPane {
         let Some(remote) = self.remote.clone() else {
             return Ok(());
         };
-        let launch = self
+        let settings = self
             .deferred_live
             .as_ref()
-            .context("Missing remote restore launch")?;
-        let mut config = live_config(
-            self.saved.cwd.clone(),
-            &launch.settings.borrow(),
-            vec![],
-            false,
-        );
+            .map(|launch| launch.settings.borrow().clone())
+            .unwrap_or_default();
+        let mut config = live_config(self.saved.cwd.clone(), &settings, vec![], false);
         config.resume = self.saved.session_id.clone();
         let local = if remote.agent_local || remote.tools_workspace.is_some() {
-            Some(crate::local_agent::Start::new(
+            let mut start = crate::local_agent::Start::new(
                 remote
                     .tools_workspace
                     .clone()
@@ -116,7 +113,9 @@ impl ChatPane {
                     .context("Missing agent workspace for close")?,
                 self.target().session_uid,
                 &config,
-            ))
+            );
+            start.workspace_uid = self.durable_host_workspace_uid().map(str::to_owned);
+            Some(start)
         } else {
             None
         };
@@ -156,11 +155,6 @@ impl ChatPane {
             if let Some(tab) = &mut self.live_tab {
                 tab.tab.session_uid = Some(uid);
             }
-        }
-        if agent_local && let Some(tab) = &mut self.live_tab {
-            tab.tab
-                .extra
-                .insert(crate::local_agent::TAB_FLAG.into(), true.into());
         }
         if self.remote.is_some() {
             self.defaults_loading = false;
@@ -239,11 +233,6 @@ impl ChatPane {
             return;
         }
         if let Some(tab) = &mut self.live_tab {
-            if local {
-                tab.tab
-                    .extra
-                    .insert(crate::local_agent::TAB_FLAG.into(), true.into());
-            }
             tab.tab.extra.remove("agent_chat_ended");
             tab.tab
                 .extra
@@ -276,7 +265,7 @@ impl ChatPane {
     }
 
     pub(crate) fn save_durable_open(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        if self.durable_host_workspace_uid().is_none()
+        if (!self.is_agent_local() && self.durable_host_workspace_uid().is_none())
             || self.durable_open_saved
             || self.durable_open_save.is_some()
         {
@@ -287,7 +276,7 @@ impl ChatPane {
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .context("Workspace save service unavailable")?
             .0;
-        let pending = tab.submit(store);
+        let pending = tab.submit_durable_open(store);
         let caller = self.saved.uid.clone();
         self.durable_open_save = Some(cx.spawn(async move |pane, cx| {
             let result = cx
@@ -297,14 +286,62 @@ impl ChatPane {
             let _ = pane.update(cx, |pane, cx| {
                 if pane.saved.uid == caller {
                     pane.durable_open_save = None;
-                    match result {
-                        Ok(()) => pane.durable_open_saved = true,
-                        Err(error) => pane.show_notice(format!("Save Claude tab: {error}"), cx),
+                    match result.and_then(|uid| {
+                        uid.ok_or_else(|| {
+                            "Claude tab is missing from the committed workspace".into()
+                        })
+                    }) {
+                        Ok(uid) => {
+                            if let Some(tab) = pane.live_tab.as_mut() {
+                                tab.tab.extra.insert(
+                                    crate::local_agent::HOST_WORKSPACE_UID.into(),
+                                    uid.into(),
+                                );
+                            }
+                            pane.durable_open_saved = true;
+                            if std::mem::take(&mut pane.agent_delivery_after_save) {
+                                if let Err(error) = pane.launch_live(None, cx) {
+                                    pane.show_notice(
+                                        format!("Open agent chat for delivery: {error:#}"),
+                                        cx,
+                                    );
+                                    pane.agent_delivery_open_failed(cx);
+                                }
+                            } else if std::mem::take(&mut pane.attach_after_save) {
+                                pane.attach_running_remote(cx);
+                            }
+                        }
+                        Err(error) => {
+                            pane.agent_delivery_after_save = false;
+                            pane.agent_delivery_open_failed(cx);
+                            pane.show_notice(format!("Save Claude tab: {error}"), cx);
+                        }
                     }
                 }
             });
         }));
         Ok(())
+    }
+
+    pub(crate) fn open_local_agent_for_delivery(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(
+            self.is_agent_local(),
+            "Delivery requires a local agent chat"
+        );
+        anyhow::ensure!(
+            crate::local_agent::ready_binding(cx).is_some(),
+            "Agent unavailable on this Mac"
+        );
+
+        if self.controller.runtime.is_some() {
+            return Ok(());
+        }
+        if !self.durable_open_saved {
+            self.save_durable_open(cx)?;
+            self.agent_delivery_after_save = true;
+            return Ok(());
+        }
+        self.launch_live(None, cx)
     }
 
     pub(super) fn launch_remote(
@@ -350,7 +387,7 @@ impl ChatPane {
         let mut config = live_config(
             self.saved.cwd.clone(),
             &settings,
-            if remote.agent_local && attach.is_none() {
+            if !durable && remote.agent_local && attach.is_none() {
                 live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
             } else {
                 vec![]
@@ -396,16 +433,8 @@ impl ChatPane {
             &config,
         );
         local.workspace_uid = self.durable_host_workspace_uid().map(str::to_owned);
-        if !durable && let Some(host_workspace) = &remote.tools_workspace {
+        if let Some(host_workspace) = &remote.tools_workspace {
             local.workspace = host_workspace.clone();
-            // Only the normal preapproval names cross machines, never local MCP credentials.
-            if attach.is_none() && self.agent_chat_id().is_none() {
-                local.allowed_tools =
-                    live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
-                        .iter()
-                        .flat_map(|s| s.allowed_tools.clone())
-                        .collect();
-            }
         }
         let (session, mut events) = if local.workspace_uid.is_some() {
             remote.client.local_chat_runtime(
@@ -460,6 +489,16 @@ impl ChatPane {
     }
 
     pub(super) fn attach_running_remote(&mut self, cx: &mut Context<Self>) {
+        if self.controller.runtime.is_some() {
+            return;
+        }
+        if self.durable_host_workspace_uid().is_some() && !self.durable_open_saved {
+            self.attach_after_save = true;
+            if let Err(error) = self.save_durable_open(cx) {
+                self.show_notice(format!("Save Claude tab: {error:#}"), cx);
+            }
+            return;
+        }
         let Some(remote) = self.remote.clone() else {
             return;
         };

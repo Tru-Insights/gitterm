@@ -152,6 +152,7 @@ fn opened(head_seq: u64, gap: bool) -> ClaudeChatFrame {
         claude_session_id: "fixture-session".into(),
         head_seq,
         gap,
+        read_only_reason: None,
     })
 }
 fn event(ev: HarnessEvent, seq: u64, redelivered: bool) -> ClaudeChatFrame {
@@ -618,7 +619,23 @@ fn opened_info(head_seq: u64, gap: bool) -> ClaudeChatOpened {
         claude_session_id: "s1".into(),
         head_seq,
         gap,
+        read_only_reason: None,
     }
+}
+
+#[test]
+fn durable_remote_open_preserves_the_fenced_resume_reason() {
+    let (mut link, mut events) = link();
+    link.durable_open = true;
+    let mut info = opened_info(0, false);
+    info.read_only_reason = Some("ownership fence required".into());
+    assert!(link.on_opened(info));
+    assert!(
+        matches!(events.try_recv(), Ok(HarnessEvent::RemoteChatRegistered { chat_id }) if chat_id == "chat-1")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(HarnessEvent::RemoteChatRecoveryRequired { reason }) if reason == "ownership fence required")
+    );
 }
 
 #[test]

@@ -3131,6 +3131,55 @@ mod live_writes {
 
     const CHILD: &str = "GITTERM_LIVE_WRITE_TEST";
 
+    fn register_fixture_claude(
+        host: &Entity<TaskHostOwner>,
+        fixture: &Fixture,
+        caller: &str,
+        cwd: &Path,
+        cx: &mut gpui::VisualTestContext,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::local_agent::Command> {
+        use crate::local_agent::{Command, Connection, Event};
+        let (commands, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let (_events, events) = tokio::sync::mpsc::unbounded_channel();
+        host.update(cx, |host, cx| {
+            let (generation, _) = host.agent_connected(
+                Connection {
+                    agent: crate::local_agent::agent_under(fixture.iced.parent().unwrap()).unwrap(),
+                    client: Arc::new(crate::remote_client::Offline),
+                    commands,
+                    events,
+                },
+                cx,
+            );
+            host.agent_event(
+                generation,
+                Event::Registered {
+                    session_uid: caller.into(),
+                    agent_chat_id: "fixture-coordinator-chat".into(),
+                    claude_session_id: None,
+                    workspace: "Placeholder".into(),
+                    cwd: cwd.into(),
+                },
+                cx,
+            );
+            host.agent_event(
+                generation,
+                Event::ReplayDone {
+                    task_host_error: String::new(),
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            output.try_recv().unwrap(),
+            Command::Ack {
+                session_uid: caller.into()
+            }
+        );
+        assert_eq!(output.try_recv().unwrap(), Command::Ready);
+        output
+    }
+
     fn child(name: &str) -> bool {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;

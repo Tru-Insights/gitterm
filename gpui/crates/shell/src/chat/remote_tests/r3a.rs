@@ -3,6 +3,8 @@ use crate::{Shell, local_agent, task_host};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use std::path::Path;
 
+const WORKSPACE_UID: &str = "40000000-0000-4000-8000-000000000001";
+
 struct Link {
     _project: tempfile::TempDir,
     commands: channel::UnboundedReceiver<local_agent::Command>,
@@ -25,12 +27,13 @@ fn fixture(
             tabs.push(serde_json::json!({"dir":project.path(), "session_uid":"terminal", "startup_command":"MUST NOT RUN"}));
         }
         tabs.extend((0..saved_tabs).map(|index| serde_json::json!({
-            "dir":project.path(), "session_uid":format!("old-caller-{index}"),
+            "dir":project.path(), "session_uid":format!("gpui-101-{}", index + 1),
             "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"opus"},
             "chat_session_id":uuid::Uuid::new_v4().to_string(), "agent_local":true, "future_tab":42
         })));
         file["workspaces"] = serde_json::json!([{
             "name":"Resume", "abbrev":"R", "color":"blue", "dir":project.path(),
+            "workspace_uid": WORKSPACE_UID,
             "guidelines_off":true, "run_chats_in_agent":enabled, "active_tab":0, "tabs":tabs
         }]);
     });
@@ -184,8 +187,8 @@ fn assert_start(f: &Fixture, id: &str, cx: &mut VisualTestContext) -> Call {
     assert_eq!(start["resume"], id);
     assert_eq!(start["gitterm_tools"], true);
     assert_eq!(start["persist"], true);
-    uuid::Uuid::parse_str(start["session_uid"].as_str().unwrap()).unwrap();
-    assert!(!start["allowed_tools"].as_array().unwrap().is_empty());
+    assert_eq!(start["workspace_uid"], WORKSPACE_UID);
+    assert!(!start["session_uid"].as_str().unwrap().is_empty());
     stream
 }
 
@@ -229,7 +232,7 @@ fn tru150_r3a_history_reopen_starts_and_registration_persists(cx: &mut TestAppCo
     )
     .unwrap();
     let tab = &saved["workspaces"][0]["tabs"][0];
-    assert_eq!(tab["agent_local"], true);
+    assert!(tab.get("agent_local").is_none());
     assert_eq!(tab["agent_chat_session_id"], "r3a-handle");
     assert_eq!(tab["chat_session_id"], "r3a-history");
     assert_eq!(tab["session_uid"], uid);
@@ -240,7 +243,7 @@ fn tru150_r3a_history_reopen_starts_and_registration_persists(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn tru150_r3a_flagged_restore_starts_with_fresh_caller(cx: &mut TestAppContext) {
+fn tru150_r3a_restore_keeps_the_saved_caller(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, _link, cx) = fixture(cx, true, true, true, 1);
     // Shell existed before the fake link became Ready, as at app startup.
@@ -251,7 +254,7 @@ fn tru150_r3a_flagged_restore_starts_with_fresh_caller(cx: &mut TestAppContext) 
     );
     let pane = chat(&shell, cx);
     pane.update(cx, |pane, cx| {
-        assert_ne!(pane.saved.uid, "old-caller-0");
+        assert_eq!(pane.saved.uid, "gpui-101-1");
         pane.agent_registered("restored-handle", cx);
     });
     f.store.drain().wait().unwrap();
@@ -272,30 +275,11 @@ fn tru150_r3a_flagged_restore_starts_with_fresh_caller(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn tru150_r3a_ready_restores_background_chats_with_terminal_selected(cx: &mut TestAppContext) {
+fn tru150_r3a_ready_mounts_background_chats_without_opening_them(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, mut link, cx) = fixture(cx, true, true, true, 2);
-    let mut streams = vec![call(&f, cx), call(&f, cx)];
-    let mut started: Vec<_> = streams
-        .iter()
-        .map(|stream| {
-            let ClaudeChatOpen::Start { start_json } = &stream.open else {
-                panic!("expected resume start")
-            };
-            let start: serde_json::Value = serde_json::from_str(start_json).unwrap();
-            uuid::Uuid::parse_str(start["session_uid"].as_str().unwrap()).unwrap();
-            start["resume"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    let mut expected: Vec<_> = f
-        .workspace
-        .tabs
-        .iter()
-        .filter_map(|tab| tab.chat_session_id.clone())
-        .collect();
-    started.sort();
-    expected.sort();
-    assert_eq!(started, expected);
+    cx.run_until_parked();
+    assert!(f.calls.try_recv().is_err());
     let panes: Vec<_> = shell.read_with(cx, |shell, cx| {
         assert_eq!(
             shell.workspaces[0].active_session,
@@ -342,13 +326,9 @@ fn tru150_r3a_ready_restores_background_chats_with_terminal_selected(cx: &mut Te
             .iter()
             .all(|tab| tab["agent_chat_session_id"].as_str().is_some())
     );
-    for stream in &streams {
-        opened(stream, 0, false);
-    }
     for pane in panes {
-        pane.update(cx, |pane, cx| pane.close(cx));
+        pane.update(cx, |pane, cx| pane.quit_runtime(cx));
     }
-    streams.clear();
     f.shutdown.drain().unwrap();
 }
 
@@ -396,10 +376,10 @@ fn tru150_r3a_missing_both_identities_keeps_restore_error(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn tru150_r3a_app_host_claim_refuses_agent_reopen(cx: &mut TestAppContext) {
+fn tru150_r3a_existing_local_claim_refuses_duplicate_view(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, _link, cx) = fixture(cx, true, true, true, 0);
-    // An app-hosted resumed pane holds the same claim before its first send.
+    // An already-mounted pane holds the same view claim before its first send.
     let app = cx.update(|window, cx| {
         cx.new(|cx| {
             ChatPane::resume(
@@ -432,26 +412,71 @@ fn tru150_r3a_app_host_claim_refuses_agent_reopen(cx: &mut TestAppContext) {
         assert!(shell.owner.read(cx).chats.is_empty());
     });
     assert!(f.calls.try_recv().is_err());
-    app.read_with(cx, |pane, _| assert!(!pane.is_agent_local()));
+    app.read_with(cx, |pane, _| assert!(pane.is_agent_local()));
     app.update(cx, |pane, cx| pane.close(cx));
     f.shutdown.drain().unwrap();
 }
 
 #[gpui::test]
-fn tru150_r3a_off_history_reopen_stays_app_hosted(cx: &mut TestAppContext) {
+fn live_claude_ignores_the_old_flag_and_saves_its_uid_before_opening(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, _link, cx) = fixture(cx, true, false, true, 0);
-    reopen(&shell, "r3a-off", cx);
-    assert!(!chat(&shell, cx).read_with(cx, |pane, _| pane.is_agent_local()));
-    assert!(f.calls.try_recv().is_err());
+    shell.update_in(cx, |shell, window, cx| {
+        shell.new_claude_chat(None, window, cx)
+    });
+    let pane = chat(&shell, cx);
+    pane.read_with(cx, |pane, _| assert!(pane.is_agent_local()));
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.durable_open_saved)
+    });
+    let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+    let bytes = std::fs::read(f.store.root().join("workspaces.json")).unwrap();
+    let saved: gitterm_core::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        saved.workspaces[0].tabs[0].session_uid.as_deref(),
+        Some(uid.as_str())
+    );
+    assert!(f.calls.try_recv().is_err(), "an unsent tab stays a draft");
+    send(&pane, cx);
+    let mut stream = call(&f, cx);
+    let ClaudeChatOpen::Start { start_json } = &stream.open else {
+        panic!("expected a registered open");
+    };
+    let start: remote_chat::RemoteClaudeChatStart = serde_json::from_str(start_json).unwrap();
+    assert_eq!(start.workspace_uid.as_deref(), Some(WORKSPACE_UID));
+    assert_eq!(start.session_uid, uid);
+    opened(&stream, 0, false);
+    receive_command(&mut stream, cx);
+    detach(&pane, stream, &f, cx);
 }
 
 #[gpui::test]
-fn tru150_r3a_no_link_history_reopen_stays_app_hosted(cx: &mut TestAppContext) {
+fn tru150_r3a_off_history_reopen_still_uses_the_agent(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, _link, cx) = fixture(cx, true, false, true, 0);
+    reopen(&shell, "r3a-off", cx);
+    let pane = chat(&shell, cx);
+    assert!(pane.read_with(cx, |pane, _| pane.is_agent_local()));
+    let stream = assert_start(&f, "r3a-off", cx);
+    opened(&stream, 0, false);
+    detach(&pane, stream, &f, cx);
+}
+
+#[gpui::test]
+fn tru150_r3a_no_link_keeps_the_chat_without_launching(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, _link, cx) = fixture(cx, true, true, false, 0);
     reopen(&shell, "r3a-no-link", cx);
-    assert!(!chat(&shell, cx).read_with(cx, |pane, _| pane.is_agent_local()));
+    let pane = chat(&shell, cx);
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.durable_open_saved)
+    });
+    let receipt = pane.update(cx, |pane, cx| pane.submit_prompt("draft".into(), cx));
+    assert!(
+        matches!(receipt.state, ReceiptState::Rejected(error) if error == "GitTerm agent unavailable on this Mac")
+    );
+    assert!(pane.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
     assert!(f.calls.try_recv().is_err());
 }
 

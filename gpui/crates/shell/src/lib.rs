@@ -1569,15 +1569,25 @@ impl Shell {
             );
             return;
         }
+        if self.live_chat_enabled(cx)
+            && self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .is_some_and(|w| {
+                    !w.is_legacy_remote() && workspace_config::workspace_remote_id(w).is_none()
+                })
+        {
+            if let Err(error) = self.new_live_claude_chat(workspace, history, window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Open Claude chat: {error:#}"));
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let remote = match self.remote_chat_binding(workspace, cx) {
-            Ok(remote) => remote.or_else(|| {
-                self.owner
-                    .read(cx)
-                    .iced_workspace(workspace)
-                    .and_then(|workspace| {
-                        local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
-                    })
-            }),
+            Ok(binding) => binding,
             Err(error) => {
                 self.owner.update(cx, |owner, cx| {
                     owner.error = Some(format!("Start remote chat: {error:#}"));
@@ -1586,37 +1596,6 @@ impl Shell {
                 return;
             }
         };
-        if remote.as_ref().is_some_and(|binding| binding.agent_local)
-            && let Some(saved) = &history
-            && let Some(id) = &saved.session_id
-        {
-            let mut tab = self
-                .owner
-                .read(cx)
-                .iced_workspace(workspace)
-                .and_then(|workspace| {
-                    workspace
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.chat_session_id.as_ref() == Some(id))
-                })
-                .cloned()
-                .unwrap_or_else(|| {
-                    chat::resume::tab(&saved.cwd, saved.uid.clone(), Some(id.clone()))
-                });
-            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
-                chat::saved_history_config(catalog.workspaces(), Some(id)).cloned()
-            }) {
-                tab.agent_config = Some(config);
-            }
-            if let Err(error) = self.mount_opened_live_chat(workspace, tab, None, window, cx) {
-                self.owner.update(cx, |owner, cx| {
-                    owner.error = Some(format!("Open agent chat: {error:#}"));
-                    cx.notify();
-                });
-            }
-            return;
-        }
         let cwd = remote
             .as_ref()
             .and_then(|_| {
@@ -1687,6 +1666,50 @@ impl Shell {
         self.workspace_mut_for_context(workspace).active_session = Some(id);
         self.show_pane(&pane_id, window, cx);
     }
+    fn new_live_claude_chat(
+        &mut self,
+        workspace: WorkspaceId,
+        history: Option<chat::SavedChat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        if let Some(saved) = history
+            && let Some(id) = saved.session_id
+        {
+            let mut tab = self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(|row| {
+                    row.tabs
+                        .iter()
+                        .find(|tab| tab.chat_session_id.as_ref() == Some(&id))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    chat::resume::tab(
+                        &saved.cwd,
+                        uuid::Uuid::new_v4().to_string(),
+                        Some(id.clone()),
+                    )
+                });
+            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
+                chat::saved_history_config(catalog.workspaces(), Some(&id)).cloned()
+            }) {
+                tab.agent_config = Some(config);
+            }
+            return self.mount_opened_live_chat(workspace, tab, None, window, cx);
+        }
+        let cwd = self
+            .session_working_directory(workspace, cx)
+            .or_else(|| self.data.terminal_cwd(workspace, cx))
+            .context("Chat checkout unavailable")?;
+        let mut tab = chat::resume::tab(&cwd, uuid::Uuid::new_v4().to_string(), None);
+        tab.agent_config = Some(chat::initial_live_config(cx));
+        self.mount_live_chat(workspace, tab, None, true, window, cx)
+    }
+
     fn active_saved_workspace_target(
         &self,
         cx: &App,

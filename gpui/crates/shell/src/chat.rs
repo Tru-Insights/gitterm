@@ -1,6 +1,8 @@
 //! Native chat composition. The shared workspace owner retains these entities;
 //! docking/hiding never installs another runtime receiver.
 mod acp;
+#[cfg(all(test, unix))]
+pub(crate) mod agent_fixture;
 #[cfg(test)]
 mod auth;
 mod background;
@@ -174,7 +176,8 @@ impl Controller {
             ChatIntent::Answer { answer, .. } => answer.as_ref(),
             intent => intent,
         };
-        if !self.live
+        if !self.remote
+            && !self.live
             && matches!(
                 answer,
                 ChatIntent::Permission {
@@ -476,7 +479,6 @@ pub(crate) fn with_held(
 
 struct DeferredLive {
     services: gitterm_core::preview::service::ServiceContext,
-    preview_root: PathBuf,
     caller: String,
     workspace: Option<crate::data::WorkspaceId>,
     settings: Rc<std::cell::RefCell<gitterm_gpui_chat::composer::LaunchSettings>>,
@@ -491,6 +493,8 @@ pub(crate) struct ChatPane {
     deferred_live: Option<DeferredLive>,
     remote: Option<remote::Binding>,
     durable_open_saved: bool,
+    attach_after_save: bool,
+    agent_delivery_after_save: bool,
     #[cfg(unix)]
     preview_start: Option<gpui::Task<()>>,
     durable_open_save: Option<gpui::Task<()>>,
@@ -643,7 +647,6 @@ impl ChatPane {
             policy::ChatLaunchPolicy::Live { services } => (
                 Some(DeferredLive {
                     services,
-                    preview_root: preview.root().to_path_buf(),
                     caller: controller.target.session_uid.clone(),
                     workspace: cx
                         .try_global::<crate::work_sidebar::IcedWorkSource>()
@@ -662,6 +665,8 @@ impl ChatPane {
             deferred_live,
             remote: None,
             durable_open_saved: false,
+            attach_after_save: false,
+            agent_delivery_after_save: false,
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
@@ -875,7 +880,8 @@ impl ChatPane {
         if let Some(error) = &self.resume_error {
             return Receipt::rejected(error.clone());
         }
-        if self.durable_host_workspace_uid().is_some()
+        if (self.durable_host_workspace_uid().is_some()
+            || (self.is_agent_local() && self.live_tab.is_some()))
             && !self.durable_open_saved
             && matches!(&intent, ChatIntent::Send { .. })
         {
@@ -895,6 +901,27 @@ impl ChatPane {
                 if let Err(error) = gitterm_core::chat::types::validate_images(images) {
                     return Receipt::rejected(error);
                 }
+            }
+            if self.controller.live
+                && self.controller.config.backend()
+                    == gitterm_core::chat::types::AgentBackend::Claude
+                && self.remote.is_none()
+                && crate::local_agent::ready_binding(cx).is_none()
+            {
+                return Receipt::rejected("GitTerm agent unavailable on this Mac");
+            }
+            if matches!(
+                self.controller.config.backend(),
+                gitterm_core::chat::types::AgentBackend::Claude
+            ) && self
+                .remote
+                .as_ref()
+                .is_none_or(|binding| binding.agent_local)
+                && self.durable_host_workspace_uid().is_none()
+            {
+                return Receipt::rejected(
+                    "The workspace has no stable identity for the GitTerm agent",
+                );
             }
             if let Err(error) = self.launch_live(host, cx) {
                 self.shutdown_runtime(cx);
@@ -950,7 +977,7 @@ impl ChatPane {
     ) -> Option<FactsJob> {
         use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
         if !self.controller.live
-            || self.remote.is_some()
+            || self.is_remote()
             || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
         {
             return None;
@@ -1095,71 +1122,13 @@ impl ChatPane {
         ) {
             return self.launch_acp(host, cx);
         }
-        if self.remote.is_some() {
-            return self.launch_remote(None, host, cx);
+        if self.remote.is_none() {
+            let binding = crate::local_agent::ready_binding(cx)
+                .context("Agent unavailable on this Mac. Retry once the GitTerm agent is ready.")?;
+            self.remote = Some(binding);
+            self.controller.remote = true;
         }
-        let launch = self
-            .deferred_live
-            .as_ref()
-            .context("Live chat already launched")?;
-        // Resolve descriptors while the caller and matching host are still on
-        // the UI thread, before the runtime does any asynchronous preparation.
-        let servers = live_mcp_servers(&launch.services, &launch.caller, host, true, cx)?;
-        let settings = launch.settings.borrow().clone();
-        let workspace = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .and_then(|source| source.owner.upgrade())
-            .and_then(|owner| {
-                let owner = owner.read(cx);
-                owner.iced_workspace(launch.workspace?).cloned()
-            });
-        let (status, receiver) = std::sync::mpsc::channel();
-        let mut config = live_config(
-            self.saved.cwd.clone(),
-            &settings,
-            servers,
-            workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.claude_in_chrome),
-        );
-        config.resume = self.saved.session_id.clone();
-        let claim = match &self.live_claim {
-            Some(claim) => claim.clone(),
-            None => Arc::new(provider::ConversationClaim::claim(
-                &launch.services,
-                &launch.caller,
-            )?),
-        };
-        if let Some(id) = &config.resume {
-            claim.provider_id(id)?;
-        }
-        let (runtime, events) = provider::start_live_claimed(
-            &launch.services,
-            config,
-            launch.preview_root.clone(),
-            claim.clone(),
-            provider::LiveInstructions {
-                workspace_off: workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.guidelines_off),
-                places: workspace
-                    .as_ref()
-                    .and_then(gitterm_core::guidelines::config_document_places),
-                status,
-            },
-        )?;
-        if let Some(tab) = &mut self.live_tab {
-            tab.tab.agent_config = Some(gitterm_core::chat::types::AgentBackendConfig::Claude {
-                model: settings.model.clone(),
-                permission_mode: Some(settings.permission_mode.clone()),
-                effort: settings.effort.clone(),
-            });
-        }
-        self.live_claim = Some(claim);
-        self.controller.seed_launch(&settings);
-        self.guidelines_status = Some(receiver);
-        self.attach_runtime(runtime, events, cx);
-        Ok(())
+        self.launch_remote(None, host, cx)
     }
     /// Sends `text` as a user turn the way the composer does, for the task
     /// host's result delivery. The receipt is the composer's own:
@@ -1244,6 +1213,8 @@ impl ChatPane {
             deferred_live: None,
             remote: None,
             durable_open_saved: false,
+            attach_after_save: false,
+            agent_delivery_after_save: false,
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
@@ -1380,9 +1351,18 @@ impl ChatPane {
             .is_some_and(|binding| !binding.agent_local)
     }
     pub(crate) fn is_agent_local(&self) -> bool {
-        self.remote
-            .as_ref()
-            .is_some_and(|binding| binding.agent_local)
+        if let Some(binding) = &self.remote {
+            return binding.agent_local;
+        }
+        self.controller.live
+            && self.controller.config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+            && self.live_tab.as_ref().is_some_and(|tab| {
+                tab.legacy_session.is_none()
+                    && !matches!(
+                        tab.location,
+                        Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                    )
+            })
     }
     pub(crate) fn cwd(&self) -> &std::path::Path {
         &self.saved.cwd
@@ -1455,20 +1435,25 @@ impl ChatPane {
     pub(crate) fn host_delivery_closing(&self) -> bool {
         self.host_delivery_closing
     }
-    pub fn close(&mut self, cx: &mut Context<Self>) {
+    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
         self.host_delivery_closing = true;
+        let agent_owns_recorder =
+            self.is_agent_local() && self.controller.runtime.is_some() && self.controller.ready;
         if let Some(runtime) = &self.controller.runtime {
             runtime.close_turn_snapshots();
         }
         if !self.stop_runtime(cx) {
             self.host_delivery_closing = false;
-            return;
+            return false;
         }
-        self.cleanup_turn_snapshots(cx);
+        if !agent_owns_recorder {
+            self.cleanup_turn_snapshots(cx);
+        }
         self.view.update(cx, |view, cx| {
             view.set_read_only(Some("Chat closed".into()), cx)
         });
         cx.notify();
+        true
     }
     /// Explicit Stop also stops remote chats; app quit only detaches them.
     /// Snapshot deletion belongs to Close/Done, not process teardown.
@@ -1559,8 +1544,18 @@ impl ChatPane {
         if let Some(id) = self.controller.adapter.state().session_id.clone() {
             self.saved.session_id = Some(id);
         }
-        self.saved.records = self
-            .controller
+        if !self.controller.live
+            || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
+        {
+            self.saved.records = self.project_records();
+        }
+        if !self.controller.live {
+            cx.emit(self.saved.clone());
+        }
+        cx.notify();
+    }
+    fn project_records(&self) -> Vec<Record> {
+        self.controller
             .adapter
             .state()
             .conversation
@@ -1599,12 +1594,19 @@ impl ChatPane {
                 }),
                 _ => None,
             })
-            .collect();
-        if !self.controller.live {
-            cx.emit(self.saved.clone());
-        }
-        cx.notify();
+            .collect()
     }
+    fn agent_delivery_open_failed(&self, cx: &mut gpui::App) {
+        if let Some(host) = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|host| host.0.clone())
+        {
+            host.update(cx, |host, _| {
+                host.agent_delivery_open_failed(&self.saved.uid)
+            });
+        }
+    }
+
     pub(crate) fn receive_runtime_event(
         &mut self,
         source: &RuntimeStamp,
@@ -1635,6 +1637,12 @@ impl ChatPane {
                 return;
             }
             self.agent_registered(chat_id, cx);
+            return;
+        }
+        if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRecoveryRequired { reason }) = &event {
+            self.resume_error = Some(reason.clone());
+            self.agent_delivery_open_failed(cx);
+            cx.notify();
             return;
         }
         if let Some(task_id) = self.controller.target.task_id.clone()
@@ -1703,7 +1711,7 @@ impl ChatPane {
         if self.controller.live
             && let RuntimeEvent::Harness(event) = &event
         {
-            if self.remote.is_none()
+            if !self.is_remote()
                 && self.controller.config.backend()
                     == gitterm_core::chat::types::AgentBackend::Claude
             {
@@ -1796,6 +1804,7 @@ impl ChatPane {
             cx.emit(TurnEnded(rate_limit));
         }
         if exited {
+            self.agent_delivery_open_failed(cx);
             self.shutdown_runtime(cx);
             if matches!(
                 self.controller.config.backend(),
@@ -1908,9 +1917,8 @@ impl ChatPane {
     }
     /// The user turns this chat recorded, in order.
     pub(crate) fn user_prompts(&self) -> Vec<String> {
-        self.saved
-            .records
-            .iter()
+        self.project_records()
+            .into_iter()
             .filter_map(|record| match &record.entry {
                 Entry::UserPrompt(text) => Some(text.clone()),
                 _ => None,
@@ -2210,6 +2218,7 @@ impl Render for ChatPane {
         self.view.update(cx, |view, cx| {
             view.set_appearance(crate::theme::chat_appearance(cx), cx);
             view.set_width(crate::theme::chat_width(cx), cx);
+            view.reject_unopened_draft(self.resume_error.as_deref(), window, cx);
         });
         if let Some(remote) = &self.remote {
             self.view.update(cx, |view, _| {
@@ -2341,6 +2350,15 @@ fn mcp_servers(
     }
     servers
 }
+pub(crate) fn initial_live_config(cx: &gpui::App) -> gitterm_core::chat::types::AgentBackendConfig {
+    let settings = controls::new_chat_selection(cx);
+    gitterm_core::chat::types::AgentBackendConfig::Claude {
+        model: settings.model,
+        permission_mode: Some(settings.permission_mode),
+        effort: settings.effort,
+    }
+}
+
 fn live_config(
     cwd: PathBuf,
     settings: &gitterm_gpui_chat::composer::LaunchSettings,

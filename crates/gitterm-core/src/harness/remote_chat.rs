@@ -496,7 +496,12 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     if !self.attached_once {
                         let msg = format!("could not start Claude on {}: {e}", self.remote);
                         remote_log(&msg);
-                        let _ = self.events.send(HarnessEvent::Error(msg));
+                        let error = if self.durable_open && e.is_failed_precondition() {
+                            HarnessEvent::RemoteChatRecoveryRequired { reason: msg }
+                        } else {
+                            HarnessEvent::Error(msg)
+                        };
+                        let _ = self.events.send(error);
                         let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
                         return;
                     }
@@ -704,6 +709,13 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                 })
                 .is_err()
         {
+            return false;
+        }
+        if info.read_only_reason.is_some_and(|reason| {
+            self.events
+                .send(HarnessEvent::RemoteChatRecoveryRequired { reason })
+                .is_err()
+        }) {
             return false;
         }
         self.chat_id = Some(info.chat_id);

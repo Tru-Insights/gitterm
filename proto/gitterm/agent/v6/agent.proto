@@ -346,6 +346,8 @@ message ClaudeChatOpened {
   // is replayed, the client reloads the history and continues from
   // head_seq. Redelivered state still follows.
   bool gap = 5;
+  // A saved chat may be attached for history without authorizing a resume.
+  optional string read_only_reason = 6;
 }
 
 message ClaudeChatHistoryRequest {

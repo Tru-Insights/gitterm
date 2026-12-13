@@ -1645,7 +1645,8 @@ impl ChatModel {
                 );
                 changed.push(self.note(RowKind::Status, scope, text));
             }
-            HarnessEvent::RemoteChatRegistered { .. } => {}
+            HarnessEvent::RemoteChatRegistered { .. }
+            | HarnessEvent::RemoteChatRecoveryRequired { .. } => {}
             // The unchanged Error that follows carries the visible text.
             HarnessEvent::SettingRejected { .. } => {}
         }

@@ -16,6 +16,8 @@ pub(crate) fn start(
 ) {
     assert!(pane.controller.live);
     assert!(pane.controller.runtime.is_none());
+    // The injected runtime stands in for a chat whose tab the agent already accepted.
+    pane.durable_open_saved = true;
     // Replay the same 3,000-turn records as H4 without issuing 18,000 live
     // persistence notifications before mounting the busy turn under test.
     for record in records {

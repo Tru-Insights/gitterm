@@ -3,7 +3,9 @@
 //! its snapshot recorder. The transport also accepts explicit `Launch` inputs
 //! for callers with a separate environment policy (such as fenced previews).
 
-use super::claude::{ClaudeMcpServer, ClaudeSessionConfig, Launch, SnapshotRecorder};
+use super::claude::ClaudeMcpServer;
+#[cfg(any(feature = "claude-native-host", test))]
+use super::claude::{ClaudeSessionConfig, Launch, SnapshotRecorder};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -34,6 +36,7 @@ pub fn child_path() -> OsString {
 }
 
 /// Locate the `claude` executable on the child PATH.
+#[cfg(any(feature = "claude-native-host", test))]
 pub fn resolve_claude_program() -> Result<PathBuf, String> {
     let path = child_path();
     std::env::split_paths(&path)
@@ -50,6 +53,7 @@ pub fn resolve_claude_program() -> Result<PathBuf, String> {
 /// Compose the standard local launch with the host's existing recorder.
 /// Executable resolution is separate so hosts retain their discovery order;
 /// MCP overrides affect the child's env, never the executable selected earlier.
+#[cfg(any(feature = "claude-native-host", test))]
 pub fn local_launch(
     config: ClaudeSessionConfig,
     program: PathBuf,

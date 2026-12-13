@@ -229,6 +229,10 @@ pub enum HarnessEvent {
     RemoteChatRegistered {
         chat_id: String,
     },
+    /// An authenticated agent permits history but has withheld execution.
+    RemoteChatRecoveryRequired {
+        reason: String,
+    },
     /// A remote chat lost its connection to the machine it runs on and is
     /// reconnecting (TRU-152). The chat keeps running there. Raised by the
     /// desktop's remote handle, never by a harness.
