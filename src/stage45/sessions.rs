@@ -945,3 +945,37 @@ fn stage_a_iced_corrupt_file_is_quarantined_and_schedules_a_visible_warning() {
     assert_eq!(WorkspacesFile::load().unwrap().workspaces[0].name, "alpha");
     assert!(!app.workspaces_dirty);
 }
+
+#[test]
+fn reusing_a_closed_row_skips_chat_owners_and_clears_done_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_tabs(dir.path());
+    let folder = app.workspaces[0].dir.clone();
+    let mut chat_owner = app.workspace_config(&app.workspaces[0]);
+    chat_owner.name = "Owns a chat".into();
+    chat_owner.active = false;
+    chat_owner.chats = vec!["conversation-kept".into()];
+    let mut done = chat_owner.clone();
+    done.name = "Finished".into();
+    done.chats.clear();
+    done.done_at = Some("2026-01-02T00:00:00Z".into());
+    assert!(!done.tabs.is_empty());
+    app.closed_workspace_configs = vec![chat_owner, done];
+    let done_slot = config::WorkspaceUidSlot::default();
+    done_slot.set("done-row-uid".into()).unwrap();
+    app.closed_workspace_uid_slots = vec![(1, done_slot)];
+
+    let reused = app.take_closed_chatless_local(&folder, false).unwrap();
+    assert_eq!(reused.name, "Finished");
+    assert!(reused.tabs.is_empty());
+    assert_eq!(
+        reused.saved_uid.get().map(String::as_str),
+        Some("done-row-uid")
+    );
+    assert_eq!(app.closed_workspace_configs.len(), 1);
+    assert_eq!(app.closed_workspace_configs[0].name, "Owns a chat");
+    assert!(app.closed_workspace_uid_slots.is_empty());
+    // The chat owner stays a distinct workspace: nothing left to reuse.
+    assert!(app.take_closed_chatless_local(&folder, false).is_none());
+    assert_eq!(app.closed_workspace_configs.len(), 1);
+}

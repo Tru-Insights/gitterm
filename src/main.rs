@@ -14536,18 +14536,7 @@ impl App {
                         && paths_equal(&workspace.dir, &repository_dir)
                 })
                 .unwrap_or_else(|| {
-                    if let Some(closed_idx) = self.closed_workspace_configs.iter().position(|cfg| {
-                        paths_equal(Path::new(&cfg.dir), &repository_dir)
-                            && matches!(
-                                cfg.location,
-                                None | Some(config::WorkspaceLocationConfig::Local { .. })
-                            )
-                    }) {
-                        let (cfg, uid_slot) = self.take_closed_workspace(closed_idx);
-                        let mut owner = self.restore_workspace_from_config(&cfg, false);
-                        if let Some(slot) = uid_slot {
-                            owner.saved_uid = slot;
-                        }
+                    if let Some(owner) = self.take_closed_chatless_local(&repository_dir, false) {
                         repository_workspaces.push(owner);
                         return repository_workspaces.len() - 1;
                     }
@@ -14712,6 +14701,33 @@ impl App {
             ws.saved_uid = slot;
         }
         self.push_and_activate_workspace(ws)
+    }
+
+    /// Reuse a closed, chat-less local row for `dir` instead of creating a
+    /// second row for the same folder. These are the rows the save path used
+    /// to drop; a row that owns chats stays a distinct workspace. A done row
+    /// comes back tabless, as in `reopen_closed_local_workspace`.
+    fn take_closed_chatless_local(&mut self, dir: &Path, default_tab: bool) -> Option<Workspace> {
+        let index = self.closed_workspace_configs.iter().position(|cfg| {
+            cfg.chats.is_empty()
+                && paths_equal(Path::new(&cfg.dir), dir)
+                && matches!(
+                    cfg.location,
+                    None | Some(config::WorkspaceLocationConfig::Local { .. })
+                )
+        })?;
+        let (mut cfg, uid_slot) = self.take_closed_workspace(index);
+        if cfg.done_at.is_some() {
+            cfg.tabs.clear();
+            cfg.bottom_terminals.clear();
+            cfg.active_tab = None;
+        }
+        self.drop_tabs_open_elsewhere(&mut cfg);
+        let mut workspace = self.restore_workspace_from_config(&cfg, default_tab);
+        if let Some(slot) = uid_slot {
+            workspace.saved_uid = slot;
+        }
+        Some(workspace)
     }
 
     fn take_closed_workspace(
@@ -21636,19 +21652,7 @@ impl App {
         // If no workspaces were loaded, create one from the current directory
         if app.workspaces.is_empty() {
             let dir = cwd;
-            let closed_idx = app.closed_workspace_configs.iter().position(|cfg| {
-                paths_equal(Path::new(&cfg.dir), &dir)
-                    && matches!(
-                        cfg.location,
-                        None | Some(config::WorkspaceLocationConfig::Local { .. })
-                    )
-            });
-            let workspace = if let Some(index) = closed_idx {
-                let (cfg, uid_slot) = app.take_closed_workspace(index);
-                let mut workspace = app.restore_workspace_from_config(&cfg, true);
-                if let Some(slot) = uid_slot {
-                    workspace.saved_uid = slot;
-                }
+            let workspace = if let Some(workspace) = app.take_closed_chatless_local(&dir, true) {
                 workspace
             } else {
                 let initial = gitterm_core::workspace_config::initial_workspace(&dir);
