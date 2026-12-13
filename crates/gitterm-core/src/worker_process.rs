@@ -26,6 +26,41 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
     })
 }
 
+/// Checks restart evidence without accepting an inspection error as an exit.
+pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+    if identity.pid <= 1
+        || identity.pid > i32::MAX as u32
+        || identity
+            .birth
+            .parse::<u64>()
+            .map_or(true, |birth| birth == 0)
+    {
+        return Err(format!(
+            "invalid recorded worker identity for PID {}",
+            identity.pid
+        ));
+    }
+    if SystemProcesses
+        .current(identity.pid)?
+        .is_some_and(|process| process.birth == identity.birth)
+    {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        // Agent worker children start a new process group. A surviving group
+        // can keep working in the checkout after its original leader exits.
+        if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!("inspect worker group {}: {error}", identity.pid));
+        }
+    }
+    Ok(false)
+}
+
 /// A missing or reused PID never grants signal authority.
 pub fn verify_identity(identity: &LaunchIdentity) -> Result<(), String> {
     let current = capture_identity(identity.pid)?;

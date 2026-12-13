@@ -1,6 +1,6 @@
 use super::model::*;
 use super::{validate_task, validate_task_transition};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -486,23 +486,65 @@ impl TaskStore {
         handoff: TaskHandoff,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
-        let mut task = self.get(task_id).cloned().ok_or_else(|| {
-            TaskStoreError::new(
-                "update handoff in",
-                &self.path,
-                format!("task {task_id} does not exist"),
-            )
-        })?;
+        self.update_handoff_and_report(task_id, handoff, timestamp, None)
+    }
+
+    /// Persist the task's handoff and its delegation result in the same commit.
+    /// An interrupted write cannot leave a finished handoff on a running worker.
+    pub(crate) fn update_handoff_and_report(
+        &mut self,
+        task_id: &str,
+        handoff: TaskHandoff,
+        timestamp: &str,
+        report: Option<(&str, HandoffStatus)>,
+    ) -> Result<(), TaskStoreError> {
+        const OPERATION: &str = "update handoff in";
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| {
+                TaskStoreError::new(
+                    OPERATION,
+                    &self.path,
+                    format!("task {task_id} does not exist"),
+                )
+            })?;
         if handoff.summary.trim().is_empty() {
             return Err(TaskStoreError::new(
-                "update handoff in",
+                OPERATION,
                 &self.path,
                 format!("task {task_id} handoff summary is empty"),
             ));
         }
+        if let Some((id, status)) = report {
+            let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
+            if !matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, .. } if child == task_id)
+            {
+                return Err(TaskStoreError::new(
+                    OPERATION,
+                    &self.path,
+                    format!("delegation {id} does not belong to task {task_id}"),
+                ));
+            }
+            let outcome = match status {
+                HandoffStatus::Done => DelegationStatus::Completed,
+                HandoffStatus::Blocked => DelegationStatus::Blocked,
+                HandoffStatus::Progress => unreachable!("progress does not publish a report"),
+            };
+            update_delegation_result(
+                &mut delegation,
+                outcome,
+                crate::delegations::worker_result(handoff.clone()),
+                timestamp,
+            )
+            .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
+            candidate.delegations[index] = delegation;
+        }
         task.handoff = Some(handoff);
         task.updated_at = timestamp.to_string();
-        self.replace(task)
+        self.commit_candidate(candidate)
     }
 
     pub fn begin_attempt(
@@ -857,8 +899,94 @@ impl TaskStore {
     /// returned count is tasks only; see `interrupted_delegations` for the
     /// delegations this touched.
     pub fn reconcile_after_restart(&mut self, timestamp: &str) -> Result<usize, TaskStoreError> {
+        self.reconcile_startup(timestamp, reconcile_legacy_delegations)
+    }
+
+    /// Reconcile using launch evidence from this store's owning host.
+    /// Missing or unreadable evidence keeps the checkout fenced.
+    pub fn reconcile_agent_after_restart(
+        &mut self,
+        timestamp: &str,
+        is_live: impl Fn(&LaunchIdentity) -> Result<bool, String>,
+    ) -> Result<usize, TaskStoreError> {
+        self.reconcile_startup(timestamp, |document, timestamp| {
+            let identities: HashMap<_, _> = document
+                .tasks
+                .iter()
+                .filter(|task| {
+                    task.executor == ExecutorTarget::Local
+                        && matches!(
+                            task.workspace.location,
+                            WorkspaceLocationIdentity::Local { .. }
+                        )
+                })
+                .flat_map(|task| {
+                    task.sessions.iter().filter_map(|session| {
+                        session.launch_identity.as_ref().map(|identity| {
+                            (
+                                (task.task_id.as_str(), session.task_session_id.as_str()),
+                                identity,
+                            )
+                        })
+                    })
+                })
+                .collect();
+            let mut changed = 0;
+            for delegation in &mut document.delegations {
+                if !delegation.status.is_active() && !delegation.worker_recovery_required {
+                    continue;
+                }
+                let dead = match &delegation.child {
+                    DelegationChild::TaskSession {
+                        task_id,
+                        task_session_id,
+                        ..
+                    } => {
+                        // A queued request can survive a crash between spawn and
+                        // session publication. Queue state alone cannot prove exit.
+                        let identity = task_session_id
+                            .as_deref()
+                            .and_then(|session| identities.get(&(task_id.as_str(), session)));
+                        match identity.map(|identity| is_live(identity)) {
+                            Some(Ok(false)) => true,
+                            evidence => {
+                                if !delegation.worker_recovery_required {
+                                    delegation.worker_recovery_required = true;
+                                    delegation.updated_at = timestamp.to_string();
+                                    changed += 1;
+                                }
+                                if let Some(Err(error)) = evidence {
+                                    eprintln!(
+                                        "[agent] worker {} recovery required: {error}",
+                                        delegation.delegation_id
+                                    );
+                                }
+                                false
+                            }
+                        }
+                    }
+                    _ => true,
+                };
+                if dead {
+                    if delegation.status.is_active() {
+                        delegation.status = DelegationStatus::Interrupted;
+                    }
+                    delegation.worker_recovery_required = false;
+                    delegation.updated_at = timestamp.to_string();
+                    changed += 1;
+                }
+            }
+            changed
+        })
+    }
+
+    fn reconcile_startup(
+        &mut self,
+        timestamp: &str,
+        reconcile_delegations: impl FnOnce(&mut TaskStoreDocument, &str) -> usize,
+    ) -> Result<usize, TaskStoreError> {
         let mut candidate = self.document.clone();
-        let interrupted_delegations = reconcile_delegations_in(&mut candidate, timestamp);
+        let changed_delegations = reconcile_delegations(&mut candidate, timestamp);
         let mut reconciled = 0;
         for task in &mut candidate.tasks {
             if task.executor != ExecutorTarget::Local || !task.lifecycle.is_active() {
@@ -886,7 +1014,7 @@ impl TaskStore {
                 Some("GitTerm restarted while this local execution was active".to_string());
             reconciled += 1;
         }
-        if reconciled > 0 || interrupted_delegations > 0 {
+        if reconciled > 0 || changed_delegations > 0 {
             self.commit_candidate(candidate)?;
         }
         Ok(reconciled)
@@ -1092,25 +1220,13 @@ impl TaskStore {
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "complete delegation in";
         let (index, mut delegation) = self.delegation_for_update(OPERATION, delegation_id)?;
-        if !delegation.status.accepts_completion() {
-            return Err(TaskStoreError::new(
-                OPERATION,
-                &self.path,
-                format!(
-                    "delegation {delegation_id} is already {}",
-                    delegation.status.label()
-                ),
-            ));
-        }
-        if delegation.status == DelegationStatus::Blocked {
-            delegation.dismissed_at = None;
-        }
-        // Delivery belongs to the report, not the worker's whole lifetime.
-        delegation.delivered = false;
-        delegation.delivered_at = None;
-        delegation.status = DelegationStatus::Completed;
-        delegation.result = Some(result);
-        delegation.updated_at = timestamp.to_string();
+        update_delegation_result(
+            &mut delegation,
+            DelegationStatus::Completed,
+            result,
+            timestamp,
+        )
+        .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
         self.commit_delegation(index, delegation)
     }
 
@@ -1126,32 +1242,13 @@ impl TaskStore {
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "block delegation in";
         let (index, mut delegation) = self.delegation_for_update(OPERATION, delegation_id)?;
-        if delegation.kind != DelegationKind::Implement {
-            return Err(TaskStoreError::new(
-                OPERATION,
-                &self.path,
-                format!(
-                    "delegation {delegation_id} is a {}, and only workers report blocked",
-                    delegation.kind.label()
-                ),
-            ));
-        }
-        if !delegation.status.accepts_completion() {
-            return Err(TaskStoreError::new(
-                OPERATION,
-                &self.path,
-                format!(
-                    "delegation {delegation_id} is already {}",
-                    delegation.status.label()
-                ),
-            ));
-        }
-        delegation.status = DelegationStatus::Blocked;
-        delegation.result = Some(result);
-        delegation.delivered = false;
-        delegation.delivered_at = None;
-        delegation.dismissed_at = None;
-        delegation.updated_at = timestamp.to_string();
+        update_delegation_result(
+            &mut delegation,
+            DelegationStatus::Blocked,
+            result,
+            timestamp,
+        )
+        .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
         self.commit_delegation(index, delegation)
     }
 
@@ -1238,6 +1335,14 @@ impl TaskStore {
                 )
             })
             .collect()
+    }
+
+    pub fn worker_requiring_recovery(&self, task_id: &str) -> Option<&Delegation> {
+        self.delegations().iter().find(|delegation| {
+            delegation.worker_recovery_required
+                && matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, .. }
+                    if child == task_id)
+        })
     }
 
     /// Match the session, not the whole task: user-opened siblings restore.
@@ -1582,7 +1687,38 @@ fn cleanup_temporary_file(path: &Path, primary_error: String) -> String {
     }
 }
 
-fn reconcile_delegations_in(document: &mut TaskStoreDocument, timestamp: &str) -> usize {
+fn update_delegation_result(
+    delegation: &mut Delegation,
+    status: DelegationStatus,
+    result: DelegationResult,
+    timestamp: &str,
+) -> Result<(), String> {
+    let id = &delegation.delegation_id;
+    if status == DelegationStatus::Blocked && delegation.kind != DelegationKind::Implement {
+        return Err(format!(
+            "delegation {id} is a {}, and only workers report blocked",
+            delegation.kind.label()
+        ));
+    }
+    if !delegation.status.accepts_completion() {
+        return Err(format!(
+            "delegation {id} is already {}",
+            delegation.status.label()
+        ));
+    }
+    if status == DelegationStatus::Blocked || delegation.status == DelegationStatus::Blocked {
+        delegation.dismissed_at = None;
+    }
+    delegation.delivered = false;
+    delegation.delivered_at = None;
+    delegation.worker_recovery_required = false;
+    delegation.status = status;
+    delegation.result = Some(result);
+    delegation.updated_at = timestamp.to_string();
+    Ok(())
+}
+
+fn reconcile_legacy_delegations(document: &mut TaskStoreDocument, timestamp: &str) -> usize {
     let tasks: HashSet<&str> = document
         .tasks
         .iter()

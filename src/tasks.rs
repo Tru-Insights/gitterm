@@ -651,6 +651,60 @@ mod tests {
     }
 
     #[test]
+    fn agent_restart_retries_an_interrupted_reconcile_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(TASKS_FILE_NAME);
+        let mut store = TaskStore::load(&path).unwrap();
+        store.insert(sample_task("task-1")).unwrap();
+        store
+            .insert_delegation(worker_delegation("worker", "task-1"))
+            .unwrap();
+        add_session(&mut store, "task-1", "session-1");
+        let mut task = store.get("task-1").unwrap().clone();
+        task.sessions[0].launch_identity = Some(LaunchIdentity {
+            pid: 42,
+            birth: "10".into(),
+        });
+        store.replace(task).unwrap();
+        store
+            .attach_worker_session("worker", "session-1", None, "t2")
+            .unwrap();
+
+        let archive = temp.path().join("archive.json");
+        fs::rename(&path, &archive).unwrap();
+        fs::create_dir(&path).unwrap();
+        let revision = store.revision();
+        assert!(store
+            .reconcile_agent_after_restart("t3", |_| Ok(false))
+            .is_err());
+        assert_eq!(store.revision(), revision);
+        assert_eq!(
+            store.delegation("worker").unwrap().status,
+            DelegationStatus::Running
+        );
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(archive, &path).unwrap();
+        store
+            .reconcile_agent_after_restart("t4", |identity| {
+                assert_eq!((identity.pid, identity.birth.as_str()), (42, "10"));
+                Ok(false)
+            })
+            .unwrap();
+        let persisted = fs::read(&path).unwrap();
+        let mut reloaded = TaskStore::load(&path).unwrap();
+        assert_eq!(reloaded.delegation("worker").unwrap().updated_at, "t4");
+        assert_eq!(
+            reloaded.delegation("worker").unwrap().status,
+            DelegationStatus::Interrupted
+        );
+        reloaded
+            .reconcile_agent_after_restart("t5", |_| panic!("worker already reconciled"))
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), persisted);
+    }
+
+    #[test]
     fn a_new_worker_supersedes_a_blocked_worker_atomically_and_keeps_its_report() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(TASKS_FILE_NAME);

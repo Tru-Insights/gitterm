@@ -1,6 +1,6 @@
 //! Opt-in task owner. The kernel lock outlives ingress and the worker barrier.
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -85,14 +85,13 @@ impl AgentTaskHost {
         gitterm_core::state_lock::separate_agent_root(agent_root, root)
             .map_err(|e| e.to_string())?;
         let path = TaskStore::path_for_config_root(root);
-        refuse_live_launches(&TaskStore::load(&path).map_err(|e| e.to_string())?)?;
         let Some(lock) = StateLock::try_acquire(root, TASK_LOCK_FILE).map_err(|e| e.to_string())?
         else {
             eprintln!("[agent] task ownership refused: task lock is busy");
             return Ok(None);
         };
-        // Re-read under the lock before any backup/reconciliation write.
-        refuse_live_launches(&TaskStore::load(&path).map_err(|e| e.to_string())?)?;
+        let mut store = TaskStore::load(&path).map_err(|e| e.to_string())?;
+        refuse_live_launches(&store)?;
         std::fs::create_dir_all(agent_root)
             .map_err(|e| format!("create task agent directory: {e}"))?;
         let config =
@@ -173,11 +172,12 @@ impl AgentTaskHost {
         }
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
-        let (store, _) = gitterm_core::task_host::load_task_store_for_startup(
-            path,
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .map_err(|e| e.to_string())?;
+        store
+            .reconcile_agent_after_restart(
+                &chrono::Utc::now().to_rfc3339(),
+                gitterm_core::worker_process::recorded_launch_is_live,
+            )
+            .map_err(|error| error.to_string())?;
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
         let mut executor = Executor::new(
@@ -537,10 +537,30 @@ impl Drop for AgentTaskHost {
 }
 
 fn refuse_live_launches(store: &TaskStore) -> Result<(), String> {
+    use gitterm_core::tasks::DelegationChild;
+    // A delegated session has a durable checkout fence during recovery.
+    // Other saved launches have no such fence and must already be drained.
+    let recovering: HashSet<_> = store
+        .delegations()
+        .iter()
+        .filter_map(|delegation| match &delegation.child {
+            DelegationChild::TaskSession {
+                task_id,
+                task_session_id: Some(session),
+                ..
+            } if delegation.status.is_active() || delegation.worker_recovery_required => {
+                Some((task_id.as_str(), session.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
     for task in store.tasks() {
         for session in &task.sessions {
+            if recovering.contains(&(task.task_id.as_str(), session.task_session_id.as_str())) {
+                continue;
+            }
             if let Some(identity) = &session.launch_identity {
-                let live = launch_is_live(identity)?;
+                let live = gitterm_core::worker_process::recorded_launch_is_live(identity)?;
                 if live {
                     return Err(format!(
                         "task ownership refused: live launch in task {}, session {}",
@@ -551,21 +571,6 @@ fn refuse_live_launches(store: &TaskStore) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn launch_is_live(identity: &gitterm_core::tasks::model::LaunchIdentity) -> Result<bool, String> {
-    Ok(
-        gitterm_core::worker_process::macos::recorded_launch_info(identity.pid)?
-            .is_some_and(|process| process.start_us.to_string() == identity.birth),
-    )
-}
-#[cfg(not(target_os = "macos"))]
-fn launch_is_live(identity: &gitterm_core::tasks::model::LaunchIdentity) -> Result<bool, String> {
-    Err(format!(
-        "cannot inspect prior launch identity {} on this platform",
-        identity.pid
-    ))
 }
 
 pub(super) struct AgentDeliverySink(pub(super) Weak<LocalHost>);

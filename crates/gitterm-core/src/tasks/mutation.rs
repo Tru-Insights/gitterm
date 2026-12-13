@@ -768,11 +768,20 @@ impl TaskAuthority {
             return Err(format!("checkout {} is the worktree of archived task \"{}\" ({}); delegate to another checkout", checkout.display(), task.title, task.task_id));
         }
         check_destination(checkout, &task.repository, facts)?;
+        if let Some(worker) = store.worker_requiring_recovery(task_id) {
+            return Err(format!(
+                "Worker recovery required for delegation {} before using checkout {}",
+                worker.delegation_id,
+                checkout.display()
+            ));
+        }
         let blocked = store.open_worker_delegations(task_id);
-        if let Some(open) = blocked
-            .iter()
-            .find(|d| d.status != DelegationStatus::Blocked)
-        {
+        if let Some(open) = blocked.iter().find(|d| {
+            !matches!(
+                d.status,
+                DelegationStatus::Blocked | DelegationStatus::Interrupted
+            )
+        }) {
             return Err(format!("checkout {} is task \"{}\"'s worktree, and worker delegation {} is still open there; wait for its report, or stop tracking it, before handing that checkout more work", checkout.display(), task.title, open.delegation_id));
         }
         let live = facts.sessions.iter().any(|state| {

@@ -1677,6 +1677,7 @@ impl IcedFixture {
             options: Default::default(),
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            worker_recovery_required: false,
         };
         let document = TaskStoreDocument {
             tasks: vec![task, other],

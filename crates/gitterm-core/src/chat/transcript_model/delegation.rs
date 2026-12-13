@@ -50,6 +50,8 @@ pub struct Control {
     pub primary: bool,
     pub action: TranscriptAction,
 }
+const RECOVERY_REQUIRED: &str =
+    "GitTerm could not verify the earlier worker exited. Its checkout is fenced until recovery.";
 impl DelegationCard {
     pub fn is_worker(&self) -> bool {
         self.delegation.kind == DelegationKind::Implement
@@ -62,6 +64,9 @@ impl DelegationCard {
             .filter(|s| !s.is_empty())
     }
     pub fn worker_state(&self) -> &str {
+        if self.delegation.worker_recovery_required {
+            return "recovery_required";
+        }
         self.worker_text("session_state")
             .unwrap_or(self.delegation.status.label())
     }
@@ -176,6 +181,7 @@ impl DelegationCard {
                 )
             }
             "requested" => "queued".into(),
+            "recovery_required" => "worker recovery required".into(),
             "waiting" => "needs you".into(),
             "exited" => "worker exited".into(),
             "completed" if !self.is_worker() => self.findings().map_or_else(
@@ -237,6 +243,7 @@ impl DelegationCard {
                 ));
             }
             let banner = match self.worker_state() {
+                "recovery_required" => Some(RECOVERY_REQUIRED),
                 "waiting" => Some("The worker is waiting for you. Open its tab to answer."),
                 "exited" => Some(
                     "The worker stopped without reporting. Open its tab, or the task, to resume it.",
@@ -383,6 +390,7 @@ impl DelegationCard {
             }
             let failed = failed_message(d, "The worker failed").to_owned();
             match self.worker_state() {
+                "recovery_required" => parts.push(CardPart::Banner(RECOVERY_REQUIRED.into())),
                 "waiting" => parts.push(CardPart::Banner(
                     "The worker is waiting for you. Open its tab to answer.".into(),
                 )),

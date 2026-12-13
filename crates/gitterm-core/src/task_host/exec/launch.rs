@@ -156,13 +156,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .caller
             .map(|uid| self.callers.caller(uid))
             .transpose()?;
-        let task = self
-            .host
-            .store()
-            .as_ref()
-            .and_then(|store| store.get(&launch.task_id))
-            .cloned()
-            .ok_or_else(|| format!("Task {} is not available", launch.task_id))?;
+        let missing = || format!("Task {} is not available", launch.task_id);
+        let store = self.host.store().as_ref().ok_or_else(missing)?;
+        let task = store.get(&launch.task_id).cloned().ok_or_else(missing)?;
+        if let Some(delegation) = store.worker_requiring_recovery(&launch.task_id) {
+            return Err(format!(
+                "Worker recovery required for delegation {} before launching a worker",
+                delegation.delegation_id
+            ));
+        }
         let worktree = task
             .worktree
             .path

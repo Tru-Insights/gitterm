@@ -304,6 +304,220 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
         .is_some());
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path();
+    let path = root.join("tasks.json");
+    let mut store = TaskStore::load(&path).unwrap();
+    let parent = pane(root);
+    let time = "2026-01-01T00:00:00Z";
+    let mut delegation_ids = Vec::new();
+    for (name, identity) in [
+        (
+            "dead",
+            Some(LaunchIdentity {
+                pid: i32::MAX as u32,
+                birth: "1".into(),
+            }),
+        ),
+        (
+            "unknown",
+            Some(LaunchIdentity {
+                pid: 42,
+                birth: "unknown".into(),
+            }),
+        ),
+        ("finished", None),
+    ] {
+        let task = TaskRecord::new_draft(
+            NewTaskRecord {
+                task_id: TaskRecord::fresh_id(),
+                title: name.into(),
+                objective: "fixture".into(),
+                workspace: WorkspaceIdentity {
+                    name: "fixture".into(),
+                    location: WorkspaceLocationIdentity::Local {
+                        directory: root.into(),
+                    },
+                },
+                repository: RepositoryIdentity {
+                    common_dir: root.join(".git"),
+                    remote_url: None,
+                },
+                issue: None,
+                base: GitBase {
+                    reference: "main".into(),
+                    commit: "a".repeat(40),
+                },
+                branch: format!("task/{name}"),
+                executor: ExecutorTarget::Local,
+                harness: None,
+                stopping_boundary: StoppingBoundary::PlanOnly,
+            },
+            time,
+        );
+        let task_id = task.task_id.clone();
+        store.insert(task).unwrap();
+        let delegation = Delegation::new_requested(
+            NewDelegation {
+                kind: DelegationKind::Implement,
+                parent: DelegationParent {
+                    session_uid: parent.session_uid.clone(),
+                    chat_session_id: None,
+                    workspace: parent.workspace.clone(),
+                    cwd: root.into(),
+                },
+                child: DelegationChild::TaskSession {
+                    task_id: task_id.clone(),
+                    task_session_id: None,
+                    conversation: None,
+                    preset_name: Some("Codex".into()),
+                    model: None,
+                    role: None,
+                },
+                brief: name.into(),
+                target: None,
+                previous: None,
+                options: Default::default(),
+            },
+            time,
+        );
+        let id = delegation.delegation_id.clone();
+        store.insert_delegation(delegation).unwrap();
+        store
+            .upsert_session(
+                &task_id,
+                TaskSessionRecord {
+                    task_session_id: name.into(),
+                    label: name.into(),
+                    harness: None,
+                    conversation: None,
+                    objective_delivery: Default::default(),
+                    launch_identity: identity,
+                    created_at: time.into(),
+                    updated_at: time.into(),
+                },
+                time,
+            )
+            .unwrap();
+        store.attach_worker_session(&id, name, None, time).unwrap();
+        if name == "finished" {
+            gitterm_core::delegations::record_handoff(
+                &mut store,
+                &task_id,
+                TaskHandoff {
+                    summary: "Worker finished before restart".into(),
+                    decisions: vec![],
+                    next_steps: vec![],
+                    blockers: vec![],
+                    updated_by_session_id: Some(name.into()),
+                    updated_at: time.into(),
+                },
+                HandoffStatus::Done,
+                Some(name),
+                time,
+            )
+            .unwrap();
+        }
+        delegation_ids.push(id);
+    }
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"delegations":{"auto_tell":true}}"#,
+    )
+    .unwrap();
+    let [dead, unknown, finished] = delegation_ids.as_slice() else {
+        unreachable!()
+    };
+    let (mut transitioned_at, mut delivery_id): (Option<String>, Option<String>) = (None, None);
+    for _ in 0..2 {
+        let service = service(root, agent.path(), true);
+        let owner = service.tasks.as_ref().unwrap();
+        let local = &service.local.as_ref().unwrap().0;
+        let unknown_task = {
+            let store = TaskStore::load(&path).unwrap();
+            let dead = store.delegation(dead).unwrap();
+            assert_eq!(dead.status, DelegationStatus::Interrupted);
+            assert_eq!(
+                transitioned_at.get_or_insert_with(|| dead.updated_at.clone()),
+                &dead.updated_at
+            );
+            let unknown = store.delegation(unknown).unwrap();
+            assert_eq!(unknown.status, DelegationStatus::Running);
+            assert!(unknown.worker_recovery_required);
+            assert_eq!(
+                store.delegation(finished).unwrap().status,
+                DelegationStatus::Completed
+            );
+            match &unknown.child {
+                DelegationChild::TaskSession { task_id, .. } => task_id.clone(),
+                _ => unreachable!(),
+            }
+        };
+        let blocked = service
+            .host_action(request(HostActionRequest {
+                action: Some(host_action_request::Action::LaunchFromUi(
+                    LaunchFromUiAction {
+                        task_id: unknown_task,
+                        preset_name: None,
+                    },
+                )),
+            }))
+            .await
+            .unwrap_err();
+        assert!(blocked.message().contains("Worker recovery required"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _guard = local.register(hello(), tx).unwrap();
+        local.snapshot();
+        local.ready().unwrap();
+        local
+            .set_pane_chats(PaneChats {
+                chats: vec![parent.clone()],
+            })
+            .unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = rx.recv().await.unwrap().unwrap();
+                if let Some(task_host_event::Message::DeliverToPane(delivery)) = event.message {
+                    break delivery;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed.session_uid, parent.session_uid);
+        assert!(observed.prompt.contains("Worker finished before restart"));
+        if let Some(first_id) = delivery_id.as_deref() {
+            assert_eq!(observed.id, first_id);
+            local
+                .pane_delivery_result(PaneDeliveryResult {
+                    id: observed.id,
+                    status: "delivered".into(),
+                    detail: String::new(),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let stored = TaskStore::load(&path).unwrap();
+                    if stored.delegation(finished).unwrap().is_delivered() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            owner.shutdown().await.unwrap();
+            return;
+        }
+        delivery_id = Some(observed.id);
+        owner.shutdown().await.unwrap();
+    }
+}
 #[tokio::test]
 async fn rpc_create_read_persists_and_watch_revisions_advance() {
     let root = tempfile::tempdir().unwrap();
