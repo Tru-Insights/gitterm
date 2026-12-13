@@ -1177,6 +1177,29 @@ fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut Test
     });
     assert!(!d.record("manual-agent", cx).is_delivered());
     d.owner.update(cx, |owner, cx| {
+        owner.agent_disconnected(cx);
+        owner.agent_event(
+            generation,
+            Event::DeliveryResult {
+                id: first.id.clone(),
+                status: "delivered".into(),
+                detail: "late receipt on disconnected link".into(),
+            },
+            cx,
+        );
+    });
+    d.tick(cx);
+    assert!(!d.record("manual-agent", cx).is_delivered());
+    let saved = TaskStore::load(d.fixture.source()).unwrap();
+    assert_eq!(
+        saved.pending_agent_deliveries()
+            .iter()
+            .map(|delivery| &delivery.id)
+            .collect::<Vec<_>>(),
+        [&first.id],
+        "the outbox retains exactly the unresolved receipt"
+    );
+    d.owner.update(cx, |owner, cx| {
         owner.test_restart_agent_delivery(d.sender.clone(), cx)
     });
     let (generation, mut output) = connect(cx);

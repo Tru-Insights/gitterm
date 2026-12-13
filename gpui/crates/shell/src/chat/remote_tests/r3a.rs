@@ -796,3 +796,109 @@ fn tru150_stop_chat_retains_host_tab_after_unregister(cx: &mut TestAppContext) {
 fn tru150_workspace_stop_retains_host_tab_after_unregister(cx: &mut TestAppContext) {
     stop_retains_host_tab_after_unregister(cx, true);
 }
+
+#[gpui::test]
+fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAppContext) {
+    use crate::remote_client::AgentClient;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, shell, _link, cx) = fixture(cx, true, false, false, 0);
+    let root = fixture._root.path();
+    let home = root.join("fixture-home");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("claude");
+    fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$PPID\" >> \"$HOME/fixture-ancestry\"\nwhile IFS= read -r line; do :; done\ntouch \"$HOME/fixture-reaped\"\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let desktop = crate::chat::agent_fixture::AgentFixture::start(&home, &root.join("iced"), root);
+    let service = &desktop.state_dir;
+    let agent = desktop.config.clone();
+    let agent_pid = fs::read_to_string(service.join("test-server.pid")).unwrap();
+    let trace_path = home.join("fixture-ancestry");
+    shell.update_in(cx, |s, window, cx| s.new_claude_chat(None, window, cx));
+    let pane = chat(&shell, cx);
+    fixture.store.drain().wait().unwrap();
+    close_wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.durable_open_saved)
+    });
+    let rejected = pane.update(cx, |pane, cx| {
+        pane.submit_prompt("no agent link".into(), cx)
+    });
+    assert!(matches!(
+        rejected.state,
+        gitterm_gpui_chat::adapter::ReceiptState::Rejected(message)
+            if message.contains("agent unavailable")
+    ));
+    assert!(pane.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
+    assert!(!trace_path.exists());
+    let (commands, _host_commands) = channel::unbounded_channel();
+    let (_event_tx, events) = channel::unbounded_channel();
+    cx.update(|_, cx| {
+        let host = cx.global::<task_host::GpuiTaskHost>().0.clone();
+        host.update(cx, |host, cx| {
+            let generation = host
+                .agent_connected(
+                    local_agent::Connection {
+                        agent,
+                        client: Arc::new(AgentClient),
+                        commands,
+                        events,
+                    },
+                    cx,
+                )
+                .0;
+            host.agent_event(
+                generation,
+                local_agent::Event::ReplayDone {
+                    task_host_error: String::new(),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!trace_path.exists(), "empty draft cannot launch Claude");
+    let receipt = pane.update(cx, |pane, cx| {
+        pane.submit_prompt("one authorized test turn".into(), cx)
+    });
+    assert_eq!(
+        receipt.state,
+        gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !trace_path.exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the fixture Claude did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let trace = fs::read_to_string(&trace_path).unwrap();
+    assert_eq!(trace.lines().collect::<Vec<_>>(), [agent_pid.trim()]);
+    let rows: serde_json::Value =
+        serde_json::from_slice(&fs::read(service.join("chats.json")).unwrap()).unwrap();
+    let uid = pane.read_with(cx, |pane, _| pane.saved.uid.clone());
+    assert_eq!(rows[0]["start"]["session_uid"], uid);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pane.read_with(cx, |pane, _| pane.agent_chat_id().is_some()) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the pane did not retain its registration"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    pane.update(cx, |pane, cx| pane.close(cx));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !home.join("fixture-reaped").exists() || !service.join("closed-chats.json").exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the agent did not close the fixture chat"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert_eq!(fs::read_to_string(&trace_path).unwrap(), trace);
+}

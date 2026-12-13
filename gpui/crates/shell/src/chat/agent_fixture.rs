@@ -13,6 +13,7 @@ use std::{
 pub(crate) struct AgentFixture {
     child: Child,
     pub(crate) config: RemoteAgentConfig,
+    pub(crate) state_dir: PathBuf,
 }
 
 impl AgentFixture {
@@ -39,9 +40,11 @@ impl AgentFixture {
             .arg(
                 r#"
 agent=$1
-shift
+pid_file=$2
+shift 2
 "$agent" "$@" </dev/null &
 child=$!
+printf '%s\n' "$child" > "$pid_file"
 while IFS= read -r line; do :; done
 kill -TERM "$child" 2>/dev/null || :
 wait "$child"
@@ -49,6 +52,7 @@ wait "$child"
             )
             .arg("fixture-agent-parent")
             .arg(fixture_binary())
+            .arg(service.join("test-server.pid"))
             .args([
                 "serve",
                 "--addr",
@@ -61,7 +65,7 @@ wait "$child"
             .env("HOME", home)
             .env("TMPDIR", temporary)
             .env("GITTERM_V6_CONFIG_DIR", desktop)
-            .env("GITTERM_V6_AGENT_CONFIG_DIR", service)
+            .env("GITTERM_V6_AGENT_CONFIG_DIR", &service)
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .env(
                 "PATH",
@@ -74,16 +78,20 @@ wait "$child"
             .spawn()
             .unwrap();
         let config = crate::local_agent::agent_under(home).unwrap();
-        let mut fixture = Self { child, config };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while AgentClient.handshake(&fixture.config).is_err() {
+        let mut fixture = Self {
+            child,
+            config,
+            state_dir: service,
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while let Err(error) = AgentClient.handshake(&fixture.config) {
             assert!(
                 fixture.child.try_wait().unwrap().is_none(),
                 "fixture agent exited"
             );
             assert!(
                 Instant::now() < deadline,
-                "fixture agent did not become ready"
+                "fixture agent did not become ready: {error}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
