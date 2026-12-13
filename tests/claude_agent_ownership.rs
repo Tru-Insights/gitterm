@@ -2,11 +2,14 @@
 
 use gitterm_core::{
     chat::types::{HarnessCommand, HarnessEvent},
+    chat_facts::{self, ChatFacts, CheckoutTouch},
+    chats::ChatBackend,
     remote::protocol::v6::{
         claude_chat_client_message::Message, git_term_agent_client::GitTermAgentClient,
         ClaudeChatAttach, ClaudeChatClientMessage, ClaudeChatOpened, ClaudeChatServerMessage,
         HandshakeRequest,
     },
+    turn_snapshots::{self, SnapshotRoots},
 };
 use serde_json::json;
 use std::{
@@ -92,13 +95,59 @@ fn verify_launcher(trace: &str, agent_pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+async fn wait_for_event(
+    stream: &mut Streaming<ClaudeChatServerMessage>,
+    matches: impl Fn(HarnessEvent) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(message) = stream.message().await.unwrap() {
+            if serde_json::from_str(&message.event_json).is_ok_and(&matches) {
+                return;
+            }
+        }
+        panic!("stream closed before the expected provider event");
+    })
+    .await
+    .expect("agent did not relay the expected event");
+}
+
+fn init_repo(dir: &Path) {
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    fs::create_dir(dir).unwrap();
+    git(&["init", "-q"]);
+    fs::write(dir.join("file.txt"), "before").unwrap();
+    git(&["add", "file.txt"]);
+    git(&["commit", "-qm", "snapshot fixture"]);
+}
+
 #[tokio::test]
 async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     let root = tempfile::tempdir().unwrap();
     let checkout = root.path().join("checkout");
     let desktop = root.path().join("desktop");
     let store = root.path().join("agent");
-    fs::create_dir(&checkout).unwrap();
+    let granted = root.path().join("granted");
+    let unrelated = root.path().join("unrelated");
+    for repo in [&checkout, &granted, &unrelated] {
+        init_repo(repo);
+    }
     fs::create_dir(&desktop).unwrap();
     fs::create_dir(&store).unwrap();
     fs::write(
@@ -106,18 +155,52 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
         json!({"active_workspace":0,"workspaces":[{
             "name": "Fixture", "abbrev": "FX", "color": "blue", "tabs": [],
             "dir": checkout, "workspace_uid": WORKSPACE, "run_chats_in_agent": true,
-            "guidelines_off": true,
+            "guidelines_off": true, "repos": [granted],
         }]})
         .to_string(),
     )
     .unwrap();
     let provider = root.path().join("claude");
+    let peer = root.path().join("provider_fixture.py");
+    fs::write(
+        &peer,
+        include_str!("../gpui/crates/shell/src/chat/background_fake.py"),
+    )
+    .unwrap();
     fs::write(
         &provider,
-        "#!/bin/sh\nprintf '%s %s\\n' \"$$\" \"$PPID\" >> \"$CLAUDE_FIXTURE_TRACE\"\nwhile IFS= read -r line; do :; done\n",
+        "#!/bin/sh\nprintf '%s %s\\n' \"$$\" \"$PPID\" >> \"$CLAUDE_FIXTURE_TRACE\"\nexec /usr/bin/python3 \"$CLAUDE_FIXTURE_PEER\" \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let facts_dir = chat_facts::facts_dir(&desktop);
+    fs::create_dir(&facts_dir).unwrap();
+    let provider_id = "placeholder-turn-chat";
+    let facts_path = chat_facts::facts_path(&facts_dir, ChatBackend::Claude, provider_id).unwrap();
+    let facts = ChatFacts {
+        checkouts: [&granted, &unrelated]
+            .into_iter()
+            .map(|repo| CheckoutTouch {
+                extra: Default::default(),
+                repo: repo.clone(),
+                dir: repo.clone(),
+                branch: None,
+                edits: 1,
+                last: "2000-01-01T00:00:00Z".into(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    fs::write(facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
+    let roots = SnapshotRoots::new(desktop.join("turn-snapshots"), root.path().into()).unwrap();
+    let other_id = "another-saved-conversation";
+    let original = turn_snapshots::snapshot(&roots, &checkout)
+        .await
+        .unwrap()
+        .unwrap();
+    turn_snapshots::save(&roots, &checkout, other_id, 1, "start", &original)
+        .await
+        .unwrap();
     let token = uuid::Uuid::new_v4().to_string();
     let token_file = store.join("token");
     fs::write(&token_file, &token).unwrap();
@@ -136,12 +219,13 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
         ])
         .env_clear()
         .env("HOME", root.path())
-        .env("PATH", root.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
         .env("TMPDIR", root.path())
-        .env("GITTERM_V6_CONFIG_DIR", desktop)
+        .env("GITTERM_V6_CONFIG_DIR", &desktop)
         .env("GITTERM_V6_AGENT_CONFIG_DIR", &store)
         .env("CLAUDE_CONFIG_DIR", root.path().join("provider"))
         .env("CLAUDE_FIXTURE_TRACE", &trace)
+        .env("CLAUDE_FIXTURE_PEER", &peer)
         .current_dir(root.path())
         .kill_on_drop(true)
         .spawn()
@@ -197,6 +281,8 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     assert!(Command::new(&provider)
         .env_clear()
         .env("CLAUDE_FIXTURE_TRACE", &direct)
+        .env("CLAUDE_FIXTURE_PEER", &peer)
+        .current_dir(root.path())
         .stdin(Stdio::null())
         .status()
         .await
@@ -206,6 +292,34 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     assert!(verify_launcher(&direct, agent_pid).is_err());
     verify_launcher(&direct, std::process::id()).unwrap();
 
+    commands
+        .send(ClaudeChatClientMessage {
+            message: Some(Message::CommandJson(
+                serde_json::to_string(&HarnessCommand::SendUserMessage("snapshot turn".into()))
+                    .unwrap(),
+            )),
+        })
+        .unwrap();
+    wait_for_event(&mut stream, |event| {
+        matches!(event, HarnessEvent::TurnCompleted { .. })
+    })
+    .await;
+    let turns = turn_snapshots::turns(&roots, &checkout, provider_id)
+        .await
+        .unwrap();
+    assert_eq!(turns.len(), 1, "one turn must be captured by the agent");
+    assert_eq!(
+        turn_snapshots::turns(&roots, &granted, provider_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "an explicitly granted checkout touched by the chat is captured",
+    );
+    assert!(turn_snapshots::turns(&roots, &unrelated, provider_id)
+        .await
+        .unwrap()
+        .is_empty());
     commands
         .send(ClaudeChatClientMessage {
             message: Some(Message::CommandJson(
@@ -227,6 +341,31 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     .await
     .expect("the agent did not reap the fake provider");
     assert!(store.join("closed-chats.json").is_file());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut remaining = false;
+            for repo in [&checkout, &granted] {
+                remaining |= !turn_snapshots::turns(&roots, repo, provider_id)
+                    .await
+                    .unwrap()
+                    .is_empty();
+            }
+            if !remaining {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing must clean only this chat's captured turns");
+    assert_eq!(
+        turn_snapshots::turns(&roots, &checkout, other_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "closing this chat keeps an unrelated chat's snapshots in the same checkout",
+    );
     verify_launcher(&fs::read_to_string(&trace).unwrap(), agent_pid).unwrap();
     agent.kill().await.unwrap();
 }

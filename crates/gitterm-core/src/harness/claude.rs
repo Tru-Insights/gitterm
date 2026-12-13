@@ -223,10 +223,25 @@ impl std::fmt::Debug for ClaudeMcpServer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeSnapshots {
+    pub facts_dir: PathBuf,
+    pub checkout_grants: Option<std::collections::BTreeSet<PathBuf>>,
+}
+
+impl From<PathBuf> for ClaudeSnapshots {
+    fn from(facts_dir: PathBuf) -> Self {
+        Self {
+            facts_dir,
+            checkout_grants: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClaudeSessionConfig {
-    /// Local snapshot metadata directory; None disables snapshots (remote/test sessions).
-    pub snapshot_facts_dir: Option<PathBuf>,
+    /// Host-owned snapshot policy. None disables snapshot hooks.
+    pub snapshot_facts_dir: Option<ClaudeSnapshots>,
     pub cwd: PathBuf,
     /// `None` leaves the model to the user's Claude settings.
     pub model: Option<String>,
@@ -1316,7 +1331,7 @@ mod tests {
         let refused: [fn(&mut ClaudeSessionConfig); 9] = [
             |c| c.resume = Some("existing-id".into()),
             |c| c.chrome = true,
-            |c| c.snapshot_facts_dir = Some("/facts".into()),
+            |c| c.snapshot_facts_dir = Some(PathBuf::from("/facts").into()),
             |c| c.wire_log_dir = Some("/wire".into()),
             |c| c.guidelines_file = Some("/guidelines.md".into()),
             |c| c.guidelines_content = Some("text".into()),

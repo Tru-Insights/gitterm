@@ -12,6 +12,10 @@ impl ChatProcess for ClaudeSession {
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
         ClaudeSession::send(self, command)
     }
+    fn close_tab(&self) -> Result<(), String> {
+        self.close_turn_snapshots();
+        self.send(HarnessCommand::Shutdown)
+    }
     fn send_answer(
         &self,
         command: HarnessCommand,

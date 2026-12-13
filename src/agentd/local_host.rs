@@ -11,7 +11,7 @@ use super::protocol::v6::{
 };
 use crate::harness::{claude::RemoteClaudeChatStart, HarnessEvent};
 use gitterm_core::chat::runtime::DeliveryOutcome;
-use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig};
+use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig, ClaudeSnapshots};
 use gitterm_core::remote::phone::claude_chats::{ChatEventWatcher, ChatMetadata};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -632,17 +632,18 @@ impl LocalHost {
         local: bool,
     ) -> Result<ChatAttachment, Status> {
         if start.workspace_uid.is_some() {
-            self.open_durable(start, after)
+            self.open_durable(start, after, None)
         } else {
             self.start_recorded(start, after, false, local)
         }
     }
 
     #[allow(clippy::result_large_err)]
-    fn open_durable(
+    pub(super) fn open_durable(
         &self,
         start: RemoteClaudeChatStart,
         after: Option<u64>,
+        snapshots: Option<ClaudeSnapshots>,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
@@ -718,7 +719,8 @@ impl LocalHost {
         }
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let id = uuid::Uuid::new_v4().to_string();
-        let config = self.config_at(&start, PathBuf::from(&start.cwd));
+        let mut config = self.config_at(&start, PathBuf::from(&start.cwd));
+        config.snapshot_facts_dir = snapshots;
         let identity = metadata(&start);
         records.insert(
             id.clone(),

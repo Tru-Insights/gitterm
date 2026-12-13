@@ -424,7 +424,7 @@ pub(super) fn start_live_claimed(
         claim.provider_id(id)?;
     }
     let root = services.state_root().to_path_buf();
-    config.snapshot_facts_dir = Some(gitterm_core::chat_facts::facts_dir(&root));
+    config.snapshot_facts_dir = Some(gitterm_core::chat_facts::facts_dir(&root).into());
     let (session, events) = gitterm_core::chat::runtime::Session::spawn_runtime(move |close| {
         use gitterm_core::{guidelines, harness::local_launch};
         if close.is_cancelled() {
@@ -447,7 +447,10 @@ pub(super) fn start_live_claimed(
             )?,
             config.cwd.clone(),
             config.resume.clone(),
-            config.snapshot_facts_dir.clone(),
+            config
+                .snapshot_facts_dir
+                .as_ref()
+                .map(|snapshots| snapshots.facts_dir.clone()),
             dirs::home_dir(),
         )
         .with_close_token(close);

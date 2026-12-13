@@ -1076,6 +1076,7 @@ pub struct Recorder {
     home: Option<PathBuf>,
     cwd: PathBuf,
     facts_dir: Option<PathBuf>,
+    checkout_grants: Option<BTreeSet<PathBuf>>,
     chat: Option<String>,
     number: Option<u64>,
     next_number: u64,
@@ -1097,6 +1098,7 @@ impl Recorder {
             cwd,
             chat,
             facts_dir,
+            checkout_grants: None,
             root,
             home,
             number: None,
@@ -1112,16 +1114,33 @@ impl Recorder {
         self.closed = token;
         self
     }
+    pub fn with_checkout_grants(mut self, grants: Option<BTreeSet<PathBuf>>) -> Self {
+        self.checkout_grants = grants;
+        self
+    }
     pub fn observe(&mut self, event: &crate::chat::types::HarnessEvent) {
         if self.facts_dir.is_none() {
             return;
         }
         for path in self.tracker.observe(event, self.home.as_deref()) {
-            let path = crate::chat::tool_input::resolve_for_match(&path);
-            if let Some(root) = path.ancestors().find(|dir| dir.join(".git").exists()) {
-                self.known.insert(root.to_path_buf());
+            if let Some(root) = self.checkout_for_path(&path) {
+                self.known.insert(root);
             }
         }
+    }
+    fn checkout_for_path(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(grants) = &self.checkout_grants {
+            // A tool observation is untrusted. Match the rooted checkout
+            // without walking parents outside the grant or probing the tool path.
+            return path
+                .ancestors()
+                .find(|dir| grants.contains(*dir))
+                .map(Path::to_path_buf);
+        }
+        let path = crate::chat::tool_input::resolve_for_match(path);
+        path.ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .map(Path::to_path_buf)
     }
     async fn publish(
         &self,
@@ -1163,6 +1182,26 @@ impl Recorder {
             Ok(more) => dirs.extend(more),
             Err(e) => eprintln!("[turns] {e}"),
         }
+        if self.checkout_grants.is_some() {
+            if let Some(chat) = &self.chat {
+                let now = chrono::Utc::now().timestamp();
+                for dir in self.scope_checkouts(dirs).await {
+                    let result = async {
+                        let store = store_path(&self.root, &dir).await?;
+                        if tokio::fs::try_exists(&store).await.map_err(|error| {
+                            format!("stat snapshot store {}: {error}", store.display())
+                        })? {
+                            cleanup_store(&store, Some(chat), now).await?;
+                        }
+                        Ok::<_, String>(())
+                    };
+                    if let Err(error) = result.await {
+                        log_turns(error);
+                    }
+                }
+            }
+            return;
+        }
         if let Some(facts_dir) = &self.facts_dir {
             let chats = self.chat.as_ref().map(|chat| vec![chat.clone()]);
             if let Err(e) = maintain(&self.root, facts_dir.clone(), dirs, chats).await {
@@ -1172,8 +1211,8 @@ impl Recorder {
     }
     async fn checkouts(&self) -> Result<BTreeSet<PathBuf>, String> {
         let mut dirs = self.known.clone();
-        if let Some(root) = self.cwd.ancestors().find(|dir| dir.join(".git").exists()) {
-            dirs.insert(root.to_path_buf());
+        if let Some(root) = self.checkout_for_path(&self.cwd) {
+            dirs.insert(root);
         }
         if let (Some(facts_dir), Some(chat)) = (&self.facts_dir, &self.chat) {
             let path =
@@ -1188,7 +1227,23 @@ impl Recorder {
                 Err(e) => return Err(format!("read snapshot checkouts {}: {e}", path.display())),
             }
         }
-        Ok(dirs)
+        Ok(self.scope_checkouts(dirs).await)
+    }
+    async fn scope_checkouts(&self, mut dirs: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        if let Some(grants) = &self.checkout_grants {
+            dirs.retain(|dir| grants.contains(dir));
+            let mut validated = BTreeSet::new();
+            for dir in dirs {
+                if tokio::fs::canonicalize(&dir)
+                    .await
+                    .is_ok_and(|resolved| resolved == dir)
+                {
+                    validated.insert(dir);
+                }
+            }
+            return validated;
+        }
+        dirs
     }
     pub async fn begin(&mut self) {
         if self.facts_dir.is_none() || self.number.is_some() || self.closed.is_cancelled() {
@@ -1269,7 +1324,8 @@ impl Recorder {
                 Ok(dirs) => dirs,
                 Err(e) => {
                     log_turns(e);
-                    self.starts.keys().cloned().collect()
+                    self.scope_checkouts(self.starts.keys().cloned().collect())
+                        .await
                 }
             };
             let dirs = existing_checkouts(dirs);

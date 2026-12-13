@@ -255,18 +255,35 @@ impl GitTermAgentService {
         workspace_id: &str,
         root: &str,
     ) -> Result<(PathBuf, Option<PathBuf>), Status> {
-        // Canonicalize the request before discovering a repository. Discovering
-        // Git from a granted subdirectory can otherwise cross the grant.
+        // Canonicalize before reading the catalog or discovering a repository.
         let root = canonical_dir(root, "root")?;
         let workspace = self.admitted_workspace(|workspace| {
             workspace.workspace_uid.as_deref() == Some(workspace_id)
                 || workspace.name == workspace_id
         })?;
-        let boundary = std::iter::once(&workspace.dir)
+        Self::workspace_git_checkout(root, &Self::checkout_grants(&workspace))
+    }
+
+    fn checkout_grants(
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    ) -> std::collections::BTreeSet<PathBuf> {
+        std::iter::once(&workspace.dir)
             .chain(&workspace.repos)
             .filter_map(|grant| std::fs::canonicalize(grant).ok())
-            .filter(|grant| grant.is_dir() && root.starts_with(grant))
-            .min_by_key(|grant| grant.components().count())
+            .filter(|grant| grant.is_dir())
+            .collect()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn workspace_git_checkout(
+        root: PathBuf,
+        grants: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<(PathBuf, Option<PathBuf>), Status> {
+        // Bound repository discovery by its canonical workspace grant.
+        let boundary = root
+            .ancestors()
+            .filter(|ancestor| grants.contains(*ancestor))
+            .last()
             .ok_or_else(|| {
                 Status::permission_denied("root is outside this workspace's checkout grants")
             })?;
@@ -286,11 +303,18 @@ impl GitTermAgentService {
         let Some(workdir) = repo.workdir() else {
             return Ok((root, None));
         };
-        let workdir = workdir
-            .to_str()
-            .ok_or_else(|| Status::invalid_argument("Git worktree must be UTF-8"))?;
-        let workdir = workspace_cwd(workdir, &workspace.dir, &workspace.repos)?;
-        Ok((root, Some(workdir.into())))
+        let workdir = workdir.canonicalize().map_err(|error| {
+            Status::failed_precondition(format!("resolve Git worktree: {error}"))
+        })?;
+        if !workdir
+            .ancestors()
+            .any(|ancestor| grants.contains(ancestor))
+        {
+            return Err(Status::permission_denied(
+                "Git worktree is outside this workspace's checkout grants",
+            ));
+        }
+        Ok((root, Some(workdir)))
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -349,11 +373,36 @@ impl GitTermAgentService {
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             let (workspace, cwd) = service.authorize_durable_checkout(&start)?;
+            let root = service.workspace_config_root()?;
+            let snapshots = if local {
+                let grants = Self::checkout_grants(&workspace);
+                let mut checkout_grants = std::collections::BTreeSet::new();
+                let candidates = std::iter::once(PathBuf::from(&cwd)).chain(grants.iter().cloned());
+                for path in candidates {
+                    match Self::workspace_git_checkout(path.clone(), &grants) {
+                        Ok((_, Some(checkout))) => {
+                            checkout_grants.insert(checkout);
+                        }
+                        Ok((_, None)) => {}
+                        Err(error) => eprintln!(
+                            "[turns] skip snapshot grant {}: {}",
+                            path.display(),
+                            error.message()
+                        ),
+                    }
+                }
+                Some(gitterm_core::harness::claude::ClaudeSnapshots {
+                    facts_dir: gitterm_core::chat_facts::facts_dir(root),
+                    checkout_grants: Some(checkout_grants),
+                })
+            } else {
+                None
+            };
             start.workspace = workspace.name;
             start.cwd = cwd;
             start.chrome = workspace.claude_in_chrome;
             start.guidelines = gitterm_core::guidelines::for_launch(
-                service.workspace_config_root()?,
+                root,
                 Path::new(&start.cwd),
                 workspace.guidelines_off,
                 gitterm_core::guidelines::InstructionFile::Unknown,
@@ -368,7 +417,7 @@ impl GitTermAgentService {
                 .as_ref()
                 .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
                 .0
-                .start(start, after, local)
+                .open_durable(start, after, snapshots)
         })
         .await
         .map_err(|error| Status::internal(format!("open registered Claude chat: {error}")))?

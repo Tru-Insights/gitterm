@@ -141,6 +141,9 @@ pub trait ChatProcess: Send + Sync {
     fn start(&self) {}
     fn set_launch_allowed(&self, _allowed: bool, _without_tools: bool) {}
     fn send(&self, command: HarnessCommand) -> Result<(), String>;
+    fn close_tab(&self) -> Result<(), String> {
+        self.send(HarnessCommand::Shutdown)
+    }
     fn send_answer(
         &self,
         command: HarnessCommand,
@@ -228,6 +231,9 @@ impl ChatProcess for LazyProcess {
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
         self.send_queued(command, None)
     }
+    fn close_tab(&self) -> Result<(), String> {
+        self.send_queued(HarnessCommand::CloseTab, None)
+    }
     fn send_answer(
         &self,
         command: HarnessCommand,
@@ -294,7 +300,7 @@ impl LazyProcess {
         command: HarnessCommand,
         correlation: Option<CommandCorrelation>,
     ) -> Result<(), String> {
-        if matches!(command, HarnessCommand::Shutdown) {
+        if matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
             let inner = self.inner.lock().expect("lazy process poisoned");
             if inner.is_none() {
                 self.launch.lock().expect("lazy launch poisoned").take();
@@ -305,6 +311,12 @@ impl LazyProcess {
                         code: None,
                     }));
                 return Ok(());
+            }
+            if command == HarnessCommand::CloseTab {
+                return inner
+                    .as_ref()
+                    .expect("running process checked above")
+                    .close_tab();
             }
         }
         if self.durable
@@ -629,7 +641,7 @@ impl Chat {
 
     fn send_inner(
         &self,
-        mut command: HarnessCommand,
+        command: HarnessCommand,
         phone_request: Option<Option<u64>>,
     ) -> Result<(), String> {
         let _gate = self
@@ -670,7 +682,6 @@ impl Chat {
                     watcher.stopping(&self.chat_id)?;
                 }
             }
-            command = HarnessCommand::Shutdown;
             self.lock().stopping = true;
         }
         if let HarnessCommand::Answer { request_id, .. } = &command {
@@ -702,7 +713,7 @@ impl Chat {
             return Ok(());
         }
         match &command {
-            HarnessCommand::Shutdown => eprintln!(
+            HarnessCommand::Shutdown | HarnessCommand::CloseTab => eprintln!(
                 "[agent] claude_chat {}: a client asked it to shut down",
                 self.chat_id
             ),
@@ -718,7 +729,11 @@ impl Chat {
             _ => {}
         }
         self.lock().last_activity = (self.clock)();
-        let result = self.process.send(command);
+        let result = if command == HarnessCommand::CloseTab {
+            self.process.close_tab()
+        } else {
+            self.process.send(command)
+        };
         if result.is_err() {
             self.lock().admission = false;
         }
