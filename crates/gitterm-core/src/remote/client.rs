@@ -28,6 +28,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// A local workspace on the agent's own Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentWorkspace {
+    pub workspace_uid: Option<String>,
     pub agent_enabled: bool,
     pub name: String,
     pub dir: String,
@@ -721,6 +722,7 @@ impl RemoteAgentBackend {
             .workspaces
             .into_iter()
             .map(|workspace| AgentWorkspace {
+                workspace_uid: workspace.workspace_uid,
                 agent_enabled: workspace.agent_enabled,
                 name: workspace.name,
                 dir: workspace.dir,

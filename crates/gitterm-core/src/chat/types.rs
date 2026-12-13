@@ -225,6 +225,10 @@ pub enum HarnessEvent {
     ProcessExited {
         code: Option<i32>,
     },
+    /// The durable chat open returned its agent-assigned handle.
+    RemoteChatRegistered {
+        chat_id: String,
+    },
     /// A remote chat lost its connection to the machine it runs on and is
     /// reconnecting (TRU-152). The chat keeps running there. Raised by the
     /// desktop's remote handle, never by a harness.

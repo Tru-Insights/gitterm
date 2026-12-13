@@ -1552,6 +1552,21 @@ impl Shell {
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };
+        if history.is_none()
+            && self.live_chat_enabled(cx)
+            && self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .is_some_and(|saved| saved.is_legacy_remote())
+        {
+            self.open_remote_session_terminal(
+                gitterm_core::remote::launch::SessionKind::Claude,
+                window,
+                cx,
+            );
+            return;
+        }
         if let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
             && crate::remote_workspaces::name(saved).is_some()
             && (!saved.extra.get("agent_enabled").and_then(|v| v.as_bool()).unwrap_or(false)

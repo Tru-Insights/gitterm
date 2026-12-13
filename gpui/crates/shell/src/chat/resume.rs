@@ -517,6 +517,16 @@ impl ChatPane {
         tab.session_uid = Some(pane.saved.uid.clone());
         pane.live_tab = Some(LiveTab::new(services, &workspace, tab));
         pane.live_tab.as_mut().unwrap().previous_uid = previous_uid;
+        if let Some(host_uid) = pane.durable_host_workspace_uid() {
+            pane.durable_open_saved = workspace.tabs.iter().any(|stored| {
+                stored.session_uid.as_ref() == Some(&pane.saved.uid)
+                    && stored
+                        .extra
+                        .get(crate::local_agent::HOST_WORKSPACE_UID)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(host_uid)
+            });
+        }
         pane.refresh_live_checkout_source(cx);
         if matches!(config.backend(), AgentBackend::Acp(_)) {
             let restoring = config.read_only_note().is_none() && id.is_some();
@@ -752,6 +762,8 @@ impl ChatPane {
             self.controller.seed_launch(&launch.settings.borrow());
         }
         self.persisted_id = None;
+        self.durable_open_saved = false;
+        self.durable_open_save = None;
         self.saved.session_id = None;
         self.saved.records.clear();
         self.resume_error = None;

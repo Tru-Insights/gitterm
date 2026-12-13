@@ -365,6 +365,7 @@ async fn run_agent_session(
             events,
             chat_id,
             attached_once: false,
+            durable_open: start.workspace_uid.is_some(),
             last_seq: 0,
             replay_only: false,
             open_requests: std::collections::HashSet::new(),
@@ -418,6 +419,7 @@ struct RemoteChatLink<B> {
     /// The agent has answered an attach on this link; later opens resume
     /// after `last_seq`.
     attached_once: bool,
+    durable_open: bool,
     /// The last sequenced event forwarded to the tab.
     last_seq: u64,
     /// The current stream resumed without a gap: the tab already has every
@@ -693,6 +695,17 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             info.head_seq,
             info.gap
         ));
+        if first
+            && self.durable_open
+            && self
+                .events
+                .send(HarnessEvent::RemoteChatRegistered {
+                    chat_id: info.chat_id.clone(),
+                })
+                .is_err()
+        {
+            return false;
+        }
         self.chat_id = Some(info.chat_id);
         self.backoff = RECONNECT_FIRST_DELAY;
         // From the head on, unless the agent is replaying what we missed.

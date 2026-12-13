@@ -598,6 +598,7 @@ fn link() -> (
         events,
         chat_id: None,
         attached_once: false,
+        durable_open: false,
         last_seq: 0,
         replay_only: false,
         open_requests: std::collections::HashSet::new(),
@@ -618,6 +619,22 @@ fn opened_info(head_seq: u64, gap: bool) -> ClaudeChatOpened {
         head_seq,
         gap,
     }
+}
+
+#[test]
+fn durable_remote_open_reports_registration_once() {
+    let (mut link, mut events) = link();
+    link.durable_open = true;
+    assert!(link.on_opened(opened_info(0, false)));
+    assert!(
+        matches!(events.try_recv(), Ok(HarnessEvent::RemoteChatRegistered { chat_id }) if chat_id == "chat-1")
+    );
+    assert!(link.on_opened(opened_info(0, false)));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(HarnessEvent::RemoteReconnected { .. })
+    ));
+    assert!(events.try_recv().is_err());
 }
 
 fn wire(ev: &HarnessEvent) -> String {

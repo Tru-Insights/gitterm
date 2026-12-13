@@ -1824,6 +1824,13 @@ impl crate::Shell {
             return Err(error);
         }
         self.install_live_pane(workspace, view.clone(), existing, activate, window, cx);
+        if activate {
+            view.update(cx, |pane, cx| {
+                if let Err(error) = pane.save_durable_open(cx) {
+                    pane.show_notice(format!("Save Claude tab: {error:#}"), cx);
+                }
+            });
+        }
         if starting_agent {
             // Migration resumes every flagged tab, including background chats
             // when a terminal is selected at startup.

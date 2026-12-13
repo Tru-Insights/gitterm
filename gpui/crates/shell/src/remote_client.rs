@@ -364,15 +364,17 @@ impl RemoteClient for AgentClient {
         String,
     > {
         let backend = PreviewSourceHost::backend_local(remote.clone());
-        let start = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
-            &config,
-            start.workspace,
-            start.session_uid,
-            start.persist,
-            start.allowed_tools,
-        )?;
+        let mut request =
+            gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+                &config,
+                start.workspace,
+                start.session_uid,
+                start.persist,
+                start.allowed_tools,
+            )?;
+        request.workspace_uid = start.workspace_uid;
         Ok(gitterm_core::harness::remote_chat::spawn_local(
-            backend, config, start, attach,
+            backend, config, request, attach,
         ))
     }
     fn chat_history(

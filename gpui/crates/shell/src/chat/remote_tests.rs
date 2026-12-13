@@ -47,6 +47,13 @@ impl RemoteChatTransport for Transport {
         &self.config
     }
     async fn handshake(&self) -> std::result::Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        let mut capabilities = vec!["local_host".into(), "claude_chat".into()];
+        if self.persistent {
+            capabilities.extend([
+                "claude_chat_persistent".into(),
+                remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY.into(),
+            ]);
+        }
         Ok(RemoteAgentHandshake {
             owns_tasks: false,
             task_host_error: String::new(),
@@ -55,15 +62,7 @@ impl RemoteChatTransport for Transport {
             agent_name: "Placeholder".into(),
             agent_version: "fixture".into(),
             protocol_version: 1,
-            capabilities: vec![
-                "local_host".into(),
-                if self.persistent {
-                    "claude_chat_persistent"
-                } else {
-                    "claude_chat"
-                }
-                .into(),
-            ],
+            capabilities,
             home_dir: "/remote/home".into(),
         })
     }
@@ -124,17 +123,18 @@ impl crate::remote_client::RemoteClient for Client {
         attach: Option<String>,
     ) -> std::result::Result<(Session, channel::UnboundedReceiver<HarnessEvent>), String> {
         self.0.local_opens.lock().unwrap().push(attach.clone());
-        let start = remote_chat::RemoteClaudeChatStart::from_local_config(
+        let mut request = remote_chat::RemoteClaudeChatStart::from_local_config(
             &config,
             start.workspace,
             start.session_uid,
             start.persist,
             start.allowed_tools,
         )?;
+        request.workspace_uid = start.workspace_uid;
         Ok(remote_chat::spawn_local(
             Transport(self.0.clone()),
             config,
-            start,
+            request,
             attach,
         ))
     }
@@ -691,6 +691,111 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
 #[gpui::test]
 fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::TestAppContext) {
     picker_new_remote_chat(cx, true);
+}
+
+#[gpui::test]
+fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
+    cx: &mut gpui::TestAppContext,
+) {
+    let f = Fixture::new(cx, true);
+    let host_uid = "39000000-0000-4000-8000-000000000001";
+    let agent_id = f.agent.id.clone();
+    f.store
+        .transact_workspaces(move |file| {
+            let row = &mut file.workspaces[0];
+            row.location = None;
+            row.remote_session = Some(
+                serde_json::from_value(serde_json::json!({
+                    "label": "Fixture",
+                    "host_name": agent_id,
+                    "ssh_target": "fixture.invalid",
+                    "identity_file": "/tmp/fixture-key",
+                    "session_name": "fixture",
+                    "remote_dir": "/remote/project"
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let mut store = crate::preview::tests::guarded_store(f.preview.root());
+    let model = crate::workspace_config::load_iced_workspaces_from(&mut store, f.store.root());
+    let layout = store.guard.as_ref().unwrap().preview().layout();
+    let settings = crate::workspace_config::load_iced_settings_from(f.store.root());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+        let mut shell = crate::Shell::with_owner_settings(
+            Rc::new(crate::data::LocalData(owner.clone())),
+            owner,
+            &layout,
+            true,
+            &settings,
+            window,
+            cx,
+        )
+        .unwrap();
+        shell.set_remote_client(Arc::new(Client(f.fake.clone())));
+        shell.remote.mirrors.catalogs.insert(
+            f.agent.id.clone(),
+            Ok(vec![AgentWorkspace {
+                name: "fixture".into(),
+                dir: "/remote/project".into(),
+                repos: vec![],
+                color: "blue".into(),
+                agent_enabled: false,
+                workspace_uid: Some(host_uid.into()),
+            }]),
+        );
+        shell
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_remote_session_terminal(
+            gitterm_core::remote::launch::SessionKind::Claude,
+            window,
+            cx,
+        );
+    });
+    let pane = shell.read_with(cx, |shell, cx| {
+        let owner = shell.owner.read(cx);
+        assert!(owner.error.is_none(), "{:?}", owner.error);
+        owner.chats.values().next().unwrap().clone()
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.durable_open_saved)
+    });
+    assert!(
+        f.calls.try_recv().is_err(),
+        "mounting a draft must not launch Claude"
+    );
+    let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+    let saved = || -> gitterm_core::workspace_config::WorkspaceTabConfig {
+        let bytes = std::fs::read(f.store.root().join("workspaces.json")).unwrap();
+        let file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&bytes).unwrap();
+        file.workspaces[0].tabs[0].clone()
+    };
+    assert_eq!(saved().session_uid.as_deref(), Some(uid.as_str()));
+    send(&pane, cx);
+    let mut stream = call(&f, cx);
+    let ClaudeChatOpen::Start { start_json } = &stream.open else {
+        panic!("Expected durable open");
+    };
+    let request: remote_chat::RemoteClaudeChatStart = serde_json::from_str(start_json).unwrap();
+    assert_eq!(request.session_uid, uid);
+    assert_eq!(request.workspace_uid.as_deref(), Some(host_uid));
+    assert_eq!(request.cwd, "/remote/project");
+    opened(&stream, 0, false);
+    receive_command(&mut stream, cx);
+    wait(cx, |_| {
+        saved()
+            .extra
+            .get(crate::local_agent::CHAT_ID)
+            .and_then(serde_json::Value::as_str)
+            == Some("placeholder-chat")
+    });
+    assert!(f.calls.try_recv().is_err());
+    detach(&pane, stream, &f, cx);
 }
 
 fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {

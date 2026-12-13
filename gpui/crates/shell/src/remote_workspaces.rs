@@ -1722,6 +1722,7 @@ mod tests {
     }
     fn host() -> AgentWorkspace {
         AgentWorkspace {
+            workspace_uid: None,
             name: "Garden".into(),
             dir: "/host/work".into(),
             repos: vec!["/host/repo".into()],
@@ -2621,6 +2622,7 @@ mod tests {
         let mut file = WorkspacesFile::default();
         let catalog = (0..50)
             .map(|i| AgentWorkspace {
+                workspace_uid: None,
                 name: format!("Workspace {i}"),
                 ..host()
             })

@@ -14,6 +14,7 @@ pub(crate) use gitterm_core::remote::task_host_link::{Command, Deliver, Event, H
 pub(crate) const WORKSPACE_OPT_IN: &str = "run_chats_in_agent";
 pub(crate) const TAB_FLAG: &str = "agent_local";
 pub(crate) const CHAT_ID: &str = "agent_chat_session_id";
+pub(crate) const HOST_WORKSPACE_UID: &str = "agent_workspace_uid";
 
 pub(crate) fn workspace_enabled(workspace: &WorkspaceConfig) -> bool {
     workspace
@@ -59,6 +60,7 @@ pub(crate) fn is_agent_tab(tab: &gitterm_core::workspace_config::WorkspaceTabCon
 #[derive(Clone, Debug, PartialEq)]
 pub struct Start {
     pub workspace: String,
+    pub workspace_uid: Option<String>,
     pub session_uid: String,
     pub gitterm_tools: bool,
     pub persist: bool,
@@ -72,6 +74,7 @@ impl Start {
     ) -> Self {
         Self {
             workspace,
+            workspace_uid: None,
             session_uid,
             gitterm_tools: true,
             persist: true,

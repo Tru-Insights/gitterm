@@ -137,6 +137,7 @@ impl GitTermAgentService {
         Ok(workspaces
             .iter()
             .map(|workspace| super::protocol::v6::AgentWorkspace {
+                workspace_uid: workspace.workspace_uid.clone(),
                 agent_enabled: exposure[workspace.name.as_str()],
                 name: workspace.name.clone(),
                 dir: workspace.dir.clone(),

@@ -484,6 +484,8 @@ pub(crate) struct ChatPane {
     pub(crate) notification_attention: crate::notifications::ChatAttention,
     deferred_live: Option<DeferredLive>,
     remote: Option<remote::Binding>,
+    durable_open_saved: bool,
+    durable_open_save: Option<gpui::Task<()>>,
     guidelines_status: Option<std::sync::mpsc::Receiver<bool>>,
     live_claim: Option<Arc<provider::ConversationClaim>>,
     live_tab: Option<resume::LiveTab>,
@@ -660,6 +662,8 @@ impl ChatPane {
             tab_context: None,
             deferred_live,
             remote: None,
+            durable_open_saved: false,
+            durable_open_save: None,
             notification_attention: Default::default(),
             guidelines_status: None,
             live_claim: None,
@@ -820,6 +824,15 @@ impl ChatPane {
         }
         if let Some(error) = &self.resume_error {
             return Receipt::rejected(error.clone());
+        }
+        if self.durable_host_workspace_uid().is_some()
+            && !self.durable_open_saved
+            && matches!(&intent, ChatIntent::Send { .. })
+        {
+            return match self.save_durable_open(cx) {
+                Ok(()) => Receipt::rejected("Saving Claude tab…"),
+                Err(error) => Receipt::rejected(format!("Save Claude tab: {error:#}")),
+            };
         }
         if self.deferred_live.is_some()
             && self.controller.runtime.is_none()
@@ -1180,6 +1193,8 @@ impl ChatPane {
             tab_context: None,
             deferred_live: None,
             remote: None,
+            durable_open_saved: false,
+            durable_open_save: None,
             notification_attention: Default::default(),
             guidelines_status: None,
             live_claim: None,
@@ -1542,6 +1557,10 @@ impl ChatPane {
             .state()
             .accepts_stream(source, &self.controller.target)
         {
+            return;
+        }
+        if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRegistered { chat_id }) = &event {
+            self.agent_registered(chat_id, cx);
             return;
         }
         if let Some(task_id) = self.controller.target.task_id.clone()
