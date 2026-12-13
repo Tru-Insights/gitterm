@@ -106,6 +106,20 @@ pub(crate) struct FinalWorkerClose {
 }
 impl gpui::EventEmitter<FinalWorkerClose> for TaskHostOwner {}
 
+pub(crate) const SAVED_CODEX_UNAVAILABLE: &str =
+    "This Codex session may be open in an older GitTerm; quit it, then reopen";
+
+pub(crate) fn opens_saved_codex(command: &str) -> bool {
+    provider_for_command(command) == WorkerProvider::Codex
+        && shell_words::split(command).is_ok_and(|words| {
+            words
+                .iter()
+                .skip(1)
+                .take_while(|word| word.as_str() != "--")
+                .any(|word| matches!(word.as_str(), "resume" | "--resume" | "--last"))
+        })
+}
+
 /// Saved commands without chat_session_id still select an explicit conversation.
 fn terminal_conversation_id(command: &str) -> Option<String> {
     let words = shell_words::split(command).ok()?;
@@ -1622,6 +1636,19 @@ impl TaskHostOwner {
             }
         };
         let command = restored.startup_command;
+        if tab.task_id.is_none()
+            && command.as_deref().is_some_and(|command| {
+                if restore || restored.chat_session_id.is_some() {
+                    provider_for_command(command) == WorkerProvider::Codex
+                } else {
+                    opens_saved_codex(command)
+                }
+            })
+        {
+            // Only the release retirement gate can exclude older frontends
+            // that share the provider's session directory.
+            return Err(SAVED_CODEX_UNAVAILABLE.into());
+        }
         // Iced filters conversations open elsewhere when reopening workspaces.
         // Startup duplicates also need a reservation before either PTY starts.
         let conversation = command

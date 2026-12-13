@@ -43,6 +43,40 @@ fn golive10_workspace(
 }
 
 #[gpui::test]
+fn saved_codex_session_refuses_to_launch_in_the_legacy_namespace(cx: &mut TestAppContext) {
+    if child("saved_codex_session_refuses_to_launch_in_the_legacy_namespace") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    let spawns = Rc::new(RefCell::new(0));
+    let count = spawns.clone();
+    host.update(cx, |host, _| {
+        host.terminal_spec_hook = Some(Box::new(move |_| *count.borrow_mut() += 1));
+    });
+    let saved = crate::layout::TerminalSession {
+        id: 17,
+        cwd: git.repo,
+        startup_command: Some("codex -m placeholder resume --last".into()),
+        task_id: None,
+        task_session_id: None,
+        session_uid: Some("placeholder-layout-caller".into()),
+        chat_session_id: None,
+        bottom: false,
+    };
+    let result = host.update(cx, |host, cx| host.restore_terminal("Placeholder", &saved, cx));
+    host.update(cx, |host, cx| host.quit(cx));
+    let Err(error) = result else { panic!("saved Codex session was launched") };
+    assert_eq!(
+        error,
+        "This Codex session may be open in an older GitTerm; quit it, then reopen"
+    );
+    assert_eq!(*spawns.borrow(), 0);
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;
@@ -283,7 +317,7 @@ fn golive10_review_f3_closed_imported_cli_stays_closed(cx: &mut TestAppContext) 
         &git.repo,
         json!([
             {"dir":git.repo,"session_uid":"placeholder-shell"},
-            {"dir":git.repo,"startup_command":"codex resume placeholder-close","session_uid":"placeholder-cli"}
+            {"dir":git.repo,"startup_command":"claude --session-id placeholder-close","session_uid":"placeholder-cli"}
         ]),
         json!([]),
     );
@@ -402,8 +436,8 @@ fn golive10_review_f4_duplicate_restore_starts_conversation_once(cx: &mut TestAp
         &fixture,
         &git.repo,
         json!([
-            {"dir":git.repo,"startup_command":"codex resume placeholder-shared","session_uid":"placeholder-first"},
-            {"dir":git.repo,"startup_command":"codex -m placeholder resume 'placeholder-shared'","session_uid":"placeholder-second"}
+            {"dir":git.repo,"startup_command":"claude --session-id placeholder-shared","session_uid":"placeholder-first"},
+            {"dir":git.repo,"startup_command":"claude --model placeholder --session-id 'placeholder-shared'","session_uid":"placeholder-second"}
         ]),
         json!([]),
     );
@@ -857,7 +891,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     golive10_workspace(
         &fixture,
         &git.repo,
-        json!([{"dir":nested,"startup_command":"codex resume placeholder-saved","session_uid":"saved-cli"}]),
+        json!([{"dir":nested,"startup_command":"claude --session-id placeholder-saved","session_uid":"saved-cli"}]),
         json!([{"dir":git.repo},{"dir":git.outside}]),
     );
     let (host, _) = start(&fixture, cx);
@@ -875,7 +909,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
             .lines()
             .collect::<Vec<_>>()
             .windows(2)
-            .any(|a| a == ["resume", "placeholder-saved"])
+            .any(|a| a == ["--session-id", "placeholder-saved"])
     );
     shell.read_with(vcx, |shell, cx| {
         let state = shell.active(cx);
@@ -952,7 +986,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     let layout_cli = crate::layout::TerminalSession {
         id: 17,
         cwd: git.repo.clone(),
-        startup_command: Some("codex resume placeholder-layout".into()),
+        startup_command: Some("claude --session-id placeholder-layout".into()),
         task_id: None,
         task_session_id: None,
         session_uid: Some("layout-caller".into()),
@@ -971,7 +1005,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
             .lines()
             .collect::<Vec<_>>()
             .windows(2)
-            .any(|a| a == ["resume", "placeholder-layout"])
+            .any(|a| a == ["--session-id", "placeholder-layout"])
     );
     host.update(vcx, |host, cx| host.quit(cx));
 }

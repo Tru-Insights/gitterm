@@ -1676,6 +1676,17 @@ impl Shell {
             remote_dir,
             saved.claude_in_chrome,
         );
+        if launch
+            .command
+            .last()
+            .is_some_and(|command| crate::task_host::opens_saved_codex(command))
+        {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(crate::task_host::SAVED_CODEX_UNAVAILABLE.into());
+                cx.notify();
+            });
+            return true;
+        }
         if let Err(error) = self.start_remote_agent_session(workspace, launch, None, window, cx) {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some(error.to_string());
@@ -1703,6 +1714,10 @@ impl Shell {
             chats::{ChatEntryResume, ChatMachine, can_resume_as_chat},
             remote::folders::{ChatWorkspace, chat_workspace_prefer_active},
         };
+        anyhow::ensure!(
+            entry.backend != gitterm_core::chats::ChatBackend::Codex,
+            crate::task_host::SAVED_CODEX_UNAVAILABLE
+        );
         let remote_id = id.remote_id.as_deref().expect("remote indexed chat");
         let agent = self
             .fresh_remote_launch_config(remote_id, cx)

@@ -130,7 +130,9 @@ pub(crate) use delivery::forward_turn_ends;
 pub(crate) use delivery::{DELIVERY_POLL, SubmitHook};
 #[cfg(test)]
 pub(crate) use launch::with_preassigned_session_id as launch_session_id;
-pub(crate) use launch::{FinalWorkerClose, TerminalExited, TerminalLaunched};
+pub(crate) use launch::{
+    FinalWorkerClose, SAVED_CODEX_UNAVAILABLE, TerminalExited, TerminalLaunched, opens_saved_codex,
+};
 pub(crate) use watchdogs::TerminalConversationFound;
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");

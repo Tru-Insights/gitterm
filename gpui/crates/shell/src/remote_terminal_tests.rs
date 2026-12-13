@@ -935,7 +935,7 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
     specs.borrow_mut().clear();
     let client = Arc::new(Golive19Remote::default());
     if matches!(case, "running" | "running-failure-known") { *client.running.lock().unwrap() = Some("placeholder-running".into()); }
-    let backend = if matches!(case, "chat" | "claude-session" | "running" | "errors" | "running-failure-known" | "running-failure-unknown") { ChatBackend::Claude } else if case == "pi" { ChatBackend::Pi } else { ChatBackend::Codex };
+    let backend = if matches!(case, "chat" | "claude-session" | "running" | "errors" | "running-failure-known" | "running-failure-unknown") { ChatBackend::Claude } else { ChatBackend::Pi };
     let machine = if case == "same-machines" { "remote-b" } else { "remote-mac" };
     let mut id = ChatRef::new(Some(machine), "00000000-0000-0000-0000-000000000001");
     let mut entry = sidebar_entry(&id.id, Path::new("/srv/worktrees/placeholder/nested"), backend);
@@ -1062,18 +1062,18 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn remote_resume_codex_session_creates_owning_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_creates_owning_workspace") { return; }
+fn remote_resume_pi_session_creates_owning_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_creates_owning_workspace") { return; }
     remote_resume_case("create", cx);
 }
 #[gpui::test]
-fn remote_resume_codex_session_reuses_deepest_open_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_reuses_deepest_open_workspace") { return; }
+fn remote_resume_pi_session_reuses_deepest_open_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_reuses_deepest_open_workspace") { return; }
     remote_resume_case("reuse", cx);
 }
 #[gpui::test]
-fn remote_resume_codex_session_reopens_closed_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_reopens_closed_workspace") { return; }
+fn remote_resume_pi_session_reopens_closed_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_reopens_closed_workspace") { return; }
     remote_resume_case("reopen", cx);
 }
 #[gpui::test]
