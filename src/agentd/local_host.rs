@@ -34,7 +34,15 @@ impl Record {
     }
 
     fn is_persistable(&self) -> bool {
-        self.start.persist && self.confirmed && self.start.resume.is_some()
+        self.start.persist && (self.is_durable() || self.is_confirmed())
+    }
+
+    fn is_durable(&self) -> bool {
+        self.start.workspace_uid.is_some()
+    }
+
+    fn is_confirmed(&self) -> bool {
+        self.confirmed && self.start.resume.is_some()
     }
 }
 #[derive(Default)]
@@ -246,20 +254,22 @@ impl LocalHost {
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
         });
+        let mut uids = HashSet::new();
+        let mut ids = HashSet::new();
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
             validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
-            if !record.start.persist || record.start.resume.is_none() {
+            if !record.is_persistable() || (record.confirmed && record.start.resume.is_none()) {
                 return Err("registry contains a non-resumable chat".into());
             }
-            let config = host.config_at(&record.start, PathBuf::from(&record.start.cwd));
-            chats.restore_lazy(
-                record.chat_id.clone(),
-                config,
-                metadata(&record.start),
-                true,
-            )?;
+            if !uids.insert(record.start.session_uid.clone()) || !ids.insert(record.chat_id.clone())
+            {
+                return Err("duplicate persisted chat identity".into());
+            }
+            if record.is_confirmed() {
+                host.restore_record(chats, &record, true)?;
+            }
             host.records
                 .lock()
                 .expect("registry poisoned")
@@ -621,7 +631,128 @@ impl LocalHost {
         after: Option<u64>,
         local: bool,
     ) -> Result<ChatAttachment, Status> {
-        self.start_recorded(start, after, false, local)
+        if start.workspace_uid.is_some() {
+            self.open_durable(start, after)
+        } else {
+            self.start_recorded(start, after, false, local)
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn open_durable(
+        &self,
+        start: RemoteClaudeChatStart,
+        after: Option<u64>,
+    ) -> Result<ChatAttachment, Status> {
+        let chats = self
+            .chats
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("agent shutting down"))?;
+        let link = self.link.lock().expect("task link poisoned");
+        let mut records = self.records.lock().expect("registry poisoned");
+        if self
+            .closed
+            .lock()
+            .expect("requested closes poisoned")
+            .contains_key(&start.session_uid)
+        {
+            return Err(Status::not_found("saved Claude chat was closed"));
+        }
+        if let Some(record) = records
+            .values_mut()
+            .find(|r| r.start.session_uid == start.session_uid)
+        {
+            let same_workspace = if record.is_durable() {
+                record.start.workspace_uid == start.workspace_uid
+            } else {
+                record.start.workspace == start.workspace
+            };
+            let same_checkout = if record.is_durable() {
+                record.start.cwd == start.cwd
+            } else {
+                super::server::canonical_dir(&record.start.cwd, "registered cwd")?
+                    == Path::new(&start.cwd)
+            };
+            if !record.start.persist
+                || !same_workspace
+                || !same_checkout
+                || start
+                    .resume
+                    .as_ref()
+                    .is_some_and(|resume| record.start.resume.as_ref() != Some(resume))
+            {
+                return Err(Status::already_exists(
+                    "session_uid already belongs to another Claude chat",
+                ));
+            }
+            let id = record.chat_id.clone();
+            if !record.is_durable() {
+                if !record.is_confirmed() {
+                    return Err(Status::failed_precondition(
+                        "wait for the existing Claude launch to confirm",
+                    ));
+                }
+                let previous = record.clone();
+                record.start.workspace_uid = start.workspace_uid;
+                record.start.cwd = start.cwd;
+                if let Err(error) = self.write_records(&records) {
+                    records.insert(id, previous);
+                    return Err(Status::internal(error));
+                }
+                if let Some(chat) = chats.get(&id) {
+                    chat.require_durable_identity();
+                }
+            }
+            drop(records);
+            drop(link);
+            self.restore_missing(&id)?;
+            return chats
+                .attach(&id, after)
+                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
+        }
+
+        if start.resume.is_some() {
+            return Err(Status::failed_precondition(
+                "The saved Claude session must be adopted through an ownership fence",
+            ));
+        }
+        let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
+        let id = uuid::Uuid::new_v4().to_string();
+        let config = self.config_at(&start, PathBuf::from(&start.cwd));
+        let identity = metadata(&start);
+        records.insert(
+            id.clone(),
+            Record {
+                chat_id: id.clone(),
+                start,
+                confirmed: false,
+                allowed_tools_set: true,
+            },
+        );
+        if let Err(error) = self.write_records(&records) {
+            records.remove(&id);
+            return Err(Status::internal(error));
+        }
+        chats
+            .restore_registered(id.clone(), config, identity, allowed)
+            .map_err(Status::internal)?;
+        drop(records);
+        drop(link);
+        // Registration is durable before the attach can start the provider.
+        let attachment = chats
+            .start_reserved(&id, after)
+            .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
+        self.registered(&id);
+        Ok(attachment)
+    }
+
+    pub(super) fn durable_start(&self, chat_id: &str) -> Option<RemoteClaudeChatStart> {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .get(chat_id)
+            .filter(|record| record.is_durable())
+            .map(|record| record.start.clone())
     }
 
     #[allow(clippy::result_large_err)]
@@ -678,6 +809,14 @@ impl LocalHost {
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if records
+            .values()
+            .any(|record| record.is_durable() && record.start.session_uid == start.session_uid)
+        {
+            return Err(Status::failed_precondition(
+                "Claude chat requires its owning workspace UID",
+            ));
+        }
         if from_workspace
             && self
                 .closed
@@ -751,6 +890,11 @@ impl LocalHost {
             .get(chat_id)
             .filter(|record| record.is_persistable());
         if let Some(record) = record {
+            if !record.is_confirmed() {
+                return Err(Status::failed_precondition(
+                    "Claude launch identity was not confirmed; this session requires recovery",
+                ));
+            }
             let allowed = self.owns_tasks()
                 || !record.start.gitterm_tools
                 || link.sender.is_none()
@@ -761,19 +905,29 @@ impl LocalHost {
                     .expect("app link poisoned")
                     .accepted
                     .contains(&record.start.session_uid);
-            chats
-                .restore_lazy(
-                    record.chat_id.clone(),
-                    self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
-                    metadata(&record.start),
-                    allowed,
-                )
+            self.restore_record(&chats, record, allowed)
                 .map_err(Status::internal)?;
             drop(records);
             drop(link);
             self.registered(chat_id);
         }
         Ok(())
+    }
+
+    fn restore_record(
+        &self,
+        chats: &Arc<ClaudeChatRegistry>,
+        record: &Record,
+        allowed: bool,
+    ) -> Result<(), String> {
+        let id = record.chat_id.clone();
+        let config = self.config_at(&record.start, PathBuf::from(&record.start.cwd));
+        let identity = metadata(&record.start);
+        if record.is_durable() {
+            chats.restore_registered(id, config, identity, allowed)
+        } else {
+            chats.restore_lazy(id, config, identity, allowed)
+        }
     }
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
@@ -1177,14 +1331,60 @@ fn metadata(start: &RemoteClaudeChatStart) -> ChatMetadata {
     }
 }
 impl ChatEventWatcher for LocalHost {
+    fn confirm_identity(&self, chat_id: &str, session_id: &str) -> Result<(), String> {
+        let mut rows = self.records.lock().expect("registry poisoned");
+        let Some(record) = rows.get(chat_id).filter(|record| record.is_durable()) else {
+            return Ok(());
+        };
+        super::server::validate_claude_session_id(session_id)
+            .map_err(|error| error.message().to_owned())?;
+        if let Some(recorded) = &record.start.resume {
+            if recorded != session_id {
+                return Err("Claude reported an identity different from its registration".into());
+            }
+            if record.is_confirmed() {
+                return Ok(());
+            }
+        }
+        if rows.values().any(|other| {
+            other.chat_id != chat_id && other.start.resume.as_deref() == Some(session_id)
+        }) {
+            return Err("Claude provider identity belongs to another registration".into());
+        }
+        let record = rows.get_mut(chat_id).expect("record checked above");
+        let previous = record.clone();
+        record.start.resume = Some(session_id.into());
+        record.confirmed = true;
+        if let Err(error) = self.write_records(&rows) {
+            rows.insert(chat_id.into(), previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
+        if !matches!(
+            event,
+            HarnessEvent::Ready { .. }
+                | HarnessEvent::TurnStarted { .. }
+                | HarnessEvent::ModelChanged(_)
+                | HarnessEvent::PermissionModeChanged(_)
+                | HarnessEvent::EffortChanged { .. }
+                | HarnessEvent::UserMessageEcho { .. }
+                | HarnessEvent::TurnCompleted { .. }
+                | HarnessEvent::RuntimeRequest { .. }
+                | HarnessEvent::RuntimeRequestResolved { .. }
+                | HarnessEvent::ProcessExited { .. }
+        ) {
+            return;
+        }
         let mut rows = self.records.lock().expect("registry poisoned");
         let Some(record) = rows.get_mut(chat_id) else {
             return;
         };
         let mut changed = false;
         match event {
-            HarnessEvent::Ready { session_id, .. } => {
+            HarnessEvent::Ready { session_id, .. } if !record.is_durable() => {
                 if let Some(id) = session_id {
                     changed = record.start.resume.as_ref() != Some(id);
                     record.start.resume = Some(id.clone());
@@ -1195,19 +1395,19 @@ impl ChatEventWatcher for LocalHost {
             HarnessEvent::TurnStarted {
                 session_id: Some(id),
                 ..
-            } if record.start.resume.as_ref() != Some(id) => {
+            } if !record.is_durable() && record.start.resume.as_ref() != Some(id) => {
                 record.start.resume = Some(id.clone());
                 changed = true;
             }
-            HarnessEvent::ModelChanged(model) => {
+            HarnessEvent::ModelChanged(model) if record.start.model.as_ref() != Some(model) => {
                 record.start.model = Some(model.clone());
                 changed = true;
             }
-            HarnessEvent::PermissionModeChanged(mode) => {
+            HarnessEvent::PermissionModeChanged(mode) if record.start.permission_mode != *mode => {
                 record.start.permission_mode = mode.clone();
                 changed = true;
             }
-            HarnessEvent::EffortChanged { effort, .. } => {
+            HarnessEvent::EffortChanged { effort, .. } if record.start.effort != *effort => {
                 record.start.effort = effort.clone();
                 changed = true;
             }
@@ -1314,6 +1514,9 @@ impl ChatEventWatcher for LocalHost {
     }
     fn stopping(&self, chat_id: &str) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
+        if rows.get(chat_id).is_some_and(Record::is_durable) {
+            return Ok(());
+        }
         let Some(record) = rows.remove(chat_id) else {
             return Ok(());
         };
@@ -1329,19 +1532,34 @@ impl ChatEventWatcher for LocalHost {
 
 #[allow(clippy::result_large_err)]
 pub fn validate_start(start: &RemoteClaudeChatStart, local: bool) -> Result<(), Status> {
+    if let Some(uid) = &start.workspace_uid {
+        if !start.persist || uuid::Uuid::parse_str(uid).is_err() {
+            return Err(Status::invalid_argument(
+                "durable Claude open requires persist and a valid workspace_uid",
+            ));
+        }
+    }
     if (start.gitterm_tools || start.persist) && !local {
         return Err(Status::permission_denied(
             "gitterm_tools and persist require loopback plus the agent's own token file",
         ));
     }
     if (start.gitterm_tools || start.persist)
-        && (start.session_uid.is_empty() || start.workspace.is_empty())
+        && (start.session_uid.is_empty()
+            || (start.workspace.is_empty() && start.workspace_uid.is_none()))
     {
         return Err(Status::invalid_argument(
             "local host chat requires workspace and session_uid",
         ));
     }
-    if (start.gitterm_tools || start.persist) && uuid::Uuid::parse_str(&start.session_uid).is_err()
+    if start.workspace_uid.is_some() {
+        if !valid_task_host_uid(&start.session_uid) {
+            return Err(Status::invalid_argument(
+                "session_uid must be a saved pane identity",
+            ));
+        }
+    } else if (start.gitterm_tools || start.persist)
+        && uuid::Uuid::parse_str(&start.session_uid).is_err()
     {
         return Err(Status::invalid_argument("session_uid must be a UUID"));
     }

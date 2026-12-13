@@ -147,6 +147,7 @@ pub fn saved_claude_start(
     Ok(Some(RemoteClaudeChatStart {
         cwd,
         workspace: workspace.name.clone(),
+        workspace_uid: None,
         session_uid,
         gitterm_tools: true,
         persist: true,

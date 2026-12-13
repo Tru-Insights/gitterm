@@ -22,6 +22,7 @@ use crate::remote::client::{
 pub const CLAUDE_CHAT_PERSISTENT_CAPABILITY: &str = "claude_chat_persistent";
 
 pub const LOCAL_HOST_CAPABILITY: &str = "local_host";
+pub const CLAUDE_DURABLE_OPEN_CAPABILITY: &str = "claude_durable_open";
 
 /// The first message of a remote chat stream: the session config minus
 /// what cannot cross machines. MCP servers point at this Mac's GitTerm and
@@ -32,6 +33,9 @@ pub struct RemoteClaudeChatStart {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Stable identity assigned by the owning host's workspace document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_uid: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_uid: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,6 +104,7 @@ impl RemoteClaudeChatStart {
         Ok(Self {
             cwd: config.cwd.to_string_lossy().into_owned(),
             workspace: String::new(),
+            workspace_uid: None,
             session_uid: String::new(),
             gitterm_tools: false,
             persist: false,
@@ -325,6 +330,16 @@ async fn run_agent_session(
     let machine = client.name.clone();
     let persistent = match backend.handshake().await {
         Ok(handshake) => {
+            if start.workspace_uid.is_some()
+                && !handshake
+                    .capabilities
+                    .iter()
+                    .any(|c| c == CLAUDE_DURABLE_OPEN_CAPABILITY)
+            {
+                return fail(format!(
+                    "{remote} needs an update to open registered Claude chats"
+                ));
+            }
             if local
                 && !handshake
                     .capabilities

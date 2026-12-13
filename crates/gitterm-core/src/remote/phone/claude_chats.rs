@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -171,6 +172,7 @@ struct LazyProcess {
     allowed: std::sync::atomic::AtomicBool,
     requested: std::sync::atomic::AtomicBool,
     draining: std::sync::atomic::AtomicBool,
+    durable: bool,
     queued: Mutex<VecDeque<(HarnessCommand, Option<CommandCorrelation>)>>,
     output: mpsc::UnboundedSender<RuntimeEvent>,
     inner: Mutex<Option<Box<dyn ChatProcess>>>,
@@ -192,10 +194,13 @@ impl ChatProcess for LazyProcess {
                 self.launch.lock().expect("lazy launch poisoned").take()
             {
                 match std::fs::canonicalize(&config.cwd) {
-                    Ok(cwd) if cwd.is_dir() => config.cwd = cwd,
+                    Ok(cwd) if cwd.is_dir() && (!self.durable || cwd == config.cwd) => {
+                        config.cwd = cwd
+                    }
                     result => {
                         let detail = match result {
-                            Ok(_) => "not a directory".to_owned(),
+                            Ok(cwd) if cwd.is_dir() => "canonical checkout has moved".into(),
+                            Ok(_) => "not a directory".into(),
                             Err(error) => error.to_string(),
                         };
                         let _ = output.send(RuntimeEvent::Harness(HarnessEvent::Error(format!(
@@ -301,6 +306,12 @@ impl LazyProcess {
                     }));
                 return Ok(());
             }
+        }
+        if self.durable
+            && !matches!(command, HarnessCommand::SendUserMessage(_))
+            && !self.requested.load(Ordering::SeqCst)
+        {
+            return Err("Claude has no active runtime; send a message to continue".into());
         }
         self.start();
         let inner = self.inner.lock().expect("lazy process poisoned");
@@ -489,6 +500,7 @@ pub struct Chat {
     cwd: PathBuf,
     // An anonymous chat may adopt its saved identity without replacing the runtime.
     metadata: OnceLock<ChatMetadata>,
+    durable: AtomicBool,
     command_gate: Mutex<()>,
     created: SystemTime,
     process: Box<dyn ChatProcess>,
@@ -516,6 +528,7 @@ impl Chat {
             chat_id,
             cwd: cwd.into(),
             metadata: OnceLock::new(),
+            durable: AtomicBool::new(false),
             command_gate: Mutex::new(()),
             created: now,
             process: Box::new(HostProcess),
@@ -561,6 +574,10 @@ impl Chat {
 
     pub fn has_reported_ready(&self) -> bool {
         self.lock().standing.ready.is_some()
+    }
+
+    pub fn require_durable_identity(&self) {
+        self.durable.store(true, Ordering::Release);
     }
 
     pub fn workspace(&self) -> &str {
@@ -853,7 +870,12 @@ impl Chat {
         after_seq: Option<u64>,
         attached: bool,
     ) -> Option<ChatAttachment> {
-        self.attach_with_identity(after_seq, attached, None)
+        self.attach_with_identity(
+            after_seq,
+            attached,
+            None,
+            !self.durable.load(Ordering::Acquire),
+        )
     }
 
     fn attach_with_identity(
@@ -861,6 +883,7 @@ impl Chat {
         after_seq: Option<u64>,
         attached: bool,
         adoption: Option<(&ChatMetadata, &str)>,
+        start: bool,
     ) -> Option<ChatAttachment> {
         let mut state = self.lock();
         if state.exited {
@@ -905,7 +928,9 @@ impl Chat {
             gap,
         };
         drop(state);
-        self.process.start();
+        if start {
+            self.process.start();
+        }
         Some(ChatAttachment {
             chat: self.clone(),
             opened,
@@ -949,6 +974,10 @@ impl Drop for ChatAttachment {
 
 /// Receives original ingestion only, never replay or standing-state delivery.
 pub trait ChatEventWatcher: Send + Sync {
+    fn confirm_identity(&self, _chat_id: &str, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     fn closing(&self, chat_id: &str) -> Result<(), String> {
         self.stopping(chat_id)
     }
@@ -993,6 +1022,11 @@ impl ClaudeChatRegistry {
     pub fn add_watcher(&self, watcher: Arc<dyn ChatEventWatcher>) {
         struct Pair(Arc<dyn ChatEventWatcher>, Arc<dyn ChatEventWatcher>);
         impl ChatEventWatcher for Pair {
+            fn confirm_identity(&self, id: &str, session_id: &str) -> Result<(), String> {
+                self.0.confirm_identity(id, session_id)?;
+                self.1.confirm_identity(id, session_id)
+            }
+
             fn observe(&self, id: &str, event: &HarnessEvent) {
                 self.0.observe(id, event);
                 self.1.observe(id, event);
@@ -1067,6 +1101,7 @@ impl ClaudeChatRegistry {
             config,
             None,
             None,
+            false,
         );
         chat.attach(after_seq, false).expect("new chat")
     }
@@ -1116,7 +1151,7 @@ impl ClaudeChatRegistry {
                 ));
             }
             return chat
-                .attach_with_identity(after_seq, true, Some((&metadata, resume)))
+                .attach_with_identity(after_seq, true, Some((&metadata, resume)), true)
                 .ok_or_else(|| {
                     format!("Claude session {resume} changed or exited while attaching")
                 });
@@ -1127,6 +1162,7 @@ impl ClaudeChatRegistry {
             config,
             Some(metadata),
             Some(allowed),
+            false,
         );
         Ok(chat.attach(after_seq, false).expect("new chat"))
     }
@@ -1139,6 +1175,28 @@ impl ClaudeChatRegistry {
         metadata: ChatMetadata,
         allowed: bool,
     ) -> Result<(), String> {
+        self.restore(chat_id, config, metadata, allowed, false)
+    }
+
+    /// A durable registration attaches without requesting a provider launch.
+    pub fn restore_registered(
+        self: &Arc<Self>,
+        chat_id: String,
+        config: ClaudeSessionConfig,
+        metadata: ChatMetadata,
+        allowed: bool,
+    ) -> Result<(), String> {
+        self.restore(chat_id, config, metadata, allowed, true)
+    }
+
+    fn restore(
+        self: &Arc<Self>,
+        chat_id: String,
+        config: ClaudeSessionConfig,
+        metadata: ChatMetadata,
+        allowed: bool,
+        durable: bool,
+    ) -> Result<(), String> {
         let mut chats = self.lock();
         if chats.contains_key(&chat_id)
             || chats.values().any(|chat| {
@@ -1150,7 +1208,14 @@ impl ClaudeChatRegistry {
         {
             return Err("duplicate persisted chat identity".into());
         }
-        self.insert_chat(&mut chats, chat_id, config, Some(metadata), Some(allowed));
+        self.insert_chat(
+            &mut chats,
+            chat_id,
+            config,
+            Some(metadata),
+            Some(allowed),
+            durable,
+        );
         Ok(())
     }
 
@@ -1161,6 +1226,7 @@ impl ClaudeChatRegistry {
         config: ClaudeSessionConfig,
         metadata: Option<ChatMetadata>,
         lazy: Option<bool>,
+        durable: bool,
     ) -> Arc<Chat> {
         eprintln!(
             "[agent] claude_chat {chat_id}: starting claude in {} (model {:?}, mode {}, resume {:?})",
@@ -1180,6 +1246,7 @@ impl ClaudeChatRegistry {
                     allowed: std::sync::atomic::AtomicBool::new(allowed),
                     requested: std::sync::atomic::AtomicBool::new(false),
                     draining: std::sync::atomic::AtomicBool::new(false),
+                    durable,
                     queued: Mutex::default(),
                     output: tx.clone(),
                     inner: Mutex::new(None),
@@ -1196,6 +1263,7 @@ impl ClaudeChatRegistry {
             chat_id: chat_id.clone(),
             cwd,
             metadata: metadata.map_or_else(OnceLock::new, OnceLock::from),
+            durable: AtomicBool::new(durable),
             command_gate: Mutex::new(()),
             created: now,
             process,
@@ -1231,6 +1299,12 @@ impl ClaudeChatRegistry {
     pub fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment> {
         let chat = self.lock().get(chat_id).cloned()?;
         chat.attach(after_seq, true)
+    }
+
+    /// Start the initial launch after its durable registration has committed.
+    pub fn start_reserved(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment> {
+        let chat = self.lock().get(chat_id).cloned()?;
+        chat.attach_with_identity(after_seq, false, None, true)
     }
 
     pub fn get(&self, chat_id: &str) -> Option<Arc<Chat>> {
@@ -1305,6 +1379,8 @@ async fn pump(
     mut events: mpsc::UnboundedReceiver<RuntimeEvent>,
 ) {
     let mut exited = false;
+    let mut confirmed = None;
+    let mut identity_failed = false;
     while let Some(event) = events.recv().await {
         let event = match event {
             RuntimeEvent::Harness(event) => event,
@@ -1318,6 +1394,36 @@ async fn pump(
             }
         };
         exited = matches!(event, HarnessEvent::ProcessExited { .. });
+        if identity_failed && !exited {
+            continue;
+        }
+        let identity = match &event {
+            HarnessEvent::Ready { session_id, .. }
+            | HarnessEvent::TurnStarted { session_id, .. } => session_id.as_ref().filter(|id| {
+                chat.durable.load(Ordering::Acquire) && confirmed.as_ref() != Some(*id)
+            }),
+            _ => None,
+        };
+        if let Some(identity) = identity {
+            let watcher = chat.watcher.lock().expect("chat watcher poisoned").clone();
+            if let Some(watcher) = watcher {
+                let id = chat.chat_id.clone();
+                let provider_id = identity.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    watcher.confirm_identity(&id, &provider_id)
+                })
+                .await
+                .map_err(|error| format!("join identity confirmation: {error}"))
+                .and_then(|result| result);
+                if let Err(error) = result {
+                    identity_failed = true;
+                    chat.ingest(&HarnessEvent::Error(error));
+                    let _ = chat.process.send(HarnessCommand::Shutdown);
+                    continue;
+                }
+                confirmed = Some(identity.clone());
+            }
+        }
         chat.ingest(&event);
         if exited {
             break;
