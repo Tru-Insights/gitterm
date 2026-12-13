@@ -15,7 +15,7 @@ use gitterm_core::chats::ClaudeLaunchSettings;
 use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig};
 use gitterm_core::remote::phone::agent_host::PhoneStart;
 use gitterm_core::remote::phone::claude_chats::{ChatEventWatcher, ChatMetadata};
-use gitterm_core::remote::phone::settings::{StartReceipt, StartSelection};
+use gitterm_core::remote::phone::settings::{admit_start_mode, StartReceipt, StartSelection};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -693,60 +693,80 @@ impl LocalHost {
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
-        let link = self.link.lock().expect("task link poisoned");
-        let mut records = self.records.lock().expect("registry poisoned");
-        let (phone, workspace) = request.admit()?;
-        let closed = self
-            .closed
-            .lock()
-            .expect("requested closes poisoned")
-            .contains_key(&request.session_uid);
-        let mut matching = records
-            .values()
-            .filter(|r| r.start.session_uid == request.session_uid);
-        if let Some(record) = matching
-            .clone()
-            .find(|r| r.phone_start.is_some())
-            .or_else(|| matching.next())
-        {
-            let original = record
-                .phone_start
-                .as_ref()
-                .filter(|start| {
-                    start.pairing == request.pairing
-                        && record.start.workspace == request.workspace
-                        && start
-                            .workspace_uid
-                            .as_ref()
-                            .is_none_or(|id| workspace.workspace_uid.as_ref() == Some(id))
-                        && start.selection == request.selection
-                })
-                .ok_or_else(|| {
-                    Status::already_exists("session_uid already belongs to another chat")
-                })?;
-            request.admit_mode(&phone, &original.settings.permission_mode)?;
-            if closed || original.terminal {
-                return Err(Status::already_exists("this start already ended"));
-            }
-            if !record.is_persistable()
-                && chats
-                    .get(&record.chat_id)
-                    .and_then(|chat| chat.info())
-                    .is_none()
-            {
-                return Err(Status::unknown("start outcome is uncertain"));
-            }
-            return Ok(StartReceipt {
-                chat_id: record.chat_id.clone(),
-                session_uid: record.start.session_uid.clone(),
-                settings: original.settings.clone(),
-            });
-        }
-        if closed {
-            return Err(Status::already_exists("this session_uid was closed"));
-        }
-        let start = request.resolve(&phone, &workspace)?;
-        let config = self.config(&start)?;
+        let workspace = request.admit()?;
+        let mut prepared: Option<Result<(RemoteClaudeChatStart, ClaudeSessionConfig), Status>> =
+            None;
+        let (link, mut records, start, config) =
+            loop {
+                let allow_auto = request.allows_auto();
+                let link = self.link.lock().expect("task link poisoned");
+                let records = self.records.lock().expect("registry poisoned");
+                let phone = request.admit_phone()?;
+                let closed = self
+                    .closed
+                    .lock()
+                    .expect("requested closes poisoned")
+                    .contains_key(&request.session_uid);
+                let mut matching = records
+                    .values()
+                    .filter(|r| r.start.session_uid == request.session_uid);
+                if let Some(record) = matching
+                    .clone()
+                    .find(|r| r.phone_start.is_some())
+                    .or_else(|| matching.next())
+                {
+                    let original = record
+                        .phone_start
+                        .as_ref()
+                        .filter(|start| {
+                            start.pairing == request.pairing
+                                && record.start.workspace == request.workspace
+                                && start
+                                    .workspace_uid
+                                    .as_ref()
+                                    .is_none_or(|id| workspace.workspace_uid.as_ref() == Some(id))
+                                && start.selection == request.selection
+                        })
+                        .ok_or_else(|| {
+                            Status::already_exists("session_uid already belongs to another chat")
+                        })?;
+                    admit_start_mode(&phone, &original.settings.permission_mode, allow_auto)?;
+                    if closed || original.terminal {
+                        return Err(Status::already_exists("this start already ended"));
+                    }
+                    if !record.is_persistable()
+                        && chats
+                            .get(&record.chat_id)
+                            .and_then(|chat| chat.info())
+                            .is_none()
+                    {
+                        return Err(Status::unknown("start outcome is uncertain"));
+                    }
+                    return Ok(StartReceipt {
+                        chat_id: record.chat_id.clone(),
+                        session_uid: record.start.session_uid.clone(),
+                        settings: original.settings.clone(),
+                    });
+                }
+                if closed {
+                    return Err(Status::already_exists("this session_uid was closed"));
+                }
+                if let Some(result) = prepared.take() {
+                    let (start, config) = result?;
+                    admit_start_mode(&phone, &start.permission_mode, allow_auto)?;
+                    break (link, records, start, config);
+                }
+                drop(records);
+                drop(link);
+                // Read defaults and guidelines outside the watcher locks. The next
+                // pass can return a receipt if another caller reserved the UID first.
+                prepared = Some(request.resolve(&phone, &workspace, allow_auto).and_then(
+                    |start| {
+                        let config = self.config(&start)?;
+                        Ok((start, config))
+                    },
+                ));
+            };
         let metadata = metadata(&start);
         let chat_id = uuid::Uuid::new_v4().to_string();
         let settings = ClaudeLaunchSettings {
@@ -760,7 +780,7 @@ impl LocalHost {
             confirmed: false,
             allowed_tools_set: false,
             phone_start: Some(PhoneStartRecord {
-                pairing: phone.id,
+                pairing: request.pairing.to_owned(),
                 selection: request.selection,
                 settings: settings.clone(),
                 workspace_uid: workspace.workspace_uid,
@@ -1368,7 +1388,7 @@ impl ChatEventWatcher for LocalHost {
                 }
                 changed |= !record.confirmed;
                 record.confirmed = true;
-                if let Some(mode) = permission_mode {
+                if let (Some(mode), Some(_)) = (permission_mode, &record.phone_start) {
                     changed |= record.start.permission_mode != *mode;
                     record.start.permission_mode.clone_from(mode);
                 }
@@ -1724,6 +1744,7 @@ mod tests {
             phones::{PhoneRegistry, PhoneScope},
             settings::CAPABILITIES_HEADER,
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
         let root = tempfile::tempdir().unwrap();
         let directory = root.path();
         let policy_path = directory.join("config.json");
@@ -1762,10 +1783,13 @@ mod tests {
         let phone = pair(PhoneScope::Act, true);
         let other = pair(PhoneScope::Full, true);
         let no_grant = pair(PhoneScope::Act, false);
+        let check_retry_locks = Arc::new(AtomicBool::new(false));
         let attach_host = |chats: Arc<ClaudeChatRegistry>| {
             let local = LocalHost::new(&chats, directory, "fixture".into()).unwrap();
             chats.add_watcher(local.clone());
             let policy_path = policy_path.clone();
+            let watcher = local.clone();
+            let check_retry_locks = check_retry_locks.clone();
             let host = AgentPhoneHost::new(
                 (**chats).clone(),
                 directory.into(),
@@ -1774,7 +1798,19 @@ mod tests {
             )
             .with_phone_settings(
                 move |request| local.start_phone(request),
-                move || super::super::config::AgentConfigFile::phone_allows_auto(&policy_path),
+                move || {
+                    if check_retry_locks.load(Ordering::Relaxed) {
+                        assert!(
+                            watcher.link.try_lock().is_ok(),
+                            "policy read with link locked"
+                        );
+                        assert!(
+                            watcher.records.try_lock().is_ok(),
+                            "policy read with records locked"
+                        );
+                    }
+                    super::super::config::AgentConfigFile::phone_allows_auto(&policy_path)
+                },
             );
             PhoneState::new("fixture".into(), phones.clone(), Arc::new(host)).unwrap()
         };
@@ -1844,10 +1880,12 @@ mod tests {
         );
         assert_eq!(state.lock().unwrap().configs.len(), 1);
         save_settings("haiku");
+        check_retry_locks.store(true, Ordering::Relaxed);
         assert_eq!(
             post(&phone.token, &request).reply(&http).await.body(),
             first.body()
         );
+        check_retry_locks.store(false, Ordering::Relaxed);
         assert_eq!(
             post(&other.token, &request).reply(&http).await.status(),
             409
@@ -2825,7 +2863,7 @@ mod tests {
             &state,
             HarnessEvent::Ready {
                 session_id: None,
-                permission_mode: None,
+                permission_mode: Some("auto".into()),
                 models: vec![],
                 modes: vec![],
                 commands: vec![],
@@ -2858,6 +2896,7 @@ mod tests {
         let attached = restarted_chats.attach(&id, None).unwrap();
         let config = restarted_state.lock().unwrap().configs[0].clone();
         assert!(config.args().contains(&"--resume=claude-session".into()));
+        assert_eq!(config.permission_mode, "default");
         assert_eq!(
             config.mcp_servers[0].allowed_tools,
             ["mcp__gitterm_tasks__task_get"]

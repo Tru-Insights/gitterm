@@ -133,6 +133,14 @@ impl PhonePanel {
         self.panel.allow_act
     }
 
+    pub(crate) fn offers_chat_start_grant(&self, cx: &App) -> bool {
+        self.local
+            && self.panel.allow_act
+            && cx
+                .try_global::<crate::phone_host::PhoneAccess>()
+                .is_some_and(|access| access.0.read(cx).agent.is_some())
+    }
+
     pub fn notice(&self) -> Option<&str> {
         self.panel.error.as_deref()
     }
@@ -305,20 +313,21 @@ impl Render for PhonePanel {
                 .gap(px(6.))
                 .child(text("Access for this phone".into(), 11., p.subtext0))
                 .child(scopes);
-            if self.panel.allow_act
-                && cx
-                    .try_global::<crate::phone_host::PhoneAccess>()
-                    .is_some_and(|access| access.0.read(cx).agent.is_some())
-            {
+            if self.offers_chat_start_grant(cx) {
                 allow = allow.child(
-                    Checkbox::new("phone-allow-new-chats")
-                        .label("Allow new chats")
-                        .checked(self.chat_start_grant)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.chat_start_grant = *checked;
-                            cx.notify();
-                        })),
+                    div()
+                        .self_start()
+                        .debug_selector(|| "phone-allow-new-chats".into())
+                        .child(
+                            Checkbox::new("phone-allow-new-chats-box")
+                                .label("Allow new chats")
+                                .checked(self.chat_start_grant)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.chat_start_grant = *checked;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
         }

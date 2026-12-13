@@ -556,6 +556,13 @@ impl ChatState {
                 self.standing.turn = None;
                 self.standing.requests.clear();
                 self.answers.clear();
+                if self
+                    .plan_exit
+                    .as_ref()
+                    .is_some_and(|exit| exit.correction.is_none())
+                {
+                    self.plan_exit = None;
+                }
             }
             HarnessEvent::RuntimeRequest { request_id, .. } => {
                 self.standing
@@ -989,7 +996,10 @@ impl Chat {
         if let Some(exit) = &state.plan_exit {
             if exit.answer == correlation
                 && exit.correction.is_none()
-                && matches!(outcome, DeliveryOutcome::Rejected(_))
+                && matches!(
+                    outcome,
+                    DeliveryOutcome::Rejected(_) | DeliveryOutcome::Uncertain(_)
+                )
             {
                 state.plan_exit = None;
             } else if exit
@@ -1114,10 +1124,13 @@ impl Chat {
                 | HarnessEvent::TurnStarted { model: Some(_), .. }
         ) {
             if let HarnessEvent::PermissionModeChanged(mode) = event {
-                let previous = state
-                    .settings
-                    .as_ref()
-                    .and_then(|settings| settings.applied.mode.as_ref());
+                let previous = state.settings.as_ref().map(|settings| {
+                    settings
+                        .applied
+                        .mode
+                        .as_ref()
+                        .unwrap_or(&settings.launch.permission_mode)
+                });
                 if mode == "plan" && previous.is_some_and(|mode| mode != "plan") {
                     state.before_plan = previous.cloned();
                 }

@@ -224,12 +224,25 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
     for support in ["chat_start_v1", "chat_settings_v1", ""] {
         let starts: Arc<Mutex<Vec<Value>>> = Arc::default();
         let seen = starts.clone();
+        let catalogs = Arc::new(AtomicUsize::new(0));
+        let list_requests = catalogs.clone();
         let list = warp::path!("api" / "chats").map(move || {
+            list_requests.fetch_add(1, Ordering::Relaxed);
             warp::reply::json(&json!({
                 "protocol":1, "phone":{"scope":"act"},"running":[],"recent":[],
                 "capabilities": [support],
             }))
         });
+        let options = warp::path!("api" / "workspaces" / "fixture" / "chat-options")
+            .and(warp::get())
+            .and(warp::header::<String>("x-gitterm-phone-capabilities"))
+            .map(|capabilities: String| {
+                assert_eq!(capabilities, "chat_start_v1");
+                warp::reply::json(&json!({
+                    "defaults":{"model":"sonnet","effort":null,"permission_mode":"default"},
+                    "models":[],"efforts":{},"modes":[],"can_start":true,"reason":null
+                }))
+            });
         let start = warp::path!("api" / "workspaces" / "fixture" / "chats")
             .and(warp::post())
             .and(warp::header::<String>("x-gitterm-phone-capabilities"))
@@ -252,10 +265,11 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
                     warp::http::StatusCode::OK,
                 )
             });
-        let (address, server) =
-            warp::serve(list.or(start)).bind_ephemeral((std::net::Ipv4Addr::LOCALHOST, 0));
+        let (address, server) = warp::serve(list.or(start).or(options))
+            .bind_ephemeral((std::net::Ipv4Addr::LOCALHOST, 0));
         let server = tokio::spawn(server);
         let client = Client::new(format!("http://{address}"), "fixture-token".into()).unwrap();
+        assert!(client.list_workspaces().await.unwrap().is_empty());
         assert_eq!(
             client.capabilities().await.unwrap(),
             PhoneCapabilities {
@@ -270,6 +284,13 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
         });
         let result = client.start_claude("fixture".into(), intent.clone()).await;
         if support == "chat_start_v1" {
+            assert!(
+                client
+                    .claude_start_options("fixture".into())
+                    .await
+                    .unwrap()
+                    .can_start
+            );
             let receipt = result.unwrap();
             assert_eq!(receipt.session_uid, intent.session_uid);
             assert_eq!(receipt.settings.permission_mode, "plan");
@@ -292,8 +313,13 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
             );
         } else {
             assert!(matches!(result, Err(MobileError::ReadOnly)));
+            assert!(matches!(
+                client.claude_start_options("fixture".into()).await,
+                Err(MobileError::ReadOnly)
+            ));
             assert!(starts.lock().unwrap().is_empty());
         }
+        assert_eq!(catalogs.load(Ordering::Relaxed), 1);
         server.abort();
     }
 }

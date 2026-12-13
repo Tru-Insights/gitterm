@@ -878,9 +878,7 @@ impl crate::Shell {
             };
             let call = match outcome {
                 Some(PhonePanelOutcome::Create) => {
-                    let grant = scope != "view"
-                        && panel.chat_start_grant
-                        && service.as_ref().is_some_and(|s| s.read(cx).agent.is_some());
+                    let grant = panel.chat_start_grant && panel.offers_chat_start_grant(cx);
                     panel.panel.create_with_scope(scope, grant, resolve)
                 }
                 Some(PhonePanelOutcome::Revoke(id)) => panel.panel.revoke(id, resolve),
@@ -1416,8 +1414,16 @@ mod tests {
                         last_seen_unix_secs: 0,
                     }]))
                 }
-                PhoneRequest::Create { scope, .. } => {
-                    self.0.lock().unwrap().push(format!("pair {scope}"));
+                PhoneRequest::Create {
+                    scope,
+                    chat_start_grant,
+                    ..
+                } => {
+                    self.0.lock().unwrap().push(if chat_start_grant {
+                        format!("pair {scope} with chat start")
+                    } else {
+                        format!("pair {scope}")
+                    });
                     PhoneReply::Pair(Ok(PhonePairing {
                         pairing_url: "http://127.0.0.1:17778/pair#fixture".into(),
                         short_code: "ABCD-EFGH".into(),
@@ -1563,6 +1569,15 @@ mod tests {
         });
         draw(cx);
         let panel = cx.read(|cx| f.shell.read(cx).phone_panel().unwrap().clone());
+        assert!(cx.debug_bounds("phone-allow-new-chats").is_none());
+        panel.update(cx, |p, cx| {
+            p.panel.set_allow_act(true);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("phone-allow-new-chats").is_some());
+        crate::remote_shell_tests::click("phone-allow-new-chats", cx);
+        assert!(panel.read_with(cx, |p, _| p.chat_start_grant));
         panel.update(cx, |p, cx| p.create(cx));
         draw(cx);
         cx.read(|cx| {
@@ -1578,13 +1593,23 @@ mod tests {
             [
                 "enabled None",
                 "list",
-                "pair view",
+                "pair act with chat start",
                 "revoke fixture-phone",
                 "list",
                 "enabled Some(false)"
             ]
         );
         assert!(!root.join("phones.json").exists());
+        f.shell.update_in(cx, |shell, window, cx| {
+            shell.open_phone_panel("agent:mini", window, cx)
+        });
+        let remote_panel = cx.read(|cx| f.shell.read(cx).phone_panel().unwrap().clone());
+        remote_panel.update(cx, |p, cx| {
+            p.panel.set_allow_act(true);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("phone-allow-new-chats").is_none());
         service.update(cx, |s, cx| {
             assert!(!s.config.enabled);
             assert!(s.server_is_stopped());
@@ -1596,6 +1621,16 @@ mod tests {
             s.finish_start(generation, Ok("127.0.0.1:0".parse().unwrap()), cx);
             assert!(s.server.is_some());
         });
+        f.shell.update_in(cx, |shell, window, cx| {
+            shell.open_local_phone_panel(window, cx)
+        });
+        let native_panel = cx.read(|cx| f.shell.read(cx).phone_panel().unwrap().clone());
+        native_panel.update(cx, |p, cx| {
+            p.panel.set_allow_act(true);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("phone-allow-new-chats").is_none());
     }
 
     #[gpui::test]

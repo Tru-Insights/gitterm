@@ -84,44 +84,51 @@ impl ChatPane {
                 .background_executor()
                 .spawn(async move { receipt.wait() })
                 .await;
-            let _ = pane.update(cx, |pane, cx| {
-                if !pane.defaults_loading {
-                    return;
-                }
-                pane.defaults_loading = false;
-                // Resume and remote construction replace this fresh-chat setup.
-                if pane.saved.session_id.is_some()
-                    || pane.agent_chat_id().is_some()
-                    || pane.controller.config.backend() != AgentBackend::Claude
-                {
-                    return;
-                }
-                let result = settings.map(|snapshot| match snapshot.settings.loaded {
+            let _ = pane.update(cx, |pane, cx| pane.finish_launch_defaults(settings, cx));
+        })
+        .detach();
+    }
+
+    fn finish_launch_defaults(
+        &mut self,
+        snapshot: Result<gitterm_core::desktop_store::Snapshot, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.defaults_loading {
+            return;
+        }
+        self.defaults_loading = false;
+        // Resume and remote construction replace this fresh-chat setup.
+        if self.saved.session_id.is_some()
+            || self.agent_chat_id().is_some()
+            || self.controller.config.backend() != AgentBackend::Claude
+        {
+            return;
+        }
+        match snapshot {
+            Ok(snapshot) => {
+                let defaults = match snapshot.settings.loaded {
                     gitterm_core::desktop_store::LoadState::Valid(settings) => settings.chat,
                     gitterm_core::desktop_store::LoadState::Missing => Default::default(),
                     gitterm_core::desktop_store::LoadState::Refused(error) => {
                         eprintln!("Chat settings refused (saves disabled): {error}");
                         Default::default()
                     }
+                };
+                let settings = claude_launch_settings(&defaults);
+                self.controller.seed_launch(&settings);
+                self.view
+                    .update(cx, |view, cx| view.set_live_launch_settings(&settings, cx));
+            }
+            Err(error) => {
+                self.view.update(cx, |view, cx| {
+                    view.set_read_only(None, cx);
+                    view.set_status_error(format!("Load chat settings: {error}"), cx);
                 });
-                match result {
-                    Ok(defaults) => {
-                        let settings = claude_launch_settings(&defaults);
-                        pane.controller.seed_launch(&settings);
-                        pane.view
-                            .update(cx, |view, cx| view.set_live_launch_settings(&settings, cx));
-                    }
-                    Err(error) => {
-                        pane.resume_error = Some(format!("Load chat settings: {error}"));
-                        pane.view.update(cx, |view, cx| {
-                            view.set_status_error(format!("Load chat settings: {error}"), cx)
-                        });
-                    }
-                }
-            });
-        })
-        .detach();
+            }
+        }
     }
+
     pub(super) fn subscribe_controls(view: &Entity<ChatView>, cx: &mut Context<Self>) {
         cx.subscribe(view, |pane, _, event: &ComposerEvent, cx| match event {
             ComposerEvent::SettingConfigured(change) => {
@@ -637,6 +644,57 @@ mod tests {
             assert!(matches!(receipt.state, ReceiptState::Rejected(_)));
             assert!(pane.controller.runtime.is_none());
         });
+    }
+    #[gpui::test]
+    fn launch_defaults_load_error_leaves_the_composer_writable(cx: &mut gpui::TestAppContext) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        cx.update(|cx| {
+            let services = ServiceContext::production(dir.path(), "composer-test").unwrap();
+            policy::install_live(services, cx).unwrap();
+        });
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            ChatPane::new(
+                RuntimeShutdown::new(),
+                preview,
+                dir.path().into(),
+                window,
+                cx,
+            )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.defaults_loading = true;
+            pane.view.update(cx, |view, cx| {
+                view.set_read_only(Some("Loading chat settings".into()), cx);
+            });
+        });
+        crate::remote_shell_tests::draw(cx);
+        assert!(cx.debug_bounds("chat-read-only-note").is_some());
+        pane.update(cx, |pane, cx| {
+            pane.finish_launch_defaults(Err("fixture persistence owner stopped".into()), cx);
+            assert!(!pane.defaults_loading);
+            assert!(pane.resume_error.is_none());
+        });
+        crate::remote_shell_tests::draw(cx);
+        assert!(cx.debug_bounds("chat-read-only-note").is_none());
+        assert!(cx.debug_bounds("composer-notice").is_some());
+
+        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = sent.clone();
+        let view = pane.read_with(cx, |pane, _| pane.view.clone());
+        view.update_in(cx, |view, window, cx| {
+            view.set_intent_callback(
+                std::rc::Rc::new(move |intent, _| {
+                    observed.set(matches!(intent, ChatIntent::Send { .. }));
+                    Receipt::rejected("End of fixture")
+                }),
+                cx,
+            );
+            view.insert_dictation("fixture prompt", true, window, cx);
+        });
+        crate::remote_shell_tests::click("composer-send", cx);
+        assert!(sent.get());
     }
     #[gpui::test]
     fn live_new_chat_waits_for_earlier_remembered_selection(cx: &mut gpui::TestAppContext) {

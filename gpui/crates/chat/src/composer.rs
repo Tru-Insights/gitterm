@@ -193,7 +193,7 @@ mod ui {
                     view.attach_paths(paths.0.to_vec(), cx);
                     view.focus_composer(window, cx);
                 }))
-                .children(self.notice.iter().map(|notice| div().text_color(rgb(palette.err)).child(notice.clone())))
+                .children(self.notice.iter().map(|notice| div().debug_selector(|| "composer-notice".into()).text_color(rgb(palette.err)).child(notice.clone())))
                 .child(div().id("composer-input").debug_selector(|| "composer-input".into()).rounded(px(6.)).child(Textarea::new(input).disabled(disabled)
                     .on_paste(move |item, _, cx| owner.update(cx, |view, cx| view.paste_images(item, cx)).unwrap_or(false))
                     .appearance(false).border_1().min_h(px(56.)).max_h(px(200.)).bg(rgb(palette.alt)).text_color(rgb(palette.fg))
