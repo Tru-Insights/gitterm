@@ -2353,6 +2353,8 @@ mod tests {
         }
     }
 
+    // The fixture closure returns tonic::Status, as the production API does.
+    #[allow(clippy::result_large_err)]
     fn agent_fixture_with_settings() -> Fixture {
         let mut fx = agent_fixture();
         fx.state.host = Arc::new(

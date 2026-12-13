@@ -1737,6 +1737,8 @@ mod tests {
     }
 
     #[tokio::test]
+    // The fixture closure returns tonic::Status, as the production API does.
+    #[allow(clippy::result_large_err)]
     async fn phone_start_reauthorizes_durable_receipts_and_resolves_host_defaults_once() {
         use gitterm_core::remote::phone::{
             agent_host::AgentPhoneHost,
