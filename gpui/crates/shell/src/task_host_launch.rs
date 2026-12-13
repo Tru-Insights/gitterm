@@ -1572,9 +1572,7 @@ impl TaskHostOwner {
                 .or_else(|| task.as_ref()?.worktree.path.clone())
                 .unwrap_or(cwd);
         }
-        let agent_kind = if tab.task_id.is_some() {
-            None
-        } else if let Some(command) = tab.startup_command.as_deref() {
+        let preset_kind = tab.startup_command.as_deref().and_then(|command| {
             if provider_for_command(command) == WorkerProvider::Codex {
                 Some("codex")
             } else if preset_backend("", command) == Some(HarnessConversationBackend::Pi) {
@@ -1582,14 +1580,22 @@ impl TaskHostOwner {
             } else {
                 None
             }
-        } else {
-            #[cfg(test)]
-            let use_agent = cx
+        });
+        #[cfg(test)]
+        let use_agent = preset_kind.is_some()
+            || cx
                 .try_global::<crate::terminal_setup::ExerciseAgentShell>()
                 .is_some();
-            #[cfg(not(test))]
-            let use_agent = true;
-            use_agent.then_some("shell")
+        #[cfg(not(test))]
+        let use_agent = true;
+        let agent_kind = if tab.task_id.is_none() && use_agent {
+            Some(preset_kind.unwrap_or(if tab.startup_command.is_some() {
+                "command"
+            } else {
+                "shell"
+            }))
+        } else {
+            None
         };
         let identity = tab
             .session_identity()
@@ -1750,7 +1756,7 @@ impl TaskHostOwner {
         let needs_input = Arc::new(AtomicBool::new(false));
         let terminal = if let Some(kind) = agent_kind {
             use gitterm_terminal::AgentTerminalSource;
-            let source = if reattach_terminal && kind != "shell" {
+            let source = if reattach_terminal && matches!(kind, "codex" | "pi") {
                 AgentTerminalSource::Attach {
                     session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
                     stop_on_close: true,
@@ -1765,7 +1771,7 @@ impl TaskHostOwner {
                     workspace_uid,
                     session_id.clone(),
                     kind.into(),
-                    restore && kind == "shell",
+                    restore,
                 )?
             };
             let terminal = crate::terminal_setup::local_pty(source, cx);

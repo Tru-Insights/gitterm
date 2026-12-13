@@ -237,6 +237,32 @@ fn plain_bottom_terminals_cannot_spawn_desktop_children(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn configured_terminal_wrappers_cannot_spawn_desktop_children(cx: &mut TestAppContext) {
+    if child("configured_terminal_wrappers_cannot_spawn_desktop_children") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
+    for restore in [false, true] {
+        let tab = req(json!({
+            "dir":git.repo,
+            "startup_command":"/bin/sh -c 'printf wrapper-ready'",
+        }));
+        let view = host.update(cx, |host, cx| {
+            let launched = host.open_live_terminal("Placeholder", &tab, restore, cx).unwrap();
+            host.take_terminal(&launched.session_id).unwrap()
+        });
+        assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+        wait_until(cx, |cx| view.read_with(cx, |view, _| {
+            matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+        }));
+    }
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;
