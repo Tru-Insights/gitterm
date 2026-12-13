@@ -808,6 +808,8 @@ impl ChatPane {
         self.saved.session_id = None;
         self.saved.records.clear();
         self.resume_error = None;
+        self.rejected_agent_open = false;
+        self.failed_agent_open = None;
         if let Some(tab) = &mut self.live_tab {
             tab.tab.chat_session_id = None;
             tab.tab.session_uid = Some(self.saved.uid.clone());

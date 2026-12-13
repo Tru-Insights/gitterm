@@ -502,6 +502,8 @@ pub(crate) struct ChatPane {
     live_claim: Option<Arc<provider::ConversationClaim>>,
     live_tab: Option<resume::LiveTab>,
     resume_error: Option<String>,
+    rejected_agent_open: bool,
+    failed_agent_open: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
     deferred_history: Option<(
@@ -675,6 +677,8 @@ impl ChatPane {
             live_claim: None,
             live_tab: None,
             resume_error: None,
+            rejected_agent_open: false,
+            failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
             deferred_history: None,
@@ -905,7 +909,7 @@ impl ChatPane {
             if self.controller.live
                 && self.controller.config.backend()
                     == gitterm_core::chat::types::AgentBackend::Claude
-                && self.remote.is_none()
+                && !self.is_remote()
                 && crate::local_agent::ready_binding(cx).is_none()
             {
                 return Receipt::rejected("GitTerm agent unavailable on this Mac");
@@ -1122,7 +1126,7 @@ impl ChatPane {
         ) {
             return self.launch_acp(host, cx);
         }
-        if self.remote.is_none() {
+        if self.is_agent_local() {
             let binding = crate::local_agent::ready_binding(cx)
                 .context("Agent unavailable on this Mac. Retry once the GitTerm agent is ready.")?;
             self.remote = Some(binding);
@@ -1223,6 +1227,8 @@ impl ChatPane {
             live_claim: None,
             live_tab: None,
             resume_error: None,
+            rejected_agent_open: false,
+            failed_agent_open: None,
             awaiting_resume: false,
             history_loading: false,
             deferred_history: None,
@@ -1636,11 +1642,22 @@ impl ChatPane {
                 cx.notify();
                 return;
             }
+            if std::mem::take(&mut self.rejected_agent_open) {
+                self.resume_error = None;
+                cx.notify();
+            }
             self.agent_registered(chat_id, cx);
+            return;
+        }
+        if let RuntimeEvent::Harness(HarnessEvent::RemoteChatOpenFailed { reason }) = &event {
+            self.failed_agent_open = Some(reason.clone());
+            self.agent_delivery_open_failed(cx);
+            cx.notify();
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRecoveryRequired { reason }) = &event {
             self.resume_error = Some(reason.clone());
+            self.rejected_agent_open = true;
             self.agent_delivery_open_failed(cx);
             cx.notify();
             return;
@@ -2218,7 +2235,14 @@ impl Render for ChatPane {
         self.view.update(cx, |view, cx| {
             view.set_appearance(crate::theme::chat_appearance(cx), cx);
             view.set_width(crate::theme::chat_width(cx), cx);
-            view.reject_unopened_draft(self.resume_error.as_deref(), window, cx);
+            let rejection = self
+                .resume_error
+                .as_deref()
+                .filter(|_| self.rejected_agent_open);
+            view.reject_unopened_draft(rejection, window, cx);
+            if let Some(reason) = self.failed_agent_open.take() {
+                view.restore_unopened_draft(&reason, window, cx);
+            }
         });
         if let Some(remote) = &self.remote {
             self.view.update(cx, |view, _| {

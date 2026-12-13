@@ -40,7 +40,11 @@ impl RemoteChatTransport for Transport {
             agent_version: "fixture-version".into(),
             protocol_version: 1,
             capabilities: if self.persistent {
-                vec!["claude_chat_persistent".into()]
+                vec![
+                    CLAUDE_CHAT_PERSISTENT_CAPABILITY.into(),
+                    CLAUDE_DURABLE_OPEN_CAPABILITY.into(),
+                    LOCAL_HOST_CAPABILITY.into(),
+                ]
             } else {
                 vec!["claude_chat".into()]
             },
@@ -105,6 +109,15 @@ struct Running {
 }
 
 fn run(persistent: bool, config: ClaudeSessionConfig, chat_id: Option<&str>) -> Running {
+    run_with_start(persistent, config, chat_id, None)
+}
+
+fn run_with_start(
+    persistent: bool,
+    config: ClaudeSessionConfig,
+    chat_id: Option<&str>,
+    start: Option<RemoteClaudeChatStart>,
+) -> Running {
     let (call_tx, calls) = mpsc::unbounded_channel();
     let (commands, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = mpsc::unbounded_channel();
@@ -118,10 +131,11 @@ fn run(persistent: bool, config: ClaudeSessionConfig, chat_id: Option<&str>) -> 
         persistent,
         calls: call_tx,
     };
-    let task = tokio::spawn(run_remote_session(
+    let task = tokio::spawn(run_agent_session(
         backend,
         config,
         chat_id.map(str::to_owned),
+        start,
         cmd_rx,
         ev_tx,
     ));
@@ -173,6 +187,46 @@ fn permission() -> HarnessEvent {
             decision_reason: Some("fixture reason".into()),
         },
     }
+}
+
+#[tokio::test]
+async fn registered_stream_lost_before_open_rejects_unsent_prompt_without_retry() {
+    let config = config();
+    let mut start = RemoteClaudeChatStart::from_config(&config).unwrap();
+    start.workspace_uid = Some("10000000-0000-4000-8000-000000000001".into());
+    let Running {
+        mut calls,
+        commands,
+        mut events,
+        task,
+    } = run_with_start(true, config, None, Some(start));
+    let Call::Attach {
+        commands: mut writes,
+        frames,
+        ..
+    } = recv(&mut calls).await
+    else {
+        panic!("expected registered stream");
+    };
+    commands
+        .send(HarnessCommand::SendUserMessage("unsent draft".into()))
+        .unwrap();
+    frames
+        .send(Err(RemoteAgentClientError::new(
+            "fixture agent disconnected",
+        )))
+        .unwrap();
+    assert!(matches!(
+        recv(&mut events).await,
+        HarnessEvent::RemoteChatOpenFailed { reason } if reason.contains("fixture agent disconnected")
+    ));
+    assert!(matches!(
+        recv(&mut events).await,
+        HarnessEvent::ProcessExited { code: None }
+    ));
+    finished(task).await;
+    assert!(writes.recv().await.is_none());
+    assert!(calls.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -600,6 +654,7 @@ fn link() -> (
         chat_id: None,
         attached_once: false,
         durable_open: false,
+        read_only_reason: None,
         last_seq: 0,
         replay_only: false,
         open_requests: std::collections::HashSet::new(),
@@ -635,6 +690,35 @@ fn durable_remote_open_preserves_the_fenced_resume_reason() {
     );
     assert!(
         matches!(events.try_recv(), Ok(HarnessEvent::RemoteChatRecoveryRequired { reason }) if reason == "ownership fence required")
+    );
+    let (commands, mut writes) = mpsc::unbounded_channel();
+    assert!(link.send_command(&commands, HarnessCommand::SendUserMessage("draft".into())));
+    assert!(writes.try_recv().is_err());
+    assert!(link.send_command(&commands, HarnessCommand::CloseTab));
+    assert_eq!(
+        serde_json::from_str::<HarnessCommand>(&writes.try_recv().unwrap()).unwrap(),
+        HarnessCommand::CloseTab,
+    );
+    let mut retry = opened_info(0, false);
+    retry.read_only_reason = Some("ownership fence required".into());
+    assert!(link.on_opened(retry));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(HarnessEvent::RemoteReconnected { .. })
+    ));
+    assert!(events.try_recv().is_err());
+    assert!(link.on_opened(opened_info(0, false)));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(HarnessEvent::RemoteChatRegistered { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(HarnessEvent::RemoteReconnected { .. })
+    ));
+    assert!(
+        writes.try_recv().is_err(),
+        "reattach must not replay the refused draft"
     );
 }
 

@@ -1198,7 +1198,7 @@ async fn connect_long_lived_channel(endpoint: &str) -> Result<Channel, RemoteAge
 pub struct RemoteAgentClientError {
     message: String,
     not_found: bool,
-    failed_precondition: bool,
+    failed_precondition: Option<String>,
     transport_unavailable: bool,
     authentication: bool,
 }
@@ -1220,7 +1220,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         ));
     }
     let mut error = RemoteAgentClientError::new(format!("{operation} failed: {status:?}"));
-    error.failed_precondition = status.code() == tonic::Code::FailedPrecondition;
+    error.failed_precondition =
+        (status.code() == tonic::Code::FailedPrecondition).then(|| status.message().to_owned());
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
     error
@@ -1231,7 +1232,7 @@ impl RemoteAgentClientError {
         Self {
             message: message.into(),
             not_found: false,
-            failed_precondition: false,
+            failed_precondition: None,
             transport_unavailable: false,
             authentication: false,
         }
@@ -1241,7 +1242,7 @@ impl RemoteAgentClientError {
         Self {
             message: message.into(),
             not_found: true,
-            failed_precondition: false,
+            failed_precondition: None,
             transport_unavailable: false,
             authentication: false,
         }
@@ -1258,7 +1259,11 @@ impl RemoteAgentClientError {
 
     /// The server rejected the current ownership/state precondition.
     pub fn is_failed_precondition(&self) -> bool {
-        self.failed_precondition
+        self.failed_precondition.is_some()
+    }
+
+    pub(crate) fn failed_precondition_message(&self) -> Option<&str> {
+        self.failed_precondition.as_deref()
     }
 
     /// The agent answered, and what was asked for does not exist there

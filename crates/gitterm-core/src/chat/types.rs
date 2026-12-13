@@ -233,6 +233,10 @@ pub enum HarnessEvent {
     RemoteChatRecoveryRequired {
         reason: String,
     },
+    /// The registered stream failed before any queued prompt was forwarded.
+    RemoteChatOpenFailed {
+        reason: String,
+    },
     /// A remote chat lost its connection to the machine it runs on and is
     /// reconnecting (TRU-152). The chat keeps running there. Raised by the
     /// desktop's remote handle, never by a harness.

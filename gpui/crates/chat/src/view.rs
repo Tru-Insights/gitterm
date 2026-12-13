@@ -1177,17 +1177,32 @@ impl ChatView {
         if self.submission_unavailable.as_deref() == reason {
             return;
         }
+        if self.composer_state.notice == self.submission_unavailable {
+            self.composer_state.notice = None;
+        }
         self.submission_unavailable = reason.map(str::to_owned);
         if let Some(reason) = reason {
-            if let Some(mut receipt) = self.submission.clone()
-                && receipt.state == ReceiptState::ChannelAccepted
-            {
-                receipt.state = ReceiptState::Rejected(reason.into());
-                self.update_receipt(receipt, window, cx);
-            }
-            self.set_status_error(reason.into(), cx);
+            self.restore_unopened_draft(reason, window, cx);
+        } else {
+            Self::notify_transcript(cx);
         }
-        Self::notify_transcript(cx);
+    }
+
+    pub fn restore_unopened_draft(
+        &mut self,
+        reason: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_state.notice = Some(reason.into());
+        if let Some(mut receipt) = self.submission.clone()
+            && receipt.state == ReceiptState::ChannelAccepted
+        {
+            receipt.state = ReceiptState::Rejected(reason.into());
+            self.update_receipt(receipt, window, cx);
+        } else {
+            Self::notify_transcript(cx);
+        }
     }
 
     /// Apply only the matching attempt. Keep rejected/uncertain drafts intact;

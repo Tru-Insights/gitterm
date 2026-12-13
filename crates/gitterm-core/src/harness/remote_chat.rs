@@ -285,17 +285,6 @@ impl RemoteChatTransport for RemoteAgentBackend {
 /// Relay one remote chat: commands out as JSON, events back from JSON.
 /// Picks the agent's protocol from its handshake. `chat_id`: attach to
 /// that running chat instead of starting (or attaching by resume id).
-#[cfg(test)]
-async fn run_remote_session(
-    backend: impl RemoteChatTransport,
-    config: ClaudeSessionConfig,
-    chat_id: Option<String>,
-    commands: mpsc::UnboundedReceiver<HarnessCommand>,
-    events: mpsc::UnboundedSender<HarnessEvent>,
-) {
-    run_agent_session(backend, config, chat_id, None, commands, events).await;
-}
-
 async fn run_agent_session(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
@@ -305,11 +294,18 @@ async fn run_agent_session(
     events: mpsc::UnboundedSender<HarnessEvent>,
 ) {
     let local = local_start.is_some();
+    let durable_open = local_start
+        .as_ref()
+        .is_some_and(|start| start.workspace_uid.is_some());
     let client = backend.config();
     let remote = format!("{} ({})", client.name, client.endpoint);
     let fail = |msg: String| {
         remote_log(&msg);
-        let _ = events.send(HarnessEvent::Error(msg));
+        let _ = events.send(if durable_open {
+            HarnessEvent::RemoteChatOpenFailed { reason: msg }
+        } else {
+            HarnessEvent::Error(msg)
+        });
         let _ = events.send(HarnessEvent::ProcessExited { code: None });
     };
     let start = match local_start
@@ -365,7 +361,8 @@ async fn run_agent_session(
             events,
             chat_id,
             attached_once: false,
-            durable_open: start.workspace_uid.is_some(),
+            durable_open,
+            read_only_reason: None,
             last_seq: 0,
             replay_only: false,
             open_requests: std::collections::HashSet::new(),
@@ -420,6 +417,7 @@ struct RemoteChatLink<B> {
     /// after `last_seq`.
     attached_once: bool,
     durable_open: bool,
+    read_only_reason: Option<String>,
     /// The last sequenced event forwarded to the tab.
     last_seq: u64,
     /// The current stream resumed without a gap: the tab already has every
@@ -488,7 +486,13 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                         self.machine
                     );
                     remote_log(&msg);
-                    let _ = self.events.send(HarnessEvent::Error(msg));
+                    let _ = self
+                        .events
+                        .send(if self.durable_open && !self.attached_once {
+                            HarnessEvent::RemoteChatOpenFailed { reason: msg }
+                        } else {
+                            HarnessEvent::Error(msg)
+                        });
                     let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
                     return;
                 }
@@ -496,8 +500,15 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     if !self.attached_once {
                         let msg = format!("could not start Claude on {}: {e}", self.remote);
                         remote_log(&msg);
-                        let error = if self.durable_open && e.is_failed_precondition() {
-                            HarnessEvent::RemoteChatRecoveryRequired { reason: msg }
+                        let error = if let Some(reason) = e
+                            .failed_precondition_message()
+                            .filter(|_| self.durable_open)
+                        {
+                            HarnessEvent::RemoteChatRecoveryRequired {
+                                reason: reason.into(),
+                            }
+                        } else if self.durable_open {
+                            HarnessEvent::RemoteChatOpenFailed { reason: msg }
                         } else {
                             HarnessEvent::Error(msg)
                         };
@@ -508,6 +519,15 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     e.to_string()
                 }
             };
+            if self.durable_open && !self.attached_once {
+                let reason = format!("could not open Claude on {}: {error}", self.remote);
+                remote_log(&reason);
+                let _ = self
+                    .events
+                    .send(HarnessEvent::RemoteChatOpenFailed { reason });
+                let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
+                return;
+            }
             if self.handle_dropped && self.shutdown_requested.is_none() {
                 remote_log(&format!(
                     "{}: connection lost ({error}) after the handle was dropped; detached",
@@ -581,6 +601,11 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         out_tx: &mpsc::UnboundedSender<String>,
         cmd: HarnessCommand,
     ) -> bool {
+        if self.read_only_reason.is_some()
+            && !matches!(cmd, HarnessCommand::Shutdown | HarnessCommand::CloseTab)
+        {
+            return true;
+        }
         self.remember_shutdown(&cmd);
         match serde_json::to_string(&cmd) {
             Ok(json) => {
@@ -700,8 +725,8 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             info.head_seq,
             info.gap
         ));
-        if first
-            && self.durable_open
+        let recovery_changed = self.read_only_reason != info.read_only_reason;
+        if ((first && self.durable_open) || (recovery_changed && info.read_only_reason.is_none()))
             && self
                 .events
                 .send(HarnessEvent::RemoteChatRegistered {
@@ -711,12 +736,17 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         {
             return false;
         }
-        if info.read_only_reason.is_some_and(|reason| {
-            self.events
-                .send(HarnessEvent::RemoteChatRecoveryRequired { reason })
-                .is_err()
-        }) {
-            return false;
+        if recovery_changed {
+            self.read_only_reason = info.read_only_reason;
+            if self.read_only_reason.as_ref().is_some_and(|reason| {
+                self.events
+                    .send(HarnessEvent::RemoteChatRecoveryRequired {
+                        reason: reason.clone(),
+                    })
+                    .is_err()
+            }) {
+                return false;
+            }
         }
         self.chat_id = Some(info.chat_id);
         self.backoff = RECONNECT_FIRST_DELAY;
