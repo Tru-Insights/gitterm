@@ -9,7 +9,7 @@ use alacritty_terminal::{
 };
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, TerminalAttachment, TerminalRecv},
-    launch::AgentSessionLaunch,
+    launch::{AgentSessionLaunch, managed_terminal_id},
 };
 use std::{
     future, io,
@@ -26,6 +26,7 @@ pub enum AgentTerminalSource {
         workspace: String,
         launch: AgentSessionLaunch,
         terminal_uid: String,
+        reattach: bool,
     },
     Attach {
         session_id: String,
@@ -64,47 +65,70 @@ impl AgentTerminal {
         let backend = tokio::task::spawn_blocking(self.backend)
             .await
             .map_err(|error| format!("Resolve terminal agent: {error}"))??;
-        let (session_id, stop_on_close) = match self.source {
+        let attach = |session_id| {
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                backend.attach_terminal(session_id, size.num_cols, size.num_lines),
+            )
+        };
+        let (session_id, stop_on_close, attachment) = match self.source {
             AgentTerminalSource::Start {
                 workspace,
                 launch,
                 terminal_uid,
+                reattach,
             } => {
                 if io.stopped() {
                     return Ok(());
                 }
-                let launch = AgentSessionLaunch {
-                    cols: size.num_cols,
-                    rows: size.num_lines,
-                    ..launch
+                let session_id = managed_terminal_id(&terminal_uid)?;
+                let attachment = if reattach {
+                    match attach(session_id.clone()).await {
+                        Ok(Ok(attachment)) => Some(attachment),
+                        Ok(Err(error)) if error.is_not_found() => None,
+                        Ok(Err(error)) => return Err(error.to_string()),
+                        Err(_) => return Err("Timed out attaching agent terminal".into()),
+                    }
+                } else {
+                    None
                 };
-                let info = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    backend.start_managed_terminal(workspace, launch, terminal_uid),
-                )
-                .await
-                .map_err(|_| "Timed out starting agent terminal".to_string())?
-                .map_err(|error| error.to_string())?;
-                (info.session_id, true)
+                if attachment.is_none() {
+                    if io.stopped() {
+                        return Ok(());
+                    }
+                    let launch = AgentSessionLaunch {
+                        cols: size.num_cols,
+                        rows: size.num_lines,
+                        ..launch
+                    };
+                    let info = tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        backend.start_managed_terminal(workspace, launch, terminal_uid),
+                    )
+                    .await
+                    .map_err(|_| "Timed out starting agent terminal".to_string())?
+                    .map_err(|error| error.to_string())?;
+                    debug_assert_eq!(info.session_id, session_id);
+                }
+                (session_id, true, attachment)
             }
             AgentTerminalSource::Attach {
                 session_id,
                 stop_on_close,
-            } => (session_id, stop_on_close),
+            } => (session_id, stop_on_close, None),
         };
         let result = async {
             if io.stopped() {
                 return Ok(());
             }
-            let attach = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                backend.attach_terminal(session_id.clone(), size.num_cols, size.num_lines),
-            );
-            let attachment = tokio::select! {
-                _ = stopped(io) => return Ok(()),
-                result = attach => result
-                    .map_err(|_| "Timed out attaching agent terminal".to_string())?
-                    .map_err(|error| error.to_string())?,
+            let attachment = match attachment {
+                Some(attachment) => attachment,
+                None => tokio::select! {
+                    _ = stopped(io) => return Ok(()),
+                    result = attach(session_id.clone()) => result
+                        .map_err(|_| "Timed out attaching agent terminal".to_string())?
+                        .map_err(|error| error.to_string())?,
+                },
             };
             drive(attachment, &term, events, io).await
         }

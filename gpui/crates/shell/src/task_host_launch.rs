@@ -1572,20 +1572,30 @@ impl TaskHostOwner {
                 .or_else(|| task.as_ref()?.worktree.path.clone())
                 .unwrap_or(cwd);
         }
-        let agent_kind = tab
-            .startup_command
-            .as_deref()
-            .filter(|_| tab.task_id.is_none())
-            .and_then(|command| match preset_backend("", command) {
-                Some(HarnessConversationBackend::Codex) => Some("codex"),
-                Some(HarnessConversationBackend::Pi) => Some("pi"),
-                _ => None,
-            });
+        let agent_kind = if tab.task_id.is_some() {
+            None
+        } else if let Some(command) = tab.startup_command.as_deref() {
+            if provider_for_command(command) == WorkerProvider::Codex {
+                Some("codex")
+            } else if preset_backend("", command) == Some(HarnessConversationBackend::Pi) {
+                Some("pi")
+            } else {
+                None
+            }
+        } else {
+            #[cfg(test)]
+            let use_agent = cx
+                .try_global::<crate::terminal_setup::ExerciseAgentShell>()
+                .is_some();
+            #[cfg(not(test))]
+            let use_agent = true;
+            use_agent.then_some("shell")
+        };
         let identity = tab
             .session_identity()
             .open(|| {
                 if agent_kind.is_some() {
-                    format!("pty-{}", uuid::Uuid::new_v4())
+                    crate::terminal_setup::fresh_terminal_uid()
                 } else {
                     crate::sessions::fresh_target().session_uid
                 }
@@ -1740,7 +1750,7 @@ impl TaskHostOwner {
         let needs_input = Arc::new(AtomicBool::new(false));
         let terminal = if let Some(kind) = agent_kind {
             use gitterm_terminal::AgentTerminalSource;
-            let source = if reattach_terminal {
+            let source = if reattach_terminal && kind != "shell" {
                 AgentTerminalSource::Attach {
                     session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
                     stop_on_close: true,
@@ -1755,6 +1765,7 @@ impl TaskHostOwner {
                     workspace_uid,
                     session_id.clone(),
                     kind.into(),
+                    restore && kind == "shell",
                 )?
             };
             let terminal = crate::terminal_setup::local_pty(source, cx);

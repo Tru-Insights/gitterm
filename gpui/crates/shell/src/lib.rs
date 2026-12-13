@@ -2084,7 +2084,7 @@ impl Shell {
             Some(PaneStart::Adopt { target, .. }) => target.session_uid.clone(),
             _ => persisted_identity
                 .clone()
-                .unwrap_or_else(|| sessions::fresh_target().session_uid),
+                .unwrap_or_else(terminal_setup::fresh_terminal_uid),
         };
         let id = imported
             .as_ref()
@@ -4584,7 +4584,7 @@ impl Shell {
             return;
         }
         let mut runtime_target = sessions::fresh_target();
-        runtime_target.session_uid = format!("pty-{}", uuid::Uuid::new_v4());
+        runtime_target.session_uid = terminal_setup::fresh_terminal_uid();
         let host = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|h| h.0.clone())
@@ -4655,17 +4655,19 @@ impl Shell {
             .expect("run terminal identity")
             .session_uid
             .clone();
-        let source = match terminal_setup::managed_start(launch, workspace_uid, uid, "run".into()) {
-            Ok(source) => terminal_setup::local_pty(source, cx),
-            Err(error) => {
-                pane.update(cx, |pane, cx| {
-                    pane.content = pane::PaneContent::Error(format!("Start run terminal: {error}"));
-                    pane.mark_exited(cx);
-                    cx.notify();
-                });
-                return;
-            }
-        };
+        let source =
+            match terminal_setup::managed_start(launch, workspace_uid, uid, "run".into(), false) {
+                Ok(source) => terminal_setup::local_pty(source, cx),
+                Err(error) => {
+                    pane.update(cx, |pane, cx| {
+                        pane.content =
+                            pane::PaneContent::Error(format!("Start run terminal: {error}"));
+                        pane.mark_exited(cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
         let weak = pane.downgrade();
         let view = cx.new(|cx| {
             #[cfg(test)]

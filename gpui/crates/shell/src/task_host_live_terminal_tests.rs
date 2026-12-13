@@ -144,6 +144,46 @@ fn pi_preset_does_not_fall_back_to_a_desktop_child(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn plain_main_terminal_does_not_fall_back_to_the_desktop(cx: &mut TestAppContext) {
+    if child("plain_main_terminal_does_not_fall_back_to_the_desktop") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminal = shell.update_in(vcx, |shell, window, cx| {
+        cx.set_global(crate::terminal_setup::ExerciseAgentShell);
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Center,
+            Some(git.repo.clone()), window, cx,
+        );
+        let state = shell.active(cx);
+        let id = state.active_session.unwrap();
+        let crate::pane::PaneContent::Terminal(view) = &state.panes[&crate::session_pane_id(id)].read(cx).content else {
+            panic!("expected a main terminal pane");
+        };
+        view.clone()
+    });
+    assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    let saved = req(json!({"dir":git.repo,"session_uid":"legacy-main-shell"}));
+    let restored = host.update(vcx, |host, cx| {
+        let launched = host.open_live_terminal("Placeholder", &saved, true, cx).unwrap();
+        assert_eq!(launched.session_id, "legacy-main-shell");
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(restored.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| restored.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;

@@ -8,6 +8,15 @@ use gpui_component::Theme;
 pub(crate) struct Scrollback(pub usize);
 impl Global for Scrollback {}
 
+#[cfg(test)]
+pub(crate) struct ExerciseAgentShell;
+#[cfg(test)]
+impl Global for ExerciseAgentShell {}
+
+pub(crate) fn fresh_terminal_uid() -> String {
+    format!("pty-{}", uuid::Uuid::new_v4())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Placement {
     Main,
@@ -87,16 +96,17 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
         .and_then(|access| access.0.as_ref())
         .filter(|(binding, _)| binding.agent_local)
         .map(|(binding, _)| binding.agent.clone());
+    #[cfg(not(test))]
+    let live = crate::chat::policy::is_live(cx);
     AgentTerminal {
         backend: Box::new(move || {
             let config = match bound {
                 Some(config) => config,
                 #[cfg(not(test))]
-                None => {
+                None if live => {
                     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
                     crate::local_agent::agent_under(&home)?
                 }
-                #[cfg(test)]
                 None => return Err("Local agent unavailable".into()),
             };
             Ok(crate::remote_client::PreviewSourceHost::backend_local(
@@ -112,6 +122,7 @@ pub(crate) fn managed_start(
     workspace: String,
     terminal_uid: String,
     kind: String,
+    reattach: bool,
 ) -> Result<AgentTerminalSource, String> {
     use gitterm_core::remote::launch::AgentSessionLaunch;
     let cwd = launch
@@ -123,6 +134,7 @@ pub(crate) fn managed_start(
     Ok(AgentTerminalSource::Start {
         workspace,
         terminal_uid,
+        reattach,
         launch: AgentSessionLaunch {
             cwd,
             kind,

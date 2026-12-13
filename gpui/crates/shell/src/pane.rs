@@ -46,6 +46,11 @@ pub enum PaneContent {
     Review(Entity<gitterm_gpui_review::ReviewView>),
     Error(String),
 }
+
+enum PlainTerminalStart {
+    Agent(gitterm_terminal::AgentTerminal),
+    Desktop(TerminalLaunch),
+}
 pub struct Pane {
     pub(crate) session: Option<gitterm_core::session::Target>,
     runtime_session: Option<crate::SessionId>,
@@ -184,6 +189,8 @@ impl Pane {
             // Restore the caller before launch env and callbacks capture it.
             if let PaneKind::CenterTerminal(_, Some(uid)) = &kind {
                 target.session_uid = uid.clone();
+            } else if !matches!(kind, PaneKind::BottomTerminal(_)) {
+                target.session_uid = terminal_setup::fresh_terminal_uid();
             }
             target
         });
@@ -267,35 +274,83 @@ impl Pane {
                     let title_target = session.clone();
                     let exit_target = session.clone();
                     let cwd_target = session.clone();
+                    let (workspace_name, workspace_uid) = data
+                        .local_owner()
+                        .and_then(|owner| {
+                            let saved = owner.read(cx).iced_workspace(workspace)?;
+                            Some((saved.name.clone(), saved.workspace_uid.clone()))
+                        })
+                        .unwrap_or_else(|| (format!("gpui-workspace-{}", workspace.token()), None));
+                    #[cfg(test)]
+                    let use_agent = !matches!(kind, PaneKind::BottomTerminal(_))
+                        && cx
+                            .try_global::<terminal_setup::ExerciseAgentShell>()
+                            .is_some();
+                    #[cfg(not(test))]
+                    let use_agent = !matches!(kind, PaneKind::BottomTerminal(_));
+                    let uid = &session.as_ref().expect("terminal identity").session_uid;
+                    let view = if use_agent {
+                        match terminal_setup::managed_start(
+                            launch,
+                            workspace_uid.unwrap_or(workspace_name),
+                            uid.clone(),
+                            "shell".into(),
+                            matches!(kind, PaneKind::CenterTerminal(_, Some(_))),
+                        ) {
+                            Ok(source) => {
+                                PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))
+                            }
+                            Err(error) => {
+                                return Self::new(
+                                    id,
+                                    title,
+                                    PaneKind::IcedSession(format!("Terminal: {error}")),
+                                    workspace,
+                                    data,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    } else {
+                        PlainTerminalStart::Desktop(launch)
+                    };
                     PaneContent::Terminal(cx.new(|cx| {
-                        terminal_setup::launch(launch, Placement::Main, cx)
-                            .with_title_callback(move |_, cx, title| {
-                                let _ = pane.update(cx, |pane, cx| {
-                                    if pane.session != title_target {
-                                        return;
-                                    }
-                                    pane.terminal_title_changed(title, cx);
-                                    cx.notify();
-                                });
-                            })
-                            .with_exit_callback(move |_, cx| {
-                                _ = exit_pane.update(cx, |pane, cx| {
-                                    if pane.session != exit_target {
-                                        return;
-                                    }
-                                    pane.mark_exited(cx);
-                                    cx.notify();
-                                });
-                            })
-                            .with_cwd_callback(move |_, cx, cwd| {
-                                let _ = cwd_pane.update(cx, |pane, cx| {
-                                    if pane.session != cwd_target {
-                                        return;
-                                    }
-                                    pane.terminal_directory_changed(cwd, cx);
-                                    cx.notify();
-                                });
-                            })
+                        match view {
+                            PlainTerminalStart::Agent(terminal) => {
+                                terminal_setup::launch_agent(terminal, Placement::Main, cx)
+                            }
+                            PlainTerminalStart::Desktop(launch) => {
+                                terminal_setup::launch(launch, Placement::Main, cx)
+                            }
+                        }
+                        .with_title_callback(move |_, cx, title| {
+                            let _ = pane.update(cx, |pane, cx| {
+                                if pane.session != title_target {
+                                    return;
+                                }
+                                pane.terminal_title_changed(title, cx);
+                                cx.notify();
+                            });
+                        })
+                        .with_exit_callback(move |_, cx| {
+                            _ = exit_pane.update(cx, |pane, cx| {
+                                if pane.session != exit_target {
+                                    return;
+                                }
+                                pane.mark_exited(cx);
+                                cx.notify();
+                            });
+                        })
+                        .with_cwd_callback(move |_, cx, cwd| {
+                            let _ = cwd_pane.update(cx, |pane, cx| {
+                                if pane.session != cwd_target {
+                                    return;
+                                }
+                                pane.terminal_directory_changed(cwd, cx);
+                                cx.notify();
+                            });
+                        })
                     }))
                 }
             }
