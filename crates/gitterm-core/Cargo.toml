@@ -9,6 +9,9 @@ default = []
 stt = ["dep:whisper-rs", "dep:cpal"]
 runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
 
+# Process hosts are available only to the agent and legacy Iced builds.
+agent-host = ["runtime"]
+
 excalidraw = []
 
 # Codex trust parsing. The root workspace pins toml =0.8.2 in its own

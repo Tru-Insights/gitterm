@@ -256,6 +256,7 @@ pub struct PullRequestGroup {
     pub prs: Vec<prs::WatchedPr>,
 }
 impl LivePrs {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn new(
         services: Arc<crate::preview::service::ServiceContext>,
         home: Option<PathBuf>,

@@ -15,14 +15,21 @@ pub(super) struct Startup {
     pub decision: Decision,
     pub agent_task_failure: Option<String>,
 }
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(super) enum Decision {
+    #[cfg(test)]
     #[default]
     Legacy,
     #[cfg(test)]
     Host(Option<Arc<HostLock>>),
     Mirror(Arc<dyn LocalAgentLink>),
     ReadOnly(String),
+}
+#[cfg(not(test))]
+impl Default for Decision {
+    fn default() -> Self {
+        Self::ReadOnly("Agent task connection is unavailable".into())
+    }
 }
 #[cfg(test)]
 impl Startup {

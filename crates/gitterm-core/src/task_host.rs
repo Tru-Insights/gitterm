@@ -49,6 +49,7 @@ use tokio_stream::Stream;
 pub mod command;
 mod create;
 mod delivery;
+#[cfg(any(feature = "agent-host", test))]
 pub mod exec;
 mod final_worker;
 mod launch;

@@ -57,6 +57,7 @@ jobs:
       run: |
         tests/check-gpui-deps.sh
         scripts/check-gpui-deps.sh
+        bash scripts/check-agent-only-host-apis.sh
         scripts/cargo.sh fmt --manifest-path gpui/Cargo.toml --all -- --check
         scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml --workspace --locked --all-targets -- -D warnings
         scripts/bundle-gpui.sh

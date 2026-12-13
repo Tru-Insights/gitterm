@@ -9,7 +9,6 @@ use crate::content::html_render::{HtmlPreviewRequest, HtmlRenderRequest};
 use crate::delegation_request as input;
 use crate::harness::acp::AcpMcpServer;
 use crate::harness::claude::ClaudeMcpServer;
-use crate::loopback::ListenerBind;
 use crate::task_commands::mcp_protocol::BROWSER_MCP_TOKEN_ENV;
 use axum::{
     body::Body,
@@ -38,21 +37,27 @@ use std::{
     fmt,
     future::Future,
     io,
-    net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, OnceLock},
 };
 
+#[cfg(any(feature = "agent-host", test))]
+use crate::loopback::ListenerBind;
+#[cfg(any(feature = "agent-host", test))]
+use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(test)]
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+#[cfg(any(feature = "agent-host", test))]
 use uuid::Uuid;
 
 pub use crate::task_commands::mcp_protocol::{
     caller_endpoint, caller_from_query, TASK_MCP_CALLER_QUERY, TASK_MCP_TOKEN_ENV, TASK_MCP_URL_ENV,
 };
+#[cfg(any(feature = "agent-host", test))]
 const TASK_MCP_BASE_PORT: u16 = 35_030;
+#[cfg(any(feature = "agent-host", test))]
 const TASK_MCP_PORTS_PER_INSTANCE: u16 = 10;
 pub use crate::task_commands::runtime::{CommandReply as TaskControlReply, COMMAND_TIMEOUT};
 pub type TaskControlSender = crate::task_commands::runtime::CommandSender<TaskControlOperation>;
@@ -565,6 +570,7 @@ pub struct TaskMcpServer {
 /// Reserve the loopback listener and token. `server_version` is the host
 /// app's version, reported as the MCP server version (this crate's own
 /// version would be wrong).
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare(
     instance_id: &str,
     commands: TaskControlSender,
@@ -589,6 +595,7 @@ pub fn prepare(
 /// [`prepare`] on a bind and bearer token the host chose (a preview host:
 /// an OS-assigned loopback port and its namespace token). The V6 port band
 /// and `GITTERM_TASK_MCP_TOKEN` are not consulted.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare_on(
     bind: ListenerBind,
     token: String,
@@ -607,6 +614,7 @@ pub fn prepare_on(
 }
 
 /// Finish preparing a host-reserved loopback listener.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare_listener(
     listener: std::net::TcpListener,
     token: String,
@@ -642,12 +650,14 @@ pub fn prepare_listener(
     ))
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn task_mcp_port_range(instance_id: &str) -> std::ops::Range<u16> {
     let instance_slot = instance_id.parse::<u32>().unwrap_or(0).rem_euclid(100) as u16;
     let start = TASK_MCP_BASE_PORT + (instance_slot * TASK_MCP_PORTS_PER_INSTANCE);
     start..(start + TASK_MCP_PORTS_PER_INSTANCE)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListener> {
     let mut last_error = None;
     for port in task_mcp_port_range(instance_id) {

@@ -3,10 +3,12 @@
 use crate::agent_browser::{
     BrowserDiff, BrowserDiffMode, BrowserNetworkCaptureAction, BrowserViewportRequest,
 };
+#[cfg(any(feature = "agent-host", test))]
+use crate::browser_control::DefaultTarget;
 use crate::browser_control::{
     BrowserCaptureMode, BrowserControlError, BrowserControlService, BrowserKey,
     BrowserLaunchOptions, BrowserLocator, BrowserNodeSelector, BrowserOperation, BrowserSnapshot,
-    BrowserViewport, BrowserWaitCondition, DefaultTarget,
+    BrowserViewport, BrowserWaitCondition,
 };
 use crate::browser_engine::{BrowserEngine, BrowserEngineKind};
 use axum::{
@@ -20,6 +22,7 @@ use axum::{
 use base64::Engine;
 use gitterm_core::harness::acp::AcpMcpServer;
 use gitterm_core::harness::claude::ClaudeMcpServer;
+#[cfg(any(feature = "agent-host", test))]
 use gitterm_core::loopback::ListenerBind;
 use gitterm_core::preview::service::{BrowserAccess, Denied, ServiceContext};
 use gitterm_core::task_commands::mcp_protocol::{
@@ -47,21 +50,22 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+#[cfg(any(feature = "agent-host", test))]
 use std::{
-    future::Future,
     io,
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+#[cfg(any(feature = "agent-host", test))]
 use uuid::Uuid;
 
 pub use gitterm_core::task_commands::mcp_protocol::{BROWSER_MCP_TOKEN_ENV, BROWSER_MCP_URL_ENV};
+#[cfg(any(feature = "agent-host", test))]
 const BROWSER_MCP_BASE_PORT: u16 = 34_030;
+#[cfg(any(feature = "agent-host", test))]
 const BROWSER_MCP_PORTS_PER_INSTANCE: u16 = 10;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 60_000;
@@ -584,6 +588,7 @@ pub struct BrowserMcpServer {
 /// Reserve an endpoint from the V6-only loopback range synchronously so
 /// terminal environments can be constructed before Iced starts polling
 /// asynchronous startup tasks.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare(
     v6_global_config_dir: impl AsRef<Path>,
     instance_id: &str,
@@ -604,6 +609,7 @@ pub fn prepare(
 /// its state dir even for reads. Its reads never open a default tab
 /// ([`DefaultTarget::Never`]): `browser_status` may adopt a Chrome already
 /// running on the preview profile, and a read must not change that Chrome.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare_scoped(
     services: Arc<ServiceContext>,
     bind: ListenerBind,
@@ -613,6 +619,7 @@ pub fn prepare_scoped(
 }
 
 /// GPUI Live shares its admitted service context and the production V6 bind.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare_production_scoped(
     services: Arc<ServiceContext>,
     version: &'static str,
@@ -621,6 +628,7 @@ pub fn prepare_production_scoped(
     prepare_scoped_listener(services, listener, version)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn prepare_scoped_listener(
     services: Arc<ServiceContext>,
     listener: std::net::TcpListener,
@@ -630,6 +638,7 @@ fn prepare_scoped_listener(
 }
 
 /// A host-reserved loopback listener and persisted bearer, used by the agent.
+#[cfg(any(feature = "agent-host", test))]
 pub fn prepare_scoped_with_token(
     services: Arc<ServiceContext>,
     listener: std::net::TcpListener,
@@ -657,6 +666,7 @@ pub fn prepare_scoped_with_token(
     serve_on_with_token(listener, browser, engine, Some(services), token, version)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn prepare_listener(
     shared_config_dir: &Path,
     listener: std::net::TcpListener,
@@ -669,6 +679,7 @@ fn prepare_listener(
     serve_on(listener, browser, engine, None, version)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn serve_on(
     listener: std::net::TcpListener,
     browser: BrowserControlService,
@@ -679,10 +690,12 @@ fn serve_on(
     serve_on_with_token(listener, browser, engine, services, fresh_token(), version)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn fresh_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn serve_on_with_token(
     listener: std::net::TcpListener,
     browser: BrowserControlService,
@@ -723,12 +736,14 @@ fn serve_on_with_token(
     ))
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn browser_mcp_port_range(instance_id: &str) -> std::ops::Range<u16> {
     let instance_slot = instance_id.parse::<u32>().unwrap_or(0).rem_euclid(100) as u16;
     let start = BROWSER_MCP_BASE_PORT + (instance_slot * BROWSER_MCP_PORTS_PER_INSTANCE);
     start..(start + BROWSER_MCP_PORTS_PER_INSTANCE)
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListener> {
     let mut last_error = None;
     for port in browser_mcp_port_range(instance_id) {
