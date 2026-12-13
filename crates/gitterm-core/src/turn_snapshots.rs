@@ -1123,6 +1123,11 @@ impl Recorder {
             return;
         }
         for path in self.tracker.observe(event, self.home.as_deref()) {
+            let path = if self.checkout_grants.is_none() {
+                crate::chat::tool_input::resolve_for_match(&path)
+            } else {
+                path
+            };
             if let Some(root) = self.checkout_for_path(&path) {
                 self.known.insert(root);
             }
@@ -1137,7 +1142,6 @@ impl Recorder {
                 .find(|dir| grants.contains(*dir))
                 .map(Path::to_path_buf);
         }
-        let path = crate::chat::tool_input::resolve_for_match(path);
         path.ancestors()
             .find(|dir| dir.join(".git").exists())
             .map(Path::to_path_buf)
@@ -1211,6 +1215,7 @@ impl Recorder {
     }
     async fn checkouts(&self) -> Result<BTreeSet<PathBuf>, String> {
         let mut dirs = self.known.clone();
+        // Keep the saved cwd spelling when merging with recorded checkout facts.
         if let Some(root) = self.checkout_for_path(&self.cwd) {
             dirs.insert(root);
         }
@@ -2449,6 +2454,13 @@ mod tests {
         drop(removed);
         assert!(!removed_dir.exists());
         let facts_dir = tempfile::tempdir().unwrap();
+        let live_dir = live.path().to_path_buf();
+        #[cfg(unix)]
+        let live_dir = {
+            let alias = facts_dir.path().join("live-checkout");
+            std::os::unix::fs::symlink(live_dir, &alias).unwrap();
+            alias
+        };
         let touch = |dir: &Path| crate::chat_facts::CheckoutTouch {
             extra: Default::default(),
             repo: dir.into(),
@@ -2458,7 +2470,7 @@ mod tests {
             last: String::new(),
         };
         let facts = crate::chat_facts::ChatFacts {
-            checkouts: vec![touch(live.path()), touch(&removed_dir)],
+            checkouts: vec![touch(&live_dir), touch(&removed_dir)],
             ..Default::default()
         };
         let facts_path = facts_dir.path().join("claude-removed-checkout-chat.json");
@@ -2466,21 +2478,15 @@ mod tests {
         std::fs::write(&facts_path, &written).unwrap();
         TURNS_LOG.with(|log| log.borrow_mut().clear());
         let mut recorder = test_recorder(
-            live.path().into(),
+            live_dir.clone(),
             Some("removed-checkout-chat".into()),
             Some(facts_dir.path().into()),
         );
         recorder.begin().await;
-        assert_eq!(
-            recorder.starts.keys().collect::<Vec<_>>(),
-            vec![&live.path().to_path_buf()]
-        );
+        assert_eq!(recorder.starts.keys().collect::<Vec<_>>(), vec![&live_dir]);
         assert!(!recorder.known.contains(&removed_dir));
         recorder.capture_end().await;
-        assert_eq!(
-            recorder.ends.keys().collect::<Vec<_>>(),
-            vec![&live.path().to_path_buf()]
-        );
+        assert_eq!(recorder.ends.keys().collect::<Vec<_>>(), vec![&live_dir]);
         recorder.finish().await;
         let removed_text = removed_dir.display().to_string();
         let logged = TURNS_LOG.with(|log| log.borrow().clone());
