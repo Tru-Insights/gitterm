@@ -54,6 +54,7 @@ pub struct TaskStore {
     delivery_ack_pending: bool,
     /// See [`TaskStore::revision`].
     revision: u64,
+    read_only: bool,
     #[cfg(test)]
     write_count: std::sync::atomic::AtomicUsize,
 }
@@ -75,6 +76,18 @@ impl TaskStore {
         let document = crate::file_read_cache::read(&path, || Self::read_document(&path))?;
         Ok(Self::from_document(path, document))
     }
+    /// A desktop projection of the agent's durable task state.
+    pub fn load_read_only(path: impl Into<PathBuf>) -> Result<Self, TaskStoreError> {
+        let mut store = Self::load(path)?;
+        store.read_only = true;
+        Ok(store)
+    }
+
+    pub fn empty_read_only() -> Self {
+        let mut store = Self::from_document(PathBuf::new(), TaskStoreDocument::default());
+        store.read_only = true;
+        store
+    }
     fn read_document(path: &Path) -> Result<TaskStoreDocument, TaskStoreError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -95,6 +108,7 @@ impl TaskStore {
             document,
             delivery_ack_pending: false,
             revision: next_revision(),
+            read_only: false,
             #[cfg(test)]
             write_count: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1637,6 +1651,13 @@ impl TaskStore {
     where
         F: FnOnce(&Path, &Path) -> io::Result<()>,
     {
+        if self.read_only {
+            return Err(TaskStoreError::new(
+                "write",
+                &self.path,
+                "task snapshot is read-only",
+            ));
+        }
         #[cfg(test)]
         self.write_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

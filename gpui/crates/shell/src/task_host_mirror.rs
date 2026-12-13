@@ -1,6 +1,8 @@
-//! Opt-in task ownership: the desktop owns panes; the agent owns tasks and browser MCP.
+//! The desktop presents the agent's tasks and browser controls.
 use super::*;
-use crate::local_agent::{Connection, Hello, LinkError, LocalAgentLink};
+#[cfg(test)]
+use crate::local_agent::LinkError;
+use crate::local_agent::{Connection, Hello, LocalAgentLink};
 use gitterm_core::remote::{
     client::{HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent},
     task_host_link::{Command, PaneChat, PaneChats, PaneDeliveryResult},
@@ -17,10 +19,12 @@ pub(super) struct Startup {
 pub(super) enum Decision {
     #[default]
     Legacy,
+    #[cfg(test)]
     Host(Option<Arc<HostLock>>),
     Mirror(Arc<dyn LocalAgentLink>),
     ReadOnly(String),
 }
+#[cfg(test)]
 impl Startup {
     pub(super) fn decide(
         enabled: bool,
@@ -59,6 +63,7 @@ impl Startup {
     }
 }
 impl Decision {
+    #[cfg(test)]
     pub(super) fn fallback(root: &Path, reason: &str) -> Result<Self> {
         Ok(
             match HostLock::try_acquire(root, gitterm_core::state_lock::TASK_LOCK_FILE)? {
@@ -80,11 +85,11 @@ impl Decision {
         }
     }
     pub(super) fn take_lock(&mut self) -> Option<Arc<HostLock>> {
+        #[cfg(test)]
         if let Self::Host(lock) = self {
-            lock.take()
-        } else {
-            None
+            return lock.take();
         }
+        None
     }
     pub(super) fn into_mirror(self) -> Option<Mirror> {
         if let Self::Mirror(link) = self {
@@ -268,10 +273,12 @@ impl TaskHostOwner {
                 let connection = match connection {
                     Ok(connection) => connection,
                     Err(error) => {
+                        #[cfg(test)]
                         let changed = matches!(error, LinkError::OwnershipChanged);
                         let _ = owner.update(cx, |owner, cx| {
                             owner.raise(format!("Tasks are read-only: {error}"), cx);
                         });
+                        #[cfg(test)]
                         if changed {
                             let transport = link.clone();
                             let _ = owner.update(cx, |owner, cx| {
@@ -302,6 +309,7 @@ impl TaskHostOwner {
                 };
                 let mut watch_retry = std::time::Instant::now();
                 let mut poll = IngressPoll::default();
+                let mut store_revision = None;
                 let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let cause = 'connection: loop {
                     let mut activity = false;
@@ -347,8 +355,36 @@ impl TaskHostOwner {
                         match events.receiver.try_recv() {
                             Ok(Ok(snapshot)) => {
                                 activity = true;
-                                let _ = owner
-                                    .update(cx, |owner, cx| owner.worker_snapshot(snapshot, cx));
+                                let store = if !snapshot.store_path.is_empty()
+                                    && store_revision != Some(snapshot.store_revision)
+                                {
+                                    let path = PathBuf::from(&snapshot.store_path);
+                                    match cx
+                                        .background_spawn(
+                                            async move { TaskStore::load_read_only(path) },
+                                        )
+                                        .await
+                                    {
+                                        Ok(store) => {
+                                            store_revision = Some(snapshot.store_revision);
+                                            Some(store)
+                                        }
+                                        Err(error) => {
+                                            let _ = owner.update(cx, |owner, cx| {
+                                                owner.raise(error.to_string(), cx)
+                                            });
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = owner.update(cx, |owner, cx| {
+                                    if let Some(store) = store {
+                                        owner.host.replace_store(Some(store));
+                                    }
+                                    owner.worker_snapshot(snapshot, cx);
+                                });
                             }
                             Ok(Err(error)) => {
                                 let _ = owner.update(cx, |owner, cx| {
@@ -400,6 +436,7 @@ impl TaskHostOwner {
             }
         }))
     }
+    #[cfg(test)]
     fn mirror_ownership_changed(&mut self, link: Arc<dyn LocalAgentLink>, cx: &mut Context<Self>) {
         self.agent_disconnected(cx);
         self.mirror = None;
@@ -411,6 +448,7 @@ impl TaskHostOwner {
     }
     /// A rejected reconnect revokes mirror authority. Hosting is possible only
     /// after acquiring the same task lock as a fresh startup, never from PID data.
+    #[cfg(test)]
     fn resume_task_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let lock = HostLock::try_acquire(
             self.process_root(),
@@ -513,6 +551,7 @@ impl TaskHostOwner {
         Ok(())
     }
     /// Re-enter local browser ownership only after the task lock is acquired.
+    #[cfg(test)]
     fn resume_browser_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let services = Arc::new(self.host.services().clone());
         let servers = self.servers.as_mut().context(SHUT_DOWN)?;

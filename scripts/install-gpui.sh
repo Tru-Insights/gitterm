@@ -73,10 +73,16 @@ else
     SOURCE=$(cd "$1" && pwd -P)
 fi
 verify_candidate() {
+    local plist="$1/Contents/Info.plist"
+    local fence="${GITTERM_V6_CONFIG_DIR:-$HOME/.config/gitterm-v6}/.agent-task-cutover"
+    if [ -e "$fence" ] || [ -L "$fence" ]; then
+        local task_store_version
+        task_store_version=$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentTaskStoreVersion' "$plist" 2>/dev/null) || task_store_version=
+        [ "$task_store_version" = 1 ] || die "The agent owns this installation's task store. Install a GPUI bundle that supports it."
+    fi
     if [ -n "$ROLLBACK" ]; then
         # The first versioned install may archive the previous 0.0.0 bundle.
         # Permit restoring that signed legacy app, while checking its identity.
-        local plist="$1/Contents/Info.plist"
         [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.cree8.gitterm.gpui ] || die "Wrong rollback bundle identity: $1"
         [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" = gitterm-gpui ] || die "Wrong rollback executable: $1"
         [ -x "$1/Contents/MacOS/gitterm-gpui" ] || die "Missing rollback executable: $1"

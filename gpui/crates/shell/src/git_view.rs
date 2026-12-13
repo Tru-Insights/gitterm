@@ -1111,12 +1111,14 @@ impl Drop for WorktreeLease {
 }
 
 fn recheck_removal_ownership(
-    root: &std::path::Path,
+    source: &crate::data::TaskSource,
     repository: &std::path::Path,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let tasks =
-        gitterm_core::tasks::TaskStore::load(root.join("tasks.json")).map_err(|e| e.to_string())?;
+    if matches!(source, crate::data::TaskSource::Mirror(None)) {
+        return Err("Agent task store is unavailable; reconnect before removing a worktree".into());
+    }
+    let tasks = source.load().map_err(|e| e.to_string())?;
     let managed = tasks.tasks().iter().find(|task| {
         task.worktree.path.as_deref().is_some_and(|owned| {
             gitterm_core::workspace_config::RepoKey::local(owned)
@@ -1257,6 +1259,7 @@ impl crate::Shell {
         let path_for_job = path.clone();
         let repository_for_job = repository.clone();
         let store = desktop.0.clone();
+        let tasks = crate::data::TaskSource::resolve(store.root(), cx);
         let mounted = if local {
             self.live_mounted_tab_updates(workspace, cx)
         } else {
@@ -1297,7 +1300,7 @@ impl crate::Shell {
                 }
                 GitAction::RemoveWorktree { .. } => {
                     let force = rules::removal_force(force, previous.as_deref())?;
-                    recheck_removal_ownership(store.root(), &repository_for_job, &path_for_job)?;
+                    recheck_removal_ownership(&tasks, &repository_for_job, &path_for_job)?;
                     rules::remove_unmanaged_worktree_blocking(
                         &repository_for_job,
                         &path_for_job,
@@ -1875,7 +1878,12 @@ mod action_tests {
         assert!(other_workspace.begin(&alias).is_err());
         drop(adopting);
         let _removing = other_workspace.begin(&alias).unwrap();
-        recheck_removal_ownership(root.path(), root.path(), &path).unwrap();
+        recheck_removal_ownership(
+            &crate::data::TaskSource::iced(root.path()),
+            root.path(),
+            &path,
+        )
+        .unwrap();
         let mut tasks =
             gitterm_core::tasks::TaskStore::load(root.path().join("tasks.json")).unwrap();
         let mut task = crate::tasks::fixture_task("owned", "Placeholder", "task/placeholder");
@@ -1883,9 +1891,13 @@ mod action_tests {
         task.worktree.state = gitterm_core::tasks::TaskWorktreeState::Ready;
         tasks.insert(task).unwrap();
         assert!(
-            recheck_removal_ownership(root.path(), root.path(), &path)
-                .unwrap_err()
-                .contains("belongs to task")
+            recheck_removal_ownership(
+                &crate::data::TaskSource::iced(root.path()),
+                root.path(),
+                &path
+            )
+            .unwrap_err()
+            .contains("belongs to task")
         );
         assert!(path.is_dir());
     }

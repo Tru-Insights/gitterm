@@ -567,6 +567,9 @@ message WatchTasksEvent {
   repeated TaskWorkerRow workers = 2;
   // Full core PR snapshot, replaced on reconnect; absent on older agents.
   optional string pr_watch_json = 3;
+  // Local owner only. Load a read-only view when the durable revision changes.
+  string store_path = 4;
+  uint64 store_revision = 5;
 }
 message TaskWorkerRow {
   string task_id = 1;

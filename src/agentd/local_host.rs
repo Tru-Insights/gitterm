@@ -2202,7 +2202,6 @@ mod tests {
             Arc::new(crate::agentd::sessions::SessionManager::default()),
             &host,
         )
-        .unwrap()
         .unwrap();
         let (guard, old) = ready_browser_link(&host);
         let snapshot = |link_generation, caller: &str| BrowserUiRequest::Snapshot {
@@ -2317,7 +2316,6 @@ mod tests {
             Arc::new(crate::agentd::sessions::SessionManager::default()),
             &host,
         )
-        .unwrap()
         .unwrap();
         let a = start(root.path());
         let mut b = a.clone();
@@ -2441,7 +2439,6 @@ mod tests {
             Arc::new(crate::agentd::sessions::SessionManager::default()),
             &host,
         )
-        .unwrap()
         .unwrap();
         let attachment = host.start(start(root.path()), None, true).unwrap();
         let sink = AgentDeliverySink(Arc::downgrade(&host));

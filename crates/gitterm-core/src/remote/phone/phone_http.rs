@@ -3444,6 +3444,7 @@ mod tests {
         warp::hyper::body::to_bytes(response.into_body())
             .await
             .unwrap();
+        let listener = server.task.abort_handle();
         drop(server);
         let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request()))
             .await
@@ -3460,6 +3461,15 @@ mod tests {
             .authorize(Some(&format!("Bearer {token}")), address.ip())
             .is_err());
         assert!(fx.phones.authenticate(&token).is_some());
+        // Connection shutdown and listener-task teardown can complete on
+        // different turns. Verify the port after the listener finishes.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !listener.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(std::net::TcpListener::bind(address).is_ok());
     }
 

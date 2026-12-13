@@ -1,4 +1,4 @@
-//! Stable authenticated loopback front for the app-owned MCP servers.
+//! Stable authenticated loopback front for the agent's MCP servers.
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -87,18 +87,26 @@ impl McpProxy {
 
 // Preserve the gRPC status code for the link RPC.
 #[allow(clippy::result_large_err)]
-pub fn validate_hello(hello: &TaskHostHello, agent_owns_tasks: bool) -> Result<(), tonic::Status> {
+pub fn validate_hello(hello: &TaskHostHello, tasks_ready: bool) -> Result<(), tonic::Status> {
     let mirror = hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty();
-    if mirror && !agent_owns_tasks {
+    if mirror && !tasks_ready {
         return Err(tonic::Status::failed_precondition(
-            "the app serves no task MCP but this agent does not own tasks",
+            "Agent tasks are unavailable; check the task lease and retry",
         ));
     }
+    let browser_mirror = hello.browser_mcp_url.is_empty() && hello.browser_mcp_token.is_empty();
+    #[cfg(not(test))]
+    if !mirror || !browser_mirror {
+        return Err(tonic::Status::failed_precondition(
+            "Update GitTerm GPUI to use the agent-owned task and browser services",
+        ));
+    }
+    #[cfg(test)]
     let task = (!mirror).then_some((&hello.task_mcp_url, &hello.task_mcp_token));
-    let browser = (!(agent_owns_tasks
-        && hello.browser_mcp_url.is_empty()
-        && hello.browser_mcp_token.is_empty()))
-    .then_some((&hello.browser_mcp_url, &hello.browser_mcp_token));
+    #[cfg(test)]
+    let browser = (!(tasks_ready && browser_mirror))
+        .then_some((&hello.browser_mcp_url, &hello.browser_mcp_token));
+    #[cfg(test)]
     for (url, token) in task.into_iter().chain(browser) {
         let parsed = url::Url::parse(url)
             .map_err(|_| tonic::Status::invalid_argument("invalid MCP backend URL"))?;
@@ -180,6 +188,18 @@ async fn forward(
     } else {
         None
     };
+    #[cfg(not(test))]
+    let (url, bearer) = match owned {
+        Some(backend) => backend,
+        None if matches!(request.uri().path(), "/tasks/mcp" | "/browser/mcp") => {
+            return Ok(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The agent MCP service is unavailable",
+            ));
+        }
+        None => return Ok(error(StatusCode::NOT_FOUND, "unknown MCP endpoint")),
+    };
+    #[cfg(test)]
     let backend = if let Some(backend) = owned {
         Some(Some(backend))
     } else {
@@ -210,6 +230,7 @@ async fn forward(
             _ => None,
         })
     };
+    #[cfg(test)]
     let (url, bearer) = match backend {
         None => {
             return Ok(error(
@@ -251,7 +272,7 @@ async fn forward(
         Ok(response) => response, // Includes Mcp-Session-Id and backend 404 for a stale session.
         Err(_) => error(
             StatusCode::BAD_GATEWAY,
-            &format!("GitTerm app MCP is unavailable on {machine}"),
+            &format!("GitTerm agent MCP is unavailable on {machine}"),
         ),
     })
 }

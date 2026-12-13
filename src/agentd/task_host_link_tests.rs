@@ -458,6 +458,8 @@ for line in sys.stdin:
 async fn wildcard_agent_bind_accepts_its_own_local_link() {
     for bind in ["0.0.0.0:0", "[::]:0"] {
         let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let desktop = root.path().join("desktop");
         let wildcard: SocketAddr = bind.parse().unwrap();
         let reserved =
             std::net::TcpListener::bind(task_host_link::local_address(wildcard)).unwrap();
@@ -466,13 +468,13 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
         let config = AgentServerConfig {
             bind_addr: SocketAddr::new(wildcard.ip(), port),
             auth_token: "fixture-remote-token".into(),
-            store_dir: root.path().into(),
+            store_dir: agent.clone(),
             agent_name: "wildcard-fixture".into(),
             claude_chat_limits: Default::default(),
             phone: None,
         };
         let server = tokio::spawn(async move {
-            serve(config).await.unwrap();
+            serve_at(config, desktop).await.unwrap();
         });
         let backend = RemoteAgentBackend::new(
             RemoteAgentClientConfig {
@@ -482,20 +484,21 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
                     "http://{}",
                     task_host_link::local_address(SocketAddr::new(wildcard.ip(), port))
                 ),
-                token_ref: format!("file:{}", root.path().join("token").display()),
+                token_ref: format!("file:{}", agent.join("token").display()),
             },
             gitterm_core::remote::token::resolve_token_ref,
             "fixture",
         );
         let hello = Hello {
-            task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-            task_mcp_token: "fixture-task".into(),
-            browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-            browser_mcp_token: "fixture-browser".into(),
+            task_mcp_url: String::new(),
+            task_mcp_token: String::new(),
+            browser_mcp_url: String::new(),
+            browser_mcp_token: String::new(),
             app_pid: 42,
             app_version: "fixture".into(),
         };
         let mut link = reconnect(&backend, &hello).await;
+        assert!(matches!(next(&mut link).await, Event::TaskMcp { .. }));
         assert_eq!(
             next(&mut link).await,
             Event::ReplayDone {

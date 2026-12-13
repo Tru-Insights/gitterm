@@ -267,6 +267,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
                 needs_input: true,
                 agent_session_id: "pty".into(),
             }],
+            ..Default::default()
         }))
         .unwrap();
     mirror_wait(cx, |cx| {
@@ -782,6 +783,7 @@ done
                 needs_input: false,
                 agent_session_id: "worker pty's id".into(),
             }],
+            ..Default::default()
         }))
         .unwrap();
     mirror_wait(vcx, |cx| {
@@ -938,7 +940,7 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     let key = gitterm_core::merge_plan::PrKey::new("owner/repo", 53);
     snapshot.watch.prs.insert(key.id(), gitterm_core::prs::WatchedPr::new(key.clone()));
     snapshot.groups.insert("workspace".into(), vec![gitterm_core::work::pr_watch::PullRequestGroup { root: "root".into(), title: "Example".into(), prs: vec![snapshot.watch.prs[&key.id()].clone()] }]);
-    peer.workers.send(Ok(MirrorSnapshot { revision: 1, workers: vec![], pr_watch_json: Some(serde_json::to_string(&snapshot).unwrap()) })).unwrap();
+    peer.workers.send(Ok(MirrorSnapshot { revision: 1, workers: vec![], pr_watch_json: Some(serde_json::to_string(&snapshot).unwrap()), ..Default::default() })).unwrap();
     mirror_wait(cx, |cx| cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().read(|s| s.groups.contains_key("workspace"))));
     let live = cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().clone());
     assert!(live.is_mirror());

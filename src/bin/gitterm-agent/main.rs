@@ -269,10 +269,6 @@ mod tests {
         assert!(config.phone.is_none());
         let path = config.store_dir.join("config.json");
         let before = std::fs::read(&path).unwrap();
-        let enabled = AgentConfigFile::load_from_path(&path)
-            .unwrap()
-            .unwrap()
-            .agent_owns_tasks;
         let desktop = gitterm_core::config_paths::desktop_config_dir().unwrap();
         let service = GitTermAgentService::new(config.agent_name)
             .with_workspace_config_root(desktop.to_path_buf())
@@ -287,18 +283,11 @@ mod tests {
             .into_inner();
         assert!(!hello.owns_tasks);
         assert!(hello.capabilities.iter().any(|c| c == "local_host"));
-        if enabled {
-            assert!(
-                hello.task_host_error.contains(&key),
-                "{}",
-                hello.task_host_error
-            );
-        } else {
-            assert!(hello.task_host_error.is_empty());
-            assert!(!desktop
-                .join(gitterm_core::state_lock::TASK_LOCK_FILE)
-                .exists());
-        }
+        assert!(
+            hello.task_host_error.contains(&key),
+            "{}",
+            hello.task_host_error
+        );
         assert_eq!(before, std::fs::read(path).unwrap());
         assert!(!desktop.join("tasks.json").exists());
         assert!(!config.store_dir.join(".task-host-running").exists());
@@ -352,13 +341,7 @@ mod tests {
             }
         }
         // The rest of the config keeps its existing strict deserialization.
-        for key in [
-            "agent_owns_tasks",
-            "bind_addr",
-            "agent_name",
-            "phone_addr",
-            "apns",
-        ] {
+        for key in ["bind_addr", "agent_name", "phone_addr", "apns"] {
             std::fs::write(
                 root.join("config.json"),
                 serde_json::json!({key:8798}).to_string(),

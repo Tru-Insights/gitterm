@@ -142,6 +142,7 @@ pub use super::protocol::v6::{
 };
 
 pub const TASK_HOST_CAPABILITY: &str = "task_host";
+pub const AGENT_TASK_STORE_CAPABILITY: &str = "agent_task_store_v1";
 
 pub use super::state::RemoteAgentHandshake;
 

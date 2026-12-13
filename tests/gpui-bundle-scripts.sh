@@ -2,10 +2,11 @@
 # No GPUI app is built/launched, and no real Applications dir is used.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")/../scripts" && pwd)"
-TEST_ROOT=$(mktemp -d -t gitterm-gpui-package-test.XXXXXX)
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/gitterm-gpui-package-test.XXXXXX")
 TEST_ROOT=$(cd "$TEST_ROOT" && pwd -P)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GITTERM_GPUI_INSTALL_DIR="$TEST_ROOT/Applications with spaces"
+export GITTERM_V6_CONFIG_DIR="$TEST_ROOT/desktop"
 export GPUI_TEST_ROOT=$TEST_ROOT
 mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/fixtures"
 # Mock external checks via PATH, never via a production skip/bypass flag.
@@ -135,6 +136,24 @@ assert_version five
 [ "$(backup_count)" -eq "$before" ] || fail 'Failed rollback lost backup'
 rm "$TEST_ROOT/final-sign-fail"
 echo '/tmp/gitterm-v6' > "$TEST_ROOT/processes"
+"$INSTALL" "$TEST_ROOT/fixtures/six.app" > /dev/null
+assert_version six
+
+# A completed or pending task cutover rejects both installing and rolling
+# back to a legacy bundle. A compatible signed bundle is still installable.
+mkdir "$GITTERM_V6_CONFIG_DIR"
+touch "$GITTERM_V6_CONFIG_DIR/.agent-task-cutover"
+for argument in "$TEST_ROOT/fixtures/five.app" --rollback; do
+    expect_failure "$INSTALL" "$argument"
+    grep -F 'agent owns this installation' "$TEST_ROOT/failure.log" > /dev/null
+    assert_version six
+done
+COMPATIBLE="$TEST_ROOT/fixtures/compatible.app"
+make_app "$COMPATIBLE" compatible
+/usr/libexec/PlistBuddy -c 'Add :GitTermAgentTaskStoreVersion integer 1' "$COMPATIBLE/Contents/Info.plist"
+"$INSTALL" "$COMPATIBLE" > /dev/null
+assert_version compatible
+rm "$GITTERM_V6_CONFIG_DIR/.agent-task-cutover"
 "$INSTALL" "$TEST_ROOT/fixtures/six.app" > /dev/null
 assert_version six
 

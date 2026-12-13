@@ -96,17 +96,20 @@ impl GitTermAgentService {
                 workers: vec![],
             });
         }
-        let root = match &self.workspace_config_root {
-            Some(root) => root.as_path(),
-            None => gitterm_core::config_paths::desktop_config_dir()
-                .map_err(|_| Status::internal("resolve worker store root failed"))?,
+        let task_path = match &self.tasks {
+            Some(tasks) => tasks.task_store_path(),
+            #[cfg(test)]
+            None if self.task_host_error.is_empty() => {
+                TaskStore::path_for_config_root(self.workspace_config_root()?)
+            }
+            None => return Err(Status::unavailable("Agent task store is unavailable")),
         };
         // One read-only snapshot for the whole request, with no writer/host lock.
         #[cfg(test)]
         self.summary_reads
             .stores
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let store = TaskStore::load(TaskStore::path_for_config_root(root)).map_err(|e| {
+        let store = TaskStore::load(task_path).map_err(|e| {
             eprintln!("[agent] list worker summaries: {e}");
             Status::internal("read host worker store failed")
         })?;

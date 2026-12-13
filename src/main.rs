@@ -377,12 +377,19 @@ struct IcedTaskAccess {
 
 impl IcedTaskAccess {
     fn acquire(root: &Path) -> Result<Self, gitterm_core::state_lock::LockError> {
-        Ok(Self {
-            lock: gitterm_core::state_lock::StateLock::try_acquire(
-                root,
-                gitterm_core::state_lock::TASK_LOCK_FILE,
-            )?,
-        })
+        use gitterm_core::state_lock::{LockError, StateLock, TASK_CUTOVER_FILE, TASK_LOCK_FILE};
+        let lock = StateLock::try_acquire(root, TASK_LOCK_FILE)?;
+        let lock = match std::fs::symlink_metadata(root.join(TASK_CUTOVER_FILE)) {
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => lock,
+            Err(source) => {
+                return Err(LockError::Io {
+                    root: root.into(),
+                    source,
+                })
+            }
+        };
+        Ok(Self { lock })
     }
 
     fn read_only(&self) -> bool {

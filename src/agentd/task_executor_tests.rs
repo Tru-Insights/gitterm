@@ -77,8 +77,6 @@ async fn rehearse(root: &Path) {
     for dir in [&desktop, &agent, &repo] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::write(agent.join("config.json"), r#"{"agent_owns_tasks":true}"#).unwrap();
-    assert!(gitterm_core::remote::config::agent_owns_tasks(&agent.join("config.json")).unwrap());
     git(&repo, &["init", "--initial-branch=main"]);
     git(
         &repo,
@@ -139,7 +137,6 @@ async fn rehearse(root: &Path) {
         Arc::new(SessionManager::default()),
         &local,
     )
-    .unwrap()
     .unwrap();
     let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
     let attachment = local.start(start, None, true).unwrap();
@@ -196,7 +193,7 @@ async fn rehearse(root: &Path) {
     .unwrap();
     wait(|| root.join("parent-held").exists()).await;
     let expected_path = root.join("shell-tasks.json");
-    std::fs::copy(desktop.join("tasks.json"), &expected_path).unwrap();
+    std::fs::copy(agent.join("tasks.json"), &expected_path).unwrap();
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
     wait(|| root.join("worker-reported").exists() && root.join("consult-ran").exists()).await;
@@ -207,7 +204,7 @@ async fn rehearse(root: &Path) {
     );
     std::fs::write(root.join("allow-consult-done"), "done").unwrap();
     wait(|| {
-        let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+        let store = TaskStore::load(agent.join("tasks.json")).unwrap();
         store.delegations().len() == 2
             && store
                 .delegations()
@@ -225,7 +222,7 @@ async fn rehearse(root: &Path) {
     tokio::time::timeout(
         Duration::from_secs(2),
         wait(|| {
-            let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+            let store = TaskStore::load(agent.join("tasks.json")).unwrap();
             store
                 .delegations()
                 .iter()
@@ -290,7 +287,7 @@ async fn rehearse(root: &Path) {
             .count(),
         1
     );
-    let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    let store = TaskStore::load(agent.join("tasks.json")).unwrap();
     let saved = store.get(task).unwrap();
     assert_eq!(saved.lifecycle, TaskLifecycle::Completed);
     assert_eq!(saved.sessions.len(), 1);
@@ -346,7 +343,7 @@ async fn rehearse(root: &Path) {
             .unwrap(),
     )
     .await;
-    let after_actions = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    let after_actions = TaskStore::load(agent.join("tasks.json")).unwrap();
     assert_eq!(
         serde_json::to_value(after_actions.get(task).unwrap()).unwrap(),
         serde_json::to_value(saved).unwrap()

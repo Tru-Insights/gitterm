@@ -76,14 +76,17 @@ async fn main() {
     let token = uuid::Uuid::new_v4().to_string();
     std::env::set_var(TOKEN_ENV, &token);
     let store = tempfile::tempdir().expect("temp agent store");
-    let agent = tokio::spawn(server::serve(AgentServerConfig {
-        bind_addr: addr,
-        auth_token: token,
-        store_dir: store.path().to_path_buf(),
-        agent_name: "remote-chat-smoke".into(),
-        claude_chat_limits: Default::default(),
-        phone: None,
-    }));
+    let agent = tokio::spawn(server::serve_at(
+        AgentServerConfig {
+            bind_addr: addr,
+            auth_token: token,
+            store_dir: store.path().join("agent"),
+            agent_name: "remote-chat-smoke".into(),
+            claude_chat_limits: Default::default(),
+            phone: None,
+        },
+        store.path().join("desktop"),
+    ));
     let client = RemoteAgentClientConfig {
         remote_id: "smoke".into(),
         name: "smoke agent".into(),

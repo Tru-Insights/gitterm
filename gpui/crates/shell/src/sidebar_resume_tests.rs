@@ -84,7 +84,7 @@ fn work_sidebar_find_sidebar_live_go_to_closed_owner_and_focus_child(cx: &mut Te
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
     let services = Arc::new(ServiceContext::production(&fixture.iced, "owner-test").unwrap().for_gpui_live());
-    let host = cx.update(|cx| TaskHostOwner::start_live(config, lock, services, cx)).unwrap();
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
     cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     shell.update_in(vcx, |shell, window, cx| {
@@ -134,7 +134,7 @@ fn work_sidebar_find_sidebar_live_index_older_chats_writes_and_refreshes(cx: &mu
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
     let services = Arc::new(ServiceContext::production(&fixture.iced, "backfill-test").unwrap().for_gpui_live());
-    let host = cx.update(|cx| TaskHostOwner::start_live(config, lock, services, cx)).unwrap();
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
     cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let projects = home.join(".claude/projects/placeholder");
@@ -171,7 +171,7 @@ fn sidebar_review_start(fixture: &Fixture, cx: &mut TestAppContext) -> Entity<Ta
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
     let services = Arc::new(ServiceContext::production(&fixture.iced, std::process::id().to_string()).unwrap().for_gpui_live());
-    let host = cx.update(|cx| TaskHostOwner::start_live(config, lock, services, cx)).unwrap();
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
     cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
     host
 }

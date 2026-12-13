@@ -68,6 +68,7 @@ impl Snapshot {
 pub struct LivePrs {
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
+    task_store_path: PathBuf,
     pub services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     // Refreshes serialize only with each other, never with ingress.
@@ -262,6 +263,7 @@ impl LivePrs {
     ) -> Self {
         Self {
             root: services.state_root().into(),
+            task_store_path: crate::tasks::TaskStore::path_for_config_root(services.state_root()),
             services,
             home,
             client,
@@ -289,6 +291,11 @@ impl LivePrs {
             input_gates: Default::default(),
         }
     }
+    pub fn with_task_store_path(mut self, path: PathBuf) -> Self {
+        self.task_store_path = path;
+        self
+    }
+
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
         self.worker_requested.store(true, Ordering::SeqCst);
         let Some(delegation) = store.delegation(id) else {
@@ -920,7 +927,7 @@ impl LivePrs {
             None
         };
         let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces
@@ -1191,7 +1198,7 @@ impl LivePrs {
             self.input_gates.lock().unwrap().worker_reads += 1;
         }
         let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
-        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
             .workspaces

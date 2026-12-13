@@ -6,13 +6,15 @@ use crate::{
     theme::Palette,
     workspace_bar::{Browser, BrowserAction, Colors},
 };
+use gitterm_browser::browser_control::{
+    BrowserCaptureMode, BrowserEvidence, BrowserState, BrowserStatus, BrowserTelemetrySnapshot,
+};
+#[cfg(test)]
 use gitterm_browser::{
-    browser_control::{
-        BrowserCaptureMode, BrowserControlService, BrowserEvidence, BrowserLaunchOptions,
-        BrowserState, BrowserStatus, BrowserTelemetrySnapshot,
-    },
+    browser_control::{BrowserControlService, BrowserLaunchOptions},
     browser_engine::BrowserEngine,
 };
+#[cfg(test)]
 use gitterm_core::preview::service::{BrowserAccess, ServiceContext};
 use gpui::{
     App, Context, FocusHandle, Image, ImageFormat, Window, div, img, prelude::*, px, rgb, rgba,
@@ -21,12 +23,11 @@ use gpui_component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct LocalHost {
     pub browser: BrowserControlService,
@@ -35,6 +36,7 @@ pub(crate) struct LocalHost {
     pub services: Arc<ServiceContext>,
     pub admission: gitterm_browser::browser_mcp::BrowserUiAdmission,
 }
+#[cfg(test)]
 impl LocalHost {
     async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
         self.admission.run(self.perform_action(action)).await
@@ -84,6 +86,7 @@ impl LocalHost {
 
 #[derive(Clone)]
 pub(crate) enum Host {
+    #[cfg(test)]
     Local(LocalHost),
     Agent {
         link: Arc<dyn crate::local_agent::LocalAgentLink>,
@@ -96,12 +99,14 @@ pub(crate) enum Host {
 impl Host {
     fn generation(&self) -> u64 {
         match self {
+            #[cfg(test)]
             Self::Local(_) => 0,
             Self::Agent { generation, .. } => *generation,
         }
     }
     fn runtime(&self) -> tokio::runtime::Handle {
         match self {
+            #[cfg(test)]
             Self::Local(host) => host.runtime.clone(),
             Self::Agent { runtime, .. } => runtime.clone(),
         }
@@ -110,15 +115,17 @@ impl Host {
         &self,
         request: gitterm_browser::browser_mcp::BrowserUiRequest,
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
-        let Self::Agent { link, .. } = self else {
-            unreachable!()
+        let link = match self {
+            #[cfg(test)]
+            Self::Local(_) => unreachable!(),
+            Self::Agent { link, .. } => link.clone(),
         };
-        let link = link.clone();
         tokio::task::spawn_blocking(move || link.browser_ui(request))
             .await
             .map_err(|e| format!("Browser UI worker: {e}"))?
     }
     async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
+        #[cfg(test)]
         if let Self::Local(host) = self {
             return host.action(action).await;
         }
@@ -133,7 +140,7 @@ impl Host {
     }
     async fn refresh(
         &self,
-        previous: HashMap<String, String>,
+        _previous: HashMap<String, String>,
         labels: HashMap<String, String>,
     ) -> Result<
         (
@@ -144,12 +151,13 @@ impl Host {
         ),
         String,
     > {
+        #[cfg(test)]
         if let Self::Local(host) = self {
             return host
                 .admission
                 .run(async {
-                    let sync = if previous != labels {
-                        let released: HashSet<_> = previous
+                    let sync = if _previous != labels {
+                        let released: HashSet<_> = _previous
                             .keys()
                             .filter(|key| !labels.contains_key(*key))
                             .cloned()
@@ -172,13 +180,14 @@ impl Host {
                 })
                 .await;
         }
-        let Self::Agent {
-            callers,
-            link_generation,
-            ..
-        } = self
-        else {
-            unreachable!()
+        let (callers, link_generation) = match self {
+            #[cfg(test)]
+            Self::Local(_) => unreachable!(),
+            Self::Agent {
+                callers,
+                link_generation,
+                ..
+            } => (callers, link_generation),
         };
         let response = self
             .remote(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
@@ -470,6 +479,7 @@ impl Shell {
             .collect()
     }
     pub(crate) fn start_browser_poll(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
         if let Some(Host::Local(host)) = host(cx) {
             let browser = host.browser;
             let mut changes = browser.telemetry_changes();

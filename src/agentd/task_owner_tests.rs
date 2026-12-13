@@ -24,12 +24,7 @@ fn request<T>(value: T) -> Request<T> {
     request
 }
 
-fn service(root: &Path, agent: &Path, enabled: bool) -> GitTermAgentService {
-    std::fs::write(
-        agent.join("config.json"),
-        serde_json::to_vec(&serde_json::json!({"agent_owns_tasks": enabled})).unwrap(),
-    )
-    .unwrap();
+fn service(root: &Path, agent: &Path) -> GitTermAgentService {
     GitTermAgentService::new("fixture".into())
         .with_workspace_config_root(root.into())
         .with_local_host(agent, "owner-token".into())
@@ -76,67 +71,67 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
-async fn off_preserves_handshake_and_does_not_touch_tasks() {
-    let root = tempfile::tempdir().unwrap();
+async fn cutover_needs_both_source_locks_and_the_destination_lease() {
+    let desktop = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("tasks.json"),
-        "malformed; never read while off",
-    )
-    .unwrap();
-    let plain = GitTermAgentService::new("fixture".into())
-        .with_local_host(agent.path(), "owner-token".into())
-        .unwrap();
-    let before = plain
-        .handshake(Request::new(HandshakeRequest::default()))
-        .await
-        .unwrap()
-        .into_inner();
-    drop(plain);
-    let off = service(root.path(), agent.path(), false);
-    assert!(off.tasks.is_none());
+    let source = desktop.path().join("tasks.json");
+    let bytes = serde_json::to_vec(&TaskStoreDocument::default()).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    for (root, name) in [
+        (desktop.path(), gitterm_core::state_lock::LOCK_FILE),
+        (desktop.path(), TASK_LOCK_FILE),
+        (agent.path(), TASK_LOCK_FILE),
+    ] {
+        let held = StateLock::acquire_named(root, name).unwrap();
+        let refused = service(desktop.path(), agent.path());
+        assert!(
+            refused.tasks.is_none(),
+            "started while {root:?}/{name} was held"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(!agent.path().join("tasks.json").exists());
+        drop(held);
+    }
+
+    let started = service(desktop.path(), agent.path());
+    let owner = started.tasks.as_ref().unwrap();
+    assert!(!source.exists());
     assert_eq!(
-        before,
-        off.handshake(Request::new(HandshakeRequest::default()))
-            .await
+        std::fs::read(agent.path().join("tasks.json")).unwrap(),
+        bytes
+    );
+    for root in [desktop.path(), agent.path()] {
+        assert!(StateLock::try_acquire(root, TASK_LOCK_FILE)
             .unwrap()
-            .into_inner()
-    );
-    assert!(!root.path().join(TASK_LOCK_FILE).exists());
-    assert!(!agent.path().join(".task-host-running").exists());
-    assert!(!agent.path().join("mcp-tokens.json").exists());
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("tasks.json")).unwrap(),
-        "malformed; never read while off"
-    );
+            .is_none());
+    }
+    owner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn takes_lock_backs_up_advertises_snapshot_and_shutdown_releases() {
+async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     let bytes = serde_json::to_vec(&TaskStoreDocument::default()).unwrap();
     std::fs::write(root.path().join("tasks.json"), &bytes).unwrap();
     // A marker from a killed prior owner is detected and retained until clean shutdown.
     std::fs::write(agent.path().join(".task-host-running"), "prior").unwrap();
-    let service = service(root.path(), agent.path(), true);
+    let service = service(root.path(), agent.path());
     let owner = service.tasks.as_ref().unwrap();
     assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
         .unwrap()
         .is_none());
     let second_agent = tempfile::tempdir().unwrap();
-    let second = self::service(root.path(), second_agent.path(), true);
+    let second = self::service(root.path(), second_agent.path());
     assert!(second.tasks.is_none());
     assert!(!second_agent.path().join(".task-host-running").exists());
     assert!(!second_agent.path().join("mcp-tokens.json").exists());
-    assert!(second.task_host_error.is_empty());
-    let backups: Vec<_> = std::fs::read_dir(agent.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "bak"))
-        .collect();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
+    assert!(second.task_host_error.contains("busy"));
+    assert!(!root.path().join("tasks.json").exists());
+    assert_eq!(
+        std::fs::read(root.path().join("tasks.pre-agent.json")).unwrap(),
+        bytes
+    );
     let handshake = service
         .handshake(Request::new(HandshakeRequest::default()))
         .await
@@ -274,7 +269,7 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
         if !busy {
             drop(lock.take());
         }
-        let service = service(root.path(), agent.path(), true);
+        let service = service(root.path(), agent.path());
         assert!(service.tasks.is_none());
         let response = service
             .handshake(Request::new(HandshakeRequest::default()))
@@ -282,7 +277,9 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
             .unwrap()
             .into_inner();
         assert!(!response.owns_tasks);
-        assert!(response.task_host_error.is_empty());
+        assert!(response
+            .task_host_error
+            .contains(if busy { "busy" } else { "live launch" }));
         let local = &service.local.as_ref().unwrap().0;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _guard = local.register(hello(), tx).unwrap();
@@ -310,7 +307,7 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
     let desktop = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     let root = desktop.path();
-    let path = root.join("tasks.json");
+    let path = agent.path().join("tasks.json");
     let mut store = TaskStore::load(&path).unwrap();
     let parent = pane(root);
     let time = "2026-01-01T00:00:00Z";
@@ -434,7 +431,7 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
     };
     let (mut transitioned_at, mut delivery_id): (Option<String>, Option<String>) = (None, None);
     for _ in 0..2 {
-        let service = service(root, agent.path(), true);
+        let service = service(root, agent.path());
         let owner = service.tasks.as_ref().unwrap();
         let local = &service.local.as_ref().unwrap().0;
         let unknown_task = {
@@ -537,7 +534,7 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
             "fixture",
         ],
     );
-    let service = service(root.path(), agent.path(), true);
+    let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let guard = host.register(hello(), tx).unwrap();
@@ -585,7 +582,7 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
         .into_inner();
     let read: serde_json::Value = serde_json::from_str(&result.result_json).unwrap();
     assert_eq!(read, created);
-    let saved = TaskStore::load(root.path().join("tasks.json")).unwrap();
+    let saved = TaskStore::load(agent.path().join("tasks.json")).unwrap();
     assert_eq!(saved.get(&id).unwrap().title, "fixture task");
     assert!(saved
         .get(&id)
@@ -624,7 +621,7 @@ async fn pane_delivery_held_without_app_retries_same_id_and_persists_receipt() {
     use super::super::task_host::AgentDeliverySink;
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    let service = service(root.path(), agent.path(), true);
+    let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
     let sink = AgentDeliverySink(Arc::downgrade(host));
     let pane = pane(root.path());
@@ -706,7 +703,7 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
     use gitterm_core::task_host::exec::CallerFacts;
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    let service = service(root.path(), agent.path(), true);
+    let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
     let facts = super::super::task_host::AgentCallerFacts::new(
         std::sync::Arc::downgrade(host),
@@ -744,7 +741,7 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
 async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    let service = service(root.path(), agent.path(), true);
+    let service = service(root.path(), agent.path());
     let path = gitterm_core::chat_facts::facts_path(
         &gitterm_core::chat_facts::facts_dir(root.path()),
         gitterm_core::chats::ChatBackend::Claude,
@@ -829,7 +826,7 @@ async fn tru150_startup_failure_is_in_handshake_and_replay_while_agent_stays_up(
     std::fs::write(
         agent.path().join("config.json"),
         serde_json::to_vec(&serde_json::json!({
-            "agent_owns_tasks":true, "task_mcp_bind_addr":address.to_string()
+            "task_mcp_bind_addr":address.to_string()
         }))
         .unwrap(),
     )
@@ -867,7 +864,7 @@ async fn tru150_invalid_mcp_config_and_bad_credentials_do_not_stop_agent_or_reco
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
         let config = if malformed_credentials {
-            serde_json::json!({"agent_owns_tasks":true})
+            serde_json::json!({})
         } else {
             serde_json::json!({"agent_owns_tasks":true,"browser_mcp_bind_addr":"0.0.0.0:8799"})
         };

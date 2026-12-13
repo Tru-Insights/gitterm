@@ -90,11 +90,13 @@ fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
             needs_input: true,
             agent_session_id: "attach-id".into(),
         }],
+        ..Default::default()
     });
     roundtrip(WatchTasksEvent {
         pr_watch_json: None,
         revision: 43,
         workers: vec![],
+        ..Default::default()
     });
     let handshake = roundtrip(wire::HandshakeResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -186,7 +188,8 @@ async fn task_client_methods_roundtrip_over_loopback() {
         Some(WatchTasksEvent {
             pr_watch_json: None,
             revision: 1,
-            workers: vec![]
+            workers: vec![],
+            ..Default::default()
         })
     );
     assert!(stream.message().await.unwrap().is_none());

@@ -225,11 +225,7 @@ impl GitTermAgentService {
         Ok(self)
     }
 
-    /// Switch-off returns before resolving or reading the desktop task root.
     pub fn with_task_host(mut self, agent_root: &Path) -> Result<Self, String> {
-        if !gitterm_core::remote::config::agent_owns_tasks(&agent_root.join("config.json"))? {
-            return Ok(self);
-        }
         let root = match &self.workspace_config_root {
             Some(root) => root.clone(),
             None => gitterm_core::config_paths::desktop_config_dir()
@@ -247,12 +243,12 @@ impl GitTermAgentService {
             self.sessions.clone(),
             local,
         ) {
-            Ok(owner) => self.tasks = owner,
+            Ok(owner) => self.tasks = Some(owner),
             Err(error) => {
                 eprintln!("[agent] task ownership refused: {error}");
+                self.task_host_error = error.to_string();
                 if let super::task_host::TaskHostStartError::McpStartup(cause) = error {
                     local.set_task_host_error(cause.clone());
-                    self.task_host_error = cause;
                 }
             }
         }
@@ -491,6 +487,7 @@ impl GitTermAgent for GitTermAgentService {
         ];
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
+            capabilities.push(gitterm_core::remote::client::AGENT_TASK_STORE_CAPABILITY.into());
         }
         let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
@@ -1644,8 +1641,19 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
     })
 }
 
-#[allow(clippy::result_large_err)]
 pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_at(
+        config,
+        gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
+    )
+    .await
+}
+
+#[allow(clippy::result_large_err)]
+pub async fn serve_at(
+    config: AgentServerConfig,
+    desktop_root: PathBuf,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if config.auth_token.is_empty() {
         return Err("auth token must not be empty".into());
     }
@@ -1656,6 +1664,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
+    .with_workspace_config_root(desktop_root.clone())
     .with_local_host(&config.store_dir, own_token.clone())?
     .with_task_host(&config.store_dir)?;
     if let Some(phone_config) = &config.phone {
@@ -1666,7 +1675,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             .unwrap_or_else(|| phone_config.store_dir.join("recordings"));
         let root = match &phone_config.app_config_root {
             Some(root) => root.clone(),
-            None => gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
+            None => desktop_root,
         };
         let local = service
             .local

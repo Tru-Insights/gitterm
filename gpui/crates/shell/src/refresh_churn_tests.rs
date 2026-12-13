@@ -345,6 +345,7 @@ fn refresh_churn_child() {
     assert!(
         crate::workspace_config::sync_index_repos(
             &desktop,
+            &TaskSource::iced(desktop.root()),
             &indexed,
             &[crate::workspace_config::SavedWorkspaceTarget::of(saved)]
         )

@@ -151,6 +151,7 @@ pub trait CallerFacts: Send + Sync {
 /// this skeleton or introducing frontend handles.
 pub struct Executor<W: WorkerTerminals, D: DeliverySink> {
     pub host: TaskHost,
+    task_store_root: std::path::PathBuf,
     pub terminals: W,
     pub sink: D,
     pub callers: Arc<dyn CallerFacts>,
@@ -161,6 +162,7 @@ pub struct Executor<W: WorkerTerminals, D: DeliverySink> {
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     pub fn new(host: TaskHost, terminals: W, sink: D, callers: Arc<dyn CallerFacts>) -> Self {
         Self {
+            task_store_root: host.services().state_root().into(),
             host,
             terminals,
             sink,
@@ -169,6 +171,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             workers: WorkersState::default(),
             delivery: DeliveryState::default(),
         }
+    }
+
+    /// The service keeps this lease through executor and worker shutdown.
+    pub fn with_task_store_lock(mut self, lock: &crate::state_lock::StateLock) -> Self {
+        self.task_store_root = lock.root().into();
+        self
     }
 }
 
