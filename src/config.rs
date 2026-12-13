@@ -1907,22 +1907,39 @@ impl WorkspacesFile {
         Some(Self::from_document(document))
     }
 
-    pub fn load_for_startup(path: &Path) -> Result<Option<Self>, String> {
+    pub fn load_for_startup(path: &Path) -> (Option<Self>, Option<String>) {
+        let seed_warning = |error: &dyn std::fmt::Display| {
+            format!(
+                "Could not seed workspace UIDs in {}: {error}",
+                path.display()
+            )
+        };
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("read {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (None, None),
+            Err(error) => return (None, Some(seed_warning(&error))),
         };
         let Ok(document) = serde_json::from_slice::<WorkspaceDocument>(&bytes) else {
             // The first runtime capture supplies the replacement for a damaged document.
-            return Ok(None);
+            return (None, None);
         };
-        let outcome = gitterm_core::workspace_document::commit(path, Some(&document), &document)
-            .map_err(|error| error.to_string())?;
-        if let Some(warning) = outcome.recovery_warning {
-            eprintln!("{warning}");
-        }
-        Ok(Some(Self::from_document(outcome.document)))
+        // Old Iced builds drop config_extra on chat-workspace, remote-session,
+        // and open-folder reopens. The next seed assigns those rows a new UID.
+        let (document, warning) =
+            match gitterm_core::workspace_document::commit(path, Some(&document), &document) {
+                Ok(outcome) => {
+                    if let Some(warning) = outcome.recovery_warning {
+                        eprintln!("{warning}");
+                    }
+                    let warning = gitterm_core::workspace_document::startup_workspace_uid_warning(
+                        path,
+                        &outcome.document,
+                    );
+                    (outcome.document, warning)
+                }
+                Err(error) => (document, Some(seed_warning(&error))),
+            };
+        (Some(Self::from_document(document)), warning)
     }
 
     fn from_document(document: WorkspaceDocument) -> Self {
@@ -2278,7 +2295,9 @@ mod stage_a_tests {
             ]}"#,
         )
         .unwrap();
-        let mut loaded = WorkspacesFile::load_for_startup(&path).unwrap().unwrap();
+        let (loaded, warning) = WorkspacesFile::load_for_startup(&path);
+        assert_eq!(warning, None);
+        let mut loaded = loaded.unwrap();
         let uid = loaded.workspaces[0].workspace_uid.clone().unwrap();
         let closed_uid = loaded.workspaces[1].workspace_uid.clone().unwrap();
         assert_ne!(uid, closed_uid);
@@ -2296,6 +2315,38 @@ mod stage_a_tests {
             disk.workspaces[1].workspace_uid.as_deref(),
             Some(closed_uid.as_str())
         );
+    }
+
+    #[test]
+    fn workspace_uid_iced_startup_keeps_unseeded_baseline_on_write_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let bytes = br#"{"active_workspace":0,"workspaces":[
+            {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]}
+        ]}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let blocked_lock = root
+            .path()
+            .join(gitterm_core::workspace_document::LOCK_FILE);
+        std::fs::create_dir(&blocked_lock).unwrap();
+
+        let (file, warning) = WorkspacesFile::load_for_startup(&path);
+        let warning = warning.unwrap();
+        assert!(warning.contains("Could not seed workspace UIDs"));
+        assert!(warning.contains("workspaces.json"));
+        assert!(warning.contains("regular file"));
+        let mut file = file.unwrap();
+        assert!(file.workspaces[0].workspace_uid.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        std::fs::remove_dir(blocked_lock).unwrap();
+        file.workspaces[0].name = "Renamed".into();
+        assert_eq!(file.save_to(&path, false).unwrap(), None);
+        let disk: WorkspaceDocument =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.workspaces.len(), 1);
+        assert_eq!(disk.workspaces[0].name, "Renamed");
+        assert!(disk.workspaces[0].workspace_uid.is_some());
     }
 
     #[test]

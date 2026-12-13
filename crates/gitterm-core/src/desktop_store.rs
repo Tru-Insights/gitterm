@@ -174,6 +174,30 @@ impl DesktopStore {
         receiver
     }
 
+    /// Seed startup UIDs on the writer. A failed save leaves the unseeded
+    /// catalog available to the caller and dirty for the next save.
+    pub fn seed_workspaces(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
+    ) -> Receipt<(WorkspacesFile, Option<String>)> {
+        self.submit(move |state, root, notices, _| {
+            let path = root.join("workspaces.json");
+            mutate(&mut state.workspaces, edit)?;
+            let result = save_workspace_document(&mut state.workspaces, &path, notices);
+            let LoadState::Valid(file) = &state.workspaces.loaded else {
+                unreachable!("the startup edit loaded the workspace catalog")
+            };
+            let warning = match result {
+                Ok(()) => crate::workspace_document::startup_workspace_uid_warning(&path, file),
+                Err(error) => Some(format!(
+                    "Could not seed workspace UIDs in {}: {error}",
+                    path.display()
+                )),
+            };
+            Ok((file.clone(), warning))
+        })
+    }
+
     /// Read the last committed catalog in the same order as workspace edits.
     pub fn committed_workspaces(&self) -> Receipt<WorkspacesFile> {
         self.submit(|state, root, _, _| {

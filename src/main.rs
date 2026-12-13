@@ -2115,11 +2115,12 @@ fn main() -> iced::Result {
     }
     // First launch imports into the held directory without replacing it.
     config_import::import_v5_config_on_first_launch();
-    let saved_workspaces = WorkspacesFile::load_for_startup(&WorkspacesFile::file_path())
-        .unwrap_or_else(|error| {
-            eprintln!("GitTerm workspace startup: {error}");
-            std::process::exit(1);
-        });
+    let (saved_workspaces, workspace_warning) =
+        WorkspacesFile::load_for_startup(&WorkspacesFile::file_path());
+    if let Some(warning) = workspace_warning {
+        eprintln!("GitTerm workspace startup: {warning}");
+        show_startup_warning("Workspace UID warning", warning);
+    }
 
     // Print instance information for multi-instance support
     config::print_instance_info();
@@ -2166,6 +2167,10 @@ fn main() -> iced::Result {
 }
 
 fn show_state_lock_alert(message: String) {
+    show_startup_warning("GitTerm V6 is already open", message);
+}
+
+fn show_startup_warning(title: &str, message: String) {
     use std::io::IsTerminal;
 
     if !std::io::stderr().is_terminal()
@@ -2175,7 +2180,7 @@ fn show_state_lock_alert(message: String) {
     }
 
     rfd::MessageDialog::new()
-        .set_title("GitTerm V6 is already open")
+        .set_title(title)
         .set_description(&message)
         .set_level(rfd::MessageLevel::Warning)
         .set_buttons(rfd::MessageButtons::Ok)
@@ -9276,8 +9281,7 @@ impl App {
     }
 
     fn save_shutdown_workspaces(&mut self) {
-        let configs = self.workspace_configs();
-        let save = self.workspace_save(configs);
+        let save = self.workspace_save();
         let pending = self.workspace_save_pending.take();
         let settings = self
             .settings_refused
@@ -10056,8 +10060,7 @@ impl App {
         if self.workspace_save_pending.is_some() {
             return None;
         }
-        let configs = self.workspace_configs();
-        let save = self.workspace_save(configs);
+        let save = self.workspace_save();
         let (send, receive) = tokio::sync::oneshot::channel();
         let (finished, pending) = std::sync::mpsc::channel();
         gitterm::shutdown::spawn(
@@ -10108,7 +10111,7 @@ impl App {
         }
     }
 
-    fn workspace_configs(&self) -> Vec<WorkspaceConfig> {
+    fn workspace_capture(&self) -> (Vec<WorkspaceConfig>, Vec<(usize, config::WorkspaceUidSlot)>) {
         // Active workspaces from runtime state
         // A running parked workspace is saved parked (TRU-186).
         let mut configs: Vec<WorkspaceConfig> = self
@@ -10120,9 +10123,32 @@ impl App {
             })
             .collect();
 
-        // Reopen removes the closed row. Other rows can share its checkout.
-        configs.extend(self.closed_workspace_configs.iter().cloned());
-        configs
+        let mut uid_slots: Vec<_> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| configs[*index].workspace_uid.is_none())
+            .map(|(index, workspace)| (index, workspace.saved_uid.clone()))
+            .collect();
+        let closed_uid_slots: HashMap<_, _> = self
+            .closed_workspace_uid_slots
+            .iter()
+            .map(|(index, slot)| (*index, slot))
+            .collect();
+        // Skip closed rows reopened on the same checkout. A workspace that
+        // owns chats keeps its row when it shares a checkout.
+        for (index, closed) in self.closed_workspace_configs.iter().enumerate() {
+            let already_active = configs.iter().any(|c| {
+                c.active && c.dir == closed.dir && c.chats.is_empty() && closed.chats.is_empty()
+            });
+            if !already_active {
+                if let Some(slot) = closed_uid_slots.get(&index) {
+                    uid_slots.push((configs.len(), (*slot).clone()));
+                }
+                configs.push(closed.clone());
+            }
+        }
+        (configs, uid_slots)
     }
 
     /// An open workspace as `workspaces.json` stores it: settings, tabs
@@ -10213,26 +10239,10 @@ impl App {
 
     /// Capture UI state here; the same disk merge and formats are used by
     /// normal saves and by the final background save under the shutdown deadline.
-    fn workspace_save(
-        &mut self,
-        configs: Vec<WorkspaceConfig>,
-    ) -> impl FnOnce() -> WorkspaceSaveResult + Send + 'static {
+    fn workspace_save(&mut self) -> impl FnOnce() -> WorkspaceSaveResult + Send + 'static {
+        let (configs, uid_slots) = self.workspace_capture();
         let shutting_down = self.shutdown_phase != ShutdownPhase::Running;
         let writer = self.workspace_writer.clone();
-        // Open workspace projections precede the closed configs, in capture order.
-        let live_count = self.workspaces.len();
-        let uid_slots: Vec<_> = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| configs[*index].workspace_uid.is_none())
-            .map(|(index, workspace)| (index, workspace.saved_uid.clone()))
-            .chain(
-                self.closed_workspace_uid_slots
-                    .iter()
-                    .map(|(index, slot)| (live_count + index, slot.clone())),
-            )
-            .collect();
         let mut sessions = self.remote_session_defs.clone();
         for ws in &self.workspaces {
             if let Some(session) = self.remote_session_for_workspace(ws) {

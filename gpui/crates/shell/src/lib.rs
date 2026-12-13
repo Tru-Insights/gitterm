@@ -6263,14 +6263,14 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let workspace_recovery = live_desktop
         .as_ref()
         .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
-    let (mut model, startup_save) = if let Some(desktop) = &live_desktop {
-        let file = live::startup_workspaces(desktop)?;
+    let (mut model, startup_workspace_warning) = if let Some(desktop) = &live_desktop {
+        let (file, warning) = live::startup_workspaces(desktop)?;
         store.load()?;
         store.parked.clear();
         let catalog = workspace_config::IcedCatalog::from_document(host_lock.root(), file);
         let model = WorkspaceStatus::from_iced(&catalog);
         store.iced = Some(catalog);
-        (model, None)
+        (model, warning)
     } else if sample {
         (WorkspaceStatus::default(), None)
     } else {
@@ -6437,14 +6437,17 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             cx.set_global(agent_sidebar::AgentHome(home.join(".claude")));
                         }
                         let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-                        if let Some(save) = startup_save {
-                            owner.update(cx, |owner, cx| owner.watch_save(save, cx));
-                        }
                         let data = Rc::new(data::LocalData(owner.clone()));
                         let mut shell = Shell::with_owner_settings(
                             data, owner, &config, true, &settings, window, cx,
                         )
                         .expect("create local shell");
+                        if let Some(warning) = startup_workspace_warning {
+                            eprintln!("[live-startup] {warning}");
+                            shell
+                                .owner
+                                .update(cx, |owner, _| owner.error = Some(warning));
+                        }
                         if let Some(notices) = workspace_recovery {
                             shell._subscriptions.push(cx.subscribe(
                                 &shell.owner,
