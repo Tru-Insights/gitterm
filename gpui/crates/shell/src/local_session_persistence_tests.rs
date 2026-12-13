@@ -5,7 +5,7 @@ fn tru274_document(
 ) -> gitterm_core::workspace_config::WorkspacesFile {
     let workspace = |name: &str, active: bool| {
         json!({
-            "name":name,"abbrev":"FX","dir":repo,"color":"blue","active":active,
+            "name":name,"workspace_uid":format!("fixture-{name}"),"abbrev":"FX","dir":repo,"color":"blue","active":active,
             "future_workspace":{"keep":true},"active_tab":0,"guidelines_off":true,
             "tabs":[{"dir":repo,"repo_dir":repo,"session_uid":format!("{name}-first"),"future_tab":7},
                     {"dir":repo,"repo_dir":repo,"session_uid":format!("{name}-second")}],
@@ -815,6 +815,9 @@ fn tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes(cx: &mut TestA
     created.env = env;
     created.run_command = Some("fixture-run --custom".into());
     created.tabs = saved.workspaces[2].tabs.clone();
+    let uid = saved.workspaces[2].workspace_uid.as_deref().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(uid).unwrap().get_version(), Some(uuid::Version::Random));
+    created.workspace_uid = Some(uid.into());
     expected.workspaces.push(created);
     expected.active_workspace = 2;
     expected.normalize_repos();

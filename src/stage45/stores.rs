@@ -63,14 +63,15 @@ fn stores_load_action_save_and_refusals() {
         loaded.config.save().unwrap();
         let settings = read_json(&dir.join(config::SETTINGS_FILE));
         assert_eq!(settings, shape::<Config>(&case["settings"]));
-        let ws: WorkspacesFile = serde_json::from_value(case["workspaces"].clone()).unwrap();
+        let mut ws: WorkspacesFile = serde_json::from_value(case["workspaces"].clone()).unwrap();
+        for (index, workspace) in ws.workspaces.iter_mut().enumerate() {
+            workspace.workspace_uid = Some(format!("fixture-workspace-{index}"));
+        }
+        let expected = serde_json::to_value(&ws).unwrap();
         ws.save();
         let ws = WorkspacesFile::load().unwrap();
         ws.save();
-        assert_eq!(
-            read_json(&WorkspacesFile::file_path()),
-            shape::<WorkspacesFile>(&case["workspaces"])
-        );
+        assert_eq!(read_json(&WorkspacesFile::file_path()), expected);
         let agents: RemoteAgentsFile =
             serde_json::from_value(case["remote_agents"].clone()).unwrap();
         agents.save();

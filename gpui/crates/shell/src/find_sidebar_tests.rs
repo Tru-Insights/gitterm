@@ -2286,6 +2286,8 @@ fn remaining_find_add_coordinator_live_saved_json_matches_iced_and_preview_refus
     cx: &mut TestAppContext,
 ) {
     let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"][0]["workspace_uid"] = "fixture-first".into();
+        file["workspaces"][1]["workspace_uid"] = "fixture-second".into();
         file["workspaces"][0]["future_workspace"] = true.into();
         file["workspaces"][1]["tabs"][1]["session_uid"] = "coordinator-tab".into();
         file["workspaces"][1]["tabs"][1]["future_tab"] = "keep".into();

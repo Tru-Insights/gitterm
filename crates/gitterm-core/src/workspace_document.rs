@@ -132,7 +132,7 @@ pub fn commit<C: Clone + Serialize + DeserializeOwned>(
         }
         Err(error) => return Err(format!("read {}: {error}", path.display()).into()),
     };
-    let raw = if let Some((original, disk)) = disk {
+    let raw = if let Some((original, disk)) = &disk {
         let known_rows: HashSet<_> = baseline
             .into_iter()
             .flat_map(|b| &b.workspaces)
@@ -175,17 +175,28 @@ pub fn commit<C: Clone + Serialize + DeserializeOwned>(
     } else {
         None
     };
+    assign_workspace_uids(&mut merged, disk.as_ref().map(|(_, document)| document));
+
     let typed = serde_json::to_value(&merged).map_err(|e| e.to_string())?;
     let mut next = typed.clone();
-    if let Some((raw, known)) = raw {
-        preserve_workspace_unknown(&raw, &known, &mut next);
+    if let Some((raw, known)) = &raw {
+        preserve_workspace_unknown(raw, known, &mut next);
+    }
+    let kept_unknown = next != typed;
+    if kept_unknown {
+        merged = serde_json::from_value(next.clone()).map_err(|e| e.to_string())?;
+    }
+    if raw.is_some_and(|(previous, _)| *previous == next) {
+        return Ok(CommitOutcome {
+            document: merged,
+            recovery_warning: None,
+        });
     }
     // Keep the DTO's existing field/env ordering when no opaque fields changed.
-    let bytes = if next == typed {
-        serde_json::to_vec_pretty(&merged)
-    } else {
-        merged = serde_json::from_value(next.clone()).map_err(|e| e.to_string())?;
+    let bytes = if kept_unknown {
         serde_json::to_vec_pretty(&next)
+    } else {
+        serde_json::to_vec_pretty(&merged)
     }
     .map_err(|e| format!("encode {}: {e}", path.display()))?;
     let write = crate::atomic_file::PreparedWrite::new(path, &bytes)?;
@@ -209,6 +220,69 @@ pub fn commit<C: Clone + Serialize + DeserializeOwned>(
     Ok(CommitOutcome {
         document: merged,
         recovery_warning,
+    })
+}
+
+fn assign_workspace_uids<C>(merged: &mut WorkspacesFile<C>, disk: Option<&WorkspacesFile<C>>) {
+    if merged
+        .workspaces
+        .iter()
+        .all(|row| row.workspace_uid.is_some())
+    {
+        return;
+    }
+    if let Some(disk) = disk {
+        // A match must be unique on both sides so one legacy row cannot
+        // give its UID to multiple captures with the same identity.
+        let previous = unique_positions(disk.workspaces.iter().map(row_identity));
+        let captured = unique_positions(merged.workspaces.iter().map(row_identity));
+        let mut taken: HashSet<_> = merged
+            .workspaces
+            .iter()
+            .filter_map(|row| row.workspace_uid.clone())
+            .collect();
+        for row in merged
+            .workspaces
+            .iter_mut()
+            .filter(|row| row.workspace_uid.is_none())
+        {
+            let identity = row_identity(row);
+            let (Some(Some(_)), Some(Some(previous))) =
+                (captured.get(&identity), previous.get(&identity))
+            else {
+                continue;
+            };
+            // A renamed row in the capture can still own this disk UID.
+            if let Some(uid) = disk.workspaces[*previous]
+                .workspace_uid
+                .as_ref()
+                .filter(|uid| taken.insert((*uid).clone()))
+            {
+                row.workspace_uid = Some(uid.clone());
+            }
+        }
+    }
+    for row in &mut merged.workspaces {
+        row.workspace_uid
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    }
+}
+
+/// Report existing duplicate values once during startup. Regular saves only
+/// report recovery of a damaged file.
+pub fn startup_workspace_uid_warning<C>(path: &Path, file: &WorkspacesFile<C>) -> Option<String> {
+    let mut seen = HashSet::new();
+    let duplicates = file
+        .workspaces
+        .iter()
+        .filter_map(|row| row.workspace_uid.as_deref())
+        .filter(|uid| !seen.insert(*uid))
+        .count();
+    (duplicates > 0).then(|| {
+        format!(
+            "{} contains {duplicates} duplicate workspace_uid occurrence(s). All values were preserved.",
+            path.display()
+        )
     })
 }
 
@@ -383,7 +457,284 @@ fn preserve_workspace_unknown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
     use std::io::{BufRead, Read, Write};
+
+    fn uid_row(name: &str) -> Value {
+        json!({"name":name,"abbrev":"F","dir":"/fixture/shared","color":"blue","tabs":[]})
+    }
+
+    fn uid_document(rows: Vec<Value>) -> WorkspacesFile<String> {
+        serde_json::from_value(json!({"active_workspace":0,"workspaces":rows})).unwrap()
+    }
+
+    fn read_uid_disk(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn saved_uid(row: &Value) -> &str {
+        row["workspace_uid"]
+            .as_str()
+            .expect("persisted workspace UID")
+    }
+
+    #[test]
+    fn workspace_uid_seeds_every_saved_row_state() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let mut parked = uid_row("Parked");
+        parked["active"] = json!(false);
+        parked["parked"] = json!({"parked_at":"2026-01-01T00:00:00Z"});
+        let mut closed = uid_row("Closed");
+        closed["active"] = json!(false);
+        closed["done_at"] = json!("2026-01-01T00:00:00Z");
+        let mut mirror = uid_row("Mirror");
+        mirror["location"] = json!({
+            "kind":"remote_agent","remote_id":"fixture","workspace_id":"/repo","root":"/repo"
+        });
+        let file = uid_document(vec![uid_row("Live"), parked, closed, mirror]);
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let outcome = commit(&path, Some(&file), &file).unwrap();
+        let disk = read_uid_disk(&path);
+        assert_eq!(serde_json::to_value(outcome.document).unwrap(), disk);
+        assert!(outcome.recovery_warning.is_none());
+        for row in disk["workspaces"].as_array().unwrap() {
+            let uid = uuid::Uuid::parse_str(saved_uid(row)).unwrap();
+            assert_eq!(uid.get_version(), Some(uuid::Version::Random));
+        }
+    }
+
+    #[test]
+    fn workspace_uid_survives_rename_dir_and_session_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let mut row = uid_row("Live");
+        row["remote_session"] = json!({
+            "label":"Fixture","host_name":"fixture","ssh_target":"fixture",
+            "identity_file":"","session_name":"first","remote_dir":"/repo"
+        });
+        let mut file = commit(&path, None, &uid_document(vec![row]))
+            .unwrap()
+            .document;
+        let seeded = read_uid_disk(&path);
+        let uid = saved_uid(&seeded["workspaces"][0]);
+        for (name, dir, session) in [
+            ("Renamed", "/fixture/shared", "first"),
+            ("Renamed", "/fixture/moved", "first"),
+            ("Renamed", "/fixture/moved", "second"),
+        ] {
+            let baseline = file.clone();
+            let row = &mut file.workspaces[0];
+            row.name = name.into();
+            row.dir = dir.into();
+            row.remote_session.as_mut().unwrap().session_name = session.into();
+            file = commit(&path, Some(&baseline), &file).unwrap().document;
+            let disk = read_uid_disk(&path);
+            assert_eq!(disk["workspaces"].as_array().unwrap().len(), 1);
+            assert_eq!(saved_uid(&disk["workspaces"][0]), uid);
+        }
+
+        let baseline = file.clone();
+        file.workspaces[0].name = "Renamed without a UID".into();
+        file.workspaces[0].workspace_uid = None;
+        commit(&path, Some(&baseline), &file).unwrap();
+        let disk = read_uid_disk(&path);
+        assert_eq!(disk["workspaces"].as_array().unwrap().len(), 1);
+        assert_ne!(saved_uid(&disk["workspaces"][0]), uid);
+    }
+
+    #[test]
+    fn workspace_uid_renamed_row_keeps_its_uid_when_original_name_reopens() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let legacy = uid_document(vec![uid_row("A")]);
+        let baseline = commit(&path, None, &legacy).unwrap().document;
+        let uid = baseline.workspaces[0].workspace_uid.as_deref().unwrap();
+        let mut capture = baseline.clone();
+        capture.workspaces[0].name = "B".into();
+        capture.workspaces.push(legacy.workspaces[0].clone());
+
+        commit(&path, Some(&baseline), &capture).unwrap();
+        let disk = read_uid_disk(&path);
+        let rows = disk["workspaces"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "B");
+        assert_eq!(rows[1]["name"], "A");
+        assert_eq!(saved_uid(&rows[0]), uid);
+        assert_ne!(saved_uid(&rows[1]), uid);
+    }
+
+    #[test]
+    fn workspace_uid_distinguishes_rows_on_one_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let file = uid_document(vec![uid_row("First"), uid_row("Second")]);
+        commit(&path, None, &file).unwrap();
+        commit(&path, Some(&file), &file).unwrap();
+        let disk = read_uid_disk(&path);
+        assert_ne!(
+            saved_uid(&disk["workspaces"][0]),
+            saved_uid(&disk["workspaces"][1])
+        );
+    }
+
+    #[test]
+    fn workspace_uid_copies_the_unique_disk_uid_for_a_pre_seed_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let baseline = uid_document(vec![uid_row("Live")]);
+        commit(&path, None, &baseline).unwrap();
+        let seeded = read_uid_disk(&path);
+        let mut stale = baseline.clone();
+        stale.workspaces[0].abbrev = "N".into();
+        commit(&path, Some(&baseline), &stale).unwrap();
+        let disk = read_uid_disk(&path);
+        assert_eq!(disk["workspaces"][0]["abbrev"], "N");
+        assert_eq!(
+            saved_uid(&disk["workspaces"][0]),
+            saved_uid(&seeded["workspaces"][0])
+        );
+    }
+
+    #[test]
+    fn workspace_uid_mints_for_ambiguous_legacy_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let row = uid_row("Live");
+        let single = uid_document(vec![row.clone()]);
+        let duplicate = uid_document(vec![row.clone(), row]);
+        commit(&path, None, &single).unwrap();
+        let one = read_uid_disk(&path);
+        let original = saved_uid(&one["workspaces"][0]);
+        commit(&path, Some(&single), &duplicate).unwrap();
+        let two = read_uid_disk(&path);
+        let first = saved_uid(&two["workspaces"][0]);
+        let second = saved_uid(&two["workspaces"][1]);
+        assert_ne!(first, second);
+        assert_ne!(first, original);
+        assert_ne!(second, original);
+        commit(&path, Some(&duplicate), &single).unwrap();
+        let final_disk = read_uid_disk(&path);
+        let final_uid = saved_uid(&final_disk["workspaces"][0]);
+        assert_ne!(final_uid, first);
+        assert_ne!(final_uid, second);
+    }
+
+    #[test]
+    fn workspace_uid_round_trips_through_a_legacy_dto() {
+        #[derive(serde::Deserialize, Serialize)]
+        struct LegacyRow {
+            name: String,
+            #[serde(flatten)]
+            extra: serde_json::Map<String, Value>,
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let legacy: LegacyRow = serde_json::from_value(uid_row("Live")).unwrap();
+        let candidate = uid_document(vec![serde_json::to_value(legacy).unwrap()]);
+        commit(&path, None, &candidate).unwrap();
+        let seeded = read_uid_disk(&path);
+        let mut old: LegacyRow = serde_json::from_value(seeded["workspaces"][0].clone()).unwrap();
+        let uid = saved_uid(&seeded["workspaces"][0]);
+        assert_eq!(old.extra["workspace_uid"], uid);
+        old.name = "Renamed by legacy writer".into();
+        let mut new = uid_document(vec![serde_json::to_value(old).unwrap()]);
+        assert!(!new.workspaces[0].extra.contains_key("workspace_uid"));
+        new.workspaces[0].dir = "/fixture/moved".into();
+        let round_trip: LegacyRow =
+            serde_json::from_value(serde_json::to_value(&new.workspaces[0]).unwrap()).unwrap();
+        assert_eq!(round_trip.name, "Renamed by legacy writer");
+        assert_eq!(round_trip.extra["workspace_uid"], uid);
+        assert_eq!(round_trip.extra["dir"], "/fixture/moved");
+    }
+
+    #[test]
+    fn workspace_uid_concurrent_writers_share_the_committed_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let baseline = uid_document(vec![uid_row("Shared")]);
+        std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes = std::thread::scope(|scope| {
+            ["First writer", "Second writer"]
+                .map(|name| {
+                    let (path, baseline, barrier) = (&path, &baseline, &barrier);
+                    scope.spawn(move || {
+                        let mut candidate = baseline.clone();
+                        candidate
+                            .workspaces
+                            .extend(uid_document(vec![uid_row(name)]).workspaces);
+                        barrier.wait();
+                        let outcome = commit(path, Some(baseline), &candidate).unwrap();
+                        assert!(outcome.recovery_warning.is_none());
+                        serde_json::to_value(outcome.document).unwrap()
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        let disk = read_uid_disk(&path);
+        let rows = disk["workspaces"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().map(saved_uid).collect::<HashSet<_>>().len(), 3);
+        for outcome in outcomes {
+            assert_eq!(saved_uid(&outcome["workspaces"][0]), saved_uid(&rows[0]));
+            let own = &outcome["workspaces"][1];
+            assert!(rows.contains(own));
+        }
+    }
+
+    #[test]
+    fn workspace_uid_second_seed_leaves_the_document_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let baseline = uid_document(vec![uid_row("Live")]);
+        let first = commit(&path, None, &baseline).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        let before_metadata = std::fs::metadata(&path).unwrap();
+        let second = commit(&path, Some(&first.document), &first.document).unwrap();
+        let disk = read_uid_disk(&path);
+        saved_uid(&disk["workspaces"][0]);
+        assert_eq!(serde_json::to_value(second.document).unwrap(), disk);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(second.recovery_warning.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                before_metadata.ino()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_uid_duplicate_warns_at_startup_only_and_keeps_both_values() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let mut first = uid_row("First");
+        let mut second = uid_row("Second");
+        first["workspace_uid"] = json!("fixture-opaque-uid");
+        second["workspace_uid"] = first["workspace_uid"].clone();
+        let baseline = uid_document(vec![first, second]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&baseline).unwrap()).unwrap();
+        let seeded = commit(&path, Some(&baseline), &baseline).unwrap().document;
+        assert!(startup_workspace_uid_warning(&path, &seeded)
+            .unwrap()
+            .contains("duplicate workspace_uid"));
+        let unchanged = commit(&path, Some(&seeded), &seeded).unwrap();
+        assert_eq!(unchanged.recovery_warning, None);
+        let mut changed = seeded.clone();
+        changed.workspaces[0].abbrev = "Changed".into();
+        let saved = commit(&path, Some(&seeded), &changed).unwrap();
+        assert_eq!(saved.recovery_warning, None);
+        let disk = read_uid_disk(&path);
+        let rows = disk["workspaces"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| saved_uid(row) == "fixture-opaque-uid"));
+    }
 
     #[test]
     fn fixture_child_holds_lock_until_stdin_closes() {

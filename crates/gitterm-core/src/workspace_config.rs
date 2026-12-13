@@ -165,6 +165,9 @@ pub struct WorkspaceConfig<C = WorkspaceColor> {
     /// Fields written by a newer desktop survive full-document Live saves.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// Opaque identity of this saved row in workspaces.json, including local mirrors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_uid: Option<String>,
     /// Collapsed Issues groups (TRU-243), independently saved for each workspace.
     #[serde(default = "crate::issues::IssueGroup::default_collapsed")]
     pub collapsed_issue_groups: Vec<crate::issues::IssueGroup>,
@@ -1128,6 +1131,7 @@ pub fn new_work_config(
         .collect();
     WorkspaceConfig {
         extra: Default::default(),
+        workspace_uid: None,
         collapsed_issue_groups: crate::issues::IssueGroup::default_collapsed(),
         name: name.into(),
         abbrev: name.chars().take(2).collect::<String>().to_uppercase(),
@@ -1319,9 +1323,9 @@ mod remaining_chat_workspace_tests {
 
     fn file(dir: &Path) -> WorkspacesFile {
         let file: WorkspacesFile = serde_json::from_value(json!({"future":true,"active_workspace":0,"workspaces":[
-            {"name":"Source","abbrev":"S","dir":dir,"color":"blue","chats":["root"],"active_tab":0,"future_workspace":42,"tabs":[{"dir":dir,"chat_session_id":"root","session_uid":"root-uid","future_tab":7},{"dir":dir,"chat_session_id":"child","session_uid":"child-uid"}]},
-            {"name":"Target","abbrev":"T","dir":dir,"color":"green","chats":["other"],"tabs":[]},
-            {"name":"Parked","abbrev":"P","dir":dir,"color":"peach","active":false,"chats":["root","parked"],"tabs":[]}
+            {"name":"Source","workspace_uid":"fixture-source","abbrev":"S","dir":dir,"color":"blue","chats":["root"],"active_tab":0,"future_workspace":42,"tabs":[{"dir":dir,"chat_session_id":"root","session_uid":"root-uid","future_tab":7},{"dir":dir,"chat_session_id":"child","session_uid":"child-uid"}]},
+            {"name":"Target","workspace_uid":"fixture-target","abbrev":"T","dir":dir,"color":"green","chats":["other"],"tabs":[]},
+            {"name":"Parked","workspace_uid":"fixture-parked","abbrev":"P","dir":dir,"color":"peach","active":false,"chats":["root","parked"],"tabs":[]}
         ]})).unwrap();
         file
     }
@@ -1442,6 +1446,12 @@ mod remaining_chat_workspace_tests {
         );
         iced.chats = vec!["root".into()];
         iced.tabs = vec![initial.workspaces[0].tabs[0].clone()];
+        let uid = made.workspace_uid.as_deref().unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(uid).unwrap().get_version(),
+            Some(uuid::Version::Random)
+        );
+        iced.workspace_uid = Some(uid.into());
         assert_eq!(
             serde_json::to_value(made).unwrap(),
             serde_json::to_value(iced).unwrap()

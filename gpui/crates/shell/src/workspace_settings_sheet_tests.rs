@@ -60,7 +60,7 @@ fn fixture(cx: &mut TestAppContext, guidelines_file: bool) -> (Fixture, &mut Vis
             "active_workspace": 0, "future_document": {"keep": 1},
             "repos": [{"dir": work, "env": {"FIXTURE_KEY": "one", "ZED": "last"}, "future_repo": {"keep": 2}}, {"dir":other}],
             "workspaces": [{
-                "name": "Fixture", "abbrev": "FX", "color": "peach", "dir": work,
+                "name": "Fixture", "workspace_uid": "fixture-work", "abbrev": "FX", "color": "peach", "dir": work,
                 "repos": [work, other], "home": work, "decisions_repo": other,
                 "env": {"FIXTURE_KEY":"one", "ZED":"last", "AAA":"first"},
                 "claude_in_chrome": true, "guidelines_off": true,

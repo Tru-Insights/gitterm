@@ -4,11 +4,11 @@ use serde_json::json;
 
 fn file() -> WorkspacesFile {
     serde_json::from_value(json!({"future":42,"active_workspace":0,"workspaces":[
-        {"name":"First","abbrev":"F","dir":"/fixture/project","color":"blue","active_tab":0,
+        {"name":"First","workspace_uid":"fixture-first","abbrev":"F","dir":"/fixture/project","color":"blue","active_tab":0,
          "future_workspace":7,"tabs":[{"dir":"/fixture/project","session_uid":"first","future_tab":true}],
          "bottom_terminals":[{"dir":"/fixture/project"}]},
-        {"name":"Closed","abbrev":"C","dir":"/fixture/closed","color":"blue","active":false,"tabs":[]},
-        {"name":"Second","abbrev":"S","dir":"/fixture/second","color":"blue","tabs":[{"dir":"/fixture/second","session_uid":"second"}]}]
+        {"name":"Closed","workspace_uid":"fixture-closed","abbrev":"C","dir":"/fixture/closed","color":"blue","active":false,"tabs":[]},
+        {"name":"Second","workspace_uid":"fixture-second","abbrev":"S","dir":"/fixture/second","color":"blue","tabs":[{"dir":"/fixture/second","session_uid":"second"}]}]
     })).unwrap()
 }
 

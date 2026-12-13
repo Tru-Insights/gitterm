@@ -4,6 +4,7 @@ use gitterm_core::{
     backup,
     desktop_store::{DesktopStore, LoadState, Snapshot},
     preview::service::ServiceContext,
+    workspace_config::WorkspacesFile,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -138,6 +139,22 @@ fn validated(store: &DesktopStore) -> Result<Snapshot> {
     }
     Ok(snapshot)
 }
+
+pub(crate) fn startup_workspaces(store: &DesktopStore) -> Result<(WorkspacesFile, Option<String>)> {
+    store
+        .seed_workspaces(|file| {
+            if !file.workspaces.iter().any(|workspace| workspace.active) {
+                file.workspaces
+                    .push(gitterm_core::workspace_config::initial_workspace(
+                        &gitterm_core::workspace_config::initial_directory(),
+                    ));
+                file.active_workspace = 0;
+            }
+        })
+        .wait()
+        .map_err(anyhow::Error::msg)
+}
+
 #[cfg(test)]
 fn admit(root: &Path, prefs: &Path, backup_parent: &Path) -> Result<Admission> {
     admit_with_progress(root, prefs, backup_parent, None)
@@ -519,6 +536,105 @@ impl gpui::Render for ActivationMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_uid_live_startup_reloads_the_committed_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspaces.json");
+        std::fs::write(
+            &path,
+            br#"{"active_workspace":0,"workspaces":[
+                {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]},
+                {"name":"Closed","abbrev":"C","dir":"/fixture/repo","color":"blue","tabs":[],"active":false}
+            ]}"#,
+        )
+        .unwrap();
+        let store = DesktopStore::open(temp.path()).unwrap();
+        let (file, warning) = startup_workspaces(&store).unwrap();
+        assert_eq!(warning, None);
+        let baseline = store.committed_workspaces().wait().unwrap();
+        let uid = file.workspaces[0].workspace_uid.as_deref().unwrap();
+        assert_eq!(baseline.workspaces[0].workspace_uid.as_deref(), Some(uid));
+        assert!(baseline.workspaces[1].workspace_uid.is_some());
+        let edited = store
+            .try_edit_workspaces(|file| {
+                file.workspaces[0].name = "Renamed".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(edited.workspaces.len(), 2);
+        assert_eq!(edited.workspaces[0].workspace_uid.as_deref(), Some(uid));
+        let disk = std::fs::read(path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&disk).unwrap()["workspaces"][0]["workspace_uid"],
+            uid
+        );
+    }
+
+    #[test]
+    fn workspace_uid_live_startup_keeps_unseeded_snapshot_on_write_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspaces.json");
+        let bytes = br#"{"active_workspace":0,"workspaces":[
+            {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]}
+        ]}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let store = DesktopStore::open(temp.path()).unwrap();
+        let blocked_lock = temp
+            .path()
+            .join(gitterm_core::workspace_document::LOCK_FILE);
+        std::fs::create_dir(&blocked_lock).unwrap();
+
+        let (file, warning) = startup_workspaces(&store).unwrap();
+        let warning = warning.unwrap();
+        assert!(warning.contains("Could not seed workspace UIDs"));
+        assert!(warning.contains("workspaces.json"));
+        assert!(warning.contains("regular file"));
+        assert_eq!(file.workspaces.len(), 1);
+        assert_eq!(file.workspaces[0].name, "Fixture");
+        assert!(file.workspaces[0].workspace_uid.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        std::fs::remove_dir(blocked_lock).unwrap();
+        let saved = store
+            .try_edit_workspaces(|file| {
+                file.workspaces[0].name = "Renamed".into();
+                Ok(())
+            })
+            .wait()
+            .unwrap();
+        assert_eq!(saved.workspaces.len(), 1);
+        assert_eq!(saved.workspaces[0].name, "Renamed");
+        assert!(saved.workspaces[0].workspace_uid.is_some());
+    }
+
+    #[test]
+    fn workspace_uid_live_warns_about_duplicates_only_at_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("workspaces.json"),
+            br#"{"active_workspace":0,"workspaces":[
+                {"name":"First","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[],"workspace_uid":"duplicate"},
+                {"name":"Second","abbrev":"S","dir":"/fixture/repo","color":"blue","tabs":[],"workspace_uid":"duplicate"}
+            ]}"#,
+        )
+        .unwrap();
+        let store = DesktopStore::open(temp.path()).unwrap();
+        let mut recovery = store.watch_workspace_recovery();
+        let (_, warning) = startup_workspaces(&store).unwrap();
+        assert!(warning.unwrap().contains("duplicate workspace_uid"));
+        store.edit_workspaces(|_| {}).wait().unwrap();
+        store
+            .edit_workspaces(|file| file.workspaces[0].name = "Renamed".into())
+            .wait()
+            .unwrap();
+        assert!(matches!(
+            recovery.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     #[ignore = "synthetic large-config timing; run explicitly with --ignored --nocapture"]
     fn synthetic_large_config_prepare_and_shutdown_timing() {

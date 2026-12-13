@@ -1749,6 +1749,9 @@ pub use gitterm_core::remote::config::{
 pub type WorkspaceConfig = gitterm_core::workspace_config::WorkspaceConfig<WorkspaceColor>;
 pub use gitterm_core::workspace_config::{BottomTerminalConfig, ParkedInfo, WorkspaceTabConfig};
 
+type WorkspaceDocument = gitterm_core::workspace_config::WorkspacesFile<WorkspaceColor>;
+pub type WorkspaceUidSlot = std::sync::Arc<OnceLock<String>>;
+
 impl WorkspacesFile {
     pub fn file_path() -> PathBuf {
         global_config_dir().join("workspaces.json")
@@ -1900,12 +1903,58 @@ impl WorkspacesFile {
 
     pub fn load() -> Option<Self> {
         let bytes = std::fs::read(Self::file_path()).ok()?;
-        let file: Self = serde_json::from_slice(&bytes).ok()?;
-        let baseline = serde_json::from_slice(&bytes).ok()?;
-        *file.writer.lock().ok()? = WorkspaceWriter {
-            baseline: Some(baseline),
+        let document = serde_json::from_slice(&bytes).ok()?;
+        Some(Self::from_document(document))
+    }
+
+    pub fn load_for_startup(path: &Path) -> (Option<Self>, Option<String>) {
+        let seed_warning = |error: &dyn std::fmt::Display| {
+            format!(
+                "Could not seed workspace UIDs in {}: {error}",
+                path.display()
+            )
         };
-        Some(file)
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (None, None),
+            Err(error) => return (None, Some(seed_warning(&error))),
+        };
+        let Ok(document) = serde_json::from_slice::<WorkspaceDocument>(&bytes) else {
+            // The first runtime capture supplies the replacement for a damaged document.
+            return (None, None);
+        };
+        // Old Iced builds drop config_extra on chat-workspace, remote-session,
+        // and open-folder reopens. The next seed assigns those rows a new UID.
+        let (document, warning) =
+            match gitterm_core::workspace_document::commit(path, Some(&document), &document) {
+                Ok(outcome) => {
+                    if let Some(warning) = outcome.recovery_warning {
+                        eprintln!("{warning}");
+                    }
+                    let warning = gitterm_core::workspace_document::startup_workspace_uid_warning(
+                        path,
+                        &outcome.document,
+                    );
+                    (outcome.document, warning)
+                }
+                Err(error) => (document, Some(seed_warning(&error))),
+            };
+        (Some(Self::from_document(document)), warning)
+    }
+
+    fn from_document(document: WorkspaceDocument) -> Self {
+        Self {
+            extra: document.extra.clone(),
+            workspaces: document.workspaces.clone(),
+            active_workspace: document.active_workspace,
+            remote_sessions: document.remote_sessions.clone(),
+            remote_agents: document.remote_agents.clone(),
+            collapsed_repo_groups: document.collapsed_repo_groups.clone(),
+            repos: document.repos.clone(),
+            writer: std::sync::Arc::new(std::sync::Mutex::new(WorkspaceWriter {
+                baseline: Some(document),
+            })),
+        }
     }
 
     #[cfg(test)]
@@ -1916,15 +1965,26 @@ impl WorkspacesFile {
         }
     }
 
+    #[cfg(test)]
     pub fn try_save(&self) -> Result<Option<String>, String> {
         self.save_to(&Self::file_path(), false)
     }
 
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path, shutdown: bool) -> Result<Option<String>, String> {
+        self.save_capture(path, shutdown, &[])
+    }
+
+    pub fn save_capture(
+        &self,
+        path: &Path,
+        shutdown: bool,
+        uid_slots: &[(usize, WorkspaceUidSlot)],
+    ) -> Result<Option<String>, String> {
         self.writer
             .lock()
             .map_err(|_| "workspace writer poisoned".to_string())?
-            .save(path, self, shutdown)
+            .save(path, self, shutdown, uid_slots)
     }
 }
 
@@ -1940,6 +2000,7 @@ fn save_shutdown_json(path: &Path, value: &impl serde::Serialize) -> Result<(), 
     save().map_err(|error| format!("save {}: {error}", path.display()))
 }
 
+#[cfg(test)]
 impl WorkspacesFile {
     pub fn save_for_shutdown(&self) -> Result<Option<String>, String> {
         self.save_to(&Self::file_path(), true)
@@ -1950,7 +2011,7 @@ impl WorkspacesFile {
 /// read fresh under the document lock on every save.
 #[derive(Debug, Default)]
 pub struct WorkspaceWriter {
-    baseline: Option<gitterm_core::workspace_config::WorkspacesFile<WorkspaceColor>>,
+    baseline: Option<WorkspaceDocument>,
 }
 impl WorkspaceWriter {
     fn save(
@@ -1958,14 +2019,19 @@ impl WorkspaceWriter {
         path: &Path,
         file: &WorkspacesFile,
         shutdown: bool,
+        uid_slots: &[(usize, WorkspaceUidSlot)],
     ) -> Result<Option<String>, String> {
-        use gitterm_core::{
-            workspace_config::WorkspacesFile as Document,
-            workspace_document::{commit, commit_for_shutdown, repo_identity},
-        };
-        let mut capture: Document<WorkspaceColor> = serde_json::to_value(file)
+        use gitterm_core::workspace_document::{commit, commit_for_shutdown, repo_identity};
+        let mut capture: WorkspaceDocument = serde_json::to_value(file)
             .and_then(serde_json::from_value)
             .map_err(|e| format!("encode workspace capture: {e}"))?;
+        // A queued shutdown capture can precede the earlier save's acknowledgement.
+        for (index, uid) in uid_slots {
+            let row = &mut capture.workspaces[*index];
+            if row.workspace_uid.is_none() {
+                row.workspace_uid = uid.get().cloned();
+            }
+        }
         // Native repo capture rebuilds known settings. Preserve metadata from
         // the previously acknowledged records it owns.
         if let Some(baseline) = &self.baseline {
@@ -1999,6 +2065,13 @@ impl WorkspaceWriter {
         }
         .map_err(|e| e.to_string())?;
         let mut baseline = outcome.document;
+        for (index, slot) in uid_slots {
+            if slot.get().is_none() {
+                if let Some(uid) = &baseline.workspaces[*index].workspace_uid {
+                    let _ = slot.set(uid.clone());
+                }
+            }
+        }
         // The merge appends unseen rows after the capture. Including those in
         // the next baseline would treat their absence as an intentional delete.
         baseline.workspaces.truncate(capture.workspaces.len());
@@ -2122,6 +2195,7 @@ mod repo_action_compatibility {
         })).unwrap();
         iced.normalize_repos();
         iced.save_for_shutdown().unwrap();
+        let mut iced = WorkspacesFile::load_normalized().unwrap();
         let store = DesktopStore::open(&root).unwrap();
         let apply = |iced: &WorkspacesFile, action: RepoEdit| {
             let core: gitterm_core::workspace_config::WorkspacesFile =
@@ -2208,6 +2282,95 @@ mod repo_action_compatibility {
 #[cfg(test)]
 mod stage_a_tests {
     use super::*;
+
+    #[test]
+    fn workspace_uid_iced_startup_reloads_the_committed_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        std::fs::write(
+            &path,
+            br#"{"active_workspace":0,"workspaces":[
+                {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]},
+                {"name":"Closed","abbrev":"C","dir":"/fixture/repo","color":"blue","tabs":[],"active":false}
+            ]}"#,
+        )
+        .unwrap();
+        let (loaded, warning) = WorkspacesFile::load_for_startup(&path);
+        assert_eq!(warning, None);
+        let mut loaded = loaded.unwrap();
+        let uid = loaded.workspaces[0].workspace_uid.clone().unwrap();
+        let closed_uid = loaded.workspaces[1].workspace_uid.clone().unwrap();
+        assert_ne!(uid, closed_uid);
+        loaded.workspaces[0].name = "Renamed".into();
+        loaded.save_to(&path, false).unwrap();
+        let disk: WorkspaceDocument =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.workspaces.len(), 2);
+        assert_eq!(disk.workspaces[0].name, "Renamed");
+        assert_eq!(
+            disk.workspaces[0].workspace_uid.as_deref(),
+            Some(uid.as_str())
+        );
+        assert_eq!(
+            disk.workspaces[1].workspace_uid.as_deref(),
+            Some(closed_uid.as_str())
+        );
+    }
+
+    #[test]
+    fn workspace_uid_iced_startup_keeps_unseeded_baseline_on_write_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let bytes = br#"{"active_workspace":0,"workspaces":[
+            {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]}
+        ]}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let blocked_lock = root
+            .path()
+            .join(gitterm_core::workspace_document::LOCK_FILE);
+        std::fs::create_dir(&blocked_lock).unwrap();
+
+        let (file, warning) = WorkspacesFile::load_for_startup(&path);
+        let warning = warning.unwrap();
+        assert!(warning.contains("Could not seed workspace UIDs"));
+        assert!(warning.contains("workspaces.json"));
+        assert!(warning.contains("regular file"));
+        let mut file = file.unwrap();
+        assert!(file.workspaces[0].workspace_uid.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        std::fs::remove_dir(blocked_lock).unwrap();
+        file.workspaces[0].name = "Renamed".into();
+        assert_eq!(file.save_to(&path, false).unwrap(), None);
+        let disk: WorkspaceDocument =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.workspaces.len(), 1);
+        assert_eq!(disk.workspaces[0].name, "Renamed");
+        assert!(disk.workspaces[0].workspace_uid.is_some());
+    }
+
+    #[test]
+    fn workspace_uid_iced_queued_capture_adopts_the_first_save_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspaces.json");
+        let first: WorkspacesFile = serde_json::from_str(
+            r#"{"active_workspace":0,"workspaces":[
+                {"name":"Fixture","abbrev":"F","dir":"/fixture/repo","color":"blue","tabs":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut queued = first.clone();
+        queued.workspaces[0].name = "Renamed".into();
+        let slots = [(0, WorkspaceUidSlot::default())];
+        first.save_capture(&path, false, &slots).unwrap();
+        let uid = slots[0].1.get().unwrap();
+        queued.save_capture(&path, true, &slots).unwrap();
+        let disk: WorkspaceDocument =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.workspaces.len(), 1);
+        assert_eq!(disk.workspaces[0].name, "Renamed");
+        assert_eq!(disk.workspaces[0].workspace_uid.as_ref(), Some(uid));
+    }
 
     #[test]
     fn stage_a_iced_retains_unobserved_rows_and_extras() {

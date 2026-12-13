@@ -71,8 +71,8 @@ fn repo(home: &Path, name: &str) -> PathBuf {
 }
 fn document(home: &Path) -> WorkspacesFile {
     let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
-        {"name":"Work","abbrev":"W","color":"blue","dir":home,"tabs":[],"env":{"KEEP":"yes"}},
-        {"name":"Closed","abbrev":"C","color":"red","dir":home.join("closed"),"active":false,"tabs":[],"parked":{"note":"hold","parked_at":"2026-11-27T00:00:00Z"}}
+        {"name":"Work","workspace_uid":"fixture-work","abbrev":"W","color":"blue","dir":home,"tabs":[],"env":{"KEEP":"yes"}},
+        {"name":"Closed","workspace_uid":"fixture-closed","abbrev":"C","color":"red","dir":home.join("closed"),"active":false,"tabs":[],"parked":{"note":"hold","parked_at":"2026-11-27T00:00:00Z"}}
     ],"collapsed_repo_groups":["agent:fixture"]})).unwrap();
     file.normalize_repos();
     file
