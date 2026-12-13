@@ -130,25 +130,20 @@ impl GitTermAgentService {
 
     #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        Ok(
-            gitterm_core::remote::phone::agent_host::local_workspaces(
-                self.workspace_config_root()?,
-            )
-            .map_err(Status::internal)?
-            .into_iter()
+        use gitterm_core::remote::phone::agent_host::{local_workspaces, workspace_exposure};
+        let workspaces =
+            local_workspaces(self.workspace_config_root()?).map_err(Status::internal)?;
+        let exposure = workspace_exposure(&workspaces);
+        Ok(workspaces
+            .iter()
             .map(|workspace| super::protocol::v6::AgentWorkspace {
-                agent_enabled: workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                name: workspace.name,
-                dir: workspace.dir,
-                repos: workspace.repos,
-                color: workspace.color,
+                agent_enabled: exposure[workspace.name.as_str()],
+                name: workspace.name.clone(),
+                dir: workspace.dir.clone(),
+                repos: workspace.repos.clone(),
+                color: workspace.color.clone(),
             })
-            .collect(),
-        )
+            .collect())
     }
 
     #[allow(clippy::result_large_err)]
@@ -213,14 +208,29 @@ impl GitTermAgentService {
             ));
         }
         let workspace = &matches[0];
-        if !workspace.agent_enabled {
-            return Err(Status::permission_denied("workspace is not agent-enabled"));
-        }
         start.cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    fn admitted_workspace(
+        &self,
+        matches_selector: impl Fn(&gitterm_core::workspace_config::WorkspaceConfig<String>) -> bool,
+    ) -> Result<gitterm_core::workspace_config::WorkspaceConfig<String>, Status> {
+        let workspaces = gitterm_core::remote::phone::agent_host::local_workspaces(
+            self.workspace_config_root()?,
+        )
+        .map_err(Status::internal)?;
+        let mut matches = workspaces.into_iter().filter(matches_selector);
+        matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(|| {
+                Status::permission_denied("workspace is missing or ambiguous on this host")
+            })
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
     fn authorize_durable_checkout(
         &self,
         start: &RemoteClaudeChatStart,
@@ -231,21 +241,55 @@ impl GitTermAgentService {
         ),
         Status,
     > {
-        let workspaces = gitterm_core::remote::phone::agent_host::local_workspaces(
-            self.workspace_config_root()?,
-        )
-        .map_err(Status::internal)?;
-        let mut matches = workspaces.into_iter().filter(|workspace| {
+        let workspace = self.admitted_workspace(|workspace| {
             workspace.workspace_uid.is_some() && workspace.workspace_uid == start.workspace_uid
-        });
-        let workspace = matches
-            .next()
-            .filter(|_| matches.next().is_none())
-            .ok_or_else(|| {
-                Status::permission_denied("workspace UID is missing or ambiguous on this host")
-            })?;
+        })?;
         let cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
         Ok((workspace, cwd))
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    fn admitted_git_checkout(
+        &self,
+        workspace_id: &str,
+        root: &str,
+    ) -> Result<(PathBuf, Option<PathBuf>), Status> {
+        // Canonicalize the request before discovering a repository. Discovering
+        // Git from a granted subdirectory can otherwise cross the grant.
+        let root = canonical_dir(root, "root")?;
+        let workspace = self.admitted_workspace(|workspace| {
+            workspace.workspace_uid.as_deref() == Some(workspace_id)
+                || workspace.name == workspace_id
+        })?;
+        let boundary = std::iter::once(&workspace.dir)
+            .chain(&workspace.repos)
+            .filter_map(|grant| std::fs::canonicalize(grant).ok())
+            .filter(|grant| grant.is_dir() && root.starts_with(grant))
+            .min_by_key(|grant| grant.components().count())
+            .ok_or_else(|| {
+                Status::permission_denied("root is outside this workspace's checkout grants")
+            })?;
+        let repo = match git2::Repository::open_ext(
+            &root,
+            git2::RepositoryOpenFlags::empty(),
+            boundary.parent(),
+        ) {
+            Ok(repo) => repo,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok((root, None)),
+            Err(error) => {
+                return Err(Status::failed_precondition(format!(
+                    "resolve registered Git checkout: {error}"
+                )))
+            }
+        };
+        let Some(workdir) = repo.workdir() else {
+            return Ok((root, None));
+        };
+        let workdir = workdir
+            .to_str()
+            .ok_or_else(|| Status::invalid_argument("Git worktree must be UTF-8"))?;
+        let workdir = workspace_cwd(workdir, &workspace.dir, &workspace.repos)?;
+        Ok((root, Some(workdir.into())))
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -723,6 +767,7 @@ impl GitTermAgent for GitTermAgentService {
         )))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
     async fn git_status(
         &self,
         request: Request<GitStatusRequest>,
@@ -731,13 +776,28 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
-        let root = canonical_dir(&request.root, "root")?;
-
-        let response = tokio::task::spawn_blocking(move || {
-            let status = super::git::collect_repo_status(&root);
-            GitStatusResponse {
+        let service = self.clone();
+        let response = tokio::task::spawn_blocking(move || -> Result<GitStatusResponse, Status> {
+            let (requested, repo) =
+                service.admitted_git_checkout(&request.workspace_id, &request.root)?;
+            let Some(repo) = repo else {
+                return Ok(GitStatusResponse {
+                    workspace_id: request.workspace_id,
+                    root: requested.to_string_lossy().into_owned(),
+                    branch_name: "main".into(),
+                    repo_name: requested
+                        .file_name()
+                        .map_or_else(|| "repo".into(), |name| name.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            };
+            let status = gitterm_core::git_status::collect_repo_status_with(
+                &repo,
+                gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
+            );
+            Ok(GitStatusResponse {
                 workspace_id: request.workspace_id,
-                root: status.root.to_string_lossy().to_string(),
+                root: status.root.to_string_lossy().into_owned(),
                 is_git_repo: status.is_git_repo,
                 repo_name: status.repo_name,
                 branch_name: status.branch_name,
@@ -748,14 +808,14 @@ impl GitTermAgent for GitTermAgentService {
                     .into_iter()
                     .map(proto_file_status)
                     .collect(),
-            }
+            })
         })
         .await
-        .map_err(|err| Status::internal(format!("git status task failed: {err}")))?;
-
+        .map_err(|error| Status::internal(format!("git status task failed: {error}")))??;
         Ok(Response::new(response))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
     async fn git_diff(
         &self,
         request: Request<GitDiffRequest>,
@@ -777,20 +837,37 @@ impl GitTermAgent for GitTermAgentService {
                 "file_path must be repo-relative without parent components",
             ));
         }
-        let root = canonical_dir(&request.root, "root")?;
-
+        let service = self.clone();
         let response = tokio::task::spawn_blocking(move || {
-            let lines =
-                super::git::collect_file_diff(&root, &request.file_path, request.staged, 3000);
-            GitDiffResponse {
+            let (_, repo) = service.admitted_git_checkout(&request.workspace_id, &request.root)?;
+            let lines = if let Some(repo) = repo {
+                match std::fs::canonicalize(repo.join(&request.file_path)) {
+                    Ok(path) if !path.starts_with(&repo) => {
+                        return Err(Status::permission_denied(
+                            "diff file is outside the registered Git checkout",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Status::failed_precondition(format!(
+                            "resolve diff file: {error}"
+                        )))
+                    }
+                }
+                super::git::collect_file_diff(&repo, &request.file_path, request.staged, 3000)
+            } else {
+                Vec::new()
+            };
+            Ok(GitDiffResponse {
                 workspace_id: request.workspace_id,
                 file_path: request.file_path,
                 staged: request.staged,
                 lines: lines.into_iter().map(proto_diff_line).collect(),
-            }
+            })
         })
         .await
-        .map_err(|err| Status::internal(format!("git diff task failed: {err}")))?;
+        .map_err(|err| Status::internal(format!("git diff task failed: {err}")))??;
 
         Ok(Response::new(response))
     }
@@ -2034,13 +2111,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_workspaces_reads_all_local_host_workspaces_with_opt_in_flag() {
+    async fn list_workspaces_exposes_local_rows_regardless_of_legacy_flag() {
         let root = tempfile::tempdir().unwrap();
         workspace_fixture(
             root.path(),
             &[
                 serde_json::json!({}),
                 serde_json::json!({"name":"disabled", "run_chats_in_agent":false}),
+                serde_json::json!({"name":"malformed", "run_chats_in_agent":"old"}),
+                serde_json::json!({"name":"missing", "run_chats_in_agent":null}),
                 serde_json::json!({"name":"remote", "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"/remote", "root":"/remote"}}),
                 serde_json::json!({"name":"local", "location":{"kind":"local", "root":root.path()}}),
             ],
@@ -2079,10 +2158,9 @@ mod tests {
                 .iter()
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>(),
-            ["fixture", "disabled", "local"]
+            ["fixture", "disabled", "malformed", "missing", "local"]
         );
-        assert!(workspaces[0].agent_enabled);
-        assert!(!workspaces[1].agent_enabled);
+        assert!(workspaces.iter().all(|workspace| workspace.agent_enabled));
         assert_eq!(workspaces[0].color, "Blue");
         assert_eq!(workspaces[0].repos, [root.path().to_string_lossy()]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -2384,7 +2462,15 @@ mod tests {
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(root.path().join("new.txt"), "n").unwrap();
 
-        let service = GitTermAgentService::new("test-agent".to_string());
+        let fixture = tempfile::tempdir().unwrap();
+        workspace_fixture(
+            fixture.path(),
+            &[serde_json::json!({
+                "name": "workspace", "dir": root.path(),
+            })],
+        );
+        let service = GitTermAgentService::new("test-agent".to_string())
+            .with_workspace_config_root(fixture.path().into());
         let response = service
             .git_status(Request::new(GitStatusRequest {
                 workspace_id: "workspace".to_string(),
@@ -2398,6 +2484,53 @@ mod tests {
         assert_eq!(response.branch_name, "main");
         assert_eq!(response.untracked.len(), 1);
         assert_eq!(response.untracked[0].path, "new.txt");
+    }
+
+    #[tokio::test]
+    async fn git_status_refuses_unrelated_roots_and_discovery_past_the_grant() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let output = super::super::git::git_command()
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let granted = repo.path().join("nested");
+        std::fs::create_dir(&granted).unwrap();
+        workspace_fixture(
+            fixture.path(),
+            &[
+                serde_json::json!({"name": "Scoped", "dir": granted, "repos": []}),
+                serde_json::json!({"name": "Other", "dir": repo.path(), "repos": []}),
+            ],
+        );
+        let service = GitTermAgentService::new("test-agent".into())
+            .with_workspace_config_root(fixture.path().into());
+        let request = |path: &Path| {
+            Request::new(GitStatusRequest {
+                workspace_id: "Scoped".into(),
+                root: path.to_string_lossy().into_owned(),
+            })
+        };
+        let outside = service.git_status(request(repo.path())).await.unwrap_err();
+        assert_eq!(outside.code(), tonic::Code::PermissionDenied);
+        let nested = service
+            .git_status(request(&granted))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !nested.is_git_repo,
+            "the granted folder cannot inspect its parent repository"
+        );
+        #[cfg(unix)]
+        {
+            let escape = granted.join("another-checkout");
+            std::os::unix::fs::symlink(repo.path(), &escape).unwrap();
+            let error = service.git_status(request(&escape)).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        }
     }
 
     #[tokio::test]
@@ -2845,7 +2978,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             event_of(&next_message(&mut retry).await),
-            HarnessEvent::Error(error) if error.contains("no active runtime")
+            HarnessEvent::Error(error) if error.contains("provider namespace is fenced")
         ));
         assert!(spawned.lock().unwrap().is_empty());
 

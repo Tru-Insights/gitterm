@@ -42,21 +42,25 @@ pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, Str
         .collect())
 }
 
+/// Legacy name-addressed workspace links require an unambiguous local row.
+pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&str, bool> {
+    let mut exposure = HashMap::new();
+    for workspace in workspaces {
+        exposure
+            .entry(workspace.name.as_str())
+            .and_modify(|unique| *unique = false)
+            .or_insert(true);
+    }
+    exposure
+}
+
 fn agent_workspaces(
     workspaces: &[WorkspaceConfig<String>],
 ) -> impl Iterator<Item = &WorkspaceConfig<String>> {
-    workspaces.iter().filter(|workspace| {
-        workspace
-            .extra
-            .get("run_chats_in_agent")
-            .and_then(Value::as_bool)
-            == Some(true)
-            && workspaces
-                .iter()
-                .filter(|w| w.name == workspace.name)
-                .nth(1)
-                .is_none()
-    })
+    let exposure = workspace_exposure(workspaces);
+    workspaces
+        .iter()
+        .filter(move |workspace| exposure[workspace.name.as_str()])
 }
 
 fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
@@ -194,9 +198,11 @@ impl AgentPhoneHost {
         let workspaces = local_workspaces(&self.workspace_root)?;
         let mut by_session = HashMap::new();
         let mut ordered = Vec::new();
+        let mut admitted = HashMap::new();
         for workspace in agent_workspaces(&workspaces) {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
+            admitted.insert(workspace.name.as_str(), row.clone());
             for tab in &workspace.tabs {
                 let Some(id) = &tab.chat_session_id else {
                     continue;
@@ -215,13 +221,13 @@ impl AgentPhoneHost {
             .list()
             .into_iter()
             .filter(|chat| {
-                let Some(workspace) = ordered.iter().find(|w| w["id"] == chat.workspace) else {
+                let Some(row) = admitted.get(chat.workspace.as_str()) else {
                     return false;
                 };
-                by_chat.insert(chat.chat_id.clone(), workspace.clone());
+                by_chat.insert(chat.chat_id.clone(), row.clone());
                 if let Some(id) = &chat.claude_session_id {
                     // Runtime ownership wins over an older saved tab identity.
-                    by_session.insert(id.clone(), workspace.clone());
+                    by_session.insert(id.clone(), row.clone());
                 }
                 true
             })
@@ -529,14 +535,20 @@ mod tests {
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],
-            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}])
+            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
         );
-        assert_eq!(listing["running"].as_array().unwrap().len(), 1);
-        assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
+        let running = listing["running"].as_array().unwrap();
+        assert_eq!(running.len(), 2);
+        for (chat, workspace) in [("running", "Second"), ("hidden", "Disabled")] {
+            assert!(running
+                .iter()
+                .any(|row| { row["chat_id"] == chat && row["workspace"]["id"] == workspace }));
+        }
         let recent = listing["recent"].as_array().unwrap();
         assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
         assert!(recent.iter().all(|r| r["session_id"] != "outside-root"));
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 3);
+        assert!(host.history("disabled").unwrap().is_some());
         assert!(recent
             .iter()
             .any(|r| r["session_id"] == "saved" && r["workspace"]["id"] == "First"));
@@ -586,7 +598,6 @@ mod tests {
             "missing-uid",
             "outside-root",
             "terminal",
-            "disabled",
             "foreign",
             "unowned",
             "app-hosted",

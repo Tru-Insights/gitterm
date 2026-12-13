@@ -501,6 +501,7 @@ pub struct Chat {
     // An anonymous chat may adopt its saved identity without replacing the runtime.
     metadata: OnceLock<ChatMetadata>,
     durable: AtomicBool,
+    resume_requires_fence: bool,
     command_gate: Mutex<()>,
     created: SystemTime,
     process: Box<dyn ChatProcess>,
@@ -529,6 +530,7 @@ impl Chat {
             cwd: cwd.into(),
             metadata: OnceLock::new(),
             durable: AtomicBool::new(false),
+            resume_requires_fence: false,
             command_gate: Mutex::new(()),
             created: now,
             process: Box::new(HostProcess),
@@ -634,6 +636,20 @@ impl Chat {
             .command_gate
             .lock()
             .expect("chat command gate poisoned");
+        if self.durable.load(Ordering::Acquire)
+            && !matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab)
+        {
+            if self.resume_requires_fence {
+                return Err(
+                    "Saved Claude session is read only until its provider namespace is fenced"
+                        .into(),
+                );
+            }
+            let state = self.lock();
+            if state.exited || state.stopping {
+                return Err("chat is stopped".into());
+            }
+        }
         if phone_request.is_some() {
             let state = self.lock();
             if state.exited || state.stopping {
@@ -720,6 +736,12 @@ impl Chat {
             .lock()
             .expect("chat command gate poisoned");
         let (tx, rx) = oneshot::channel();
+        if self.resume_requires_fence {
+            let _ = tx.send(DeliveryOutcome::Rejected(
+                "Saved Claude session is read only until its provider namespace is fenced".into(),
+            ));
+            return (false, rx);
+        }
         let mut state = self.lock();
         if state.exited || state.stopping {
             let _ = tx.send(DeliveryOutcome::Rejected("chat is stopped".into()));
@@ -886,7 +908,7 @@ impl Chat {
         start: bool,
     ) -> Option<ChatAttachment> {
         let mut state = self.lock();
-        if state.exited {
+        if state.exited || (state.stopping && self.durable.load(Ordering::Acquire)) {
             return None;
         }
         if let Some((metadata, resume)) = adoption {
@@ -928,7 +950,7 @@ impl Chat {
             gap,
         };
         drop(state);
-        if start {
+        if start && !self.resume_requires_fence {
             self.process.start();
         }
         Some(ChatAttachment {
@@ -1239,6 +1261,7 @@ impl ClaudeChatRegistry {
         // A resumed session keeps its id, so it is known from the start
         // and a second start for it attaches even before Claude answers.
         let claude_session_id = config.resume.clone();
+        let resume_requires_fence = durable && claude_session_id.is_some();
         let (process, events) = if let Some(allowed) = lazy {
             let (tx, rx) = mpsc::unbounded_channel();
             (
@@ -1264,6 +1287,7 @@ impl ClaudeChatRegistry {
             cwd,
             metadata: metadata.map_or_else(OnceLock::new, OnceLock::from),
             durable: AtomicBool::new(durable),
+            resume_requires_fence,
             command_gate: Mutex::new(()),
             created: now,
             process,
