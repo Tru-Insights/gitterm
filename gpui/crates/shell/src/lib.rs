@@ -1558,21 +1558,15 @@ impl Shell {
                 .owner
                 .read(cx)
                 .iced_workspace(workspace)
-                .is_some_and(|saved| saved.is_legacy_remote())
+                .is_some_and(|saved| {
+                    saved.is_legacy_remote() || remote_workspaces::name(saved).is_some()
+                })
         {
             self.open_remote_session_terminal(
                 gitterm_core::remote::launch::SessionKind::Claude,
                 window,
                 cx,
             );
-            return;
-        }
-        if let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
-            && crate::remote_workspaces::name(saved).is_some()
-            && (!saved.extra.get("agent_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
-                || !crate::workspace_config::workspace_remote_id(saved).is_some_and(|id| matches!(self.remote.connections.get(&id), Some(remote_shell::Connection::Connected {capabilities}) if capabilities.iter().any(|c| c == "remote_tools_start"))))
-        {
-            self.owner.update(cx, |o,cx| {o.error=Some("New chats require an agent-enabled host workspace and remote tools support".into());cx.notify();});
             return;
         }
         let remote = match self.remote_chat_binding(workspace, cx) {
@@ -3623,7 +3617,6 @@ impl Shell {
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx));
         let saved = state.and_then(|w| self.owner.read(cx).iced_workspace(w.workspace.id));
         session_strip::Input {
-            new_session_notice: saved.filter(|w| remote_workspaces::name(w).is_some() && w.extra.get("agent_enabled").and_then(|v| v.as_bool()) != Some(true)).map(|_| "New chats disabled on host".into()),
             workspace: state.map(|w| w.workspace.id),
             workspace_name: state.map(|w| w.workspace.name.clone()).unwrap_or_default(),
             workspace_color: saved

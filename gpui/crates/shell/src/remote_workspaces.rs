@@ -54,7 +54,7 @@ fn poll_workers(
         enabled
             .entry(host.name.as_str())
             .and_modify(|value| *value = false)
-            .or_insert(host.agent_enabled);
+            .or_insert(true);
     }
     let mut results = vec![];
     let mut requested = vec![];
@@ -212,7 +212,7 @@ fn mirror_publication_rows<'a>(
             &row.location,
             &row.tabs,
             row.active_tab,
-            row.extra.get("agent_enabled"),
+            row.extra.get(crate::local_agent::HOST_WORKSPACE_UID),
             row.extra.get(SUPPRESSED),
         ))
         .map_err(|error| error.to_string())?;
@@ -482,6 +482,15 @@ fn reconcile(
         }
     }
 }
+fn remember_host_id(workspace: &mut WorkspaceConfig, host: &AgentWorkspace) {
+    if let Some(uid) = &host.workspace_uid {
+        workspace.extra.insert(
+            crate::local_agent::HOST_WORKSPACE_UID.into(),
+            uid.clone().into(),
+        );
+    }
+}
+
 fn open_mirror(
     file: &mut WorkspacesFile,
     remote: &RemoteAgentConfig,
@@ -511,8 +520,7 @@ fn open_mirror(
     };
     let w = &mut file.workspaces[index];
     w.extra.insert(MIRROR.into(), host.name.clone().into());
-    w.extra
-        .insert("agent_enabled".into(), host.agent_enabled.into());
+    remember_host_id(w, host);
     w.location = Some(WorkspaceLocationConfig::RemoteAgent {
         remote_id: remote.id.clone(),
         workspace_id: host.name.clone(),
@@ -644,11 +652,7 @@ impl Shell {
                         if !already_here {
                             rows.push(RemoteRow {
                                 name: host.name.clone(),
-                                status: if host.agent_enabled {
-                                    format!("on {}", remote.name)
-                                } else {
-                                    format!("on {}, chats off", remote.name)
-                                },
+                                status: format!("on {}", remote.name),
                                 action: RemoteRowAction::OpenHost(host.name.clone()),
                             });
                         }
@@ -795,10 +799,7 @@ impl Shell {
                                         .unwrap_or_default();
                                     if let Some(n) = name(w) {
                                         let host = unique(&copy, n)?;
-                                        w.extra.insert(
-                                            "agent_enabled".into(),
-                                            host.agent_enabled.into(),
-                                        );
+                                        remember_host_id(w, host);
                                         let matching: Vec<_> = chats
                                             .iter()
                                             .filter(|c| c.workspace == host.name)
@@ -1160,15 +1161,7 @@ impl Shell {
                     let name = host.name.clone();
                     view = view.child(
                         Button::new(format!("open-host-{}", host.name))
-                            .label(format!(
-                                "{}{}",
-                                host.name,
-                                if host.agent_enabled {
-                                    " · agent enabled"
-                                } else {
-                                    " · new agent chats disabled"
-                                }
-                            ))
+                            .label(host.name.clone())
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 s.open_host_workspace(&remote_id, &name, window, cx);
                             })),
@@ -1722,7 +1715,7 @@ mod tests {
     }
     fn host() -> AgentWorkspace {
         AgentWorkspace {
-            workspace_uid: None,
+            workspace_uid: Some("39000000-0000-4000-8000-000000000001".into()),
             name: "Garden".into(),
             dir: "/host/work".into(),
             repos: vec!["/host/repo".into()],
@@ -2559,7 +2552,7 @@ mod tests {
         state.apply_workers(&remote, results);
         assert_eq!(
             *fake.summary_requests.lock().unwrap(),
-            [vec!["Garden".to_string()]]
+            [vec!["Disabled".to_string(), "Garden".to_string()]]
         );
         assert!(!state.chat_is_working(&remote, "Garden", "idle-chat"));
         for name in ["Missing", "Disabled", "Duplicate"] {
@@ -3497,7 +3490,7 @@ mod tests {
                 RemoteRowAction::Existing(ExistingWorkAction::Resume(_))
             ));
             assert!(matches!(group.rows[2].action, RemoteRowAction::OpenHost(_)));
-            assert!(group.rows[2].status.contains("chats off"));
+            assert_eq!(group.rows[2].status, "on Mac Mini");
         });
         sheet.update_in(cx, |sheet, window, cx| {
             sheet.search_for_test("local", window, cx)
@@ -3577,7 +3570,7 @@ mod tests {
                 .iced_workspace(s.active_workspace(cx).unwrap())
                 .unwrap();
             assert_eq!(saved.name, "Local study · Mac Mini");
-            assert_eq!(saved.extra["agent_enabled"], false);
+            assert!(!saved.extra.contains_key("agent_enabled"));
             assert_eq!(
                 saved.location.as_ref().and_then(|_| name(saved)),
                 Some("Local study")
@@ -3806,6 +3799,11 @@ mod tests {
         // Closing before the first saved observation also leaves no suppression.
         let unsaved = shell.update_in(cx, |s, w, cx| {
             s.new_claude_chat(None, w, cx);
+            assert!(
+                s.owner.read(cx).error.is_none(),
+                "{:?}",
+                s.owner.read(cx).error
+            );
             let sid = s.workspace(mirror).active_session.unwrap();
             s.workspace(mirror).panes[&crate::session_pane_id(sid)]
                 .read(cx)
@@ -3813,6 +3811,7 @@ mod tests {
                 .clone()
                 .unwrap()
         });
+        assert_ne!(unsaved.session_uid, chat().session_uid);
         shell.update_in(cx, |s, w, cx| s.close_target(&unsaved, w, cx));
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)

@@ -85,7 +85,10 @@ impl PendingStop {
 }
 impl ChatPane {
     pub(super) fn stop_restoring_remote(&self) -> Result<()> {
-        if (!self.history_loading && self.deferred_history.is_none())
+        let close_registered_chat = self.host_delivery_closing
+            && self.durable_host_workspace_uid().is_some()
+            && self.agent_chat_id().is_some();
+        if (!close_registered_chat && !self.history_loading && self.deferred_history.is_none())
             || self.controller.runtime.is_some()
         {
             return Ok(());
@@ -397,14 +400,6 @@ impl ChatPane {
             local.workspace = host_workspace.clone();
             // Only the normal preapproval names cross machines, never local MCP credentials.
             if attach.is_none() && self.agent_chat_id().is_none() {
-                anyhow::ensure!(
-                    workspace.as_ref().is_some_and(|w| w
-                        .extra
-                        .get("agent_enabled")
-                        .and_then(|v| v.as_bool())
-                        == Some(true)),
-                    "New chats are disabled on the host workspace"
-                );
                 local.allowed_tools =
                     live_mcp_servers(&launch.services, &launch.caller, host, false, cx)?
                         .iter()

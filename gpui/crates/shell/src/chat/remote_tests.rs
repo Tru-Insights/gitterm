@@ -809,7 +809,11 @@ fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
                 );
                 file.workspaces[0]
                     .extra
-                    .insert("agent_enabled".into(), serde_json::json!(true));
+                    .insert("agent_enabled".into(), serde_json::json!(false));
+                file.workspaces[0].extra.insert(
+                    crate::local_agent::HOST_WORKSPACE_UID.into(),
+                    "39000000-0000-4000-8000-000000000001".into(),
+                );
             })
             .wait()
             .unwrap();
@@ -888,6 +892,22 @@ fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
                     .is_empty()
             );
         });
+        wait(cx, |cx| {
+            pane.read_with(cx, |pane, _| pane.durable_open_saved)
+        });
+        send(&pane, cx);
+        let mut stream = call(&f, cx);
+        let ClaudeChatOpen::Start { start_json } = &stream.open else {
+            panic!("Expected a registered mirror open");
+        };
+        let start: remote_chat::RemoteClaudeChatStart = serde_json::from_str(start_json).unwrap();
+        assert_eq!(
+            start.workspace_uid.as_deref(),
+            Some("39000000-0000-4000-8000-000000000001")
+        );
+        opened(&stream, 0, false);
+        receive_command(&mut stream, cx);
+        detach(&pane, stream, &f, cx);
         return;
     }
     send(&pane, cx);
@@ -1264,6 +1284,62 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
     cx.update(|window, _| window.remove_window());
     let mut stream = call(&f, cx);
     assert!(matches!(stream.open, ClaudeChatOpen::Chat { .. }));
+    opened(&stream, 0, false);
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
+    );
+    drop(stream);
+    f.shutdown.drain().unwrap();
+}
+
+#[gpui::test]
+fn registered_remote_draft_closes_without_loading_history(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let mut tab = resume::tab(
+        PathBuf::from(&f.workspace.dir).as_path(),
+        "caller".into(),
+        None,
+    );
+    tab.extra.insert(
+        crate::local_agent::HOST_WORKSPACE_UID.into(),
+        "39000000-0000-4000-8000-000000000001".into(),
+    );
+    tab.extra.insert(
+        crate::local_agent::CHAT_ID.into(),
+        "placeholder-chat".into(),
+    );
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        ChatPane::resume(
+            f.shutdown.clone(),
+            f.preview.clone(),
+            f.workspace.clone(),
+            tab,
+            Some(remote::Binding {
+                agent_local: false,
+                tools_workspace: None,
+                agent: f.agent.clone(),
+                client: Arc::new(Client(f.fake.clone())),
+                running_chats: Default::default(),
+            }),
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    pane.update(cx, |pane, cx| {
+        assert!(pane.deferred_history.is_none());
+        assert!(pane.controller.runtime.is_none());
+        pane.close(cx);
+    });
+    let mut stream = call(&f, cx);
+    assert_eq!(
+        stream.open,
+        ClaudeChatOpen::Chat {
+            chat_id: "placeholder-chat".into(),
+            after_seq: None,
+        }
+    );
     opened(&stream, 0, false);
     assert_eq!(
         receive_command(&mut stream, cx),

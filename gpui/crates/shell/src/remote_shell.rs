@@ -1487,7 +1487,7 @@ impl Shell {
             return;
         }
         if matches!(kind, launch::SessionKind::Claude) {
-            if let Err(error) = self.open_legacy_remote_claude(window, cx) {
+            if let Err(error) = self.open_host_claude(window, cx) {
                 self.owner.update(cx, |owner, cx| {
                     owner.error = Some(format!("Open remote Claude chat: {error:#}"));
                     cx.notify();
@@ -1586,7 +1586,7 @@ impl Shell {
         Ok(true)
     }
 
-    fn open_legacy_remote_claude(
+    fn open_host_claude(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1606,26 +1606,45 @@ impl Shell {
         else {
             anyhow::bail!("This remote workspace has no configured agent for Claude chats");
         };
+        let uid = self.host_workspace_uid(saved, &remote_id, &workspace_id, &root)?;
+        let mut tab =
+            crate::chat::resume::tab(Path::new(&root), uuid::Uuid::new_v4().to_string(), None);
+        tab.agent_config = Some(gitterm_core::chats::new_claude_chat_config(
+            &self.chat_defaults,
+        ));
+        tab.extra
+            .insert(crate::local_agent::HOST_WORKSPACE_UID.into(), uid.into());
+        self.mount_live_chat(workspace, tab, None, true, window, cx)
+    }
+
+    fn host_workspace_uid<'a>(
+        &'a self,
+        saved: &'a gitterm_core::workspace_config::WorkspaceConfig,
+        remote_id: &str,
+        workspace_id: &str,
+        root: &str,
+    ) -> anyhow::Result<&'a str> {
+        use anyhow::Context as _;
+        if let Some(uid) = saved
+            .extra
+            .get(crate::local_agent::HOST_WORKSPACE_UID)
+            .and_then(serde_json::Value::as_str)
+        {
+            return Ok(uid);
+        }
         let catalog = self
             .remote
             .mirrors
             .catalogs
-            .get(&remote_id)
+            .get(remote_id)
             .and_then(|result| result.as_ref().ok())
             .context("Connect to the remote agent to load its workspaces")?;
-        let host = chat_host_workspace(catalog, &workspace_id, &root)
+        let selected = crate::remote_workspaces::name(saved).unwrap_or(workspace_id);
+        let host = chat_host_workspace(catalog, selected, root)
             .context("The remote checkout does not name a unique host workspace")?;
-        let uid = host
-            .workspace_uid
-            .as_ref()
-            .context("Update the remote agent to register Claude chats")?;
-        let mut tab =
-            crate::chat::resume::tab(Path::new(&root), uuid::Uuid::new_v4().to_string(), None);
-        tab.extra.insert(
-            crate::local_agent::HOST_WORKSPACE_UID.into(),
-            uid.clone().into(),
-        );
-        self.mount_live_chat(workspace, tab, None, true, window, cx)
+        host.workspace_uid
+            .as_deref()
+            .context("Update the remote agent to register Claude chats")
     }
 
     fn open_remote_attach_terminal(
