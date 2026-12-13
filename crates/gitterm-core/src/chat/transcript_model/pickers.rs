@@ -99,8 +99,27 @@ impl Catalog {
                 }
                 _ => None,
             });
+        Self::from_standing(
+            acknowledged,
+            ready.map(|(models, modes)| (models.as_slice(), modes.as_slice())),
+            acp,
+            state.conversation.iter().filter_map(|event| match event {
+                AgentEvent::Harness(HarnessEvent::PermissionModeChanged(value)) => {
+                    Some(value.as_str())
+                }
+                _ => None,
+            }),
+        )
+    }
+
+    pub fn from_standing<'a>(
+        acknowledged: &gitterm_core::chat::state::AcknowledgedSettings,
+        ready: Option<(&[Value], &[Value])>,
+        acp: bool,
+        seen_modes: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         let mut catalog = Self::default();
-        let mut models = ready.map(|(models, _)| models.clone()).unwrap_or_default();
+        let mut models = ready.map(|(models, _)| models.to_vec()).unwrap_or_default();
         let listed = !models.is_empty();
         if !listed && !acp {
             models = [
@@ -208,18 +227,16 @@ impl Catalog {
         }
         if let Some(current) = acknowledged.mode.as_deref() {
             let mut modes = if acp {
-                ready.map(|(_, modes)| modes.clone()).unwrap_or_default()
+                ready.map(|(_, modes)| modes.to_vec()).unwrap_or_default()
             } else {
                 ["default", "acceptEdits", "plan", "auto"]
                     .map(|value| json!({"value":value, "displayName":mode_name(value)}))
                     .into()
             };
             // Iced retains acknowledged modes outside the normal cycle at its end.
-            for event in &state.conversation {
-                if let AgentEvent::Harness(HarnessEvent::PermissionModeChanged(value)) = event {
-                    if !modes.iter().any(|m| m["value"] == *value) {
-                        modes.push(json!({"value":value, "displayName":if acp {value.as_str()} else {mode_name(value)}}));
-                    }
+            for value in seen_modes {
+                if !modes.iter().any(|m| m["value"] == value) {
+                    modes.push(json!({"value":value, "displayName":if acp {value} else {mode_name(value)}}));
                 }
             }
             if !modes.iter().any(|m| m["value"] == current) {

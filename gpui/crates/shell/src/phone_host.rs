@@ -248,8 +248,11 @@ impl NativeHost {
             let (from, suffix) = history;
             debug_assert!(from <= chat.history.len());
             chat.history.truncate(from);
-            chat.history
-                .extend(suffix.iter().map(AgentEvent::webview_payload));
+            chat.history.extend(
+                suffix
+                    .iter()
+                    .map(gitterm_core::remote::phone::phone_http::history_payload),
+            );
             if chat.requests != requests {
                 chat.requests = requests;
             }
@@ -439,7 +442,7 @@ pub(crate) struct Service {
     valid: bool,
     /// Keeps the Mac from idle-sleeping on the power adapter while the server runs.
     awake: Option<KeepAwake>,
-    agent: Option<Arc<dyn crate::local_agent::LocalAgentLink>>,
+    pub(super) agent: Option<Arc<dyn crate::local_agent::LocalAgentLink>>,
     monitoring: bool,
 }
 
@@ -761,6 +764,7 @@ impl Service {
                 id: p.id,
                 name: p.name,
                 scope: p.scope.label().into(),
+                chat_start_grant: false,
                 created_unix_secs: p.created_unix_secs,
                 last_seen_unix_secs: p.last_seen_unix_secs,
             })
@@ -873,7 +877,12 @@ impl crate::Shell {
                 "view"
             };
             let call = match outcome {
-                Some(PhonePanelOutcome::Create) => panel.panel.create_with_scope(scope, resolve),
+                Some(PhonePanelOutcome::Create) => {
+                    let grant = scope != "view"
+                        && panel.chat_start_grant
+                        && service.as_ref().is_some_and(|s| s.read(cx).agent.is_some());
+                    panel.panel.create_with_scope(scope, grant, resolve)
+                }
                 Some(PhonePanelOutcome::Revoke(id)) => panel.panel.revoke(id, resolve),
                 _ => panel.panel.list(resolve),
             };
@@ -920,7 +929,9 @@ impl crate::Shell {
                 let result = call.client.read(cx).list();
                 panel.update(cx, |p, cx| p.phones_loaded(&key, result, cx));
             }
-            PhoneRequest::Create { device_name, scope } => {
+            PhoneRequest::Create {
+                device_name, scope, ..
+            } => {
                 let result = call.client.read(cx).pair(&device_name, scope);
                 panel.update(cx, |p, cx| p.pairing_created(&key, result, cx));
             }
@@ -1400,6 +1411,7 @@ mod tests {
                         id: "fixture-phone".into(),
                         name: "fixture".into(),
                         scope: "act".into(),
+                        chat_start_grant: false,
                         created_unix_secs: 0,
                         last_seen_unix_secs: 0,
                     }]))

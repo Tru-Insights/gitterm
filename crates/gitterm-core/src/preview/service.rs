@@ -1111,6 +1111,7 @@ mod live_tests {
             PhoneRequest::Create {
                 device_name: "Example".into(),
                 scope: "view",
+                chat_start_grant: false,
             },
             PhoneRequest::Revoke {
                 id: "placeholder".into(),

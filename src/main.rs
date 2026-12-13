@@ -8612,7 +8612,9 @@ async fn run_phone_call(call: PhoneCall<RemoteAgentClientConfig>) -> Event {
             let result = backend.list_phones().await.map_err(|err| err.to_string());
             Event::PhonesLoaded(remote_id, result)
         }
-        PhoneRequest::Create { device_name, scope } => {
+        PhoneRequest::Create {
+            device_name, scope, ..
+        } => {
             let result = backend
                 .create_phone_pairing(device_name, scope.to_string())
                 .await

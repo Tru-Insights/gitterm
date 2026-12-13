@@ -160,10 +160,15 @@ impl ChatPane {
                 .insert(crate::local_agent::TAB_FLAG.into(), true.into());
         }
         if self.remote.is_some() {
-            self.defaults_loading = false;
+            if self.saved.session_id.is_some() || self.agent_chat_id().is_some() {
+                self.defaults_loading = false;
+            }
+            let loading = self.defaults_loading;
             self.view.update(cx, |view, cx| {
                 view.enable_live_permissions(cx);
-                view.set_read_only(None, cx);
+                if !loading {
+                    view.set_read_only(None, cx);
+                }
             });
         }
     }

@@ -17,14 +17,20 @@ pub(super) fn new_chat_selection(cx: &gpui::App) -> gitterm_gpui_chat::composer:
             cx.try_global::<crate::work_sidebar::IcedWorkSource>()
                 .map(|source| source.config.clone())
         });
-    let selection = config
+    let defaults = config
         .map(|root| crate::workspace_config::load_iced_settings_from(&root).chat)
-        .unwrap_or_default()
-        .new_chat_selection();
+        .unwrap_or_default();
+    claude_launch_settings(&defaults)
+}
+
+fn claude_launch_settings(
+    defaults: &gitterm_core::settings::ChatDefaults,
+) -> gitterm_gpui_chat::composer::LaunchSettings {
+    let selection = gitterm_core::chats::resolve_claude_launch(defaults, &Default::default());
     gitterm_gpui_chat::composer::LaunchSettings {
-        model: selection.model,
+        model: selection.model.unwrap_or_else(|| "default".into()),
         effort: selection.effort,
-        permission_mode: "default".into(),
+        permission_mode: selection.permission_mode,
     }
 }
 
@@ -85,7 +91,7 @@ impl ChatPane {
                 pane.defaults_loading = false;
                 // Resume and remote construction replace this fresh-chat setup.
                 if pane.saved.session_id.is_some()
-                    || pane.remote.is_some()
+                    || pane.agent_chat_id().is_some()
                     || pane.controller.config.backend() != AgentBackend::Claude
                 {
                     return;
@@ -100,12 +106,7 @@ impl ChatPane {
                 });
                 match result {
                     Ok(defaults) => {
-                        let selection = defaults.new_chat_selection();
-                        let settings = gitterm_gpui_chat::composer::LaunchSettings {
-                            model: selection.model,
-                            effort: selection.effort,
-                            permission_mode: "default".into(),
-                        };
+                        let settings = claude_launch_settings(&defaults);
                         pane.controller.seed_launch(&settings);
                         pane.view
                             .update(cx, |view, cx| view.set_live_launch_settings(&settings, cx));

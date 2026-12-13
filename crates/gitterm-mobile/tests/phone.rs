@@ -218,8 +218,89 @@ fn history() -> Value {
 fn event(seq: u64, event: Value) -> Value {
     json!({"type":"event","seq":seq,"redelivered":false,"event":{"kind":"harness","event":event}})
 }
+
+#[tokio::test]
+async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_intent() {
+    for support in ["chat_start_v1", "chat_settings_v1", ""] {
+        let starts: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = starts.clone();
+        let list = warp::path!("api" / "chats").map(move || {
+            warp::reply::json(&json!({
+                "protocol":1, "phone":{"scope":"act"},"running":[],"recent":[],
+                "capabilities": [support],
+            }))
+        });
+        let start = warp::path!("api" / "workspaces" / "fixture" / "chats")
+            .and(warp::post())
+            .and(warp::header::<String>("x-gitterm-phone-capabilities"))
+            .and(warp::body::json())
+            .map(move |capabilities: String, body: Value| {
+                assert_eq!(capabilities, "chat_start_v1");
+                let mut seen = seen.lock().unwrap();
+                seen.push(body.clone());
+                if seen.len() == 1 {
+                    return warp::reply::with_status(
+                        warp::reply::json(&json!({"error":"start outcome is uncertain"})),
+                        warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                    );
+                }
+                warp::reply::with_status(
+                    warp::reply::json(&json!({
+                        "chat_id": "fixture-chat", "session_uid":body["session_uid"],
+                        "settings":{"model":"sonnet","effort":null,"permission_mode":"plan"}
+                    })),
+                    warp::http::StatusCode::OK,
+                )
+            });
+        let (address, server) =
+            warp::serve(list.or(start)).bind_ephemeral((std::net::Ipv4Addr::LOCALHOST, 0));
+        let server = tokio::spawn(server);
+        let client = Client::new(format!("http://{address}"), "fixture-token".into()).unwrap();
+        assert_eq!(
+            client.capabilities().await.unwrap(),
+            PhoneCapabilities {
+                chat_start: support == "chat_start_v1",
+                chat_settings: support == "chat_settings_v1",
+            }
+        );
+        let intent = new_claude_start(ClaudeLaunchOverrides {
+            model: Some("sonnet".into()),
+            effort: Some("auto".into()),
+            permission_mode: Some("plan".into()),
+        });
+        let result = client.start_claude("fixture".into(), intent.clone()).await;
+        if support == "chat_start_v1" {
+            let receipt = result.unwrap();
+            assert_eq!(receipt.session_uid, intent.session_uid);
+            assert_eq!(receipt.settings.permission_mode, "plan");
+            let seen = starts.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0], seen[1]);
+            assert_eq!(
+                seen[0]["launch_overrides"],
+                json!({"model":"sonnet","effort":"auto","permission_mode":"plan"})
+            );
+            drop(seen);
+            let fresh = new_claude_start(intent.launch_overrides);
+            assert_ne!(
+                client
+                    .start_claude("fixture".into(), fresh)
+                    .await
+                    .unwrap()
+                    .session_uid,
+                receipt.session_uid
+            );
+        } else {
+            assert!(matches!(result, Err(MobileError::ReadOnly)));
+            assert!(starts.lock().unwrap().is_empty());
+        }
+        server.abort();
+    }
+}
+
 struct Listener(mpsc::UnboundedSender<ChatSnapshot>);
 impl ChatListener for Listener {
+    fn on_settings(&self, _: Option<gitterm_mobile::LiveClaudeSettings>) {}
     fn on_update(&self, snapshot: ChatSnapshot) {
         let _ = self.0.send(snapshot);
     }

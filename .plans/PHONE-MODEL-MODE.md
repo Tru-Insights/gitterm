@@ -2,7 +2,7 @@
 
 New phone chats inherit the agent host's desktop model, effort and permission mode. iPhone offers Model and Mode in New Chat and beneath the reply box, with Effort where Claude exposes it. ACP and Codex belong to a later stage.
 
-**owner decision PHONE-DEFAULTS-HOST, assumed host**. Defaults come from the Mac running the agent. Keep source selection in one daemon settings loader so a different owner decision changes only that loader.
+**Owner decision PHONE-DEFAULTS-HOST.** Defaults come from the Mac running the agent, through one daemon settings loader.
 
 Run the phone feature in the agent. GPUI supplies its desktop launch settings and pairing UI. GPUI's in-process phone host is out of scope, gains no new abilities here and is deleted in AGENT-ONLY stage 1(b). Only the agent phone listener advertises the new capabilities. [`server.rs:1665`](../src/agentd/server.rs#L1665), [`phone_host.rs:277`](../gpui/crates/shell/src/phone_host.rs#L277), [`lib.rs:6414`](../gpui/crates/shell/src/lib.rs#L6414)
 
@@ -54,6 +54,8 @@ After an unresolved reservation, the client retains the UID for automatic retrie
 
 ## 3. Enforce phone policy and apply live settings
 
+**Owner decision PHONE-MODES.** Apply the tiered authorization below.
+
 | Phone operation | Required authority |
 | --- | --- |
 | Start in `default` or `plan` | Act (or Full) plus `chat_start_grant`. |
@@ -64,7 +66,7 @@ After an unresolved reservation, the client retains the UID for automatic retrie
 
 Apply the ceiling to modes chosen through the phone, including an inherited fresh-start mode, a live mode change and a mode change resulting from a phone approval. Refuse a disallowed start and return eligible alternatives. Check scope, current grant, revocation, workspace admission and running state at the agent before dispatch. Capability negotiation conveys support only. The host agent config file is the sole source of `phone_allow_auto_mode`. Read it afresh for each ceiling check, off the event delivery and UI paths. Missing or invalid configuration cannot enable `auto`. No RPC can set it. [`phones.rs:53`](../crates/gitterm-core/src/remote/phone/phones.rs#L53), [`phones.rs:429`](../crates/gitterm-core/src/remote/phone/phones.rs#L429), [`config.rs:16`](../src/agentd/config.rs#L16), [`config.rs:96`](../src/agentd/config.rs#L96)
 
-**Owner decision PHONE-WAKE-MODE (assumed: keep today's behaviour).** A phone can wake or continue a chat in its recorded or saved mode, including desktop-chosen `auto` or `bypassPermissions`, subject to existing attach and workspace permissions. If the owner chooses to enforce the ceiling on wakes, change the shared wake check to refuse above-ceiling modes before activation. Keep the chat listed and show the saved mode and a refusal explaining that the user can change it on the desktop. Never silently downgrade the mode. Who chose the recorded mode does not matter: a chat a phone started in `auto` still wakes in `auto` for any Act phone after the auto opt-in is turned off or the grant is dropped. The owner should decide knowing this. [`agent_host.rs:377`](../crates/gitterm-core/src/remote/phone/agent_host.rs#L377), [`server.rs:2989`](../src/agentd/server.rs#L2989), [`server.rs:3013`](../src/agentd/server.rs#L3013)
+**Owner decision PHONE-WAKE-MODE.** A phone can wake or continue a chat in its recorded or saved mode, including desktop-chosen `auto` or `bypassPermissions`, subject to existing attach and workspace permissions. A chat started by a phone in `auto` still wakes in `auto` for an Act phone after the host opt-in is turned off or the grant is dropped. [`agent_host.rs:377`](../crates/gitterm-core/src/remote/phone/agent_host.rs#L377), [`server.rs:2989`](../src/agentd/server.rs#L2989), [`server.rs:3013`](../src/agentd/server.rs#L3013)
 
 Use one agent admission check for all phone wakes and continues. Derive phone origin from authenticated ingress and carry it into the shared agent handlers, including the saved-session handler used by the agent stream. Within the existing start/attach exclusion, select the authoritative mode for the target, admit it once and pass that admitted configuration through to activation. The check requires agent-owned recorded or saved configuration. On device-token ingress only, it refuses any phone-supplied wake mode. gRPC callers with the agent token are unchanged: start JSON still carries a non-empty `permission_mode` ([`server.rs:1231`](../src/agentd/server.rs#L1231)) and the stored mode keeps winning over it, as the existing fixture expects. A late record found during the join takes precedence over the saved tab and supplies the mode for the same check. Share this admission across these three paths. In this stage only path 1 is reachable by a device token: the mobile client uses only `api/chats` and `api/ws` ([`transport.rs:284`](../crates/gitterm-mobile/src/transport.rs#L284), [`transport.rs:398`](../crates/gitterm-mobile/src/transport.rs#L398)), while paths 2 and 3 are gRPC with the agent token today ([`server.rs:944`](../src/agentd/server.rs#L944), [`server.rs:963`](../src/agentd/server.rs#L963)). Paths 2 and 3 adopt the shared admission when the phone continue route lands (AGENT-ONLY 1(b)) and are tested through device-token ingress there.
 
