@@ -2117,9 +2117,7 @@ fn main() -> iced::Result {
     config_import::import_v5_config_on_first_launch();
     #[cfg(target_os = "macos")]
     if let Err(error) = gitterm::iced_retirement::record_iced_shutdown(_state_lock.root(), false) {
-        eprintln!("[shutdown] {error}");
-        show_startup_warning("GitTerm could not record its startup", error);
-        std::process::exit(1);
+        eprintln!("[shutdown] could not record Iced startup: {error}");
     }
     let (saved_workspaces, workspace_warning) =
         WorkspacesFile::load_for_startup(&WorkspacesFile::file_path());

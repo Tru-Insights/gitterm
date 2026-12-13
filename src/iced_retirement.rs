@@ -2,6 +2,8 @@
 //! source read and destination activation.
 use gitterm_core::{
     atomic_file::write_atomically,
+    codex_exec::{Libproc, Processes},
+    loopback::V6_PORT_BANDS,
     state_lock::{self, StateLock},
     tasks::TaskStore,
     worker_process::macos,
@@ -65,19 +67,19 @@ struct QuitRequest {
 #[derive(Debug)]
 #[must_use = "keep the source locks held through the cutover"]
 pub struct IcedQuiescence {
-    state: StateLock,
-    _tasks: StateLock,
-    _workspaces: StateLock,
+    source: PathBuf,
+    _locks: Option<[StateLock; 3]>,
 }
 
 impl IcedQuiescence {
     pub fn source_root(&self) -> &Path {
-        self.state.root()
+        &self.source
     }
 }
 
 /// Prove the Iced source is quiescent and fence its cooperating writers.
-/// Call on a blocking thread. Dropping the lease allows legacy writes again.
+/// Call on a blocking thread. A missing source is quiescent without a lock.
+/// For an existing source, dropping the lease allows legacy writes again.
 pub fn acquire(source: &Path) -> Result<IcedQuiescence, String> {
     acquire_with(source, &System, WAIT_FOR_EXIT)
         .map_err(|reason| format!("Iced retirement is blocked. {reason}."))
@@ -92,15 +94,23 @@ struct Process {
 }
 
 impl Process {
+    fn name(&self) -> Option<&str> {
+        self.executable.file_name()?.to_str()
+    }
+
     fn is_iced(&self) -> bool {
         matches!(
-            self.executable.file_name().and_then(|name| name.to_str()),
+            self.name(),
             Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")
         )
     }
+
+    fn is_agent_or_gpui(&self) -> bool {
+        matches!(self.name(), Some("gitterm-v6-agent" | "gitterm-gpui"))
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Listener {
     endpoint: String,
     port: u16,
@@ -109,6 +119,7 @@ struct Listener {
 
 trait Inventory {
     fn processes(&self) -> Result<Vec<Process>, String>;
+    fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String>;
     fn listeners(&self) -> Result<Vec<Listener>, String>;
     fn holders(&self, path: &Path) -> Result<Vec<u32>, String>;
     fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String>;
@@ -121,7 +132,29 @@ fn acquire_with(
 ) -> Result<IcedQuiescence, String> {
     let source = state_lock::resolve_root(source)
         .map_err(|error| format!("resolve legacy root {}: {error}", source.display()))?;
+    let initial = match fs::symlink_metadata(&source) {
+        Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+        Ok(_) => {
+            return Err(format!(
+                "legacy root {} is not a directory",
+                source.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(IcedQuiescence {
+                source,
+                _locks: None,
+            });
+        }
+        Err(error) => return Err(format!("verify legacy root {}: {error}", source.display())),
+    };
     let cutover = lock(&source, GATE_LOCK, system)?;
+    if cutover.identity() != initial {
+        return Err(format!(
+            "legacy root {} changed while acquiring locks",
+            source.display()
+        ));
+    }
     let request_path = source.join(REQUEST);
     let before = system.processes()?;
     let mut iced = before.iter().filter(|process| process.is_iced());
@@ -156,24 +189,22 @@ fn acquire_with(
         }
 
         let mut request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
-        let mut owned = HashSet::from([owner.pid]);
         for child in descendants(&before, owner.pid) {
             if let Some(identity) = Owner::current(child)? {
                 if !request.children.contains(&identity) {
                     request.children.push(identity);
                 }
-                owned.insert(child);
             }
         }
         for listener in system.listeners()? {
-            if owned.contains(&listener.pid) && !request.ports.contains(&listener.port) {
+            if listener.pid == owner.pid && !request.ports.contains(&listener.port) {
                 request.ports.push(listener.port);
             }
         }
         request.owner = Some(owner);
         request.previous_record = record.map(|record| record.owner);
-        // Persist before the quit request. Retrying after an older app exits
-        // or after the installer itself goes away still requires flush proof.
+        // Persist before requesting Quit so retries retain any receipt and
+        // worker evidence observed while the app was running.
         write_record(&request_path, &request)?;
         system.request_quit(process, owner).map_err(|error| {
             format!(
@@ -201,34 +232,15 @@ fn acquire_with(
     }
 
     let after = system.processes()?;
+    let listeners = system.listeners()?;
+    let request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
+    verify_iced_listeners(&request, &after, &listeners)?;
     if let Some(process) = after.iter().find(|process| process.is_iced()) {
         return Err(format!("Iced PID {} is still running", process.pid));
     }
-    let listeners = system.listeners()?;
-    let request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
     verify_flush(&source, &request)?;
     verify_workers(&source, &request, &after)?;
-    let browser_port = verify_profile(&source)?;
-    for listener in listeners {
-        // V6 log, browser MCP and task MCP bands. Any fallback endpoints
-        // owned before quit and the profile's Chrome debugging port also count.
-        if (33_030..36_030).contains(&listener.port)
-            || request.ports.contains(&listener.port)
-            || browser_port == Some(listener.port)
-        {
-            let owner = after
-                .iter()
-                .find(|process| process.pid == listener.pid)
-                .map_or_else(
-                    || format!("unverified PID {}", listener.pid),
-                    |process| format!("{} (PID {})", process.executable.display(), process.pid),
-                );
-            return Err(format!(
-                "old listener {} is occupied by {owner}; close its owner",
-                listener.endpoint
-            ));
-        }
-    }
+    verify_profile(&source, system, &listeners)?;
 
     if request.owner.is_some() {
         fs::remove_file(&request_path).map_err(|error| {
@@ -239,10 +251,37 @@ fn acquire_with(
         })?;
     }
     Ok(IcedQuiescence {
-        state,
-        _tasks: tasks,
-        _workspaces: workspaces,
+        source,
+        _locks: Some([state, tasks, workspaces]),
     })
+}
+
+fn verify_iced_listeners(
+    request: &QuitRequest,
+    processes: &[Process],
+    listeners: &[Listener],
+) -> Result<(), String> {
+    let Some(owner) = request.owner else {
+        return Ok(());
+    };
+    let process = processes.iter().find(|process| process.pid == owner.pid);
+    if owner.pid == std::process::id()
+        || process.is_none_or(|process| process.is_agent_or_gpui() || !process.is_iced())
+    {
+        return Ok(());
+    }
+    if let Some(listener) = listeners.iter().find(|listener| {
+        listener.pid == owner.pid
+            && (V6_PORT_BANDS.contains(&listener.port) || request.ports.contains(&listener.port))
+    }) {
+        if Owner::current(owner.pid)? == Some(owner) {
+            return Err(format!(
+                "old listener {} is held by Iced PID {}; close its owner",
+                listener.endpoint, owner.pid
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn descendants(processes: &[Process], parent: u32) -> Vec<u32> {
@@ -283,7 +322,7 @@ fn wait_for_exit(owner: Owner, timeout: Duration) -> Result<(), String> {
 }
 
 fn lock(source: &Path, name: &str, system: &impl Inventory) -> Result<StateLock, String> {
-    StateLock::acquire_named(source, name).map_err(|error| {
+    StateLock::acquire_named_in_existing_root(source, name).map_err(|error| {
         let path = source.join(name);
         if matches!(error, state_lock::LockError::Busy { .. }) {
             let owners = match system.holders(&path) {
@@ -301,6 +340,11 @@ fn lock(source: &Path, name: &str, system: &impl Inventory) -> Result<StateLock,
 
 fn verify_flush(source: &Path, request: &QuitRequest) -> Result<(), String> {
     let status = read_record::<Shutdown>(&source.join(SHUTDOWN))?;
+    // Older Iced builds have no receipt. The caller has already checked
+    // that Iced exited and acquired its lifetime and store locks.
+    if status.is_none() && request.previous_record.is_none() {
+        return Ok(());
+    }
     let Some(expected) = request
         .owner
         .or_else(|| status.as_ref().map(|status| status.owner))
@@ -399,37 +443,40 @@ fn verify_workers(
     Ok(())
 }
 
-fn verify_profile(source: &Path) -> Result<Option<u16>, String> {
+fn verify_profile(
+    source: &Path,
+    system: &impl Inventory,
+    listeners: &[Listener],
+) -> Result<(), String> {
     let profile = source.join("browser-profile");
-    match fs::symlink_metadata(&profile) {
-        Ok(meta) if meta.is_dir() => {}
+    let profile_id = match fs::symlink_metadata(&profile) {
+        Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
         Ok(_) => {
             return Err(format!(
                 "unverified browser profile directory {}",
                 profile.display()
             ))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(format!(
                 "verify browser profile {}: {error}",
                 profile.display()
             ))
         }
-    }
+    };
     let lock = profile.join("SingletonLock");
     match fs::read_link(&lock) {
         Ok(target) => {
-            let (host, pid) = target
+            let pid = target
                 .to_str()
                 .and_then(|name| name.rsplit_once('-'))
-                .and_then(|(host, pid)| Some((host, pid.parse::<u32>().ok()?)))
-                .filter(|(_, pid)| *pid > 1 && *pid <= i32::MAX as u32)
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
+                .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
                 .ok_or_else(|| format!("unverified browser profile owner in {}", lock.display()))?;
-            let local = command_output("/bin/hostname", &[])?;
-            if host != local.trim() || Owner::current(pid)?.is_some() {
+            if is_profile_chrome(profile_id, system, pid)? {
                 return Err(format!(
-                    "browser profile {} has live or unverified owner {host} PID {pid}; close the browser normally",
+                    "browser profile {} has live Chrome owner PID {pid}; close the browser normally",
                     profile.display()
                 ));
             }
@@ -444,7 +491,7 @@ fn verify_profile(source: &Path) -> Result<Option<u16>, String> {
     }
 
     let port_path = profile.join("DevToolsActivePort");
-    match read_regular(&port_path) {
+    let port = match read_regular(&port_path) {
         Ok(Some(contents)) => std::str::from_utf8(&contents)
             .ok()
             .and_then(|contents| contents.lines().next())
@@ -462,7 +509,44 @@ fn verify_profile(source: &Path) -> Result<Option<u16>, String> {
             "read browser debug endpoint {}: {error}",
             port_path.display()
         )),
+    }?;
+    for listener in listeners
+        .iter()
+        .filter(|listener| Some(listener.port) == port)
+    {
+        if is_profile_chrome(profile_id, system, listener.pid)? {
+            return Err(format!(
+                "browser profile {} still has a Chrome listener at {} (PID {}); close the browser normally",
+                profile.display(), listener.endpoint, listener.pid
+            ));
+        }
     }
+    Ok(())
+}
+
+fn is_profile_chrome(
+    profile_id: (u64, u64),
+    system: &impl Inventory,
+    pid: u32,
+) -> Result<bool, String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Ok(false);
+    }
+    // The managed Chrome launcher sets one argv item with the complete path.
+    // Read it directly so a profile path with spaces keeps its boundaries.
+    let Some(argv) = system.chrome_argv(pid)? else {
+        return Ok(false);
+    };
+    Ok(argv
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| arg.strip_prefix("--user-data-dir="))
+        .last()
+        .filter(|path| Path::new(path).is_absolute())
+        .is_some_and(|path| {
+            fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == profile_id)
+        }))
 }
 
 fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -517,6 +601,22 @@ impl Inventory for System {
             .lines()
             .map(|line| parse_process(line).ok_or("unrecognized process inventory row".into()))
             .collect()
+    }
+
+    fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String> {
+        let Some(process) = macos::recorded_launch_info(pid)? else {
+            return Ok(None);
+        };
+        if !crate::browser_control::is_chrome_process(pid) {
+            return Ok(None);
+        }
+        let argv = Libproc.argv(pid);
+        if macos::recorded_launch_info(pid)?
+            .is_none_or(|current| current.start_us != process.start_us)
+        {
+            return Ok(None);
+        }
+        argv.map(Some)
     }
 
     fn listeners(&self) -> Result<Vec<Listener>, String> {
@@ -677,6 +777,7 @@ mod tests {
     };
 
     const CHILD_ROOT: &str = "GITTERM_ICED_RETIREMENT_FIXTURE_ROOT";
+    const CHILD_WITHOUT_RECEIPT: &str = "GITTERM_ICED_RETIREMENT_FIXTURE_WITHOUT_RECEIPT";
 
     #[test]
     fn iced_fixture_process() {
@@ -685,8 +786,12 @@ mod tests {
         };
         let _state = StateLock::acquire(&root).unwrap();
         let _task = StateLock::acquire_named(&root, state_lock::TASK_LOCK_FILE).unwrap();
-        record_iced_shutdown(&root, false).unwrap();
-        println!("READY");
+        let records_shutdown = std::env::var_os(CHILD_WITHOUT_RECEIPT).is_none();
+        if records_shutdown {
+            record_iced_shutdown(&root, false).unwrap();
+        }
+        // The serial test harness writes a status prefix without a newline.
+        println!("\nREADY");
         io::stdout().flush().unwrap();
         let mut input = String::new();
         if io::stdin().read_line(&mut input).unwrap() == 0 {
@@ -696,7 +801,7 @@ mod tests {
         let document = WorkspacesFile::<String>::default();
         let saved =
             workspace_document::commit_for_shutdown(&root.join("workspaces.json"), None, &document);
-        if saved.is_ok() {
+        if saved.is_ok() && records_shutdown {
             record_iced_shutdown(&root, true).unwrap();
         }
     }
@@ -708,18 +813,29 @@ mod tests {
         reaper: RefCell<Option<std::thread::JoinHandle<()>>>,
         refuse_quit: Cell<bool>,
         stall_quit: Cell<bool>,
-        listener_port: Option<u16>,
+        listeners: Vec<Listener>,
+        chrome_pid: Option<u32>,
+        argv: Vec<String>,
     }
 
     impl Fixture {
         fn spawn(root: &Path) -> Self {
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            Self::spawn_iced(root, true)
+        }
+
+        fn spawn_iced(root: &Path, records_shutdown: bool) -> Self {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .args([
                     "--exact",
                     "iced_retirement::tests::iced_fixture_process",
                     "--nocapture",
                 ])
-                .env(CHILD_ROOT, root)
+                .env(CHILD_ROOT, root);
+            if !records_shutdown {
+                command.env(CHILD_WITHOUT_RECEIPT, "1");
+            }
+            let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -779,16 +895,12 @@ mod tests {
                 .collect())
         }
 
+        fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String> {
+            Ok((self.chrome_pid == Some(pid)).then(|| self.argv.clone()))
+        }
+
         fn listeners(&self) -> Result<Vec<Listener>, String> {
-            Ok(self
-                .listener_port
-                .map(|port| Listener {
-                    endpoint: format!("127.0.0.1.{port}"),
-                    port,
-                    pid: 1234,
-                })
-                .into_iter()
-                .collect())
+            Ok(self.listeners.clone())
         }
 
         fn holders(&self, _: &Path) -> Result<Vec<u32>, String> {
@@ -849,6 +961,24 @@ mod tests {
     }
 
     #[test]
+    fn lock_verified_iced_without_a_receipt_can_quit_and_release_the_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn_iced(root.path(), false);
+        assert!(!root.path().join(SHUTDOWN).exists());
+
+        let lease = acquire_with(root.path(), &fixture, Duration::from_secs(2)).unwrap();
+        fixture.finish();
+        assert!(root.path().join("workspaces.json").is_file());
+        assert!(!root.path().join(SHUTDOWN).exists());
+        assert!(!root.path().join(REQUEST).exists());
+        assert!(StateLock::try_acquire(root.path(), state_lock::LOCK_FILE)
+            .unwrap()
+            .is_none());
+        drop(lease);
+        assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
     fn an_exit_after_a_failed_flush_blocks_even_on_retry() {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::spawn(root.path());
@@ -893,18 +1023,56 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_named_task_lock_or_occupied_legacy_listener_blocks_without_iced() {
+    fn a_busy_named_task_lock_blocks_without_iced() {
         let root = tempfile::tempdir().unwrap();
         let task = StateLock::acquire_named(root.path(), state_lock::TASK_LOCK_FILE).unwrap();
-        let mut fixture = Fixture::default();
-        fixture.listener_port = Some(35_030);
+        let fixture = Fixture::default();
         let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
         assert!(error.contains(".agent-tasks.lock"), "{error}");
-
         drop(task);
-        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn only_the_verified_iced_owner_can_block_with_a_v6_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        let owner = fixture.owner.unwrap();
+        let mut request = QuitRequest {
+            owner: Some(owner),
+            ..Default::default()
+        };
+        let mut processes = fixture.processes().unwrap();
+        let listeners = [Listener {
+            endpoint: "127.0.0.1.35030".into(),
+            port: 35_030,
+            pid: owner.pid,
+        }];
+        let error = verify_iced_listeners(&request, &processes, &listeners).unwrap_err();
         assert!(error.contains("127.0.0.1.35030"), "{error}");
-        assert!(error.contains("unverified PID 1234"), "{error}");
+
+        request.owner.as_mut().unwrap().start_us -= 1;
+        assert!(verify_iced_listeners(&request, &processes, &listeners).is_ok());
+        request.owner = Some(owner);
+        for name in ["gitterm-v6-agent", "gitterm-gpui", "unrelated"] {
+            processes[0].executable.set_file_name(name);
+            assert!(
+                verify_iced_listeners(&request, &processes, &listeners).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_root_is_quiescent_without_creating_directories_or_locks() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("missing/state");
+        let lease = acquire_with(&root, &Fixture::default(), Duration::ZERO).unwrap();
+        assert_eq!(
+            lease.source_root(),
+            parent.path().canonicalize().unwrap().join("missing/state")
+        );
+        assert!(parent.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]
@@ -920,6 +1088,47 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_link(lock).unwrap(), Path::new("malformed"));
+    }
+
+    #[test]
+    fn a_singleton_and_debug_port_only_block_for_chrome_on_the_legacy_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        let other = root.path().join("other profile");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&other).unwrap();
+        let pid = std::process::id();
+        let lock = profile.join("SingletonLock");
+        let target = format!("fixture-host-{pid}");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), "35031\n").unwrap();
+        let mut fixture = Fixture::default();
+        fixture.listeners.push(Listener {
+            endpoint: "127.0.0.1.35031".into(),
+            port: 35_031,
+            pid,
+        });
+        fixture.argv.extend([
+            "Google Chrome".into(),
+            format!("--user-data-dir={}", other.display()),
+        ]);
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+        fixture.chrome_pid = Some(pid);
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+        assert_eq!(fs::read_link(&lock).unwrap(), Path::new(&target));
+
+        fixture.argv[1] = format!("--user-data-dir={}", profile.display());
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains(&format!("live Chrome owner PID {pid}")),
+            "{error}"
+        );
+        fs::remove_file(lock).unwrap();
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains("Chrome listener at 127.0.0.1.35031"),
+            "{error}"
+        );
     }
 
     #[test]
