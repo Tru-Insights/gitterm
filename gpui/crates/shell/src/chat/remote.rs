@@ -447,8 +447,11 @@ impl ChatPane {
         self.attach_runtime(
             OwnedRuntime {
                 session,
+                #[cfg(test)]
                 _lease: None,
                 _conversation: Some(claim),
+                #[cfg(unix)]
+                _preview_agent: None,
             },
             rx,
             cx,

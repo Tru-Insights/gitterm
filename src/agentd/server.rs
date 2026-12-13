@@ -88,6 +88,7 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     tasks: Option<Arc<super::task_host::AgentTaskHost>>,
     task_host_error: String,
+    preview_session: Option<(String, String)>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
 }
@@ -108,6 +109,7 @@ impl GitTermAgentService {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            preview_session: None,
             #[cfg(test)]
             summary_reads: Arc::default(),
         }
@@ -338,6 +340,24 @@ impl GitTermAgentService {
         command: &HarnessCommand,
     ) -> Result<(), String> {
         use gitterm_core::chat::types::RuntimeDecision;
+        if self.preview_session.is_some()
+            && matches!(
+                command,
+                HarnessCommand::SetModel(_)
+                    | HarnessCommand::SetEffort(_)
+                    | HarnessCommand::SetPermissionMode(_)
+                    | HarnessCommand::SetWorkspaceContext(_)
+                    | HarnessCommand::Answer {
+                        decision: RuntimeDecision::Allow {
+                            remember: Some(_),
+                            ..
+                        },
+                        ..
+                    }
+            )
+        {
+            return Err("Preview keeps the isolated Claude configuration".into());
+        }
         if !local
             && matches!(
                 command,
@@ -374,7 +394,7 @@ impl GitTermAgentService {
         tokio::task::spawn_blocking(move || {
             let (workspace, cwd) = service.authorize_durable_checkout(&start)?;
             let root = service.workspace_config_root()?;
-            let snapshots = if local {
+            let snapshots = if local && service.preview_session.is_none() {
                 let grants = Self::checkout_grants(&workspace);
                 let mut checkout_grants = std::collections::BTreeSet::new();
                 let candidates = std::iter::once(PathBuf::from(&cwd)).chain(grants.iter().cloned());
@@ -417,7 +437,7 @@ impl GitTermAgentService {
                 .as_ref()
                 .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
                 .0
-                .open_durable(start, after, snapshots)
+                .open_durable(start, after, snapshots, service.preview_session.is_none())
         })
         .await
         .map_err(|error| Status::internal(format!("open registered Claude chat: {error}")))?
@@ -1167,6 +1187,19 @@ impl GitTermAgent for GitTermAgentService {
         let local_attachment = if let Some((json, after, sequenced)) = local_start {
             let mut start: RemoteClaudeChatStart = serde_json::from_str(json)
                 .map_err(|_| Status::invalid_argument("invalid chat start JSON"))?;
+            if let Some((caller, workspace)) = &self.preview_session {
+                if start.session_uid != *caller
+                    || start.workspace_uid.as_ref() != Some(workspace)
+                    || start.resume.is_some()
+                    || !start.persist
+                {
+                    return Err(Status::permission_denied("invalid Preview chat identity"));
+                }
+                start.model = None;
+                start.effort = None;
+                start.permission_mode = "default".into();
+                start.gitterm_tools = false;
+            }
             if start.workspace_uid.is_some() {
                 Some((
                     self.open_registered_claude(start, after, local).await?,
@@ -1904,6 +1937,263 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
         current_dir: current_dir.to_string_lossy().to_string(),
         entries: dirs,
     })
+}
+
+#[cfg(unix)]
+pub async fn serve_claude_preview(
+    root: &Path,
+    cwd: &Path,
+    uid: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use gitterm_core::preview::{Preview, ProtectedRoots};
+    use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
+    use tonic::server::NamedService;
+
+    #[derive(Clone)]
+    struct PreviewChatRpc<S>(S);
+    impl<S: NamedService> NamedService for PreviewChatRpc<S> {
+        const NAME: &'static str = S::NAME;
+    }
+    impl<S, B> Service<http::Request<B>> for PreviewChatRpc<S>
+    where
+        S: Service<http::Request<B>, Response = http::Response<tonic::body::BoxBody>>,
+        S::Future: Send + 'static,
+        S::Error: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.0.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: http::Request<B>) -> Self::Future {
+            match request.uri().path() {
+                "/gitterm.agent.v6.GitTermAgent/Handshake"
+                | "/gitterm.agent.v6.GitTermAgent/ClaudeChat" => Box::pin(self.0.call(request)),
+                _ => Box::pin(async {
+                    Ok(
+                        Status::permission_denied("the Preview agent only hosts its Claude chat")
+                            .into_http(),
+                    )
+                }),
+            }
+        }
+    }
+
+    type PreviewRuntime = Arc<std::sync::Mutex<Option<gitterm_core::chat::runtime::Session>>>;
+
+    struct PreviewProcess(PreviewRuntime);
+    impl super::claude_chats::ChatProcess for PreviewProcess {
+        fn send(&self, command: HarnessCommand) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("Preview runtime poisoned")
+                .as_ref()
+                .ok_or("Claude Preview unavailable")?
+                .send(command)
+        }
+
+        fn close_tab(&self) -> Result<(), String> {
+            let runtime = self.0.lock().expect("Preview runtime poisoned");
+            let session = runtime.as_ref().ok_or("Claude Preview unavailable")?;
+            session.close_turn_snapshots();
+            session.send(HarnessCommand::Shutdown)
+        }
+
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            correlation: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("Preview runtime poisoned")
+                .as_ref()
+                .ok_or("Claude Preview unavailable")?
+                .send_correlated(command, correlation)
+        }
+    }
+
+    use gitterm_core::remote::preview_chat::{PreviewEndpoint, PreviewTools, MAX_BOOTSTRAP_LINE};
+    use std::io::{BufRead, Read as _, Write as _};
+
+    if !gitterm_core::session::valid_task_host_uid(uid) {
+        return Err("invalid Preview caller identity".into());
+    }
+    let workspace_uid = uuid::Uuid::new_v4().to_string();
+    let (boot_tx, boot_rx) = tokio::sync::oneshot::channel::<Result<PreviewTools, String>>();
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("preview-parent".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut line = Vec::new();
+            let result = stdin
+                .by_ref()
+                .take(MAX_BOOTSTRAP_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .map_err(|error| format!("read Preview bootstrap: {error}"))
+                .and_then(|_| {
+                    if line.last() != Some(&b'\n') {
+                        return Err("missing or oversized Preview bootstrap".into());
+                    }
+                    serde_json::from_slice(&line).map_err(|_| "invalid Preview bootstrap".into())
+                });
+            let has_parent = result.is_ok();
+            let _ = boot_tx.send(result);
+            if has_parent {
+                let _ = std::io::copy(&mut stdin, &mut std::io::sink());
+            }
+            let _ = exit_tx.send(());
+        })?;
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(10), boot_rx).await???;
+    let mut servers = Vec::new();
+    if let Some(tool) = tools.task {
+        servers.push(
+            gitterm_core::task_mcp::TaskMcpConnection::from_local_owner(tool.endpoint, tool.token)?
+                .claude_mcp_server(Some(uid)),
+        );
+    }
+    if let Some(tool) = tools.browser {
+        servers.push(
+            gitterm_browser::browser_mcp::BrowserMcpEndpoint::from_local_owner(
+                tool.endpoint,
+                tool.token,
+            )?
+            .claude_mcp_server(Some(uid)),
+        );
+    }
+    let home = dirs::home_dir().ok_or("resolve home to protect provider state")?;
+    let overrides = [
+        "GITTERM_V6_CONFIG_DIR",
+        "GITTERM_V6_AGENT_CONFIG_DIR",
+        "GITTERM_V5_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from);
+    let preview = Arc::new(Preview::validate(
+        root,
+        ProtectedRoots::new(&home, overrides)?,
+    )?);
+    if preview.root() != root {
+        return Err("Preview root is aliased".into());
+    }
+    let program = crate::harness::claude::resolve_claude_program()?;
+    let provider = Arc::new(super::claude_preview::Provider::new(
+        preview.clone(),
+        &program,
+    )?);
+    provider.validate_workspace(cwd)?;
+    let base = root.join("agents").join(&workspace_uid);
+    let catalog = base.join("desktop");
+    let records = base.join("service");
+    preview.create_private_dir(&catalog)?;
+    preview.create_private_dir(&records)?;
+    super::local_host::atomic_write(
+        &catalog.join("workspaces.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "workspace_uid": workspace_uid, "name": "Preview", "abbrev": "P", "color": "blue",
+                "dir": cwd, "tabs": [], "guidelines_off": true
+            }]
+        }))?,
+    )?;
+    let token = super::local_host::own_token(&records)?;
+    let mut service = GitTermAgentService::new("Claude Preview".into());
+    service.preview_session = Some((uid.into(), workspace_uid.clone()));
+    let runtime = PreviewRuntime::default();
+    let process = runtime.clone();
+    let closing = tokio_util::sync::CancellationToken::new();
+    let launch_cancelled = closing.clone();
+    service.claude_chats = ClaudeChatRegistry::with_parts(
+        ChatLimits::default(),
+        Arc::new(move |config| {
+            let mut slot = process.lock().expect("Preview runtime poisoned");
+            let result = if slot.is_some() || launch_cancelled.is_cancelled() {
+                Err(anyhow::anyhow!(
+                    "Preview agent has already launched its chat or is closing"
+                ))
+            } else {
+                provider.clone().start(config.cwd, servers.clone())
+            };
+            let events = match result {
+                Ok((session, events)) => {
+                    *slot = Some(session);
+                    events
+                }
+                Err(error) => {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let _ = tx.send(gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                        HarnessEvent::Error(format!("{error:#}")),
+                    ));
+                    let _ = tx.send(gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                        HarnessEvent::ProcessExited { code: None },
+                    ));
+                    rx
+                }
+            };
+            (
+                Box::new(PreviewProcess(process.clone()))
+                    as Box<dyn super::claude_chats::ChatProcess>,
+                events,
+            )
+        }),
+        Arc::new(std::time::SystemTime::now),
+    );
+    let service = service
+        .with_workspace_config_root(catalog)
+        .with_local_host(&records, token.clone())?;
+    #[allow(clippy::result_large_err)] // Tonic's interceptor signature.
+    let interceptor = move |request: Request<()>| {
+        if request
+            .remote_addr()
+            .is_some_and(|address| address.ip().is_loopback())
+            && is_authorized_metadata(request.metadata(), &token)
+        {
+            Ok(request)
+        } else {
+            Err(Status::unauthenticated("invalid Preview agent token"))
+        }
+    };
+    let authenticated = GitTermAgentServer::with_interceptor(service, interceptor);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = PreviewEndpoint {
+        addr: listener.local_addr()?,
+        workspace_uid,
+        token_file: records.join("token"),
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &endpoint)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    drop(stdout);
+    Server::builder()
+        .add_service(PreviewChatRpc(authenticated))
+        .serve_with_incoming_shutdown(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            async move {
+                tokio::select! {
+                    _ = exit_rx => {}
+                    _ = task_shutdown_signal() => {}
+                }
+                closing.cancel();
+                let session = runtime.lock().expect("Preview runtime poisoned").take();
+                if let Some(mut session) = session {
+                    session.close_turn_snapshots();
+                    if let Err(error) = session.shutdown().await {
+                        eprintln!("Reap Claude Preview: {error}");
+                    }
+                }
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -2826,6 +3116,7 @@ mod tests {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            preview_session: None,
             summary_reads: Arc::default(),
         };
         if let Some(root) = local_root {

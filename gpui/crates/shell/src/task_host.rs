@@ -1059,6 +1059,28 @@ impl TaskHostOwner {
         self.claude_mcp_tools(caller)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn preview_claude_tools(
+        &self,
+        caller: &str,
+    ) -> gitterm_core::remote::preview_chat::PreviewTools {
+        use gitterm_core::remote::preview_chat::{PreviewTools, ToolEndpoint};
+        if self.is_live() {
+            return PreviewTools::default();
+        }
+        self.host.issue_caller(caller);
+        let descriptor =
+            |[(_, endpoint), (_, token)]: [(String, String); 2]| ToolEndpoint { endpoint, token };
+        PreviewTools {
+            task: self
+                .task_connection()
+                .map(|connection| descriptor(connection.terminal_environment(None))),
+            browser: self
+                .browser_connection()
+                .map(|connection| descriptor(connection.terminal_environment(None))),
+        }
+    }
+
     /// Construct allowed tools without granting authority to an agent pane.
     pub(crate) fn claude_mcp_tools(
         &self,

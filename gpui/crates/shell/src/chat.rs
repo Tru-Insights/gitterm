@@ -1,6 +1,7 @@
 //! Native chat composition. The shared workspace owner retains these entities;
 //! docking/hiding never installs another runtime receiver.
 mod acp;
+#[cfg(test)]
 mod auth;
 mod background;
 pub(crate) use acp::live_acp_catalog;
@@ -8,12 +9,17 @@ mod checkout;
 mod controls;
 pub(crate) use controls::delegation_workspace;
 mod external;
+#[cfg(test)]
 mod fence;
+#[cfg(test)]
 mod lease;
+#[cfg(test)]
 mod managed;
 mod navigation;
 mod phone;
 pub(crate) mod policy;
+#[cfg(unix)]
+mod preview_agent;
 mod provider;
 pub(crate) mod remote;
 pub(crate) mod resume;
@@ -49,6 +55,7 @@ use gpui::{
     AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
     Render, Styled, Window, div,
 };
+#[cfg(test)]
 use provider::Provider;
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -167,8 +174,7 @@ impl Controller {
             ChatIntent::Answer { answer, .. } => answer.as_ref(),
             intent => intent,
         };
-        if !self.remote
-            && !self.live
+        if !self.live
             && matches!(
                 answer,
                 ChatIntent::Permission {
@@ -485,6 +491,8 @@ pub(crate) struct ChatPane {
     deferred_live: Option<DeferredLive>,
     remote: Option<remote::Binding>,
     durable_open_saved: bool,
+    #[cfg(unix)]
+    preview_start: Option<gpui::Task<()>>,
     durable_open_save: Option<gpui::Task<()>>,
     guidelines_status: Option<std::sync::mpsc::Receiver<bool>>,
     live_claim: Option<Arc<provider::ConversationClaim>>,
@@ -631,7 +639,7 @@ impl ChatPane {
         // The caller is this pane's target, fixed here before the gate and
         // launch run; nothing later can re-attribute the chat's task or
         // browser calls.
-        let (deferred_live, launch) = match policy {
+        let (deferred_live, preview) = match policy {
             policy::ChatLaunchPolicy::Live { services } => (
                 Some(DeferredLive {
                     services,
@@ -645,16 +653,7 @@ impl ChatPane {
                 }),
                 None,
             ),
-            policy::ChatLaunchPolicy::Preview(preview) => {
-                let mcp_servers = mcp_servers(&controller.target.session_uid, cx);
-                let launch = (|| -> Result<_> {
-                    let program = claude_program()?;
-                    let provider = Arc::new(Provider::new(preview, &program)?);
-                    provider.prepare()?;
-                    start_runtime(&provider, saved.cwd.clone(), mcp_servers)
-                })();
-                (None, Some(launch))
-            }
+            policy::ChatLaunchPolicy::Preview(preview) => (None, Some(preview)),
         };
         let mut pane = Self {
             controller,
@@ -663,6 +662,8 @@ impl ChatPane {
             deferred_live,
             remote: None,
             durable_open_saved: false,
+            #[cfg(unix)]
+            preview_start: None,
             durable_open_save: None,
             notification_attention: Default::default(),
             guidelines_status: None,
@@ -699,18 +700,67 @@ impl ChatPane {
             pane.init_live_tab(cx);
             pane.load_launch_defaults(cx);
         }
-        match launch {
-            None => {}
-            Some(Ok((runtime, events))) => pane.attach_runtime(runtime, events, cx),
-            Some(Err(error)) => {
-                pane.shutdown_runtime(cx);
-                pane.view.update(cx, |view, cx| {
-                    view.set_status_error(format!("Claude unavailable: {error:#}"), cx)
-                });
-            }
+        if let Some(preview) = preview {
+            pane.connect_preview_agent(preview, cx);
         }
         pane
     }
+
+    fn connect_preview_agent(
+        &mut self,
+        preview: Arc<gitterm_core::preview::Preview>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(unix)]
+        {
+            let root = preview.root().to_path_buf();
+            let cwd = self.saved.cwd.clone();
+            let uid = self.controller.target.session_uid.clone();
+            let tools = cx
+                .try_global::<crate::task_host::GpuiTaskHost>()
+                .map_or_else(Default::default, |host| {
+                    host.0.read(cx).preview_claude_tools(&uid)
+                });
+            self.view.update(cx, |view, cx| {
+                view.set_read_only(Some("Starting Claude Preview agent".into()), cx);
+            });
+            let launch = cx
+                .background_executor()
+                .spawn(preview_agent::launch(root, cwd, uid, tools));
+            self.preview_start = Some(cx.spawn(async move |pane, cx| {
+                let result = launch.await;
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.preview_start = None;
+                    if pane.controller.runtime.is_some() {
+                        return;
+                    }
+                    match result {
+                        Ok((runtime, events)) => {
+                            pane.controller.remote = true;
+                            pane.attach_runtime(runtime, events, cx);
+                        }
+                        Err(error) => pane.view.update(cx, |view, cx| {
+                            view.set_status_error(
+                                format!("Claude Preview agent unavailable: {error:#}"),
+                                cx,
+                            );
+                        }),
+                    }
+                });
+            }));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = preview;
+            self.view.update(cx, |view, cx| {
+                view.set_status_error(
+                    "Claude Preview agent is unavailable on this platform".into(),
+                    cx,
+                )
+            });
+        }
+    }
+
     /// Shell navigation subscribes to ChatPane's typed roster events. The view
     /// has already hidden Dismiss locally; Open retains the host's worker id.
     fn forward_roster(view: &Entity<ChatView>, cx: &mut Context<Self>) -> gpui::Subscription {
@@ -1194,6 +1244,8 @@ impl ChatPane {
             deferred_live: None,
             remote: None,
             durable_open_saved: false,
+            #[cfg(unix)]
+            preview_start: None,
             durable_open_save: None,
             notification_attention: Default::default(),
             guidelines_status: None,
@@ -1421,6 +1473,10 @@ impl ChatPane {
     /// Explicit Stop also stops remote chats; app quit only detaches them.
     /// Snapshot deletion belongs to Close/Done, not process teardown.
     pub(crate) fn stop_runtime(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(unix)]
+        {
+            self.preview_start = None;
+        }
         if let Err(error) = self.stop_restoring_remote() {
             eprintln!("Stop restoring remote chat: {error:#}");
             self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
@@ -1437,6 +1493,10 @@ impl ChatPane {
         true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
+        #[cfg(unix)]
+        {
+            self.preview_start = None;
+        }
         self.finish_chat_facts(cx);
         self._history_load = None;
         self.history_loading = false;
@@ -1560,6 +1620,20 @@ impl ChatPane {
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRegistered { chat_id }) = &event {
+            #[cfg(unix)]
+            if self
+                .controller
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime._preview_agent.is_some())
+            {
+                // The agent admitted this draft. Its provider starts on the first prompt.
+                self.controller.ready = true;
+                self.view
+                    .update(cx, |view, cx| view.set_read_only(None, cx));
+                cx.notify();
+                return;
+            }
             self.agent_registered(chat_id, cx);
             return;
         }
@@ -1756,6 +1830,10 @@ impl ChatPane {
         mut events: tokio::sync::mpsc::UnboundedReceiver<RuntimeEvent>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(unix)]
+        let waiting_for_preview = runtime._preview_agent.is_some();
+        #[cfg(not(unix))]
+        let waiting_for_preview = false;
         self.controller.runtime = Some(runtime);
         self.watch_external_runs(cx);
         self.controller.just_spawned = self.controller.live;
@@ -1794,8 +1872,10 @@ impl ChatPane {
             });
         })
         .detach();
-        let view = self.view.clone();
-        cx.defer(move |cx| view.update(cx, |view, cx| view.set_read_only(None, cx)));
+        if !waiting_for_preview {
+            let view = self.view.clone();
+            cx.defer(move |cx| view.update(cx, |view, cx| view.set_read_only(None, cx)));
+        }
     }
 }
 
@@ -1892,8 +1972,11 @@ impl gpui::Focusable for ChatPane {
 /// only after completed() has joined the session thread, including cleanup.
 struct OwnedRuntime {
     session: Session,
+    #[cfg(test)]
     _lease: Option<Arc<lease::ProviderLease>>,
     _conversation: Option<Arc<provider::ConversationClaim>>,
+    #[cfg(unix)]
+    _preview_agent: Option<Box<preview_agent::ParentLink>>,
 }
 impl std::ops::Deref for OwnedRuntime {
     type Target = Session;
@@ -1913,6 +1996,8 @@ impl From<Session> for OwnedRuntime {
             session,
             _lease: None,
             _conversation: None,
+            #[cfg(unix)]
+            _preview_agent: None,
         }
     }
 }
@@ -2021,6 +2106,12 @@ impl RuntimeShutdown {
                             eprintln!("Reap preview Claude: {error}");
                             errors.push(error);
                         }
+                        #[cfg(unix)]
+                        if let Some(agent) = session._preview_agent.take()
+                            && let Err(error) = agent.join()
+                        {
+                            errors.push(error);
+                        }
                     }
                     ShutdownCommand::Persist(receipt, reply) => {
                         let result = receipt
@@ -2057,9 +2148,15 @@ impl RuntimeShutdown {
     pub(crate) fn begin_quit(&self) {
         self.maintenance.begin(crate::lifetime::DRAIN_TIMEOUT);
     }
-    fn enqueue(&self, session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
+    fn enqueue(&self, mut session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
+        #[cfg(unix)]
+        if let Some(agent) = &mut session._preview_agent {
+            agent.stop();
+            session.request_shutdown();
+        }
         // Preview has no persistent recorder, and uses this token to cancel
         // its auth gate. Live quit/Park-Stop must retain snapshots instead.
+        #[cfg(test)]
         if session._lease.is_some() {
             session.close_turn_snapshots();
         }
@@ -2226,6 +2323,7 @@ pub(crate) fn dismiss_notice(
 /// The running preview task host's task and browser servers for a chat
 /// attributed to `caller`. Both gate every call server-side. Without a host
 /// the chat launches with no MCP server, and the first such launch says why.
+#[cfg(test)]
 fn mcp_servers(
     caller: &str,
     cx: &gpui::App,
@@ -2311,15 +2409,11 @@ fn validate_live_host(
     );
     Ok(())
 }
-fn claude_program() -> Result<PathBuf> {
-    find_claude(
-        std::env::var_os("PATH"),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
-}
+
 /// Resolve only; neither --version nor any real CLI subcommand runs here.
 /// A Finder/Dock launch gets a minimal PATH, so also search the install
 /// folders Iced adds for terminal tabs (`src/harness/claude.rs` `extra_bin_dirs`).
+#[cfg(test)]
 fn find_claude(path: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Result<PathBuf> {
     let mut dirs: Vec<PathBuf> = path
         .map(|path| std::env::split_paths(&path).collect())
@@ -2382,6 +2476,7 @@ mod appearance_tests {
 
 /// Starts the runtime. A folder refusal is reported alone: the sign-in hint
 /// is only attached to failures where sign-in can be the cause.
+#[cfg(test)]
 fn start_runtime(
     provider: &Arc<Provider>,
     cwd: PathBuf,

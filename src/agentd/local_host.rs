@@ -632,7 +632,7 @@ impl LocalHost {
         local: bool,
     ) -> Result<ChatAttachment, Status> {
         if start.workspace_uid.is_some() {
-            self.open_durable(start, after, None)
+            self.open_durable(start, after, None, true)
         } else {
             self.start_recorded(start, after, false, local)
         }
@@ -644,6 +644,7 @@ impl LocalHost {
         start: RemoteClaudeChatStart,
         after: Option<u64>,
         snapshots: Option<ClaudeSnapshots>,
+        launch: bool,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
@@ -740,9 +741,9 @@ impl LocalHost {
             .map_err(Status::internal)?;
         drop(records);
         drop(link);
-        // Registration is durable before the attach can start the provider.
+        // Registration is durable before the provider can start.
         let attachment = chats
-            .start_reserved(&id, after)
+            .open_reserved(&id, after, launch)
             .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
         self.registered(&id);
         Ok(attachment)

@@ -1340,10 +1340,15 @@ impl ClaudeChatRegistry {
         chat.attach(after_seq, true)
     }
 
-    /// Start the initial launch after its durable registration has committed.
-    pub fn start_reserved(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment> {
+    /// Open the initial stream after its durable registration has committed.
+    pub fn open_reserved(
+        &self,
+        chat_id: &str,
+        after_seq: Option<u64>,
+        launch: bool,
+    ) -> Option<ChatAttachment> {
         let chat = self.lock().get(chat_id).cloned()?;
-        chat.attach_with_identity(after_seq, false, None, true)
+        chat.attach_with_identity(after_seq, false, None, launch)
     }
 
     pub fn get(&self, chat_id: &str) -> Option<Arc<Chat>> {
