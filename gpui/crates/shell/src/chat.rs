@@ -1788,7 +1788,7 @@ impl ChatPane {
             {
                 self.remember_choice(change, cx);
             }
-            self.pending.push(update);
+            self.queue_runtime_update(update);
             if let Some(event) = &attention_event {
                 self.notification_attention.event(
                     event,
@@ -1840,6 +1840,35 @@ impl ChatPane {
                 .update(cx, |view, cx| view.set_read_only(stopped, cx));
         }
     }
+    fn queue_runtime_update(&mut self, update: Update) {
+        use gitterm_gpui_chat::adapter::Presentation::Append;
+        if self.controller.live
+            && self.controller.config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+            && update.receipts.is_empty()
+            && let (Some(Append(previous)), Some(Append(next))) = (
+                self.pending
+                    .last_mut()
+                    .and_then(|pending| pending.presentation.as_mut()),
+                update.presentation.as_ref(),
+            )
+        {
+            match (previous.as_mut_slice(), next.as_slice()) {
+                (
+                    [AgentEvent::Harness(HarnessEvent::TextDelta(previous))],
+                    [AgentEvent::Harness(HarnessEvent::TextDelta(next))],
+                )
+                | (
+                    [AgentEvent::Harness(HarnessEvent::ThinkingDelta(previous))],
+                    [AgentEvent::Harness(HarnessEvent::ThinkingDelta(next))],
+                ) => {
+                    previous.push_str(next);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.pending.push(update);
+    }
     #[cfg(test)]
     fn install_runtime(
         &mut self,
@@ -1880,15 +1909,37 @@ impl ChatPane {
         }
         let source = self.controller.source.clone();
         self.awaiting_resume = self.controller.live && self.saved.session_id.is_some();
+        let batch_size = if self.controller.live
+            && self.controller.config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+        {
+            64
+        } else {
+            1
+        };
         cx.spawn(async move |pane, cx| {
-            while let Some(event) = events.recv().await {
+            let mut batch = Vec::with_capacity(batch_size);
+            while events.recv_many(&mut batch, batch_size).await != 0 {
+                let full_batch = batch_size > 1 && batch.len() == batch_size;
                 if pane
                     .update(cx, |pane, cx| {
-                        pane.receive_runtime_event(&source, event, cx);
+                        #[cfg(test)]
+                        let started = std::time::Instant::now();
+                        for event in batch.drain(..) {
+                            pane.receive_runtime_event(&source, event, cx);
+                        }
+                        #[cfg(test)]
+                        crate::typing_redraw_tests::RUNTIME_APPLY_TIME.with(|duration| {
+                            if let Some(elapsed) = duration.get() {
+                                duration.set(Some(elapsed + started.elapsed()));
+                            }
+                        });
                     })
                     .is_err()
                 {
                     break;
+                }
+                if full_batch {
+                    tokio::task::yield_now().await;
                 }
             }
             let _ = pane.update(cx, |pane, cx| {
@@ -1928,6 +1979,44 @@ impl ChatPane {
         self.install_runtime(runtime, events, window, cx);
         Ok(())
     }
+    pub(crate) fn live_claude_event_fixture(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> tokio::sync::mpsc::UnboundedSender<RuntimeEvent> {
+        self.controller.live = true;
+        self.controller.remote = true;
+        let target = self.controller.target.clone();
+        let config = self.controller.config.clone();
+        let adapter = &mut self.controller.adapter;
+        adapter.bind_session(Some("live-event-budget".into()));
+        let (ticket, _) = adapter
+            .begin_history(target.clone(), config.clone())
+            .unwrap();
+        let history = (0..10_000)
+            .map(|_| AgentEvent::user_prompt("fixture history"))
+            .collect();
+        let update = adapter
+            .complete_history(&ticket, &target, config.backend(), Ok(history))
+            .unwrap()
+            .unwrap();
+        self.pending.push(update);
+        self.changed(cx);
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.attach_runtime(
+            OwnedRuntime {
+                session: Session::from_port(commands, false),
+                _lease: None,
+                _conversation: None,
+                #[cfg(unix)]
+                _preview_agent: None,
+            },
+            receiver,
+            cx,
+        );
+        events
+    }
+
     /// The provider acknowledged the launch.
     pub(crate) fn runtime_ready(&self) -> bool {
         self.controller.ready

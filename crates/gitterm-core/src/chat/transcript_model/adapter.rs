@@ -626,13 +626,15 @@ impl ChatAdapter {
         };
         observer(&event, &effects);
         let mut receipts = Vec::new();
-        for attempt in self.attempts.values_mut().filter(|a| {
-            a.request
-                .as_ref()
-                .is_some_and(|r| resolved_requests.contains(r))
-        }) {
-            attempt.receipt.state = ReceiptState::Resolved;
-            receipts.push(attempt.receipt.clone());
+        if !resolved_requests.is_empty() {
+            for attempt in self.attempts.values_mut().filter(|a| {
+                a.request
+                    .as_ref()
+                    .is_some_and(|r| resolved_requests.contains(r))
+            }) {
+                attempt.receipt.state = ReceiptState::Resolved;
+                receipts.push(attempt.receipt.clone());
+            }
         }
         match &event {
             AgentEvent::Harness(HarnessEvent::MessageLifecycle {
