@@ -10137,18 +10137,14 @@ impl App {
             .iter()
             .map(|(index, slot)| (*index, slot))
             .collect();
-        // Skip closed rows reopened on the same checkout. A workspace that
-        // owns chats keeps its row when it shares a checkout.
+        // Closed rows are distinct workspace identities, even when an open
+        // workspace uses the same checkout. Reopen paths remove the row via
+        // `take_closed_workspace` when they actually move it back to open.
         for (index, closed) in self.closed_workspace_configs.iter().enumerate() {
-            let already_active = configs.iter().any(|c| {
-                c.active && c.dir == closed.dir && c.chats.is_empty() && closed.chats.is_empty()
-            });
-            if !already_active {
-                if let Some(slot) = closed_uid_slots.get(&index) {
-                    uid_slots.push((configs.len(), (*slot).clone()));
-                }
-                configs.push(closed.clone());
+            if let Some(slot) = closed_uid_slots.get(&index) {
+                uid_slots.push((configs.len(), (*slot).clone()));
             }
+            configs.push(closed.clone());
         }
         (configs, uid_slots)
     }
