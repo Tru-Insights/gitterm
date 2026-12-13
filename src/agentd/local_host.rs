@@ -160,12 +160,14 @@ impl LocalHost {
         let path = root.join("chats.json");
         let acp_path = root.join("acp-chats.json");
         let mut records = read_records(&path)?;
-        let acp_records = read_records(&acp_path)?;
+        let mut acp_records = read_records(&acp_path)?;
         if records.iter().any(|record| record.acp.is_some())
             || acp_records.iter().any(|record| record.acp.is_none())
         {
             return Err("chat record is in the wrong backend registry file".into());
         }
+        acp::recover_children(&acp_path, &mut acp_records)?;
+        gitterm_core::remote::phone::claude_chats::sweep_acp_journals(root)?;
         records.extend(acp_records);
         let delivery_path = root.join("deliveries.json");
         let closed_path = root.join("closed-chats.json");
@@ -480,6 +482,8 @@ impl LocalHost {
                 busy: false,
                 turn_ended: true,
                 rate_limit_json: None,
+                acp_attention: None,
+                acp_awaiting_input: None,
             })
             .collect();
         app.panes = panes.chats;
@@ -997,13 +1001,14 @@ impl LocalHost {
         }
     }
     fn registered(&self, chat_id: &str) {
-        if !self
-            .records
-            .lock()
-            .expect("registry poisoned")
-            .get(chat_id)
-            .is_some_and(|record| record.start.gitterm_tools)
-        {
+        let (tools, acp) = {
+            let records = self.records.lock().expect("registry poisoned");
+            let Some(record) = records.get(chat_id) else {
+                return;
+            };
+            (record.start.gitterm_tools, record.acp.is_some())
+        };
+        if !tools && !acp {
             return;
         }
         let Some(info) = self
@@ -1018,30 +1023,37 @@ impl LocalHost {
         if link.sender.is_none() {
             return;
         }
-        if !link.replay_done {
-            link.replayed.insert(info.session_uid.clone());
+        if tools {
+            if !link.replay_done {
+                link.replayed.insert(info.session_uid.clone());
+            }
+            link.announced.insert(info.session_uid.clone());
         }
-        link.announced.insert(info.session_uid.clone());
         let sender = link.sender.as_ref().expect("linked sender");
-        let _ = sender.send(Ok(TaskHostEvent {
-            message: Some(task_host_event::Message::ChatRegistered(ChatRegistered {
-                session_uid: info.session_uid.clone(),
-                chat_session_id: info.claude_session_id.clone().unwrap_or_default(),
-                agent_chat_id: info.chat_id,
-                claude_session_id: info.claude_session_id,
-                workspace: info.workspace,
-                cwd: info.cwd,
-            })),
-        }));
+        if tools {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::ChatRegistered(ChatRegistered {
+                    session_uid: info.session_uid.clone(),
+                    chat_session_id: info.claude_session_id.clone().unwrap_or_default(),
+                    agent_chat_id: info.chat_id,
+                    claude_session_id: info.claude_session_id,
+                    workspace: info.workspace,
+                    cwd: info.cwd,
+                })),
+            }));
+        }
         let _ = sender.send(Ok(TaskHostEvent {
             message: Some(task_host_event::Message::ChatState(ChatState {
                 session_uid: info.session_uid,
                 busy: info.activity != ChatActivity::Idle,
                 turn_ended: false,
                 rate_limit_json: None,
+                acp_attention: None,
+                acp_awaiting_input: acp.then_some(info.activity == ChatActivity::AwaitingInput),
             })),
         }));
     }
+
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
@@ -1317,6 +1329,8 @@ impl ChatEventWatcher for LocalHost {
                 session_uid: uid.clone(),
                 busy,
                 turn_ended: matches!(event, HarnessEvent::TurnCompleted { .. }),
+                acp_attention: None,
+                acp_awaiting_input: None,
                 rate_limit_json: match event {
                     HarnessEvent::TurnCompleted {
                         rate_limit: Some(reading),

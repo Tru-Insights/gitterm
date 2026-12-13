@@ -35,6 +35,7 @@ pub(crate) struct ChatAttention {
     reason: Option<AttentionReason>,
     front: bool,
     pending: HashSet<String>,
+    acp: Option<(bool, bool)>,
     since: Option<Instant>,
     pub(crate) wake: Option<WakeReason>,
 }
@@ -74,6 +75,45 @@ impl ChatAttention {
             self.working();
         }
     }
+    pub(crate) fn acp_busy(&self) -> Option<bool> {
+        self.acp.map(|(busy, _)| busy)
+    }
+
+    pub(crate) fn acp_state(
+        &mut self,
+        busy: bool,
+        awaiting: bool,
+        attention: Option<AttentionReason>,
+        hidden: bool,
+    ) -> bool {
+        let old = self.acp.replace((busy, awaiting));
+        let before = self.reason;
+        if awaiting {
+            let reason = AttentionReason::HumanInputRequired;
+            if self.wake.is_none() {
+                self.wake = WakeReason::for_attention(reason);
+            }
+            self.set(reason);
+        } else {
+            if old.is_some_and(|(_, awaiting)| awaiting) {
+                self.pending.clear();
+                self.working();
+            }
+        }
+        if hidden && let Some(reason) = attention {
+            if self.wake.is_none() {
+                self.wake = WakeReason::for_attention(reason);
+            }
+            if reason == AttentionReason::CompletedUnread && self.front {
+                self.reason = None;
+                self.since = None;
+            } else {
+                self.set(reason);
+            }
+        }
+        before != self.reason || (hidden && old.unwrap_or_default() != (busy, awaiting))
+    }
+
     fn set(&mut self, reason: AttentionReason) {
         if self.reason != Some(reason) {
             self.since = Some(Instant::now());
@@ -179,7 +219,9 @@ fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
             let attention = &chat.notification_attention;
             SessionAttention {
                 kind: attention.reason.map(kind),
-                pending: attention.pending.len(),
+                pending: attention.pending.len().max(usize::from(
+                    attention.acp.is_some_and(|(_, awaiting)| awaiting),
+                )),
                 running: chat.is_working(),
                 reason: attention.reason,
                 waiting: attention

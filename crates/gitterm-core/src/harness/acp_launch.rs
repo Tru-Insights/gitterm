@@ -174,8 +174,12 @@ pub struct Launch {
     pub program: PathBuf,
     pub snapshots: Box<dyn SnapshotRecorder>,
     pub(crate) strict_resume: bool,
+    pub(crate) register_process: Option<ProcessRegistration>,
     pub(crate) confirm_identity: Option<IdentityConfirmation>,
 }
+
+#[cfg(feature = "acp-host")]
+pub(crate) type ProcessRegistration = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
 
 #[cfg(feature = "acp-host")]
 pub(crate) type IdentityConfirmation = Box<dyn FnOnce(&str) -> Result<(), String> + Send>;
@@ -184,6 +188,15 @@ pub(crate) type IdentityConfirmation = Box<dyn FnOnce(&str) -> Result<(), String
 impl Launch {
     pub fn require_resume_identity(mut self) -> Self {
         self.strict_resume = true;
+        self
+    }
+
+    /// Persist ownership before sending any ACP request to the child.
+    pub fn with_process_registration(
+        mut self,
+        register: impl FnOnce(u32) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        self.register_process = Some(Box::new(register));
         self
     }
 
@@ -209,6 +222,7 @@ pub fn local_launch(
         program,
         snapshots,
         strict_resume: false,
+        register_process: None,
         confirm_identity: None,
     }
 }

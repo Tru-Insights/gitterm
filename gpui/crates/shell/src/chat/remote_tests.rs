@@ -360,6 +360,7 @@ fn call(f: &Fixture, cx: &mut gpui::VisualTestContext) -> Call {
 fn opened(call: &Call, head: u64, gap: bool) {
     call.frames
         .send(Ok(ClaudeChatFrame::Opened(ClaudeChatOpened {
+            runtime_generation: None,
             chat_id: "placeholder-chat".into(),
             attached: true,
             claude_session_id: "placeholder-session".into(),
@@ -1407,6 +1408,7 @@ fn agent_hosted_reopen_places_late_roster_without_an_app_task_store(cx: &mut gpu
     stream
         .frames
         .send(Ok(ClaudeChatFrame::Opened(ClaudeChatOpened {
+            runtime_generation: None,
             chat_id: "late-roster-agent-handle".into(),
             attached: true,
             claude_session_id: "late-roster-session".into(),

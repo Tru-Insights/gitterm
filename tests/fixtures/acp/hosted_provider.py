@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 cwd = Path.cwd()
@@ -43,6 +44,12 @@ for line in sys.stdin:
         ]}}
     elif method == "session/prompt":
         assert sid == params["sessionId"]
+        if (cwd / "pause-prompt").exists():
+            (cwd / "prompt-entered").touch()
+            for _ in range(100):
+                if not (cwd / "pause-prompt").exists():
+                    break
+                time.sleep(0.1)
         emit(method="session/request_permission", id=900, params={
             "sessionId": sid,
             "toolCall": {"toolCallId": "fixture-tool", "title": "Fixture tool", "kind": "execute"},
@@ -63,3 +70,10 @@ for line in sys.stdin:
         result = {"stopReason": "end_turn"}
     if "id" in frame:
         emit(id=frame["id"], result=result)
+
+# Keep a crashed host's fixture child around long enough to test startup
+# recovery. Ordinary shutdown and replacement providers use the same protocol.
+for _ in range(100):
+    if not (cwd / "keep-provider-after-eof").exists():
+        break
+    time.sleep(0.2)

@@ -30,6 +30,11 @@ use crate::harness::claude::ClaudeSessionConfig;
 #[cfg(feature = "acp-host")]
 mod acp_journal;
 
+#[cfg(feature = "acp-host")]
+pub fn sweep_acp_journals(root: &std::path::Path) -> Result<(), String> {
+    acp_journal::sweep(root)
+}
+
 /// Replay buffer bounds per chat. A long turn streams a few thousand
 /// events (text deltas dominate), so 8192 covers a turn or several; the
 /// byte cap bounds a chat whose events are large (a Write tool call
@@ -97,6 +102,10 @@ impl EventBuffer {
     }
 
     pub fn push(&mut self, event: SeqEvent) {
+        self.push_with_eviction(event, |_| {});
+    }
+
+    fn push_with_eviction(&mut self, event: SeqEvent, mut evicted: impl FnMut(SeqEvent)) {
         self.bytes += event.json.len();
         self.events.push_back(event);
         while self.events.len() > 1
@@ -107,6 +116,7 @@ impl EventBuffer {
             };
             self.bytes -= old.json.len();
             self.evicted_through = old.seq;
+            evicted(old);
         }
     }
 
@@ -396,6 +406,7 @@ pub struct ChatOpened {
     pub claude_session_id: Option<String>,
     pub head_seq: u64,
     pub gap: bool,
+    pub runtime_generation: Option<String>,
 }
 
 /// Events still in force, kept outside the replay buffer.
@@ -542,6 +553,7 @@ pub struct Chat {
     clock: ChatClock,
     watcher: Watcher,
     acp: bool,
+    runtime_generation: Option<String>,
     #[cfg(feature = "acp-host")]
     journal: OnceLock<acp_journal::Journal>,
 }
@@ -586,6 +598,7 @@ impl Chat {
             clock: Arc::new(SystemTime::now),
             watcher: Arc::default(),
             acp: false,
+            runtime_generation: None,
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
         })
@@ -659,6 +672,9 @@ impl Chat {
         command: HarnessCommand,
         request: Option<u64>,
     ) -> Result<(), String> {
+        if self.is_acp() {
+            return Err("chat is not running".into());
+        }
         self.send_inner(command, Some(request))
     }
 
@@ -868,11 +884,14 @@ impl Chat {
             exited: matches!(event, HarnessEvent::ProcessExited { .. }),
         };
         state.track(&self.chat_id, event, &seq_event);
-        state.buffer.push(seq_event.clone());
-        #[cfg(feature = "acp-host")]
-        if let Some(journal) = self.journal.get() {
-            journal.record(seq_event.clone());
-        }
+        state
+            .buffer
+            .push_with_eviction(seq_event.clone(), |_evicted| {
+                #[cfg(feature = "acp-host")]
+                if let Some(journal) = self.journal.get() {
+                    journal.record(_evicted);
+                }
+            });
         state.last_activity = (self.clock)();
         // Sent under the lock, so an attach (which subscribes under it
         // too) sees each event either in its replay or live, never both
@@ -886,6 +905,10 @@ impl Chat {
         if matches!(event, HarnessEvent::TurnCompleted { .. }) {
             self.flush_delivery();
         }
+    }
+
+    pub fn activity(&self) -> ChatActivity {
+        self.lock().activity()
     }
 
     pub fn info(&self) -> Option<ChatInfo> {
@@ -914,6 +937,23 @@ impl Chat {
         attached: bool,
     ) -> Option<ChatAttachment> {
         self.attach_with_identity(after_seq, attached, None)
+    }
+
+    #[cfg(feature = "acp-host")]
+    pub fn attach_acp(
+        self: &Arc<Self>,
+        after_seq: Option<u64>,
+        generation: Option<&str>,
+        attached: bool,
+    ) -> Option<ChatAttachment> {
+        // A cursor from a different runtime cannot describe this event stream.
+        let after_seq = if generation.is_some() && generation != self.runtime_generation.as_deref()
+        {
+            Some(0)
+        } else {
+            after_seq
+        };
+        self.attach(after_seq, attached)
     }
 
     fn attach_with_identity(
@@ -955,20 +995,17 @@ impl Chat {
             },
         };
         #[cfg(feature = "acp-host")]
-        let (gap, covered, journal_replay) = {
-            let catch_up = after_seq
-                .filter(|after| gap && *after < head)
-                .and_then(|after| {
-                    self.journal
-                        .get()?
-                        .replay(after, head)
-                        .map(|replay| (after, replay))
-                });
-            match catch_up {
-                Some((after, replay)) => (false, after, Some(replay)),
-                None => (gap, covered, None),
-            }
-        };
+        let journal_replay = after_seq
+            .filter(|after| gap && *after < state.buffer.evicted_through)
+            .and_then(|after| {
+                let through = state.buffer.evicted_through;
+                Some(JournalReplay {
+                    through,
+                    events: self.journal.get()?.replay(after, through)?,
+                    tail: state.buffer.after(through).ok()?,
+                    redelivered: state.standing.through(after),
+                })
+            });
         let redelivered = state.standing.through(covered);
         state.attached += 1;
         state.last_activity = (self.clock)();
@@ -978,6 +1015,7 @@ impl Chat {
             claude_session_id: state.claude_session_id.clone(),
             head_seq: head,
             gap,
+            runtime_generation: self.runtime_generation.clone(),
         };
         drop(state);
         self.process.start();
@@ -1011,7 +1049,15 @@ pub struct ChatAttachment {
     /// Agent attachments keep their existing on-disk history lookup.
     pub history: Option<Vec<serde_json::Value>>,
     #[cfg(feature = "acp-host")]
-    pub journal_replay: Option<mpsc::Receiver<Result<SeqEvent, String>>>,
+    pub journal_replay: Option<JournalReplay>,
+}
+
+#[cfg(feature = "acp-host")]
+pub struct JournalReplay {
+    pub through: u64,
+    pub events: mpsc::Receiver<Result<SeqEvent, String>>,
+    pub tail: Vec<SeqEvent>,
+    pub redelivered: Vec<SeqEvent>,
 }
 
 impl Drop for ChatAttachment {
@@ -1285,8 +1331,9 @@ impl ClaudeChatRegistry {
         tools: bool,
         allowed: bool,
         watcher: Arc<dyn ChatEventWatcher>,
+        journal_root: PathBuf,
     ) -> Result<Arc<Chat>, String> {
-        let journal = acp_journal::Journal::open()?;
+        let journal = acp_journal::Journal::open(journal_root);
         let mut chats = self.lock();
         if chats.contains_key(&chat_id) {
             return Err("chat runtime already registered".into());
@@ -1348,6 +1395,9 @@ impl ClaudeChatRegistry {
             live,
             clock: self.clock.clone(),
             acp: acp_watcher.is_some(),
+            runtime_generation: acp_watcher
+                .is_some()
+                .then(|| uuid::Uuid::new_v4().to_string()),
             watcher: acp_watcher.unwrap_or_else(|| self.watcher.clone()),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),

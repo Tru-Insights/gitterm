@@ -1014,14 +1014,19 @@ impl GitTermAgent for GitTermAgentService {
             if attach.chat_id.is_empty() {
                 let start = serde_json::from_str(&attach.start_json)
                     .map_err(|_| Status::invalid_argument("invalid ACP open JSON"))?;
-                host.open_durable_acp(root, start, Some(attach.after_seq.unwrap_or(0)))
+                host.open_durable_acp(root, start, Some(attach.after_seq.unwrap_or(0)), None)
             } else {
                 if !attach.start_json.is_empty() {
                     return Err(Status::invalid_argument(
                         "ACP attach cannot change launch configuration",
                     ));
                 }
-                host.attach_acp(root, &attach.chat_id, Some(attach.after_seq.unwrap_or(0)))
+                host.attach_acp(
+                    root,
+                    &attach.chat_id,
+                    Some(attach.after_seq.unwrap_or(0)),
+                    attach.runtime_generation.as_deref(),
+                )
             }
         })
         .await
@@ -1396,6 +1401,21 @@ async fn relay_claude_chat(
 ) {
     let chat_id = attachment.opened.chat_id.clone();
     let gone = |why: &str| eprintln!("[agent] claude_chat {chat_id}: {why}; detaching");
+    // A rotated segment or a saturated journal is an ordinary replay gap.
+    // Resolve that before announcing the position to the client.
+    let journal = if let Some(mut journal) = attachment.journal_replay.take() {
+        match journal.events.recv().await {
+            Some(Ok(first)) => {
+                attachment.opened.gap = false;
+                attachment.redelivered = journal.redelivered;
+                attachment.replay = journal.tail;
+                Some((first, journal.events, journal.through))
+            }
+            Some(Err(_)) | None => None,
+        }
+    } else {
+        None
+    };
     if sequenced {
         let opened = &attachment.opened;
         let message = ClaudeChatServerMessage {
@@ -1405,6 +1425,7 @@ async fn relay_claude_chat(
                 claude_session_id: opened.claude_session_id.clone().unwrap_or_default(),
                 head_seq: opened.head_seq,
                 gap: opened.gap,
+                runtime_generation: opened.runtime_generation.clone(),
             }),
             ..Default::default()
         };
@@ -1418,14 +1439,9 @@ async fn relay_claude_chat(
         }
     }
     let mut position = 0;
-    match send_live(&tx, std::mem::take(&mut attachment.replay), &mut position).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(()) => return gone("client went away during replay"),
-    }
-    if let Some(mut journal) = attachment.journal_replay.take() {
-        let mut last = None;
-        while let Some(event) = journal.recv().await {
+    if let Some((first, mut journal, through)) = journal {
+        let mut next = Some(Ok(first));
+        while let Some(event) = next {
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
@@ -1433,7 +1449,7 @@ async fn relay_claude_chat(
                     return;
                 }
             };
-            last = Some(event.seq);
+            position = event.seq;
             if tx
                 .send(Ok(chat_event_message(&event, false)))
                 .await
@@ -1441,15 +1457,21 @@ async fn relay_claude_chat(
             {
                 return gone("client went away during journal replay");
             }
+            next = journal.recv().await;
         }
-        if last != Some(attachment.position) {
+        if position != through {
             let _ = tx
                 .send(Err(Status::data_loss(
-                    "ACP journal replay did not reach the attach position",
+                    "ACP journal replay did not reach the buffer floor",
                 )))
                 .await;
             return;
         }
+    }
+    match send_live(&tx, std::mem::take(&mut attachment.replay), &mut position).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(()) => return gone("client went away during replay"),
     }
     position = attachment.position;
 
@@ -1750,6 +1772,11 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
 
     let expected_token = Arc::new(config.auth_token.clone());
     let own_token = super::local_host::own_token(&config.store_dir)?;
+    // Hold the fence across recovery, serving and provider shutdown. A second
+    // agent pointed at this store must never signal first agent's live providers.
+    let _acp_store =
+        gitterm_core::state_lock::StateLock::acquire_named(&config.store_dir, ".acp-chats.lock")
+            .map_err(|error| error.to_string())?;
     let mut service = GitTermAgentService::with_claude_chat_limits(
         config.agent_name.clone(),
         config.claude_chat_limits,
@@ -2510,6 +2537,7 @@ mod tests {
                 super::super::protocol::v6::ClaudeChatAttach {
                     chat_id: chat_id.to_string(),
                     after_seq,
+                    runtime_generation: None,
                     start_json: start.to_string(),
                 },
             )),

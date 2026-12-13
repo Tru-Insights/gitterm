@@ -25,7 +25,6 @@ pub const LOCAL_HOST_CAPABILITY: &str = "local_host";
 pub const ACP_CHAT_CAPABILITY: &str = "acp_chat";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemoteAcpChatStart {
     pub workspace_uid: String,
     pub session_uid: String,
@@ -496,6 +495,7 @@ struct RemoteChatLink<B> {
     attached_once: bool,
     /// The last sequenced event forwarded to the tab.
     last_seq: u64,
+    runtime_generation: Option<String>,
     /// The current stream resumed without a gap: the tab already has every
     /// redelivered event except, possibly, a runtime request.
     replay_only: bool,
@@ -532,6 +532,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             chat_id,
             attached_once: false,
             last_seq: 0,
+            runtime_generation: None,
             replay_only: false,
             open_requests: Default::default(),
             queued: VecDeque::new(),
@@ -576,11 +577,16 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     return;
                 }
             }
-            let open = match &self.chat_id {
-                None => ClaudeChatOpen::Start {
+            let open = match (&self.chat_id, &self.runtime_generation) {
+                (None, _) => ClaudeChatOpen::Start {
                     start_json: self.start_json.clone(),
                 },
-                Some(chat_id) => ClaudeChatOpen::Chat {
+                (Some(chat_id), Some(generation)) => ClaudeChatOpen::AcpChat {
+                    chat_id: chat_id.clone(),
+                    after_seq: self.last_seq,
+                    runtime_generation: generation.clone(),
+                },
+                (Some(chat_id), None) => ClaudeChatOpen::Chat {
                     chat_id: chat_id.clone(),
                     after_seq: self.attached_once.then_some(self.last_seq),
                 },
@@ -835,16 +841,32 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             info.head_seq,
             info.gap
         ));
+        let restarted = !first && self.runtime_generation != info.runtime_generation;
+        self.runtime_generation = info.runtime_generation;
         self.chat_id = Some(info.chat_id);
         self.backoff = RECONNECT_FIRST_DELAY;
+        if !first && (restarted || info.gap) && self.backend.replays_initial_history() {
+            self.queued
+                .retain(|command| !matches!(command, HarnessCommand::Answer { .. }));
+            for request_id in self.open_requests.drain() {
+                if self
+                    .events
+                    .send(HarnessEvent::RuntimeRequestResolved { request_id })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
         // From the head on, unless the agent is replaying what we missed.
-        self.replay_only = !first && !info.gap;
+        self.replay_only = !first && !restarted && !info.gap;
         if !self.replay_only {
-            self.last_seq = if first && !info.gap && self.backend.replays_initial_history() {
-                0
-            } else {
-                info.head_seq
-            };
+            self.last_seq =
+                if (first || restarted) && !info.gap && self.backend.replays_initial_history() {
+                    0
+                } else {
+                    info.head_seq
+                };
             self.open_requests.clear();
         }
         if first {
@@ -854,7 +876,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         self.events
             .send(HarnessEvent::RemoteReconnected {
                 machine: self.machine.clone(),
-                history_gap: info.gap,
+                history_gap: restarted || info.gap,
             })
             .is_ok()
     }

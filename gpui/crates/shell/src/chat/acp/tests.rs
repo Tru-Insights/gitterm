@@ -57,8 +57,64 @@ impl crate::remote_client::RemoteClient for CaptureAgent {
     }
 }
 
+fn isolated_launch_probe(name: &str) -> Option<PathBuf> {
+    if let Some(trace) = std::env::var_os("GITTERM_TEST_ACP_LAUNCH_TRACE") {
+        return Some(trace.into());
+    }
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let trace = root.path().join("launches");
+    for program in ["agy", "opencode"] {
+        super::super::tests::script(
+            root.path(),
+            program,
+            "#!/bin/sh\nprintf '%s\n' \"$0\" >> \"$GITTERM_TEST_ACP_LAUNCH_TRACE\"\n",
+        );
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("chat::acp::tests::{name}"),
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+        .env("TMPDIR", root.path())
+        .env("GITTERM_V6_CONFIG_DIR", root.path().join("config"))
+        .env("GITTERM_TEST_ACP_LAUNCH_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!trace.exists(), "GPUI launched a provider");
+    None
+}
+
 #[gpui::test]
 fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAppContext) {
+    let Some(trace) =
+        isolated_launch_probe("saved_acp_opens_its_recorded_checkout_through_the_agent")
+    else {
+        return;
+    };
+    for program in ["agy", "opencode"] {
+        // Positive control for the same PATH resolver and OS process creation.
+        let resolved = acp_launch::resolve_program(program).unwrap();
+        assert_eq!(resolved, trace.parent().unwrap().join(program));
+        assert!(
+            std::process::Command::new(resolved)
+                .arg("acp")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 2);
+    std::fs::remove_file(&trace).unwrap();
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let (root, preview) = super::super::tests::fixture();
@@ -132,9 +188,24 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
         );
         assert_eq!(start.resume.as_deref(), Some(id));
         assert_eq!(start.config.backend(), AgentBackend::Acp(agent));
+        pane.update(cx, |pane, _| {
+            pane.set_acp_visible(false);
+            assert_eq!(pane.notification_attention.test_reason(), None);
+        });
+        cx.update(|_, cx| host_attention(&uid, true, true, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            Some(gitterm_core::attention::AttentionReason::HumanInputRequired),
+        );
+        cx.update(|_, cx| host_attention(&uid, true, false, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            None
+        );
         pane.update(cx, |pane, cx| pane.quit_runtime(cx));
     }
     shutdown.drain().unwrap();
+    assert!(!trace.exists());
 }
 
 #[gpui::test]

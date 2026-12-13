@@ -324,6 +324,7 @@ message ClaudeChatAttach {
   optional uint64 after_seq = 2;
   // The start config JSON, as in start_json. Required when chat_id is empty.
   string start_json = 3;
+  optional string runtime_generation = 4;
 }
 
 message ClaudeChatServerMessage {
@@ -356,6 +357,7 @@ message ClaudeChatOpened {
   // is replayed, the client reloads the history and continues from
   // head_seq. Redelivered state still follows.
   bool gap = 5;
+  optional string runtime_generation = 6;
 }
 
 message ClaudeChatHistoryRequest {
@@ -512,6 +514,13 @@ message ChatState {
   bool busy = 2;
   bool turn_ended = 3;
   optional string rate_limit_json = 4;
+  optional bool acp_awaiting_input = 5;
+  optional AcpAttention acp_attention = 6;
+}
+enum AcpAttention {
+  ACP_ATTENTION_UNSPECIFIED = 0;
+  ACP_ATTENTION_COMPLETED = 1;
+  ACP_ATTENTION_FAILED = 2;
 }
 message DeliveryResult {
   string id = 1;

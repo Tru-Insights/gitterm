@@ -55,6 +55,11 @@ pub enum ClaudeChatOpen {
         chat_id: String,
         after_seq: Option<u64>,
     },
+    AcpChat {
+        chat_id: String,
+        after_seq: u64,
+        runtime_generation: String,
+    },
     Start {
         start_json: String,
     },
@@ -71,6 +76,7 @@ pub struct ClaudeChatOpened {
     pub head_seq: u64,
     /// The events after the requested seq are gone: reload the history.
     pub gap: bool,
+    pub runtime_generation: Option<String>,
 }
 
 /// One message of an attached chat stream.
@@ -1005,11 +1011,23 @@ impl RemoteAgentBackend {
                 chat_id,
                 after_seq,
                 start_json: String::new(),
+                runtime_generation: None,
+            },
+            ClaudeChatOpen::AcpChat {
+                chat_id,
+                after_seq,
+                runtime_generation,
+            } => ClaudeChatAttach {
+                chat_id,
+                after_seq: Some(after_seq),
+                start_json: String::new(),
+                runtime_generation: Some(runtime_generation),
             },
             ClaudeChatOpen::Start { start_json } => ClaudeChatAttach {
                 chat_id: String::new(),
                 after_seq: acp.then_some(0),
                 start_json,
+                runtime_generation: None,
             },
         };
         let first = ClaudeChatClientMessage {
@@ -1048,6 +1066,7 @@ impl RemoteAgentBackend {
                     claude_session_id: opened.claude_session_id,
                     head_seq: opened.head_seq,
                     gap: opened.gap,
+                    runtime_generation: opened.runtime_generation,
                 }),
                 None => ClaudeChatFrame::Event {
                     json: message.event_json,

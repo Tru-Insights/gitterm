@@ -3,7 +3,7 @@
 mod acp;
 mod auth;
 mod background;
-pub(crate) use acp::live_acp_catalog;
+pub(crate) use acp::{host_attention as acp_host_attention, live_acp_catalog};
 mod checkout;
 mod controls;
 pub(crate) use controls::delegation_workspace;
@@ -499,6 +499,7 @@ pub(crate) struct ChatPane {
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
     acp_visible: tokio::sync::watch::Sender<bool>,
+    acp_attention_owner: Option<gpui::EntityId>,
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
@@ -682,6 +683,7 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            acp_attention_owner: None,
             view,
             pending: vec![],
             shutdown,
@@ -1209,6 +1211,7 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            acp_attention_owner: None,
             view,
             pending: vec![],
             shutdown,
@@ -1346,6 +1349,11 @@ impl ChatPane {
             .update(cx, |view, cx| view.note_warning(notice, cx));
     }
     pub(crate) fn is_working(&self) -> bool {
+        if !*self.acp_visible.borrow()
+            && let Some(busy) = self.notification_attention.acp_busy()
+        {
+            return busy;
+        }
         matches!(
             self.controller.adapter.state().state,
             gitterm_core::chat::types::AgentSessionState::Streaming
@@ -1440,12 +1448,14 @@ impl ChatPane {
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
+        self.unregister_acp_attention(cx);
         self.controller.ready = false;
         self.finish_chat_facts(cx);
         self.shutdown_runtime(cx);
         true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
+        self.unregister_acp_attention(cx);
         self.finish_chat_facts(cx);
         self._history_load = None;
         self.history_loading = false;
@@ -1685,6 +1695,24 @@ impl ChatPane {
         let previous_settings = self.controller.adapter.state().acknowledged.clone();
         let update = match event {
             RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries }) => {
+                if self
+                    .controller
+                    .adapter
+                    .state()
+                    .history_ticket(
+                        self.controller.target.clone(),
+                        self.controller.config.backend(),
+                    )
+                    .is_none()
+                {
+                    // The replacement runtime's history covers the old timeline.
+                    // Keep the old projection until that history arrives.
+                    self.pending.push(self.controller.adapter.reset_history());
+                    let _ = self.controller.adapter.begin_history(
+                        self.controller.target.clone(),
+                        self.controller.config.clone(),
+                    );
+                }
                 let delegations = self.history_delegations(cx);
                 self.controller
                     .apply_acp_history(source, entries, &delegations)

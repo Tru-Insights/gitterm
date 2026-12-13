@@ -1042,6 +1042,7 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         program,
         snapshots,
         strict_resume,
+        register_process,
         confirm_identity,
     } = launch;
     let label = config.agent.label();
@@ -1094,6 +1095,20 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         }
     };
     let pid = child.id().unwrap_or(0);
+    if let Some(register) = register_process {
+        let registered = tokio::task::spawn_blocking(move || register(pid))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        if let Err(error) = registered {
+            return match child.kill().await {
+                Ok(()) => fail(format!("register {label} process: {error}")),
+                Err(kill) => fail(format!(
+                    "register {label} process: {error}; reap failed: {kill}"
+                )),
+            };
+        }
+    }
     let (Some(stdout), Some(stderr), Some(stdin)) =
         (child.stdout.take(), child.stderr.take(), child.stdin.take())
     else {

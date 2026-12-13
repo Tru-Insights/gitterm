@@ -5,6 +5,40 @@ use gitterm_core::{
     harness::{acp_launch, remote_chat::RemoteAcpChatStart},
 };
 
+#[derive(Default)]
+struct AttentionPanes(
+    std::cell::RefCell<std::collections::HashMap<String, gpui::WeakEntity<ChatPane>>>,
+);
+impl gpui::Global for AttentionPanes {}
+
+pub(crate) fn host_attention(
+    uid: &str,
+    busy: bool,
+    awaiting: bool,
+    attention: Option<gitterm_core::attention::AttentionReason>,
+    cx: &mut gpui::App,
+) {
+    let pane = cx.try_global::<AttentionPanes>().and_then(|panes| {
+        panes
+            .0
+            .borrow()
+            .get(uid)
+            .and_then(gpui::WeakEntity::upgrade)
+    });
+    if let Some(pane) = pane {
+        pane.update(cx, |pane, cx| {
+            if pane.notification_attention.acp_state(
+                busy,
+                awaiting,
+                attention,
+                !*pane.acp_visible.borrow(),
+            ) {
+                cx.notify();
+            }
+        });
+    }
+}
+
 pub(super) const OWNER_WORKSPACE_UID: &str = "acp_owner_workspace_uid";
 
 impl ChatPane {
@@ -131,6 +165,18 @@ impl ChatPane {
         Ok(())
     }
 
+    pub(super) fn unregister_acp_attention(&mut self, cx: &gpui::App) {
+        if let Some(id) = self.acp_attention_owner.take()
+            && let Some(panes) = cx.try_global::<AttentionPanes>()
+        {
+            let uid = &self.controller.target.session_uid;
+            let mut panes = panes.0.borrow_mut();
+            if panes.get(uid).is_some_and(|pane| pane.entity_id() == id) {
+                panes.remove(uid);
+            }
+        }
+    }
+
     pub(super) fn launch_acp(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let launch = self
             .deferred_live
@@ -217,6 +263,12 @@ impl ChatPane {
             })
             .detach();
         self.live_claim = Some(claim.clone());
+        let pane = cx.weak_entity();
+        self.acp_attention_owner = Some(pane.entity_id());
+        cx.default_global::<AttentionPanes>()
+            .0
+            .borrow_mut()
+            .insert(self.controller.target.session_uid.clone(), pane);
         self.controller.remote = true;
         self.attach_runtime(
             OwnedRuntime {

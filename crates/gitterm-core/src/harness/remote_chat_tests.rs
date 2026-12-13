@@ -147,6 +147,7 @@ async fn finished(task: tokio::task::JoinHandle<()>) {
 }
 fn opened(head_seq: u64, gap: bool) -> ClaudeChatFrame {
     ClaudeChatFrame::Opened(ClaudeChatOpened {
+        runtime_generation: None,
         chat_id: "fixture-chat".into(),
         attached: true,
         claude_session_id: "fixture-session".into(),
@@ -599,6 +600,7 @@ fn link() -> (
         chat_id: None,
         attached_once: false,
         last_seq: 0,
+        runtime_generation: None,
         replay_only: false,
         open_requests: std::collections::HashSet::new(),
         queued: VecDeque::new(),
@@ -613,6 +615,7 @@ fn link() -> (
 
 fn opened_info(head_seq: u64, gap: bool) -> ClaudeChatOpened {
     ClaudeChatOpened {
+        runtime_generation: None,
         chat_id: "chat-1".into(),
         attached: true,
         claude_session_id: "s1".into(),
@@ -691,6 +694,37 @@ async fn hidden_chat_detaches_and_resumes_at_its_last_event() {
     );
     drop(commands);
     finished(task).await;
+}
+
+#[test]
+fn a_restarted_acp_runtime_forces_a_gap_even_when_the_old_cursor_fits() {
+    let (mut link, mut events) = link();
+    let mut old = opened_info(3, false);
+    old.runtime_generation = Some("old".into());
+    assert!(link.on_opened(old));
+    let mut replacement = opened_info(12, false);
+    replacement.runtime_generation = Some("replacement".into());
+    assert!(link.on_opened(replacement));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        HarnessEvent::RemoteReconnected {
+            machine: "mini".into(),
+            history_gap: true,
+        }
+    );
+    assert!(!link.replay_only);
+}
+
+#[test]
+fn acp_start_accepts_additive_wire_fields() {
+    assert!(serde_json::from_value::<RemoteAcpChatStart>(json!({
+        "workspace_uid": "fixture-workspace",
+        "session_uid": "fixture-chat",
+        "cwd": "/fixture",
+        "config": {"backend": "acp", "agent": "opencode", "model": ""},
+        "next_version_field": true,
+    }))
+    .is_ok());
 }
 
 #[test]

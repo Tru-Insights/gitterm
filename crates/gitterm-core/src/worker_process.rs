@@ -26,6 +26,58 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
     })
 }
 
+/// A process identity that can survive an agent crash and a machine reboot.
+#[cfg(feature = "acp-host")]
+pub fn capture_recoverable_child(pid: u32) -> Result<LaunchIdentity, String> {
+    recoverable_child(pid)?
+        .ok_or_else(|| format!("child process {pid} vanished before registration"))
+}
+
+#[cfg(feature = "acp-host")]
+fn recoverable_child(pid: u32) -> Result<Option<LaunchIdentity>, String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(format!("refuse invalid child PID {pid}"));
+    }
+    #[cfg(target_os = "macos")]
+    let birth = macos::recorded_launch_info(pid)?.map(|process| process.start_us.to_string());
+    #[cfg(target_os = "linux")]
+    let birth = linux_process(pid)?
+        .map(|process| {
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map(|boot| format!("{}:{}", boot.trim(), process.birth))
+                .map_err(|error| format!("read kernel boot identity: {error}"))
+        })
+        .transpose()?;
+    #[cfg(windows)]
+    let birth = windows_child::inspect(pid, None)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let birth = SystemProcesses.current(pid)?.map(|process| process.birth);
+    Ok(birth.map(|birth| LaunchIdentity { pid, birth }))
+}
+
+/// Called with the ACP registry lock held by the owning agent. A stale PID
+/// never grants authority to signal an unrelated process.
+#[cfg(feature = "acp-host")]
+pub fn reap_recorded_child(child: &LaunchIdentity) -> Result<(), String> {
+    if recoverable_child(child.pid)?.as_ref() != Some(child) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    signal_unix(child.pid, Signal::Kill)?;
+    #[cfg(windows)]
+    windows_child::inspect(child.pid, Some(&child.birth))?;
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while recoverable_child(child.pid)?.as_ref() == Some(child) {
+        if std::time::Instant::now() >= until {
+            return Err(format!("ACP child {} has not exited", child.pid));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "acp-host", windows))]
+mod windows_child;
 /// A missing or reused PID never grants signal authority.
 pub fn verify_identity(identity: &LaunchIdentity) -> Result<(), String> {
     let current = capture_identity(identity.pid)?;

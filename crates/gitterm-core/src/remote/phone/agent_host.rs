@@ -385,8 +385,10 @@ impl PhoneHost for AgentPhoneHost {
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
-        self.catalog()
-            .is_ok_and(|catalog| catalog.ordered.iter().any(|w| w["id"] == chat.workspace()))
+        !chat.is_acp()
+            && self
+                .catalog()
+                .is_ok_and(|catalog| catalog.ordered.iter().any(|w| w["id"] == chat.workspace()))
     }
 }
 
@@ -525,6 +527,32 @@ mod tests {
             root.path().into(),
             root.path().into(),
         ));
+        #[cfg(feature = "acp-host")]
+        {
+            struct Watcher;
+            impl super::super::claude_chats::ChatEventWatcher for Watcher {
+                fn observe(&self, _: &str, _: &crate::chat::types::HarnessEvent) {}
+            }
+            let acp = registry
+                .restore_acp(
+                    "acp-fixture".into(),
+                    root.path().into(),
+                    ChatMetadata {
+                        workspace: "Second".into(),
+                        session_uid: "acp-fixture".into(),
+                        persist: true,
+                    },
+                    Box::new(|_| panic!("phone must not start an ACP provider")),
+                    false,
+                    false,
+                    Arc::new(Watcher),
+                    root.path().into(),
+                )
+                .unwrap();
+            assert!(host.attach("acp-fixture", Some(0)).is_none());
+            assert!(!host.chat_available(&acp));
+            assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
+        }
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],

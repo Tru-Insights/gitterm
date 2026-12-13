@@ -1,4 +1,7 @@
 use super::*;
+use crate::agentd::protocol::v6::AcpAttention;
+use gitterm_core::attention::{harness_event_attention_reason, AttentionReason};
+use gitterm_core::worker_process::{self, LaunchIdentity};
 use gitterm_core::{
     chat::{
         runtime::{CommandCorrelation, RuntimeEvent},
@@ -17,7 +20,7 @@ use gitterm_core::{
     turn_snapshots::{Recorder, SnapshotRoots},
     workspace_config::WorkspaceConfig,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -26,8 +29,42 @@ pub(super) struct Registration {
     workspace_uid: String,
     agent: AcpAgent,
     unreaped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<LaunchIdentity>,
     closed: bool,
 }
+
+impl Registration {
+    fn recover(&mut self) -> Result<(), String> {
+        let child = self
+            .child
+            .as_ref()
+            .ok_or("no recorded ACP process identity")?;
+        worker_process::reap_recorded_child(child)?;
+        self.child = None;
+        self.unreaped = false;
+        Ok(())
+    }
+}
+
+pub(super) fn recover_children(path: &Path, records: &mut [Record]) -> Result<(), String> {
+    let mut changed = false;
+    for record in records.iter_mut() {
+        let acp = record.acp.as_mut().expect("ACP registry entry");
+        if acp.unreaped {
+            match acp.recover() {
+                Ok(()) => changed = true,
+                Err(error) => eprintln!("[ACP] recover {}: {error}", record.chat_id),
+            }
+        }
+    }
+    if changed {
+        write_records_to(path, records.iter())?;
+    }
+    Ok(())
+}
+
+const UNFENCED_RESUME: &str = "This chat may be open in an older GitTerm; quit it, then reopen";
 
 impl LocalHost {
     #[allow(clippy::result_large_err)]
@@ -103,6 +140,7 @@ impl LocalHost {
         desktop: PathBuf,
         start: RemoteAcpChatStart,
         after: Option<u64>,
+        generation: Option<&str>,
     ) -> Result<ChatAttachment, Status> {
         let AgentBackend::Acp(agent) = start.config.backend() else {
             return Err(Status::invalid_argument("ACP chat requires an ACP backend"));
@@ -137,62 +175,66 @@ impl LocalHost {
             return Err(Status::not_found("saved chat was closed"));
         }
         let id = format!("acp-{}", start.session_uid);
-        let previous = if let Some(record) = records.get(&id) {
-            let acp = record
-                .acp
-                .as_ref()
-                .ok_or_else(|| Status::already_exists("session UID belongs to another backend"))?;
-            if acp.closed {
-                return Err(Status::not_found("saved ACP chat was closed"));
-            }
-            if acp.workspace_uid != start.workspace_uid
-                || acp.agent != agent
-                || record.start.cwd != cwd
-                || start
-                    .resume
-                    .as_ref()
-                    .is_some_and(|provider| record.start.resume.as_ref() != Some(provider))
-            {
-                return Err(Status::already_exists(
-                    "session UID belongs to another ACP chat",
-                ));
-            }
-            let id = record.chat_id.clone();
-            if let Some(chat) = chats.get(&id) {
-                drop(records);
-                drop(link);
-                return chat.attach(after, true).ok_or_else(|| {
-                    Status::unavailable("ACP provider is exiting; retry the same chat")
-                });
-            }
-            if acp.unreaped || (!record.confirmed && record.start.resume.is_none()) {
-                return Err(Status::failed_precondition(
-                    "ACP launch state is unresolved. Recover the recorded session before continuing.",
-                ));
-            }
-            Some(record.clone())
-        } else {
-            if records
-                .values()
-                .any(|record| record.acp.is_none() && record.start.session_uid == start.session_uid)
-            {
-                return Err(Status::already_exists(
-                    "session UID belongs to another backend",
-                ));
-            }
-            if start
-                .resume
-                .as_ref()
-                .is_some_and(|provider| provider_claimed(&records, "", agent, provider))
-            {
-                return Err(Status::already_exists(
-                    "ACP provider session belongs to another chat",
-                ));
-            }
-            None
-        };
+        let previous =
+            if let Some(record) = records.get(&id) {
+                let acp = record.acp.as_ref().ok_or_else(|| {
+                    Status::already_exists("session UID belongs to another backend")
+                })?;
+                if acp.closed {
+                    return Err(Status::not_found("saved ACP chat was closed"));
+                }
+                if acp.workspace_uid != start.workspace_uid
+                    || acp.agent != agent
+                    || record.start.cwd != cwd
+                    || start
+                        .resume
+                        .as_ref()
+                        .is_some_and(|provider| record.start.resume.as_ref() != Some(provider))
+                {
+                    return Err(Status::already_exists(
+                        "session UID belongs to another ACP chat",
+                    ));
+                }
+                let id = record.chat_id.clone();
+                if let Some(chat) = chats.get(&id) {
+                    drop(records);
+                    drop(link);
+                    return chat.attach_acp(after, generation, true).ok_or_else(|| {
+                        Status::unavailable("ACP provider is exiting; retry the same chat")
+                    });
+                }
+                let mut record = record.clone();
+                if acp.unreaped {
+                    record
+                        .acp
+                        .as_mut()
+                        .expect("ACP registration")
+                        .recover()
+                        .map_err(|error| {
+                            Status::failed_precondition(format!(
+                                "ACP launch state is unresolved: {error}"
+                            ))
+                        })?;
+                    self.commit_acp(&mut records, record.clone())
+                        .map_err(Status::internal)?;
+                }
+                Some(record)
+            } else {
+                if records.values().any(|record| {
+                    record.acp.is_none() && record.start.session_uid == start.session_uid
+                }) {
+                    return Err(Status::already_exists(
+                        "session UID belongs to another backend",
+                    ));
+                }
+                // Legacy frontends can still load their saved provider sessions directly.
+                if start.resume.is_some() {
+                    return Err(Status::failed_precondition(UNFENCED_RESUME));
+                }
+                None
+            };
 
-        let mut record = previous
+        let record = previous
             .clone()
             .unwrap_or_else(|| record_from_start(id.clone(), &workspace, cwd, start, agent));
         let config = AgentBackendConfig::Acp {
@@ -227,7 +269,7 @@ impl LocalHost {
         let watch = Arc::new(AcpWatcher {
             host: Arc::downgrade(self),
             uid,
-            busy: AtomicBool::new(false),
+            activity: AtomicU8::new(ChatActivity::Idle as u8),
         });
         let prepare = {
             let id = id.clone();
@@ -235,6 +277,8 @@ impl LocalHost {
             move |tools| {
                 let record_id = id.clone();
                 let confirmations = host.clone();
+                let launches = host.clone();
+                let launch_id = id.clone();
                 if tools {
                     config.mcp_servers.extend(servers);
                 }
@@ -268,6 +312,12 @@ impl LocalHost {
                         Box::new(snapshots),
                     )
                     .require_resume_identity()
+                    .with_process_registration(move |pid| {
+                        launches
+                            .upgrade()
+                            .ok_or("agent shutting down")?
+                            .record_acp_child(&launch_id, pid)
+                    })
                     .with_identity_confirmation(move |session| {
                         confirmations
                             .upgrade()
@@ -278,8 +328,6 @@ impl LocalHost {
                 spawn(prepare, id, host)
             }
         };
-        let acp = record.acp.as_mut().expect("ACP registration");
-        acp.unreaped = true;
         let allowed = self.owns_tasks()
             || !record.start.gitterm_tools
             || link.sender.is_none()
@@ -313,6 +361,10 @@ impl LocalHost {
             tools,
             allowed,
             watch,
+            self.acp_path
+                .parent()
+                .expect("ACP registry directory")
+                .to_path_buf(),
         ) {
             Ok(chat) => chat,
             Err(error) => {
@@ -331,7 +383,7 @@ impl LocalHost {
         drop(records);
         drop(link);
         self.registered(&id);
-        chat.attach(after, false)
+        chat.attach_acp(after, generation, false)
             .ok_or_else(|| Status::unavailable("ACP provider exited; retry the same chat"))
     }
 
@@ -341,6 +393,7 @@ impl LocalHost {
         desktop: PathBuf,
         chat_id: &str,
         after: Option<u64>,
+        generation: Option<&str>,
     ) -> Result<ChatAttachment, Status> {
         let start = {
             let records = self.records.lock().expect("registry poisoned");
@@ -364,7 +417,23 @@ impl LocalHost {
                 },
             }
         };
-        self.open_durable_acp(desktop, start, after)
+        self.open_durable_acp(desktop, start, after, generation)
+    }
+
+    fn record_acp_child(&self, chat_id: &str, pid: u32) -> Result<(), String> {
+        let child = worker_process::capture_recoverable_child(pid)?;
+        let mut records = self.records.lock().expect("registry poisoned");
+        let mut next = records
+            .get(chat_id)
+            .ok_or("missing ACP registration")?
+            .clone();
+        let acp = next.acp.as_mut().ok_or("missing ACP launch policy")?;
+        if acp.closed || acp.unreaped {
+            return Err("ACP registration is closed or already running".into());
+        }
+        acp.child = Some(child);
+        acp.unreaped = true;
+        self.commit_acp(&mut records, next)
     }
 
     fn confirm_acp(&self, chat_id: &str, provider: &str) -> Result<(), String> {
@@ -411,10 +480,14 @@ impl LocalHost {
         let mut records = self.records.lock().expect("registry poisoned");
         if let Some(record) = records.get(chat_id) {
             let mut next = record.clone();
-            next.acp
-                .as_mut()
-                .ok_or("missing ACP launch policy")?
-                .unreaped = false;
+            let acp = next.acp.as_mut().ok_or("missing ACP launch policy")?;
+            if let Some(child) = &acp.child {
+                // ProcessExited can also follow a failed wait. Keep ownership
+                // on disk until the OS confirms the recorded child is gone.
+                worker_process::reap_recorded_child(child)?;
+            }
+            acp.child = None;
+            acp.unreaped = false;
             if let Some(model) = settings.model {
                 next.start.model = Some(model);
             }
@@ -493,6 +566,7 @@ fn record_from_start(
             agent,
             closed: false,
             unreaped: false,
+            child: None,
         }),
         confirmed: false,
         allowed_tools_set: true,
@@ -527,7 +601,7 @@ fn workspace_dirs(workspace: &WorkspaceConfig<String>, cwd: &Path) -> Vec<PathBu
 struct AcpWatcher {
     host: Weak<LocalHost>,
     uid: String,
-    busy: AtomicBool,
+    activity: AtomicU8,
 }
 impl ChatEventWatcher for AcpWatcher {
     fn closing(&self, chat_id: &str) -> Result<(), String> {
@@ -536,32 +610,55 @@ impl ChatEventWatcher for AcpWatcher {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
-        let busy = match event {
-            HarnessEvent::Ready { .. } => {
-                if let Some(host) = self.host.upgrade() {
-                    host.registered(chat_id);
-                }
-                return;
-            }
-            HarnessEvent::UserMessageEcho { .. } | HarnessEvent::TurnStarted { .. } => true,
-            HarnessEvent::TurnCompleted { .. } => false,
-            HarnessEvent::ProcessExited { .. } => {
-                if let Some(host) = self.host.upgrade() {
-                    host.unregistered(self.uid.clone());
-                }
-                return;
-            }
-            _ => return,
-        };
-        let changed = self.busy.swap(busy, Ordering::Relaxed) != busy;
+        let exited = matches!(event, HarnessEvent::ProcessExited { .. });
         let turn_ended = matches!(event, HarnessEvent::TurnCompleted { .. });
-        if let Some(host) = self.host.upgrade().filter(|_| changed || turn_ended) {
+        if !matches!(
+            event,
+            HarnessEvent::Ready { .. }
+                | HarnessEvent::TurnCompleted { .. }
+                | HarnessEvent::ProcessExited { .. }
+                | HarnessEvent::UserMessageEcho { .. }
+                | HarnessEvent::TurnStarted { .. }
+                | HarnessEvent::RuntimeRequest { .. }
+                | HarnessEvent::RuntimeRequestResolved { .. }
+                | HarnessEvent::Error(_)
+        ) {
+            return;
+        }
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        let activity = match event {
+            HarnessEvent::Ready { .. } => {
+                host.registered(chat_id);
+                return;
+            }
+            HarnessEvent::ProcessExited { .. } => ChatActivity::Idle,
+            _ => {
+                let Some(chat) = host.chats.upgrade().and_then(|chats| chats.get(chat_id)) else {
+                    return;
+                };
+                chat.activity()
+            }
+        };
+        let changed = self.activity.swap(activity as u8, Ordering::Relaxed) != activity as u8;
+        let attention = match harness_event_attention_reason(event) {
+            Some(AttentionReason::CompletedUnread) => Some(AcpAttention::Completed as i32),
+            Some(AttentionReason::AgentFailed) => Some(AcpAttention::Failed as i32),
+            _ => None,
+        };
+        if changed || turn_ended || attention.is_some() {
             host.emit(task_host_event::Message::ChatState(ChatState {
                 session_uid: self.uid.clone(),
-                busy,
+                busy: activity != ChatActivity::Idle,
                 turn_ended,
                 rate_limit_json: None,
+                acp_awaiting_input: Some(activity == ChatActivity::AwaitingInput),
+                acp_attention: attention,
             }));
+        }
+        if exited {
+            host.unregistered(self.uid.clone());
         }
     }
 }

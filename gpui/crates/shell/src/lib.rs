@@ -1,5 +1,10 @@
 //! The desktop links the ACP client transport and shared replay projection.
 //!
+//! ```
+//! use gitterm_core::harness::acp::ACP_PROTOCOL_VERSION;
+//! assert_eq!(ACP_PROTOCOL_VERSION, 1);
+//! ```
+//!
 //! ```compile_fail
 //! use gitterm_core::harness::acp::run_worker_session_harness;
 //! ```
