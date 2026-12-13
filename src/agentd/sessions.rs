@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,7 +55,6 @@ struct SessionHandle {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
-    next_id: AtomicU64,
     #[cfg(all(test, unix))]
     worker_start_delay: Option<std::time::Duration>,
 }
@@ -176,7 +174,7 @@ impl SessionManager {
             drop(slave_guard.take());
         }
 
-        let id = format!("sess-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = format!("sess-{}", uuid::Uuid::new_v4());
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -408,16 +406,23 @@ impl SessionManager {
         let Some(handle) = handle else {
             return Err(format!("unknown session {session_id}"));
         };
-        // Ring updates and live publication share this lock: each byte is
-        // either in the replay or in live output, never both or neither.
-        let (output_rx, replay) = {
+        // The reader publishes all output before recording exit. Read the exit
+        // slot after subscribing and while the replay snapshot is pinned, so a
+        // concurrent exit cannot skip live output queued after the snapshot.
+        let (output_rx, replay, already_exited) = {
             let ring = handle.ring.lock().expect("ring poisoned");
-            (handle.output_tx.subscribe(), ring.iter().copied().collect())
+            let output_rx = handle.output_tx.subscribe();
+            let already_exited = *handle.exit.lock().expect("exit slot poisoned");
+            (output_rx, ring.iter().copied().collect(), already_exited)
         };
-        if cols > 0 && rows > 0 {
-            self.resize(session_id, cols, rows)?;
+        if already_exited.is_none() && cols > 0 && rows > 0 {
+            self.resize(session_id, cols, rows).or_else(|error| {
+                match *handle.exit.lock().expect("exit slot poisoned") {
+                    Some(_) => Ok(()),
+                    None => Err(error),
+                }
+            })?;
         }
-        let already_exited = *handle.exit.lock().expect("exit slot poisoned");
         Ok(AttachHandles {
             replay,
             output_rx,
@@ -610,6 +615,90 @@ mod tests {
         assert!(seen.contains("ping"), "echoed output: {seen:?}");
 
         let _ = manager.stop_session(&info.session_id);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_saved_terminal_id_cannot_attach_to_a_replacement_agent_session() {
+        fn open_first_terminal(manager: &SessionManager) -> String {
+            let session = manager
+                .start_session(
+                    "ws".into(),
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    "shell".into(),
+                    vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                    Vec::new(),
+                    80,
+                    24,
+                )
+                .unwrap();
+            assert_eq!(wait_for_exit(manager, &session.session_id), 0);
+            session.session_id
+        }
+
+        let saved_id = open_first_terminal(&SessionManager::default());
+        let replacement_agent = SessionManager::default();
+        let fresh_id = open_first_terminal(&replacement_agent);
+        assert_ne!(saved_id, fresh_id);
+        assert!(replacement_agent.attach(&saved_id, 0, 0).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attach_preserves_the_output_and_exit_that_arrive_during_its_resize() {
+        let manager = SessionManager::default();
+        let info = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "IFS= read -r line; printf 'tail:%s' \"$line\"".into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let handle = manager.sessions.lock().unwrap()[&info.session_id].clone();
+        let master = handle.master.lock().unwrap();
+        let attach = std::thread::scope(|scope| {
+            let attach = scope.spawn(|| manager.attach(&info.session_id, 100, 30));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handle.output_tx.receiver_count() == 0 {
+                assert!(Instant::now() < deadline, "attach did not subscribe");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            manager
+                .write_input(&info.session_id, b"finished\n")
+                .unwrap();
+            assert_eq!(wait_for_exit(&manager, &info.session_id), 0);
+            drop(master);
+            attach.join().unwrap().unwrap()
+        });
+
+        let mut received = attach.replay;
+        let mut code = attach.already_exited;
+        let mut live = attach.output_rx;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while code.is_none() {
+            match live.try_recv() {
+                Ok(SessionOutput::Data(chunk)) => received.extend(chunk),
+                Ok(SessionOutput::Exited(exit)) => code = Some(exit),
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "attached stream missed the exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("attached stream: {error}"),
+            }
+        }
+        assert_eq!(code, Some(0));
+        assert!(
+            String::from_utf8_lossy(&received).contains("tail:finished"),
+            "the attach skipped output before exit: {received:?}"
+        );
     }
 
     #[test]
