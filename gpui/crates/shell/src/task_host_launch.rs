@@ -1572,15 +1572,19 @@ impl TaskHostOwner {
                 .or_else(|| task.as_ref()?.worktree.path.clone())
                 .unwrap_or(cwd);
         }
-        let standalone_codex = tab.task_id.is_none()
-            && tab
-                .startup_command
-                .as_deref()
-                .is_some_and(|command| provider_for_command(command) == WorkerProvider::Codex);
+        let agent_kind = tab
+            .startup_command
+            .as_deref()
+            .filter(|_| tab.task_id.is_none())
+            .and_then(|command| match preset_backend("", command) {
+                Some(HarnessConversationBackend::Codex) => Some("codex"),
+                Some(HarnessConversationBackend::Pi) => Some("pi"),
+                _ => None,
+            });
         let identity = tab
             .session_identity()
             .open(|| {
-                if standalone_codex {
+                if agent_kind.is_some() {
                     format!("pty-{}", uuid::Uuid::new_v4())
                 } else {
                     crate::sessions::fresh_target().session_uid
@@ -1649,15 +1653,15 @@ impl TaskHostOwner {
         let command = restored.startup_command;
         // The UID identifies a PTY that this desktop reserved in the agent.
         // Looking up that PTY cannot adopt a conversation in the Codex home.
-        let reattach_codex = restore
-            && standalone_codex
+        let reattach_terminal = restore
+            && agent_kind.is_some()
             && tab
                 .session_uid
                 .as_deref()
                 .and_then(|uid| uid.strip_prefix("pty-"))
                 .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
         if tab.task_id.is_none()
-            && !reattach_codex
+            && !reattach_terminal
             && command.as_deref().is_some_and(|command| {
                 if restore || restored.chat_session_id.is_some() {
                     provider_for_command(command) == WorkerProvider::Codex
@@ -1734,9 +1738,9 @@ impl TaskHostOwner {
             })
             .map_err(|e| e.notice().to_string())?;
         let needs_input = Arc::new(AtomicBool::new(false));
-        let terminal = if standalone_codex {
+        let terminal = if let Some(kind) = agent_kind {
             use gitterm_terminal::AgentTerminalSource;
-            let source = if reattach_codex {
+            let source = if reattach_terminal {
                 AgentTerminalSource::Attach {
                     session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
                     stop_on_close: true,
@@ -1750,7 +1754,7 @@ impl TaskHostOwner {
                     launch,
                     workspace_uid,
                     session_id.clone(),
-                    "codex".into(),
+                    kind.into(),
                 )?
             };
             let terminal = crate::terminal_setup::local_pty(source, cx);

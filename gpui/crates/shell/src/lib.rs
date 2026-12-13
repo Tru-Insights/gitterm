@@ -5182,10 +5182,6 @@ impl Shell {
             ))
             .on_action(Self::background(
                 cx,
-                |this, _: &DebugSpawnAgentTab, window, cx| this.debug_agent_tab(window, cx),
-            ))
-            .on_action(Self::background(
-                cx,
                 |this, action: &LaunchAgentPreset, window, cx| {
                     this.launch_agent_preset(action.index, window, cx)
                 },
