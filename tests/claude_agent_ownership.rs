@@ -327,19 +327,11 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
             )),
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while let Some(message) = stream.message().await.unwrap() {
-            if matches!(
-                serde_json::from_str(&message.event_json),
-                Ok(HarnessEvent::ProcessExited { .. })
-            ) {
-                return;
-            }
-        }
-        panic!("stream closed before the agent reported the provider exit");
+    drop(commands);
+    wait_for_event(&mut stream, |event| {
+        matches!(event, HarnessEvent::ProcessExited { .. })
     })
-    .await
-    .expect("the agent did not reap the fake provider");
+    .await;
     assert!(store.join("closed-chats.json").is_file());
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

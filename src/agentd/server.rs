@@ -1641,13 +1641,20 @@ async fn relay_claude_chat(
     }
     position = attachment.position;
 
+    let mut commands_open = true;
+    let mut await_exit = false;
     loop {
         tokio::select! {
-            next = input.recv() => {
+            next = input.recv(), if commands_open => {
                 let message = match next {
                     Some(ClaudeChatInput::Message(message)) => message,
                     Some(ClaudeChatInput::Closed(Some(error))) => {
                         return gone(&format!("client stream failed ({error})"));
+                    }
+                    Some(ClaudeChatInput::Closed(None)) | None if await_exit => {
+                        // The client can half-close after Stop while waiting for reap.
+                        commands_open = false;
+                        continue;
                     }
                     Some(ClaudeChatInput::Closed(None)) => {
                         return gone("client closed the stream");
@@ -1660,7 +1667,12 @@ async fn relay_claude_chat(
                             Ok(command) => {
                                 if let Some((service, start, local)) = &registered {
                                     match service.authorize_registered_command(start, *local, &command).await {
-                                        Ok(()) => attachment.chat.send(command).err(),
+                                        Ok(()) => {
+                                            let stopping = matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab);
+                                            let result = attachment.chat.send(command);
+                                            await_exit |= stopping && result.is_ok();
+                                            result.err()
+                                        }
                                         Err(error) => Some(error),
                                     }
                                 } else {
