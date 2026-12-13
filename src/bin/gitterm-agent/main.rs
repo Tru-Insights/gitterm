@@ -41,7 +41,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());
             }
-            install::run()
+            tokio::task::spawn_blocking(install::run).await?
         }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {

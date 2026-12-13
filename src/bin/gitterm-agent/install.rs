@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gitterm::agentd::config::{AgentConfigFile, AGENT_SERVICE_LABEL};
 use serde_json::{Map, Value};
@@ -38,9 +38,36 @@ pub(super) fn run() -> Result<()> {
     }
     let home = std::env::var_os("HOME").ok_or("HOME is required for agent install")?;
     let home = Path::new(&home);
+    if !home.is_absolute() {
+        return Err("agent install requires an absolute HOME".into());
+    }
+    let installer = std::env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    let quiescence = {
+        let desktop = gitterm_core::config_paths::iced_config_dir(
+            std::env::var_os(gitterm_core::config_paths::CONFIG_DIR_ENV),
+            home,
+        );
+        gitterm_core::state_lock::separate_agent_root(
+            &home.join(".config/gitterm-v6-agent"),
+            &desktop,
+        )?;
+        gitterm::iced_retirement::acquire(&desktop).map_err(|error| {
+            format!(
+                "{error} After resolving it, retry from Terminal with {} install.",
+                shell_words::quote(&installer.to_string_lossy())
+            )
+        })?
+    };
+    let plist = prepare_install(home, &installer)?;
+    // This stage only installs the agent. The service may need to acquire
+    // the task lock itself before serving. Store imports retain their lease
+    // through activation.
+    #[cfg(target_os = "macos")]
+    drop(quiescence);
     // SAFETY: getuid has no preconditions and does not modify process state.
     let uid = unsafe { libc::getuid() };
-    install(home, &std::env::current_exe()?, uid, &SystemLaunchctl)?;
+    launch_service(&plist, uid, &SystemLaunchctl)?;
     println!(
         "Installed {}",
         home.join(".local/bin/gitterm-v6-agent").display()
@@ -48,7 +75,7 @@ pub(super) fn run() -> Result<()> {
     Ok(())
 }
 
-fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+fn prepare_install(home: &Path, source: &Path) -> Result<PathBuf> {
     if !home.is_absolute() {
         return Err("agent install requires an absolute HOME".into());
     }
@@ -143,6 +170,10 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     let mut bytes = Vec::new();
     plist::Value::Dictionary(dict).to_writer_xml(&mut bytes)?;
     atomic_write(&plist_path, &bytes, 0o600)?;
+    Ok(plist_path)
+}
+
+fn launch_service(plist_path: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
     // A loaded job retains its old ProgramArguments until it is booted out.
@@ -175,6 +206,12 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
             }
         }
     }
+}
+
+#[cfg(test)]
+fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+    let plist = prepare_install(home, source)?;
+    launch_service(&plist, uid, launchctl)
 }
 
 const BOOTSTRAP_ATTEMPTS: u32 = 5;
