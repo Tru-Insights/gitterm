@@ -187,6 +187,7 @@ fn headless(fixture: &Path) -> App {
         terminal_redraws: TerminalRedrawQueue::default(),
         bottom_panel_focused: false,
         closed_workspace_configs: Vec::new(),
+        closed_workspace_uid_slots: Vec::new(),
         workspace_writer: Default::default(),
         workspaces_dirty: false,
         next_workspace_save_at: None,
@@ -994,6 +995,27 @@ fn removed_followed_tree_and_source_failure_traces() {
     );
 }
 
+fn assert_seeded_persistence_fixture(saved: &serde_json::Value, fixture: &str, label: &str) {
+    let mut expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let mut uids = HashSet::new();
+    for (saved, expected) in saved["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(expected["workspaces"].as_array_mut().unwrap())
+    {
+        let uid = saved["workspace_uid"]
+            .as_str()
+            .expect("seeded workspace UID");
+        let parsed = uuid::Uuid::parse_str(uid).unwrap();
+        assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+        assert_eq!(uid, parsed.to_string());
+        assert!(uids.insert(parsed), "duplicate UID in {label}: {uid}");
+        expected["workspace_uid"] = uid.into();
+    }
+    assert_eq!(*saved, expected, "{label}");
+}
+
 #[test]
 fn persistence_load_action_save_fixtures() {
     if isolated("persistence_load_action_save_fixtures") {
@@ -1037,11 +1059,7 @@ fn persistence_load_action_save_fixtures() {
         loaded.save();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved,
-            serde_json::from_str::<serde_json::Value>(expected).unwrap(),
-            "{label}"
-        );
+        assert_seeded_persistence_fixture(&saved, expected, label);
         let again = WorkspacesFile::load_normalized().unwrap();
         again.save();
         let second: serde_json::Value =
@@ -1072,12 +1090,10 @@ fn persistence_running_park_uses_plain_parked_format() {
     file.save();
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(WorkspacesFile::file_path()).unwrap()).unwrap();
-    assert_eq!(
-        saved,
-        serde_json::from_str::<serde_json::Value>(include_str!(
-            "../tests/fixtures/core/persistence/running-park.saved.json"
-        ))
-        .unwrap()
+    assert_seeded_persistence_fixture(
+        &saved,
+        include_str!("../tests/fixtures/core/persistence/running-park.saved.json"),
+        "running park",
     );
     let restored = WorkspacesFile::load().unwrap();
     // characterized: keep-running is runtime-only; restart restores an ordinary stopped parked workspace.
@@ -1717,7 +1733,7 @@ fn workspace_saves_replace_the_file_without_truncating_existing_readers() {
     let mut file = WorkspacesFile {
         extra: Default::default(),
         writer: Default::default(),
-        workspaces: app.workspace_configs(),
+        workspaces: app.workspace_capture().0,
         repos: Vec::new(),
         active_workspace: 0,
         remote_sessions: Vec::new(),
@@ -1941,8 +1957,7 @@ fn shutdown_remote_refusal_still_saves_pending_workspaces() {
     let malformed = b"{ malformed fixture\n";
     std::fs::write(&remote_path, malformed).unwrap();
     app.shutdown_phase = ShutdownPhase::FinalSave;
-    let configs = app.workspace_configs();
-    let error = app.workspace_save(configs)().unwrap_err();
+    let error = app.workspace_save()().unwrap_err();
     assert!(error.contains(gitterm_core::remote::connect::MALFORMED));
     let saved = WorkspacesFile::load().unwrap();
     assert_eq!(saved.workspaces[0].name, "Pending workspace change");

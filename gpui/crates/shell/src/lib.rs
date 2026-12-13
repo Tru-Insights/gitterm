@@ -6200,12 +6200,12 @@ fn install_app_menus(cx: &mut App) {
 pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: bool) -> Result<()> {
     let started = Instant::now();
     let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
-    let (settings, roots, lifetime, live_snapshot, live_services, live_desktop) = match mode {
+    let (settings, roots, lifetime, live_services, live_desktop) = match mode {
         launch::LaunchMode::Preview => {
             let settings = workspace_config::load_iced_settings();
             let roots = preview::roots_from_environment(sample)?;
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
-            (settings, roots, lifetime, None, None, None)
+            (settings, roots, lifetime, None, None)
         }
         launch::LaunchMode::Live => {
             ensure!(
@@ -6244,7 +6244,6 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                 settings,
                 roots,
                 lifetime,
-                Some(snapshot),
                 Some(services),
                 Some(live_desktop),
             )
@@ -6264,36 +6263,14 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let workspace_recovery = live_desktop
         .as_ref()
         .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
-    let (mut model, startup_save) = if let Some(snapshot) = live_snapshot {
-        let mut file = match snapshot.workspaces.loaded {
-            gitterm_core::desktop_store::LoadState::Valid(file) => file,
-            gitterm_core::desktop_store::LoadState::Missing => Default::default(),
-            gitterm_core::desktop_store::LoadState::Refused(error) => {
-                anyhow::bail!("Live workspaces refused: {error}")
-            }
-        };
-        if !file.workspaces.iter().any(|workspace| workspace.active) {
-            let initial = gitterm_core::workspace_config::initial_workspace(
-                &gitterm_core::workspace_config::initial_directory(),
-            );
-            // Live owns V6 persistence. Preview's fallback below is memory only.
-            file = live_desktop
-                .as_ref()
-                .expect("Live desktop owner")
-                .try_edit_workspaces(move |file| {
-                    file.workspaces.push(initial);
-                    file.active_workspace = 0;
-                    Ok(())
-                })
-                .wait()
-                .map_err(anyhow::Error::msg)?;
-        }
+    let (mut model, startup_workspace_warning) = if let Some(desktop) = &live_desktop {
+        let (file, warning) = live::startup_workspaces(desktop)?;
         store.load()?;
         store.parked.clear();
         let catalog = workspace_config::IcedCatalog::from_document(host_lock.root(), file);
         let model = WorkspaceStatus::from_iced(&catalog);
         store.iced = Some(catalog);
-        (model, None)
+        (model, warning)
     } else if sample {
         (WorkspaceStatus::default(), None)
     } else {
@@ -6460,14 +6437,17 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             cx.set_global(agent_sidebar::AgentHome(home.join(".claude")));
                         }
                         let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-                        if let Some(save) = startup_save {
-                            owner.update(cx, |owner, cx| owner.watch_save(save, cx));
-                        }
                         let data = Rc::new(data::LocalData(owner.clone()));
                         let mut shell = Shell::with_owner_settings(
                             data, owner, &config, true, &settings, window, cx,
                         )
                         .expect("create local shell");
+                        if let Some(warning) = startup_workspace_warning {
+                            eprintln!("[live-startup] {warning}");
+                            shell
+                                .owner
+                                .update(cx, |owner, _| owner.error = Some(warning));
+                        }
                         if let Some(notices) = workspace_recovery {
                             shell._subscriptions.push(cx.subscribe(
                                 &shell.owner,
