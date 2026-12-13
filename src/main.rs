@@ -10135,18 +10135,14 @@ impl App {
             .iter()
             .map(|(index, slot)| (*index, slot))
             .collect();
-        // Skip closed rows reopened on the same checkout. A workspace that
-        // owns chats keeps its row when it shares a checkout.
+        // Closed rows are distinct workspace identities, even when an open
+        // workspace uses the same checkout. Reopen paths remove the row via
+        // `take_closed_workspace` when they actually move it back to open.
         for (index, closed) in self.closed_workspace_configs.iter().enumerate() {
-            let already_active = configs.iter().any(|c| {
-                c.active && c.dir == closed.dir && c.chats.is_empty() && closed.chats.is_empty()
-            });
-            if !already_active {
-                if let Some(slot) = closed_uid_slots.get(&index) {
-                    uid_slots.push((configs.len(), (*slot).clone()));
-                }
-                configs.push(closed.clone());
+            if let Some(slot) = closed_uid_slots.get(&index) {
+                uid_slots.push((configs.len(), (*slot).clone()));
             }
+            configs.push(closed.clone());
         }
         (configs, uid_slots)
     }
@@ -14540,6 +14536,21 @@ impl App {
                         && paths_equal(&workspace.dir, &repository_dir)
                 })
                 .unwrap_or_else(|| {
+                    if let Some(closed_idx) = self.closed_workspace_configs.iter().position(|cfg| {
+                        paths_equal(Path::new(&cfg.dir), &repository_dir)
+                            && matches!(
+                                cfg.location,
+                                None | Some(config::WorkspaceLocationConfig::Local { .. })
+                            )
+                    }) {
+                        let (cfg, uid_slot) = self.take_closed_workspace(closed_idx);
+                        let mut owner = self.restore_workspace_from_config(&cfg, false);
+                        if let Some(slot) = uid_slot {
+                            owner.saved_uid = slot;
+                        }
+                        repository_workspaces.push(owner);
+                        return repository_workspaces.len() - 1;
+                    }
                     let name = repository_dir
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -21625,9 +21636,26 @@ impl App {
         // If no workspaces were loaded, create one from the current directory
         if app.workspaces.is_empty() {
             let dir = cwd;
-            let initial = gitterm_core::workspace_config::initial_workspace(&dir);
-            let mut workspace = Workspace::new(initial.name, dir.clone(), initial.color.into());
-            app.add_tab_to_workspace(&mut workspace, dir);
+            let closed_idx = app.closed_workspace_configs.iter().position(|cfg| {
+                paths_equal(Path::new(&cfg.dir), &dir)
+                    && matches!(
+                        cfg.location,
+                        None | Some(config::WorkspaceLocationConfig::Local { .. })
+                    )
+            });
+            let workspace = if let Some(index) = closed_idx {
+                let (cfg, uid_slot) = app.take_closed_workspace(index);
+                let mut workspace = app.restore_workspace_from_config(&cfg, true);
+                if let Some(slot) = uid_slot {
+                    workspace.saved_uid = slot;
+                }
+                workspace
+            } else {
+                let initial = gitterm_core::workspace_config::initial_workspace(&dir);
+                let mut workspace = Workspace::new(initial.name, dir.clone(), initial.color.into());
+                app.add_tab_to_workspace(&mut workspace, dir);
+                workspace
+            };
             app.open_workspace(workspace);
         }
 
