@@ -261,6 +261,7 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
             PhoneCapabilities {
                 chat_start: support == "chat_start_v1",
                 chat_settings: support == "chat_settings_v1",
+                chat_continue: false,
             }
         );
         let intent = new_claude_start(ClaudeLaunchOverrides {

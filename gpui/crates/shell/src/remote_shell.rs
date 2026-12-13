@@ -947,6 +947,7 @@ impl Shell {
             &panel,
             window,
             |shell, _, outcome: &PhonePanelOutcome, window, cx| match outcome {
+                PhonePanelOutcome::SetEnabled(_) => {}
                 PhonePanelOutcome::Close => {
                     shell.remote.phone = None;
                     shell.cover_sheet(

@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 pub struct PhoneCapabilities {
     pub chat_start: bool,
     pub chat_settings: bool,
+    pub chat_continue: bool,
 }
 
 impl PhoneCapabilities {
@@ -13,6 +14,7 @@ impl PhoneCapabilities {
         Self {
             chat_start: true,
             chat_settings: true,
+            chat_continue: true,
         }
     }
 
@@ -20,6 +22,7 @@ impl PhoneCapabilities {
         [
             self.chat_start.then_some("chat_start_v1"),
             self.chat_settings.then_some("chat_settings_v1"),
+            self.chat_continue.then_some("chat_continue_v1"),
         ]
         .into_iter()
         .flatten()
@@ -35,6 +38,7 @@ impl PhoneCapabilities {
         Self {
             chat_start: has("chat_start_v1"),
             chat_settings: has("chat_settings_v1"),
+            chat_continue: has("chat_continue_v1"),
         }
     }
 }

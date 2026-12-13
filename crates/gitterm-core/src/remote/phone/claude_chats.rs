@@ -691,6 +691,10 @@ impl Chat {
         self.lock().standing.ready.is_some()
     }
 
+    pub(super) fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
     pub fn workspace(&self) -> &str {
         self.metadata
             .get()
@@ -1186,7 +1190,7 @@ impl Chat {
         self.attach_with_identity(after_seq, attached, None, false)
     }
 
-    pub(super) fn attach_phone(self: &Arc<Self>, after_seq: Option<u64>) -> Option<ChatAttachment> {
+    pub fn attach_phone(self: &Arc<Self>, after_seq: Option<u64>) -> Option<ChatAttachment> {
         self.attach_with_identity(after_seq, true, None, true)
     }
 
@@ -1203,7 +1207,7 @@ impl Chat {
                 && !state
                     .settings
                     .as_ref()
-                    .is_some_and(|s| !s.launch.permission_mode.trim().is_empty()))
+                    .is_some_and(|s| super::agent_host::has_wake_mode(&s.launch.permission_mode)))
         {
             return None;
         }
@@ -1368,6 +1372,16 @@ impl ClaudeChatRegistry {
             .lock()
             .expect("Read transcript path: lock poisoned")
             .get(session)
+            .cloned()
+    }
+
+    pub fn running_by_session(&self, session: &str) -> Option<Arc<Chat>> {
+        self.lock()
+            .values()
+            .find(|chat| {
+                let state = chat.lock();
+                !state.exited && state.claude_session_id.as_deref() == Some(session)
+            })
             .cloned()
     }
 

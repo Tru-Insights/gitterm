@@ -21,8 +21,95 @@ use std::{
 
 pub use gitterm_core::remote::client::PHONE_HOST_CAPABILITY;
 
+const POLICY_FILE: &str = "phone-host.json";
+const PHONE_LEASE_FILE: &str = ".phone-host.lock";
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct Policy {
+    settings: Config,
+    address: Option<SocketAddr>,
+}
+
+impl Policy {
+    fn read(root: &std::path::Path) -> Result<Self, String> {
+        let path = root.join(POLICY_FILE);
+        let file = gitterm_core::state_lock::checked_state_file(&path)
+            .map_err(|error| format!("Open agent phone policy {}: {error}", path.display()))?;
+        let policy: Self = serde_json::from_reader(file)
+            .map_err(|error| format!("Read agent phone policy {}: {error}", path.display()))?;
+        if policy.settings.port == 0 && policy.address.is_none() {
+            return Err("Phone port must be nonzero".into());
+        }
+        Ok(policy)
+    }
+
+    fn save(&self, root: &std::path::Path) -> Result<(), String> {
+        let path = root.join(POLICY_FILE);
+        let bytes =
+            serde_json::to_vec(self).map_err(|error| format!("Encode phone policy: {error}"))?;
+        super::local_host::atomic_write(&path, &bytes)?;
+        #[cfg(unix)]
+        std::fs::File::open(root)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("Sync phone policy {}: {error}", path.display()))?;
+        Ok(())
+    }
+
+    fn import(
+        desktop: &std::path::Path,
+        agent: &std::path::Path,
+        fixture_address: Option<SocketAddr>,
+    ) -> Result<Self, String> {
+        let address =
+            match fixture_address {
+                Some(address) => Some(address),
+                None => {
+                    let path = agent.join("config.json");
+                    let file = match std::fs::read(&path) {
+                        Ok(bytes) => serde_json::from_slice::<LegacyPhoneConfig>(&bytes).map_err(
+                            |error| format!("Read legacy phone policy {}: {error}", path.display()),
+                        )?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            LegacyPhoneConfig::default()
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "Read legacy phone policy {}: {error}",
+                                path.display()
+                            ))
+                        }
+                    };
+                    // The legacy address is read only during migration. An old
+                    // off value left the desktop's Tailscale policy in charge.
+                    let legacy = std::env::var("GITTERM_V6_AGENT_PHONE_ADDR")
+                        .ok()
+                        .or(file.phone_addr);
+                    match legacy.as_deref().map(str::trim) {
+                        None | Some("off" | "app") => None,
+                        Some(address) => Some(address.parse::<SocketAddr>().map_err(|error| {
+                            format!("Invalid legacy phone bind address: {error}")
+                        })?),
+                    }
+                }
+            };
+        let settings = match address {
+            Some(address) => Config {
+                enabled: true,
+                port: address.port(),
+            },
+            None => Config::load(desktop)?,
+        };
+        Ok(Self { settings, address })
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct LegacyPhoneConfig {
+    phone_addr: Option<String>,
+}
+
 struct State {
-    config: Config,
+    policy: Option<Policy>,
     server: Option<Server>,
     status: String,
     next_attempt: Instant,
@@ -30,13 +117,14 @@ struct State {
     logged: bool,
 }
 
-/// Ownership exists before bind, so the app releases its listener even when the
-/// interface is late or the old listener still occupies the port.
+/// Holds the agent listener lease through policy and credential migration,
+/// retries, and shutdown.
 pub struct AgentPhoneController {
     pub phones: Arc<PhoneRegistry>,
     pub serving: Arc<AtomicBool>,
-    root: PathBuf,
-    address: Option<SocketAddr>,
+    desktop: PathBuf,
+    lease: gitterm_core::state_lock::StateLock,
+    fixture_address: Option<SocketAddr>,
     agent_name: String,
     host: Arc<dyn PhoneHost>,
     state: Mutex<State>,
@@ -48,24 +136,25 @@ impl AgentPhoneController {
         agent_name: String,
         host: Arc<dyn PhoneHost>,
     ) -> Result<Arc<Self>, String> {
-        let settings = if config.app_config_root.is_some() {
-            Config::load(&root)?
-        } else {
-            Config {
-                enabled: true,
-                port: config.bind_addr.port(),
-            }
-        };
-        let phones = PhoneRegistry::load(&config.store_dir)?;
+        let agent = gitterm_core::state_lock::separate_agent_root(&config.store_dir, &root)
+            .map_err(|e| e.to_string())?;
+        let lease = gitterm_core::state_lock::StateLock::acquire_named(&agent, PHONE_LEASE_FILE)
+            .map_err(|e| format!("Acquire agent phone listener: {e}"))?;
+        let phones = PhoneRegistry::load(lease.root())?;
+        let policy = phones
+            .migration_complete()
+            .then(|| Policy::read(lease.root()))
+            .transpose()?;
         Ok(Arc::new(Self {
             phones,
             serving: Arc::new(AtomicBool::new(false)),
-            root,
-            address: config.app_config_root.is_none().then_some(config.bind_addr),
+            desktop: root,
+            lease,
+            fixture_address: config.app_config_root.is_none().then_some(config.bind_addr),
             agent_name,
             host,
             state: Mutex::new(State {
-                config: settings,
+                policy,
                 server: None,
                 status: "Phone access is off".into(),
                 next_attempt: Instant::now(),
@@ -80,22 +169,24 @@ impl AgentPhoneController {
         enabled: Option<bool>,
     ) -> Result<super::protocol::v6::PhoneHostResponse, String> {
         let mut state = self.state.lock().expect("phone controller poisoned");
+        self.tick(&mut state);
         if let Some(enabled) = enabled {
-            let config = Config {
-                enabled,
-                ..state.config.clone()
-            };
-            config.save(&self.root)?;
-            state.config = config;
+            let mut policy = state.policy.clone().ok_or_else(|| state.status.clone())?;
+            policy.settings.enabled = enabled;
+            policy.save(self.lease.root())?;
+            state.policy = Some(policy);
             state.server = None;
             self.serving.store(false, Ordering::Relaxed);
             state.next_attempt = Instant::now();
             state.backoff = Duration::from_secs(1);
             state.logged = false;
+            self.tick(&mut state);
         }
-        self.tick(&mut state);
         Ok(super::protocol::v6::PhoneHostResponse {
-            enabled: state.config.enabled,
+            enabled: state
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.settings.enabled),
             address: state
                 .server
                 .as_ref()
@@ -106,37 +197,50 @@ impl AgentPhoneController {
     }
 
     fn tick(&self, state: &mut State) {
-        if !state.config.enabled {
-            state.status = "Phone access is off".into();
-            return;
-        }
         if state.server.is_some() || Instant::now() < state.next_attempt {
             return;
         }
         let result = (|| {
-            let address = match self.address {
+            if state.policy.is_none() {
+                let source = gitterm_core::state_lock::StateLock::acquire(&self.desktop).map_err(
+                    |error| {
+                        format!("Quit the previous GPUI before importing phone access: {error}")
+                    },
+                )?;
+                let policy =
+                    Policy::import(source.root(), self.lease.root(), self.fixture_address)?;
+                // Policy is durable before the registry receipt activates it.
+                policy.save(self.lease.root())?;
+                self.phones.import_desktop(source.root())?;
+                state.policy = Some(policy);
+            }
+            let policy = state.policy.as_ref().expect("imported phone policy");
+            if !policy.settings.enabled {
+                return Ok(None);
+            }
+            let address = match policy.address {
                 Some(address) => address,
-                None => state.config.address(interface_addresses()?)?,
+                None => policy.settings.address(interface_addresses()?)?,
             };
             let listener = std::net::TcpListener::bind(address)
                 .map_err(|error| format!("could not listen on {address}: {error}"))?;
-            // A successful bind means NativeHost has relinquished the port and
-            // its registry is final. Fail closed without changing the source.
-            self.phones.import_desktop(&self.root)?;
             let phone = PhoneState::new(
                 self.agent_name.clone(),
                 self.phones.clone(),
                 self.host.clone(),
             )?;
-            spawn_owned_on_listener(phone, listener)
+            spawn_owned_on_listener(phone, listener).map(Some)
         })();
         match result {
-            Ok(server) => {
+            Ok(None) => {
+                state.status = "Phone access is off".into();
+            }
+            Ok(Some(server)) => {
                 eprintln!(
                     "[phone] serving agent Claude chats on http://{}",
                     server.address
                 );
-                state.status = "Phone access is on · agent Claude chats only".into();
+                state.status = "Phone access is on".into();
                 state.server = Some(server);
                 self.serving.store(true, Ordering::Relaxed);
                 state.logged = false;
@@ -222,22 +326,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let desktop = dir.path().join("desktop");
         let phones = PhoneRegistry::load(&desktop).unwrap();
+        let desktop_owner = gitterm_core::state_lock::StateLock::acquire(&desktop).unwrap();
         let pairing = phones.create_pairing("revoked", PhoneScope::Act).unwrap();
         let revoked = phones.redeem(&pairing.code).unwrap();
         let pairing = phones.create_pairing("late", PhoneScope::View).unwrap();
-        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = occupied.local_addr().unwrap();
-        let controller = controller(dir.path(), address);
+        let controller = controller(dir.path(), "127.0.0.1:0".parse().unwrap());
         assert!(controller.status(None).unwrap().address.is_empty());
+        assert!(!controller.phones.migration_complete());
         phones.revoke(&revoked.phone.id).unwrap();
         let late = phones.redeem(&pairing.code).unwrap();
         let before = std::fs::read(phones.path()).unwrap();
-        drop(occupied);
+        drop(desktop_owner);
         controller.state.lock().unwrap().next_attempt = Instant::now();
-        assert_eq!(
-            controller.status(None).unwrap().address,
-            address.to_string()
-        );
+        assert!(!controller.status(None).unwrap().address.is_empty());
         assert!(controller.phones.authenticate(&revoked.token).is_none());
         assert!(controller.phones.authenticate(&late.token).is_some());
         assert_eq!(std::fs::read(phones.path()).unwrap(), before);

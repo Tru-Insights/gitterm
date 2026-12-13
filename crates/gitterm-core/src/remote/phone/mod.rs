@@ -50,6 +50,18 @@ pub trait PhoneHost: Send + Sync {
     ) -> Result<settings::StartReceipt, tonic::Status> {
         Err(tonic::Status::unimplemented("new chats are unavailable"))
     }
+    #[allow(clippy::result_large_err)]
+    fn continue_chat(
+        &self,
+        _phones: &phones::PhoneRegistry,
+        _pairing: &str,
+        _id: &str,
+        _target: agent_host::ContinueTarget,
+    ) -> Result<String, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "chat continuation is unavailable",
+        ))
+    }
     fn running_chat(&self, _id: &str) -> Option<Arc<Chat>> {
         None
     }

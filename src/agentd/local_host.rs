@@ -13,7 +13,7 @@ use crate::harness::{claude::RemoteClaudeChatStart, HarnessEvent};
 use gitterm_core::chat::runtime::DeliveryOutcome;
 use gitterm_core::chats::ClaudeLaunchSettings;
 use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig};
-use gitterm_core::remote::phone::agent_host::PhoneStart;
+use gitterm_core::remote::phone::agent_host::{ContinueTarget, PhoneStart, PhoneWake};
 use gitterm_core::remote::phone::claude_chats::{ChatEventWatcher, ChatMetadata};
 use gitterm_core::remote::phone::settings::{StartReceipt, StartSelection};
 use serde::{Deserialize, Serialize};
@@ -674,7 +674,7 @@ impl LocalHost {
         after: Option<u64>,
         local: bool,
     ) -> Result<ChatAttachment, Status> {
-        self.start_recorded(start, after, false, local)
+        self.start_recorded(start, after, false, local, None)
     }
 
     #[allow(clippy::result_large_err)]
@@ -684,7 +684,7 @@ impl LocalHost {
         after: Option<u64>,
     ) -> Result<ChatAttachment, Status> {
         validate_start(&start, true)?;
-        self.start_recorded(start, after, true, false)
+        self.start_recorded(start, after, true, false, None)
     }
 
     #[allow(clippy::result_large_err)]
@@ -812,25 +812,106 @@ impl LocalHost {
     }
 
     #[allow(clippy::result_large_err)]
+    pub(super) fn continue_phone(&self, wake: PhoneWake<'_>) -> Result<String, Status> {
+        let chats = self
+            .chats
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("agent shutting down"))?;
+        {
+            let link = self.link.lock().expect("task link poisoned");
+            let records = self.records.lock().expect("registry poisoned");
+            if let Some(attachment) =
+                self.attach_known_phone_chat(&chats, &wake, &link, &records)?
+            {
+                drop(records);
+                drop(link);
+                let id = attachment.opened.chat_id.clone();
+                self.registered(&id);
+                return Ok(id);
+            }
+        }
+        if matches!(wake.target, ContinueTarget::Chat) {
+            return Err(Status::not_found("chat is unavailable"));
+        }
+        let start = wake
+            .saved_start()?
+            .ok_or_else(|| Status::not_found("saved chat is unavailable"))?;
+        let attachment = self.start_recorded(start, None, true, false, Some(&wake))?;
+        Ok(attachment.opened.chat_id.clone())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn attach_known_phone_chat(
+        &self,
+        chats: &ClaudeChatRegistry,
+        wake: &PhoneWake<'_>,
+        link: &LinkState,
+        records: &HashMap<String, Record>,
+    ) -> Result<Option<ChatAttachment>, Status> {
+        let running = match wake.target {
+            ContinueTarget::Chat => chats.get(wake.id),
+            ContinueTarget::Session => chats.running_by_session(wake.id),
+        };
+        if let Some(chat) = running {
+            let info = chat
+                .info()
+                .ok_or_else(|| Status::not_found("chat is unavailable"))?;
+            wake.admit_checkout(&info.workspace, &info.cwd)?;
+            return chat.attach_phone(None).map(Some).ok_or_else(|| {
+                Status::failed_precondition("chat has no host-owned permission mode")
+            });
+        }
+        let record = match wake.target {
+            ContinueTarget::Chat => records
+                .get(wake.id)
+                .filter(|record| record.is_persistable()),
+            ContinueTarget::Session => records.values().find(|record| {
+                record.is_persistable() && record.start.resume.as_deref() == Some(wake.id)
+            }),
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        wake.admit_start(&record.start)?;
+        self.install_lazy_record(chats, link, record)?;
+        Ok(chats
+            .get(&record.chat_id)
+            .and_then(|chat| chat.attach_phone(None)))
+    }
+
+    #[allow(clippy::result_large_err)]
     fn start_recorded(
         &self,
         start: RemoteClaudeChatStart,
         after: Option<u64>,
         from_workspace: bool,
         local: bool,
+        wake: Option<&PhoneWake<'_>>,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
-        if let Some(resume) = start.resume.as_deref() {
-            self.restore_by_resume(resume)?;
+        if wake.is_none() {
+            if let Some(resume) = start.resume.as_deref() {
+                self.restore_by_resume(resume)?;
+            }
         }
         // A fast resumed process may report Ready on another runtime thread.
         // Reserve its record before the event watcher can observe that report.
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if let Some(wake) = wake {
+            if let Some(attachment) = self.attach_known_phone_chat(&chats, wake, &link, &records)? {
+                drop(records);
+                drop(link);
+                self.registered(&attachment.opened.chat_id);
+                return Ok(attachment);
+            }
+            wake.admit_start(&start)?;
+            validate_start(&start, true)?;
+        }
         if records.values().any(|record| {
             record.start.session_uid == start.session_uid
                 && record.phone_start.is_some()
@@ -855,6 +936,14 @@ impl LocalHost {
         let attachment = chats
             .start_local(self.config(&start)?, metadata(&start), after, allowed)
             .map_err(Status::already_exists)?;
+        let attachment = if wake.is_some() {
+            attachment
+                .chat
+                .attach_phone(None)
+                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?
+        } else {
+            attachment
+        };
         let chat_id = attachment.opened.chat_id.clone();
         use std::collections::hash_map::Entry;
         let save = match records.entry(chat_id.clone()) {
@@ -917,30 +1006,40 @@ impl LocalHost {
             .get(chat_id)
             .filter(|record| record.is_persistable());
         if let Some(record) = record {
-            let allowed = self.owns_tasks()
-                || !record.start.gitterm_tools
-                || link.sender.is_none()
-                || self
-                    .app
-                    .state
-                    .lock()
-                    .expect("app link poisoned")
-                    .accepted
-                    .contains(&record.start.session_uid);
-            chats
-                .restore_lazy(
-                    record.chat_id.clone(),
-                    self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
-                    metadata(&record.start),
-                    allowed,
-                )
-                .map_err(Status::internal)?;
+            self.install_lazy_record(&chats, &link, record)?;
             drop(records);
             drop(link);
             self.registered(chat_id);
         }
         Ok(())
     }
+    #[allow(clippy::result_large_err)]
+    fn install_lazy_record(
+        &self,
+        chats: &ClaudeChatRegistry,
+        link: &LinkState,
+        record: &Record,
+    ) -> Result<(), Status> {
+        let allowed = self.owns_tasks()
+            || !record.start.gitterm_tools
+            || link.sender.is_none()
+            || self
+                .app
+                .state
+                .lock()
+                .expect("app link poisoned")
+                .accepted
+                .contains(&record.start.session_uid);
+        chats
+            .restore_lazy(
+                record.chat_id.clone(),
+                self.config_at(&record.start, PathBuf::from(&record.start.cwd)),
+                metadata(&record.start),
+                allowed,
+            )
+            .map_err(Status::internal)
+    }
+
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn restore_by_resume(&self, resume: &str) -> Result<Option<String>, Status> {
@@ -1713,6 +1812,106 @@ mod tests {
     async fn settle() {
         for _ in 0..10 {
             tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn device_token_continues_confirmed_and_saved_modes_without_an_override() {
+        use gitterm_core::remote::phone::{
+            agent_host::{AgentPhoneHost, CONTINUE_CAPABILITY},
+            phone_http::{routes, PhoneState},
+            phones::{PhoneRegistry, PhoneScope},
+            settings::CAPABILITIES_HEADER,
+        };
+
+        for confirmed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let session = "wake-fixture";
+            let recorded_mode = if confirmed {
+                "bypassPermissions"
+            } else {
+                "auto"
+            };
+            let mut launch = start(dir);
+            launch.resume = Some(session.into());
+            launch.permission_mode = recorded_mode.into();
+            let saved_mode = if confirmed { "default" } else { "auto" };
+            std::fs::write(dir.join("workspaces.json"), json!({
+                "active_workspace": 0,
+                "workspaces": [{"name":"fixture", "dir":dir, "abbrev":"F", "color":"blue",
+                    "guidelines_off":true, "tabs":[{"dir":dir, "tab_kind":"agent", "agent_local":true,
+                        "session_uid":launch.session_uid, "chat_session_id":session,
+                        "agent_config":{"backend":"claude", "model":"opus", "permission_mode":saved_mode}}]}]
+            }).to_string()).unwrap();
+            let state = Arc::new(Mutex::new(Spawned::default()));
+            let chats = registry(&state);
+            let local = LocalHost::new(&chats, dir, "fixture".into()).unwrap();
+            if confirmed {
+                let id = "confirmed-wake".to_owned();
+                // No running registry entry: a confirmed row arrives during this agent lifetime.
+                local.records.lock().unwrap().insert(
+                    id.clone(),
+                    Record {
+                        chat_id: id,
+                        start: launch,
+                        confirmed: true,
+                        allowed_tools_set: true,
+                        phone_start: None,
+                    },
+                );
+            }
+            let phones = PhoneRegistry::load(dir).unwrap();
+            let pair = |scope| {
+                let code = phones.create_pairing("Fixture", scope).unwrap().code;
+                phones.redeem(&code).unwrap()
+            };
+            let act = pair(PhoneScope::Act);
+            let view = pair(PhoneScope::View);
+            let start_host = local.clone();
+            let host = AgentPhoneHost::new((**chats).clone(), dir.into(), dir.into(), dir.into())
+                .with_phone_settings(move |request| start_host.start_phone(request), || false)
+                .with_phone_wake(move |wake| local.continue_phone(wake));
+            let http =
+                routes(PhoneState::new("fixture".into(), phones.clone(), Arc::new(host)).unwrap());
+            let request = |token: &str, body: serde_json::Value| {
+                warp::test::request()
+                    .method("POST")
+                    .path("/api/chats/wake-fixture/continue")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(CAPABILITIES_HEADER, CONTINUE_CAPABILITY)
+                    .json(&body)
+            };
+            let body = json!({"target":"session"});
+            assert_eq!(
+                request("invalid", body.clone()).reply(&http).await.status(),
+                401
+            );
+            assert_eq!(
+                request(&view.token, body.clone())
+                    .reply(&http)
+                    .await
+                    .status(),
+                403
+            );
+            assert_eq!(
+                request(
+                    &act.token,
+                    json!({"target":"session", "permission_mode":"default"})
+                )
+                .reply(&http)
+                .await
+                .status(),
+                400
+            );
+            assert!(state.lock().unwrap().configs.is_empty());
+            let first = request(&act.token, body.clone()).reply(&http).await;
+            assert_eq!(first.status(), 200, "{:?}", first.body());
+            let repeated = request(&act.token, body).reply(&http).await;
+            assert_eq!(first.body(), repeated.body());
+            let spawned = state.lock().unwrap();
+            assert_eq!(spawned.configs.len(), 1);
+            assert_eq!(spawned.configs[0].permission_mode, recorded_mode);
         }
     }
 

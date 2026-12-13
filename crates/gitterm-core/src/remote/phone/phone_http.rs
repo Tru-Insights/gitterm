@@ -601,6 +601,12 @@ async fn handle_push(
     Ok(result.unwrap_or_else(ApiError::into_response))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinueBody {
+    target: super::agent_host::ContinueTarget,
+}
+
 async fn handle_action(
     chat_id: String,
     action: String,
@@ -612,6 +618,22 @@ async fn handle_action(
 ) -> Result<Response<Body>, Infallible> {
     let result = (async {
         let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        if action == "continue" {
+            require_capability(&state, capabilities.as_deref(), super::agent_host::CONTINUE_CAPABILITY)?;
+            let request: ContinueBody = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::BadRequest(format!("invalid chat continuation: {error}")))?;
+            let continued = tokio::task::spawn_blocking(move || {
+                if state.shutdown.is_cancelled() {
+                    return Err(Box::new(tonic::Status::unauthenticated("Phone access stopped")));
+                }
+                state.host.continue_chat(&state.phones, &phone.id, &chat_id, request.target)
+                    .map_err(Box::new)
+            }).await.map_err(|error| ApiError::Internal(format!("continue chat: {error}")))?;
+            return Ok(match continued {
+                Ok(chat_id) => json_response(StatusCode::OK, &json!({"chat_id": chat_id})),
+                Err(status) => status_response(*status),
+            });
+        }
         if action == "change_setting" {
             require_capability(&state, capabilities.as_deref(), SETTINGS_CAPABILITY)?;
             return change_setting(state, phone, chat_id, &body).await;
@@ -2073,12 +2095,17 @@ mod tests {
         }
     }
 
-    fn agent_workspace(fx: &Fixture, enabled: bool) {
+    fn agent_workspace(fx: &Fixture, eligible: bool) {
+        let location = if eligible {
+            Value::Null
+        } else {
+            json!({"kind":"remote_agent","remote_id":"elsewhere","workspace_id":"fixture","root":"/remote"})
+        };
         std::fs::write(
             fx._dir.path().join("workspaces.json"),
             json!({"active_workspace":0, "workspaces":[{
                 "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
-                "run_chats_in_agent":enabled, "tabs":[]
+                "run_chats_in_agent":false, "location":location, "tabs":[]
             }]})
             .to_string(),
         )

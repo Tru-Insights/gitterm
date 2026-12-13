@@ -18,8 +18,10 @@ Installation uses `HOME`, requires no sudo, and writes:
 
 The LaunchAgent runs `serve` directly, at login and after process exit. Logs go
 to `agent.stdout.log` and `agent.stderr.log` in the agent config directory.
-New installs listen on `127.0.0.1:8797` with `phone_addr: "off"`; the app still
-serves phones. Reinstall retains the token, unknown config fields and persisted
+New installs listen on `127.0.0.1:8797` for agent RPCs. The agent also owns phone
+access. It imports the previous listener policy and paired devices after the
+previous GPUI releases its lifetime lock. Manage local phone access in GitTerm's
+Phone panel. Reinstall retains the token, unknown config fields and persisted
 chat/delivery registries. Existing launch arguments for address, name and phone
 address migrate to config, overriding older config values. Unsupported dynamic
 arguments, shell-exported agent settings and custom agent storage directories fail
@@ -28,9 +30,10 @@ settings into config.json and relocate the full agent state (including token,
 chats, deliveries and paired phones) to the default agent directory. Remove the
 corresponding exports/storage override from the old plist before rerunning install.
 
-`serve` resolves address/name/phone settings in CLI, environment, config, default
+`serve` resolves its RPC address and name in CLI, environment, config, default
 order. The remote token uses CLI, `GITTERM_V6_AGENT_TOKEN`, then the token file.
-`GITTERM_V6_AGENT_PHONE_ADDR` accepts an address or `off`.
+The phone listener keeps its own policy in the agent's `phone-host.json`. It reads
+legacy `phone_addr` or `GITTERM_V6_AGENT_PHONE_ADDR` once during migration.
 
 Packaged agents report `package_version+source_epoch.git_revision` through both
 `--version` and the existing handshake (wire protocol remains 1). The app checks

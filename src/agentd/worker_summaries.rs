@@ -80,9 +80,6 @@ impl GitTermAgentService {
             let workspace = by_name.get(name.as_str()).and_then(|w| *w).ok_or_else(|| {
                 Status::permission_denied("workspace is missing or has a duplicate name")
             })?;
-            if !workspace.agent_enabled {
-                return Err(Status::permission_denied("workspace is not agent-enabled"));
-            }
             indices.insert(name.as_str(), groups.len());
             directories.push(Path::new(&workspace.dir));
             roots.push(
@@ -475,7 +472,6 @@ mod tests {
         }
         for (enabled, duplicate, names) in [
             (true, false, vec!["Orchard", "Missing"]),
-            (false, false, vec!["Orchard"]),
             (true, true, vec!["Orchard"]),
         ] {
             workspace(root.path(), enabled, duplicate);
@@ -770,18 +766,16 @@ mod tests {
     }
 
     #[test]
-    fn worker_summaries_refuse_disabled_ambiguous_missing_and_invalid_store() {
+    fn worker_summaries_refuse_ambiguous_missing_and_invalid_store() {
         let root = tempfile::tempdir().unwrap();
         let service = GitTermAgentService::new("fixture".into())
             .with_workspace_config_root(root.path().into());
-        for (enabled, duplicate) in [(false, false), (true, true)] {
-            workspace(root.path(), enabled, duplicate);
-            assert_eq!(
-                service.worker_summaries("Orchard").unwrap_err().code(),
-                tonic::Code::PermissionDenied
-            );
-        }
-        workspace(root.path(), true, false);
+        workspace(root.path(), true, true);
+        assert_eq!(
+            service.worker_summaries("Orchard").unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        workspace(root.path(), false, false);
         assert_eq!(
             service.worker_summaries("Other").unwrap_err().code(),
             tonic::Code::PermissionDenied

@@ -130,25 +130,20 @@ impl GitTermAgentService {
 
     #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        Ok(
-            gitterm_core::remote::phone::agent_host::local_workspaces(
-                self.workspace_config_root()?,
-            )
-            .map_err(Status::internal)?
-            .into_iter()
+        use gitterm_core::remote::phone::agent_host::{local_workspaces, workspace_exposure};
+        let workspaces =
+            local_workspaces(self.workspace_config_root()?).map_err(Status::internal)?;
+        let exposure = workspace_exposure(&workspaces);
+        Ok(workspaces
+            .iter()
             .map(|workspace| super::protocol::v6::AgentWorkspace {
-                agent_enabled: workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                name: workspace.name,
-                dir: workspace.dir,
-                repos: workspace.repos,
-                color: workspace.color,
+                agent_enabled: exposure[workspace.name.as_str()],
+                name: workspace.name.clone(),
+                dir: workspace.dir.clone(),
+                repos: workspace.repos.clone(),
+                color: workspace.color.clone(),
             })
-            .collect(),
-        )
+            .collect())
     }
 
     #[allow(clippy::result_large_err)]
@@ -210,9 +205,6 @@ impl GitTermAgentService {
             ));
         }
         let workspace = &matches[0];
-        if !workspace.agent_enabled {
-            return Err(Status::permission_denied("workspace is not agent-enabled"));
-        }
         start.cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
         Ok(())
     }
@@ -280,6 +272,9 @@ impl GitTermAgentService {
     fn phone_access(&self) -> Result<PhoneAccess, Status> {
         if let Some(host) = &self.phone_host {
             let status = host.status(None).map_err(Status::internal)?;
+            if !host.phones.migration_complete() {
+                return Err(Status::unavailable(status.status));
+            }
             return Ok(PhoneAccess {
                 phones: host.phones.clone(),
                 base_url: if status.address.is_empty() {
@@ -289,9 +284,9 @@ impl GitTermAgentService {
                 },
             });
         }
-        self.phone.clone().ok_or_else(|| {
-            Status::failed_precondition("phone access is off on this agent (--phone-addr off)")
-        })
+        self.phone
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("phone access is off on this agent"))
     }
 }
 
@@ -1683,6 +1678,7 @@ pub async fn serve_at(
             .expect("agent local host installed")
             .0
             .clone();
+        let wake_host = local.clone();
         let policy_path = config.store_dir.join("config.json");
         let host = Arc::new(
             super::phone_http::AgentPhoneHost::new(
@@ -1694,7 +1690,8 @@ pub async fn serve_at(
             .with_phone_settings(
                 move |request| local.start_phone(request),
                 move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
-            ),
+            )
+            .with_phone_wake(move |wake| wake_host.continue_phone(wake)),
         );
         let controller = super::phone_http::AgentPhoneController::new(
             phone_config,
@@ -1921,13 +1918,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_workspaces_reads_all_local_host_workspaces_with_opt_in_flag() {
+    async fn list_workspaces_exposes_local_rows_regardless_of_legacy_flag() {
         let root = tempfile::tempdir().unwrap();
         workspace_fixture(
             root.path(),
             &[
                 serde_json::json!({}),
                 serde_json::json!({"name":"disabled", "run_chats_in_agent":false}),
+                serde_json::json!({"name":"malformed", "run_chats_in_agent":"old"}),
+                serde_json::json!({"name":"missing", "run_chats_in_agent":null}),
                 serde_json::json!({"name":"remote", "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"/remote", "root":"/remote"}}),
                 serde_json::json!({"name":"local", "location":{"kind":"local", "root":root.path()}}),
             ],
@@ -1966,10 +1965,9 @@ mod tests {
                 .iter()
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>(),
-            ["fixture", "disabled", "local"]
+            ["fixture", "disabled", "malformed", "missing", "local"]
         );
-        assert!(workspaces[0].agent_enabled);
-        assert!(!workspaces[1].agent_enabled);
+        assert!(workspaces.iter().all(|workspace| workspace.agent_enabled));
         assert_eq!(workspaces[0].color, "Blue");
         assert_eq!(workspaces[0].repos, [root.path().to_string_lossy()]);
         assert_eq!(std::fs::read(&path).unwrap(), before);

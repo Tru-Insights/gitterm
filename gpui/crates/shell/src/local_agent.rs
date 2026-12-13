@@ -124,8 +124,8 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     fn phone_call(
         &self,
         _request: gitterm_core::remote::phone_panel::PhoneRequest,
-    ) -> crate::phone_host::PhoneReply {
-        crate::phone_host::PhoneReply::List(Err("Agent phone calls unavailable".into()))
+    ) -> crate::phone::PhoneReply {
+        crate::phone::PhoneReply::List(Err("Agent phone calls unavailable".into()))
     }
 
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
@@ -291,8 +291,8 @@ impl LocalAgentLink for TransportLink {
     fn phone_call(
         &self,
         request: gitterm_core::remote::phone_panel::PhoneRequest,
-    ) -> crate::phone_host::PhoneReply {
-        use crate::phone_host::PhoneReply;
+    ) -> crate::phone::PhoneReply {
+        use crate::phone::PhoneReply;
         use gitterm_core::remote::phone_panel::PhoneRequest;
         match request {
             PhoneRequest::List => PhoneReply::List(system_call(|b| {
