@@ -121,6 +121,11 @@ impl ChatPane {
                     .update(cx, |view, cx| view.set_live_launch_settings(&settings, cx));
             }
             Err(error) => {
+                // A local pane blocks sends without its settings, as before
+                // agent hosting; agent and remote panes never waited for them.
+                if !self.is_remote() && !self.is_agent_local() {
+                    self.resume_error = Some(format!("Load chat settings: {error}"));
+                }
                 self.view.update(cx, |view, cx| {
                     view.set_read_only(None, cx);
                     view.set_status_error(format!("Load chat settings: {error}"), cx);
@@ -646,7 +651,9 @@ mod tests {
         });
     }
     #[gpui::test]
-    fn launch_defaults_load_error_leaves_the_composer_writable(cx: &mut gpui::TestAppContext) {
+    fn launch_defaults_load_error_clears_loading_and_blocks_local_sends(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let _cleanup = crate::test_app::Cleanup::new(cx);
         cx.update(gpui_component::init);
         let (dir, preview) = super::super::tests::fixture();
@@ -674,27 +681,24 @@ mod tests {
         pane.update(cx, |pane, cx| {
             pane.finish_launch_defaults(Err("fixture persistence owner stopped".into()), cx);
             assert!(!pane.defaults_loading);
-            assert!(pane.resume_error.is_none());
+            // A local pane blocks sends without its settings, as on v6.
+            assert!(pane.resume_error.is_some());
         });
         crate::remote_shell_tests::draw(cx);
+        // No longer stuck on "Loading chat settings"; the error is shown.
         assert!(cx.debug_bounds("chat-read-only-note").is_none());
         assert!(cx.debug_bounds("composer-notice").is_some());
-
-        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
-        let observed = sent.clone();
-        let view = pane.read_with(cx, |pane, _| pane.view.clone());
-        view.update_in(cx, |view, window, cx| {
-            view.set_intent_callback(
-                std::rc::Rc::new(move |intent, _| {
-                    observed.set(matches!(intent, ChatIntent::Send { .. }));
-                    Receipt::rejected("End of fixture")
-                }),
+        pane.update(cx, |pane, cx| {
+            let receipt = pane.dispatch(
+                ChatIntent::Send {
+                    text: "fixture prompt".into(),
+                    images: Vec::new(),
+                },
                 cx,
             );
-            view.insert_dictation("fixture prompt", true, window, cx);
+            assert!(matches!(receipt.state, ReceiptState::Rejected(_)));
+            assert!(pane.controller.runtime.is_none());
         });
-        crate::remote_shell_tests::click("composer-send", cx);
-        assert!(sent.get());
     }
     #[gpui::test]
     fn live_new_chat_waits_for_earlier_remembered_selection(cx: &mut gpui::TestAppContext) {
