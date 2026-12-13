@@ -7,11 +7,12 @@
 //! Sessions do not survive an agent restart; tmux-behind-agent is the
 //! documented upgrade path if that ever matters.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gitterm_core::remote::launch::{managed_terminal_id, AgentSessionLaunch};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
@@ -43,6 +44,7 @@ pub struct SessionInfo {
 
 struct SessionHandle {
     info: SessionInfo,
+    managed_launch: Option<AgentSessionLaunch>,
     worker: Option<Arc<WorkerSession>>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -55,6 +57,7 @@ struct SessionHandle {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
+    pending_terminals: Mutex<HashSet<String>>,
     #[cfg(all(test, unix))]
     worker_start_delay: Option<std::time::Duration>,
 }
@@ -66,6 +69,77 @@ pub struct AttachHandles {
 }
 
 impl SessionManager {
+    pub(crate) fn start_managed_terminal(
+        &self,
+        workspace_id: String,
+        mut launch: AgentSessionLaunch,
+        uid: &str,
+    ) -> Result<SessionInfo, String> {
+        let id = managed_terminal_id(uid)?;
+        let cwd = std::path::Path::new(&launch.cwd);
+        if !cwd.is_absolute() {
+            return Err("cwd must be absolute".into());
+        }
+        let cwd = std::fs::canonicalize(cwd)
+            .map_err(|err| format!("could not resolve cwd {}: {err}", launch.cwd))?;
+        launch.cwd = cwd
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Terminal cwd must be UTF-8")?;
+        // A request can be retried with new viewport dimensions, but never
+        // replace the command, environment, or checkout for a known UID.
+        launch.env.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let spec = AgentSessionLaunch {
+            cols: 0,
+            rows: 0,
+            ..launch.clone()
+        };
+        {
+            let mut pending = self
+                .pending_terminals
+                .lock()
+                .expect("terminal reservations poisoned");
+            if let Some(handle) = self
+                .sessions
+                .lock()
+                .expect("session registry poisoned")
+                .get(&id)
+            {
+                if handle.info.workspace_id != workspace_id
+                    || handle.managed_launch.as_ref() != Some(&spec)
+                {
+                    return Err("Desktop terminal UID is already bound to another launch".into());
+                }
+                let mut info = handle.info.clone();
+                if let Some(code) = *handle.exit.lock().expect("exit slot poisoned") {
+                    info.running = false;
+                    info.exit_code = code;
+                }
+                return Ok(info);
+            }
+            if !pending.insert(id.clone()) {
+                return Err("Desktop terminal is still starting; reopen it to attach".into());
+            }
+        }
+        let result = self.spawn_session(
+            workspace_id,
+            launch.cwd,
+            launch.kind,
+            launch.command,
+            launch.env,
+            launch.cols,
+            launch.rows,
+            None,
+            id.clone(),
+            Some(spec),
+        );
+        self.pending_terminals
+            .lock()
+            .expect("terminal reservations poisoned")
+            .remove(&id);
+        result
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn with_worker_start_delay(delay: std::time::Duration) -> Self {
         Self {
@@ -99,6 +173,35 @@ impl SessionManager {
         cols: u16,
         rows: u16,
         worker_launch: Option<WorkerLaunch>,
+    ) -> Result<SessionInfo, String> {
+        let id = format!("sess-{}", uuid::Uuid::new_v4());
+        self.spawn_session(
+            workspace_id,
+            cwd,
+            kind,
+            argv,
+            env,
+            cols,
+            rows,
+            worker_launch,
+            id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_session(
+        &self,
+        workspace_id: String,
+        cwd: String,
+        kind: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        worker_launch: Option<WorkerLaunch>,
+        id: String,
+        managed_launch: Option<AgentSessionLaunch>,
     ) -> Result<SessionInfo, String> {
         if argv.is_empty() || argv[0].trim().is_empty() {
             return Err("command must not be empty".to_string());
@@ -174,7 +277,6 @@ impl SessionManager {
             drop(slave_guard.take());
         }
 
-        let id = format!("sess-{}", uuid::Uuid::new_v4());
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -196,6 +298,7 @@ impl SessionManager {
 
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
+            managed_launch,
             worker: worker.clone(),
             writer: Mutex::new(writer),
             master: Mutex::new(pty.master),
@@ -523,6 +626,73 @@ mod tests {
             assert!(Instant::now() < deadline, "session did not exit in time");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn desktop_terminal_uid_retries_attach_to_the_same_pty_and_preserve_exit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = SessionManager::default();
+        let launch = AgentSessionLaunch {
+            cwd: cwd.path().to_str().unwrap().into(),
+            kind: "codex".into(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; printf 'started\\n'; IFS= read -r line; stty size; printf '%s' \"$line\"; exit 7".into(),
+            ],
+            env: vec![],
+            cols: 80,
+            rows: 24,
+        };
+        let uid = "pty-placeholder";
+        let started = manager
+            .start_managed_terminal("ws".into(), launch.clone(), uid)
+            .unwrap();
+        let attach = manager.attach(&started.session_id, 80, 24).unwrap();
+        drop(attach);
+        let retry = manager
+            .start_managed_terminal(
+                "ws".into(),
+                AgentSessionLaunch {
+                    cols: 104,
+                    ..launch.clone()
+                },
+                uid,
+            )
+            .unwrap();
+        assert_eq!(retry.session_id, started.session_id);
+        assert_eq!(manager.list_sessions("ws").len(), 1);
+        assert!(manager
+            .start_managed_terminal("another workspace".into(), launch.clone(), uid)
+            .is_err());
+        assert!(manager
+            .start_managed_terminal(
+                "ws".into(),
+                AgentSessionLaunch {
+                    command: vec!["/bin/false".into()],
+                    ..launch.clone()
+                },
+                uid
+            )
+            .is_err());
+
+        let session_id = managed_terminal_id(uid).unwrap();
+        let attach = manager.attach(&session_id, 104, 35).unwrap();
+        manager.write_input(&session_id, b"finished\n").unwrap();
+        assert_eq!(wait_for_exit(&manager, &session_id), 7);
+        drop(attach);
+        let replay = manager.attach(&session_id, 0, 0).unwrap();
+        assert_eq!(replay.already_exited, Some(7));
+        let output = String::from_utf8(replay.replay).unwrap();
+        assert_eq!(output.matches("started").count(), 1, "{output:?}");
+        assert!(output.contains("35 104\r\nfinished"), "{output:?}");
+        assert!(
+            !manager
+                .start_managed_terminal("ws".into(), launch, uid)
+                .unwrap()
+                .running
+        );
     }
 
     #[test]

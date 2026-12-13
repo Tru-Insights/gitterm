@@ -158,6 +158,22 @@ pub struct AgentSessionLaunch {
     pub rows: u16,
 }
 
+pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
+
+/// A desktop supplies its saved terminal UUID before launch so it can find
+/// the same PTY after a lost acknowledgement or a desktop restart.
+pub fn managed_terminal_id(uid: &str) -> Result<String, &'static str> {
+    if uid.is_empty()
+        || uid.len() > 128
+        || !uid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("Invalid desktop terminal UID");
+    }
+    Ok(format!("term-{uid}"))
+}
+
 /// A browser path is supplied only when it belongs to the remote source.
 /// An attach tab's browser is local and must fall back to the remote root.
 pub fn agent_session_launch(

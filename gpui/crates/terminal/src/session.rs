@@ -7,6 +7,7 @@ use alacritty_terminal::{
     tty::{self, EventedPty},
     vte::ansi::Processor,
 };
+use gitterm_core::remote::client::TerminalSend;
 use parking_lot::Mutex;
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 use std::{
@@ -38,9 +39,15 @@ struct Queue {
 
 pub(crate) struct IoControl {
     queue: Mutex<Queue>,
-    poll: Arc<Poller>,
+    wake: Wake,
     stopped: AtomicBool,
     accepting: AtomicBool,
+    close_requested: AtomicBool,
+}
+
+enum Wake {
+    Poll(Arc<Poller>),
+    Agent(tokio::sync::Notify),
 }
 impl IoControl {
     pub fn input(&self, bytes: Cow<'static, [u8]>, reply: bool) -> bool {
@@ -62,12 +69,12 @@ impl IoControl {
         queue.bytes += bytes.len();
         queue.input.push_back(Input { bytes, offset: 0 });
         drop(queue);
-        let _ = self.poll.notify();
+        self.notify();
         true
     }
     pub fn resize(&self, size: WindowSize) {
         self.queue.lock().resize = Some(size);
-        let _ = self.poll.notify();
+        self.notify();
     }
     pub fn is_closed(&self) -> bool {
         !self.accepting.load(Ordering::Acquire)
@@ -75,7 +82,49 @@ impl IoControl {
     pub fn stop(&self) {
         self.accepting.store(false, Ordering::Release);
         self.stopped.store(true, Ordering::Release);
-        let _ = self.poll.notify();
+        self.notify();
+    }
+    fn notify(&self) {
+        match &self.wake {
+            Wake::Poll(poll) => {
+                let _ = poll.notify();
+            }
+            Wake::Agent(notify) => notify.notify_one(),
+        }
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+    pub(crate) fn close_requested(&self) -> bool {
+        self.close_requested.load(Ordering::Acquire)
+    }
+    pub(crate) async fn changed(&self) {
+        let Wake::Agent(notify) = &self.wake else {
+            unreachable!("agent I/O wake")
+        };
+        notify.notified().await;
+    }
+    pub(crate) fn has_send(&self) -> bool {
+        let queue = self.queue.lock();
+        queue.resize.is_some() || !queue.input.is_empty()
+    }
+    pub(crate) fn next_send(&self) -> Option<TerminalSend> {
+        let mut queue = self.queue.lock();
+        if let Some(size) = queue.resize.take() {
+            return Some(TerminalSend::Resize {
+                cols: size.num_cols,
+                rows: size.num_lines,
+            });
+        }
+        let input = queue.input.pop_front()?;
+        queue.bytes -= input.bytes.len();
+        Some(TerminalSend::Data(input.bytes.into_owned()))
+    }
+    fn finish(&self) {
+        self.stop();
+        let mut queue = self.queue.lock();
+        queue.input.clear();
+        queue.bytes = 0;
     }
     #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
@@ -88,6 +137,33 @@ pub(crate) struct Session {
     worker: Option<JoinHandle<()>>,
 }
 impl Session {
+    pub(crate) fn start_agent(
+        term: Arc<FairMutex<Term<EventProxy>>>,
+        events: EventProxy,
+        terminal: crate::AgentTerminal,
+        size: WindowSize,
+    ) -> io::Result<Self> {
+        let control = Arc::new(IoControl {
+            queue: Mutex::new(Queue::default()),
+            wake: Wake::Agent(tokio::sync::Notify::new()),
+            stopped: AtomicBool::new(false),
+            accepting: AtomicBool::new(true),
+            close_requested: AtomicBool::new(false),
+        });
+        events.set_control(control.clone());
+        let io = control.clone();
+        crate::agent::runtime()?.spawn(async move {
+            if let Err(error) = terminal.run(term, &events, &io, size).await {
+                events.record_error(error);
+            }
+            io.finish();
+        });
+        Ok(Self {
+            control,
+            worker: None,
+        })
+    }
+
     pub fn start<T>(
         term: Arc<FairMutex<Term<EventProxy>>>,
         events: EventProxy,
@@ -96,11 +172,13 @@ impl Session {
     where
         T: EventedPty + OnResize + Send + 'static,
     {
+        let poll = Arc::new(Poller::new()?);
         let control = Arc::new(IoControl {
             queue: Mutex::new(Queue::default()),
-            poll: Arc::new(Poller::new()?),
+            wake: Wake::Poll(poll.clone()),
             stopped: AtomicBool::new(false),
             accepting: AtomicBool::new(true),
+            close_requested: AtomicBool::new(false),
         });
         events.set_control(control.clone());
         let io = control.clone();
@@ -109,17 +187,14 @@ impl Session {
             .spawn(move || {
                 // Report unexpected failures as state, never unwind through the UI.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(pty, &term, &events, &io)
+                    run(pty, &term, &events, &io, &poll)
                 }));
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => events.record_error(format!("PTY I/O: {error}")),
                     Err(_) => events.record_error("PTY worker failed".into()),
                 }
-                io.stop();
-                let mut queue = io.queue.lock();
-                queue.input.clear();
-                queue.bytes = 0;
+                io.finish();
             })?;
         Ok(Self {
             control,
@@ -127,6 +202,10 @@ impl Session {
         })
     }
     pub fn cancel(&mut self) {
+        self.control.close_requested.store(true, Ordering::Release);
+        self.detach();
+    }
+    pub(crate) fn detach(&mut self) {
         self.control.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -135,7 +214,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.cancel();
+        self.detach();
     }
 }
 
@@ -144,14 +223,15 @@ fn run<T: EventedPty + OnResize>(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
+    poll: &Arc<Poller>,
 ) -> io::Result<()> {
     let mut interest = PollEvent::readable(0);
     // The worker owns the PTY until after deregistration, including error paths.
     unsafe {
-        pty.register(&io.poll, interest, PollMode::Level)?;
+        pty.register(poll, interest, PollMode::Level)?;
     }
-    let result = drive(&mut pty, term, events, io, &mut interest);
-    let deregister = pty.deregister(&io.poll);
+    let result = drive(&mut pty, term, events, io, poll, &mut interest);
+    let deregister = pty.deregister(poll);
     result.and(deregister)
 }
 
@@ -160,6 +240,7 @@ fn drive<T: EventedPty + OnResize>(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
+    poll: &Arc<Poller>,
     interest: &mut PollEvent,
 ) -> io::Result<()> {
     let mut polled = Events::new();
@@ -176,7 +257,7 @@ fn drive<T: EventedPty + OnResize>(
         }
         // A short bounded retry also makes parser-lock contention cancellable.
         polled.clear();
-        match io.poll.wait(&mut polled, Some(Duration::from_millis(5))) {
+        match poll.wait(&mut polled, Some(Duration::from_millis(5))) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => {
                 result?;
@@ -274,7 +355,7 @@ fn drive<T: EventedPty + OnResize>(
         let writable = writing.is_some() || !io.queue.lock().input.is_empty();
         if writable != interest.writable {
             interest.writable = writable;
-            pty.reregister(&io.poll, *interest, PollMode::Level)?;
+            pty.reregister(poll, *interest, PollMode::Level)?;
         }
     }
 }

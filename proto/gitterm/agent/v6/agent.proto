@@ -201,6 +201,9 @@ message StartSessionRequest {
   repeated EnvVar env = 5;
   uint32 cols = 6;
   uint32 rows = 7;
+  // Optional durable desktop terminal identity. An empty value creates a
+  // new independent session for clients using the original protocol.
+  string terminal_uid = 8;
 }
 
 message EnvVar {

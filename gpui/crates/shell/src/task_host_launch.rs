@@ -1572,9 +1572,20 @@ impl TaskHostOwner {
                 .or_else(|| task.as_ref()?.worktree.path.clone())
                 .unwrap_or(cwd);
         }
+        let standalone_codex = tab.task_id.is_none()
+            && tab
+                .startup_command
+                .as_deref()
+                .is_some_and(|command| provider_for_command(command) == WorkerProvider::Codex);
         let identity = tab
             .session_identity()
-            .open(|| crate::sessions::fresh_target().session_uid)
+            .open(|| {
+                if standalone_codex {
+                    format!("pty-{}", uuid::Uuid::new_v4())
+                } else {
+                    crate::sessions::fresh_target().session_uid
+                }
+            })
             .identity;
         let task_session = tab.task_id.as_ref().map(|_| {
             tab.task_session_id
@@ -1636,7 +1647,17 @@ impl TaskHostOwner {
             }
         };
         let command = restored.startup_command;
+        // The UID identifies a PTY that this desktop reserved in the agent.
+        // Looking up that PTY cannot adopt a conversation in the Codex home.
+        let reattach_codex = restore
+            && standalone_codex
+            && tab
+                .session_uid
+                .as_deref()
+                .and_then(|uid| uid.strip_prefix("pty-"))
+                .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
         if tab.task_id.is_none()
+            && !reattach_codex
             && command.as_deref().is_some_and(|command| {
                 if restore || restored.chat_session_id.is_some() {
                     provider_for_command(command) == WorkerProvider::Codex
@@ -1713,8 +1734,43 @@ impl TaskHostOwner {
             })
             .map_err(|e| e.notice().to_string())?;
         let needs_input = Arc::new(AtomicBool::new(false));
-        let terminal =
-            self.spawn_live_terminal(&cwd, runtime.as_deref(), env, &session_id, &needs_input, cx)?;
+        let terminal = if standalone_codex {
+            use gitterm_terminal::AgentTerminalSource;
+            let source = if reattach_codex {
+                AgentTerminalSource::Attach {
+                    session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
+                    stop_on_close: true,
+                }
+            } else {
+                let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+                let workspace_uid = saved_workspace(workspace, cx)
+                    .and_then(|workspace| workspace.workspace_uid.clone())
+                    .unwrap_or_else(|| workspace.to_owned());
+                crate::terminal_setup::managed_start(
+                    launch,
+                    workspace_uid,
+                    session_id.clone(),
+                    "codex".into(),
+                )?
+            };
+            let terminal = crate::terminal_setup::local_pty(source, cx);
+            let view = make_host_terminal(
+                |cx| {
+                    crate::terminal_setup::launch_agent(
+                        terminal,
+                        crate::terminal_setup::Placement::Main,
+                        cx,
+                    )
+                },
+                cx.weak_entity(),
+                &session_id,
+                &needs_input,
+                cx,
+            );
+            HostTerminal { view, group: None }
+        } else {
+            self.spawn_live_terminal(&cwd, runtime.as_deref(), env, &session_id, &needs_input, cx)?
+        };
         if let Some(id) = conversation {
             self.terminal_conversations
                 .insert(id, terminal.view.downgrade());
@@ -2619,6 +2675,34 @@ fn spawn_terminal_launch(
     needs_input: &Arc<AtomicBool>,
     cx: &mut App,
 ) -> Result<HostTerminal, String> {
+    let view = make_host_terminal(
+        |cx| crate::terminal_setup::launch(launch, crate::terminal_setup::Placement::Main, cx),
+        owner,
+        session_id,
+        needs_input,
+        cx,
+    );
+    let backend = view.read(cx).backend();
+    if backend.child_pid().is_none() {
+        let error = backend
+            .status_message()
+            .unwrap_or_else(|| "the task terminal did not start".into());
+        return Err(format!(
+            "Prepared {}, but the agent terminal could not start: {error}",
+            cwd.display()
+        ));
+    }
+    let group = backend.child_group().cloned();
+    Ok(HostTerminal { view, group })
+}
+
+fn make_host_terminal(
+    open: impl FnOnce(&mut Context<TerminalView>) -> TerminalView,
+    owner: gpui::WeakEntity<TaskHostOwner>,
+    session_id: &str,
+    needs_input: &Arc<AtomicBool>,
+    cx: &mut App,
+) -> Entity<TerminalView> {
     // The pane that adopts the terminal delivers its events, so the exit
     // reaches the host once adopted. Deferred: the host reads the view.
     // shortcut: an unadopted terminal's exit is not seen (nothing delivers
@@ -2644,8 +2728,8 @@ fn spawn_terminal_launch(
     .detach();
     let title_owner = owner.clone();
     let title_session = session_id.clone();
-    let view = cx.new(|cx| {
-        crate::terminal_setup::launch(launch, crate::terminal_setup::Placement::Main, cx)
+    cx.new(|cx| {
+        open(cx)
             .with_exit_callback(move |_, cx| {
                 let owner = owner.clone();
                 let session_id = session_id.clone();
@@ -2665,19 +2749,7 @@ fn spawn_terminal_launch(
                 typed.store(false, Ordering::Relaxed);
                 _ = input.send(());
             })
-    });
-    let backend = view.read(cx).backend();
-    if backend.child_pid().is_none() {
-        let error = backend
-            .status_message()
-            .unwrap_or_else(|| "the task terminal did not start".into());
-        return Err(format!(
-            "Prepared {}, but the agent terminal could not start: {error}",
-            cwd.display()
-        ));
-    }
-    let group = backend.child_group().cloned();
-    Ok(HostTerminal { view, group })
+    })
 }
 
 /// The saved entry of workspace `name` in Iced's workspaces file.

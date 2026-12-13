@@ -11,6 +11,8 @@ gitterm-core = { path = "../../../crates/gitterm-core", features = ["runtime"] }
 alacritty_terminal = "=0.25.1"
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component"] }
 parking_lot = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-stream = "0.1"
 arboard = "3"
 polling = "3"
 # Same PTY allocator as Alacritty; local ownership avoids its PID-only Drop.

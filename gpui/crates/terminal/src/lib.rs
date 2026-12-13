@@ -1,3 +1,4 @@
+mod agent;
 mod backend;
 mod clipboard;
 mod colors;
@@ -17,6 +18,7 @@ mod settings;
 mod test_support;
 mod view;
 
+pub use agent::{AgentTerminal, AgentTerminalSource};
 pub use backend::{Backend, Command, LinkAction, MouseButton, RenderableContent, SearchMatch};
 pub use colors::ColorPalette;
 pub use events::{Action, PendingEvents, SessionState};

@@ -226,6 +226,32 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub fn agent_terminal(terminal: crate::AgentTerminal, config: &crate::TerminalConfig) -> Self {
+        let mut backend = Self::new_deferred(BackendSettings::default());
+        backend.pending_settings = None;
+        let size = TerminalSize::for_grid(config.cols, config.rows, 1, 1);
+        let term_config = term::Config {
+            scrolling_history: config.scrollback,
+            ..Default::default()
+        };
+        *backend.term.lock_unfair() = Term::new(term_config, &size, backend.events.clone());
+        backend.size = size;
+        backend.applied_size = size;
+        backend
+            .last_content
+            .sync_from(&backend.term.lock_unfair(), size);
+        match Session::start_agent(
+            backend.term.clone(),
+            backend.events.clone(),
+            terminal,
+            size.into(),
+        ) {
+            Ok(session) => backend.session = Some(session),
+            Err(error) => backend.record_error(format!("Start agent terminal client: {error}")),
+        }
+        backend
+    }
+
     pub fn new(settings: BackendSettings) -> Result<Self> {
         Self::new_sized(settings, 80, 50, 1, 1)
     }
@@ -980,6 +1006,14 @@ impl Backend {
         }
     }
 
+    pub fn detach(&mut self) {
+        self.pending_settings = None;
+        self.events.set_state(SessionState::Cancelled);
+        if let Some(mut session) = self.session.take() {
+            session.detach();
+        }
+    }
+
     fn scroll(&mut self, terminal: &mut Term<EventProxy>, delta_value: i32) {
         if delta_value != 0 {
             let scroll = Scroll::Delta(delta_value);
@@ -1395,7 +1429,7 @@ mod tests {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.cancel();
+        self.detach();
     }
 }
 

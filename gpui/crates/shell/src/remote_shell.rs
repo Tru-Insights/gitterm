@@ -1487,6 +1487,16 @@ impl Shell {
             self.chrome_unavailable(label, cx);
             return;
         }
+        if matches!(kind, launch::SessionKind::Codex) {
+            if !self.launch_remote_agent_terminal(Some("Codex"), window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error =
+                        Some("Configure a GitTerm agent for this host to open Codex".into());
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let Some(config) = self.active_remote_session(cx) else {
             return;
         };
@@ -1669,13 +1679,21 @@ impl Shell {
             let index = imported.iter().position(|s| s.id == id)?;
             saved.tabs.get(index).map(|tab| tab.dir.as_str())
         });
-        let launch = launch::agent_session_launch(
+        let mut launch = launch::agent_session_launch(
             preset,
             Some(&remote),
             &root,
             remote_dir,
             saved.claude_in_chrome,
         );
+        if launch.kind == "codex"
+            && let Some(command) = saved
+                .remote_session
+                .as_ref()
+                .and_then(|session| session.codex_command.as_ref())
+        {
+            launch.command[2].clone_from(command);
+        }
         if launch
             .command
             .last()
@@ -2031,6 +2049,30 @@ impl Shell {
                 continue;
             };
             pane.update(cx, |pane, _| pane.imported_tab = Some(tab.clone()));
+            if tab.startup_command.as_deref().is_some_and(|command| {
+                use gitterm_core::workers::{WorkerProvider, provider_for_command};
+                provider_for_command(command) == WorkerProvider::Codex
+                    || (command.starts_with("exec ssh ")
+                        && saved.remote_session.as_ref().is_some_and(|session| {
+                            command.contains(&codex_session_name(&session.session_name))
+                        }))
+            }) {
+                pane.update(cx, |pane, cx| {
+                    let mut target = crate::sessions::fresh_target();
+                    if let Some(uid) = &tab.session_uid {
+                        target.session_uid.clone_from(uid);
+                    }
+                    pane.session = Some(target);
+                    pane.startup_command = tab.startup_command.clone();
+                    pane.chat_session_id = tab.chat_session_id.clone();
+                    pane.content = crate::pane::PaneContent::Error(
+                        crate::task_host::SAVED_CODEX_UNAVAILABLE.into(),
+                    );
+                    pane.exited = true;
+                    cx.notify();
+                });
+                continue;
+            }
             if (remote_agent && tab.startup_command.is_none())
                 || (!remote_agent
                     && tab.tab_kind.as_deref() == Some("agent")

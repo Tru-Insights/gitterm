@@ -1,5 +1,7 @@
 //! The single host adapter for Iced-compatible terminal settings and UI effects.
-use gitterm_terminal::{ColorPalette, TerminalConfig, TerminalLaunch, TerminalView};
+use gitterm_terminal::{
+    AgentTerminal, AgentTerminalSource, ColorPalette, TerminalConfig, TerminalLaunch, TerminalView,
+};
 use gpui::{App, ClipboardItem, Context, Edges, Global, px};
 use gpui_component::Theme;
 
@@ -66,7 +68,79 @@ pub(crate) fn launch(
     placement: Placement,
     cx: &mut Context<TerminalView>,
 ) -> TerminalView {
-    TerminalView::launch(launch, config(placement, cx), cx)
+    terminal_effects(TerminalView::launch(launch, config(placement, cx), cx))
+}
+
+pub(crate) fn launch_agent(
+    source: gitterm_terminal::AgentTerminal,
+    placement: Placement,
+    cx: &mut Context<TerminalView>,
+) -> TerminalView {
+    let config = config(placement, cx);
+    let backend = gitterm_terminal::Backend::agent_terminal(source, &config);
+    terminal_effects(TerminalView::new(backend, config, cx))
+}
+
+pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal {
+    let bound = cx
+        .try_global::<crate::local_agent::Access>()
+        .and_then(|access| access.0.as_ref())
+        .filter(|(binding, _)| binding.agent_local)
+        .map(|(binding, _)| binding.agent.clone());
+    AgentTerminal {
+        backend: Box::new(move || {
+            let config = match bound {
+                Some(config) => config,
+                #[cfg(not(test))]
+                None => {
+                    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+                    crate::local_agent::agent_under(&home)?
+                }
+                #[cfg(test)]
+                None => return Err("Local agent unavailable".into()),
+            };
+            Ok(crate::remote_client::PreviewSourceHost::backend_local(
+                config,
+            ))
+        }),
+        source,
+    }
+}
+
+pub(crate) fn managed_start(
+    launch: TerminalLaunch,
+    workspace: String,
+    terminal_uid: String,
+    kind: String,
+) -> Result<AgentTerminalSource, String> {
+    use gitterm_core::remote::launch::AgentSessionLaunch;
+    let cwd = launch
+        .cwd
+        .ok_or("Terminal directory is missing")?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Terminal directory must be UTF-8")?;
+    Ok(AgentTerminalSource::Start {
+        workspace,
+        terminal_uid,
+        launch: AgentSessionLaunch {
+            cwd,
+            kind,
+            command: std::iter::once(launch.program).chain(launch.args).collect(),
+            env: launch
+                .env
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect(),
+            // The terminal backend fills these from the view geometry.
+            cols: 0,
+            rows: 0,
+        },
+    })
+}
+
+fn terminal_effects(view: TerminalView) -> TerminalView {
+    view
         // The backend detects the same URL schemes as iced_term; the platform opens them.
         .with_app_url_opener(|url, cx| {
             if gitterm_core::terminal::link_scheme_allowed(url) {

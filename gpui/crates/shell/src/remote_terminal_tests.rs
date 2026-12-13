@@ -101,7 +101,14 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
     cx.background_executor.allow_parking();
     let (fixture, _) = fixture();
     let remote = json!({"label":"Placeholder","host_name":"Remote","ssh_target":"user@remote.example","identity_file":"/tmp/placeholder key's file","tmux_path":"/opt/tmux bin/tmux","session_name":"placeholder-session","remote_dir":"/srv/project's folder","shell_command":"/bin/zsh -il","codex_command":"/opt/agent/codex --model placeholder","claude_command":"claude --model placeholder"});
-    let document = json!({"active_workspace":0,"workspaces":[{"name":"Remote:Placeholder","abbrev":"RP","dir":"/srv/project's folder","color":"blue","remote_session":remote,"tabs":[]}]});
+    use gitterm_core::remote::launch::{self, SessionKind};
+    let definition = launch::RemoteSessionDefinition::from(
+        &serde_json::from_value::<gitterm_core::workspace_config::RemoteSessionConfig>(remote.clone())
+            .unwrap(),
+    );
+    let (name, command, _) = launch::session_command(&definition, SessionKind::Codex).unwrap();
+    let saved_codex = launch::remote_attach_command(&definition, &name, &command);
+    let document = json!({"active_workspace":0,"workspaces":[{"name":"Remote:Placeholder","abbrev":"RP","dir":"/srv/project's folder","color":"blue","remote_session":remote,"tabs":[{"dir":"/srv/project's folder","startup_command":saved_codex}]}]});
     std::fs::write(
         fixture.iced.join("workspaces.json"),
         serde_json::to_vec(&document).unwrap(),
@@ -110,7 +117,7 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
     let (host, _) = golive19_start(&fixture, cx);
     let specs = golive19_capture(&host, cx);
     let (shell, vcx) = golive19_shell(&fixture, &host, cx);
-    use gitterm_core::remote::launch::{self, SessionKind};
+    assert!(specs.borrow().is_empty(), "legacy Codex rows cannot launch on restore");
     for kind in [
         SessionKind::Shell,
         SessionKind::Codex,
@@ -118,7 +125,13 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         SessionKind::Shell,
     ] {
         shell.update_in(vcx, |shell, window, cx| {
-            shell.open_remote_session_terminal(kind, window, cx)
+            shell.open_remote_session_terminal(kind, window, cx);
+            if matches!(kind, SessionKind::Codex) {
+                assert_eq!(
+                    shell.owner.read(cx).error.as_deref(),
+                    Some("Configure a GitTerm agent for this host to open Codex")
+                );
+            }
         });
         wait_until(vcx, |cx| {
             !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
@@ -126,18 +139,14 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
     }
     assert_eq!(
         specs.borrow().len(),
-        3,
+        2,
         "reopen selects an existing command"
-    );
-    let definition = launch::RemoteSessionDefinition::from(
-        &serde_json::from_value::<gitterm_core::workspace_config::RemoteSessionConfig>(remote)
-            .unwrap(),
     );
     for (spec, kind) in
         specs
             .borrow()
             .iter()
-            .zip([SessionKind::Shell, SessionKind::Codex, SessionKind::Claude])
+            .zip([SessionKind::Shell, SessionKind::Claude])
     {
         let (name, command, _) = launch::session_command(&definition, kind).unwrap();
         assert_eq!(
@@ -156,7 +165,7 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
             .panes
             .values()
             .find_map(|p| {
-                (p.read(cx).title == "Codex").then(|| p.read(cx).session.clone().unwrap())
+                (p.read(cx).title == "Claude").then(|| p.read(cx).session.clone().unwrap())
             })
             .unwrap()
     });
@@ -179,8 +188,9 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
     let (restored_host, _) = golive19_start(&fixture, vcx);
     let restored_specs = golive19_capture(&restored_host, vcx);
     let (restored_shell, vcx) = golive19_shell(&fixture, &restored_host, vcx);
-    assert_eq!(restored_specs.borrow().len(), 2);
-    for (tab, spec) in saved.iter().zip(restored_specs.borrow().iter()) {
+    assert_eq!(restored_specs.borrow().len(), 1);
+    assert!(saved.iter().any(|tab| tab.startup_command.as_deref() == Some(&saved_codex)));
+    for (tab, spec) in saved.iter().filter(|tab| tab.startup_command.as_deref() != Some(&saved_codex)).zip(restored_specs.borrow().iter()) {
         assert_eq!(
             tab.startup_command.as_deref(),
             Some(spec.env["GITTERM_STARTUP_CMD"].as_str())
@@ -190,7 +200,7 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         let id = shell.active(cx).workspace.id;
         shell.restore_live_workspace(id, false, window, cx);
     });
-    assert_eq!(restored_specs.borrow().len(), 2, "mount only once");
+    assert_eq!(restored_specs.borrow().len(), 1, "mount only once");
     golive19_stop(&restored_shell, vcx);
     restored_host.update(vcx, |host, cx| host.quit(cx));
 }

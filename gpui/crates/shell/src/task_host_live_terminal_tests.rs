@@ -77,6 +77,28 @@ fn saved_codex_session_refuses_to_launch_in_the_legacy_namespace(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn fresh_codex_terminal_does_not_fall_back_to_a_desktop_child(cx: &mut TestAppContext) {
+    if child("fresh_codex_terminal_does_not_fall_back_to_a_desktop_child") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    let tab = req(json!({"dir":git.repo,"startup_command":"codex -m placeholder"}));
+    let view = host.update(cx, |host, cx| {
+        let launched = host.open_live_terminal("Placeholder", &tab, false, cx).unwrap();
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(cx, |cx| view.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    assert!(!fake.file("ready", 1).exists());
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;
@@ -625,7 +647,27 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             shell.focus.focus(window, cx);
             window.dispatch_action(Box::new(crate::app_menus::LaunchAgentPreset { index }), cx);
         });
-        wait_until(vcx, |_| fake.file("ready", index + 1).exists());
+        if index == 0 {
+            let view = shell.read_with(vcx, |shell, cx| {
+                let state = shell.active(cx);
+                let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].read(cx);
+                let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+                    panic!("expected the Codex terminal pane");
+                };
+                assert!(view.read(cx).backend().child_pid().is_none());
+                view.clone()
+            });
+            wait_until(vcx, |cx| {
+                view.read_with(cx, |view, _| {
+                    matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+                })
+            });
+            assert!(!fake.file("ready", 1).exists());
+        } else {
+            // The fixture has no local agent. Its other presets still use
+            // the desktop PTY until their individual cutover.
+            wait_until(vcx, |_| fake.file("ready", index).exists());
+        }
         let spec = specs.borrow().last().unwrap().clone();
         let saved = shell.read_with(vcx, |shell, cx| {
             shell
@@ -683,29 +725,28 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             )
         });
         assert_eq!(spec, expected, "Iced terminal command for preset {index}");
-        let startup = &spec.env["GITTERM_STARTUP_CMD"];
-        let words = shell_words::split(startup).unwrap();
-        assert_eq!(
-            fake.text("args", index + 1),
-            format!("{}\n", words[1..].join("\n"))
-        );
-        let env = fake.text("env", index + 1);
-        for key in [
-            "PLACEHOLDER_ENV",
-            "PLACEHOLDER_REPO",
-            "GITTERM_V6_TASK_MCP_URL",
-            "GITTERM_V6_TASK_MCP_TOKEN",
-        ] {
-            assert!(
-                env.lines()
-                    .any(|line| line == format!("{key}={}", spec.env[key])),
-                "missing {key}"
+        if index > 0 {
+            let startup = &spec.env["GITTERM_STARTUP_CMD"];
+            let words = shell_words::split(startup).unwrap();
+            assert_eq!(fake.text("args", index), format!("{}\n", words[1..].join("\n")));
+            let env = fake.text("env", index);
+            for key in [
+                "PLACEHOLDER_ENV",
+                "PLACEHOLDER_REPO",
+                "GITTERM_V6_TASK_MCP_URL",
+                "GITTERM_V6_TASK_MCP_TOKEN",
+            ] {
+                assert!(
+                    env.lines()
+                        .any(|line| line == format!("{key}={}", spec.env[key])),
+                    "missing {key}"
+                );
+            }
+            assert_eq!(
+                PathBuf::from(fake.text("pwd", index).trim()),
+                git.repo.canonicalize().unwrap()
             );
         }
-        assert_eq!(
-            PathBuf::from(fake.text("pwd", index + 1).trim()),
-            git.repo.canonicalize().unwrap()
-        );
         let saved = shell.read_with(vcx, |shell, cx| {
             shell
                 .active(cx)

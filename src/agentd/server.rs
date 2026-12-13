@@ -484,6 +484,7 @@ impl GitTermAgent for GitTermAgentService {
             "git_status".to_string(),
             "git_diff".to_string(),
             "sessions".to_string(),
+            gitterm_core::remote::launch::MANAGED_TERMINAL_CAPABILITY.into(),
             "chats".to_string(),
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
@@ -750,23 +751,43 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
-        let env = request
-            .env
-            .into_iter()
-            .map(|var| (var.name, var.value))
-            .collect();
-        let info = self
-            .sessions
-            .start_session(
-                request.workspace_id,
-                request.cwd,
-                request.kind,
-                request.command,
-                env,
-                request.cols.min(u16::MAX as u32) as u16,
-                request.rows.min(u16::MAX as u32) as u16,
-            )
-            .map_err(Status::invalid_argument)?;
+        let sessions = self.sessions.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            let env = request
+                .env
+                .into_iter()
+                .map(|var| (var.name, var.value))
+                .collect();
+            let cols = request.cols.min(u16::MAX as u32) as u16;
+            let rows = request.rows.min(u16::MAX as u32) as u16;
+            if request.terminal_uid.is_empty() {
+                sessions.start_session(
+                    request.workspace_id,
+                    request.cwd,
+                    request.kind,
+                    request.command,
+                    env,
+                    cols,
+                    rows,
+                )
+            } else {
+                sessions.start_managed_terminal(
+                    request.workspace_id,
+                    gitterm_core::remote::launch::AgentSessionLaunch {
+                        cwd: request.cwd,
+                        kind: request.kind,
+                        command: request.command,
+                        env,
+                        cols,
+                        rows,
+                    },
+                    &request.terminal_uid,
+                )
+            }
+        })
+        .await
+        .map_err(|error| Status::internal(format!("terminal launch worker: {error}")))?
+        .map_err(Status::invalid_argument)?;
         Ok(Response::new(proto_session(info)))
     }
 

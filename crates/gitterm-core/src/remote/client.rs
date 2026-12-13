@@ -798,7 +798,7 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        let mut request = Request::new(StartSessionRequest {
+        self.start_terminal_request(StartSessionRequest {
             workspace_id,
             cwd,
             kind,
@@ -809,7 +809,50 @@ impl RemoteAgentBackend {
                 .collect(),
             cols: cols as u32,
             rows: rows as u32,
-        });
+            terminal_uid: String::new(),
+        })
+        .await
+    }
+
+    pub async fn start_managed_terminal(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        if !self
+            .handshake()
+            .await?
+            .capabilities
+            .iter()
+            .any(|capability| capability == super::launch::MANAGED_TERMINAL_CAPABILITY)
+        {
+            return Err(RemoteAgentClientError::new(
+                "Update the GitTerm agent to open desktop terminals",
+            ));
+        }
+        self.start_terminal_request(StartSessionRequest {
+            workspace_id,
+            cwd: launch.cwd,
+            kind: launch.kind,
+            command: launch.command,
+            env: launch
+                .env
+                .into_iter()
+                .map(|(name, value)| EnvVar { name, value })
+                .collect(),
+            cols: launch.cols.into(),
+            rows: launch.rows.into(),
+            terminal_uid,
+        })
+        .await
+    }
+
+    async fn start_terminal_request(
+        &self,
+        request: StartSessionRequest,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        let mut request = Request::new(request);
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = GitTermAgentClient::new(channel)
@@ -877,7 +920,13 @@ impl RemoteAgentBackend {
         let stream = GitTermAgentClient::new(channel)
             .attach_terminal(request)
             .await
-            .map_err(|err| rpc_failed("attach_terminal", err))?
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    RemoteAgentClientError::not_found(err.message().to_owned())
+                } else {
+                    rpc_failed("attach_terminal", err)
+                }
+            })?
             .into_inner();
 
         use super::protocol::v6::terminal_output;

@@ -488,7 +488,12 @@ impl Pane {
                 }
             });
         }
-        self.close_terminal(cx);
+        if detach && let PaneContent::Terminal(view) = &self.content {
+            self.revoke_caller(cx);
+            view.update(cx, |view, _| view.backend_mut().detach());
+        } else {
+            self.close_terminal(cx);
+        }
         self.session = None;
         self.content = PaneContent::Error("Terminal stopped".into());
         self._terminal_events = None;
