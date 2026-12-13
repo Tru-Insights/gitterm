@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use super::claude_chats::{ChatActivity, ChatAttachment, ClaudeChatRegistry};
+use super::claude_chats::{
+    Chat, ChatActivity, ChatAttachment, ClaudeChatRegistry, DeliveryAdmission,
+};
 use super::mcp_proxy::{validate_hello, AppConnection, AppLink, McpProxy};
 use super::protocol::v6::{
     task_host_event, ChatRegistered, ChatState, ChatUnregistered, DeliveryResult, TaskHostDeliver,
@@ -1025,6 +1027,29 @@ impl LocalHost {
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
+        self.start_delivery(request, None, DeliveryAdmission::IdleOnly)
+    }
+
+    pub(super) fn delivery_chat(&self, uid: &str) -> Option<Arc<Chat>> {
+        self.chats.upgrade()?.get(&self.delivery_chat_id(uid)?)
+    }
+
+    fn delivery_chat_id(&self, uid: &str) -> Option<String> {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .values()
+            .find(|r| r.start.session_uid == uid && r.start.gitterm_tools)
+            .map(|r| r.chat_id.clone())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn start_delivery(
+        self: &Arc<Self>,
+        request: TaskHostDeliver,
+        chat: Option<Arc<Chat>>,
+        admission: DeliveryAdmission,
+    ) -> Result<(), Status> {
         if uuid::Uuid::parse_str(&request.id).is_err()
             || uuid::Uuid::parse_str(&request.session_uid).is_err()
             || request.prompt.is_empty()
@@ -1062,7 +1087,7 @@ impl LocalHost {
         drop(link);
         let host = self.clone();
         tokio::spawn(async move {
-            let mut result = host.deliver_inner(&request).await;
+            let mut result = host.deliver_inner(&request, chat, admission).await;
             let mut link = host.link.lock().expect("task link poisoned");
             let row = link
                 .deliveries
@@ -1093,41 +1118,48 @@ impl LocalHost {
             &serde_json::to_vec(&rows).map_err(|e| format!("encode delivery log: {e}"))?,
         )
     }
-    async fn deliver_inner(&self, request: &TaskHostDeliver) -> DeliveryResult {
+    async fn deliver_inner(
+        &self,
+        request: &TaskHostDeliver,
+        chat: Option<Arc<Chat>>,
+        admission: DeliveryAdmission,
+    ) -> DeliveryResult {
         let failure = |detail: String| DeliveryResult {
             id: request.id.clone(),
             status: "failed".into(),
             detail,
         };
-        let Some(chats) = self.chats.upgrade() else {
-            return failure("agent shutting down".into());
+        let chat = match chat {
+            Some(chat) => chat,
+            None => {
+                let Some(chats) = self.chats.upgrade() else {
+                    return failure("agent shutting down".into());
+                };
+                let Some(id) = self.delivery_chat_id(&request.session_uid) else {
+                    return failure("unknown agent chat session_uid".into());
+                };
+                if let Err(e) = self.restore_missing(&id) {
+                    return failure(e.message().into());
+                }
+                let Some(chat) = chats.get(&id) else {
+                    return failure("chat is not running".into());
+                };
+                chat
+            }
         };
-        let id = self
-            .records
-            .lock()
-            .expect("registry poisoned")
-            .values()
-            .find(|r| r.start.session_uid == request.session_uid && r.start.gitterm_tools)
-            .map(|r| r.chat_id.clone());
-        let Some(id) = id else {
-            return failure("unknown agent chat session_uid".into());
-        };
-        if let Err(e) = self.restore_missing(&id) {
-            return failure(e.message().into());
-        }
-        let Some(chat) = chats.get(&id) else {
-            return failure("chat is not running".into());
-        };
-        let (held, receipt) = chat.deliver(crate::harness::UserPrompt {
-            text: request.prompt.clone(),
-            images: vec![],
-            id: Some(request.id.clone()),
-        });
+        let (held, receipt) = chat.deliver_with(
+            crate::harness::UserPrompt {
+                text: request.prompt.clone(),
+                images: vec![],
+                id: Some(request.id.clone()),
+            },
+            admission,
+        );
         if held {
             self.emit(task_host_event::Message::DeliveryResult(DeliveryResult {
                 id: request.id.clone(),
                 status: "held".into(),
-                detail: "chat is busy; waiting for turn end".into(),
+                detail: "waiting for chat admission or write receipt".into(),
             }));
         }
         match receipt.await {

@@ -80,6 +80,7 @@ pub trait WorkerTerminals: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryChatState {
+    /// The recipient is temporarily unable to admit this sink's deliveries.
     pub busy: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

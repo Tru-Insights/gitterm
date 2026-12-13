@@ -4,8 +4,8 @@ use gitterm_core::chat::runtime::CommandCorrelation;
 use gitterm_core::remote::phone::claude_chats::ClaudeChatRegistry as Registry;
 pub use gitterm_core::remote::phone::claude_chats::{
     Chat, ChatActivity, ChatAttachment, ChatClock, ChatEventWatcher, ChatInfo, ChatLimits,
-    ChatOpened, ChatProcess, ChatSpawner, EventBuffer, Gap, SeqEvent, DEFAULT_BUFFER_MAX_BYTES,
-    DEFAULT_BUFFER_MAX_EVENTS, DEFAULT_IDLE_TIMEOUT,
+    ChatOpened, ChatProcess, ChatSpawner, DeliveryAdmission, EventBuffer, Gap, SeqEvent,
+    DEFAULT_BUFFER_MAX_BYTES, DEFAULT_BUFFER_MAX_EVENTS, DEFAULT_IDLE_TIMEOUT,
 };
 use std::sync::Arc;
 impl ChatProcess for ClaudeSession {
