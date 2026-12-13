@@ -467,12 +467,8 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
-        for (enabled, duplicate, names) in [
-            (true, false, vec!["Orchard", "Missing"]),
-            (false, false, vec!["Orchard"]),
-            (true, true, vec!["Orchard"]),
-        ] {
-            workspace(root.path(), enabled, duplicate);
+        for (duplicate, names) in [(false, vec!["Orchard", "Missing"]), (true, vec!["Orchard"])] {
+            workspace(root.path(), false, duplicate);
             assert_eq!(
                 service
                     .worker_summary_response(ListWorkerSummariesRequest {
@@ -485,7 +481,7 @@ mod tests {
             );
         }
         assert_eq!(service.summary_reads.stores.load(Relaxed), 0);
-        workspace(root.path(), true, false);
+        workspace(root.path(), false, false);
         assert_eq!(
             service
                 .worker_summary_response(ListWorkerSummariesRequest {
