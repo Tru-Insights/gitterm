@@ -184,6 +184,59 @@ fn plain_main_terminal_does_not_fall_back_to_the_desktop(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn plain_bottom_terminals_cannot_spawn_desktop_children(cx: &mut TestAppContext) {
+    if child("plain_bottom_terminals_cannot_spawn_desktop_children") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([]),
+        json!([{"dir":git.repo,"session_uid":"fixture-bottom","custom_metadata":"saved"}]),
+    );
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminals = shell.update_in(vcx, |shell, window, cx| {
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Bottom,
+            Some(git.repo.clone()),
+            window,
+            cx,
+        );
+        let state = shell.active(cx);
+        let bottom = crate::bottom_pane_ids(state, cx);
+        assert_eq!(bottom.len(), 2);
+        bottom
+            .iter()
+            .map(|id| {
+                let crate::pane::PaneContent::Terminal(view) = &state.panes[id].read(cx).content else {
+                    panic!("expected a bottom terminal pane");
+                };
+                view.clone()
+            })
+            .collect::<Vec<_>>()
+    });
+    for terminal in terminals {
+        assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+        wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+            matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+        }));
+    }
+    shell.read_with(vcx, |shell, cx| {
+        let state = shell.active(cx);
+        let bottom = shell.live_workspace_bottom_terminals(state.runtime_uid, cx);
+        assert_eq!(bottom[0].extra["session_uid"], "fixture-bottom");
+        assert_eq!(bottom[0].extra["custom_metadata"], "saved");
+        assert_ne!(bottom[1].extra["session_uid"], "fixture-bottom");
+        assert!(bottom[1].extra["session_uid"].is_string());
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;

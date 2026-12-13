@@ -62,6 +62,23 @@ fn tru274_isolate_processes() {
     }
 }
 
+fn tru274_new_bottom_uid(
+    shell: &Entity<crate::Shell>,
+    cx: &gpui::VisualTestContext,
+) -> String {
+    shell.read_with(cx, |shell, cx| {
+        let state = shell.active(cx);
+        let id = state.sessions.last().unwrap().id;
+        state.panes[&crate::session_pane_id(id)]
+            .read(cx)
+            .session
+            .as_ref()
+            .unwrap()
+            .session_uid
+            .clone()
+    })
+}
+
 #[gpui::test]
 fn tru274_live_new_local_shell_cli_and_bottom_match_iced(cx: &mut TestAppContext) {
     if child("tru274_live_new_local_shell_cli_and_bottom_match_iced") {
@@ -97,7 +114,7 @@ fn tru274_live_new_local_shell_cli_and_bottom_match_iced(cx: &mut TestAppContext
     tru274_wait(&shell, cx);
     expected.workspaces[0].bottom_terminals.push(
         gitterm_core::workspace_config::BottomTerminalConfig {
-            extra: Default::default(),
+            extra: serde_json::Map::from_iter([("session_uid".into(), json!(tru274_new_bottom_uid(&shell, cx)))]),
             dir: git.repo.to_string_lossy().into_owned(),
         },
     );
@@ -296,7 +313,7 @@ fn tru274_live_empty_inventory_keeps_iced_default_shell(cx: &mut TestAppContext)
     );
     expected.workspaces[0].bottom_terminals.push(
         gitterm_core::workspace_config::BottomTerminalConfig {
-            extra: Default::default(),
+            extra: serde_json::Map::from_iter([("session_uid".into(), json!(tru274_new_bottom_uid(&shell, cx)))]),
             dir: git.repo.to_string_lossy().into_owned(),
         },
     );
@@ -461,7 +478,8 @@ fn tru274_f6_explicit_local_location_saves_main_and_bottom(cx: &mut TestAppConte
     iced.workspaces[0].active_tab = Some(2);
     shell.update_in(cx, |s, window, cx| s.new_terminal_in(crate::DockPlacement::Bottom, window, cx));
     tru274_wait(&shell, cx);
-    iced.workspaces[0].bottom_terminals.push(serde_json::from_value(json!({"dir":git.repo})).unwrap());
+    let uid = tru274_new_bottom_uid(&shell, cx);
+    iced.workspaces[0].bottom_terminals.push(serde_json::from_value(json!({"dir":git.repo,"session_uid":uid})).unwrap());
     tru274_assert_iced_bytes(&fixture, &iced);
     golive19_stop(&shell, cx);
     host.update(cx, |host, cx| host.quit(cx));

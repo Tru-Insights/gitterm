@@ -2479,11 +2479,16 @@ impl crate::Shell {
                     cx,
                 )
             });
-            for terminal in &saved.bottom_terminals {
+            let layout_key = self.workspace(workspace).workspace.layout_key.clone();
+            for (index, terminal) in saved.bottom_terminals.iter().enumerate() {
+                let session_uid =
+                    crate::terminal_setup::bottom_terminal_uid(&layout_key, index, terminal);
+                let mut extra = terminal.extra.clone();
+                extra.insert("session_uid".into(), session_uid.clone().into());
                 self.new_terminal_launch(
                     gpui_component::dock::DockPlacement::Bottom,
                     Some(terminal.dir.clone().into()),
-                    Some(crate::PaneStart::RestoreBottom),
+                    Some(crate::PaneStart::RestoreBottom { session_uid, extra }),
                     window,
                     cx,
                 );
@@ -2756,11 +2761,7 @@ impl crate::Shell {
         bottom
             .into_iter()
             .filter(|id| !self.run_tabs.contains_key(id))
-            .filter_map(|id| state.panes.get(&id)?.read(cx).task_folder(cx))
-            .map(|dir| gitterm_core::workspace_config::BottomTerminalConfig {
-                extra: Default::default(),
-                dir: dir.to_string_lossy().into_owned(),
-            })
+            .filter_map(|id| state.panes.get(&id)?.read(cx).bottom_terminal_config(cx))
             .collect()
     }
 

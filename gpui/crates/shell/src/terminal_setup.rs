@@ -17,6 +17,27 @@ pub(crate) fn fresh_terminal_uid() -> String {
     format!("pty-{}", uuid::Uuid::new_v4())
 }
 
+pub(crate) fn bottom_terminal_uid(
+    workspace_key: &str,
+    index: usize,
+    terminal: &gitterm_core::workspace_config::BottomTerminalConfig,
+) -> String {
+    terminal
+        .extra
+        .get("session_uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| gitterm_core::remote::launch::managed_terminal_id(uid).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            // Older inventory rows can be loaded again before the next layout save.
+            let key = format!("{workspace_key}:{index}:{}", terminal.dir);
+            format!(
+                "bottom-{:016x}",
+                crate::layout::stable_path_hash(std::path::Path::new(&key))
+            )
+        })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Placement {
     Main,

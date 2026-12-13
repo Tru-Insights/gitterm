@@ -18,7 +18,7 @@ pub enum PaneKind {
     IcedSession(String),
     Terminal,
     CenterTerminal(std::path::PathBuf, Option<String>),
-    BottomTerminal(std::path::PathBuf),
+    BottomTerminal(std::path::PathBuf, Option<String>),
     StoppedTerminal(std::path::PathBuf, bool),
     Chat,
     PreviewChat(Entity<crate::chat::ChatPane>),
@@ -49,6 +49,7 @@ pub enum PaneContent {
 
 enum PlainTerminalStart {
     Agent(gitterm_terminal::AgentTerminal),
+    #[cfg(test)]
     Desktop(TerminalLaunch),
 }
 pub struct Pane {
@@ -60,6 +61,7 @@ pub struct Pane {
     pub content: PaneContent,
     /// Imported DTO owned by this runtime pane, including unmounted native agents.
     pub(crate) imported_tab: Option<gitterm_core::workspace_config::WorkspaceTabConfig>,
+    pub(crate) bottom_extra: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) startup_command: Option<String>,
     pub(crate) chat_session_id: Option<String>,
     pub(crate) terminal_title: Option<String>,
@@ -182,14 +184,16 @@ impl Pane {
     ) -> Self {
         let session = matches!(
             kind,
-            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_)
+            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..)
         )
         .then(|| {
             let mut target = crate::sessions::fresh_target();
             // Restore the caller before launch env and callbacks capture it.
-            if let PaneKind::CenterTerminal(_, Some(uid)) = &kind {
+            if let PaneKind::CenterTerminal(_, Some(uid)) | PaneKind::BottomTerminal(_, Some(uid)) =
+                &kind
+            {
                 target.session_uid = uid.clone();
-            } else if !matches!(kind, PaneKind::BottomTerminal(_)) {
+            } else {
                 target.session_uid = terminal_setup::fresh_terminal_uid();
             }
             target
@@ -197,10 +201,10 @@ impl Pane {
         let content = match kind.clone() {
             PaneKind::IcedSession(text) => PaneContent::IcedSession(text),
             PaneKind::StoppedTerminal(..) => PaneContent::Error("Terminal stopped".into()),
-            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) => {
+            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..) => {
                 let launch = TerminalLaunch {
                     cwd: match &kind {
-                        PaneKind::CenterTerminal(cwd, _) | PaneKind::BottomTerminal(cwd) => {
+                        PaneKind::CenterTerminal(cwd, _) | PaneKind::BottomTerminal(cwd, _) => {
                             Some(cwd.clone())
                         }
                         _ => data.terminal_cwd(workspace, cx).or_else(dirs::home_dir),
@@ -234,7 +238,7 @@ impl Pane {
                         launch.cwd.as_deref().expect("local cwd"),
                         None,
                         session.as_ref().expect("terminal identity"),
-                        matches!(kind, PaneKind::BottomTerminal(_)),
+                        matches!(kind, PaneKind::BottomTerminal(..)),
                         cx,
                     ) {
                         Ok(launch) => launch,
@@ -281,45 +285,54 @@ impl Pane {
                             Some((saved.name.clone(), saved.workspace_uid.clone()))
                         })
                         .unwrap_or_else(|| (format!("gpui-workspace-{}", workspace.token()), None));
-                    #[cfg(test)]
-                    let use_agent = !matches!(kind, PaneKind::BottomTerminal(_))
-                        && cx
-                            .try_global::<terminal_setup::ExerciseAgentShell>()
-                            .is_some();
-                    #[cfg(not(test))]
-                    let use_agent = !matches!(kind, PaneKind::BottomTerminal(_));
                     let uid = &session.as_ref().expect("terminal identity").session_uid;
-                    let view = if use_agent {
-                        match terminal_setup::managed_start(
+                    let start_agent = |launch| {
+                        terminal_setup::managed_start(
                             launch,
                             workspace_uid.unwrap_or(workspace_name),
                             uid.clone(),
                             "shell".into(),
-                            matches!(kind, PaneKind::CenterTerminal(_, Some(_))),
-                        ) {
-                            Ok(source) => {
-                                PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))
-                            }
-                            Err(error) => {
-                                return Self::new(
-                                    id,
-                                    title,
-                                    PaneKind::IcedSession(format!("Terminal: {error}")),
-                                    workspace,
-                                    data,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
+                            matches!(
+                                kind,
+                                PaneKind::CenterTerminal(_, Some(_))
+                                    | PaneKind::BottomTerminal(_, Some(_))
+                            ),
+                        )
+                        .map(|source| {
+                            PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))
+                        })
+                    };
+                    #[cfg(test)]
+                    let view = if cx
+                        .try_global::<terminal_setup::ExerciseAgentShell>()
+                        .is_some()
+                    {
+                        start_agent(launch)
                     } else {
-                        PlainTerminalStart::Desktop(launch)
+                        Ok(PlainTerminalStart::Desktop(launch))
+                    };
+                    #[cfg(not(test))]
+                    let view = start_agent(launch);
+                    let view = match view {
+                        Ok(view) => view,
+                        Err(error) => {
+                            return Self::new(
+                                id,
+                                title,
+                                PaneKind::IcedSession(format!("Terminal: {error}")),
+                                workspace,
+                                data,
+                                window,
+                                cx,
+                            );
+                        }
                     };
                     PaneContent::Terminal(cx.new(|cx| {
                         match view {
                             PlainTerminalStart::Agent(terminal) => {
                                 terminal_setup::launch_agent(terminal, Placement::Main, cx)
                             }
+                            #[cfg(test)]
                             PlainTerminalStart::Desktop(launch) => {
                                 terminal_setup::launch(launch, Placement::Main, cx)
                             }
@@ -370,7 +383,7 @@ impl Pane {
         };
         let terminal_cwd = match &kind {
             PaneKind::CenterTerminal(cwd, _)
-            | PaneKind::BottomTerminal(cwd)
+            | PaneKind::BottomTerminal(cwd, _)
             | PaneKind::StoppedTerminal(cwd, _) => Some(cwd.clone()),
             PaneKind::Terminal => data.terminal_cwd(workspace, cx).or_else(dirs::home_dir),
             _ => None,
@@ -383,7 +396,7 @@ impl Pane {
         }
         let terminal_events = if matches!(
             kind,
-            PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) | PaneKind::Terminal
+            PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..) | PaneKind::Terminal
         ) {
             if let PaneContent::Terminal(view) = &content {
                 Some(cx.observe_in(view, window, |_, view, window, cx| {
@@ -399,6 +412,17 @@ impl Pane {
         } else {
             None
         };
+        let bottom_extra = matches!(kind, PaneKind::BottomTerminal(..)).then(|| {
+            serde_json::Map::from_iter([(
+                "session_uid".to_owned(),
+                session
+                    .as_ref()
+                    .expect("bottom terminal identity")
+                    .session_uid
+                    .clone()
+                    .into(),
+            )])
+        });
         Self {
             runtime_session: None,
             session: match &kind {
@@ -431,6 +455,7 @@ impl Pane {
             terminal_title: None,
             terminal_input_answered: false,
             imported_tab: None,
+            bottom_extra,
             startup_command: None,
             chat_session_id: None,
             notification_chat_title: None,
@@ -445,7 +470,7 @@ impl Pane {
             terminal_saved_dir: None,
             cwd_dirty: false,
             browser_owner_label: match &kind {
-                PaneKind::BottomTerminal(cwd) => Some(crate::browser::bottom_label(cwd)),
+                PaneKind::BottomTerminal(cwd, _) => Some(crate::browser::bottom_label(cwd)),
                 _ => None,
             },
             workspace,
@@ -561,19 +586,42 @@ impl Pane {
         if self.session.is_some() {
             return;
         }
+        let bottom_extra = self.bottom_extra.take();
+        let runtime_session = self.runtime_session;
         *self = Self::new(
             self.id.clone(),
             self.title.clone(),
             if self.center_terminal {
                 PaneKind::CenterTerminal(cwd, None)
             } else {
-                PaneKind::BottomTerminal(cwd)
+                let uid = bottom_extra
+                    .as_ref()
+                    .and_then(|extra| extra.get("session_uid"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                PaneKind::BottomTerminal(cwd, uid)
             },
             self.workspace,
             self.data.clone(),
             window,
             cx,
         );
+        self.runtime_session = runtime_session;
+        self.bottom_extra = bottom_extra;
+    }
+    pub(crate) fn bottom_terminal_config(
+        &self,
+        cx: &App,
+    ) -> Option<gitterm_core::workspace_config::BottomTerminalConfig> {
+        let dir = self.task_folder(cx)?;
+        let mut extra = self.bottom_extra.clone().unwrap_or_default();
+        if let Some(target) = &self.session {
+            extra.insert("session_uid".into(), target.session_uid.clone().into());
+        }
+        Some(gitterm_core::workspace_config::BottomTerminalConfig {
+            extra,
+            dir: dir.to_string_lossy().into_owned(),
+        })
     }
     #[cfg(test)]
     pub(crate) fn status_view(&self, cx: &App) -> crate::data::GitStatus {

@@ -1735,9 +1735,7 @@ impl Shell {
         bottom: bool,
         cx: &mut Context<Self>,
     ) {
-        use gitterm_core::workspace_config::{
-            BottomTerminalConfig, DesktopSessionEdit, WorkspaceTabConfig,
-        };
+        use gitterm_core::workspace_config::{DesktopSessionEdit, WorkspaceTabConfig};
         let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
             return;
         };
@@ -1754,10 +1752,9 @@ impl Shell {
         };
         let edit = if bottom {
             DesktopSessionEdit::OpenBottom {
-                terminal: BottomTerminalConfig {
-                    extra: Default::default(),
-                    dir: cwd.to_string_lossy().into_owned(),
-                },
+                terminal: pane
+                    .bottom_terminal_config(cx)
+                    .expect("persisted terminal directory"),
                 initial_tabs: if saved.tabs.is_empty() {
                     self.live_workspace_tabs(state.runtime_uid, cx)
                 } else {
@@ -2082,6 +2079,7 @@ impl Shell {
             .and_then(|(_, tab)| tab.session_uid.clone());
         let session_uid = match &launch {
             Some(PaneStart::Adopt { target, .. }) => target.session_uid.clone(),
+            Some(PaneStart::RestoreBottom { session_uid, .. }) => session_uid.clone(),
             _ => persisted_identity
                 .clone()
                 .unwrap_or_else(terminal_setup::fresh_terminal_uid),
@@ -2124,7 +2122,7 @@ impl Shell {
                 ) {
                     PaneKind::StoppedTerminal(cwd.clone(), true)
                 } else if placement == DockPlacement::Bottom {
-                    PaneKind::BottomTerminal(cwd.clone())
+                    PaneKind::BottomTerminal(cwd.clone(), Some(session_uid.clone()))
                 } else {
                     PaneKind::CenterTerminal(cwd.clone(), Some(session_uid.clone()))
                 },
@@ -2218,7 +2216,10 @@ impl Shell {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
                 self.adopt_terminal_view(&pane, view, target, window, cx);
             }
-            None | Some(PaneStart::RestoreBottom) => {}
+            Some(PaneStart::RestoreBottom { extra, .. }) => {
+                state.panes[&pane_id].update(cx, |pane, _| pane.bottom_extra = Some(extra));
+            }
+            None => {}
         }
         if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
@@ -2809,6 +2810,44 @@ fn build_workspace(
                     .unwrap()
                     .clone()
             });
+        let bottom_extra = saved
+            .as_ref()
+            .filter(|terminal| terminal.bottom)
+            .map(|terminal| {
+                let mut extra = serde_json::Map::new();
+                let descriptor = data.local_owner().and_then(|owner| {
+                    let saved = owner.read(cx).iced_workspace(workspace.id)?;
+                    let (dir, occurrence) = store.bottom_source(session.id)?;
+                    saved
+                        .bottom_terminals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, terminal)| Path::new(&terminal.dir) == dir)
+                        .nth(occurrence)
+                });
+                let uid = if let Some((index, descriptor)) = descriptor {
+                    extra.clone_from(&descriptor.extra);
+                    if extra.contains_key("session_uid") || terminal.session_uid.is_none() {
+                        terminal_setup::bottom_terminal_uid(
+                            &workspace.layout_key,
+                            index,
+                            descriptor,
+                        )
+                    } else {
+                        terminal
+                            .session_uid
+                            .clone()
+                            .expect("saved bottom terminal identity")
+                    }
+                } else {
+                    terminal
+                        .session_uid
+                        .clone()
+                        .unwrap_or_else(terminal_setup::fresh_terminal_uid)
+                };
+                extra.insert("session_uid".into(), uid.into());
+                extra
+            });
         // Live uses Iced's restore rewrite. Preview retains its restricted
         // fixture restore, and ordinary bottom shells start without a caller.
         let restored = match (&saved, &host) {
@@ -2832,9 +2871,10 @@ fn build_workspace(
             PaneKind::StoppedTerminal(restored.cwd.clone(), true)
         } else if let Some(saved) = &saved {
             if stopped || restore_error.is_some() {
-                PaneKind::StoppedTerminal(saved.cwd.clone(), true)
-            } else if saved.bottom && host.as_ref().is_some_and(|h| h.read(cx).is_live()) {
-                PaneKind::BottomTerminal(saved.cwd.clone())
+                PaneKind::StoppedTerminal(saved.cwd.clone(), !saved.bottom)
+            } else if let Some(extra) = &bottom_extra {
+                let uid = extra["session_uid"].as_str().map(str::to_owned);
+                PaneKind::BottomTerminal(saved.cwd.clone(), uid)
             } else {
                 PaneKind::CenterTerminal(saved.cwd.clone(), saved.session_uid.clone())
             }
@@ -2842,7 +2882,7 @@ fn build_workspace(
             session.kind.into()
         };
         let pane = cx.new(|cx| {
-            Pane::new(
+            let mut pane = Pane::new(
                 id.clone(),
                 session.title.clone(),
                 kind,
@@ -2851,7 +2891,9 @@ fn build_workspace(
                 window,
                 cx,
             )
-            .with_runtime_session(session.id)
+            .with_runtime_session(session.id);
+            pane.bottom_extra = bottom_extra;
+            pane
         });
         if safe_mode::active(cx)
             && let Some(saved) = &saved
@@ -7475,7 +7517,10 @@ fn roster_checkout(
 /// What a new terminal pane starts with besides a fresh shell.
 enum PaneStart {
     /// Restoring an inventory entry must not append it to V6 again.
-    RestoreBottom,
+    RestoreBottom {
+        session_uid: String,
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {
