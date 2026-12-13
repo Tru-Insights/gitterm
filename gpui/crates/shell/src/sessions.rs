@@ -1286,6 +1286,9 @@ impl crate::Shell {
                         // Startup mounts tabs before the asynchronous link is
                         // Ready. Its Access notification retries these tabs.
                         if crate::local_agent::is_agent_tab(&tab)
+                            && tab.agent_config.as_ref().is_none_or(|config| {
+                                config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+                            })
                             && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
                             && tab.chat_session_id.is_some()
                             && self
@@ -1744,7 +1747,14 @@ impl crate::Shell {
         use gpui::AppContext as _;
         // A local start must acquire the provider claim below, including when
         // another app-hosted pane already shows this conversation.
-        let starting_agent = crate::local_agent::is_agent_tab(&tab)
+        let acp = tab.agent_config.as_ref().is_some_and(|config| {
+            matches!(
+                config.backend(),
+                gitterm_core::chat::types::AgentBackend::Acp(_)
+            )
+        });
+        let starting_agent = !acp
+            && crate::local_agent::is_agent_tab(&tab)
             && !tab.extra.contains_key(crate::local_agent::CHAT_ID);
         if let Some(id) = &tab.chat_session_id
             && let Some((workspace, session, agent_local)) = self.live_chat_location(
@@ -1781,7 +1791,9 @@ impl crate::Shell {
             session_id: tab.chat_session_id.clone(),
             records: vec![],
         };
-        let remote = if crate::local_agent::is_agent_tab(&tab) {
+        let remote = if acp {
+            None
+        } else if crate::local_agent::is_agent_tab(&tab) {
             anyhow::ensure!(self.live_chat_enabled(cx), "Agent chats require Live");
             Some(if starting_agent && tab.chat_session_id.is_some() {
                 let binding = crate::local_agent::new_binding(&saved, true, cx);
@@ -3378,7 +3390,7 @@ impl crate::Shell {
         let Some(cwd) = self.data.terminal_cwd(workspace, cx) else {
             return;
         };
-        let mut tab = crate::chat::resume::tab(&cwd, fresh_target().session_uid, None);
+        let mut tab = crate::chat::resume::tab(&cwd, uuid::Uuid::new_v4().to_string(), None);
         tab.agent_config = Some(gitterm_core::harness::acp_launch::new_chat_config(
             &self.chat_defaults,
             agent,

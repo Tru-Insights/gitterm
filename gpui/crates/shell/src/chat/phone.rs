@@ -27,7 +27,7 @@ impl ChatPane {
     }
     fn publish_phone(&mut self, raw: Option<&RuntimeEvent>, cx: &mut Context<Self>) {
         if !self.controller.live
-            || self.controller.remote
+            || (self.controller.remote && !self.is_live_acp())
             || self.remote.is_some()
             || self.controller.runtime.is_none()
         {

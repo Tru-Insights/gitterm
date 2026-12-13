@@ -606,6 +606,7 @@ fn link() -> (
         shutdown_requested: None,
         disconnected: false,
         backoff: RECONNECT_FIRST_DELAY,
+        visibility: None,
     };
     (link, events_rx)
 }
@@ -630,6 +631,66 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> Vec<HarnessEvent> {
         out.push(ev);
     }
     out
+}
+
+#[tokio::test]
+async fn hidden_chat_detaches_and_resumes_at_its_last_event() {
+    let (calls, mut received) = mpsc::unbounded_channel();
+    let (commands, input) = mpsc::unbounded_channel();
+    let (events, mut output) = mpsc::unbounded_channel();
+    let (visibility, visible) = tokio::sync::watch::channel(true);
+    let link = RemoteChatLink::new(
+        Transport {
+            config: RemoteAgentClientConfig {
+                remote_id: "fixture".into(),
+                name: "fixture".into(),
+                endpoint: "http://127.0.0.1:1".into(),
+                token_ref: "env:UNUSED".into(),
+            },
+            persistent: true,
+            calls,
+        },
+        "fixture".into(),
+        "fixture".into(),
+        "{}".into(),
+        input,
+        events,
+        None,
+    )
+    .with_visibility(visible);
+    let task = tokio::spawn(link.run());
+    let Call::Attach { frames, .. } = recv(&mut received).await else {
+        panic!("first attach");
+    };
+    frames.send(Ok(opened(0, false))).unwrap();
+    let delta = HarnessEvent::TextDelta("visible".into());
+    frames
+        .send(Ok(ClaudeChatFrame::Event {
+            json: wire(&delta),
+            seq: 1,
+            redelivered: false,
+        }))
+        .unwrap();
+    assert_eq!(recv(&mut output).await, delta);
+    visibility.send(false).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), frames.closed())
+        .await
+        .unwrap();
+    assert!(received.try_recv().is_err());
+    assert!(output.try_recv().is_err());
+    visibility.send(true).unwrap();
+    let Call::Attach { open, .. } = recv(&mut received).await else {
+        panic!("reattach");
+    };
+    assert_eq!(
+        open,
+        ClaudeChatOpen::Chat {
+            chat_id: "fixture-chat".into(),
+            after_seq: Some(1)
+        }
+    );
+    drop(commands);
+    finished(task).await;
 }
 
 #[test]

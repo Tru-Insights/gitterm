@@ -33,6 +33,9 @@ service GitTermAgent {
   // detaches. Before that capability the process lived as long as the
   // stream.
   rpc ClaudeChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  // ACP uses the same sequenced event transport and has separate admission.
+  rpc AcpChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  rpc StopAcpChat(StopAcpChatRequest) returns (StopAcpChatResponse);
   // A Claude session's transcript, parsed into the chat timeline.
   rpc ClaudeChatHistory(ClaudeChatHistoryRequest) returns (ClaudeChatHistoryResponse);
   // The Claude chats the agent is running (capability
@@ -302,6 +305,13 @@ message ClaudeChatClientMessage {
     ClaudeChatAttach attach = 3;
   }
 }
+
+message StopAcpChatRequest {
+  string session_uid = 1;
+  bool close_tab = 2;
+}
+
+message StopAcpChatResponse {}
 
 message ClaudeChatAttach {
   // A chat id from an earlier `opened`: attach to that chat, NOT_FOUND when

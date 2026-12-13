@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::chat::runtime::Session;
-use crate::chat::types::{HarnessCommand, HarnessEvent};
+use crate::chat::types::{AgentBackendConfig, HarnessCommand, HarnessEvent};
 use crate::harness::claude::ClaudeSessionConfig;
 use crate::remote::client::{
     ClaudeChatEventStream, ClaudeChatFrame, ClaudeChatFrameStream, ClaudeChatOpen,
@@ -22,6 +22,17 @@ use crate::remote::client::{
 pub const CLAUDE_CHAT_PERSISTENT_CAPABILITY: &str = "claude_chat_persistent";
 
 pub const LOCAL_HOST_CAPABILITY: &str = "local_host";
+pub const ACP_CHAT_CAPABILITY: &str = "acp_chat";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAcpChatStart {
+    pub workspace_uid: String,
+    pub session_uid: String,
+    pub cwd: String,
+    pub resume: Option<String>,
+    pub config: AgentBackendConfig,
+}
 
 /// The first message of a remote chat stream: the session config minus
 /// what cannot cross machines. MCP servers point at this Mac's GitTerm and
@@ -181,16 +192,85 @@ pub fn spawn_local(
     remote(backend, config, chat_id, Some(start))
 }
 
+/// A host-owned ACP session uses the same sequenced client as Claude.
+pub fn spawn_acp(
+    backend: RemoteAgentBackend,
+    start: RemoteAcpChatStart,
+    persist: impl FnOnce() -> Result<(), String> + Send + 'static,
+    visible: tokio::sync::watch::Receiver<bool>,
+) -> Result<(Session, mpsc::UnboundedReceiver<HarnessEvent>), String> {
+    let start_json = serde_json::to_string(&start).map_err(|error| error.to_string())?;
+    Ok(spawn_chat_link(
+        "acp-agent-session",
+        move |commands, events| async move {
+            if let Err(error) = persist() {
+                let _ = events.send(HarnessEvent::Error(format!(
+                    "Save ACP tab identity: {error}"
+                )));
+                let _ = events.send(HarnessEvent::ProcessExited { code: None });
+                return;
+            }
+            if commands.is_closed() && commands.is_empty() {
+                return;
+            }
+            let machine = backend.config().name.clone();
+            let remote = format!("{} ({})", machine, backend.config().endpoint);
+            let error = match backend.handshake().await {
+                Ok(handshake)
+                    if handshake
+                        .capabilities
+                        .iter()
+                        .any(|c| c == ACP_CHAT_CAPABILITY) =>
+                {
+                    return RemoteChatLink::new(
+                        AcpTransport(backend),
+                        machine,
+                        remote,
+                        start_json,
+                        commands,
+                        events,
+                        None,
+                    )
+                    .with_visibility(visible)
+                    .run()
+                    .await;
+                }
+                Ok(_) => format!("{remote} does not support ACP chats. Update the GitTerm agent."),
+                Err(error) => {
+                    format!("Could not reach the GitTerm agent for ACP at {remote}: {error}")
+                }
+            };
+            let _ = events.send(HarnessEvent::Error(error));
+            let _ = events.send(HarnessEvent::ProcessExited { code: None });
+        },
+    ))
+}
+
 fn remote(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
     chat_id: Option<String>,
     local_start: Option<RemoteClaudeChatStart>,
 ) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>) {
+    spawn_chat_link("claude-remote-session", move |commands, events| {
+        run_agent_session(backend, config, chat_id, local_start, commands, events)
+    })
+}
+
+fn spawn_chat_link<F, Fut>(
+    name: &'static str,
+    run: F,
+) -> (Session, mpsc::UnboundedReceiver<HarnessEvent>)
+where
+    F: FnOnce(mpsc::UnboundedReceiver<HarnessCommand>, mpsc::UnboundedSender<HarnessEvent>) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let spawn_result = std::thread::Builder::new()
-        .name("claude-remote-session".into())
+        .name(name.into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -199,20 +279,13 @@ fn remote(
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = ev_tx.send(HarnessEvent::Error(format!(
-                        "could not start the remote Claude session runtime: {e}"
+                        "could not start the agent chat client: {e}"
                     )));
                     let _ = ev_tx.send(HarnessEvent::ProcessExited { code: None });
                     return;
                 }
             };
-            rt.block_on(run_agent_session(
-                backend,
-                config,
-                chat_id,
-                local_start,
-                cmd_rx,
-                ev_tx,
-            ));
+            rt.block_on(run(cmd_rx, ev_tx));
         });
     let remote_thread = match spawn_result {
         Ok(thread) => Some(thread),
@@ -252,6 +325,9 @@ pub trait RemoteChatTransport: Send + 'static {
         start: String,
         commands: mpsc::UnboundedReceiver<String>,
     ) -> Result<ClaudeChatEventStream, RemoteAgentClientError>;
+    fn replays_initial_history(&self) -> bool {
+        false
+    }
 }
 
 impl RemoteChatTransport for RemoteAgentBackend {
@@ -274,6 +350,35 @@ impl RemoteChatTransport for RemoteAgentBackend {
         commands: mpsc::UnboundedReceiver<String>,
     ) -> Result<ClaudeChatEventStream, RemoteAgentClientError> {
         RemoteAgentBackend::claude_chat(self, start, commands).await
+    }
+}
+
+struct AcpTransport(RemoteAgentBackend);
+impl RemoteChatTransport for AcpTransport {
+    fn config(&self) -> &RemoteAgentClientConfig {
+        self.0.config()
+    }
+    async fn handshake(&self) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        self.0.handshake().await
+    }
+    async fn claude_chat_attach(
+        &self,
+        open: ClaudeChatOpen,
+        commands: mpsc::UnboundedReceiver<String>,
+    ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
+        self.0.acp_chat_attach(open, commands).await
+    }
+    async fn claude_chat(
+        &self,
+        _start: String,
+        _commands: mpsc::UnboundedReceiver<String>,
+    ) -> Result<ClaudeChatEventStream, RemoteAgentClientError> {
+        Err(RemoteAgentClientError::new(
+            "ACP requires a sequenced agent stream",
+        ))
+    }
+    fn replays_initial_history(&self) -> bool {
+        true
     }
 }
 
@@ -341,24 +446,9 @@ async fn run_agent_session(
         Err(e) => return fail(format!("could not reach {remote}: {e}")),
     };
     if persistent {
-        RemoteChatLink {
-            backend,
-            machine,
-            remote,
-            start_json,
-            commands,
-            events,
-            chat_id,
-            attached_once: false,
-            last_seq: 0,
-            replay_only: false,
-            open_requests: std::collections::HashSet::new(),
-            queued: VecDeque::new(),
-            handle_dropped: false,
-            shutdown_requested: None,
-            disconnected: false,
-            backoff: RECONNECT_FIRST_DELAY,
-        }
+        RemoteChatLink::new(
+            backend, machine, remote, start_json, commands, events, chat_id,
+        )
         .run()
         .await;
     } else if let Some(chat_id) = chat_id {
@@ -381,6 +471,7 @@ enum StreamEnd {
     Detached,
     /// The tab stopped listening.
     UiGone,
+    Hidden,
     /// The connection failed; reconnect.
     Lost(String),
 }
@@ -418,12 +509,51 @@ struct RemoteChatLink<B> {
     /// A `RemoteDisconnected` notice is showing.
     disconnected: bool,
     backoff: Duration,
+    visibility: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<B: RemoteChatTransport> RemoteChatLink<B> {
+    fn new(
+        backend: B,
+        machine: String,
+        remote: String,
+        start_json: String,
+        commands: mpsc::UnboundedReceiver<HarnessCommand>,
+        events: mpsc::UnboundedSender<HarnessEvent>,
+        chat_id: Option<String>,
+    ) -> Self {
+        Self {
+            backend,
+            machine,
+            remote,
+            start_json,
+            commands,
+            events,
+            chat_id,
+            attached_once: false,
+            last_seq: 0,
+            replay_only: false,
+            open_requests: Default::default(),
+            queued: VecDeque::new(),
+            handle_dropped: false,
+            shutdown_requested: None,
+            disconnected: false,
+            backoff: RECONNECT_FIRST_DELAY,
+            visibility: None,
+        }
+    }
+
+    fn with_visibility(mut self, visible: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.visibility = Some(visible);
+        self
+    }
+
     async fn run(mut self) {
         let mut shutdown_deadline: Option<tokio::time::Instant> = None;
         loop {
+            if !self.wait_until_visible().await {
+                return;
+            }
             if self.handle_dropped {
                 if self.shutdown_requested.is_none() {
                     remote_log(&format!("{}: handle dropped; detached", self.remote));
@@ -459,6 +589,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             let error = match self.backend.claude_chat_attach(open, out_rx).await {
                 Ok(stream) => match self.relay(stream, out_tx).await {
                     StreamEnd::Exited | StreamEnd::Detached | StreamEnd::UiGone => return,
+                    StreamEnd::Hidden => continue,
                     StreamEnd::Lost(error) => error,
                 },
                 Err(e) if e.is_not_found() => {
@@ -477,7 +608,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                 }
                 Err(e) => {
                     if !self.attached_once {
-                        let msg = format!("could not start Claude on {}: {e}", self.remote);
+                        let msg = format!("could not open chat on {}: {e}", self.remote);
                         remote_log(&msg);
                         let _ = self.events.send(HarnessEvent::Error(msg));
                         let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
@@ -516,6 +647,31 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             }
             self.backoff = (self.backoff * 2).min(RECONNECT_MAX_DELAY);
         }
+    }
+
+    async fn wait_until_visible(&mut self) -> bool {
+        let Some(visibility) = self.visibility.as_mut() else {
+            return true;
+        };
+        if visibility.has_changed().is_err() {
+            return false;
+        }
+        while !*visibility.borrow_and_update() {
+            tokio::select! {
+                changed = visibility.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                command = self.commands.recv() => {
+                    match command {
+                        Some(command) => self.queued.push_back(command),
+                        None => return false,
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn remember_shutdown(&mut self, command: &HarnessCommand) {
@@ -655,7 +811,8 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                         }
                         return StreamEnd::Lost(format!("{} ended the chat stream", self.remote));
                     }
-                }
+                },
+                _ = wait_until_hidden(&mut self.visibility) => return StreamEnd::Hidden,
             }
         }
     }
@@ -683,7 +840,11 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         // From the head on, unless the agent is replaying what we missed.
         self.replay_only = !first && !info.gap;
         if !self.replay_only {
-            self.last_seq = info.head_seq;
+            self.last_seq = if first && !info.gap && self.backend.replays_initial_history() {
+                0
+            } else {
+                info.head_seq
+            };
             self.open_requests.clear();
         }
         if first {
@@ -755,6 +916,17 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             _ => {}
         }
         self.events.send(ev).map(|_| exited).map_err(|_| ())
+    }
+}
+
+async fn wait_until_hidden(visibility: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(visibility) = visibility else {
+        return std::future::pending().await;
+    };
+    while *visibility.borrow_and_update() {
+        if visibility.changed().await.is_err() {
+            return;
+        }
     }
 }
 

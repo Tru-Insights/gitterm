@@ -1,4 +1,5 @@
 //! Local app link, persisted launch policy and delivery receipts.
+mod acp;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -25,6 +26,8 @@ struct Record {
     confirmed: bool,
     #[serde(default = "Record::legacy_allowed_tools_set")]
     allowed_tools_set: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp: Option<acp::Registration>,
 }
 
 impl Record {
@@ -34,7 +37,7 @@ impl Record {
     }
 
     fn is_persistable(&self) -> bool {
-        self.start.persist && self.confirmed && self.start.resume.is_some()
+        self.acp.is_some() || (self.start.persist && self.confirmed && self.start.resume.is_some())
     }
 }
 #[derive(Default)]
@@ -109,6 +112,7 @@ pub struct LocalHost {
     link: Mutex<LinkState>,
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
+    acp_path: PathBuf,
     delivery_path: PathBuf,
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
@@ -154,18 +158,15 @@ impl LocalHost {
         machine: String,
     ) -> Result<Arc<Self>, String> {
         let path = root.join("chats.json");
-        let records: Vec<Record> = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                format!(
-                    "read registry {}: invalid JSON at {}:{}",
-                    path.display(),
-                    e.line(),
-                    e.column()
-                )
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(format!("read registry {}: {e}", path.display())),
-        };
+        let acp_path = root.join("acp-chats.json");
+        let mut records = read_records(&path)?;
+        let acp_records = read_records(&acp_path)?;
+        if records.iter().any(|record| record.acp.is_some())
+            || acp_records.iter().any(|record| record.acp.is_none())
+        {
+            return Err("chat record is in the wrong backend registry file".into());
+        }
+        records.extend(acp_records);
         let delivery_path = root.join("deliveries.json");
         let closed_path = root.join("closed-chats.json");
         let (mut closed, legacy) = match std::fs::read(&closed_path) {
@@ -190,11 +191,15 @@ impl LocalHost {
         let before = records.len();
         let records: Vec<_> = records
             .into_iter()
-            .filter(|r| !closed.contains_key(&r.start.session_uid))
+            .filter(|r| r.acp.is_some() || !closed.contains_key(&r.start.session_uid))
             .collect();
         // Commit recovery before pruning: even an expired intent must not resurrect a chat.
         if records.len() != before {
-            let bytes = serde_json::to_vec_pretty(&records)
+            let claude: Vec<_> = records
+                .iter()
+                .filter(|record| record.acp.is_none())
+                .collect();
+            let bytes = serde_json::to_vec_pretty(&claude)
                 .map_err(|e| format!("encode chat registry recovery: {e}"))?;
             atomic_write(&path, &bytes)?;
         }
@@ -239,6 +244,7 @@ impl LocalHost {
             }),
             records: Mutex::default(),
             path,
+            acp_path,
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
@@ -249,17 +255,19 @@ impl LocalHost {
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
-            validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
-            if !record.start.persist || record.start.resume.is_none() {
-                return Err("registry contains a non-resumable chat".into());
+            if record.acp.is_none() {
+                validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
+                if !record.start.persist || record.start.resume.is_none() {
+                    return Err("registry contains a non-resumable chat".into());
+                }
+                let config = host.config_at(&record.start, PathBuf::from(&record.start.cwd));
+                chats.restore_lazy(
+                    record.chat_id.clone(),
+                    config,
+                    metadata(&record.start),
+                    true,
+                )?;
             }
-            let config = host.config_at(&record.start, PathBuf::from(&record.start.cwd));
-            chats.restore_lazy(
-                record.chat_id.clone(),
-                config,
-                metadata(&record.start),
-                true,
-            )?;
             host.records
                 .lock()
                 .expect("registry poisoned")
@@ -288,7 +296,11 @@ impl LocalHost {
         }
         closed
             .keys()
-            .filter(|uid| !records.values().any(|r| &r.start.session_uid == *uid))
+            .filter(|uid| {
+                !records
+                    .values()
+                    .any(|r| r.acp.is_none() && &r.start.session_uid == *uid)
+            })
             .cloned()
             .collect()
     }
@@ -417,7 +429,7 @@ impl LocalHost {
         };
         let records = self.records.lock().expect("registry poisoned");
         chats
-            .list()
+            .list_with_acp()
             .into_iter()
             .filter(|chat| {
                 records
@@ -678,6 +690,9 @@ impl LocalHost {
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if records.contains_key(&format!("acp-{}", start.session_uid)) {
+            return Err(Status::already_exists("session UID belongs to an ACP chat"));
+        }
         if from_workspace
             && self
                 .closed
@@ -702,6 +717,7 @@ impl LocalHost {
                         start,
                         confirmed,
                         allowed_tools_set: !from_workspace,
+                        acp: None,
                     })
                     .is_persistable()
             }
@@ -749,7 +765,7 @@ impl LocalHost {
         let records = self.records.lock().expect("registry poisoned");
         let record = records
             .get(chat_id)
-            .filter(|record| record.is_persistable());
+            .filter(|record| record.acp.is_none() && record.is_persistable());
         if let Some(record) = record {
             let allowed = self.owns_tasks()
                 || !record.start.gitterm_tools
@@ -938,7 +954,11 @@ impl LocalHost {
         let id = record.chat_id.clone();
         if without_tools {
             record.start.gitterm_tools = false;
-            self.write_records(&records).map_err(Status::internal)?;
+            if record.acp.is_some() {
+                self.write_acp_records(&records).map_err(Status::internal)?;
+            } else {
+                self.write_records(&records).map_err(Status::internal)?;
+            }
         }
         drop(records);
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
@@ -1154,10 +1174,44 @@ impl LocalHost {
         self.write_records(&records)
     }
     fn write_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
-        let rows: Vec<_> = records.values().filter(|r| r.is_persistable()).collect();
-        let bytes =
-            serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
-        atomic_write(&self.path, &bytes)
+        write_records_to(
+            &self.path,
+            records
+                .values()
+                .filter(|r| r.acp.is_none() && r.is_persistable()),
+        )
+    }
+
+    fn write_acp_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
+        write_records_to(
+            &self.acp_path,
+            records.values().filter(|record| record.acp.is_some()),
+        )
+    }
+}
+
+fn write_records_to<'a>(
+    path: &Path,
+    records: impl Iterator<Item = &'a Record>,
+) -> Result<(), String> {
+    let rows: Vec<_> = records.collect();
+    let bytes =
+        serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
+    atomic_write(path, &bytes)
+}
+
+fn read_records(path: &Path) -> Result<Vec<Record>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "read registry {}: invalid JSON at {}:{}",
+                path.display(),
+                error.line(),
+                error.column()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("read registry {}: {error}", path.display())),
     }
 }
 
@@ -1165,7 +1219,11 @@ fn resumable_chat_id(records: &HashMap<String, Record>, resume: Option<&str>) ->
     let resume = resume?;
     records
         .values()
-        .find(|record| record.start.persist && record.start.resume.as_deref() == Some(resume))
+        .find(|record| {
+            record.acp.is_none()
+                && record.start.persist
+                && record.start.resume.as_deref() == Some(resume)
+        })
         .map(|record| record.chat_id.clone())
 }
 
@@ -2228,6 +2286,7 @@ mod tests {
                 start,
                 confirmed: true,
                 allowed_tools_set: true,
+                acp: None,
             }])
             .unwrap(),
         )
@@ -2842,6 +2901,7 @@ mod tests {
                 start: options,
                 confirmed: true,
                 allowed_tools_set: true,
+                acp: None,
             }])
             .unwrap(),
         )

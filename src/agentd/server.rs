@@ -491,6 +491,7 @@ impl GitTermAgent for GitTermAgentService {
         ];
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
+            capabilities.push(gitterm_core::harness::remote_chat::ACP_CHAT_CAPABILITY.into());
         }
         let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
@@ -962,13 +963,15 @@ impl GitTermAgent for GitTermAgentService {
                     if let Some((host, _)) = &self.local {
                         host.restore_missing(&chat_id)?;
                     }
-                    let attachment =
-                        self.claude_chats
-                            .attach(&chat_id, after_seq)
-                            .ok_or_else(|| {
-                                eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
-                                Status::not_found(format!("no running Claude chat {chat_id}"))
-                            })?;
+                    let attachment = self
+                        .claude_chats
+                        .get(&chat_id)
+                        .filter(|chat| !chat.is_acp())
+                        .and_then(|chat| chat.attach(after_seq, true))
+                        .ok_or_else(|| {
+                            eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
+                            Status::not_found(format!("no running Claude chat {chat_id}"))
+                        })?;
                     eprintln!(
                     "[agent] claude_chat {chat_id}: a client reattached after seq {after_seq:?}"
                 );
@@ -977,28 +980,76 @@ impl GitTermAgent for GitTermAgentService {
             }
         };
 
-        // Commands are read on their own task so the relay selects over
-        // two channels rather than over the gRPC stream.
-        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<ClaudeChatInput>();
-        tokio::spawn(async move {
-            loop {
-                let next = match input.message().await {
-                    Ok(Some(message)) => ClaudeChatInput::Message(message),
-                    Ok(None) => ClaudeChatInput::Closed(None),
-                    Err(status) => ClaudeChatInput::Closed(Some(status.to_string())),
-                };
-                let closed = matches!(next, ClaudeChatInput::Closed(_));
-                if input_tx.send(next).is_err() || closed {
-                    break;
-                }
-            }
-        });
+        Ok(Response::new(chat_stream(input, attachment, sequenced)))
+    }
 
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
-        tokio::spawn(relay_claude_chat(attachment, sequenced, input_rx, tx));
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+    type AcpChatStream = Self::ClaudeChatStream;
+
+    #[allow(clippy::result_large_err)] // Keep the admission status across the blocking task.
+    async fn acp_chat(
+        &self,
+        request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
+    ) -> Result<Response<Self::AcpChatStream>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "AcpChat requires the local owner token",
+            ));
+        }
+        let host = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("local agent host unavailable"))?
+            .0
+            .clone();
+        let root = self.workspace_config_root()?.to_path_buf();
+        let mut input = request.into_inner();
+        let Some(claude_chat_client_message::Message::Attach(attach)) =
+            input.message().await?.and_then(|first| first.message)
+        else {
+            return Err(Status::invalid_argument(
+                "ACP stream requires a sequenced open",
+            ));
+        };
+        let attachment = tokio::task::spawn_blocking(move || {
+            if attach.chat_id.is_empty() {
+                let start = serde_json::from_str(&attach.start_json)
+                    .map_err(|_| Status::invalid_argument("invalid ACP open JSON"))?;
+                host.open_durable_acp(root, start, Some(attach.after_seq.unwrap_or(0)))
+            } else {
+                if !attach.start_json.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "ACP attach cannot change launch configuration",
+                    ));
+                }
+                host.attach_acp(root, &attach.chat_id, Some(attach.after_seq.unwrap_or(0)))
+            }
+        })
+        .await
+        .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
+        Ok(Response::new(chat_stream(input, attachment, true)))
+    }
+
+    #[allow(clippy::result_large_err)] // Keep the shutdown status across the blocking task.
+    async fn stop_acp_chat(
+        &self,
+        request: Request<super::protocol::v6::StopAcpChatRequest>,
+    ) -> Result<Response<super::protocol::v6::StopAcpChatResponse>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "StopAcpChat requires the local owner token",
+            ));
+        }
+        let host = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("local agent host unavailable"))?
+            .0
+            .clone();
+        let request = request.into_inner();
+        tokio::task::spawn_blocking(move || host.stop_acp(&request.session_uid, request.close_tab))
+            .await
+            .map_err(|error| Status::internal(format!("stop ACP chat: {error}")))??;
+        Ok(Response::new(super::protocol::v6::StopAcpChatResponse {}))
     }
 
     async fn list_claude_chats(
@@ -1312,6 +1363,31 @@ async fn send_live(
 /// stream), the redelivered standing events, the replay, then live events
 /// and the client's commands, until the chat exits or the client goes.
 /// Ending the stream, from either side, only detaches; the chat runs on.
+fn chat_stream(
+    mut input: tonic::Streaming<ClaudeChatClientMessage>,
+    attachment: ChatAttachment,
+    sequenced: bool,
+) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
+    // Read commands independently so a canceled RPC read cannot lose a message.
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let next = match input.message().await {
+                Ok(Some(message)) => ClaudeChatInput::Message(message),
+                Ok(None) => ClaudeChatInput::Closed(None),
+                Err(status) => ClaudeChatInput::Closed(Some(status.to_string())),
+            };
+            let closed = matches!(next, ClaudeChatInput::Closed(_));
+            if input_tx.send(next).is_err() || closed {
+                break;
+            }
+        }
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    tokio::spawn(relay_claude_chat(attachment, sequenced, input_rx, tx));
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
 async fn relay_claude_chat(
     mut attachment: ChatAttachment,
     sequenced: bool,
@@ -1346,6 +1422,34 @@ async fn relay_claude_chat(
         Ok(true) => return,
         Ok(false) => {}
         Err(()) => return gone("client went away during replay"),
+    }
+    if let Some(mut journal) = attachment.journal_replay.take() {
+        let mut last = None;
+        while let Some(event) = journal.recv().await {
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    let _ = tx.send(Err(Status::data_loss(error))).await;
+                    return;
+                }
+            };
+            last = Some(event.seq);
+            if tx
+                .send(Ok(chat_event_message(&event, false)))
+                .await
+                .is_err()
+            {
+                return gone("client went away during journal replay");
+            }
+        }
+        if last != Some(attachment.position) {
+            let _ = tx
+                .send(Err(Status::data_loss(
+                    "ACP journal replay did not reach the attach position",
+                )))
+                .await;
+            return;
+        }
     }
     position = attachment.position;
 
@@ -1686,6 +1790,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     }
 
     let claude_chats = service.claude_chats.clone();
+    let shutdown_chats = claude_chats.clone();
     let reaper = tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLAUDE_CHAT_REAP_INTERVAL);
         loop {
@@ -1731,9 +1836,11 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
+    let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = tasks {
         tasks.shutdown().await?;
     }
+    acp_drained?;
     served?;
 
     Ok(())

@@ -1,6 +1,9 @@
 //! ACP stdio session loop shared unchanged by the desktop hosts.
 use super::*;
-use crate::chat::{runtime::EventSink, types::HarnessCommand};
+use crate::chat::{
+    runtime::{DeliveryOutcome, EventSink, RuntimeCommand},
+    types::HarnessCommand,
+};
 use crate::harness::acp_launch::*;
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -118,6 +121,8 @@ struct Session {
     config: AcpSessionConfig,
     secrets: McpSecrets,
     bound_worker_writes: bool,
+    strict_resume: bool,
+    confirm_identity: Option<IdentityConfirmation>,
     stdin: Option<ChildStdin>,
     wire: Option<WireLog>,
     events: EventSink,
@@ -229,6 +234,13 @@ impl Session {
                 params["sessionId"] = json!(id);
                 self.call("session/load", params, Call::LoadSession).await
             }
+            Some(id) if self.strict_resume => {
+                self.fail(format!(
+                    "{} does not support loading saved session {id}",
+                    self.config.agent.label()
+                ));
+                Ok(())
+            }
             resume => {
                 if let Some(id) = resume {
                     self.error(format!(
@@ -288,8 +300,24 @@ impl Session {
     }
 
     async fn ready(&mut self) -> Result<(), String> {
-        self.phase = Phase::Ready;
         let session_id = self.session_id.clone();
+        if let Some(confirm) = self.confirm_identity.take() {
+            let id = session_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                confirm(
+                    id.as_deref()
+                        .ok_or("provider did not supply an ACP session ID")?,
+                )
+            })
+            .await
+            .map_err(|error| format!("confirm ACP identity: {error}"))
+            .and_then(|result| result);
+            if let Err(error) = result {
+                self.fail(error);
+                return Ok(());
+            }
+        }
+        self.phase = Phase::Ready;
         self.secrets.log(&format!(
             "{} session {} ready (model {:?}, mode {:?}, effort {:?})",
             self.config.agent.label(),
@@ -513,6 +541,14 @@ impl Session {
             }
             Call::LoadSession => {
                 if let Some(error) = error {
+                    if self.strict_resume {
+                        self.fail(format!(
+                            "Could not resume {}: {}",
+                            self.config.agent.label(),
+                            self.rpc_error_text(error)
+                        ));
+                        return Ok(());
+                    }
                     let resume = self.config.resume.take().unwrap_or_default();
                     self.error(format!(
                         "Could not resume {} session {resume}: {}. Starting a new session.",
@@ -521,6 +557,14 @@ impl Session {
                     ));
                     self.history = HistoryBuilder::default();
                     return self.create_session().await;
+                }
+                if self.strict_resume
+                    && result
+                        .get("sessionId")
+                        .is_some_and(|id| id.as_str() != self.config.resume.as_deref())
+                {
+                    self.fail("ACP provider returned another session ID on load".into());
+                    return Ok(());
                 }
                 self.session_id = self.config.resume.clone();
                 self.settings = SessionSettings::for_agent(self.config.agent, result);
@@ -647,6 +691,16 @@ impl Session {
     }
 
     fn on_update(&mut self, params: &Value) {
+        let expected = self.session_id.as_deref().or(self.config.resume.as_deref());
+        if self.strict_resume
+            && expected.is_some()
+            && params
+                .get("sessionId")
+                .is_some_and(|id| id.as_str() != expected)
+        {
+            self.fail("ACP provider sent an update for a different session".into());
+            return;
+        }
         let update = &params["update"];
         for mapped in self.mapper.map(update) {
             if self.phase == Phase::History || self.phase == Phase::Creating {
@@ -887,10 +941,10 @@ impl Session {
         self.call(method, params, Call::Change(setting, value))
             .await
     }
-    async fn drive(
+    async fn drive<C: Into<RuntimeCommand>>(
         &mut self,
         stdout: ChildStdout,
-        mut commands: mpsc::UnboundedReceiver<HarnessCommand>,
+        mut commands: mpsc::UnboundedReceiver<C>,
         client_version: &str,
     ) -> Option<Instant> {
         let label = self.config.agent.label();
@@ -941,8 +995,23 @@ impl Session {
                         self.stdin = None;
                         continue;
                     };
-                    if let Err(e) = self.on_command(cmd).await {
-                        self.error(e);
+                    let RuntimeCommand { command, correlation } = cmd.into();
+                    let prompt = matches!(command, HarnessCommand::SendUserMessage(_));
+                    if correlation.is_some() && prompt && (self.phase != Phase::Ready || self.in_turn) {
+                        self.events.outcome(correlation, DeliveryOutcome::Rejected("ACP chat is busy".into()));
+                        continue;
+                    }
+                    match self.on_command(command).await {
+                        Ok(()) => self.events.outcome(correlation, DeliveryOutcome::Written),
+                        Err(error) => {
+                            self.error(error.clone());
+                            let outcome = if prompt {
+                                DeliveryOutcome::Uncertain(error)
+                            } else {
+                                DeliveryOutcome::Rejected(error)
+                            };
+                            self.events.outcome(correlation, outcome);
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(history_deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -961,9 +1030,9 @@ impl Session {
     }
 }
 
-pub(crate) async fn run_session(
+pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
     launch: Launch,
-    commands: mpsc::UnboundedReceiver<HarnessCommand>,
+    commands: mpsc::UnboundedReceiver<C>,
     events: EventSink,
     shutdown: Option<oneshot::Receiver<()>>,
 ) {
@@ -972,6 +1041,8 @@ pub(crate) async fn run_session(
         config,
         program,
         snapshots,
+        strict_resume,
+        confirm_identity,
     } = launch;
     let label = config.agent.label();
     let secrets = McpSecrets::new(&config.mcp_servers);
@@ -1075,6 +1146,8 @@ pub(crate) async fn run_session(
         config,
         secrets,
         bound_worker_writes,
+        strict_resume,
+        confirm_identity,
         stdin: Some(stdin),
         wire,
         events,

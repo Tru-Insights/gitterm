@@ -498,6 +498,7 @@ pub(crate) struct ChatPane {
     persisted_id: Option<String>,
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
+    acp_visible: tokio::sync::watch::Sender<bool>,
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
@@ -527,6 +528,14 @@ impl EventEmitter<SavedChat> for ChatPane {}
 impl EventEmitter<TurnEnded> for ChatPane {}
 impl EventEmitter<gitterm_gpui_chat::model::roster::RosterOutcome> for ChatPane {}
 impl ChatPane {
+    pub(crate) fn set_acp_visible(&self, visible: bool) {
+        self.acp_visible.send_if_modified(|previous| {
+            let changed = *previous != visible;
+            *previous = visible;
+            changed
+        });
+    }
+
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.view
             .update(cx, |view, cx| view.focus_composer(window, cx));
@@ -672,6 +681,7 @@ impl ChatPane {
             persisted_id: None,
             _history_load: None,
             saved,
+            acp_visible: tokio::sync::watch::channel(false).0,
             view,
             pending: vec![],
             shutdown,
@@ -817,6 +827,12 @@ impl ChatPane {
         }
         if self.history_loading {
             return Receipt::rejected("Saved chat history is still loading");
+        }
+        if self.is_live_acp()
+            && self.controller.runtime.is_none()
+            && matches!(&intent, ChatIntent::Send { .. })
+        {
+            self.resume_error = None;
         }
         if let Some(error) = &self.resume_error {
             return Receipt::rejected(error.clone());
@@ -1030,7 +1046,7 @@ impl ChatPane {
             self.controller.config.backend(),
             gitterm_core::chat::types::AgentBackend::Acp(_)
         ) {
-            return self.launch_acp(host, cx);
+            return self.launch_acp(cx);
         }
         if self.remote.is_some() {
             return self.launch_remote(None, host, cx);
@@ -1192,6 +1208,7 @@ impl ChatPane {
             persisted_id: None,
             _history_load: None,
             saved,
+            acp_visible: tokio::sync::watch::channel(false).0,
             view,
             pending: vec![],
             shutdown,
@@ -1313,9 +1330,11 @@ impl ChatPane {
             .is_some_and(|binding| !binding.agent_local)
     }
     pub(crate) fn is_agent_local(&self) -> bool {
-        self.remote
-            .as_ref()
-            .is_some_and(|binding| binding.agent_local)
+        (self.is_live_acp() && self.controller.remote)
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|binding| binding.agent_local)
     }
     pub(crate) fn cwd(&self) -> &std::path::Path {
         &self.saved.cwd
@@ -1406,9 +1425,14 @@ impl ChatPane {
     /// Explicit Stop also stops remote chats; app quit only detaches them.
     /// Snapshot deletion belongs to Close/Done, not process teardown.
     pub(crate) fn stop_runtime(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Err(error) = self.stop_restoring_remote() {
-            eprintln!("Stop restoring remote chat: {error:#}");
-            self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
+        let stopped = if self.is_live_acp() {
+            self.stop_acp(cx)
+        } else {
+            self.stop_restoring_remote()
+        };
+        if let Err(error) = stopped {
+            eprintln!("Stop agent chat: {error:#}");
+            self.show_notice(format!("Stop agent chat: {error:#}"), cx);
             return false;
         }
         self.deferred_live = None;
@@ -1483,6 +1507,11 @@ impl ChatPane {
         self.find_revision = self.find_revision.wrapping_add(1);
         if let Some(id) = self.controller.adapter.state().session_id.clone() {
             self.saved.session_id = Some(id);
+        }
+        if self.is_live_acp() {
+            // Find can read the live projection directly. The agent owns replay.
+            cx.notify();
+            return;
         }
         self.saved.records = self
             .controller
@@ -1710,7 +1739,7 @@ impl ChatPane {
             ) {
                 self.history_loading = false;
                 if let Some(error) = self.resume_error.clone() {
-                    self.resume_failed(error, cx);
+                    self.acp_open_failed(error, cx);
                 }
                 return;
             }
@@ -1759,6 +1788,41 @@ impl ChatPane {
         self.awaiting_resume = self.controller.live && self.saved.session_id.is_some();
         cx.spawn(async move |pane, cx| {
             while let Some(event) = events.recv().await {
+                if let RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries }) = event {
+                    let Ok(delegations) = pane.update(cx, |pane, cx| pane.history_delegations(cx))
+                    else {
+                        break;
+                    };
+                    let replay = cx
+                        .background_executor()
+                        .spawn(async move { acp::build_acp_replay(entries, &delegations) })
+                        .await;
+                    if pane
+                        .update(cx, |pane, cx| {
+                            if pane.controller.source != source {
+                                return;
+                            }
+                            if !pane.history_loading && pane.saved.session_id.is_some() {
+                                let _ = pane.controller.adapter.begin_history(
+                                    pane.controller.target.clone(),
+                                    pane.controller.config.clone(),
+                                );
+                            }
+                            pane.history_loading = false;
+                            if let Some(update) =
+                                pane.controller.complete_acp_replay(&source, replay)
+                            {
+                                pane.saved.records.clear();
+                                pane.pending.push(update);
+                                pane.changed(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if pane
                     .update(cx, |pane, cx| {
                         pane.receive_runtime_event(&source, event, cx);
@@ -1918,6 +1982,7 @@ enum ShutdownCommand {
     ),
     Session(OwnedRuntime),
     StopRemote(Box<remote::PendingStop>),
+    StopAcp(FactsJob),
     Persist(
         gitterm_core::desktop_store::Receipt<()>,
         std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -1997,6 +2062,12 @@ impl RuntimeShutdown {
                             errors.push(error);
                         }
                     }
+                    ShutdownCommand::StopAcp(stop) => {
+                        if let Err(error) = stop() {
+                            eprintln!("Stop ACP chat: {error}");
+                            errors.push(error);
+                        }
+                    }
                     ShutdownCommand::Session(mut session) => {
                         if let Err(error) = executor.block_on(session.completed()) {
                             eprintln!("Reap preview Claude: {error}");
@@ -2053,7 +2124,8 @@ impl RuntimeShutdown {
                 | ShutdownCommand::SnapshotMaintenance(_)
                 | ShutdownCommand::Drain(_)
                 | ShutdownCommand::Persist(..)
-                | ShutdownCommand::StopRemote(_) => unreachable!(),
+                | ShutdownCommand::StopRemote(_)
+                | ShutdownCommand::StopAcp(_) => unreachable!(),
                 #[cfg(test)]
                 ShutdownCommand::Wait(_) => unreachable!(),
             })
@@ -2091,6 +2163,15 @@ impl Drop for RuntimeShutdown {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_live_acp() {
+            self.set_acp_visible(true);
+        }
+        if self.is_live_acp() && self.history_loading && self.controller.runtime.is_none() {
+            let pane = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = pane.update(cx, |pane, cx| pane.load_acp_history(cx));
+            });
+        }
         self.view.update(cx, |view, cx| {
             view.set_appearance(crate::theme::chat_appearance(cx), cx);
             view.set_width(crate::theme::chat_width(cx), cx);

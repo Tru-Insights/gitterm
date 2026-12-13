@@ -27,6 +27,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::chat::types::{HarnessCommand, HarnessEvent};
 use crate::harness::claude::ClaudeSessionConfig;
 
+#[cfg(feature = "acp-host")]
+mod acp_journal;
+
 /// Replay buffer bounds per chat. A long turn streams a few thousand
 /// events (text deltas dominate), so 8192 covers a turn or several; the
 /// byte cap bounds a chat whose events are large (a Write tool call
@@ -155,6 +158,48 @@ pub type ChatSpawner = Arc<
         + Sync,
 >;
 
+#[cfg(feature = "acp-host")]
+pub type AcpChatSpawner =
+    Box<dyn FnOnce(bool) -> (Box<dyn ChatProcess>, mpsc::UnboundedReceiver<RuntimeEvent>) + Send>;
+
+enum LazyLaunch {
+    Claude(Box<ClaudeSessionConfig>, ChatSpawner),
+    #[cfg(feature = "acp-host")]
+    Acp(AcpChatSpawner, bool),
+}
+
+impl LazyLaunch {
+    fn without_tools(&mut self) {
+        match self {
+            Self::Claude(config, _) => config.mcp_servers.clear(),
+            #[cfg(feature = "acp-host")]
+            Self::Acp(_, tools) => *tools = false,
+        }
+    }
+
+    fn spawn(
+        self,
+    ) -> Result<(Box<dyn ChatProcess>, mpsc::UnboundedReceiver<RuntimeEvent>), String> {
+        match self {
+            Self::Claude(mut config, spawn) => {
+                config.cwd = match std::fs::canonicalize(&config.cwd) {
+                    Ok(cwd) if cwd.is_dir() => cwd,
+                    result => {
+                        let detail = match result {
+                            Ok(_) => "not a directory".to_owned(),
+                            Err(error) => error.to_string(),
+                        };
+                        return Err(format!("resume chat in {}: {detail}", config.cwd.display()));
+                    }
+                };
+                Ok(spawn(*config))
+            }
+            #[cfg(feature = "acp-host")]
+            Self::Acp(spawn, tools) => Ok(spawn(tools)),
+        }
+    }
+}
+
 /// Wall-clock source for activity times and the idle reap; injectable so
 /// tests can move time.
 pub type ChatClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -174,13 +219,7 @@ struct LazyProcess {
     queued: Mutex<VecDeque<(HarnessCommand, Option<CommandCorrelation>)>>,
     output: mpsc::UnboundedSender<RuntimeEvent>,
     inner: Mutex<Option<Box<dyn ChatProcess>>>,
-    launch: Mutex<
-        Option<(
-            ClaudeSessionConfig,
-            ChatSpawner,
-            mpsc::UnboundedSender<RuntimeEvent>,
-        )>,
-    >,
+    launch: Mutex<Option<LazyLaunch>>,
 }
 impl ChatProcess for LazyProcess {
     fn start(&self) {
@@ -188,27 +227,18 @@ impl ChatProcess for LazyProcess {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut inner = self.inner.lock().expect("lazy process poisoned");
         if inner.is_none() && self.allowed.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some((mut config, spawn, output)) =
-                self.launch.lock().expect("lazy launch poisoned").take()
-            {
-                match std::fs::canonicalize(&config.cwd) {
-                    Ok(cwd) if cwd.is_dir() => config.cwd = cwd,
-                    result => {
-                        let detail = match result {
-                            Ok(_) => "not a directory".to_owned(),
-                            Err(error) => error.to_string(),
-                        };
-                        let _ = output.send(RuntimeEvent::Harness(HarnessEvent::Error(format!(
-                            "resume chat in {}: {detail}",
-                            config.cwd.display()
-                        ))));
+            if let Some(launch) = self.launch.lock().expect("lazy launch poisoned").take() {
+                let output = self.output.clone();
+                let (process, mut events) = match launch.spawn() {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = output.send(RuntimeEvent::Harness(HarnessEvent::Error(error)));
                         let _ = output.send(RuntimeEvent::Harness(HarnessEvent::ProcessExited {
                             code: None,
                         }));
                         return;
                     }
-                }
-                let (process, mut events) = spawn(config);
+                };
                 *inner = Some(process);
                 tokio::spawn(async move {
                     while let Some(event) = events.recv().await {
@@ -237,10 +267,8 @@ impl ChatProcess for LazyProcess {
                 return;
             } // A running chat is fenced by the MCP proxy.
             if without_tools {
-                if let Some((config, _, _)) =
-                    self.launch.lock().expect("lazy launch poisoned").as_mut()
-                {
-                    config.mcp_servers.clear();
+                if let Some(launch) = self.launch.lock().expect("lazy launch poisoned").as_mut() {
+                    launch.without_tools();
                 }
             }
             self.allowed
@@ -284,12 +312,29 @@ impl ChatProcess for LazyProcess {
     }
 }
 impl LazyProcess {
+    fn pending(
+        launch: LazyLaunch,
+        allowed: bool,
+    ) -> (Box<dyn ChatProcess>, mpsc::UnboundedReceiver<RuntimeEvent>) {
+        let (output, events) = mpsc::unbounded_channel();
+        let process = Self {
+            allowed: std::sync::atomic::AtomicBool::new(allowed),
+            requested: Default::default(),
+            draining: Default::default(),
+            queued: Mutex::default(),
+            output,
+            inner: Mutex::new(None),
+            launch: Mutex::new(Some(launch)),
+        };
+        (Box::new(process), events)
+    }
+
     fn send_queued(
         &self,
         command: HarnessCommand,
         correlation: Option<CommandCorrelation>,
     ) -> Result<(), String> {
-        if matches!(command, HarnessCommand::Shutdown) {
+        if matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
             let inner = self.inner.lock().expect("lazy process poisoned");
             if inner.is_none() {
                 self.launch.lock().expect("lazy launch poisoned").take();
@@ -496,6 +541,9 @@ pub struct Chat {
     live: broadcast::Sender<SeqEvent>,
     clock: ChatClock,
     watcher: Watcher,
+    acp: bool,
+    #[cfg(feature = "acp-host")]
+    journal: OnceLock<acp_journal::Journal>,
 }
 
 impl Chat {
@@ -537,6 +585,9 @@ impl Chat {
             live,
             clock: Arc::new(SystemTime::now),
             watcher: Arc::default(),
+            acp: false,
+            #[cfg(feature = "acp-host")]
+            journal: OnceLock::new(),
         })
     }
 
@@ -557,6 +608,9 @@ impl Chat {
 
     pub fn chat_id(&self) -> &str {
         &self.chat_id
+    }
+    pub fn is_acp(&self) -> bool {
+        self.acp
     }
 
     pub fn has_reported_ready(&self) -> bool {
@@ -637,7 +691,9 @@ impl Chat {
                     watcher.stopping(&self.chat_id)?;
                 }
             }
-            command = HarnessCommand::Shutdown;
+            if !self.acp || command != HarnessCommand::CloseTab {
+                command = HarnessCommand::Shutdown;
+            }
             self.lock().stopping = true;
         }
         if let HarnessCommand::Answer { request_id, .. } = &command {
@@ -813,6 +869,10 @@ impl Chat {
         };
         state.track(&self.chat_id, event, &seq_event);
         state.buffer.push(seq_event.clone());
+        #[cfg(feature = "acp-host")]
+        if let Some(journal) = self.journal.get() {
+            journal.record(seq_event.clone());
+        }
         state.last_activity = (self.clock)();
         // Sent under the lock, so an attach (which subscribes under it
         // too) sees each event either in its replay or live, never both
@@ -894,6 +954,21 @@ impl Chat {
                 }
             },
         };
+        #[cfg(feature = "acp-host")]
+        let (gap, covered, journal_replay) = {
+            let catch_up = after_seq
+                .filter(|after| gap && *after < head)
+                .and_then(|after| {
+                    self.journal
+                        .get()?
+                        .replay(after, head)
+                        .map(|replay| (after, replay))
+                });
+            match catch_up {
+                Some((after, replay)) => (false, after, Some(replay)),
+                None => (gap, covered, None),
+            }
+        };
         let redelivered = state.standing.through(covered);
         state.attached += 1;
         state.last_activity = (self.clock)();
@@ -914,6 +989,8 @@ impl Chat {
             live,
             position: head,
             history: None,
+            #[cfg(feature = "acp-host")]
+            journal_replay,
         })
     }
 }
@@ -933,6 +1010,8 @@ pub struct ChatAttachment {
     /// UI hosts freeze history at the same boundary as the replay position.
     /// Agent attachments keep their existing on-disk history lookup.
     pub history: Option<Vec<serde_json::Value>>,
+    #[cfg(feature = "acp-host")]
+    pub journal_replay: Option<mpsc::Receiver<Result<SeqEvent, String>>>,
 }
 
 impl Drop for ChatAttachment {
@@ -1048,7 +1127,7 @@ impl ClaudeChatRegistry {
         if let Some(resume) = config.resume.as_deref() {
             let running = chats.values().find(|chat| {
                 let state = chat.lock();
-                !state.exited && state.claude_session_id.as_deref() == Some(resume)
+                !chat.acp && !state.exited && state.claude_session_id.as_deref() == Some(resume)
             });
             if let Some(chat) = running.cloned() {
                 if let Some(attachment) = chat.attach(after_seq, true) {
@@ -1087,10 +1166,10 @@ impl ClaudeChatRegistry {
             let active_resume = config
                 .resume
                 .as_deref()
-                .filter(|_| same_session && !state.exited);
+                .filter(|_| !chat.acp && same_session && !state.exited);
             if let Some(identity) = chat.metadata.get() {
                 if identity.session_uid == metadata.session_uid {
-                    if identity != &metadata || !same_session {
+                    if chat.acp || identity != &metadata || !same_session {
                         return Err("session_uid already belongs to another chat".into());
                     }
                     identified = Some(chat);
@@ -1145,7 +1224,9 @@ impl ClaudeChatRegistry {
                 chat.metadata
                     .get()
                     .is_some_and(|identity| identity.session_uid == metadata.session_uid)
-                    || (config.resume.is_some() && chat.lock().claude_session_id == config.resume)
+                    || (!chat.acp
+                        && config.resume.is_some()
+                        && chat.lock().claude_session_id == config.resume)
             })
         {
             return Err("duplicate persisted chat identity".into());
@@ -1174,22 +1255,69 @@ impl ClaudeChatRegistry {
         // and a second start for it attaches even before Claude answers.
         let claude_session_id = config.resume.clone();
         let (process, events) = if let Some(allowed) = lazy {
-            let (tx, rx) = mpsc::unbounded_channel();
-            (
-                Box::new(LazyProcess {
-                    allowed: std::sync::atomic::AtomicBool::new(allowed),
-                    requested: std::sync::atomic::AtomicBool::new(false),
-                    draining: std::sync::atomic::AtomicBool::new(false),
-                    queued: Mutex::default(),
-                    output: tx.clone(),
-                    inner: Mutex::new(None),
-                    launch: Mutex::new(Some((config, self.spawner.clone(), tx))),
-                }) as Box<dyn ChatProcess>,
-                rx,
+            LazyProcess::pending(
+                LazyLaunch::Claude(Box::new(config), self.spawner.clone()),
+                allowed,
             )
         } else {
             (self.spawner)(config)
         };
+        self.insert_process(
+            chats,
+            chat_id,
+            cwd,
+            claude_session_id,
+            metadata,
+            process,
+            events,
+            None,
+        )
+    }
+
+    #[cfg(feature = "acp-host")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_acp(
+        self: &Arc<Self>,
+        chat_id: String,
+        cwd: PathBuf,
+        metadata: ChatMetadata,
+        spawn: AcpChatSpawner,
+        tools: bool,
+        allowed: bool,
+        watcher: Arc<dyn ChatEventWatcher>,
+    ) -> Result<Arc<Chat>, String> {
+        let journal = acp_journal::Journal::open()?;
+        let mut chats = self.lock();
+        if chats.contains_key(&chat_id) {
+            return Err("chat runtime already registered".into());
+        }
+        let (process, events) = LazyProcess::pending(LazyLaunch::Acp(spawn, tools), allowed);
+        let chat = self.insert_process(
+            &mut chats,
+            chat_id,
+            cwd,
+            None,
+            Some(metadata),
+            process,
+            events,
+            Some(Arc::new(Mutex::new(Some(watcher)))),
+        );
+        assert!(chat.journal.set(journal).is_ok());
+        Ok(chat)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_process(
+        self: &Arc<Self>,
+        chats: &mut HashMap<String, Arc<Chat>>,
+        chat_id: String,
+        cwd: PathBuf,
+        claude_session_id: Option<String>,
+        metadata: Option<ChatMetadata>,
+        process: Box<dyn ChatProcess>,
+        events: mpsc::UnboundedReceiver<RuntimeEvent>,
+        acp_watcher: Option<Watcher>,
+    ) -> Arc<Chat> {
         let now = (self.clock)();
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
         let chat = Arc::new(Chat {
@@ -1219,7 +1347,10 @@ impl ClaudeChatRegistry {
             }),
             live,
             clock: self.clock.clone(),
-            watcher: self.watcher.clone(),
+            acp: acp_watcher.is_some(),
+            watcher: acp_watcher.unwrap_or_else(|| self.watcher.clone()),
+            #[cfg(feature = "acp-host")]
+            journal: OnceLock::new(),
         });
         chats.insert(chat_id, chat.clone());
         tokio::spawn(pump(Arc::downgrade(self), chat.clone(), events));
@@ -1239,8 +1370,66 @@ impl ClaudeChatRegistry {
 
     /// The running chats, oldest first.
     pub fn list(&self) -> Vec<ChatInfo> {
+        self.list_chats(false)
+    }
+
+    pub fn list_with_acp(&self) -> Vec<ChatInfo> {
+        self.list_chats(true)
+    }
+
+    #[cfg(feature = "acp-host")]
+    pub async fn shutdown_acp(&self) -> Result<(), String> {
+        let chats: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|chat| chat.acp)
+            .cloned()
+            .collect();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut first_error = None;
+        for chat in chats {
+            let mut live = {
+                let state = chat.lock();
+                if state.exited {
+                    continue;
+                }
+                chat.live.subscribe()
+            };
+            if let Err(error) = chat.send(HarnessCommand::Shutdown) {
+                if !chat.lock().exited {
+                    first_error.get_or_insert(error);
+                }
+                continue;
+            }
+            pending.spawn(async move {
+                loop {
+                    match live.recv().await {
+                        Ok(event) if event.exited => break,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if chat.lock().exited {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while pending.join_next().await.is_some() {}
+        })
+        .await
+        .map_err(|_| "timed out reaping ACP providers during agent shutdown".to_string())?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn list_chats(&self, include_acp: bool) -> Vec<ChatInfo> {
         let chats: Vec<Arc<Chat>> = self.lock().values().cloned().collect();
-        let mut infos: Vec<ChatInfo> = chats.iter().filter_map(|chat| chat.info()).collect();
+        let mut infos: Vec<ChatInfo> = chats
+            .iter()
+            .filter(|chat| include_acp || !chat.acp)
+            .filter_map(|chat| chat.info())
+            .collect();
         infos.sort_by(|a, b| {
             a.created_unix_secs
                 .cmp(&b.created_unix_secs)
@@ -1257,12 +1446,13 @@ impl ClaudeChatRegistry {
         let chats: Vec<Arc<Chat>> = self.lock().values().cloned().collect();
         let mut stopped = Vec::new();
         for chat in chats {
-            if chat.metadata.get().is_some_and(|metadata| metadata.persist) {
+            if !chat.acp && chat.metadata.get().is_some_and(|metadata| metadata.persist) {
                 continue;
             }
             let idle_for = {
                 let mut state = chat.lock();
-                let idle = !chat.metadata.get().is_some_and(|metadata| metadata.persist)
+                let idle = (chat.acp
+                    || !chat.metadata.get().is_some_and(|metadata| metadata.persist))
                     && !state.exited
                     && !state.stopping
                     && state.attached == 0

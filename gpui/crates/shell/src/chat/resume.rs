@@ -19,6 +19,7 @@ mod store_tests;
 pub(super) struct LiveTab {
     pub services: ServiceContext,
     pub workspace_name: String,
+    pub workspace_uid: Option<String>,
     pub workspace_dir: String,
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
@@ -34,6 +35,7 @@ impl LiveTab {
         Self {
             services,
             workspace_name: workspace.name.clone(),
+            workspace_uid: workspace.workspace_uid.clone(),
             workspace_dir: workspace.dir.clone(),
             tab,
             location: workspace.location.clone(),
@@ -242,6 +244,7 @@ impl ChatPane {
             && live.workspace_dir == previous.dir
         {
             live.workspace_name = next.name.clone();
+            live.workspace_uid = next.workspace_uid.clone();
             live.workspace_dir = next.dir.clone();
             live.location = next.location.clone();
             live.legacy_session = next
@@ -439,15 +442,16 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            !crate::local_agent::is_agent_tab(&tab)
-                || remote.as_ref().is_some_and(|binding| binding.agent_local),
-            "Saved agent chat requires this Mac's agent; local launch is forbidden"
-        );
         let config = tab
             .agent_config
             .clone()
             .context("Saved chat has no recorded backend configuration")?;
+        let acp = matches!(config.backend(), AgentBackend::Acp(_));
+        anyhow::ensure!(
+            acp || !crate::local_agent::is_agent_tab(&tab)
+                || remote.as_ref().is_some_and(|binding| binding.agent_local),
+            "Saved agent chat requires this Mac's agent; local launch is forbidden"
+        );
         anyhow::ensure!(
             config.backend() == AgentBackend::Claude
                 || (policy::is_live(cx) && matches!(config.backend(), AgentBackend::Acp(_))),
@@ -473,16 +477,22 @@ impl ChatPane {
             .unwrap_or_else(|| PathBuf::from(&tab.dir));
         let mut pane = Self::new(shutdown, preview, cwd, window, cx);
         pane.defaults_loading = false;
-        pane.bind_remote(remote, cx);
+        if !acp {
+            pane.bind_remote(remote, cx);
+        }
         let starting_agent = pane.is_agent_local()
             && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
             && id.is_some();
         pane.controller.target.session_uid = if starting_agent {
             uuid::Uuid::new_v4().to_string()
         } else {
-            tab.session_uid
-                .clone()
-                .unwrap_or_else(|| pane.saved.uid.clone())
+            tab.session_uid.clone().unwrap_or_else(|| {
+                if acp {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    pane.saved.uid.clone()
+                }
+            })
         };
         pane.controller.target.task_id = tab.task_id.clone();
         pane.controller.target.task_session_id = tab.task_session_id.clone();
@@ -756,6 +766,7 @@ impl ChatPane {
         self.saved.records.clear();
         self.resume_error = None;
         if let Some(tab) = &mut self.live_tab {
+            tab.tab.extra.remove(super::acp::OWNER_WORKSPACE_UID);
             tab.tab.chat_session_id = None;
             tab.tab.session_uid = Some(self.saved.uid.clone());
             tab.tab.dir = self.saved.cwd.to_string_lossy().into_owned();
