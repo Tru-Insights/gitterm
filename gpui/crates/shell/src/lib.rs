@@ -4576,12 +4576,27 @@ impl Shell {
             });
             return;
         }
-        let runtime_target = sessions::fresh_target();
-        let launch = if let Some(host) = cx
+        #[cfg(test)]
+        let use_agent = self.live_chat_enabled(cx);
+        #[cfg(not(test))]
+        if !self.live_chat_enabled(cx) {
+            self.preview_unavailable("Run terminal", cx);
+            return;
+        }
+        let mut runtime_target = sessions::fresh_target();
+        runtime_target.session_uid = format!("pty-{}", uuid::Uuid::new_v4());
+        let host = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|h| h.0.clone())
-            .filter(|h| h.read(cx).is_live())
-        {
+            .filter(|h| h.read(cx).is_live());
+        if host.is_none() && self.live_chat_enabled(cx) {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some("Run terminal launch settings unavailable".into());
+                cx.notify();
+            });
+            return;
+        }
+        let launch = if let Some(host) = host {
             let name = self.active(cx).workspace.name.clone();
             match host.read(cx).live_terminal_launch(
                 &name,
@@ -4614,32 +4629,63 @@ impl Shell {
             browser::terminal_environment(&mut launch, &target.session_uid, cx);
         }
         #[cfg(test)]
-        let launch = {
-            let mut launch = launch;
-            launch.program = "/bin/zsh".into();
-            launch.args = vec!["-d".into(), "-l".into()];
-            launch.env.insert(
+        let fixture = (!use_agent).then(|| {
+            let mut fixture = launch.clone();
+            fixture.program = "/bin/zsh".into();
+            fixture.args = vec!["-d".into(), "-l".into()];
+            fixture.env.insert(
                 "HOME".into(),
                 Some(self.config_dir.to_string_lossy().into_owned()),
             );
-            launch.env.insert(
+            fixture.env.insert(
                 "ZDOTDIR".into(),
                 Some(self.config_dir.to_string_lossy().into_owned()),
             );
-            launch
+            fixture
+        });
+        let workspace = &self.active(cx).workspace;
+        let workspace_uid = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace.id)
+            .and_then(|saved| saved.workspace_uid.clone())
+            .unwrap_or_else(|| workspace.name.clone());
+        let uid = target
+            .as_ref()
+            .expect("run terminal identity")
+            .session_uid
+            .clone();
+        let source = match terminal_setup::managed_start(launch, workspace_uid, uid, "run".into()) {
+            Ok(source) => terminal_setup::local_pty(source, cx),
+            Err(error) => {
+                pane.update(cx, |pane, cx| {
+                    pane.content = pane::PaneContent::Error(format!("Start run terminal: {error}"));
+                    pane.mark_exited(cx);
+                    cx.notify();
+                });
+                return;
+            }
         };
         let weak = pane.downgrade();
         let view = cx.new(|cx| {
-            terminal_setup::launch(launch, terminal_setup::Placement::Main, cx).with_exit_callback(
-                move |_, cx| {
-                    _ = weak.update(cx, |pane, cx| {
-                        if pane.session == target {
-                            pane.mark_exited(cx);
-                            cx.notify();
-                        }
-                    });
-                },
-            )
+            #[cfg(test)]
+            let terminal = match fixture {
+                Some(fixture) => {
+                    terminal_setup::launch(fixture, terminal_setup::Placement::Main, cx)
+                }
+                None => terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx),
+            };
+            #[cfg(not(test))]
+            let terminal =
+                terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx);
+            terminal.with_exit_callback(move |_, cx| {
+                _ = weak.update(cx, |pane, cx| {
+                    if pane.session == target {
+                        pane.mark_exited(cx);
+                        cx.notify();
+                    }
+                });
+            })
         });
         self._subscriptions
             .push(cx.observe_in(&view, window, |_, view, window, cx| {

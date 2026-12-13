@@ -99,6 +99,31 @@ fn fresh_codex_terminal_does_not_fall_back_to_a_desktop_child(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn live_run_terminal_does_not_fall_back_to_the_desktop(cx: &mut TestAppContext) {
+    if child("live_run_terminal_does_not_fall_back_to_the_desktop") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminal = shell.update_in(vcx, |shell, window, cx| {
+        shell.run_repo(gitterm_core::workspace_config::RepoKey::Local(git.repo.clone()), window, cx);
+        let id = shell.run_tabs.keys().next().unwrap();
+        let crate::pane::PaneContent::Terminal(view) = &shell.active(cx).panes[id].read(cx).content else {
+            panic!("expected a run terminal pane");
+        };
+        view.clone()
+    });
+    assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;
