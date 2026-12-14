@@ -358,7 +358,7 @@ impl TaskHost {
         let mut tabs: std::collections::HashSet<usize> = self.delegations.held_tabs().collect();
         if let Some(store) = self.store().as_ref() {
             for delegation in store.delegations() {
-                if !(delegation.status.is_sendable()
+                if !(delegation.is_sendable()
                     && !delegation.is_delivered()
                     && store
                         .agent_delivery_for(&delegation.delegation_id)

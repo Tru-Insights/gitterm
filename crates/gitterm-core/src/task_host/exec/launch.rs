@@ -6,8 +6,8 @@ use crate::{
     settings::DesktopSettings,
     task_commands::{SessionLaunch, TaskMutationFacts, TaskPreset},
     task_host::{
-        LaunchAdmission, LaunchPolicy, LaunchRequest, LaunchedSession, LinkedSession, Promotion,
-        TaskSessionLiveState, TaskSessionOutcome,
+        launch::WORKER_LAUNCH_COMMAND, LaunchAdmission, LaunchPolicy, LaunchRequest,
+        LaunchedSession, LinkedSession, Promotion, TaskSessionLiveState, TaskSessionOutcome,
     },
     tasks::{
         ExecutorTarget, HarnessConversationBackend, HarnessConversationRef, HarnessKind,
@@ -46,8 +46,10 @@ pub enum Started {
 
 enum WorkerObjective<'a> {
     New(Option<&'a str>),
-    Resume,
+    Resume { interrupted: bool },
 }
+
+const RESUME_PROMPT: &str = "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.";
 
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// Must run before any worker is spawned. Repeated initialization preserves
@@ -165,6 +167,29 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let missing = || format!("Task {} is not available", launch.task_id);
         let store = self.host.store().as_ref().ok_or_else(missing)?;
         let task = store.get(&launch.task_id).cloned().ok_or_else(missing)?;
+        if let Some(fence) = task.worker_recovery_fences.first() {
+            return Err(format!(
+                "Worker recovery required before launch: {}",
+                fence.reason.summary()
+            ));
+        }
+        if launch.origin == crate::task_host::TaskLaunchOrigin::User {
+            if let Some(path) = &task.worktree.path {
+                if let Some(fence) = store
+                    .tasks()
+                    .iter()
+                    .filter(|owner| owner.worktree.path.as_ref() == Some(path))
+                    .find_map(|owner| owner.worker_recovery_fences.first())
+                {
+                    return Err(format!(
+                        "Worker recovery required before using {}: {}",
+                        path.display(),
+                        fence.reason.summary()
+                    ));
+                }
+            }
+        }
+        self.check_worker_drain(&task)?;
         if let Some(delegation) = store.worker_requiring_recovery(&launch.task_id) {
             return Err(format!(
                 "Worker recovery required for delegation {} before launching a worker",
@@ -237,6 +262,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .worker_awaiting_launch(&launch.task_id, &label, |session| {
                     self.workers.launched.contains_key(session)
                 })
+                .filter(|worker| {
+                    !self.terminals.uses_worker_guard()
+                        || self
+                            .host
+                            .store()
+                            .as_ref()
+                            .and_then(|store| store.delegation(&worker.delegation_id))
+                            .is_some_and(|delegation| delegation.result.is_none())
+                })
         });
         let options = worker
             .as_ref()
@@ -307,6 +341,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             LaunchAdmission::Open(ticket) => ticket,
         };
         let session_id = ticket.session_id().to_string();
+        let guarded = self.terminals.uses_worker_guard();
+        let worker_launch_command = if guarded { command.clone() } else { None };
         let prepared = self.prepare_worker_command(
             command,
             backend,
@@ -366,7 +402,10 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         };
         // Capture the spawn identity before any async continuation. Never read
         // a stored launch_identity (or a later replacement identity) for signals.
-        let identity = self.terminals.child_identity(&id);
+        let mut identity = self.terminals.child_identity(&id);
+        if guarded && matches!(identity, Ok(None)) {
+            identity = Err("worker guard exited before launch was committed".into());
+        }
         let checked = (|| {
             if let Some(before) = &caller {
                 if self.callers.caller(&before.tab.session_uid)? != *before {
@@ -385,6 +424,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             backend: backend.unwrap_or(HarnessConversationBackend::Claude),
             session_id: id,
         });
+        let guarding_delegation = ticket.worker().map(str::to_owned);
         let published = match checked {
             Ok(()) if identity.is_ok() => self.host.publish_launch(
                 ticket,
@@ -394,6 +434,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     conversation,
                     objective_delivery,
                     timestamp,
+                    guarded_identity: if guarded {
+                        identity.as_ref().ok().and_then(Clone::clone)
+                    } else {
+                        None
+                    },
+                    worker_launch_command,
                 },
                 (),
             ),
@@ -403,17 +449,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             }
         };
         if let Err(error) = published {
-            let cleanup = match identity {
-                Ok(Some(identity)) => {
-                    self.terminals
-                        .terminate(&id, &identity, Duration::from_secs(2))
-                        .await
-                }
-                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
-                    Ok(())
-                }
-                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
-            };
+            let cleanup = self.discard_unpublished_worker(&id, identity).await;
             return Err(match cleanup {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; {cleanup}"),
@@ -431,7 +467,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             Launched {
                 task_id: task.task_id.clone(),
                 cwd: worktree,
-                id,
+                id: id.clone(),
                 target,
                 provider,
                 backend,
@@ -441,15 +477,23 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 shutdown_refused: false,
                 exited: false,
                 identity: identity?,
-                identity_persisted: !launched_agent,
+                identity_persisted: guarded || !launched_agent,
+                guarded,
+                guarding_delegation,
+                reported_final: false,
                 watchdog_reported: false,
                 prompt: Default::default(),
             },
         );
         self.host.issue_caller(&session_id);
+        if let Err(error) = self.terminals.admit_provider(&id) {
+            // Publication already committed. The ordinary exit path keeps
+            // the guard's reservation if drain evidence is unavailable.
+            eprintln!("[tasks] admit worker provider for {session_id}: {error}");
+        }
         // Publication is the acceptance boundary: later observation/save
         // failures must not invite a retry of a worker already running.
-        if launched_agent {
+        if launched_agent && !guarded {
             if let Err(error) = self.apply_worker_session_signal(&task.task_id, None) {
                 eprintln!(
                     "[tasks] {}: lifecycle not updated after launch: {error}",
@@ -501,6 +545,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .get(task_id)
             .cloned()
             .ok_or("Task is no longer in the task store")?;
+        if let Some(fence) = task.worker_recovery_fences.first() {
+            return Err(format!(
+                "Worker recovery required before resume: {}",
+                fence.reason.summary()
+            ));
+        }
+        self.check_worker_drain(&task)?;
         if let Some(delegation) = store.worker_requiring_recovery(task_id) {
             return Err(format!(
                 "Worker recovery required for delegation {} before resuming a worker",
@@ -565,6 +616,32 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Err("Task resume did not resolve a session".into());
         };
         let mut session = *session;
+        let guarded = self.terminals.uses_worker_guard();
+        let linked = if guarded {
+            store.delegations().iter().rev().find(|delegation| {
+                matches!(&delegation.child, crate::tasks::DelegationChild::TaskSession {
+                        task_id: child, task_session_id: Some(id), ..
+                    } if child == task_id && id == &session.task_session_id)
+            })
+        } else {
+            None
+        };
+        let previous = linked
+            .filter(|delegation| delegation.status == crate::tasks::DelegationStatus::Interrupted)
+            .map(|delegation| delegation.delegation_id.clone());
+        let interrupted = guarded
+            && (previous.is_some()
+                || session
+                    .worker
+                    .as_ref()
+                    .map_or(task.lifecycle == TaskLifecycle::Interrupted, |worker| {
+                        worker.exit == Some(crate::tasks::WorkerExitDisposition::Interrupted)
+                    }));
+        if guarded && (session.worker.is_some() || previous.is_some()) {
+            session.task_session_id = uuid::Uuid::new_v4().to_string();
+            session.created_at = timestamp.clone();
+            session.worker = None;
+        }
         let Some(conversation) = &session.conversation else {
             self.host
                 .store_mut()
@@ -581,9 +658,29 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .ok_or("This task has no prepared worktree")?
             .clone();
         let session_id = session.task_session_id.clone();
-        let command = crate::task_host::conversation_resume_command(conversation);
+        let launch_command = if interrupted {
+            original_worker_command(&session, linked, context.settings)?
+        } else {
+            None
+        };
+        let (command, add_dirs) = match launch_command.as_deref() {
+            Some(preset) => {
+                let dirs = if preset.contains("--add-dir") || preset.contains("writable_roots") {
+                    crate::workers::launch_add_dirs(preset)?
+                } else {
+                    Vec::new()
+                };
+                (worker_resume_command(preset, conversation)?, dirs)
+            }
+            None => (
+                crate::task_host::conversation_resume_command(conversation),
+                Vec::new(),
+            ),
+        };
+        let saved_command = guarded.then(|| launch_command.unwrap_or_else(|| command.clone()));
         let backend = Some(conversation.backend);
         let provider = crate::task_host::launch_provider(&command);
+        let targets: Vec<_> = std::iter::once(worktree.clone()).chain(add_dirs).collect();
         let authorized = self
             .host
             .services()
@@ -592,14 +689,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     label: "Resume task worker",
                     access: Access::Process,
                 },
-                std::slice::from_ref(&worktree),
+                &targets,
             )
             .map_err(|error| error.notice().to_owned())?;
         let (terminal, _) = self.prepare_worker_command(
             Some(command),
             backend,
             &session_id,
-            WorkerObjective::Resume,
+            WorkerObjective::Resume { interrupted },
             &task,
             context,
         )?;
@@ -621,30 +718,46 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let identity = self.terminals.child_identity(&id);
         let saved = identity.clone().and_then(|identity| {
             session.launch_identity = identity;
-            self.host
-                .store_mut()
-                .as_mut()
-                .unwrap()
-                .upsert_session(task_id, session, &timestamp)
-                .map_err(|error| error.to_string())
+            let store = self.host.store_mut().as_mut().expect("resume task store");
+            if guarded {
+                if session.launch_identity.is_none() {
+                    return Err("worker guard exited before resume was committed".into());
+                }
+                session.worker = Some(Box::new(crate::tasks::WorkerSessionFacts {
+                    guarded: true,
+                    tracks_groups: true,
+                    ..Default::default()
+                }));
+                if let Some(command) = saved_command {
+                    session.extra.insert(
+                        WORKER_LAUNCH_COMMAND.into(),
+                        serde_json::Value::String(command),
+                    );
+                }
+                store.publish_guarded_worker(
+                    task_id,
+                    session,
+                    None,
+                    previous.as_deref(),
+                    &timestamp,
+                )
+            } else {
+                store
+                    .upsert_session(task_id, session, &timestamp)
+                    .map(|_| None)
+            }
+            .map_err(|error| error.to_string())
         });
-        if let Err(error) = saved {
-            let cleanup = match identity {
-                Ok(Some(identity)) => {
-                    self.terminals
-                        .terminate(&id, &identity, Duration::from_secs(2))
-                        .await
-                }
-                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
-                    Ok(())
-                }
-                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
-            };
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; {cleanup}"),
-            });
-        }
+        let guarding_delegation = match saved {
+            Ok(id) => id,
+            Err(error) => {
+                let cleanup = self.discard_unpublished_worker(&id, identity).await;
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => format!("{error}; {cleanup}"),
+                });
+            }
+        };
         self.workers.next_target += 1;
         let target = session::Target {
             tab_id: self.workers.next_target,
@@ -668,12 +781,19 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 exited: false,
                 identity: identity?,
                 identity_persisted: true,
+                guarded,
+                guarding_delegation,
+                reported_final: false,
                 watchdog_reported: false,
                 prompt: Default::default(),
             },
         );
         self.host.issue_caller(&session_id);
-        if let Err(error) = self.apply_worker_session_signal(task_id, None) {
+        if guarded {
+            if let Err(error) = self.terminals.admit_provider(&id) {
+                eprintln!("[tasks] admit worker after resume of {session_id}: {error}");
+            }
+        } else if let Err(error) = self.apply_worker_session_signal(task_id, None) {
             eprintln!("[tasks] {task_id}: lifecycle not updated after resume: {error}");
         }
         if let Err(error) = self.drain_worker_exits() {
@@ -781,6 +901,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     }
                 }
             }
+            (Some(command), WorkerObjective::Resume { interrupted: true }) => (
+                Some(format!(
+                    "{command} {}",
+                    crate::workers::shell_word(RESUME_PROMPT)
+                )),
+                ObjectiveDeliveryState::NotDelivered,
+            ),
             (other, _) => (other, ObjectiveDeliveryState::NotDelivered),
         };
         let roots: Vec<_> = file
@@ -965,27 +1092,154 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             let live = worker.live.take();
             let task = worker.task_id.clone();
             self.host.revoke_caller(&event.session_id);
-            if live.is_some() {
-                if let Err(error) =
-                    self.apply_worker_session_signal(&task, Some((TaskLifecycle::Stopped, None)))
-                {
-                    self.workers
-                        .launched
-                        .get_mut(&event.session_id)
-                        .unwrap()
-                        .live = live;
+            let finished = if self.terminals.uses_worker_guard() {
+                self.finish_worker_guard_exit(&task, &event.session_id)
+            } else if live.is_some() {
+                self.apply_worker_session_signal(&task, Some((TaskLifecycle::Stopped, None)))
+                    .map(|_| false)
+            } else {
+                Ok(false)
+            };
+            let worker = self.workers.launched.get_mut(&event.session_id).unwrap();
+            match finished {
+                Err(error) => {
+                    worker.live = live;
                     self.workers.pending_exits.push_front(event);
                     return Err(error);
                 }
+                Ok(true)
+                    if worker.shutdown_refused
+                        && !self.workers.guard_stops.contains_key(&event.session_id) =>
+                {
+                    self.workers.launched.remove(&event.session_id);
+                }
+                Ok(_) => worker.exited = true,
             }
-            self.workers
-                .launched
-                .get_mut(&event.session_id)
-                .unwrap()
-                .exited = true;
             count += 1;
         }
         Ok(count)
+    }
+
+    fn guard_exit_recorded(&self, task: &str, session: &str) -> bool {
+        self.host
+            .store()
+            .as_ref()
+            .and_then(|store| store.get(task))
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|worker| worker.task_session_id == session)
+            })
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| worker.exit.is_some())
+    }
+
+    pub fn forget_refused_guard_with_recorded_exit(&mut self, task: &str, session: &str) {
+        if !self.workers.guard_stops.contains_key(session)
+            && self.workers.launched.get(session).is_some_and(|worker| {
+                worker.task_id == task && worker.exited && worker.shutdown_refused
+            })
+            && self.guard_exit_recorded(task, session)
+        {
+            self.workers.launched.remove(session);
+        }
+    }
+
+    fn finish_worker_guard_exit(&mut self, task: &str, session: &str) -> Result<bool, String> {
+        if self.guard_exit_recorded(task, session) {
+            return Ok(true);
+        }
+        let receipt = match self.terminals.guarded_exit_receipt(session) {
+            Ok(Some(receipt)) if receipt.disposition.proves_drain() => receipt,
+            Ok(Some(_)) => {
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
+                return Ok(false);
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[tasks] {task}: worker guard exited without a drain receipt for {session}"
+                );
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
+                return Ok(false);
+            }
+            Err(error) => {
+                eprintln!("[tasks] {task}: unverified worker exit for {session}: {error}");
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
+                return Ok(false);
+            }
+        };
+        if self
+            .workers
+            .launched
+            .get(session)
+            .and_then(|worker| worker.identity.as_ref())
+            .is_none_or(|identity| identity != &receipt.leader)
+        {
+            eprintln!("[tasks] {task}: worker receipt identity changed for {session}");
+            self.workers
+                .guard_rechecks
+                .push((task.into(), session.into()));
+            return Ok(false);
+        }
+        self.host
+            .store_mut()
+            .as_mut()
+            .ok_or("task store unavailable for worker exit")?
+            .record_guarded_exit(task, &receipt, &chrono::Utc::now().to_rfc3339())
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = self.terminals.consume_guarded_exit(session) {
+            eprintln!("[tasks] {task}: committed worker exit; {error}");
+        }
+        Ok(true)
+    }
+
+    fn check_worker_drain(&self, task: &crate::tasks::TaskRecord) -> Result<(), String> {
+        if !self.terminals.uses_worker_guard() {
+            return Ok(());
+        }
+        let draining = task.sessions.iter().any(|session| {
+            session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+                && !task.worker_folder_releases.iter().any(|release| {
+                    release.fence.session_id.as_deref() == Some(session.task_session_id.as_str())
+                })
+                && self
+                    .workers
+                    .launched
+                    .get(&session.task_session_id)
+                    .is_none_or(|worker| {
+                        worker.exited
+                            || worker.reported_final
+                            || worker.closing
+                            || worker.shutdown_refused
+                    })
+        });
+        if draining {
+            return Err(format!(
+                "Worker recovery required before reusing the checkout for {}",
+                task.title
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn take_worker_guard_rechecks(&mut self) -> Vec<crate::tasks::WorkerRecoveryTarget> {
+        let rechecks = std::mem::take(&mut self.workers.guard_rechecks);
+        let Some(store) = self.host.store().as_ref() else {
+            return Vec::new();
+        };
+        rechecks
+            .into_iter()
+            .filter_map(|(task, session)| store.worker_recovery_target_for_session(&task, &session))
+            .collect()
     }
 
     pub fn apply_worker_session_signal(
@@ -1037,27 +1291,44 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let mut closing = Vec::new();
         let mut errors = Vec::new();
         for (session, worker) in &mut self.workers.launched {
-            if crate::task_host::final_worker_closes(store, &worker.worker(), ready) {
+            let close = if worker.guarded && worker.reported_final {
+                !worker.closing
+                    && !worker.exited
+                    && !worker.shutdown_refused
+                    && worker
+                        .guarding_delegation
+                        .as_ref()
+                        .is_none_or(|id| ready.contains(id))
+            } else {
+                crate::task_host::final_worker_closes(store, &worker.worker(), ready)
+            };
+            if close {
                 worker.closing = true;
                 worker.live = None;
                 closing.push(session.clone());
             }
         }
-        for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
-            if !self
-                .workers
-                .launched
-                .values()
-                .any(|worker| worker.task_id == task && !worker.closing && worker.live.is_some())
-            {
-                if let Err(error) = self
-                    .host
-                    .store_mut()
-                    .as_mut()
-                    .unwrap()
-                    .record_lifecycle_signal(&task, state, None, &chrono::Utc::now().to_rfc3339())
-                {
-                    errors.push(format!("finalize worker task {task}: {error}"));
+        // Guarded task outcomes use the attempt owner's durable exit once
+        // all guarded sessions have drained.
+        if !self.terminals.uses_worker_guard() {
+            for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
+                if !self.workers.launched.values().any(|worker| {
+                    worker.task_id == task && !worker.closing && worker.live.is_some()
+                }) {
+                    if let Err(error) = self
+                        .host
+                        .store_mut()
+                        .as_mut()
+                        .unwrap()
+                        .record_lifecycle_signal(
+                            &task,
+                            state,
+                            None,
+                            &chrono::Utc::now().to_rfc3339(),
+                        )
+                    {
+                        errors.push(format!("finalize worker task {task}: {error}"));
+                    }
                 }
             }
         }
@@ -1073,7 +1344,133 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
 
+    async fn discard_unpublished_worker(
+        &self,
+        id: &str,
+        identity: Result<Option<LaunchIdentity>, String>,
+    ) -> Result<(), String> {
+        match identity {
+            Ok(Some(identity)) if self.terminals.uses_worker_guard() => {
+                let stop = self.terminals.guarded_stop(id, &identity)?;
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(error) = stop.await {
+                        eprintln!("[tasks] discard unpublished guarded worker {id}: {error}");
+                    }
+                });
+                Ok(())
+            }
+            Ok(Some(identity)) => {
+                self.terminals
+                    .terminate(id, &identity, Duration::from_secs(2))
+                    .await
+            }
+            Ok(None) if matches!(self.terminals.state(id), Ok(WorkerState::Exited { .. })) => {
+                Ok(())
+            }
+            _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
+        }
+    }
+
+    pub fn request_guarded_stop(&mut self, session: &str) -> Result<super::GuardStopReply, String> {
+        if let Some(stop) = self.workers.guard_stops.get(session) {
+            return Ok(stop.reply.subscribe());
+        }
+        let worker = self
+            .workers
+            .launched
+            .get_mut(session)
+            .ok_or_else(|| format!("no owned worker session {session}"))?;
+        let wait = worker
+            .identity
+            .as_ref()
+            .ok_or_else(|| "refuse worker shutdown: no launch identity".to_string())
+            .and_then(|identity| self.terminals.guarded_stop(&worker.id, identity));
+        let wait = match wait {
+            Ok(wait) => wait,
+            Err(error) => {
+                worker.closing = false;
+                worker.shutdown_refused = true;
+                return Err(format!("keep worker {session} open: {error}"));
+            }
+        };
+        worker.closing = true;
+        let (reply, receiver) = tokio::sync::watch::channel(None);
+        self.workers.guard_stops.insert(
+            session.to_owned(),
+            super::workers_state::GuardStop {
+                job: tokio::spawn(wait),
+                reply,
+            },
+        );
+        Ok(receiver)
+    }
+
+    pub async fn finish_guarded_stops(&mut self) -> Result<(), String> {
+        let finished = self
+            .workers
+            .guard_stops
+            .iter()
+            .filter(|(_, stop)| stop.job.is_finished())
+            .map(|(session, _)| session.clone())
+            .collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        for session in finished {
+            let stop = self
+                .workers
+                .guard_stops
+                .remove(&session)
+                .expect("finished stop");
+            let worker = &self.workers.launched[&session];
+            let task = worker.task_id.clone();
+            let exited = worker.exited;
+            let result = stop
+                .job
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .or_else(|error| {
+                    if exited && self.guard_exit_recorded(&task, &session) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+                .and_then(|()| {
+                    if !self.finish_worker_guard_exit(&task, &session)? {
+                        return Err("worker exited without proof its session drained".into());
+                    }
+                    self.workers.launched.remove(&session);
+                    self.host.revoke_caller(&session);
+                    Ok(())
+                })
+                .map_err(|error| {
+                    let worker = self
+                        .workers
+                        .launched
+                        .get_mut(&session)
+                        .expect("owned worker");
+                    worker.closing = false;
+                    worker.shutdown_refused = true;
+                    format!("keep worker {session} open: {error}")
+                });
+            if let Err(error) = &result {
+                errors.push(error.clone());
+            }
+            stop.reply.send_replace(Some(result));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     pub async fn stop_worker(&mut self, session: &str) -> Result<(), String> {
+        if self.terminals.uses_worker_guard() {
+            self.request_guarded_stop(session)?;
+            return Ok(());
+        }
         let worker = self
             .workers
             .launched
@@ -1169,6 +1566,103 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         self.workers.plan_limits = staged;
         Ok(self.workers.plan_limits.file())
     }
+}
+
+fn original_worker_command(
+    session: &crate::tasks::TaskSessionRecord,
+    delegation: Option<&crate::tasks::Delegation>,
+    settings: &DesktopSettings,
+) -> Result<Option<String>, String> {
+    if let Some(value) = session.extra.get(WORKER_LAUNCH_COMMAND) {
+        return value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_owned()))
+            .ok_or_else(|| "The saved worker launch command is invalid".into());
+    }
+    // Older sessions recorded a preset name and separate delegation options.
+    let Some(HarnessSelection {
+        kind: HarnessKind::TerminalPreset { preset_name },
+        model,
+    }) = &session.harness
+    else {
+        return Ok(None);
+    };
+    let preset = settings
+        .agent_presets
+        .iter()
+        .find(|preset| &preset.name == preset_name)
+        .ok_or_else(|| format!("The recorded worker preset {preset_name:?} is unavailable"))?;
+    let mut command = preset.command.clone();
+    if let Some(model) = model {
+        command = crate::workers::with_model_flag(&command, model)?;
+    }
+    if let Some(delegation) = delegation {
+        command = crate::workers::with_launch_options(
+            &command,
+            delegation.options.effort,
+            &delegation.options.add_dirs,
+        )?;
+    }
+    Ok(Some(command))
+}
+
+fn worker_resume_command(
+    preset: &str,
+    conversation: &HarnessConversationRef,
+) -> Result<String, String> {
+    use HarnessConversationBackend::{Claude, Codex, Pi};
+    let id = &conversation.session_id;
+    let quoted_id = crate::workers::shell_word(id);
+    // New Claude workers normally end in the exact suffix GitTerm assigned.
+    // Retain the original command's spelling and any shell quoting in its preset.
+    if conversation.backend == Claude {
+        if let Some(command) = preset.strip_suffix(&format!(" --session-id {quoted_id}")) {
+            return Ok(format!("{command} --resume {quoted_id}"));
+        }
+    }
+    let argv = crate::workers::plain_shell_words(preset)
+        .map_err(|error| format!("Cannot resume with the recorded worker preset: {error}"))?;
+    let mut argv = argv.into_iter();
+    let mut words = vec![argv.next().ok_or("The worker preset is empty")?];
+    if conversation.backend == Codex {
+        words.push("resume".into());
+        if argv.as_slice().first().is_some_and(|word| word == "resume") {
+            argv.next();
+        }
+    }
+    while let Some(word) = argv.next() {
+        let option = word.split_once('=').map_or(word.as_str(), |(flag, _)| flag);
+        match (conversation.backend, option) {
+            (Claude, "--resume" | "-r" | "--session-id") | (Pi, "--session") => {
+                if word == option
+                    && argv
+                        .as_slice()
+                        .first()
+                        .is_some_and(|value| !value.starts_with('-'))
+                {
+                    argv.next();
+                }
+            }
+            (Claude, "--continue" | "-c")
+            | (Codex, "--last")
+            | (Pi, "--continue" | "-c" | "--resume" | "-r") => (),
+            (_, "--") if argv.as_slice().is_empty() => (),
+            (_, "--") => return Err("The worker preset already supplies positional input".into()),
+            _ => words.push(word),
+        }
+    }
+    match conversation.backend {
+        Claude => words.push("--resume".into()),
+        Pi => words.push("--session".into()),
+        Codex => (),
+    }
+    words.push(id.clone());
+    Ok(words
+        .iter()
+        .map(|word| crate::workers::shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {

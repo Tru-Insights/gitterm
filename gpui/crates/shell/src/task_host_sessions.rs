@@ -92,6 +92,8 @@ impl TaskHostOwner {
                     }),
                     conversation: Some(conversation),
                     objective_delivery: ObjectiveDeliveryState::Unknown,
+                    worker: None,
+                    extra: Default::default(),
                     launch_identity: None,
                     created_at: timestamp.clone(),
                     updated_at: timestamp.clone(),

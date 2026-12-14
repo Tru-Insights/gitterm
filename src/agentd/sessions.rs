@@ -738,8 +738,8 @@ impl SessionManager {
             .master
             .take_writer()
             .map_err(|err| format!("could not open pty writer: {err}"))?;
-        let (worker, ordinary_child, killer) = if worker_launch.is_some() {
-            let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical)?;
+        let (worker, ordinary_child, killer) = if let Some(launch) = &worker_launch {
+            let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical, launch)?;
             let killer = portable_pty::ChildKiller::clone_killer(&child);
             (
                 Some(Arc::new(WorkerSession::new(child, cols, rows))),
@@ -1135,7 +1135,7 @@ impl SessionHandle {
             #[cfg(target_os = "macos")]
             if super::worker_terminals::child_exited(group as u32).unwrap_or(false)
                 && matches!(
-                    gitterm_core::worker_process::macos::group_has_live_members(group as u32),
+                    gitterm_core::worker_process::macos::group_has_live_members(group as u32, None),
                     Ok(false)
                 )
             {

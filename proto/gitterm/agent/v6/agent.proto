@@ -725,6 +725,7 @@ message HostActionRequest {
     ResumeTaskWorkerAction resume_task_worker = 11;
     SetRoutingPinAction set_routing_pin = 12;
     IndexOlderChatsAction index_older_chats = 13;
+    ReleaseWorkerFolderAction release_worker_folder = 14;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -760,6 +761,13 @@ message CleanupTaskWorktreeAction {
   bool remove_checkout = 3;
 }
 message ResumeTaskWorkerAction { string task_id = 1; string conversation_id = 2; }
+message ReleaseWorkerFolderAction {
+  string task_id = 1;
+  string expected_worktree = 2;
+  string expected_task_updated_at = 3;
+  string recovery_fence_json = 4;
+  bool attested_safe = 5;
+}
 message HostActionResponse { string result_json = 1; }
 
 message WatchTasksRequest {}
