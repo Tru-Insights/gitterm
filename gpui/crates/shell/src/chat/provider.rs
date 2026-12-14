@@ -1,24 +1,26 @@
 //! Fixed provider context. A reported login is evidence, never execution authority.
 use anyhow::{Context, Result, ensure};
-use gitterm_core::{chat::context::ProbeSpec, harness::claude::ClaudeMcpServer, preview::Preview};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(test)]
+use gitterm_core::harness::claude::ClaudeMcpServer;
+#[cfg(test)]
+use gitterm_core::{chat::context::ProbeSpec, preview::Preview};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
 
+#[cfg(test)]
 pub(crate) struct Provider {
     pub preview: Arc<Preview>,
     pub spec: ProbeSpec,
     real_home: PathBuf,
 }
+#[cfg(test)]
 const HELP_LIMIT: usize = 256 * 1024;
+#[cfg(test)]
 const AUTH_LIMIT: usize = 16 * 1024;
 
+#[cfg(test)]
 impl Provider {
-    pub fn new(preview: Arc<Preview>, executable: &Path) -> Result<Self> {
-        let home = dirs::home_dir().context("resolve GitTerm process home for Claude keychain")?;
-        Self::new_with_home(preview, executable, home)
-    }
     fn new_with_home(preview: Arc<Preview>, executable: &Path, real_home: PathBuf) -> Result<Self> {
         let spec = ProbeSpec::claude_status(&preview, executable)?;
         preview.scoped(&preview.provider())?;
@@ -266,6 +268,8 @@ impl Provider {
                 session,
                 _lease: Some(lease),
                 _conversation: None,
+                #[cfg(unix)]
+                _preview_agent: None,
             },
             events,
         ))
@@ -380,8 +384,7 @@ impl Provider {
         }
     }
 }
-/// Live deliberately bypasses every Preview preparation, account probe and lease.
-/// The program and environment are composed by the same core policy as Iced.
+/// Test the shared provider loop against synthetic Live state.
 #[cfg(test)]
 pub(super) fn start_live(
     services: &gitterm_core::preview::service::ServiceContext,
@@ -405,6 +408,7 @@ pub(super) fn start_live(
     start_live_claimed(services, config, preview_root, claim, instructions)
 }
 
+#[cfg(test)]
 pub(super) fn start_live_claimed(
     services: &gitterm_core::preview::service::ServiceContext,
     mut config: gitterm_core::harness::claude::ClaudeSessionConfig,
@@ -424,7 +428,7 @@ pub(super) fn start_live_claimed(
         claim.provider_id(id)?;
     }
     let root = services.state_root().to_path_buf();
-    config.snapshot_facts_dir = Some(gitterm_core::chat_facts::facts_dir(&root));
+    config.snapshot_facts_dir = Some(gitterm_core::chat_facts::facts_dir(&root).into());
     let (session, events) = gitterm_core::chat::runtime::Session::spawn_runtime(move |close| {
         use gitterm_core::{guidelines, harness::local_launch};
         if close.is_cancelled() {
@@ -447,7 +451,10 @@ pub(super) fn start_live_claimed(
             )?,
             config.cwd.clone(),
             config.resume.clone(),
-            config.snapshot_facts_dir.clone(),
+            config
+                .snapshot_facts_dir
+                .as_ref()
+                .map(|snapshots| snapshots.facts_dir.clone()),
             dirs::home_dir(),
         )
         .with_close_token(close);
@@ -475,8 +482,11 @@ pub(super) fn start_live_claimed(
     Ok((
         super::OwnedRuntime {
             session,
+            #[cfg(test)]
             _lease: None,
             _conversation: Some(claim),
+            #[cfg(unix)]
+            _preview_agent: None,
         },
         events,
     ))
@@ -488,6 +498,7 @@ pub(super) struct LiveInstructions {
     pub status: std::sync::mpsc::Sender<bool>,
 }
 
+#[cfg(test)]
 fn validate_live_cwd(cwd: &Path) -> Result<()> {
     ensure!(
         cwd.is_absolute() && cwd.is_dir(),
@@ -497,6 +508,7 @@ fn validate_live_cwd(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_live_environment(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
     preview_root: &Path,
@@ -711,6 +723,7 @@ impl gitterm_core::harness::claude::SnapshotRecorder for LiveSnapshots {
     }
 }
 
+#[cfg(test)]
 pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -780,9 +793,11 @@ impl Provider {
             .map(Some)
     }
 }
+#[cfg(test)]
 struct NoSnapshots {
     _lease: Arc<super::lease::ProviderLease>,
 }
+#[cfg(test)]
 impl gitterm_core::harness::claude::SnapshotRecorder for NoSnapshots {
     fn observe(&mut self, _: &gitterm_core::chat::types::HarnessEvent) {}
     fn invalidate_end(&mut self) {}

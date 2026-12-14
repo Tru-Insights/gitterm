@@ -204,7 +204,7 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
                 &local,
             )
         };
-        let error = start().err().unwrap().to_string();
+        let error = start().map(drop).unwrap_err().to_string();
         assert!(error.contains(&busy_addr.to_string()), "{error}");
         assert!(error.contains(&os_error), "{error}");
         assert!(!local.owns_tasks());

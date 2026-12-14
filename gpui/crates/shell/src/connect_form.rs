@@ -457,7 +457,7 @@ mod tests {
         assert!(gitterm_core::state_lock::StateLock::acquire(&root).is_err());
         let queued = writer.clone();
         writer.close().unwrap();
-        let error = queued.admit().err().unwrap();
+        let error = queued.admit().map(drop).unwrap_err();
         assert!(error.contains("shutting down"));
         assert!(!root.join(REMOTE_AGENTS_FILE).exists());
         assert!(!root.join("tokens").exists());

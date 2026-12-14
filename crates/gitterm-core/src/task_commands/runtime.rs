@@ -357,7 +357,7 @@ mod tests {
         let reply = receiver.recv().await.unwrap().reply;
         drop(receiver);
         assert_eq!(
-            sender.enqueue((), None).err().unwrap(),
+            sender.enqueue((), None).map(drop).unwrap_err(),
             "GitTerm's task command bridge is unavailable"
         );
         assert!(pending.await.is_err());

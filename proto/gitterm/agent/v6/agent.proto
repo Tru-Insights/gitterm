@@ -346,6 +346,8 @@ message ClaudeChatOpened {
   // is replayed, the client reloads the history and continues from
   // head_seq. Redelivered state still follows.
   bool gap = 5;
+  // A saved chat may be attached for history without authorizing a resume.
+  optional string read_only_reason = 6;
 }
 
 message ClaudeChatHistoryRequest {
@@ -520,6 +522,7 @@ message TaskHostReject { string session_uid = 1; string reason = 2; }
 
 message ListWorkspacesRequest {}
 message AgentWorkspace {
+  optional string workspace_uid = 6;
   bool agent_enabled = 5;
   string name = 1;
   string dir = 2;

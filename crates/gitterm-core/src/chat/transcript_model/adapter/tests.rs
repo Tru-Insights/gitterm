@@ -1130,7 +1130,7 @@ fn explicit_same_caller_retry_of_unsent_queue_uses_fresh_tracked_delivery_id() {
                 DeliveryOutcome::Uncertain("partial write".into()),
             )
             .unwrap();
-        let rejected = adapter.admit(prompt(), facts()).err().unwrap();
+        let rejected = adapter.admit(prompt(), facts()).map(drop).unwrap_err();
         assert!(
             matches!(rejected.state, ReceiptState::Uncertain(_)),
             "uncertainty must never retry"

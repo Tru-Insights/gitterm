@@ -67,12 +67,16 @@ pub(crate) fn delegation_workspace<'a>(
 impl ChatPane {
     /// Queue behind earlier remembered choices so an immediately opened chat
     /// sees the owner's current selection, even before its disk write finishes.
-    pub(super) fn load_launch_defaults(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_launch_defaults(
+        &mut self,
+        save_draft: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(store) = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .map(|store| store.0.clone())
         else {
-            return;
+            return false;
         };
         let receipt = store.snapshot();
         self.defaults_loading = true;
@@ -84,9 +88,20 @@ impl ChatPane {
                 .background_executor()
                 .spawn(async move { receipt.wait() })
                 .await;
-            let _ = pane.update(cx, |pane, cx| pane.finish_launch_defaults(settings, cx));
+            let _ = pane.update(cx, |pane, cx| {
+                pane.finish_launch_defaults(settings, cx);
+                if (save_draft || pane.agent_delivery_after_save)
+                    && let Err(error) = pane.save_durable_open(cx)
+                {
+                    pane.show_notice(format!("Save Claude tab: {error:#}"), cx);
+                    if std::mem::take(&mut pane.agent_delivery_after_save) {
+                        pane.agent_delivery_open_failed(cx);
+                    }
+                }
+            });
         })
         .detach();
+        true
     }
 
     fn finish_launch_defaults(
@@ -117,6 +132,9 @@ impl ChatPane {
                 };
                 let settings = claude_launch_settings(&defaults);
                 self.controller.seed_launch(&settings);
+                if let Some(tab) = &mut self.live_tab {
+                    tab.tab.agent_config = Some(self.controller.config.clone());
+                }
                 self.view
                     .update(cx, |view, cx| view.set_live_launch_settings(&settings, cx));
             }

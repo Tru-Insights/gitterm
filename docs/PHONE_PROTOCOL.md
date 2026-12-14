@@ -45,10 +45,9 @@ in the current workspace-bar order. Each running/recent entry includes
 in the core catalog (not inferred from its working directory). IDs are GPUI's
 runtime workspace IDs and names follow renames; clients must refresh after a
 host restart. A recent chat may belong to a workspace currently off the bar.
-The agent also includes workspace metadata, using its local workspace names as
-IDs. It excludes remote workspaces, ambiguous names and workspaces without
-`run_chats_in_agent`. Saved history additionally requires an `agent_local`
-Claude tab; running chats must belong to the agent registry.
+The agent includes uniquely named local workspaces and uses their names as IDs.
+Saved Claude history requires an `agent_local` tab within the workspace's
+checkout grants. Running chats belong to the agent registry.
 
 In GPUI Live mode, use **This Mac → Pair a phone… → Phone access**. Access is
 off by default. GPUI stores the flag and port in `phone-host.json`, and paired
