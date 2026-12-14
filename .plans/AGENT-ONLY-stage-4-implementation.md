@@ -71,8 +71,9 @@ Implementation starts only after these are on `v6`:
 - Decisions taken while building (each is in its commit message):
   - Store layout: `stage4-d/` (`host-settings.json`,
     `presentation-desktop.json` = §2.1's `presentation-parts/desktop.json`,
-    `recovery-focus.json`), `stage4-p/` (`presentation-seed/` with shards,
-    `host-tab-imports/`, `recovery/`, and `catalog-tabs.json`),
+    `recovery-focus.json`), `stage4-p/` (`presentation-seed/` with the
+    shards and its `host-tab-imports/` and `recovery/`, plus
+    `catalog-tabs.json`),
     `stage4-presentation/<device>/` (shards, `seed-claim.json` in the
     claimant's), `stage4-sources/<sha256>.json`, staging under
     `stage4-staging/<handoff>-<id>/`. Every store directory has its own
@@ -131,6 +132,69 @@ Implementation starts only after these are on `v6`:
   8. A per-path try-list for the user: first launch, "Moving settings"
      retry, settings edits, theme and fonts, resize, quit with the agent
      down, Preview.
+
+**Slice 2C and review-fix record (same branch, 2026-12-14).**
+
+- Review fixes, findings 1–3 and 5–8 (`b9bee985`): the agent's own fence is
+  the Iced lease proof; P sends uncontained terminals and refused
+  workspaces to `presentation-seed/recovery/` instead of sticking in
+  `staged`; presentation Patch and Watch need P; staging clears stale
+  directories; `host-settings.last-good.json` fallback and
+  `state-activate --repair [--desktop-root PATH]`; a staged D with a raised
+  floor finishes on resume; a missing catalog snapshot is fatal once any
+  handoff is active; HostSettings Get and Watch need a device.
+- 2C item 1, core half, and the launcher floor check (`23839b4c`):
+  `gitterm_core::remote::stage4_client` (trust one installation ID, save the
+  secret before `EnrollDevice`, retry with the same request, headers on
+  every call) and `live_catalog_startup::floor_refusal` before Live mounts.
+- Path text fixed: P's `recovery/` and `host-tab-imports/` are under
+  `presentation-seed/` (review finding 12, second half).
+- **Finding 4, the lock handover (design, not built).** The first proven
+  handshake and `ActivateDesktopState` run in the Live connect step, before
+  `LiveStartup::prepare` takes `.task-host.lock` (`hold_source`). Until
+  then this GPUI has mounted nothing, so nothing of it writes. The agent
+  takes the lock as its fence during D and keeps it. From then on a
+  Stage 4 GPUI never calls `hold_source` (item 5): its only writes go
+  through the agent. So there is no moment with two writers, and the only
+  moment with none is while nothing is mounted. "Moving settings" runs in
+  that same step. Item 5 cannot land before item 3: skipping `hold_source`
+  while the desktop store still writes `settings.json` would leave an
+  unfenced writer.
+- **Still to build, in this order** (each commit gate-green with
+  `CLIENT_STORES` empty; `["d","p"]` only in the last):
+  1. GPUI Keychain vault (`security-framework`, already in both lockfiles)
+     and the Live connect step: `stage4_client::open`, then
+     `ActivateDesktopState{gpui_root}` while P is not active, with the
+     "Moving settings" window and the new-installation trust prompt.
+  2. Shared settings view in core (move `settings_split::desktop_settings`
+     and `PRESENTATION_KEYS` there), a GPUI snapshot held in memory and
+     updated from both `Watch` streams, published to `host_view` so the
+     65 `load_iced_settings` reads and `desktop_store::read_settings` see
+     it (S1, S6, S7, S17 reads).
+  3. Writes: `save_view_preferences` and `save_global_geometry` become one
+     settings edit that splits changed keys into presentation and group
+     patches; chat picks → `RememberChatPick`; guidelines → `Patch`; the
+     `console_expanded` side write → presentation. Delete those GPUI uses
+     of `edit_settings`, and stop the desktop store loading or saving
+     settings in Live.
+  4. Presentation outbox (one coalesced patch per shard, 1–30 s backoff,
+     request-ID replay, `Aborted` dropped, 64 KB cap with the drop order,
+     quit barrier write) and `LayoutStore::save_async` for Live → shard
+     patch on settle; layout and selection reads from shards (I1–I4), the
+     collapsed groups (I5, I6), and the `DeviceViews` writer (I7).
+  5. `hold_source` skipped once D is active (item 5); `remember_live_source`
+     and the `live-activation.json` writer removed; `launch_mode` reads the
+     floor (I9, I13).
+  6. Preview: layout and presentation in memory only.
+  7. `tests/stage4_state_guard.rs`, `presentation_no_write_on_resize`,
+     `presentation_outbox`, `settled_selection_skips_catalog`, the GPUI half
+     of `old_writers_fenced`, and the idle budget with the Stage 4
+     assertion.
+  8. Agent: park → presentation. Review findings 9–11 and the first half
+     of 12. S14 profile apply still reads `profiles.json` in the desktop
+     store (nothing writes it); moving it to an agent-side catalog patch by
+     profile name is open.
+  The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 
 ## 1. Inventory (done is measured against this list)
 
