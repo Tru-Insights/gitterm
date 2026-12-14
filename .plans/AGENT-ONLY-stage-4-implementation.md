@@ -222,9 +222,35 @@ Implementation starts only after these are on `v6`:
 - **Idle budget.** `big_workspace_attention_pulse_budget` also asserts
   zero Stage 4 writes (staged presentation, outbox sends, settings sends)
   and zero GPUI root saves during the ten idle seconds.
-- **Still to build:** `tests/stage4_state_guard.rs`, the GPUI half of
-  `old_writers_fenced`, and the cutover commit: `CLIENT_STORES = ["d",
-  "p"]`, deleting the pre-cutover write paths that are now only gated.
+- **Cutover (done).** `stage4::CLIENT_STORES = ["d", "p"]`. GPUI Live
+  always connects to the agent (`LiveStartup::prepare`); its desktop
+  store is always built on the device shard. Deleted, not gated: the
+  `live-source.json` writer (`remember_live_source`), the app's desktop
+  `.task-host.lock` (`hold_source`), the `overview-focus.json` queue
+  (`queue_focus`, `flush_focus`, `save_focus`), the desktop-store
+  fallbacks of `save_settings` and `save_chat_pick`, the guidelines
+  write without the agent (now `AGENT_DOWN_EDIT`), and the GPUI root
+  writer's disk queue (`preview::Writer` keeps saves in memory; a guarded
+  store reads this session's saves back through `Writer::read`).
+- **Guard.** `tests/stage4_state_guard.rs` scans the GPUI shell's
+  production code (test files and inline `#[cfg(test)] mod` blocks
+  skipped) for the deleted writers by symbol, checks the one Live desktop
+  store construction names the device shard, and that the build names
+  `d` and `p`. Deviation: by writer symbol, not by filename, because
+  Preview keeps read-only readers of the historical files
+  (`load_iced_settings_from`, `load_focus`, the launch-mode reads).
+- **`old_writers_fenced`, GPUI half.** `agent_down_connect_writes_nothing`
+  (connect with no agent waits, writes nothing to the desktop, GPUI or
+  agent root, and leaves the desktop lock free) and
+  `live_lifetime_never_takes_the_desktop_lock`.
+- **Residual.** `remember_first_live_source` still writes
+  `live-source.json` before handoff D is active (the pre-D handover, so
+  the restart after activation lands in Live); it is a no-op once the
+  floor names D. Core `DesktopStore` keeps its file-mode settings writer
+  and the `DeviceViews` file backing for Iced, tests and fixtures
+  (`with_workspace_catalog(None)`); core `WriterLease::replace_layout`
+  keeps its disk path with no app caller. Live review marks stay on
+  `review-viewed.json` until handoff V.
   The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 
 ## 1. Inventory (done is measured against this list)

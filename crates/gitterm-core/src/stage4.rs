@@ -39,7 +39,7 @@ pub const HANDOFFS: [&str; 5] = [
 
 /// The handoffs this build of the client has cut over to. Each slice that
 /// activates a store adds its name here together with the client cutover.
-pub const CLIENT_STORES: &[&str] = &[];
+pub const CLIENT_STORES: &[&str] = &[HANDOFF_DESKTOP_SETTINGS, HANDOFF_PRESENTATION];
 
 /// Capabilities, each advertised only while its store is active.
 pub const HOST_SETTINGS_CAPABILITY: &str = "host_settings_v1";

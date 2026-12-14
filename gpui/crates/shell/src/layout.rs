@@ -180,6 +180,15 @@ impl LayoutStore {
             presentation: None,
         }
     }
+    /// Tests: a fresh store on the same backing (file, GPUI writer or
+    /// presentation shard), as a restart opens it.
+    #[cfg(test)]
+    pub(crate) fn reopened(&self) -> Self {
+        let mut store = Self::new(self.path.clone());
+        store.guard = self.guard.clone();
+        store.presentation = self.presentation.clone();
+        store
+    }
     /// A Live workspace's layout in the device presentation shard `shard`
     /// (`None`: in memory only).
     pub(crate) fn presented(

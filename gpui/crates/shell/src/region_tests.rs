@@ -316,7 +316,13 @@ fn sidebar_shell<'a>(
     }
     // Live uses Iced's global width even when old GPUI layouts contain dividers.
     let desktop = gitterm_core::desktop_store::DesktopStore::open(iced).unwrap();
-    cx.update(|cx| cx.set_global(workspace_config::LiveWorkspaces(desktop)));
+    let held: gitterm_core::settings::DesktopSettings = std::fs::read(iced.join("settings.json"))
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+        .unwrap_or_default();
+    cx.update(|cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop));
+        crate::stage4_live::fake::install(iced, &held, cx);
+    });
     let settings = workspace_config::load_iced_settings_from(iced);
     let dir = config.path().to_path_buf();
     let (shell, cx) = cx.add_window_view(|window, cx| {
@@ -366,31 +372,25 @@ fn sidebar_width_comes_from_iced_settings_for_every_workspace(cx: &mut TestAppCo
     crate::workspace_navigation::settle_slide(cx, 1);
     assert_eq!(cx.debug_bounds("sidebar").unwrap().size.width, px(310.));
 
-    // A Live drag resizes every workspace and persists Iced's shared preference.
-    let mut expected: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(iced.path().join("settings.json")).unwrap()).unwrap();
+    // A Live drag resizes every workspace and saves the shared preference
+    // to the agent (Stage 4); settings.json is never written.
+    let file = std::fs::read(iced.path().join("settings.json")).unwrap();
     let divider = cx.debug_bounds("sidebar-divider").unwrap().center();
     cx.simulate_mouse_down(divider, gpui::MouseButton::Left, gpui::Modifiers::none());
     let target = divider + gpui::point(px(40.), px(0.));
     cx.simulate_mouse_move(target, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_up(target, gpui::MouseButton::Left, gpui::Modifiers::none());
     assert_eq!(sidebar_widths(&shell, cx)[..2], [350., 350.]);
-    cx.read(|cx| {
-        cx.global::<workspace_config::LiveWorkspaces>()
-            .0
-            .drain()
-            .wait()
-            .unwrap()
-    });
-    expected["sidebar_width"] = serde_json::json!(350.);
-    expected["terminal_font_size"] = serde_json::json!(13.);
-    expected["ui_font_size"] = serde_json::json!(16.);
+    let live = cx.read(|cx| cx.global::<crate::stage4_live::Stage4Live>().clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while live.settings().sidebar_width != 350. {
+        assert!(std::time::Instant::now() < deadline, "width not saved");
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &std::fs::read(iced.path().join("settings.json")).unwrap()
-        )
-        .unwrap(),
-        expected
+        std::fs::read(iced.path().join("settings.json")).unwrap(),
+        file
     );
 }
 

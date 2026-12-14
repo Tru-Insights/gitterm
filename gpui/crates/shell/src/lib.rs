@@ -6590,13 +6590,12 @@ struct LiveStartup {
     settings: workspace_config::IcedSettings,
     roots: std::sync::Arc<gitterm_core::preview::Preview>,
     lifetime: lifetime::CheckedLifetime,
-    settings_refused: bool,
     services: std::sync::Arc<gitterm_core::preview::service::ServiceContext>,
     desktop: gitterm_core::desktop_store::DesktopStore,
     workspaces: gitterm_core::workspace_config::WorkspacesFile,
     notice: Option<String>,
     /// Stage 4: the agent's settings and this device's presentation.
-    stage4: Option<stage4_live::Stage4Live>,
+    stage4: stage4_live::Stage4Live,
 }
 
 /// Why Live startup is waiting for the owner.
@@ -6610,49 +6609,33 @@ impl LiveStartup {
         source: &std::path::Path,
         prepared: live_catalog_startup::Prepared,
     ) -> Result<Result<Self, stage4_live::ConnectError>> {
-        use gitterm_core::desktop_store::{DesktopStore, LoadState};
+        use gitterm_core::desktop_store::DesktopStore;
 
         let roots = preview::roots_from_environment(false)?;
-        let mut lifetime = lifetime::Lifetime::check_startup(&roots)?;
+        let lifetime = lifetime::Lifetime::check_startup(&roots)?;
         // Stage 4 (review finding 4): connect, and move the settings on first
         // use, holding only this app's GPUI root lease with nothing mounted.
         // From then on the agent holds the desktop `.task-host.lock` as its
         // fence and this app never takes it: its settings and presentation
         // writes all go through the agent.
-        let stage4 = if stage4_live::enabled() {
-            let agent_root = live_catalog_startup::live_agent_root()
-                .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
-            match stage4_live::connect(&agent_root, source, roots.root(), false) {
-                Ok(live) => Some(live),
-                Err(error) => return Ok(Err(error)),
-            }
-        } else {
-            lifetime.hold_source(source)?;
-            None
+        let agent_root = live_catalog_startup::live_agent_root()
+            .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
+        let live = match stage4_live::connect(&agent_root, source, roots.root(), false) {
+            Ok(live) => live,
+            Err(error) => return Ok(Err(error)),
         };
         let desktop = DesktopStore::with_workspace_catalog(
             lifetime.lock.clone(),
             source,
             prepared.backend,
             prepared.document,
-            stage4.clone().map(|live| {
-                std::sync::Arc::new(live)
-                    as std::sync::Arc<dyn gitterm_core::stage4_settings::DeviceShard>
-            }),
+            Some(std::sync::Arc::new(live.clone())
+                as std::sync::Arc<
+                    dyn gitterm_core::stage4_settings::DeviceShard,
+                >),
         )
         .map_err(anyhow::Error::msg)?;
-        let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;
-        let settings = match (&stage4, &snapshot.settings.loaded) {
-            (Some(live), _) => serde_json::from_value(serde_json::to_value(&*live.settings())?)?,
-            (None, LoadState::Valid(settings)) => {
-                serde_json::from_value(serde_json::to_value(settings)?)?
-            }
-            (None, LoadState::Missing) => workspace_config::IcedSettings::default(),
-            (None, LoadState::Refused(error)) => {
-                eprintln!("Live settings refused (saves disabled): {error}");
-                workspace_config::IcedSettings::default()
-            }
-        };
+        let settings = serde_json::from_value(serde_json::to_value(&*live.settings())?)?;
         let services = std::sync::Arc::new(
             gitterm_core::preview::service::ServiceContext::production(
                 source,
@@ -6661,21 +6644,15 @@ impl LiveStartup {
             .for_gpui_live(),
         );
         let workspaces = live::startup_workspaces(&desktop)?;
-        if stage4.is_none() {
-            live::remember_live_source(source)?;
-        }
-        let settings_refused =
-            stage4.is_none() && matches!(snapshot.settings.loaded, LoadState::Refused(_));
         Ok(Ok(Self {
             settings,
             roots,
             lifetime,
-            settings_refused,
             services,
             desktop,
             workspaces,
             notice: prepared.notice,
-            stage4,
+            stage4: live,
         }))
     }
 }
@@ -6791,25 +6768,19 @@ fn open_shell(
         if let Some(ready) = live {
             // The connecting window can close while background preparation runs.
             let lifetime = ready.lifetime.publish()?;
-            if let Some(stage4) = ready.stage4 {
-                stage4.start();
-                let flushing = stage4.clone();
-                // The quit barrier: unsent presentation goes to the outbox
-                // file (bounded; an error is logged and quit goes on).
-                lifetime.barrier.register("stage4-presentation", move || {
-                    flushing.flush_outbox();
-                    Ok(())
-                });
-                cx.set_global(stage4);
-            }
+            let stage4 = ready.stage4;
+            stage4.start();
+            let flushing = stage4.clone();
+            // The quit barrier: unsent presentation goes to the outbox file
+            // (bounded; an error is logged and quit goes on).
+            lifetime.barrier.register("stage4-presentation", move || {
+                flushing.flush_outbox();
+                Ok(())
+            });
+            cx.set_global(stage4);
             let draining = ready.desktop.clone();
             lifetime.barrier.register("desktop-store", move || {
-                if ready.settings_refused {
-                    draining.save_workspaces().wait()
-                } else {
-                    draining.drain().wait()
-                }
-                .map_err(anyhow::Error::msg)
+                draining.drain().wait().map_err(anyhow::Error::msg)
             });
             (
                 ready.settings,
@@ -8437,7 +8408,9 @@ mod tests {
             );
             assert_eq!(owner.read(cx).model.workspaces[0].status.last_poll, before);
         });
-        let mut store = crate::preview::tests::guarded_store(config_root.as_path());
+        let mut store = crate::workspace_config::WorkspaceStore::guarded(
+            cx.read(|cx| owner.read(cx).writer().unwrap()),
+        );
         assert_eq!(store.load().unwrap(), [repo.path().canonicalize().unwrap()]);
         // Local terminals start in their workspace folder, not $HOME.
         let folder = repo.path().canonicalize().unwrap();

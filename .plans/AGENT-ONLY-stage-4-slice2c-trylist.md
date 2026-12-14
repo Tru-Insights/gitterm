@@ -4,16 +4,16 @@ This is the per-path check for the GPUI cutover onto the agent's settings and
 presentation (handoffs D and P). The coordinator runs it in the real app,
 because the build sessions have no computer use.
 
-**Status (2026-12-14).** The cutover is **partly built and still off**
-(`CLIENT_STORES` is empty, so every Stage 4 path below is dormant). Built
-and gated on `stage4_live::enabled()`: the connect step with "Moving
-settings" (paths 1–3, 15, 19), settings, theme, fonts, chat picks,
-guidelines and the `console_expanded` write through the agent (5–8, 11),
-the outbox with quit write and replay (12–14), workspace layouts as
-shards (9, dock half of 10), no desktop lock and no Live launch file.
-Not built: selection in `global.json` (path 10's tab-switch half),
-collapsed groups, remote views, and Preview in memory (path 18). Run the
-list only on the build whose commit sets `CLIENT_STORES`.
+**Status (2026-12-14).** The cutover is **built and on**: this build
+sets `CLIENT_STORES = ["d", "p"]`, so every path below is live. Built:
+the connect step with "Moving settings" (paths 1–3, 15, 19), settings,
+theme, fonts, chat picks, guidelines and the `console_expanded` write
+through the agent (5–8, 11), the outbox with quit write and replay
+(12–14), workspace layouts as shards (9, 10), selection, collapsed
+groups and remote views in the device's `global` shard (10, I4–I7),
+focus picks (F1), profiles from the agent (S14), and Preview in memory
+(18). The pre-cutover writers are deleted, not gated. Run the list on
+this build (or later).
 
 ## Setup
 

@@ -75,7 +75,7 @@ fn width_and_navigation_dispatch_and_only_persist_in_preview(cx: &mut TestAppCon
         )
     });
     writer.close().unwrap().blocking_recv().unwrap().unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
     assert_eq!(value["regions"]["chat_width"], "full");
     assert_eq!(
         before,

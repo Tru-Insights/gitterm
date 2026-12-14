@@ -207,12 +207,9 @@ impl Preview {
     fn replace_layout(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.replace_layout_checked(path, bytes, || Ok(()))
     }
-    fn replace_layout_checked(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-        before_replace: impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
+    /// Refuses anything but a shell layout/catalog file or the native
+    /// review's viewed marks directly under the root.
+    pub fn layout_destination(&self, path: &Path) -> io::Result<()> {
         let allowed = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -233,7 +230,15 @@ impl Preview {
         if path.parent() != Some(self.root()) || !allowed {
             return Err(refuse("not a layout destination"));
         }
-        self.scoped(path)?;
+        self.scoped(path).map(|_| ())
+    }
+    fn replace_layout_checked(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        before_replace: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.layout_destination(path)?;
         let parent = path
             .parent()
             .ok_or_else(|| refuse("destination has no parent"))?;

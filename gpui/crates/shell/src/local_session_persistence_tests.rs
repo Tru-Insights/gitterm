@@ -123,9 +123,8 @@ fn tru274_live_new_local_shell_cli_and_bottom_match_iced(cx: &mut TestAppContext
         Some(new_id)
     );
     tru274_assert_iced_bytes(&fixture, &expected);
-    let settings: gitterm_core::settings::DesktopSettings =
-        serde_json::from_slice(&std::fs::read(fixture.iced.join("settings.json")).unwrap())
-            .unwrap();
+    // Stage 4: the agent holds the settings (a fake here).
+    let settings = cx.read(|cx| cx.global::<crate::stage4_live::Stage4Live>().settings());
     assert!(settings.console_expanded);
 
     let before_cli = specs.borrow().len();
@@ -397,13 +396,9 @@ fn tru274_f2_close_bottom_removes_descriptor_and_does_not_restore(cx: &mut TestA
         tru274_assert_iced_bytes(&fixture, &iced);
         iced.workspaces[0].bottom_terminals.clear();
     }
-    // Orderly restart waits for the independent GPUI layout queue too.
-    let layout = shell.read_with(cx, |s, cx| s.active(cx).store.path.clone());
-    wait_until(cx, |_| {
-        std::fs::read(&layout).ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|value| value["terminal_sessions"].as_array().is_some_and(Vec::is_empty))
-    });
+    // Stage 4: the layout is staged into the presentation shard at once
+    // and the terminal inventory is the catalog's (checked above), so the
+    // restart has no GPUI layout queue to wait for.
     golive19_stop(&shell, cx);
     let (restored, cx) = golive19_shell(&fixture, &host, cx);
     restored.read_with(cx, |s, cx| assert!(crate::bottom_pane_ids(s.active(cx), cx).is_empty()));

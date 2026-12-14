@@ -299,7 +299,19 @@ fn edit_guidelines_without_file_shows_notice_and_creates_nothing(cx: &mut TestAp
 fn live_fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
     let (fixture, cx) = fixture(cx, true);
     let desktop = gitterm_core::desktop_store::DesktopStore::open(&fixture.source).unwrap();
-    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop)));
+    // Stage 4: the agent (a fake) holds the guidelines and profiles groups.
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(fixture.source.join(name)).unwrap()).unwrap()
+    };
+    let mut groups = serde_json::Map::new();
+    groups.insert("guidelines".into(), read("agent-guidelines.json"));
+    groups.insert("profiles".into(), read("profiles.json"));
+    let settings: gitterm_core::settings::DesktopSettings =
+        serde_json::from_value(read("settings.json")).unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop));
+        crate::stage4_live::fake::install_with(&fixture.source, &settings, groups, cx);
+    });
     click(cx, "pstrip-settings");
     (fixture, cx)
 }
@@ -426,12 +438,11 @@ fn live_guidelines_all_workspace_and_repo_match_iced_handlers(cx: &mut TestAppCo
         std::fs::read(f.source.join("workspaces.json")).unwrap(),
         before
     );
+    // Stage 4: the agent's `guidelines` group, never agent-guidelines.json.
     let path = f.source.join("agent-guidelines.json");
-    let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(
-        wire,
-        serde_json::json!({"enabled":true,"off_repos":[],"future_guidelines":{"keep":1}})
-    );
+    let file = std::fs::read(&path).unwrap();
+    let held = gitterm_core::guidelines::load_settings(&f.source);
+    assert!(held.enabled && held.off_repos.is_empty());
     click(cx, "settings-guidelines-workspace");
     wait_saved(&f, cx);
     expected.workspaces[0].guidelines_off = false;
@@ -441,12 +452,11 @@ fn live_guidelines_all_workspace_and_repo_match_iced_handlers(cx: &mut TestAppCo
     wait_saved(&f, cx);
     let mut iced = gitterm_core::guidelines::GuidelinesSettings::default();
     iced.set_repo_off(Path::new(&expected.workspaces[0].tabs[0].dir), true);
-    let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
-        wire["off_repos"],
-        serde_json::to_value(&iced.off_repos).unwrap()
+        gitterm_core::guidelines::load_settings(&f.source).off_repos,
+        iced.off_repos
     );
-    assert_eq!(wire["future_guidelines"], serde_json::json!({"keep":1}));
+    assert_eq!(std::fs::read(&path).unwrap(), file);
     assert_eq!(
         std::fs::read(f.source.join("workspaces.json")).unwrap(),
         workspaces_before_repo

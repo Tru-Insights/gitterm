@@ -20,7 +20,13 @@ fn live_selection_path() -> Result<PathBuf> {
     Ok(roots.scoped(&roots.root().join("live-source.json"))?)
 }
 
-pub(crate) fn remember_live_source(source: &Path) -> Result<()> {
+/// The first move into Live, from Preview: the next launch starts Live,
+/// which activates handoff D. Never once the floor names D (the agent's
+/// floor then chooses Live, and this file is historical, I9).
+pub(crate) fn remember_first_live_source(source: &Path) -> Result<()> {
+    if stage4_floor_names_desktop() {
+        return Ok(());
+    }
     let path = live_selection_path()?;
     std::fs::create_dir_all(path.parent().context("Live preference has no parent")?)?;
     gitterm_core::atomic_file::write_atomically(&path, &serde_json::to_vec(source)?)

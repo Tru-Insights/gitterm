@@ -37,47 +37,32 @@ pub(crate) fn enabled() -> bool {
 /// A settings save in flight. Blocking: wait for it on a background thread.
 pub(crate) type SettingsSave = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-/// Save a settings edit in Live: to the agent once this build has cut over
-/// (presentation keys to the device shard, host groups as a `Patch`),
-/// otherwise through the desktop store as before. `None` outside Live.
+/// Save a settings edit in Live, to the agent: presentation keys to the
+/// device shard, host groups as a `Patch`. `None` outside Live (Preview
+/// saves no settings).
 pub(crate) fn save_settings(
     cx: &gpui::App,
     edit: impl FnOnce(&mut DesktopSettings) + Send + 'static,
 ) -> Option<SettingsSave> {
-    if let Some(live) = cx.try_global::<Stage4Live>() {
-        let save = live.edit_settings(edit);
-        let handle = live.0.runtime.handle().clone();
-        return Some(Box::new(move || handle.block_on(save)));
-    }
-    let store = cx.try_global::<crate::workspace_config::LiveWorkspaces>()?;
-    let receipt = store.0.edit_settings(edit);
-    Some(Box::new(move || receipt.wait()))
+    let live = cx.try_global::<Stage4Live>()?;
+    let save = live.patch_settings(edit);
+    let handle = live.0.runtime.handle().clone();
+    Some(Box::new(move || handle.block_on(save)))
 }
 
-/// Save a chat pick (S17) in Live: `RememberChatPick` once cut over,
-/// otherwise the desktop store's `chat` defaults. `None` outside Live.
+/// Save a chat pick (S17) in Live: `RememberChatPick`. `None` outside Live.
 pub(crate) fn save_chat_pick(
     cx: &gpui::App,
     pick: pb::remember_chat_pick_request::Pick,
 ) -> Option<SettingsSave> {
-    if let Some(live) = cx.try_global::<Stage4Live>() {
-        let save = live.remember_chat_pick(pick);
-        let handle = live.0.runtime.handle().clone();
-        return Some(Box::new(move || handle.block_on(save)));
-    }
-    let store = cx.try_global::<crate::workspace_config::LiveWorkspaces>()?;
-    let receipt = store.0.edit_settings(move |settings| match pick {
-        pb::remember_chat_pick_request::Pick::Model(model) => settings.chat.remember_model(&model),
-        pb::remember_chat_pick_request::Pick::Effort(effort) => settings
-            .chat
-            .remember_effort(Some(effort.as_str()).filter(|effort| !effort.is_empty())),
-    });
-    Some(Box::new(move || receipt.wait()))
+    let live = cx.try_global::<Stage4Live>()?;
+    let save = live.remember_chat_pick(pick);
+    let handle = live.0.runtime.handle().clone();
+    Some(Box::new(move || handle.block_on(save)))
 }
 
 /// Save a workspace sheet guidelines switch (S13) to the agent's
-/// `guidelines` group once cut over. `None` for any other edit, or before
-/// the cutover (the desktop store saves it as before).
+/// `guidelines` group. `None` for any other edit, or outside Live.
 pub(crate) fn save_guidelines_edit(
     cx: &gpui::App,
     edit: &gitterm_core::workspace_settings::Edit,
@@ -693,7 +678,7 @@ impl Stage4Live {
     /// device's `global` shard (through the outbox); changed host groups go
     /// to the agent as one `Patch`, which needs the agent. Resolves when
     /// the agent answered the group patch.
-    pub(crate) fn edit_settings(
+    pub(crate) fn patch_settings(
         &self,
         edit: impl FnOnce(&mut DesktopSettings),
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
@@ -1159,6 +1144,47 @@ pub(crate) mod fake {
         }
     }
 
+    /// A Live connection to a fake agent holding `settings` as handoff D
+    /// split them (presentation keys in the `global` shard, every other
+    /// top-level key a host group), installed as the app's global.
+    pub(crate) fn install(
+        desktop_root: &Path,
+        settings: &DesktopSettings,
+        cx: &mut gpui::App,
+    ) -> (Arc<FakeAgent>, Stage4Live) {
+        install_with(desktop_root, settings, Map::new(), cx)
+    }
+
+    /// `install`, with other host groups (`guidelines`, `profiles`).
+    pub(crate) fn install_with(
+        desktop_root: &Path,
+        settings: &DesktopSettings,
+        other_groups: Map<String, Value>,
+        cx: &mut gpui::App,
+    ) -> (Arc<FakeAgent>, Stage4Live) {
+        let Value::Object(fields) = serde_json::to_value(settings).unwrap() else {
+            unreachable!("settings are an object")
+        };
+        let (presentation, mut groups): (Map<String, Value>, Map<String, Value>) = fields
+            .into_iter()
+            .partition(|(key, _)| view::PRESENTATION_KEYS.contains(&key.as_str()));
+        groups.extend(other_groups);
+        let agent = Arc::new(FakeAgent::default());
+        agent
+            .shards
+            .lock()
+            .unwrap()
+            .insert(GLOBAL_SHARD.into(), (1, presentation));
+        let live = live(
+            agent.clone(),
+            desktop_root,
+            desktop_root,
+            Value::Object(groups),
+        );
+        cx.set_global(live.clone());
+        (agent, live)
+    }
+
     /// A Live connection to `agent`, presentation saved, settings from
     /// `groups`.
     pub(crate) fn live(
@@ -1227,7 +1253,7 @@ mod tests {
         live.start();
         live.0
             .runtime
-            .block_on(live.edit_settings(|settings| {
+            .block_on(live.patch_settings(|settings| {
                 settings.theme = "light".into();
                 settings.terminal_log_mirroring_enabled = true;
             }))
@@ -1276,7 +1302,7 @@ mod tests {
         let error = live
             .0
             .runtime
-            .block_on(live.edit_settings(|settings| settings.editor = "vim".into()))
+            .block_on(live.patch_settings(|settings| settings.editor = "vim".into()))
             .unwrap_err();
         assert_eq!(error, AGENT_DOWN_EDIT);
         assert!(agent.groups.lock().unwrap().get("editor").is_none());
@@ -1284,6 +1310,44 @@ mod tests {
 
     /// presentation_no_write_on_resize (plan slice 2): a burst of changes to
     /// one shard gives one write once it settles.
+    /// `old_writers_fenced`, GPUI half: with the agent down (here, not
+    /// installed) the connect step waits, and writes nothing to the desktop
+    /// root, the GPUI root or the agent root, nor takes the desktop lock.
+    #[test]
+    fn agent_down_connect_writes_nothing() {
+        let listing = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), entry.metadata().unwrap().len())
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let (agent, desktop, gpui) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        std::fs::write(
+            desktop.path().join("settings.json"),
+            br#"{"theme":"light"}"#,
+        )
+        .unwrap();
+        std::fs::write(gpui.path().join("layout-1.json"), b"{}").unwrap();
+        let before = (listing(desktop.path()), listing(gpui.path()));
+        let result = connect(agent.path(), desktop.path(), gpui.path(), false);
+        assert!(
+            matches!(result, Err(ConnectError::Waiting(_))),
+            "expected the agent-down wait"
+        );
+        assert_eq!((listing(desktop.path()), listing(gpui.path())), before);
+        assert!(listing(agent.path()).is_empty());
+        drop(gitterm_core::state_lock::StateLock::acquire(desktop.path()).unwrap());
+    }
+
     /// F1: focus picks go to the device's `global` shard by workspace UID,
     /// in the shape handoff D imported, never to `overview-focus.json`.
     #[test]

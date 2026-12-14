@@ -913,6 +913,21 @@ impl crate::Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
+        // Stage 4: the guidelines switches are the agent's `guidelines`
+        // group; there is no local writer for them.
+        let guidelines = crate::stage4_live::save_guidelines_edit(cx, &edit);
+        if guidelines.is_none()
+            && matches!(
+                edit,
+                Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
+            )
+        {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(crate::stage4_live::AGENT_DOWN_EDIT.into());
+                cx.notify();
+            });
+            return;
+        }
         let Some(saved) = self.owner.read(cx).iced_workspace(id) else {
             return;
         };
@@ -934,8 +949,6 @@ impl crate::Shell {
         });
         self.sync_settings_sheet_pending(cx);
         let root = store.0.root().to_path_buf();
-        // Stage 4: the guidelines switches are the agent's `guidelines` group.
-        let guidelines = crate::stage4_live::save_guidelines_edit(cx, &edit);
         let result = cx.background_executor().spawn(async move {
             match guidelines {
                 Some(save) => {

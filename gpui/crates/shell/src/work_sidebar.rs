@@ -1064,32 +1064,13 @@ impl WorkSidebar {
                 let stage4 = cx.try_global::<crate::stage4_live::Stage4Live>().cloned();
                 if self.workspace.owned_chats.is_empty()
                     && let Some(live) = stage4
-                {
-                    if let Some(uid) = self
+                    && let Some(uid) = self
                         .source
                         .as_ref()
                         .and_then(|source| source.saved(self.workspace.id, cx))
                         .and_then(|saved| saved.workspace_uid.clone())
-                    {
-                        crate::work_background::stage_focus(&live, &uid, focus);
-                    }
-                } else if self.workspace.owned_chats.is_empty()
-                    && self.source.is_some()
-                    && let Some(work) = cx.try_global::<crate::work_background::LiveWork>().cloned()
                 {
-                    work.queue_focus(self.workspace.dir.clone(), focus.clone());
-                    cx.spawn(async move |view, cx| {
-                        let result = cx
-                            .background_executor()
-                            .spawn(async move { work.flush_focus() })
-                            .await;
-                        if let Err(error) = result {
-                            _ = view.update(cx, |view, cx| {
-                                view.notice(format!("Save overview focus: {error}"), cx)
-                            });
-                        }
-                    })
-                    .detach();
+                    crate::work_background::stage_focus(&live, &uid, focus);
                 }
                 // The shell's focus outcome also invalidates its reducer.
                 // Complete a new read after that notification has returned.

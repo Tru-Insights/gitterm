@@ -246,8 +246,9 @@ fn chat_font_clamps_and_writes_only_preview(cx: &mut TestAppContext) {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     loop {
         draw(cx);
+        let writer = cx.read(|cx| owner.read(cx).writer().unwrap());
         let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
         if value["regions"]["chat_font_size"] == 11. {
             break;
         }

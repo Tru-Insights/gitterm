@@ -119,14 +119,12 @@ impl MovingWorkspaces {
         let source = self.source.clone();
         let task = cx.background_executor().spawn(async move {
             let prepared = connect(&source, true, last_saved)?;
-            // Stage 4: the launch choice is the agent's (the floor), never a
-            // file in the GPUI root.
-            if !crate::stage4_live::enabled() {
-                crate::live::remember_live_source(&source).map_err(|error| Waiting {
-                    inactive: false,
-                    message: format!("Save Live launch preference: {error:#}"),
-                })?;
-            }
+            // Before handoff D only: the restart must start Live once, so
+            // that Live activates D. After that the floor chooses Live.
+            crate::live::remember_first_live_source(&source).map_err(|error| Waiting {
+                inactive: false,
+                message: format!("Save Live launch preference: {error:#}"),
+            })?;
             Ok::<_, Waiting>(prepared)
         });
         cx.spawn(async move |view, cx| {

@@ -2155,8 +2155,15 @@ mod action_tests {
         let file = save.wait().await.unwrap();
         let document = &file.1.workspaces[0].tabs[1];
         let task_id = document.task_id.as_deref().unwrap();
-        let layout_path = cx.read(|cx| shell.read(cx).workspaces[0].store.path.clone());
-        let mut restored = crate::layout::LayoutStore::new(layout_path);
+        let (layout_path, writer) = cx.read(|cx| {
+            let shell = shell.read(cx);
+            (
+                shell.workspaces[0].store.path.clone(),
+                shell.owner.read(cx).writer().unwrap(),
+            )
+        });
+        // Stage 4: this session's layout save is in the writer's memory.
+        let mut restored = crate::layout::LayoutStore::guarded(layout_path, writer);
         let terminal = restored
             .load_terminals()
             .unwrap()

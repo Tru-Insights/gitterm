@@ -4286,7 +4286,11 @@ fn tru274_review_f4_persisted_focus_is_loaded_only_by_background_job(
     let mut catalog = crate::workspace_config::IcedCatalog::read(&iced.config).unwrap();
     catalog.row_for_test(0).chats.clear();
     let folder = PathBuf::from(&catalog.workspaces()[0].dir);
-    crate::work_background::save_focus(&iced.config, &folder, &Focus::AllRecent).unwrap();
+    std::fs::write(
+        iced.config.join("overview-focus.json"),
+        serde_json::to_vec(&serde_json::json!({ folder.to_string_lossy(): "all" })).unwrap(),
+    )
+    .unwrap();
     let model = crate::workspace_status::WorkspaceStatus::from_iced(&catalog);
     let mut store = crate::workspace_config::WorkspaceStore::new(&iced.root.path().join("preview"));
     store.iced = Some(catalog);

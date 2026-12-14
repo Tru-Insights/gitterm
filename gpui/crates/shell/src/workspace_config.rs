@@ -75,7 +75,12 @@ impl WorkspaceStore {
             if let Some(guard) = &self.guard {
                 guard.preview().scoped(&alias_path)?;
             }
-            self.identity_aliases = match std::fs::read(&alias_path) {
+            // Stage 4: a guarded store reads this session's saves from memory.
+            let read = |path: &Path| match &self.guard {
+                Some(guard) => guard.read(path),
+                None => std::fs::read(path),
+            };
+            self.identity_aliases = match read(&alias_path) {
                 Ok(bytes) => {
                     let aliases: IdentityAliases =
                         serde_json::from_slice(&bytes).with_context(|| {
@@ -95,7 +100,7 @@ impl WorkspaceStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
                 Err(error) => return Err(error.into()),
             };
-            let bytes = match std::fs::read(&self.path) {
+            let bytes = match read(&self.path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
                 Err(e) => return Err(e.into()),
@@ -1697,8 +1702,9 @@ mod preview_terminal_restore_test {
             assert_eq!(state.store.terminals.as_ref().unwrap()[0].id, 777);
             state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
         });
+        let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
         let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
         assert_eq!(saved["terminal_sessions"][0]["id"], 777);
         assert_eq!(
             std::fs::read(source.join("workspaces.json")).unwrap(),
