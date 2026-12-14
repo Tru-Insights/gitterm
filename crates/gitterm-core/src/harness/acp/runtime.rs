@@ -1,6 +1,9 @@
 //! ACP stdio session loop shared unchanged by the desktop hosts.
 use super::*;
-use crate::chat::{runtime::EventSink, types::HarnessCommand};
+use crate::chat::{
+    runtime::{DeliveryOutcome, EventSink, RuntimeCommand},
+    types::HarnessCommand,
+};
 use crate::harness::acp_launch::*;
 use std::borrow::Cow;
 use std::io::Write as _;
@@ -118,6 +121,9 @@ struct Session {
     config: AcpSessionConfig,
     secrets: McpSecrets,
     bound_worker_writes: bool,
+    strict_resume: bool,
+    history_only: bool,
+    confirm_identity: Option<IdentityConfirmation>,
     stdin: Option<ChildStdin>,
     wire: Option<WireLog>,
     events: EventSink,
@@ -229,6 +235,13 @@ impl Session {
                 params["sessionId"] = json!(id);
                 self.call("session/load", params, Call::LoadSession).await
             }
+            Some(id) if self.strict_resume => {
+                self.fail(format!(
+                    "{} does not support loading saved session {id}",
+                    self.config.agent.label()
+                ));
+                Ok(())
+            }
             resume => {
                 if let Some(id) = resume {
                     self.error(format!(
@@ -288,8 +301,24 @@ impl Session {
     }
 
     async fn ready(&mut self) -> Result<(), String> {
-        self.phase = Phase::Ready;
         let session_id = self.session_id.clone();
+        if let Some(confirm) = self.confirm_identity.take() {
+            let id = session_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                confirm(
+                    id.as_deref()
+                        .ok_or("provider did not supply an ACP session ID")?,
+                )
+            })
+            .await
+            .map_err(|error| format!("confirm ACP identity: {error}"))
+            .and_then(|result| result);
+            if let Err(error) = result {
+                self.fail(error);
+                return Ok(());
+            }
+        }
+        self.phase = Phase::Ready;
         self.secrets.log(&format!(
             "{} session {} ready (model {:?}, mode {:?}, effort {:?})",
             self.config.agent.label(),
@@ -428,6 +457,10 @@ impl Session {
             entries.len()
         ));
         self.emit(HarnessEvent::HistoryReplayed { entries });
+        if self.history_only {
+            self.stdin = None;
+            return Ok(());
+        }
         self.begin_setup().await
     }
 
@@ -513,6 +546,14 @@ impl Session {
             }
             Call::LoadSession => {
                 if let Some(error) = error {
+                    if self.strict_resume {
+                        self.fail(format!(
+                            "Could not resume {}: {}",
+                            self.config.agent.label(),
+                            self.rpc_error_text(error)
+                        ));
+                        return Ok(());
+                    }
                     let resume = self.config.resume.take().unwrap_or_default();
                     self.error(format!(
                         "Could not resume {} session {resume}: {}. Starting a new session.",
@@ -521,6 +562,14 @@ impl Session {
                     ));
                     self.history = HistoryBuilder::default();
                     return self.create_session().await;
+                }
+                if self.strict_resume
+                    && result
+                        .get("sessionId")
+                        .is_some_and(|id| id.as_str() != self.config.resume.as_deref())
+                {
+                    self.fail("ACP provider returned another session ID on load".into());
+                    return Ok(());
                 }
                 self.session_id = self.config.resume.clone();
                 self.settings = SessionSettings::for_agent(self.config.agent, result);
@@ -613,6 +662,14 @@ impl Session {
                 ))
                 .await;
         }
+        if self.history_only {
+            return self
+                .write(response_frame(
+                    &id,
+                    json!({"outcome": {"outcome": "cancelled"}}),
+                ))
+                .await;
+        }
         let (items, tool_use_id, kind) = self.mapper.permission(params);
         for item in items {
             self.emit(item);
@@ -647,6 +704,16 @@ impl Session {
     }
 
     fn on_update(&mut self, params: &Value) {
+        let expected = self.session_id.as_deref().or(self.config.resume.as_deref());
+        if self.strict_resume
+            && expected.is_some()
+            && params
+                .get("sessionId")
+                .is_some_and(|id| id.as_str() != expected)
+        {
+            self.fail("ACP provider sent an update for a different session".into());
+            return;
+        }
         let update = &params["update"];
         for mapped in self.mapper.map(update) {
             if self.phase == Phase::History || self.phase == Phase::Creating {
@@ -887,10 +954,10 @@ impl Session {
         self.call(method, params, Call::Change(setting, value))
             .await
     }
-    async fn drive(
+    async fn drive<C: Into<RuntimeCommand>>(
         &mut self,
         stdout: ChildStdout,
-        mut commands: mpsc::UnboundedReceiver<HarnessCommand>,
+        mut commands: mpsc::UnboundedReceiver<C>,
         client_version: &str,
     ) -> Option<Instant> {
         let label = self.config.agent.label();
@@ -935,14 +1002,29 @@ impl Session {
                         self.error(e);
                     }
                 }
-                cmd = commands.recv(), if kill_deadline.is_none() => {
+                cmd = commands.recv(), if kill_deadline.is_none() && !self.history_only => {
                     let Some(cmd) = cmd else {
                         // Handle dropped without an explicit Shutdown.
                         self.stdin = None;
                         continue;
                     };
-                    if let Err(e) = self.on_command(cmd).await {
-                        self.error(e);
+                    let RuntimeCommand { command, correlation, .. } = cmd.into();
+                    let prompt = matches!(command, HarnessCommand::SendUserMessage(_));
+                    if correlation.is_some() && prompt && (self.phase != Phase::Ready || self.in_turn) {
+                        self.events.outcome(correlation, DeliveryOutcome::Rejected("ACP chat is busy".into()));
+                        continue;
+                    }
+                    match self.on_command(command).await {
+                        Ok(()) => self.events.outcome(correlation, DeliveryOutcome::Written),
+                        Err(error) => {
+                            self.error(error.clone());
+                            let outcome = if prompt {
+                                DeliveryOutcome::Uncertain(error)
+                            } else {
+                                DeliveryOutcome::Rejected(error)
+                            };
+                            self.events.outcome(correlation, outcome);
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(history_deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -961,9 +1043,9 @@ impl Session {
     }
 }
 
-pub(crate) async fn run_session(
+pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
     launch: Launch,
-    commands: mpsc::UnboundedReceiver<HarnessCommand>,
+    commands: mpsc::UnboundedReceiver<C>,
     events: EventSink,
     shutdown: Option<oneshot::Receiver<()>>,
 ) {
@@ -972,6 +1054,10 @@ pub(crate) async fn run_session(
         config,
         program,
         snapshots,
+        strict_resume,
+        history_only,
+        register_process,
+        confirm_identity,
     } = launch;
     let label = config.agent.label();
     let secrets = McpSecrets::new(&config.mcp_servers);
@@ -984,6 +1070,9 @@ pub(crate) async fn run_session(
     if config.agent == AcpAgent::Gemini {
         return fail(GEMINI_REPLACED_NOTE.into());
     }
+    if history_only && config.resume.is_none() {
+        return fail("ACP history replay requires a saved session".into());
+    }
     let agent_env = prepare_agent_env(&config);
     let args = config.args();
     let mut cmd = Command::new(&program);
@@ -994,6 +1083,11 @@ pub(crate) async fn run_session(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("PATH", crate::harness::local_launch::child_path());
+    let grouped = cfg!(unix) && (register_process.is_some() || history_only);
+    #[cfg(unix)]
+    if grouped {
+        cmd.process_group(0);
+    }
     // Secrets (MCP tokens) travel only through the
     // environment and stdin.
     for key in &config.env_remove {
@@ -1023,6 +1117,16 @@ pub(crate) async fn run_session(
         }
     };
     let pid = child.id().unwrap_or(0);
+    if let Some(register) = register_process {
+        let registered = tokio::task::spawn_blocking(move || register(pid))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        if let Err(error) = registered {
+            wait_for_child(child, label, pid, grouped, Some(Instant::now())).await;
+            return fail(format!("register {label} process: {error}"));
+        }
+    }
     let (Some(stdout), Some(stderr), Some(stdin)) =
         (child.stdout.take(), child.stderr.take(), child.stdin.take())
     else {
@@ -1075,6 +1179,9 @@ pub(crate) async fn run_session(
         config,
         secrets,
         bound_worker_writes,
+        strict_resume,
+        history_only,
+        confirm_identity,
         stdin: Some(stdin),
         wire,
         events,
@@ -1099,27 +1206,22 @@ pub(crate) async fn run_session(
         next_request: 0,
         logged_methods: HashSet::new(),
     };
-    let normal = async {
-        let deadline = session.drive(stdout, commands, client_version).await;
-        let code = wait_for_child(&mut child, label, pid, deadline).await;
-        (code, deadline)
-    };
-    let (code, deadline) = tokio::select! {
+    let deadline = tokio::select! {
         biased;
         _ = async {
             match shutdown {
                 Some(stop) => { let _ = stop.await; }
-                None => std::future::pending().await,
+                None => std::future::pending::<()>().await,
             }
         } => {
-            // The protocol future can be inside write_all. Dropping it releases
-            // the borrow so stdin closes immediately and the grace starts here.
+            // Drop the protocol future before closing stdin, even during a write.
             session.stdin = None;
-            let deadline = Some(Instant::now() + SHUTDOWN_GRACE);
-            (wait_for_child(&mut child, label, pid, deadline).await, deadline)
+            Some(Instant::now() + SHUTDOWN_GRACE)
         }
-        result = normal => result,
+        deadline = session.drive(stdout, commands, client_version) => deadline,
     };
+    let reap_deadline = deadline.or_else(|| grouped.then(|| Instant::now() + SHUTDOWN_GRACE));
+    let code = wait_for_child(child, label, pid, grouped, reap_deadline).await;
     let stderr_result = if bound_worker_writes {
         // Another process may have inherited stderr from the now-reaped child.
         let deadline = deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
@@ -1166,11 +1268,41 @@ pub(crate) async fn run_session(
 }
 
 async fn wait_for_child(
-    child: &mut Child,
+    mut child: Child,
     label: &str,
     pid: u32,
+    grouped: bool,
     deadline: Option<Instant>,
 ) -> Option<i32> {
+    #[cfg(unix)]
+    if grouped {
+        let group = crate::worker_process::OwnedProcessGroup::new(child, true);
+        let wait = || async {
+            loop {
+                if let Some(status) = group.try_wait()? {
+                    return Ok(status);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let status = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    if let Err(error) = group.kill() {
+                        acp_log(&format!("kill {label} group {pid}: {error}"));
+                        return None;
+                    }
+                    wait().await
+                }
+            }
+        } else {
+            wait().await
+        };
+        return exit_code(status, label, pid);
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
     let status = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(status) => status,
@@ -1187,6 +1319,14 @@ async fn wait_for_child(
     } else {
         child.wait().await
     };
+    exit_code(status, label, pid)
+}
+
+fn exit_code(
+    status: std::io::Result<std::process::ExitStatus>,
+    label: &str,
+    pid: u32,
+) -> Option<i32> {
     match status {
         Ok(status) => status.code(),
         Err(e) => {

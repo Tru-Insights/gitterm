@@ -443,7 +443,18 @@ impl TaskHostOwner {
                 busy,
                 turn_ended,
                 rate_limit_json,
+                acp_awaiting_input,
+                acp_attention,
             } => {
+                if let Some(awaiting) = acp_awaiting_input {
+                    crate::chat::acp_host_attention(
+                        &session_uid,
+                        busy,
+                        awaiting,
+                        acp_attention,
+                        cx,
+                    );
+                }
                 if !self.agent.linked() {
                     return;
                 }

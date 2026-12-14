@@ -1758,7 +1758,17 @@ impl crate::Shell {
             session_id: tab.chat_session_id.clone(),
             records: vec![],
         };
-        let remote = self.remote_chat_binding(workspace, cx)?;
+        let acp = tab.agent_config.as_ref().is_some_and(|config| {
+            matches!(
+                config.backend(),
+                gitterm_core::chat::types::AgentBackend::Acp(_)
+            )
+        });
+        let remote = if acp {
+            None
+        } else {
+            self.remote_chat_binding(workspace, cx)?
+        };
         let claude = tab.agent_config.as_ref().is_some_and(|config| {
             config.backend() == gitterm_core::chat::types::AgentBackend::Claude
         });
@@ -3381,7 +3391,7 @@ impl crate::Shell {
         let Some(cwd) = self.data.terminal_cwd(workspace, cx) else {
             return;
         };
-        let mut tab = crate::chat::resume::tab(&cwd, fresh_target().session_uid, None);
+        let mut tab = crate::chat::resume::tab(&cwd, uuid::Uuid::new_v4().to_string(), None);
         tab.agent_config = Some(gitterm_core::harness::acp_launch::new_chat_config(
             &self.chat_defaults,
             agent,

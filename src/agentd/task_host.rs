@@ -619,7 +619,7 @@ impl AgentDeliverySink {
         let Some(local) = self.0.upgrade() else {
             return Ok(None);
         };
-        if let Some((_, activity)) = local.delivery_target(uid) {
+        if let Some((_, activity, _)) = local.delivery_target(uid) {
             return Ok(activity.map(|activity| DeliveryChatState {
                 busy: !admission.allows(activity),
             }));
@@ -649,7 +649,7 @@ impl AgentDeliverySink {
             if let Some(receipt) = self.receipt(&request.id)? {
                 return Ok(receipt);
             }
-            if let Some((_, activity)) = local.delivery_target(&request.session_uid) {
+            if let Some((_, activity, _)) = local.delivery_target(&request.session_uid) {
                 if activity.is_none() {
                     return Ok(DeliveryStatus::Held);
                 }
@@ -693,7 +693,7 @@ impl DeliverySink for AgentDeliverySink {
     }
 }
 
-pub(super) struct WorkerResultSink(AgentDeliverySink);
+pub(super) struct WorkerResultSink(pub(super) AgentDeliverySink);
 
 impl DeliverySink for WorkerResultSink {
     fn chat_state(&self, uid: &str) -> Result<Option<DeliveryChatState>, String> {

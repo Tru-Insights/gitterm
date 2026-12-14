@@ -33,6 +33,9 @@ service GitTermAgent {
   // detaches. Before that capability the process lived as long as the
   // stream.
   rpc ClaudeChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  // ACP uses the same sequenced event transport and has separate admission.
+  rpc AcpChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  rpc StopAcpChat(StopAcpChatRequest) returns (StopAcpChatResponse);
   // A Claude session's transcript, parsed into the chat timeline.
   rpc ClaudeChatHistory(ClaudeChatHistoryRequest) returns (ClaudeChatHistoryResponse);
   // The Claude chats the agent is running (capability
@@ -303,6 +306,13 @@ message ClaudeChatClientMessage {
   }
 }
 
+message StopAcpChatRequest {
+  string session_uid = 1;
+  bool close_tab = 2;
+}
+
+message StopAcpChatResponse {}
+
 message ClaudeChatAttach {
   // A chat id from an earlier `opened`: attach to that chat, NOT_FOUND when
   // it is no longer running. Empty: start from start_json, which attaches
@@ -314,6 +324,7 @@ message ClaudeChatAttach {
   optional uint64 after_seq = 2;
   // The start config JSON, as in start_json. Required when chat_id is empty.
   string start_json = 3;
+  optional string runtime_generation = 4;
 }
 
 message ClaudeChatServerMessage {
@@ -348,6 +359,7 @@ message ClaudeChatOpened {
   bool gap = 5;
   // A saved chat may be attached for history without authorizing a resume.
   optional string read_only_reason = 6;
+  optional string runtime_generation = 7;
 }
 
 message ClaudeChatHistoryRequest {
@@ -507,6 +519,13 @@ message ChatState {
   bool busy = 2;
   bool turn_ended = 3;
   optional string rate_limit_json = 4;
+  optional bool acp_awaiting_input = 5;
+  optional AcpAttention acp_attention = 6;
+}
+enum AcpAttention {
+  ACP_ATTENTION_UNSPECIFIED = 0;
+  ACP_ATTENTION_COMPLETED = 1;
+  ACP_ATTENTION_FAILED = 2;
 }
 message DeliveryResult {
   string id = 1;

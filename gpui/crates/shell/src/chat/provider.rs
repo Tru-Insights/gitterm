@@ -492,6 +492,7 @@ pub(super) fn start_live_claimed(
     ))
 }
 
+#[cfg(test)]
 pub(super) struct LiveInstructions {
     pub workspace_off: bool,
     pub places: Option<gitterm_core::guidelines::DocumentPlaces>,

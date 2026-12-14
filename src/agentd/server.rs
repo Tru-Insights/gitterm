@@ -99,6 +99,18 @@ pub struct GitTermAgentService {
 }
 
 impl GitTermAgentService {
+    /// A Preview agent confines one Claude chat, so it never hosts ACP
+    /// providers, even for a caller that ignores the capability list.
+    #[allow(clippy::result_large_err)]
+    fn refuse_acp_in_preview(&self) -> Result<(), Status> {
+        if self.preview_session.is_some() {
+            return Err(Status::permission_denied(
+                "a Preview agent does not host ACP chats",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(agent_name: String) -> Self {
         Self::with_claude_chat_limits(agent_name, ChatLimits::default())
     }
@@ -415,11 +427,11 @@ impl GitTermAgentService {
     fn checkout_grants(
         workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
     ) -> std::collections::BTreeSet<PathBuf> {
-        std::iter::once(&workspace.dir)
-            .chain(&workspace.repos)
-            .filter_map(|grant| std::fs::canonicalize(grant).ok())
-            .filter(|grant| grant.is_dir())
-            .collect()
+        gitterm_core::remote::phone::agent_host::workspace_checkout_dirs(
+            &workspace.dir,
+            &workspace.repos,
+        )
+        .collect()
     }
 
     #[allow(clippy::result_large_err)]
@@ -589,9 +601,23 @@ impl GitTermAgentService {
         .map_err(|error| Status::internal(format!("open registered Claude chat: {error}")))?
     }
 
-    pub fn with_local_host(mut self, root: &Path, token: String) -> Result<Self, String> {
-        let host =
-            super::local_host::LocalHost::new(&self.claude_chats, root, self.agent_name.clone())?;
+    pub fn with_local_host(self, root: &Path, token: String) -> Result<Self, String> {
+        let workspace_root = self.workspace_config_root.clone();
+        self.with_local_host_at(root, token, workspace_root)
+    }
+
+    fn with_local_host_at(
+        mut self,
+        root: &Path,
+        token: String,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let host = super::local_host::LocalHost::new_with_workspace_root(
+            &self.claude_chats,
+            root,
+            self.agent_name.clone(),
+            workspace_root,
+        )?;
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
         Ok(self)
@@ -875,6 +901,9 @@ impl GitTermAgent for GitTermAgentService {
         }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
+            if self.preview_session.is_none() {
+                capabilities.push(gitterm_core::harness::remote_chat::ACP_CHAT_CAPABILITY.into());
+            }
             capabilities
                 .push(gitterm_core::harness::remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY.into());
         }
@@ -1520,13 +1549,15 @@ impl GitTermAgent for GitTermAgentService {
                             Status::internal(format!("restore Claude chat: {error}"))
                         })??;
                     }
-                    let attachment =
-                        self.claude_chats
-                            .attach(&chat_id, after_seq)
-                            .ok_or_else(|| {
-                                eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
-                                Status::not_found(format!("no running Claude chat {chat_id}"))
-                            })?;
+                    let attachment = self
+                        .claude_chats
+                        .get(&chat_id)
+                        .filter(|chat| !chat.is_acp())
+                        .and_then(|chat| chat.attach(after_seq, true))
+                        .ok_or_else(|| {
+                            eprintln!("[agent] claude_chat: attach to {chat_id}: not running");
+                            Status::not_found(format!("no running Claude chat {chat_id}"))
+                        })?;
                     eprintln!(
                     "[agent] claude_chat {chat_id}: a client reattached after seq {after_seq:?}"
                 );
@@ -1535,35 +1566,94 @@ impl GitTermAgent for GitTermAgentService {
             }
         };
 
-        // Commands are read on their own task so the relay selects over
-        // two channels rather than over the gRPC stream.
-        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<ClaudeChatInput>();
-        tokio::spawn(async move {
-            loop {
-                let next = match input.message().await {
-                    Ok(Some(message)) => ClaudeChatInput::Message(message),
-                    Ok(None) => ClaudeChatInput::Closed(None),
-                    Err(status) => ClaudeChatInput::Closed(Some(status.to_string())),
-                };
-                let closed = matches!(next, ClaudeChatInput::Closed(_));
-                if input_tx.send(next).is_err() || closed {
-                    break;
-                }
-            }
-        });
-
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
         let registered = self
             .local
             .as_ref()
             .and_then(|(host, _)| host.durable_start(&attachment.opened.chat_id))
             .map(|start| (self.clone(), start, local));
-        tokio::spawn(relay_claude_chat(
-            attachment, sequenced, registered, input_rx, tx,
-        ));
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(chat_stream(
+            input, attachment, sequenced, registered,
         )))
+    }
+
+    type AcpChatStream = Self::ClaudeChatStream;
+
+    #[allow(clippy::result_large_err)] // Keep the admission status across the blocking task.
+    async fn acp_chat(
+        &self,
+        request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
+    ) -> Result<Response<Self::AcpChatStream>, Status> {
+        self.refuse_acp_in_preview()?;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "AcpChat requires the local owner token",
+            ));
+        }
+        let host = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("local agent host unavailable"))?
+            .0
+            .clone();
+        let root = self.workspace_config_root()?.to_path_buf();
+        let mut input = request.into_inner();
+        let Some(claude_chat_client_message::Message::Attach(attach)) =
+            input.message().await?.and_then(|first| first.message)
+        else {
+            return Err(Status::invalid_argument(
+                "ACP stream requires a sequenced open",
+            ));
+        };
+        use super::local_host::acp::OpenAcp;
+        let opened = tokio::task::spawn_blocking(move || {
+            if attach.chat_id.is_empty() {
+                let start = serde_json::from_str(&attach.start_json)
+                    .map_err(|_| Status::invalid_argument("invalid ACP open JSON"))?;
+                host.open_durable_acp(root, start, Some(attach.after_seq.unwrap_or(0)), None)
+            } else {
+                if !attach.start_json.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "ACP attach cannot change launch configuration",
+                    ));
+                }
+                host.attach_acp(
+                    root,
+                    &attach.chat_id,
+                    Some(attach.after_seq.unwrap_or(0)),
+                    attach.runtime_generation.as_deref(),
+                )
+            }
+        })
+        .await
+        .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
+        Ok(Response::new(match opened {
+            OpenAcp::Live(attachment) => chat_stream(input, *attachment, true, None),
+            OpenAcp::History { launch, reason } => acp_history_stream(*launch, reason),
+        }))
+    }
+
+    #[allow(clippy::result_large_err)] // Keep the shutdown status across the blocking task.
+    async fn stop_acp_chat(
+        &self,
+        request: Request<super::protocol::v6::StopAcpChatRequest>,
+    ) -> Result<Response<super::protocol::v6::StopAcpChatResponse>, Status> {
+        self.refuse_acp_in_preview()?;
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "StopAcpChat requires the local owner token",
+            ));
+        }
+        let host = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("local agent host unavailable"))?
+            .0
+            .clone();
+        let request = request.into_inner();
+        tokio::task::spawn_blocking(move || host.stop_acp(&request.session_uid, request.close_tab))
+            .await
+            .map_err(|error| Status::internal(format!("stop ACP chat: {error}")))??;
+        Ok(Response::new(super::protocol::v6::StopAcpChatResponse {}))
     }
 
     async fn list_claude_chats(
@@ -1830,6 +1920,58 @@ pub(super) fn validate_claude_session_id(session_id: &str) -> Result<(), Status>
 
 type ChatTx = tokio::sync::mpsc::Sender<Result<ClaudeChatServerMessage, Status>>;
 
+fn acp_history_stream(
+    launch: gitterm_core::harness::acp_launch::Launch,
+    reason: &'static str,
+) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(ClaudeChatServerMessage {
+                opened: Some(ClaudeChatOpened {
+                    read_only_reason: Some(reason.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .is_err()
+            || send_stream_notice(
+                &tx,
+                &HarnessEvent::ReadOnly {
+                    reason: reason.into(),
+                },
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let (_commands, input) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(gitterm_core::harness::acp::run_worker_session_harness(
+            launch, input, events, shutdown,
+        ));
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                event = received.recv() => {
+                    let Some(event) = event else { break };
+                    if send_stream_notice(&tx, &event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(stop);
+        if let Err(error) = worker.await {
+            eprintln!("[ACP] history replay task: {error}");
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
 /// A relayed event as this stream sends it.
 fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMessage {
     ClaudeChatServerMessage {
@@ -1883,6 +2025,34 @@ async fn send_live(
 /// stream), the redelivered standing events, the replay, then live events
 /// and the client's commands, until the chat exits or the client goes.
 /// Ending the stream, from either side, only detaches; the chat runs on.
+fn chat_stream(
+    mut input: tonic::Streaming<ClaudeChatClientMessage>,
+    attachment: ChatAttachment,
+    sequenced: bool,
+    registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
+) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
+    // Read commands independently so a canceled RPC read cannot lose a message.
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let next = match input.message().await {
+                Ok(Some(message)) => ClaudeChatInput::Message(message),
+                Ok(None) => ClaudeChatInput::Closed(None),
+                Err(status) => ClaudeChatInput::Closed(Some(status.to_string())),
+            };
+            let closed = matches!(next, ClaudeChatInput::Closed(_));
+            if input_tx.send(next).is_err() || closed {
+                break;
+            }
+        }
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    tokio::spawn(relay_claude_chat(
+        attachment, sequenced, registered, input_rx, tx,
+    ));
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
 async fn relay_claude_chat(
     mut attachment: ChatAttachment,
     sequenced: bool,
@@ -1892,6 +2062,21 @@ async fn relay_claude_chat(
 ) {
     let chat_id = attachment.opened.chat_id.clone();
     let gone = |why: &str| eprintln!("[agent] claude_chat {chat_id}: {why}; detaching");
+    // A rotated segment or a saturated journal is an ordinary replay gap.
+    // Resolve that before announcing the position to the client.
+    let journal = if let Some(mut journal) = attachment.journal_replay.take() {
+        match journal.events.recv().await {
+            Some(Ok(first)) => {
+                attachment.opened.gap = false;
+                attachment.redelivered = journal.redelivered;
+                attachment.replay = journal.tail;
+                Some((first, journal.events, journal.through))
+            }
+            Some(Err(_)) | None => None,
+        }
+    } else {
+        None
+    };
     if sequenced {
         let opened = &attachment.opened;
         let message = ClaudeChatServerMessage {
@@ -1901,6 +2086,7 @@ async fn relay_claude_chat(
                 claude_session_id: opened.claude_session_id.clone().unwrap_or_default(),
                 head_seq: opened.head_seq,
                 gap: opened.gap,
+                runtime_generation: opened.runtime_generation.clone(),
                 read_only_reason: opened.read_only_reason.clone(),
             }),
             ..Default::default()
@@ -1915,6 +2101,35 @@ async fn relay_claude_chat(
         }
     }
     let mut position = 0;
+    if let Some((first, mut journal, through)) = journal {
+        let mut next = Some(Ok(first));
+        while let Some(event) = next {
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    let _ = tx.send(Err(Status::data_loss(error))).await;
+                    return;
+                }
+            };
+            position = event.seq;
+            if tx
+                .send(Ok(chat_event_message(&event, false)))
+                .await
+                .is_err()
+            {
+                return gone("client went away during journal replay");
+            }
+            next = journal.recv().await;
+        }
+        if position != through {
+            let _ = tx
+                .send(Err(Status::data_loss(
+                    "ACP journal replay did not reach the buffer floor",
+                )))
+                .await;
+            return;
+        }
+    }
     match send_live(&tx, std::mem::take(&mut attachment.replay), &mut position).await {
         Ok(true) => return,
         Ok(false) => {}
@@ -2497,11 +2712,20 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
 
     let expected_token = Arc::new(config.auth_token.clone());
     let own_token = super::local_host::own_token(&config.store_dir)?;
+    // Hold the fence across recovery, serving and provider shutdown. A second
+    // agent pointed at this store must never signal first agent's live providers.
+    let _acp_store =
+        gitterm_core::state_lock::StateLock::acquire_named(&config.store_dir, ".acp-chats.lock")
+            .map_err(|error| error.to_string())?;
+    let acp_workspace_root = config
+        .phone
+        .as_ref()
+        .and_then(|phone| phone.app_config_root.clone());
     let mut service = GitTermAgentService::with_claude_chat_limits(
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
-    .with_local_host(&config.store_dir, own_token.clone())?;
+    .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
     {
         service.catalog = Some(
@@ -2604,6 +2828,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     }
 
     let claude_chats = service.claude_chats.clone();
+    let shutdown_chats = claude_chats.clone();
     let reaper = tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLAUDE_CHAT_REAP_INTERVAL);
         loop {
@@ -2649,9 +2874,11 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
+    let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = tasks {
         tasks.shutdown().await?;
     }
+    acp_drained?;
     served?;
 
     Ok(())
@@ -3054,6 +3281,42 @@ mod tests {
                 });
             assert_eq!(service.is_local(&request), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn preview_agent_refuses_acp_rpcs_from_its_local_owner() {
+        use super::super::protocol::v6::git_term_agent_server::GitTermAgent as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut service = GitTermAgentService::new("fixture".into())
+            .with_local_host(root.path(), "own-token".into())
+            .unwrap();
+        let local_stop = || {
+            let mut request = Request::new(super::super::protocol::v6::StopAcpChatRequest {
+                session_uid: "10000000-0000-4000-8000-000000000001".into(),
+                close_tab: false,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer own-token".parse().unwrap());
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some("127.0.0.1:1234".parse().unwrap()),
+                });
+            request
+        };
+        let before = service.stop_acp_chat(local_stop()).await;
+        assert!(
+            !matches!(&before, Err(status) if status.message().contains("Preview")),
+            "{before:?}"
+        );
+        service.preview_session = Some(("preview".into(), "workspace".into()));
+        let status = service.stop_acp_chat(local_stop()).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.message(), "a Preview agent does not host ACP chats");
+        assert!(service.refuse_acp_in_preview().is_err());
     }
 
     #[test]
@@ -3462,6 +3725,7 @@ mod tests {
                 super::super::protocol::v6::ClaudeChatAttach {
                     chat_id: chat_id.to_string(),
                     after_seq,
+                    runtime_generation: None,
                     start_json: start.to_string(),
                 },
             )),

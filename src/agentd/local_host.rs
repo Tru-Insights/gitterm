@@ -1,4 +1,5 @@
 //! Local app link, persisted launch policy and delivery receipts.
+pub(super) mod acp;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -37,6 +38,8 @@ struct Record {
     #[serde(skip)]
     recovery_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp: Option<acp::Registration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     phone_start: Option<PhoneStartRecord>,
 }
 
@@ -58,9 +61,10 @@ impl Record {
     }
 
     fn is_persistable(&self) -> bool {
-        self.start.persist
-            && (self.is_durable() || self.is_confirmed())
-            && !self.is_phone_terminal()
+        self.acp.is_some()
+            || (self.start.persist
+                && (self.is_durable() || self.is_confirmed())
+                && !self.is_phone_terminal())
     }
 
     fn is_durable(&self) -> bool {
@@ -169,6 +173,10 @@ fn write_closed(path: &Path, closed: &HashMap<String, u64>) -> Result<(), String
 
 use gitterm_core::session::valid_task_host_uid;
 
+/// Test stand-in for the Iced probe.
+#[cfg(test)]
+type AcpTestProbe = fn(&Path) -> Result<bool, String>;
+
 pub struct LocalHost {
     chats: Weak<ClaudeChatRegistry>,
     pub proxy: McpProxy,
@@ -176,6 +184,13 @@ pub struct LocalHost {
     link: Mutex<LinkState>,
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
+    acp_path: PathBuf,
+    acp_replay: Option<PathBuf>,
+    acp_recovery: Mutex<()>,
+    acp_exit: std::sync::Condvar,
+    #[cfg(test)]
+    acp_test_probe: Option<AcpTestProbe>,
+    workspace_root: Option<PathBuf>,
     delivery_path: PathBuf,
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
@@ -217,23 +232,37 @@ impl Drop for LinkGuard {
 }
 
 impl LocalHost {
+    #[cfg(test)]
     pub fn new(
         chats: &Arc<ClaudeChatRegistry>,
         root: &Path,
         machine: String,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_workspace_root(chats, root, machine, None)
+    }
+
+    pub(super) fn new_with_workspace_root(
+        chats: &Arc<ClaudeChatRegistry>,
+        root: &Path,
+        machine: String,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>, String> {
         let path = root.join("chats.json");
-        let records: Vec<Record> = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                format!(
-                    "read registry {}: invalid JSON at {}:{}",
-                    path.display(),
-                    e.line(),
-                    e.column()
-                )
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(format!("read registry {}: {e}", path.display())),
+        let acp_path = root.join("acp-chats.json");
+        let records = read_records(&path)?;
+        let mut acp_records = read_records(&acp_path)?;
+        if records.iter().any(|record| record.acp.is_some())
+            || acp_records.iter().any(|record| record.acp.is_none())
+        {
+            return Err("chat record is in the wrong backend registry file".into());
+        }
+        let acp_replay = root.join("acp-replay");
+        let acp_replay = match prepare_acp_replay(&acp_replay) {
+            Ok(()) => Some(acp_replay),
+            Err(error) => {
+                eprintln!("[ACP] {}: {error}", acp_replay.display());
+                None
+            }
         };
         let delivery_path = root.join("deliveries.json");
         let closed_path = root.join("closed-chats.json");
@@ -255,6 +284,8 @@ impl LocalHost {
                 ))
             }
         };
+        let now = close_time();
+        acp::recover_records(&acp_path, &mut acp_records, &closed, now)?;
         // Finish every durable intent before expiring tombstones or restoring any chat.
         let before = records.len();
         let records: Vec<_> = records
@@ -276,7 +307,7 @@ impl LocalHost {
                 .map_err(|e| format!("encode chat registry recovery: {e}"))?;
             atomic_write(&path, &bytes)?;
         }
-        let pruned = prune_closed(&mut closed, close_time());
+        let pruned = prune_closed(&mut closed, now);
         if legacy || pruned {
             write_closed(&closed_path, &closed)?;
         }
@@ -317,6 +348,13 @@ impl LocalHost {
             }),
             records: Mutex::default(),
             path,
+            acp_path,
+            acp_replay,
+            acp_recovery: Mutex::new(()),
+            acp_exit: std::sync::Condvar::new(),
+            #[cfg(test)]
+            acp_test_probe: None,
+            workspace_root,
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
@@ -328,26 +366,33 @@ impl LocalHost {
         });
         let mut uids = HashSet::new();
         let mut ids = HashSet::new();
-        for mut record in records {
+        for mut record in records.into_iter().chain(acp_records) {
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
-            validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
             if !ids.insert(record.chat_id.clone())
-                || (!record.is_phone_terminal() && !uids.insert(record.start.session_uid.clone()))
+                || (!record.is_phone_terminal()
+                    && !record
+                        .acp
+                        .as_ref()
+                        .is_some_and(acp::Registration::is_closed)
+                    && !uids.insert(record.start.session_uid.clone()))
             {
                 return Err("duplicate persisted chat identity".into());
             }
-            if record.is_persistable() {
-                if record.confirmed && record.start.resume.is_none() {
+            if record.acp.is_none() {
+                validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
+                if record.is_persistable() {
+                    if record.confirmed && record.start.resume.is_none() {
+                        return Err("registry contains a non-resumable chat".into());
+                    }
+                    if record.is_confirmed() {
+                        host.restore_record(chats, &record, true)?;
+                    } else {
+                        record.recovery_required = true;
+                    }
+                } else if record.phone_start.is_none() {
                     return Err("registry contains a non-resumable chat".into());
                 }
-                if record.is_confirmed() {
-                    host.restore_record(chats, &record, true)?;
-                } else {
-                    record.recovery_required = true;
-                }
-            } else if record.phone_start.is_none() {
-                return Err("registry contains a non-resumable chat".into());
             }
             host.records
                 .lock()
@@ -361,6 +406,30 @@ impl LocalHost {
 
     pub(super) fn owns_tasks(&self) -> bool {
         self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    fn record_tab_close(&self, uid: &str) -> Result<bool, String> {
+        let mut closed = self.closed.lock().expect("requested closes poisoned");
+        let now = close_time();
+        let mut next = closed.clone();
+        let pruned = prune_closed(&mut next, now);
+        let inserted = !next.contains_key(uid);
+        if inserted {
+            if next.len() == MAX_CLOSED_CHATS {
+                let oldest = next
+                    .iter()
+                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                    .map(|(uid, _)| uid.clone())
+                    .expect("full close log");
+                next.remove(&oldest);
+            }
+            next.insert(uid.to_owned(), now);
+        }
+        if inserted || pruned {
+            write_closed(&self.closed_path, &next)?;
+            *closed = next;
+        }
+        Ok(inserted)
     }
 
     /// A close becomes visible after registry removal commits; startup finishes
@@ -378,9 +447,9 @@ impl LocalHost {
         closed
             .keys()
             .filter(|uid| {
-                !records
-                    .values()
-                    .any(|r| &r.start.session_uid == *uid && !r.is_phone_terminal())
+                !records.values().any(|r| {
+                    r.acp.is_none() && &r.start.session_uid == *uid && !r.is_phone_terminal()
+                })
             })
             .cloned()
             .collect()
@@ -510,7 +579,7 @@ impl LocalHost {
         };
         let records = self.records.lock().expect("registry poisoned");
         chats
-            .list()
+            .list_with_acp()
             .into_iter()
             .filter(|chat| {
                 records
@@ -561,6 +630,8 @@ impl LocalHost {
                 busy: false,
                 turn_ended: true,
                 rate_limit_json: None,
+                acp_attention: None,
+                acp_awaiting_input: None,
             })
             .collect();
         app.panes = panes.chats;
@@ -747,6 +818,9 @@ impl LocalHost {
                 .values_mut()
                 .find(|r| r.start.session_uid == start.session_uid && !r.is_phone_terminal())
             {
+                if record.acp.is_some() {
+                    return Err(Status::already_exists("session UID belongs to an ACP chat"));
+                }
                 let same_workspace = if record.is_durable() {
                     record.start.workspace_uid == start.workspace_uid
                 } else {
@@ -866,6 +940,7 @@ impl LocalHost {
                 start,
                 confirmed: legacy,
                 allowed_tools_set: true,
+                acp: None,
                 legacy_pending,
                 recovery_required: false,
                 phone_start: None,
@@ -1070,6 +1145,7 @@ impl LocalHost {
             start,
             confirmed: false,
             allowed_tools_set: false,
+            acp: None,
             legacy_pending: false,
             recovery_required: false,
             phone_start: Some(PhoneStartRecord {
@@ -1144,6 +1220,9 @@ impl LocalHost {
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if records.contains_key(&format!("acp-{}", start.session_uid)) {
+            return Err(Status::already_exists("session UID belongs to an ACP chat"));
+        }
         if records
             .values()
             .any(|record| record.is_durable() && record.start.session_uid == start.session_uid)
@@ -1188,6 +1267,7 @@ impl LocalHost {
                         start,
                         confirmed,
                         allowed_tools_set: !from_workspace,
+                        acp: None,
                         legacy_pending: false,
                         recovery_required: false,
                         phone_start: None,
@@ -1238,7 +1318,7 @@ impl LocalHost {
         let records = self.records.lock().expect("registry poisoned");
         let record = records
             .get(chat_id)
-            .filter(|record| record.is_persistable());
+            .filter(|record| record.acp.is_none() && record.is_persistable());
         if let Some(record) = record {
             let allowed = self.owns_tasks()
                 || !record.start.gitterm_tools
@@ -1444,7 +1524,11 @@ impl LocalHost {
         let id = record.chat_id.clone();
         if without_tools {
             record.start.gitterm_tools = false;
-            self.write_records(&records).map_err(Status::internal)?;
+            if record.acp.is_some() {
+                self.write_acp_records(&records).map_err(Status::internal)?;
+            } else {
+                self.write_records(&records).map_err(Status::internal)?;
+            }
         }
         drop(records);
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
@@ -1483,13 +1567,14 @@ impl LocalHost {
         }
     }
     fn registered(&self, chat_id: &str) {
-        if !self
-            .records
-            .lock()
-            .expect("registry poisoned")
-            .get(chat_id)
-            .is_some_and(|record| record.start.gitterm_tools)
-        {
+        let (tools, acp) = {
+            let records = self.records.lock().expect("registry poisoned");
+            let Some(record) = records.get(chat_id) else {
+                return;
+            };
+            (record.start.gitterm_tools, record.acp.is_some())
+        };
+        if !tools && !acp {
             return;
         }
         let Some(info) = self
@@ -1504,30 +1589,37 @@ impl LocalHost {
         if link.sender.is_none() {
             return;
         }
-        if !link.replay_done {
-            link.replayed.insert(info.session_uid.clone());
+        if tools {
+            if !link.replay_done {
+                link.replayed.insert(info.session_uid.clone());
+            }
+            link.announced.insert(info.session_uid.clone());
         }
-        link.announced.insert(info.session_uid.clone());
         let sender = link.sender.as_ref().expect("linked sender");
-        let _ = sender.send(Ok(TaskHostEvent {
-            message: Some(task_host_event::Message::ChatRegistered(ChatRegistered {
-                session_uid: info.session_uid.clone(),
-                chat_session_id: info.claude_session_id.clone().unwrap_or_default(),
-                agent_chat_id: info.chat_id,
-                claude_session_id: info.claude_session_id,
-                workspace: info.workspace,
-                cwd: info.cwd,
-            })),
-        }));
+        if tools {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::ChatRegistered(ChatRegistered {
+                    session_uid: info.session_uid.clone(),
+                    chat_session_id: info.claude_session_id.clone().unwrap_or_default(),
+                    agent_chat_id: info.chat_id,
+                    claude_session_id: info.claude_session_id,
+                    workspace: info.workspace,
+                    cwd: info.cwd,
+                })),
+            }));
+        }
         let _ = sender.send(Ok(TaskHostEvent {
             message: Some(task_host_event::Message::ChatState(ChatState {
                 session_uid: info.session_uid,
                 busy: info.activity != ChatActivity::Idle,
                 turn_ended: false,
                 rate_limit_json: None,
+                acp_attention: None,
+                acp_awaiting_input: acp.then_some(info.activity == ChatActivity::AwaitingInput),
             })),
         }));
     }
+
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
@@ -1535,17 +1627,27 @@ impl LocalHost {
     }
 
     // A known target can be unavailable while its saved registration is read-only.
-    pub(super) fn delivery_target(&self, uid: &str) -> Option<(String, Option<ChatActivity>)> {
+    pub(super) fn delivery_target(
+        &self,
+        uid: &str,
+    ) -> Option<(String, Option<ChatActivity>, bool)> {
         let records = self.records.lock().expect("registry poisoned");
         let record = records
             .values()
             .find(|record| record.start.session_uid == uid && record.start.gitterm_tools)?;
+        if let Some(acp) = &record.acp {
+            return Some((
+                record.chat_id.clone(),
+                (!acp.is_closed()).then_some(ChatActivity::Idle),
+                true,
+            ));
+        }
         let activity = match self.chats.upgrade()?.get(&record.chat_id) {
             Some(chat) => chat.delivery_activity(uid),
             None if record.is_confirmed() && !record.legacy_pending => Some(ChatActivity::Idle),
             None => None,
         };
-        Some((record.chat_id.clone(), activity))
+        Some((record.chat_id.clone(), activity, false))
     }
 
     #[allow(clippy::result_large_err)]
@@ -1581,7 +1683,7 @@ impl LocalHost {
             return Ok(());
         }
         // Keep the chosen registration even if the tab is rebound before submission.
-        let chat_id = self.delivery_target(&request.session_uid).map(|(id, _)| id);
+        let destination = self.delivery_target(&request.session_uid);
         link.deliveries.insert(
             request.id.clone(),
             LoggedDelivery {
@@ -1599,9 +1701,7 @@ impl LocalHost {
         drop(link);
         let host = self.clone();
         tokio::spawn(async move {
-            let mut result = host
-                .deliver_inner(&request, chat_id.as_deref(), admission)
-                .await;
+            let mut result = host.deliver_inner(&request, destination, admission).await;
             let mut link = host.link.lock().expect("task link poisoned");
             let row = link
                 .deliveries
@@ -1633,9 +1733,9 @@ impl LocalHost {
         )
     }
     async fn deliver_inner(
-        &self,
+        self: &Arc<Self>,
         request: &TaskHostDeliver,
-        chat_id: Option<&str>,
+        destination: Option<(String, Option<ChatActivity>, bool)>,
         admission: DeliveryAdmission,
     ) -> DeliveryResult {
         let failure = |detail: String| DeliveryResult {
@@ -1646,14 +1746,47 @@ impl LocalHost {
         let Some(chats) = self.chats.upgrade() else {
             return failure("agent shutting down".into());
         };
-        let Some(id) = chat_id else {
+        let Some((id, _, acp)) = destination else {
             return failure("unknown agent chat session_uid".into());
         };
-        if let Err(error) = self.restore_missing(id) {
-            return failure(error.message().into());
-        }
-        let Some(chat) = chats.get(id) else {
-            return failure("chat is not running".into());
+        let (chat, admission) = if acp {
+            let chat = if let Some(chat) = chats.get(&id) {
+                chat
+            } else {
+                let host = self.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let root = match &host.workspace_root {
+                        Some(root) => root.clone(),
+                        None => gitterm_core::config_paths::desktop_config_dir()
+                            .map_err(|error| error.to_string())?
+                            .to_path_buf(),
+                    };
+                    match host
+                        .attach_acp(root, &id, None, None)
+                        .map_err(|error| error.message().to_owned())?
+                    {
+                        acp::OpenAcp::Live(attachment) => Ok(attachment.chat.clone()),
+                        acp::OpenAcp::History { reason, .. } => Err(reason.to_owned()),
+                    }
+                })
+                .await;
+                match result {
+                    Ok(Ok(chat)) => chat,
+                    Ok(Err(error)) => return failure(error),
+                    Err(error) => {
+                        return failure(format!("restore ACP delivery destination: {error}"))
+                    }
+                }
+            };
+            (chat, DeliveryAdmission::IdleOnly)
+        } else {
+            if let Err(error) = self.restore_missing(&id) {
+                return failure(error.message().into());
+            }
+            let Some(chat) = chats.get(&id) else {
+                return failure("chat is not running".into());
+            };
+            (chat, admission)
         };
         let (held, receipt) = chat.deliver_with(
             crate::harness::UserPrompt {
@@ -1694,13 +1827,57 @@ impl LocalHost {
         self.write_records(&records)
     }
     fn write_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
-        let rows: Vec<_> = records
-            .values()
-            .filter(|r| r.is_persistable() || r.phone_start.is_some())
-            .collect();
-        let bytes =
-            serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
-        atomic_write(&self.path, &bytes)
+        write_records_to(
+            &self.path,
+            records
+                .values()
+                .filter(|r| r.acp.is_none() && (r.is_persistable() || r.phone_start.is_some())),
+        )
+    }
+
+    fn write_acp_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
+        write_records_to(
+            &self.acp_path,
+            records.values().filter(|record| record.acp.is_some()),
+        )
+    }
+}
+
+fn prepare_acp_replay(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+                return Err("ACP replay path is not a directory".into());
+            }
+        }
+        Err(error) => return Err(format!("create ACP replay directory: {error}")),
+    }
+    gitterm_core::remote::phone::claude_chats::sweep_acp_journals(path)
+}
+
+fn write_records_to<'a>(
+    path: &Path,
+    records: impl Iterator<Item = &'a Record>,
+) -> Result<(), String> {
+    let rows: Vec<_> = records.collect();
+    let bytes =
+        serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
+    atomic_write(path, &bytes)
+}
+
+fn read_records(path: &Path) -> Result<Vec<Record>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "read registry {}: invalid JSON at {}:{}",
+                path.display(),
+                error.line(),
+                error.column()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("read registry {}: {error}", path.display())),
     }
 }
 
@@ -1709,7 +1886,8 @@ fn resumable_chat_id(records: &HashMap<String, Record>, resume: Option<&str>) ->
     records
         .values()
         .find(|record| {
-            record.start.persist
+            record.acp.is_none()
+                && record.start.persist
                 && record.start.resume.as_deref() == Some(resume)
                 && !record.is_phone_terminal()
         })
@@ -1899,6 +2077,8 @@ impl ChatEventWatcher for LocalHost {
                 session_uid: uid.clone(),
                 busy,
                 turn_ended: matches!(event, HarnessEvent::TurnCompleted { .. }),
+                acp_attention: None,
+                acp_awaiting_input: None,
                 rate_limit_json: match event {
                     HarnessEvent::TurnCompleted {
                         rate_limit: Some(reading),
@@ -1917,27 +2097,7 @@ impl ChatEventWatcher for LocalHost {
         let Some(record) = rows.get(chat_id) else {
             return Ok(());
         };
-        let mut closed = self.closed.lock().expect("requested closes poisoned");
-        let now = close_time();
-        let mut next = closed.clone();
-        let pruned = prune_closed(&mut next, now);
-        let inserted = !next.contains_key(&record.start.session_uid);
-        if inserted {
-            if next.len() == MAX_CLOSED_CHATS {
-                let oldest = next
-                    .iter()
-                    .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
-                    .map(|(uid, _)| uid.clone())
-                    .expect("full close log");
-                next.remove(&oldest);
-            }
-            next.insert(record.start.session_uid.clone(), now);
-        }
-        if inserted || pruned {
-            write_closed(&self.closed_path, &next)?;
-            *closed = next;
-        }
-        drop(closed);
+        self.record_tab_close(&record.start.session_uid)?;
         let record = rows.remove(chat_id).expect("record checked above");
         if let Some(terminal) = record.phone_terminal() {
             rows.insert(chat_id.into(), terminal);
@@ -3165,6 +3325,7 @@ mod tests {
                 start,
                 confirmed: true,
                 allowed_tools_set: true,
+                acp: None,
                 legacy_pending: false,
                 recovery_required: false,
                 phone_start: None,
@@ -3903,6 +4064,7 @@ mod tests {
                 start: options,
                 confirmed: true,
                 allowed_tools_set: true,
+                acp: None,
                 legacy_pending: false,
                 recovery_required: false,
                 phone_start: None,
