@@ -421,6 +421,20 @@ impl DeviceViews {
                     })
                 })
             })
+            .or_else(|| {
+                // Stage 4: the selected workspace was parked or closed (by
+                // any client). Select its neighbour, as the catalog's park
+                // transition does: its old open ordinal, kept in range.
+                let uid = local.as_ref().filter(|_| self.state.local.is_some())?;
+                let at = host.workspaces.iter().position(|row| {
+                    remote_host(row).is_none() && row.workspace_uid.as_ref() == Some(uid)
+                })?;
+                let before = host.workspaces[..at]
+                    .iter()
+                    .filter(|row| row.active)
+                    .count();
+                Some(before.min(active.clone().count().saturating_sub(1)))
+            })
             .unwrap_or(0);
         host
     }
@@ -864,6 +878,12 @@ fn device_selection_and_folds_come_from_the_shard_not_the_catalog() {
     catalog.active_workspace = 2;
     views.adopt_catalog_action(&before, &catalog);
     assert_eq!(shard.global()[SELECTED], json!({"workspace_uid": "uid-c"}));
+    assert_eq!(views.project(catalog.clone(), None).active_workspace, 2);
+
+    // Another client parks "C", this device's selection: its neighbour is
+    // selected (the catalog's park rule), not the first workspace.
+    catalog.workspaces.insert(2, row("D", "uid-d"));
+    catalog.workspaces[3].active = false;
     assert_eq!(views.project(catalog, None).active_workspace, 2);
 }
 

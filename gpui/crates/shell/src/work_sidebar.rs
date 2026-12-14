@@ -734,6 +734,7 @@ impl WorkSidebar {
         let focus = self.focus.clone();
         let mut requested_focus = focus.clone();
         let load_focus = !self.focus_loaded;
+        let stage4 = cx.try_global::<crate::stage4_live::Stage4Live>().cloned();
         // The catalog is already loaded. Never display an invented Repos 0
         // while the much larger transcript/Git load is pending.
         self.workspace.local = !saved.is_legacy_remote()
@@ -813,10 +814,16 @@ impl WorkSidebar {
             }
             cache.scope(|| {
                 let focus = if load_focus && saved.chats.is_empty() {
-                    crate::work_background::load_focus(
-                        &source.config,
-                        std::path::Path::new(&saved.dir),
-                    )
+                    match &stage4 {
+                        Some(live) => crate::work_background::shard_focus(
+                            live,
+                            saved.workspace_uid.as_deref(),
+                        ),
+                        None => crate::work_background::load_focus(
+                            &source.config,
+                            std::path::Path::new(&saved.dir),
+                        ),
+                    }
                 } else {
                     focus
                 };
@@ -1054,7 +1061,19 @@ impl WorkSidebar {
                 self.open.remove(&Fold::Focus);
                 self.focus = focus.clone();
                 self.focus_loaded = true;
+                let stage4 = cx.try_global::<crate::stage4_live::Stage4Live>().cloned();
                 if self.workspace.owned_chats.is_empty()
+                    && let Some(live) = stage4
+                {
+                    if let Some(uid) = self
+                        .source
+                        .as_ref()
+                        .and_then(|source| source.saved(self.workspace.id, cx))
+                        .and_then(|saved| saved.workspace_uid.clone())
+                    {
+                        crate::work_background::stage_focus(&live, &uid, focus);
+                    }
+                } else if self.workspace.owned_chats.is_empty()
                     && self.source.is_some()
                     && let Some(work) = cx.try_global::<crate::work_background::LiveWork>().cloned()
                 {

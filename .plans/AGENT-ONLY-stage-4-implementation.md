@@ -197,14 +197,34 @@ Implementation starts only after these are on `v6`:
 - **Follow-up (accepted deviation, no code yet):** a chat pick in flight
   is not visible to a chat opened before the agent answers. The old
   desktop-store queue gave that ordering.
-- **Still to build, in this order:**
-  1. Preview: layout and presentation in memory only.
-  2. `tests/stage4_state_guard.rs`, the GPUI half of `old_writers_fenced`,
-     and the idle budget with the Stage 4 assertion.
-  3. Agent: park → presentation. S14 profile apply still reads
-     `profiles.json` in the desktop store (nothing writes it).
-  4. `CLIENT_STORES = ["d", "p"]`, deleting the pre-cutover write paths
-     that are now only gated.
+- **Preview in memory (try-list path 18).** With Stage 4 the GPUI root
+  writer (`preview::Writer`) keeps every save in memory for the session:
+  Preview's layouts, `local-workspaces.json`, its review marks and the
+  rename aliases (`workspace-identities.json`, I8, also in Live). A layout
+  saved this session is read back from memory. Review marks reload from
+  disk when the review view reopens, so a Preview mark lasts while its
+  view is open (accepted: Preview is the isolated sandbox).
+- **F1, focus picks.** With Stage 4 the Work sidebar reads and saves the
+  focus pick in the device's `global` shard, `overview_focus` by workspace
+  UID (the shape handoff D imported); `overview-focus.json` is not used.
+- **S14, profiles.** `workspace_settings::load_profiles` reads the
+  agent's read-only `profiles` group through `host_view` once the agent
+  holds the root; applying a profile is the same env edit as before.
+  Deviation from §1.1 S14 ("an agent-side catalog patch by profile
+  name"): that needs a catalog mutation, and the catalog contract does
+  not change in this stage (decision I4–I6).
+- **Park → presentation.** Done in the overlay rather than as an agent
+  write to device shards: when the device's selected workspace is parked
+  or closed by any client, `DeviceViews::project` selects its neighbour
+  by the catalog's park rule (its old open ordinal, kept in range), so a
+  park from the phone or MCP moves this device's selection as before.
+  The device stays the only writer of its shards.
+- **Idle budget.** `big_workspace_attention_pulse_budget` also asserts
+  zero Stage 4 writes (staged presentation, outbox sends, settings sends)
+  and zero GPUI root saves during the ten idle seconds.
+- **Still to build:** `tests/stage4_state_guard.rs`, the GPUI half of
+  `old_writers_fenced`, and the cutover commit: `CLIENT_STORES = ["d",
+  "p"]`, deleting the pre-cutover write paths that are now only gated.
   The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 
 ## 1. Inventory (done is measured against this list)

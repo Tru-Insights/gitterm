@@ -1524,6 +1524,7 @@ mod tests {
             crate::host_view::HostView {
                 settings: Arc::new(agent),
                 guidelines: Default::default(),
+                profiles: None,
             },
         );
         match store.snapshot().wait().unwrap().settings.loaded {

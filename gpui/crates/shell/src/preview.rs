@@ -108,6 +108,12 @@ pub(crate) struct Writer {
     core: Arc<WriterLease>,
     sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<SaveCommand>>>,
     completion: Arc<WriterCompletion>,
+    /// Stage 4 (try-list path 18): what this app saves under its GPUI root
+    /// (Preview's layouts, `local-workspaces.json`, its review marks, rename
+    /// aliases) stays in memory for the session and never reaches disk.
+    memory: Option<std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>>,
+    /// Saves submitted, for the idle budget.
+    submitted: std::sync::atomic::AtomicU64,
 }
 type WriterCompletion = (
     std::sync::Mutex<Option<std::result::Result<(), String>>>,
@@ -130,6 +136,10 @@ pub(crate) async fn finish(result: Result<SaveResult>) -> Result<()> {
 }
 impl Writer {
     pub(crate) fn new(core: WriterLease) -> Self {
+        Self::with_memory(core, crate::stage4_live::enabled())
+    }
+    /// `memory`: keep saves in memory only (Stage 4).
+    pub(crate) fn with_memory(core: WriterLease, memory: bool) -> Self {
         let core = Arc::new(core);
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = core.clone();
@@ -182,6 +192,8 @@ impl Writer {
             core,
             sender: std::sync::Mutex::new(Some(sender)),
             completion,
+            memory: memory.then(Default::default),
+            submitted: Default::default(),
         }
     }
     pub(crate) fn preview(&self) -> &Arc<Preview> {
@@ -189,7 +201,17 @@ impl Writer {
     }
     pub(crate) fn submit(&self, path: PathBuf, bytes: Vec<u8>) -> Result<SaveResult> {
         self.preview().scoped(&path)?;
+        self.submitted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (reply, receipt) = tokio::sync::oneshot::channel();
+        if let Some(memory) = &self.memory {
+            memory
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GPUI memory store poisoned"))?
+                .insert(path, bytes);
+            let _ = reply.send(Ok(()));
+            return Ok(receipt);
+        }
         let sender = self
             .sender
             .lock()
@@ -200,6 +222,15 @@ impl Writer {
             .send(SaveCommand::Replace(path, bytes, reply))
             .context("GPUI save queue stopped")?;
         Ok(receipt)
+    }
+    /// Saves submitted since start.
+    #[cfg(test)]
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// What this session saved to `path` in memory (Stage 4), if anything.
+    pub(crate) fn remembered(&self, path: &Path) -> Option<Vec<u8>> {
+        self.memory.as_ref()?.lock().ok()?.get(path).cloned()
     }
     /// Headless tests only. Production saves use submit/finish.
     #[cfg(test)]
@@ -263,6 +294,34 @@ pub(crate) mod tests {
         let roots = Arc::new(Preview::validate(&dir.path().join("preview"), protected).unwrap());
         let writer = Arc::new(Writer::new(roots.claim_writer().unwrap()));
         (dir, writer)
+    }
+    /// Try-list path 18: with Stage 4 nothing Preview saves reaches its root
+    /// (layouts, `local-workspaces.json`, review marks); a saved layout is
+    /// read back from memory in the same session.
+    #[test]
+    fn stage4_preview_saves_stay_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedRoots::new(&dir.path().join("host"), []).unwrap();
+        let roots = Arc::new(Preview::validate(&dir.path().join("preview"), protected).unwrap());
+        let writer = Arc::new(Writer::with_memory(roots.claim_writer().unwrap(), true));
+        let root = writer.preview().layout().to_path_buf();
+        for name in [
+            "layout-1.json",
+            "local-workspaces.json",
+            "review-viewed.json",
+        ] {
+            writer.replace_layout(&root.join(name), b"{}").unwrap();
+        }
+        let store = crate::layout::LayoutStore::guarded(root.join("layout-1.json"), writer.clone());
+        assert_eq!(store.saved_document().unwrap().as_deref(), Some(&b"{}"[..]));
+        writer.drain().unwrap();
+        for name in [
+            "layout-1.json",
+            "local-workspaces.json",
+            "review-viewed.json",
+        ] {
+            assert!(!root.join(name).exists(), "{name} reached disk");
+        }
     }
     #[test]
     fn executable_dispatch_reports_attempted_target_and_never_calls_effect() {

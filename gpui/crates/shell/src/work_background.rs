@@ -372,6 +372,58 @@ impl FocusPicks {
         }
     }
 }
+/// Stage 4 (F1): the device's focus picks, in its `global` shard by
+/// workspace UID (handoff D resolved the folder keys to UIDs). A workspace
+/// without a UID has no saved pick.
+pub(crate) fn shard_focus(live: &crate::stage4_live::Stage4Live, uid: Option<&str>) -> Focus {
+    let pick = uid.and_then(|uid| {
+        live.shard(gitterm_core::stage4_settings::GLOBAL_SHARD)?
+            .get(FOCUS_FIELD)?
+            .get(uid)
+            .cloned()
+    });
+    match pick.map(serde_json::from_value::<PersistedFocus>) {
+        Some(Ok(PersistedFocus::All)) => Focus::AllRecent,
+        Some(Ok(PersistedFocus::Coordinator(id))) => Focus::Coordinator(id),
+        Some(Err(error)) => {
+            eprintln!("[workspace-overview] ignoring unreadable focus pick: {error}");
+            Focus::Latest
+        }
+        None => Focus::Latest,
+    }
+}
+/// Stage 4 (F1): save a focus pick to the device's `global` shard.
+pub(crate) fn stage_focus(live: &crate::stage4_live::Stage4Live, uid: &str, focus: &Focus) {
+    let mut picks = live
+        .shard(gitterm_core::stage4_settings::GLOBAL_SHARD)
+        .and_then(|mut global| global.remove(FOCUS_FIELD))
+        .and_then(|picks| match picks {
+            serde_json::Value::Object(picks) => Some(picks),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let pick = match focus {
+        Focus::Latest => None,
+        Focus::AllRecent => Some(PersistedFocus::All),
+        Focus::Coordinator(id) => Some(PersistedFocus::Coordinator(id.clone())),
+    };
+    match pick.map(serde_json::to_value) {
+        Some(Ok(value)) => {
+            picks.insert(uid.to_owned(), value);
+        }
+        Some(Err(error)) => {
+            eprintln!("[workspace-overview] focus pick not saved: {error}");
+            return;
+        }
+        None => {
+            picks.remove(uid);
+        }
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(FOCUS_FIELD.into(), serde_json::Value::Object(picks));
+    live.stage_presentation(gitterm_core::stage4_settings::GLOBAL_SHARD, fields);
+}
+const FOCUS_FIELD: &str = "overview_focus";
 pub(crate) fn load_focus(root: &Path, folder: &Path) -> Focus {
     match FocusPicks::load(root)
         .0

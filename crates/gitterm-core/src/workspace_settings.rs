@@ -65,8 +65,22 @@ pub fn load_profiles(config_dir: &Path) -> Option<HashMap<String, HashMap<String
         description: Option<String>,
         env: HashMap<String, String>,
     }
-    let contents = std::fs::read_to_string(config_dir.join("profiles.json")).ok()?;
-    let profiles: HashMap<String, Profile> = serde_json::from_str(&contents).ok()?;
+    // Stage 4 (S14): once the agent holds this root's settings, its
+    // read-only `profiles` group replaces `profiles.json`.
+    #[cfg(feature = "runtime")]
+    let held = crate::host_view::current(config_dir);
+    #[cfg(not(feature = "runtime"))]
+    let held: Option<std::sync::Arc<()>> = None;
+    let profiles: HashMap<String, Profile> = match held {
+        #[cfg(feature = "runtime")]
+        Some(view) => serde_json::from_value(view.profiles.clone()?).ok()?,
+        #[cfg(not(feature = "runtime"))]
+        Some(_) => return None,
+        None => {
+            let contents = std::fs::read_to_string(config_dir.join("profiles.json")).ok()?;
+            serde_json::from_str(&contents).ok()?
+        }
+    };
     Some(
         profiles
             .into_iter()
@@ -249,4 +263,29 @@ mod legacy_tests {
             );
         }
     }
+}
+
+/// S14: once the agent holds a root, profiles come from its `profiles`
+/// group and `profiles.json` is never read.
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn held_profiles_come_from_the_agent_group() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("profiles.json"),
+        r#"{"file":{"env":{"A":"1"}}}"#,
+    )
+    .unwrap();
+    assert!(load_profiles(root.path()).unwrap().contains_key("file"));
+    crate::host_view::publish(
+        root.path(),
+        crate::host_view::HostView {
+            settings: Default::default(),
+            guidelines: Default::default(),
+            profiles: Some(serde_json::json!({"held": {"description": null, "env": {"B": "2"}}})),
+        },
+    );
+    let profiles = load_profiles(root.path()).unwrap();
+    assert_eq!(profiles.keys().collect::<Vec<_>>(), ["held"]);
+    assert_eq!(profiles["held"]["B"], "2");
 }

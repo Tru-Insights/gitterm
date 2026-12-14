@@ -704,6 +704,11 @@ fn publish(store: &HostSettingsStore, desktop_root: &Path) {
         gitterm_core::host_view::HostView {
             settings: snapshot.settings.clone(),
             guidelines: snapshot.guidelines.clone(),
+            profiles: snapshot
+                .groups
+                .iter()
+                .find(|group| group.name == super::settings_split::PROFILES_GROUP)
+                .map(|group| group.value.clone()),
         },
     );
 }

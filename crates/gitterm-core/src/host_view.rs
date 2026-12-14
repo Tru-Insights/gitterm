@@ -19,6 +19,9 @@ use crate::settings::DesktopSettings;
 pub struct HostView {
     pub settings: Arc<DesktopSettings>,
     pub guidelines: GuidelinesSettings,
+    /// The read-only `profiles` group (imported once from `profiles.json`,
+    /// S14). `None`: the host has no profiles.
+    pub profiles: Option<serde_json::Value>,
 }
 
 fn views() -> &'static RwLock<HashMap<PathBuf, Arc<HostView>>> {
@@ -62,6 +65,7 @@ mod tests {
             HostView {
                 settings: Arc::new(settings),
                 guidelines: GuidelinesSettings::default(),
+                profiles: None,
             },
         );
         assert_eq!(current(held.path()).unwrap().settings.scrollback_lines, 42);

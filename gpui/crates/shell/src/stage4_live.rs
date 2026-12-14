@@ -283,6 +283,8 @@ struct Inner {
     staged: std::sync::atomic::AtomicU64,
     /// Patches the outbox sent, for tests and the idle budget.
     sent: std::sync::atomic::AtomicU64,
+    /// Settings, chat pick and guidelines sends, for the idle budget.
+    group_sends: std::sync::atomic::AtomicU64,
 }
 
 /// Live's connection to the agent's settings and presentation.
@@ -553,6 +555,7 @@ impl Stage4Live {
             wake: tokio::sync::Notify::new(),
             staged: Default::default(),
             sent: Default::default(),
+            group_sends: Default::default(),
         }))
     }
 
@@ -605,6 +608,7 @@ impl Stage4Live {
             gitterm_core::host_view::HostView {
                 settings: snapshot.settings.clone(),
                 guidelines: snapshot.guidelines.clone(),
+                profiles: snapshot.groups.get(view::PROFILES_GROUP).cloned(),
             },
         );
     }
@@ -635,6 +639,14 @@ impl Stage4Live {
             .shards
             .get(key)
             .cloned()
+    }
+
+    /// Every presentation or settings write since start: staged changes,
+    /// patches sent and settings sends (the idle budget's Stage 4 check).
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.staged.load(Relaxed) + self.0.sent.load(Relaxed) + self.0.group_sends.load(Relaxed)
     }
 
     /// Presentation patches sent to the agent since start.
@@ -776,6 +788,9 @@ impl Stage4Live {
             + Send
             + 'static,
     {
+        self.0
+            .group_sends
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let transport = self.0.transport.clone();
         let request_id = uuid::Uuid::new_v4().to_string();
         let result = self
@@ -1269,6 +1284,35 @@ mod tests {
 
     /// presentation_no_write_on_resize (plan slice 2): a burst of changes to
     /// one shard gives one write once it settles.
+    /// F1: focus picks go to the device's `global` shard by workspace UID,
+    /// in the shape handoff D imported, never to `overview-focus.json`.
+    #[test]
+    fn focus_picks_live_in_the_global_shard() {
+        use gitterm_core::work::summary::Focus;
+        let (desktop, gpui) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let agent = Arc::new(FakeAgent::default());
+        agent.shards.lock().unwrap().insert(
+            GLOBAL_SHARD.into(),
+            (1, fields(json!({"overview_focus": {"ws-1": "all"}}))),
+        );
+        let live = live(agent.clone(), desktop.path(), gpui.path(), json!({}));
+        assert_eq!(
+            crate::work_background::shard_focus(&live, Some("ws-1")),
+            Focus::AllRecent
+        );
+        assert_eq!(
+            crate::work_background::shard_focus(&live, None),
+            Focus::Latest
+        );
+        crate::work_background::stage_focus(&live, "ws-2", &Focus::Coordinator("chat".into()));
+        crate::work_background::stage_focus(&live, "ws-1", &Focus::Latest);
+        assert_eq!(
+            live.shard(GLOBAL_SHARD).unwrap()["overview_focus"],
+            json!({"ws-2": {"coordinator": "chat"}})
+        );
+        assert!(!desktop.path().join("overview-focus.json").exists());
+    }
+
     #[test]
     fn presentation_no_write_on_resize() {
         let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

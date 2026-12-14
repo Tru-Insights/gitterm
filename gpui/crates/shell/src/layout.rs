@@ -215,12 +215,23 @@ impl LayoutStore {
             }
             return Ok(Some(serde_json::to_vec(&document)?));
         }
+        if let Some(bytes) = self
+            .guard
+            .as_ref()
+            .and_then(|guard| guard.remembered(&self.path))
+        {
+            return Ok(Some(bytes));
+        }
         self.check()?;
         match std::fs::read(&self.path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn saved_document(&self) -> Result<Option<Vec<u8>>> {
+        self.read_document()
     }
     pub(crate) fn enable_runtime_bindings(&mut self) {
         self.runtime_panes = true;
