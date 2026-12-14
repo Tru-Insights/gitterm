@@ -53,7 +53,6 @@ const COMPATIBILITY_ROUTES: &[&str] = &[
     "crates/gitterm-core/src/backup.rs",
     "crates/gitterm-core/src/desktop_store.rs",
     "gpui/crates/shell/src/legacy_workspace_import.rs",
-    "src/agentd/server.rs",
     "src/agentd/workspace_catalog/import.rs",
     "src/config.rs",
     "src/config_import.rs",
@@ -100,25 +99,41 @@ fn assert_no_historical_paths(dir: &Path, root: &Path) {
                 );
             }
         }
+        if ![
+            "crates/gitterm-core/src/workspace_document.rs",
+            "src/agentd/workspace_catalog/import.rs",
+            "src/iced_retirement.rs",
+        ]
+        .iter()
+        .any(|source| relative == Path::new(source))
+        {
+            if let Some(line) = historical_path_line(&source, "read_legacy_local_workspaces") {
+                panic!(
+                    "legacy workspace helper used outside compatibility code at {}:{line}",
+                    path.display()
+                );
+            }
+        }
     }
 }
 
 fn historical_path_line(source: &str, needle: &str) -> Option<usize> {
-    let mut test_item_at = None;
+    let mut excluded_item_at = None;
     for (line, text) in source.lines().enumerate() {
         let trimmed = text.trim_start();
         let level = text.len() - trimmed.len();
-        if let Some(start) = test_item_at {
-            // Test-only blocks use the surrounding item's indentation for
-            // their closing delimiter. Continue checking production items
-            // declared after those blocks.
+        if let Some(start) = excluded_item_at {
+            // Resume checking macOS production code after the gated item.
             if level == start && (trimmed.starts_with('}') || trimmed.ends_with(';')) {
-                test_item_at = None;
+                excluded_item_at = None;
             }
             continue;
         }
-        if matches!(trimmed, "#[cfg(test)]" | "#[test]" | "#[gpui::test]") {
-            test_item_at = Some(level);
+        if matches!(
+            trimmed,
+            "#[cfg(test)]" | "#[test]" | "#[gpui::test]" | "#[cfg(not(target_os = \"macos\"))]"
+        ) {
+            excluded_item_at = Some(level);
         } else if !trimmed.starts_with("//") && trimmed.contains(needle) {
             return Some(line + 1);
         }
@@ -139,4 +154,21 @@ fn bad_after_test() {
 }
 "#;
     assert_eq!(historical_path_line(source, "\"workspaces.json\""), Some(8));
+}
+
+#[test]
+fn historical_guard_checks_helper_calls_outside_the_non_mac_fallback() {
+    let source = r#"
+fn workspaces() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_legacy_local_workspaces(root)
+    }
+    read_legacy_local_workspaces(root)
+}
+"#;
+    assert_eq!(
+        historical_path_line(source, "read_legacy_local_workspaces"),
+        Some(7)
+    );
 }

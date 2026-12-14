@@ -52,6 +52,7 @@ struct StoreState {
     snapshot: Snapshot,
     catalog: Option<CatalogOwner>,
     catalog_revision: u64,
+    catalog_events: mpsc::Receiver<Result<CatalogWatchEvent, String>>,
     device_views: Option<DeviceViews>,
     catalog_updates: Option<CatalogUpdates>,
     published_workspaces: Option<PublishedWorkspaces>,
@@ -123,13 +124,31 @@ impl StoreState {
         }
     }
 
+    fn drain_catalog_events(&mut self) {
+        while let Ok(event) = self.catalog_events.try_recv() {
+            self.catalog_event(event);
+        }
+    }
+
+    fn accept_catalog_receipt(&mut self, receipt: &CatalogMutationReceipt) -> Result<(), String> {
+        self.drain_catalog_events();
+        let catalog = self
+            .catalog
+            .as_mut()
+            .expect("catalog receipt requires owner");
+        catalog.accept_receipt(receipt)?;
+        if catalog.revision != self.catalog_revision {
+            self.catalog_revision = catalog.revision;
+            let host = catalog.projection.document.clone();
+            self.project_catalog(host, None);
+        }
+        Ok(())
+    }
+
     fn refresh_catalog(&mut self) -> Result<(), String> {
         if let Some(catalog) = &mut self.catalog {
-            catalog.settle()?;
-            if catalog.revision != self.catalog_revision {
-                let file = catalog.projection.document.clone();
-                self.catalog_revision = catalog.revision;
-                self.project_catalog(file, None);
+            if let Some(receipt) = catalog.settle()? {
+                self.accept_catalog_receipt(&receipt)?;
             }
         }
         Ok(())
@@ -209,7 +228,7 @@ impl StoreState {
             .as_mut()
             .ok_or("Workspace catalog owner is unavailable")?;
         let receipt = catalog.mutate(mutation)?;
-        self.refresh_catalog()?;
+        self.accept_catalog_receipt(&receipt)?;
         Ok(receipt)
     }
 }
@@ -255,7 +274,7 @@ type Operation = Box<dyn FnOnce(&mut StoreState, &Path, Option<&UnboundedSender<
 enum Command {
     Run(Operation),
     WatchWorkspaceRecovery(UnboundedSender<String>),
-    CatalogEvent(Result<CatalogWatchEvent, String>),
+    CatalogEvent,
     Stop,
 }
 struct Inner {
@@ -349,6 +368,7 @@ impl DesktopStore {
         };
         let published_on_worker = published_workspaces.clone();
         let (sender, receiver) = mpsc::channel();
+        let (catalog_sender, catalog_events) = mpsc::channel();
         let (mut owner, mut views, mut catalog_updates, mut update_receiver, mut stop_watch) =
             (None, None, None, None, None);
         if let Some((initial, device_views, backend)) = catalog_state {
@@ -356,7 +376,7 @@ impl DesktopStore {
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let events = sender.clone();
             catalog_owner::watch(backend, stopped, move |event| {
-                events.send(Command::CatalogEvent(event)).is_ok()
+                catalog_sender.send(event).is_ok() && events.send(Command::CatalogEvent).is_ok()
             })?;
             owner = Some(initial);
             views = Some(device_views);
@@ -374,6 +394,7 @@ impl DesktopStore {
                     snapshot,
                     catalog: owner,
                     catalog_revision,
+                    catalog_events,
                     device_views: views,
                     catalog_updates,
                     published_workspaces: published_on_worker,
@@ -387,7 +408,7 @@ impl DesktopStore {
                         Command::WatchWorkspaceRecovery(sender) => {
                             workspace_recovery = Some(sender)
                         }
-                        Command::CatalogEvent(event) => state.catalog_event(event),
+                        Command::CatalogEvent => state.drain_catalog_events(),
                         Command::Stop => break,
                     }
                 }

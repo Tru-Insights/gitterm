@@ -53,15 +53,14 @@ impl CatalogOwner {
         })
     }
 
-    pub(super) fn settle(&mut self) -> Result<(), String> {
-        if let Some(pending) = self.pending.take() {
-            self.send(pending)?;
-        }
-        Ok(())
+    pub(super) fn settle(&mut self) -> Result<Option<CatalogMutationReceipt>, String> {
+        self.pending
+            .take()
+            .map(|pending| self.send(pending))
+            .transpose()
     }
 
     pub(super) fn mutate(&mut self, mutation: Mutation) -> Result<CatalogMutationReceipt, String> {
-        self.settle()?;
         if let Some(stale) = &self.stale {
             return Err(format!("Host workspaces are stale: {stale}"));
         }
@@ -86,23 +85,24 @@ impl CatalogOwner {
             .await
             .map_err(|_| RemoteAgentClientError::new("Workspace command timed out"))
         });
-        let receipt = match response {
-            Ok(Ok(receipt)) => receipt,
+        match response {
+            Ok(Ok(receipt)) => Ok(receipt),
             Ok(Err(error)) if error.is_transport_unavailable() => {
                 self.pending = Some(pending);
-                return Err(error.to_string());
+                Err(error.to_string())
             }
-            Ok(Err(error)) => return Err(error.to_string()),
+            Ok(Err(error)) => Err(error.to_string()),
             Err(error) => {
                 self.pending = Some(pending);
-                return Err(error.to_string());
+                Err(error.to_string())
             }
-        };
-        self.accept_receipt(&receipt)?;
-        Ok(receipt)
+        }
     }
 
-    fn accept_receipt(&mut self, receipt: &CatalogMutationReceipt) -> Result<(), String> {
+    pub(super) fn accept_receipt(
+        &mut self,
+        receipt: &CatalogMutationReceipt,
+    ) -> Result<(), String> {
         if receipt.catalog_id != self.catalog_id {
             return Err(
                 "The owning agent returned a receipt for a different workspace catalog".into(),
@@ -504,4 +504,62 @@ fn a_contiguous_receipt_updates_the_projection_without_another_rpc() {
             event: Some(catalog_watch_event::Event::DeltaJson(bytes))
         })
         .unwrap());
+}
+
+#[test]
+fn a_receipt_uses_a_queued_watch_delta_before_requesting_a_snapshot() {
+    use super::{acknowledged, load, Snapshot, StoreState};
+    use crate::remote::client::RemoteAgentClientConfig;
+
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "fixture".into(),
+            name: "Fixture".into(),
+            endpoint: "http://127.0.0.1:0".into(),
+            token_ref: "fixture".into(),
+        },
+        |_| panic!("the queued watch update makes the receipt contiguous"),
+        "fixture",
+    );
+    let catalog = CatalogOwner::new(
+        backend,
+        CatalogDocument {
+            catalog_id: "fixture".into(),
+            revision: 1,
+            document_json: br#"{"workspaces":[],"active_workspace":0}"#.to_vec(),
+            activation_json: vec![],
+        },
+    )
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (send, catalog_events) = std::sync::mpsc::channel();
+    let mut state = StoreState {
+        snapshot: Snapshot {
+            workspaces: acknowledged(catalog.projection.document.clone()),
+            settings: load(&temp.path().join("settings.json")),
+        },
+        catalog: Some(catalog),
+        catalog_revision: 1,
+        catalog_events,
+        device_views: None,
+        catalog_updates: None,
+        published_workspaces: None,
+    };
+    send.send(Ok(CatalogWatchEvent {
+        event: Some(catalog_watch_event::Event::DeltaJson(
+            br#"{"catalog_id":"fixture","from_revision":1,"revision":2,"rows":[],"phone_allow_auto_mode":true}"#.to_vec(),
+        )),
+    })).unwrap();
+    state.accept_catalog_receipt(&CatalogMutationReceipt {
+        catalog_id: "fixture".into(),
+        revision: 3,
+        delta_json: br#"{"catalog_id":"fixture","from_revision":2,"revision":3,"rows":[],"active_workspace":0}"#.to_vec(),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(state.catalog_revision, 3);
+    let catalog = state.catalog.unwrap();
+    assert_eq!(
+        catalog.projection.document.extra["phone_allow_auto_mode"],
+        true
+    );
 }

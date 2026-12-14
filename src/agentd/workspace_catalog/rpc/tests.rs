@@ -590,18 +590,13 @@ async fn shared_desktop_cannot_close_a_host_workspace() {
     assert_eq!(response.rows[0].state, "closed");
 }
 
-#[tokio::test]
-async fn the_local_desktop_does_not_warn_about_its_own_lifetime_lock() {
-    use gitterm_core::remote::catalog::LEGACY_WRITER_PRESENT;
-
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    let activation = activation(&root);
-    initialize(&root, activation.clone(), fixture()).unwrap();
-    let mut service = CatalogService::start(
+async fn start_notice_service(root: &Path) -> CatalogService {
+    let activation = activation(root);
+    initialize(root, activation.clone(), fixture()).unwrap();
+    CatalogService::start(
         ImportPaths {
             source: activation.source,
-            agent: root.clone(),
+            agent: root.to_owned(),
             legacy_live_record: root.join("unused-record"),
             backups: root.join("unused-backups"),
         },
@@ -610,12 +605,82 @@ async fn the_local_desktop_does_not_warn_about_its_own_lifetime_lock() {
         None,
     )
     .await
+    .unwrap()
+}
+
+async fn warns_about_legacy_writer(service: &CatalogService, desktop: Option<u32>) -> bool {
+    service
+        .source_notices(desktop)
+        .await
+        .contains(&gitterm_core::remote::catalog::LEGACY_WRITER_PRESENT.to_owned())
+}
+
+#[tokio::test]
+async fn local_desktop_reidentifies_after_agent_restart_and_remote_viewers_share_the_exemption() {
+    use std::process::{Command, Stdio};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let _desktop = gitterm_core::state_lock::StateLock::acquire(&activation(&root).source).unwrap();
+    let service = start_notice_service(&root).await;
+
+    let mut previous_desktop = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = previous_desktop.id();
+    let start = gitterm_core::worker_process::macos::info(pid)
+        .unwrap()
+        .unwrap()
+        .start_us;
+    service
+        .legacy_writers
+        .lock()
+        .unwrap()
+        .holders
+        .push((pid, Some(start)));
+    drop(previous_desktop.stdin.take());
+    assert!(previous_desktop.wait().unwrap().success());
+
+    assert!(warns_about_legacy_writer(&service, None).await);
+    assert!(!warns_about_legacy_writer(&service, Some(std::process::id())).await);
+    assert!(!warns_about_legacy_writer(&service, None).await);
+}
+
+#[tokio::test]
+async fn the_periodic_refresh_finds_a_late_legacy_writer_and_clears_a_gone_holder() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let service = start_notice_service(&root).await;
+    let source = activation(&root).source;
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
+
+    let iced = gitterm_core::state_lock::StateLock::acquire(&source).unwrap();
+    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
+    tokio::time::advance(LEGACY_WRITER_REFRESH).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !warns_about_legacy_writer(&service, None).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
     .unwrap();
-    let desktop = std::process::id();
-    service.startup_legacy_writers = Arc::from([desktop]);
-    let warns = |notices: Vec<String>| notices.iter().any(|notice| notice == LEGACY_WRITER_PRESENT);
-    assert!(warns(service.source_notices(None).await));
-    assert!(!warns(service.source_notices(Some(desktop)).await));
+
+    drop(iced);
+    tokio::time::pause();
+    tokio::time::advance(LEGACY_WRITER_REFRESH).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while warns_about_legacy_writer(&service, None).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

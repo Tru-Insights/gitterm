@@ -853,7 +853,7 @@ fn validate_provider_id(id: &str) -> Result<(), Status> {
 #[allow(clippy::result_large_err)]
 fn authorized_workspace(
     _local: &LocalHost,
-    root: &Path,
+    _root: &Path,
     uid: &str,
 ) -> Result<WorkspaceConfig<String>, Status> {
     #[allow(clippy::result_large_err)]
@@ -876,24 +876,26 @@ fn authorized_workspace(
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(writer) = _local.workspace_catalog() {
+    {
         use crate::agentd::workspace_catalog::CatalogError;
-        match writer
-            .snapshot()
+
+        let rows = _local
+            .workspace_catalog()
+            .ok_or(CatalogError::Inactive)
+            .and_then(|writer| writer.snapshot())
             .and_then(|snapshot| snapshot.phone_rows.clone())
-        {
-            Ok(rows) => return find(&rows, uid),
-            Err(CatalogError::Inactive) => {}
-            Err(error) => {
-                return Err(Status::unavailable(format!(
-                    "workspace catalog unavailable: {error:?}"
-                )))
-            }
-        }
+            .map_err(|error| match error {
+                CatalogError::Inactive => Status::unavailable("workspace catalog unavailable"),
+                error => Status::unavailable(format!("workspace catalog unavailable: {error:?}")),
+            })?;
+        find(&rows, uid)
     }
-    let workspaces = gitterm_core::workspace_document::read_legacy_local_workspaces(root)
-        .map_err(Status::internal)?;
-    find(&workspaces, uid)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rows = gitterm_core::workspace_document::read_legacy_local_workspaces(_root)
+            .map_err(Status::internal)?;
+        find(&rows, uid)
+    }
 }
 
 fn record_from_start(

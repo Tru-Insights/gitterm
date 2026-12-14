@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use gitterm_core::remote::{
     catalog::{HostWorkspace, Mutation},
@@ -65,15 +70,70 @@ struct ReadAccess {
 
 type TaskHost = dyn Fn() -> Option<Arc<AgentTaskHost>> + Send + Sync;
 
+const LEGACY_WRITER_REFRESH: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct LegacyWriters {
+    holders: Vec<(u32, Option<i64>)>,
+    desktops: HashMap<u32, i64>,
+}
+
+impl LegacyWriters {
+    fn refresh(state: &Mutex<Self>, source: &Path) {
+        use gitterm_core::worker_process::macos::{info, recorded_launch_info};
+
+        let desktops = state.lock().unwrap().desktops.clone();
+        let gone: Vec<_> = desktops
+            .into_iter()
+            .filter(|&(pid, start)| match recorded_launch_info(pid) {
+                Ok(process) => process.is_none_or(|process| process.start_us != start),
+                Err(error) => {
+                    eprintln!("[workspace catalog] recheck desktop process: {error}");
+                    false
+                }
+            })
+            .collect();
+        let holders = crate::iced_retirement::legacy_writer_pids(source).map(|pids| {
+            pids.into_iter()
+                .filter_map(|pid| match info(pid) {
+                    Ok(process) => process.map(|process| (pid, Some(process.start_us))),
+                    Err(error) => {
+                        eprintln!("[workspace catalog] inspect historical lock holder: {error}");
+                        Some((pid, None))
+                    }
+                })
+                .collect()
+        });
+        let mut state = state.lock().unwrap();
+        for (pid, start) in gone {
+            if state.desktops.get(&pid) == Some(&start) {
+                state.desktops.remove(&pid);
+            }
+        }
+        match holders {
+            Ok(holders) => state.holders = holders,
+            Err(error) => eprintln!("[workspace catalog] {error}"),
+        }
+    }
+
+    fn unidentified_holders(&self) -> Vec<(u32, Option<i64>)> {
+        self.holders
+            .iter()
+            .filter(|(pid, start)| start.is_none_or(|start| self.desktops.get(pid) != Some(&start)))
+            .copied()
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct CatalogService {
-    writer: CatalogWriter,
+    writer: Arc<CatalogWriter>,
     paths: Arc<ImportPaths>,
     local_token: Arc<String>,
     remote_token: Arc<String>,
     task_host: Option<Arc<TaskHost>>,
     phones: Option<Arc<PhoneRegistry>>,
-    startup_legacy_writers: Arc<[u32]>,
+    legacy_writers: Arc<Mutex<LegacyWriters>>,
 }
 
 impl CatalogService {
@@ -91,22 +151,47 @@ impl CatalogService {
                     .into(),
             ));
         }
-        let writer = CatalogWriter::start(paths.agent.clone()).await?;
-        let startup_legacy_writers = if let Ok(snapshot) = writer.snapshot() {
+        let writer = Arc::new(CatalogWriter::start(paths.agent.clone()).await?);
+        let legacy_writers = Arc::new(Mutex::new(LegacyWriters::default()));
+        if let Ok(snapshot) = writer.snapshot() {
+            let state = legacy_writers.clone();
             tokio::task::spawn_blocking(move || {
-                crate::iced_retirement::legacy_writer_pids(&snapshot.activation.source)
-                    .unwrap_or_else(|error| {
-                        eprintln!("[workspace catalog] {error}");
-                        Vec::new()
-                    })
+                LegacyWriters::refresh(&state, &snapshot.activation.source);
             })
             .await
             .map_err(|error| {
                 CatalogError::Io(format!("inspect legacy workspace writer: {error}"))
-            })?
-        } else {
-            Vec::new()
-        };
+            })?;
+        }
+        let monitor = Arc::downgrade(&legacy_writers);
+        let monitored_writer = Arc::downgrade(&writer);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + LEGACY_WRITER_REFRESH,
+                LEGACY_WRITER_REFRESH,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(state) = monitor.upgrade() else {
+                    break;
+                };
+                let Some(writer) = monitored_writer.upgrade() else {
+                    break;
+                };
+                let Ok(snapshot) = writer.snapshot() else {
+                    continue;
+                };
+                drop(writer);
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    LegacyWriters::refresh(&state, &snapshot.activation.source);
+                })
+                .await
+                {
+                    eprintln!("[workspace catalog] refresh historical lock holders: {error}");
+                }
+            }
+        });
         Ok(Self {
             writer,
             paths: Arc::new(paths),
@@ -114,7 +199,7 @@ impl CatalogService {
             remote_token,
             task_host: task_host.map(|host| Arc::new(move || Some(host.clone())) as _),
             phones: None,
-            startup_legacy_writers: startup_legacy_writers.into(),
+            legacy_writers,
         })
     }
 
@@ -150,7 +235,7 @@ impl CatalogService {
     }
 
     pub(crate) fn writer(&self) -> CatalogWriter {
-        self.writer.clone()
+        (*self.writer).clone()
     }
 
     pub(crate) fn with_task_host(
@@ -208,20 +293,46 @@ impl CatalogService {
 
     pub async fn source_notices(&self, desktop_pid: Option<u32>) -> Vec<String> {
         use gitterm_core::remote::catalog::{LEGACY_WRITER_PRESENT, SOURCE_CHANGED};
-        let Ok(snapshot) = self.writer.snapshot() else {
+        use gitterm_core::worker_process::macos::info;
+        let snapshot = self.writer.snapshot().ok();
+        if snapshot.is_none() && desktop_pid.is_none() {
             return vec![];
-        };
-        let legacy = self
-            .startup_legacy_writers
-            .iter()
-            .any(|pid| Some(*pid) != desktop_pid);
+        }
+        let writers = self.legacy_writers.clone();
         tokio::task::spawn_blocking(move || {
+            let desktop = desktop_pid
+                .filter(|pid| (1..=i32::MAX as u32).contains(pid))
+                .and_then(|pid| match info(pid) {
+                    Ok(process) => process,
+                    Err(error) => {
+                        eprintln!("[workspace catalog] inspect local desktop: {error}");
+                        None
+                    }
+                });
+            let holders = {
+                let mut writers = writers.lock().unwrap();
+                if let Some(process) = desktop {
+                    writers.desktops.insert(process.pid, process.start_us);
+                }
+                writers.unidentified_holders()
+            };
             let mut notices = Vec::new();
-            if super::import::source_changed(&snapshot.activation) {
-                notices.push(SOURCE_CHANGED.into());
-            }
-            if legacy {
-                notices.push(LEGACY_WRITER_PRESENT.into());
+            if let Some(snapshot) = snapshot {
+                if super::import::source_changed(&snapshot.activation) {
+                    notices.push(SOURCE_CHANGED.into());
+                }
+                // Only the timer inventories the lock. A cached holder may
+                // have exited since that scan, especially during a relaunch.
+                if holders.into_iter().any(|(pid, start)| match info(pid) {
+                    Ok(process) => process
+                        .is_some_and(|process| start.is_none_or(|start| process.start_us == start)),
+                    Err(error) => {
+                        eprintln!("[workspace catalog] recheck historical lock holder: {error}");
+                        true
+                    }
+                }) {
+                    notices.push(LEGACY_WRITER_PRESENT.into());
+                }
             }
             notices
         })

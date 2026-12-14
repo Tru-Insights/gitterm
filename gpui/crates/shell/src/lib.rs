@@ -6577,7 +6577,8 @@ fn install_app_menus(cx: &mut App) {
 struct LiveStartup {
     settings: workspace_config::IcedSettings,
     roots: std::sync::Arc<gitterm_core::preview::Preview>,
-    lifetime: lifetime::Lifetime,
+    lifetime: lifetime::CheckedLifetime,
+    settings_refused: bool,
     services: std::sync::Arc<gitterm_core::preview::service::ServiceContext>,
     desktop: gitterm_core::desktop_store::DesktopStore,
     workspaces: gitterm_core::workspace_config::WorkspacesFile,
@@ -6589,7 +6590,7 @@ impl LiveStartup {
         use gitterm_core::desktop_store::{DesktopStore, LoadState};
 
         let roots = preview::roots_from_environment(false)?;
-        let mut lifetime = lifetime::Lifetime::acquire(&roots)?;
+        let mut lifetime = lifetime::Lifetime::check_startup(&roots)?;
         lifetime.hold_source(source)?;
         let desktop = DesktopStore::with_workspace_catalog(
             lifetime.lock.clone(),
@@ -6617,19 +6618,11 @@ impl LiveStartup {
         let workspaces = live::startup_workspaces(&desktop)?;
         live::remember_live_source(source)?;
         let settings_refused = matches!(snapshot.settings.loaded, LoadState::Refused(_));
-        let draining = desktop.clone();
-        lifetime.barrier.register("desktop-store", move || {
-            if settings_refused {
-                draining.save_workspaces().wait()
-            } else {
-                draining.drain().wait()
-            }
-            .map_err(anyhow::Error::msg)
-        });
         Ok(Self {
             settings,
             roots,
             lifetime,
+            settings_refused,
             services,
             desktop,
             workspaces,
@@ -6726,10 +6719,21 @@ fn open_shell(
     let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
     let (settings, roots, lifetime, live_services, live_desktop, live_workspaces, workspace_notice) =
         if let Some(ready) = live {
+            // The connecting window can close while background preparation runs.
+            let lifetime = ready.lifetime.publish()?;
+            let draining = ready.desktop.clone();
+            lifetime.barrier.register("desktop-store", move || {
+                if ready.settings_refused {
+                    draining.save_workspaces().wait()
+                } else {
+                    draining.drain().wait()
+                }
+                .map_err(anyhow::Error::msg)
+            });
             (
                 ready.settings,
                 ready.roots,
-                ready.lifetime,
+                lifetime,
                 Some(ready.services),
                 Some(ready.desktop),
                 Some(ready.workspaces),
