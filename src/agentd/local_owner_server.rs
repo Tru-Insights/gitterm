@@ -30,6 +30,8 @@ use super::server::GitTermAgentService;
 
 /// Bounds the proofs in progress; each also expires after `PROOF_TIMEOUT`.
 const MAX_PENDING_PROOFS: usize = 16;
+/// Pause after a failed accept (EMFILE and the like) instead of spinning.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Connection info of a stream that completed the local owner proof. Only
 /// this listener produces it; request extensions never come from the wire.
@@ -84,14 +86,26 @@ impl AsyncWrite for LocalOwnerIo {
     }
 }
 
-/// Serve the local-owner listener on `listener` until it fails.
+/// A bound listener with its TLS identity, its address published.
+pub struct Bound {
+    listener: tokio::net::TcpListener,
+    tls: Arc<ServerIdentity>,
+}
+
+impl Bound {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+/// Serve the local-owner listener until it fails.
 pub async fn serve(
     service: GitTermAgentService,
     identity: Arc<DesktopIdentity>,
     owner_token: Arc<String>,
-    listener: tokio::net::TcpListener,
+    bound: Bound,
 ) -> Result<(), String> {
-    let tls = Arc::new(ServerIdentity::generate().map_err(|e| e.to_string())?);
+    let Bound { listener, tls } = bound;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<LocalOwnerIo, std::io::Error>>(8);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
     let accepting = identity.clone();
@@ -101,6 +115,7 @@ pub async fn serve(
                 Ok(accepted) => accepted,
                 Err(error) => {
                     eprintln!("[agent] local owner accept: {error}");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
@@ -116,18 +131,28 @@ pub async fn serve(
             );
             tokio::spawn(async move {
                 let _permit = permit;
+                // A failed proof closes the connection; nothing else, and no
+                // installation state is read before it.
+                let proven = match local_owner::accept(tcp, &tls, &token).await {
+                    Ok(proven) => proven,
+                    Err(error) => {
+                        eprintln!("[agent] local owner proof from {peer}: {error}");
+                        return;
+                    }
+                };
+                // The owner is proven: check the binding now (Keychain I/O,
+                // rate limited while unavailable) and send the ID inside TLS.
                 let installation =
                     match tokio::task::spawn_blocking(move || identity.status()).await {
                         Ok(super::device_identity::InstallationStatus::Verified(id)) => id,
                         Ok(_) => String::new(),
                         Err(_) => return,
                     };
-                match local_owner::accept(tcp, &tls, &token, &installation).await {
+                match proven.admit(&installation).await {
                     Ok(stream) => {
                         let _ = tx.send(Ok(LocalOwnerIo { stream, peer })).await;
                     }
-                    // A failed proof closes the connection; nothing else.
-                    Err(error) => eprintln!("[agent] local owner proof from {peer}: {error}"),
+                    Err(error) => eprintln!("[agent] local owner admission of {peer}: {error}"),
                 }
             });
         }
@@ -155,19 +180,42 @@ pub async fn serve(
     }
 }
 
-/// Bind the loopback listener and publish its address in the agent root.
-pub async fn bind(root: &Path) -> Result<tokio::net::TcpListener, String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind local owner listener: {e}"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|e| format!("local owner listener address: {e}"))?;
-    super::device_identity::write_private(
-        &root.join(local_owner::ADDRESS_FILE),
-        address.to_string().as_bytes(),
-    )?;
-    Ok(listener)
+/// Make the TLS identity, bind the loopback listener and publish its
+/// address in the agent root. On any failure no address file is left, so a
+/// client never dials a stale port.
+pub async fn bind(root: &Path) -> Result<Bound, String> {
+    let result = async {
+        let tls = Arc::new(
+            ServerIdentity::generate().map_err(|e| format!("local owner TLS identity: {e}"))?,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind local owner listener: {e}"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| format!("local owner listener address: {e}"))?;
+        super::device_identity::write_private(
+            &root.join(local_owner::ADDRESS_FILE),
+            address.to_string().as_bytes(),
+        )?;
+        Ok(Bound { listener, tls })
+    }
+    .await;
+    if result.is_err() {
+        remove_address(root);
+    }
+    result
+}
+
+/// Remove the published address (stale from an earlier run, or of a
+/// listener that failed). A missing file is fine.
+pub fn remove_address(root: &Path) {
+    let path = root.join(local_owner::ADDRESS_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("[agent] remove {}: {error}", path.display()),
+    }
 }
 
 pub struct DesktopIdentityService {

@@ -5,13 +5,15 @@
 //! On a fresh TCP connection:
 //!
 //! 1. Client: magic, version and a fresh 32-byte nonce.
-//! 2. Agent: its fresh nonce, the installation ID, the SHA-256 digest of its
-//!    TLS raw public key, and `HMAC(token, SERVER_LABEL || transcript)`.
+//! 2. Agent: its fresh nonce, the SHA-256 digest of its TLS raw public key,
+//!    and `HMAC(token, SERVER_LABEL || transcript)`.
 //! 3. The client checks that proof, then runs TLS 1.3 on the same socket,
 //!    accepting only the key whose digest the proof covered.
 //! 4. Inside TLS the client sends `HMAC(token, CLIENT_LABEL || transcript ||
 //!    exporter)`, where the exporter is the RFC 9266 channel binding.
-//! 5. The agent checks it and acknowledges inside TLS.
+//! 5. The agent checks it and acknowledges inside TLS with the installation
+//!    ID. Nothing before the client proof reads installation state, so an
+//!    unauthenticated connection never reaches the OS credential store.
 //!
 //! Only then does gRPC start, so device bearers and enrollment secrets go
 //! only to a peer that proved the token, over TLS bound to that proof. A port
@@ -47,13 +49,20 @@ pub const ADDRESS_FILE: &str = "local-owner-addr";
 pub const DESKTOP_IDENTITY_CAPABILITY: &str = "desktop_identity";
 /// Handshake capability: the installation needs `InitializeInstallation`.
 pub const DESKTOP_IDENTITY_SETUP_CAPABILITY: &str = "desktop_identity_setup_required";
+/// Legacy-listener Handshake capability: the local-owner listener is up
+/// (its address is in `ADDRESS_FILE`).
+pub const LOCAL_OWNER_LISTENER_CAPABILITY: &str = "local_owner_listener";
+/// Legacy-listener Handshake capability: this agent has desktop identity
+/// but it is not available (unsupported platform, or the listener failed).
+/// An older agent sends neither this nor `LOCAL_OWNER_LISTENER_CAPABILITY`.
+pub const DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY: &str = "desktop_identity_unavailable";
 /// gRPC metadata carrying a device proof: `<device id>:<base64url secret>`.
 pub const DEVICE_METADATA: &str = "x-gitterm-device";
 /// Desktop device secrets are 256 random bits.
 pub const DEVICE_SECRET_BYTES: usize = 32;
 
 const MAGIC: &[u8; 4] = b"GTLO";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const NONCE_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
 const PROOF_BYTES: usize = 32;
@@ -172,16 +181,13 @@ fn random<const N: usize>() -> Result<[u8; N], ProofError> {
 fn transcript(
     client_nonce: &[u8; NONCE_BYTES],
     server_nonce: &[u8; NONCE_BYTES],
-    installation_id: &str,
     digest: &[u8; DIGEST_BYTES],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TRANSCRIPT_LABEL.len() + 1 + 64 + 1 + 64 + 32);
+    let mut out = Vec::with_capacity(TRANSCRIPT_LABEL.len() + 1 + 64 + 32);
     out.extend_from_slice(TRANSCRIPT_LABEL);
     out.push(VERSION);
     out.extend_from_slice(client_nonce);
     out.extend_from_slice(server_nonce);
-    out.push(installation_id.len() as u8);
-    out.extend_from_slice(installation_id.as_bytes());
     out.extend_from_slice(digest);
     out
 }
@@ -236,34 +242,50 @@ async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> Resul
         .map_err(|e| fail(format!("local owner proof write: {e}")))
 }
 
-/// The agent's half, bounded by `PROOF_TIMEOUT`. `installation_id` is the
-/// verified installation, or empty while its binding is unverified. Any
-/// failure means the caller drops the connection.
+/// A connection whose client proved the owner token, not yet acknowledged.
+/// The agent resolves its installation only now, then `admit`s it.
+pub struct ProvenConnection {
+    tls: ServerStream,
+}
+
+impl ProvenConnection {
+    /// Acknowledge inside TLS with `installation_id`: the verified
+    /// installation, or empty while its binding is unverified.
+    pub async fn admit(mut self, installation_id: &str) -> Result<ServerStream, ProofError> {
+        if installation_id.len() > MAX_INSTALLATION_ID {
+            return Err(fail("installation ID is too long"));
+        }
+        let mut ack = Vec::with_capacity(2 + installation_id.len());
+        ack.push(ACK);
+        ack.push(installation_id.len() as u8);
+        ack.extend_from_slice(installation_id.as_bytes());
+        tokio::time::timeout(PROOF_TIMEOUT, write_all(&mut self.tls, &ack))
+            .await
+            .map_err(|_| fail("local owner acknowledgement timed out"))??;
+        Ok(self.tls)
+    }
+}
+
+/// The agent's half up to the verified client proof, bounded by
+/// `PROOF_TIMEOUT`. It reads no installation state. Any failure means the
+/// caller drops the connection.
 pub async fn accept(
     tcp: TcpStream,
     identity: &ServerIdentity,
     owner_token: &str,
-    installation_id: &str,
-) -> Result<ServerStream, ProofError> {
-    tokio::time::timeout(
-        PROOF_TIMEOUT,
-        accept_inner(tcp, identity, owner_token, installation_id),
-    )
-    .await
-    .map_err(|_| fail("local owner proof timed out"))?
+) -> Result<ProvenConnection, ProofError> {
+    tokio::time::timeout(PROOF_TIMEOUT, accept_inner(tcp, identity, owner_token))
+        .await
+        .map_err(|_| fail("local owner proof timed out"))?
 }
 
 async fn accept_inner(
     mut tcp: TcpStream,
     identity: &ServerIdentity,
     owner_token: &str,
-    installation_id: &str,
-) -> Result<ServerStream, ProofError> {
+) -> Result<ProvenConnection, ProofError> {
     if owner_token.is_empty() {
         return Err(fail("agent owner token is empty"));
-    }
-    if installation_id.len() > MAX_INSTALLATION_ID {
-        return Err(fail("installation ID is too long"));
     }
     if !tcp.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
         return Err(fail("local owner listener admits loopback peers only"));
@@ -277,13 +299,11 @@ async fn accept_inner(
     client_nonce.copy_from_slice(&hello[5..]);
     let server_nonce = random::<NONCE_BYTES>()?;
     let digest = identity.digest;
-    let transcript = transcript(&client_nonce, &server_nonce, installation_id, &digest);
+    let transcript = transcript(&client_nonce, &server_nonce, &digest);
     let key = proof_key(owner_token);
     let proof = sign(&key, SERVER_LABEL, &[&transcript]);
-    let mut reply = Vec::with_capacity(2 + installation_id.len() + 96);
+    let mut reply = Vec::with_capacity(1 + 96);
     reply.push(VERSION);
-    reply.push(installation_id.len() as u8);
-    reply.extend_from_slice(installation_id.as_bytes());
     reply.extend_from_slice(&server_nonce);
     reply.extend_from_slice(&digest);
     reply.extend_from_slice(&proof);
@@ -303,14 +323,13 @@ async fn accept_inner(
     if !verify(&key, CLIENT_LABEL, &[&transcript, &binding], &client_proof) {
         return Err(fail("local owner proof refused"));
     }
-    write_all(&mut tls, &[ACK]).await?;
-    Ok(tls)
+    Ok(ProvenConnection { tls })
 }
 
 /// The client's half: connect to `address`, verify the agent's proof first
-/// and return the admitted TLS stream with the installation ID the proof
-/// covered. With `expected_installation`, any other ID is refused before a
-/// client proof is sent.
+/// and return the admitted TLS stream with the installation ID the agent
+/// sent inside it. With `expected_installation`, any other ID is refused
+/// before the stream is returned, so before any device credential is sent.
 pub async fn connect(
     address: SocketAddr,
     owner_token: &str,
@@ -342,35 +361,23 @@ pub async fn connect_stream(
     hello.extend_from_slice(&client_nonce);
     write_all(&mut tcp, &hello).await?;
 
-    let mut head = [0u8; 2];
-    read_exact(&mut tcp, &mut head).await?;
-    if head[0] != VERSION || head[1] as usize > MAX_INSTALLATION_ID {
+    let mut rest = [0u8; 1 + NONCE_BYTES + DIGEST_BYTES + PROOF_BYTES];
+    read_exact(&mut tcp, &mut rest).await?;
+    if rest[0] != VERSION {
         return Err(fail("unexpected local owner reply"));
     }
-    let mut id = vec![0u8; head[1] as usize];
-    read_exact(&mut tcp, &mut id).await?;
-    let installation_id =
-        String::from_utf8(id).map_err(|_| fail("installation ID is not UTF-8"))?;
-    let mut rest = [0u8; NONCE_BYTES + DIGEST_BYTES + PROOF_BYTES];
-    read_exact(&mut tcp, &mut rest).await?;
+    let rest = &rest[1..];
     let mut server_nonce = [0u8; NONCE_BYTES];
     server_nonce.copy_from_slice(&rest[..NONCE_BYTES]);
     let mut digest = [0u8; DIGEST_BYTES];
     digest.copy_from_slice(&rest[NONCE_BYTES..NONCE_BYTES + DIGEST_BYTES]);
     let server_proof = &rest[NONCE_BYTES + DIGEST_BYTES..];
-    let transcript = transcript(&client_nonce, &server_nonce, &installation_id, &digest);
+    let transcript = transcript(&client_nonce, &server_nonce, &digest);
     let key = proof_key(owner_token);
     if !verify(&key, SERVER_LABEL, &[&transcript], server_proof) {
         return Err(fail(
             "the local agent did not prove the owner token; refusing to connect",
         ));
-    }
-    if let Some(expected) = expected_installation {
-        if expected != installation_id {
-            return Err(fail(
-                "the local agent proved a different installation; set up local trust again",
-            ));
-        }
     }
 
     let provider = provider();
@@ -399,12 +406,24 @@ pub async fn connect_stream(
     ))?;
     let proof = sign(&key, CLIENT_LABEL, &[&transcript, &binding]);
     write_all(&mut tls, &proof).await?;
-    let mut ack = [0u8; 1];
+    let mut ack = [0u8; 2];
     read_exact(&mut tls, &mut ack)
         .await
         .map_err(|_| fail("the local agent refused the owner proof"))?;
-    if ack[0] != ACK {
+    if ack[0] != ACK || ack[1] as usize > MAX_INSTALLATION_ID {
         return Err(fail("the local agent refused the owner proof"));
+    }
+    // Inside TLS pinned to the key the agent's proof covered.
+    let mut id = vec![0u8; ack[1] as usize];
+    read_exact(&mut tls, &mut id).await?;
+    let installation_id =
+        String::from_utf8(id).map_err(|_| fail("installation ID is not UTF-8"))?;
+    if let Some(expected) = expected_installation {
+        if expected != installation_id {
+            return Err(fail(
+                "the local agent proved a different installation; set up local trust again",
+            ));
+        }
     }
     Ok((tls, installation_id))
 }
@@ -576,18 +595,14 @@ pub(crate) mod test_support {
         hello.push(VERSION);
         hello.extend_from_slice(&client_nonce);
         write_all(&mut tcp, &hello).await?;
-        let mut head = [0u8; 2];
-        read_exact(&mut tcp, &mut head).await?;
-        let mut id = vec![0u8; head[1] as usize];
-        read_exact(&mut tcp, &mut id).await?;
-        let installation_id = String::from_utf8(id).unwrap();
-        let mut rest = [0u8; NONCE_BYTES + DIGEST_BYTES + PROOF_BYTES];
+        let mut rest = [0u8; 1 + NONCE_BYTES + DIGEST_BYTES + PROOF_BYTES];
         read_exact(&mut tcp, &mut rest).await?;
+        let rest = &rest[1..];
         let mut server_nonce = [0u8; NONCE_BYTES];
         server_nonce.copy_from_slice(&rest[..NONCE_BYTES]);
         let mut digest = [0u8; DIGEST_BYTES];
         digest.copy_from_slice(&rest[NONCE_BYTES..NONCE_BYTES + DIGEST_BYTES]);
-        let transcript = transcript(&client_nonce, &server_nonce, &installation_id, &digest);
+        let transcript = transcript(&client_nonce, &server_nonce, &digest);
         let provider = provider();
         let verifier = Arc::new(PinnedRawKey {
             digest,
@@ -646,7 +661,11 @@ mod tests {
                 let identity = served.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let outcome = match accept(tcp, &identity, token, installation).await {
+                    let admitted = match accept(tcp, &identity, token).await {
+                        Ok(proven) => proven.admit(installation).await,
+                        Err(error) => Err(error),
+                    };
+                    let outcome = match admitted {
                         Ok(mut tls) => {
                             // Echo one byte so the client sees an admitted stream.
                             let mut byte = [0u8; 1];
@@ -744,15 +763,12 @@ mod tests {
                 let mut hello = [0u8; 37];
                 client.read_exact(&mut hello).await.unwrap();
                 upstream.write_all(&hello).await.unwrap();
-                let mut head = [0u8; 2];
-                upstream.read_exact(&mut head).await.unwrap();
-                let mut body = vec![0u8; head[1] as usize + 96];
+                let mut body = vec![0u8; 1 + 96];
                 upstream.read_exact(&mut body).await.unwrap();
                 if rewrite_digest {
-                    let at = head[1] as usize + NONCE_BYTES;
+                    let at = 1 + NONCE_BYTES;
                     body[at..at + DIGEST_BYTES].copy_from_slice(&relay_identity.digest());
                 }
-                client.write_all(&head).await.unwrap();
                 client.write_all(&body).await.unwrap();
                 // Terminate TLS with the relay's own key.
                 let _ = tokio_rustls::TlsAcceptor::from(relay_identity.config.clone())

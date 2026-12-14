@@ -11,17 +11,19 @@
 //!   bounded retry receipts. No view records live here, and verifiers never
 //!   leave this module: not in logs, snapshots or responses.
 //!
-//! Verification is lazy: it runs on the first local-owner connection, so an
-//! agent that only serves older clients never touches the Keychain.
+//! Verification is lazy: it runs after the first connection that proves the
+//! owner token, so an agent that only serves older clients, or a caller that
+//! fails the proof, never touches the Keychain or creates these files.
 //!
-//! Every method blocks (file and Keychain I/O under the registry lock, which
-//! serializes durable changes with admission); async callers use
-//! `spawn_blocking`.
+//! Every method blocks; async callers use `spawn_blocking`. Device-store
+//! writes happen under the state lock, which serializes durable changes with
+//! admission. The installation check and setup run under a separate check
+//! lock, never holding the state lock across Keychain I/O.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gitterm_core::remote::local_owner::{
     constant_time_eq, parse_device_proof, DEVICE_SECRET_BYTES,
@@ -39,6 +41,14 @@ const VERIFIER_LABEL: &[u8] = b"gitterm desktop device verifier v1\0";
 const LOCAL_DESKTOP: &str = "local_desktop";
 const MAX_ACTIVE_DEVICES: usize = 32;
 const MAX_QUARANTINED: usize = 64;
+/// Revoked records kept (newest first) so receipts can still say "revoked".
+const MAX_REVOKED: usize = 64;
+/// While the OS store fails, re-check (and log) at most this often.
+const UNAVAILABLE_RETRY: Duration = Duration::from_secs(10);
+/// A failed durable revoke is retried in the background from this delay,
+/// doubling up to `REVOKE_RETRY_MAX`, until it is saved.
+const REVOKE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const REVOKE_RETRY_MAX: Duration = Duration::from_secs(60);
 const MAX_RECEIPTS: usize = 256;
 const MAX_REQUEST_ID: usize = 128;
 const MAX_LABEL: usize = 64;
@@ -150,10 +160,11 @@ fn root_identity(root: &Path) -> Result<String, String> {
         ));
     }
     let uuid = reply.uuid;
+    // Not st_dev: the device number can change across a reboot or an OS
+    // update, which would quarantine every device.
     Ok(format!(
-        "volume={};dir={}:{}:{}",
+        "volume={};dir={}:{}",
         hex(&uuid),
-        meta.st_dev(),
         meta.st_ino(),
         meta.st_birthtime()
     ))
@@ -166,12 +177,24 @@ fn root_identity(root: &Path) -> Result<String, String> {
         .map_err(|e| format!("resolve agent root {}: {e}", root.display()))?;
     let meta = std::fs::metadata(&canonical)
         .map_err(|e| format!("stat agent root {}: {e}", canonical.display()))?;
-    Ok(format!("dir={}:{}", meta.dev(), meta.ino()))
+    Ok(format!("dir={}", meta.ino()))
 }
 
 #[cfg(not(unix))]
 fn root_identity(_root: &Path) -> Result<String, String> {
     Err("desktop identity needs a Unix agent root".into())
+}
+
+/// Bindings written before round 2 also carried the device number
+/// (`dir=<dev>:<ino>:<birth>`); it is ignored on read so they still verify.
+fn without_device_number(root: &str) -> String {
+    if let Some((volume, dir)) = root.split_once(";dir=") {
+        let parts: Vec<&str> = dir.split(':').collect();
+        if let [_device, inode, birth] = parts.as_slice() {
+            return format!("{volume};dir={inode}:{birth}");
+        }
+    }
+    root.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,8 +296,11 @@ enum Installation {
     Verified(String),
     /// Missing or mismatched binding; needs `initialize`.
     SetupRequired(String),
-    /// A transient OS-store or file error; retried on the next check.
-    Unavailable(String),
+    /// A transient OS-store or file error; re-checked once `retry_at` passes.
+    Unavailable {
+        error: String,
+        retry_at: Instant,
+    },
 }
 
 /// What the Handshake and the proof may say about this installation.
@@ -314,15 +340,23 @@ struct State {
     file: DevicesFile,
     /// Revocations in force in this run whose save failed.
     durable_pending: HashSet<String>,
+    /// A background thread is retrying the `durable_pending` save.
+    revoke_retrying: bool,
     watchers: HashMap<String, tokio::sync::watch::Sender<DeviceSignal>>,
-    #[cfg(test)]
-    fail_writes: bool,
 }
 
 pub struct DesktopIdentity {
     root: PathBuf,
     os: Arc<dyn OsBinding>,
+    /// Serializes installation checks and setup; held across Keychain I/O
+    /// instead of `state`.
+    check: Mutex<()>,
     state: Mutex<State>,
+    unavailable_retry: Duration,
+    revoke_retry: Duration,
+    this: Weak<DesktopIdentity>,
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 fn now_secs() -> u64 {
@@ -431,62 +465,113 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 
 impl DesktopIdentity {
     pub fn new(root: &Path, os: Arc<dyn OsBinding>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_retries(root, os, UNAVAILABLE_RETRY, REVOKE_RETRY_FIRST)
+    }
+
+    fn with_retries(
+        root: &Path,
+        os: Arc<dyn OsBinding>,
+        unavailable_retry: Duration,
+        revoke_retry: Duration,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
             root: root.to_path_buf(),
             os,
+            check: Mutex::new(()),
             state: Mutex::new(State {
                 installation: Installation::Unchecked,
                 file: DevicesFile::default(),
                 durable_pending: HashSet::new(),
+                revoke_retrying: false,
                 watchers: HashMap::new(),
-                #[cfg(test)]
-                fail_writes: false,
             }),
+            unavailable_retry,
+            revoke_retry,
+            this: this.clone(),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("desktop identity poisoned")
     }
 
-    /// Verify the binding when not yet verified (or after a transient error).
+    fn lock_check(&self) -> MutexGuard<'_, ()> {
+        self.check.lock().expect("desktop identity check poisoned")
+    }
+
+    /// The installation's status, verifying the binding first when it is
+    /// unchecked, or unavailable and due for a retry. Only callers on a
+    /// connection that proved the owner token reach this.
     pub fn status(&self) -> InstallationStatus {
-        let mut state = self.lock();
-        self.ensure_checked(&mut state);
-        match &state.installation {
+        self.refresh();
+        match &self.lock().installation {
             Installation::Verified(id) => InstallationStatus::Verified(id.clone()),
             Installation::SetupRequired(_) => InstallationStatus::SetupRequired,
             _ => InstallationStatus::Unavailable,
         }
     }
 
-    fn ensure_checked(&self, state: &mut State) {
-        if matches!(
-            state.installation,
-            Installation::Unchecked | Installation::Unavailable(_)
-        ) {
-            state.installation = match self.check(state) {
-                Ok(installation) => installation,
-                Err(error) => {
-                    eprintln!("[agent] desktop identity unavailable: {error}");
-                    Installation::Unavailable(error)
+    fn refresh(&self) {
+        let check = self.lock_check();
+        self.refresh_held(&check);
+    }
+
+    /// The check itself, with the check lock held by the caller. The OS
+    /// store and files are read with the state lock released.
+    fn refresh_held(&self, _check: &MutexGuard<'_, ()>) {
+        let due = match &self.lock().installation {
+            Installation::Unchecked => true,
+            Installation::Unavailable { retry_at, .. } => Instant::now() >= *retry_at,
+            Installation::Verified(_) | Installation::SetupRequired(_) => false,
+        };
+        if !due {
+            return;
+        }
+        let outcome = self.check();
+        let mut state = self.lock();
+        match outcome {
+            Ok((installation, file)) => {
+                if let Installation::SetupRequired(reason) = &installation {
+                    eprintln!("[agent] desktop admission is off until local setup: {reason}");
                 }
-            };
-            if let Installation::SetupRequired(reason) = &state.installation {
-                eprintln!("[agent] desktop admission is off until local setup: {reason}");
+                if let Some(file) = file {
+                    state.file = file;
+                }
+                state.installation = installation;
+            }
+            Err(error) => {
+                // Log a new error once, not every retry.
+                let repeated = matches!(
+                    &state.installation,
+                    Installation::Unavailable { error: last, .. } if *last == error
+                );
+                if !repeated {
+                    eprintln!(
+                        "[agent] desktop identity unavailable (retried at most every {}s): {error}",
+                        self.unavailable_retry.as_secs()
+                    );
+                }
+                state.installation = Installation::Unavailable {
+                    error,
+                    retry_at: Instant::now() + self.unavailable_retry,
+                };
             }
         }
     }
 
-    fn check(&self, state: &mut State) -> Result<Installation, String> {
+    /// Verify (or, on a fresh root, create) the binding and load the device
+    /// store. Runs under the check lock only.
+    fn check(&self) -> Result<(Installation, Option<DevicesFile>), String> {
         let identity = root_identity(&self.root)?;
         let path = self.root.join(INSTALLATION_FILE);
         let Some(file) = read_json::<InstallationFile>(&path)? else {
             // First use of this root: create the identity and its binding.
             let id = uuid::Uuid::new_v4().to_string();
             self.bind(&id, &identity)?;
-            self.load_devices(state, &id)?;
-            return Ok(Installation::Verified(id));
+            let devices = self.load_devices(&id)?;
+            return Ok((Installation::Verified(id), Some(devices)));
         };
         if file.version > STORE_VERSION {
             return Err(format!(
@@ -501,18 +586,27 @@ impl DesktopIdentity {
             root: identity,
         };
         let Some(bytes) = self.os.read(&file.installation_id)? else {
-            return Ok(Installation::SetupRequired(
-                "this root has no OS binding (copied or restored)".into(),
+            return Ok((
+                Installation::SetupRequired(
+                    "this root has no OS binding (copied or restored)".into(),
+                ),
+                None,
             ));
         };
-        let bound = serde_json::from_slice::<BindingValue>(&bytes).ok();
+        let bound = serde_json::from_slice::<BindingValue>(&bytes)
+            .ok()
+            .map(|bound| BindingValue {
+                root: without_device_number(&bound.root),
+                ..bound
+            });
         if bound.as_ref() != Some(&expected) {
-            return Ok(Installation::SetupRequired(
-                "the OS binding belongs to another directory".into(),
+            return Ok((
+                Installation::SetupRequired("the OS binding belongs to another directory".into()),
+                None,
             ));
         }
-        self.load_devices(state, &file.installation_id)?;
-        Ok(Installation::Verified(file.installation_id))
+        let devices = self.load_devices(&file.installation_id)?;
+        Ok((Installation::Verified(file.installation_id), Some(devices)))
     }
 
     /// Write the OS binding, then `installation.json`.
@@ -546,7 +640,7 @@ impl DesktopIdentity {
 
     /// Load the device store for `installation`, quarantining devices that
     /// belong to any other installation.
-    fn load_devices(&self, state: &mut State, installation: &str) -> Result<(), String> {
+    fn load_devices(&self, installation: &str) -> Result<DevicesFile, String> {
         let path = self.root.join(DEVICES_FILE);
         let mut file = read_json::<DevicesFile>(&path)?.unwrap_or_default();
         if file.version > STORE_VERSION {
@@ -561,21 +655,18 @@ impl DesktopIdentity {
             quarantine_devices(&mut file, installation);
             let mut next = file.clone();
             next.version = STORE_VERSION;
-            self.write(state, &next)?;
+            self.write(&next)?;
             file = next;
         }
         file.version = STORE_VERSION;
-        state.file = file;
-        Ok(())
+        Ok(file)
     }
 
-    fn write(&self, state: &State, file: &DevicesFile) -> Result<(), String> {
+    fn write(&self, file: &DevicesFile) -> Result<(), String> {
         #[cfg(test)]
-        if state.fail_writes {
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("injected device store failure".into());
         }
-        #[cfg(not(test))]
-        let _ = state;
         let bytes =
             serde_json::to_vec_pretty(file).map_err(|e| format!("encode desktop devices: {e}"))?;
         write_private(&self.root.join(DEVICES_FILE), &bytes)
@@ -583,23 +674,29 @@ impl DesktopIdentity {
 
     /// Save `next` and adopt it, or leave the live state unchanged.
     #[allow(clippy::result_large_err)]
-    fn commit(&self, state: &mut State, next: DevicesFile) -> Result<(), Status> {
-        self.write(state, &next)
+    fn commit(&self, state: &mut State, mut next: DevicesFile) -> Result<(), Status> {
+        prune_revoked(&mut next);
+        self.write(&next)
             .map_err(|e| Status::unavailable(format!("save desktop devices: {e}")))?;
         state.file = next;
         state.durable_pending.clear();
         Ok(())
     }
 
+    /// The state, after a due installation check.
+    fn checked(&self) -> MutexGuard<'_, State> {
+        self.refresh();
+        self.lock()
+    }
+
     #[allow(clippy::result_large_err)]
-    fn verified(&self, state: &mut State) -> Result<String, Status> {
-        self.ensure_checked(state);
+    fn verified(&self, state: &State) -> Result<String, Status> {
         match &state.installation {
             Installation::Verified(id) => Ok(id.clone()),
             Installation::SetupRequired(reason) => Err(Status::failed_precondition(format!(
                 "desktop admission is off: {reason}; the local owner must set up this installation"
             ))),
-            Installation::Unavailable(_) | Installation::Unchecked => Err(Status::unavailable(
+            Installation::Unavailable { .. } | Installation::Unchecked => Err(Status::unavailable(
                 "desktop admission is unavailable until the OS credential store answers",
             )),
         }
@@ -634,7 +731,7 @@ impl DesktopIdentity {
     #[allow(clippy::result_large_err)]
     fn authenticate_locked(
         &self,
-        state: &mut State,
+        state: &State,
         proof: Option<&str>,
     ) -> Result<DeviceContext, Status> {
         self.verified(state)?;
@@ -657,8 +754,8 @@ impl DesktopIdentity {
 
     #[allow(clippy::result_large_err)]
     pub fn authenticate(&self, proof: Option<&str>) -> Result<DeviceContext, Status> {
-        let mut state = self.lock();
-        self.authenticate_locked(&mut state, proof)
+        let state = self.checked();
+        self.authenticate_locked(&state, proof)
     }
 
     /// Mint a desktop device. The owner proof comes from the connection.
@@ -674,8 +771,8 @@ impl DesktopIdentity {
         let secret = secret(secret_bytes)?;
         let label = label(label_text)?;
         let input = verifier(&secret);
-        let mut state = self.lock();
-        let installation = self.verified(&mut state)?;
+        let mut state = self.checked();
+        let installation = self.verified(&state)?;
         if let Some(receipt) = state.file.receipts.iter().find(|r| {
             r.operation == "enroll" && r.actor == "local_owner" && r.request_id == request
         }) {
@@ -684,14 +781,17 @@ impl DesktopIdentity {
                     "request_id was already used for a different enrollment",
                 ));
             }
-            // Recheck revocation before returning any receipt.
+            // Recheck revocation, and that a rotation or rebind has not
+            // replaced this secret, before returning any receipt.
             let device = state
                 .file
                 .devices
                 .iter()
                 .find(|d| d.id == receipt.device_id);
-            if !device.is_some_and(DeviceRecord::active) {
-                return Err(Status::permission_denied("that enrollment was revoked"));
+            if !device.is_some_and(|d| d.active() && matches(d, &input)) {
+                return Err(Status::permission_denied(
+                    "that enrollment was revoked or superseded",
+                ));
             }
             return Ok(receipt.reply());
         }
@@ -744,9 +844,9 @@ impl DesktopIdentity {
     ) -> Result<DeviceReceipt, Status> {
         let request = request_id(request)?;
         let replacement = verifier(&secret(new_secret)?);
-        let mut state = self.lock();
-        let device = self.authenticate_locked(&mut state, proof)?;
-        let installation = self.verified(&mut state)?;
+        let mut state = self.checked();
+        let device = self.authenticate_locked(&state, proof)?;
+        let installation = self.verified(&state)?;
         let actor = format!("device:{}", device.device_id);
         if let Some(receipt) = state
             .file
@@ -798,8 +898,9 @@ impl DesktopIdentity {
     }
 
     /// Revoke a device's view enrollment. Denial takes effect in this run
-    /// before the save; a failed save is reported and retried by calling
-    /// again.
+    /// before the save. A failed save is retried in the background until it
+    /// succeeds, and by calling again: from any active device, or from the
+    /// revoked device itself while its revocation is unsaved.
     #[allow(clippy::result_large_err)]
     pub fn revoke(
         &self,
@@ -807,8 +908,12 @@ impl DesktopIdentity {
         proof: Option<&str>,
         device_id: &str,
     ) -> Result<bool, Status> {
-        let mut state = self.lock();
-        self.authenticate_locked(&mut state, proof)?;
+        let mut state = self.checked();
+        if let Err(refusal) = self.authenticate_locked(&state, proof) {
+            if !Self::retrying_own_revocation(&state, proof, device_id) {
+                return Err(refusal);
+            }
+        }
         let Some(index) = state.file.devices.iter().position(|d| d.id == device_id) else {
             return Err(Status::not_found("no such desktop device"));
         };
@@ -820,16 +925,84 @@ impl DesktopIdentity {
             state.file.devices[index].revoked_unix_secs = Some(now_secs());
             state.durable_pending.insert(device_id.to_string());
             Self::signal(&state, device_id);
+            prune_revoked(&mut state.file);
         }
         let snapshot = state.file.clone();
-        match self.write(&state, &snapshot) {
+        match self.write(&snapshot) {
             Ok(()) => {
                 state.durable_pending.clear();
                 Ok(true)
             }
-            Err(error) => Err(Status::unavailable(format!(
-                "the device is denied until the agent restarts, but saving its revocation failed ({error}); revoke it again"
-            ))),
+            Err(error) => {
+                self.retry_revocations(&mut state);
+                Err(Status::unavailable(format!(
+                    "the device is denied now, but saving its revocation failed ({error}); the agent keeps retrying, or revoke it again"
+                )))
+            }
+        }
+    }
+
+    /// The revoked target's own proof, for retrying its unsaved revocation.
+    fn retrying_own_revocation(state: &State, proof: Option<&str>, device_id: &str) -> bool {
+        let Some((id, secret)) = proof.and_then(parse_device_proof) else {
+            return false;
+        };
+        let presented = verifier(&secret);
+        id == device_id
+            && state.durable_pending.contains(device_id)
+            && state
+                .file
+                .devices
+                .iter()
+                .any(|d| d.id == id && d.kind == LOCAL_DESKTOP && matches(d, &presented))
+    }
+
+    /// Start the background save of `durable_pending`, once.
+    fn retry_revocations(&self, state: &mut State) {
+        if state.revoke_retrying {
+            return;
+        }
+        let this = self.this.clone();
+        let first = self.revoke_retry;
+        let spawned = std::thread::Builder::new()
+            .name("desktop-revoke-retry".into())
+            .spawn(move || {
+                let mut delay = first;
+                let mut logged = false;
+                loop {
+                    std::thread::sleep(delay);
+                    let Some(identity) = this.upgrade() else {
+                        return;
+                    };
+                    let mut state = identity.lock();
+                    if state.durable_pending.is_empty() {
+                        state.revoke_retrying = false;
+                        return;
+                    }
+                    let snapshot = state.file.clone();
+                    match identity.write(&snapshot) {
+                        Ok(()) => {
+                            state.durable_pending.clear();
+                            state.revoke_retrying = false;
+                            eprintln!("[agent] saved the pending desktop device revocation");
+                            return;
+                        }
+                        Err(error) if !logged => {
+                            logged = true;
+                            eprintln!(
+                                "[agent] saving a desktop device revocation still fails ({error}); retrying"
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                    delay = (delay * 2).min(REVOKE_RETRY_MAX);
+                }
+            });
+        match spawned {
+            Ok(_) => state.revoke_retrying = true,
+            Err(error) => {
+                eprintln!("[agent] cannot start the desktop revocation retry: {error}");
+            }
         }
     }
 
@@ -837,8 +1010,8 @@ impl DesktopIdentity {
     /// unrecovered quarantined ones. Safe metadata only.
     #[allow(clippy::result_large_err)]
     pub fn list_recoverable(&self, _owner: &OwnerProof) -> Result<Vec<RecoverableDevice>, Status> {
-        let mut state = self.lock();
-        self.verified(&mut state)?;
+        let state = self.checked();
+        self.verified(&state)?;
         let active = state
             .file
             .devices
@@ -881,8 +1054,8 @@ impl DesktopIdentity {
         let request = request_id(request)?;
         let replacement = verifier(&secret(new_secret)?);
         let label = label(label_text)?;
-        let mut state = self.lock();
-        let installation = self.verified(&mut state)?;
+        let mut state = self.checked();
+        let installation = self.verified(&state)?;
         if let Some(receipt) = state.file.receipts.iter().find(|r| {
             r.operation == "rebind" && r.actor == "local_owner" && r.request_id == request
         }) {
@@ -920,6 +1093,9 @@ impl DesktopIdentity {
                     "a revoked device cannot be rebound; enroll a fresh one",
                 ));
             }
+            if record.kind != LOCAL_DESKTOP {
+                return Err(not_rebindable());
+            }
             if record.generation != generation {
                 return Err(Status::aborted(
                     "another recovery already rebound this device",
@@ -937,6 +1113,9 @@ impl DesktopIdentity {
                     "another recovery already claimed this device",
                 ));
             }
+            if quarantined.kind != LOCAL_DESKTOP {
+                return Err(not_rebindable());
+            }
             if next.devices.iter().filter(|d| d.active()).count() >= MAX_ACTIVE_DEVICES {
                 return Err(Status::resource_exhausted(
                     "too many enrolled desktop devices; revoke one first",
@@ -946,7 +1125,7 @@ impl DesktopIdentity {
             quarantined.recovered_as = Some(id.clone());
             let record = DeviceRecord {
                 id: id.clone(),
-                kind: quarantined.kind.clone(),
+                kind: LOCAL_DESKTOP.into(),
                 label: if label.is_empty() {
                     quarantined.label.clone()
                 } else {
@@ -984,9 +1163,11 @@ impl DesktopIdentity {
     /// Its devices move to recovery data; desktops enroll (or rebind) again.
     #[allow(clippy::result_large_err)]
     pub fn initialize(&self, _owner: &OwnerProof) -> Result<(String, u32), Status> {
-        let mut state = self.lock();
-        self.ensure_checked(&mut state);
-        match &state.installation {
+        // The check lock keeps checks out; SetupRequired keeps every device
+        // operation out, so the store is ours while the state lock is free.
+        let check = self.lock_check();
+        self.refresh_held(&check);
+        match &self.lock().installation {
             Installation::SetupRequired(_) => {}
             Installation::Verified(_) => {
                 return Err(Status::failed_precondition(
@@ -1018,8 +1199,9 @@ impl DesktopIdentity {
         // leaves the old ID unbound, so setup is simply required again.
         self.write_binding(&id, &identity)
             .map_err(Status::unavailable)?;
-        self.write(&state, &file).map_err(Status::unavailable)?;
+        self.write(&file).map_err(Status::unavailable)?;
         self.write_installation(&id).map_err(Status::unavailable)?;
+        let mut state = self.lock();
         for tx in state.watchers.values() {
             tx.send_replace(DeviceSignal {
                 generation: 0,
@@ -1040,9 +1222,9 @@ impl DesktopIdentity {
         &self,
         proof: Option<&str>,
     ) -> Result<(DeviceStatus, tokio::sync::watch::Receiver<DeviceSignal>), Status> {
-        let mut state = self.lock();
-        let device = self.authenticate_locked(&mut state, proof)?;
-        let installation = self.verified(&mut state)?;
+        let mut state = self.checked();
+        let device = self.authenticate_locked(&state, proof)?;
+        let installation = self.verified(&state)?;
         let signal = DeviceSignal {
             generation: device.generation,
             revoked: false,
@@ -1064,8 +1246,36 @@ impl DesktopIdentity {
 
     #[cfg(test)]
     pub(super) fn set_fail_writes(&self, fail: bool) {
-        self.lock().fail_writes = fail;
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+fn not_rebindable() -> Status {
+    Status::failed_precondition("only local desktop devices can be rebound")
+}
+
+/// Keep the newest `MAX_REVOKED` revoked records; active ones are bounded
+/// by `MAX_ACTIVE_DEVICES`.
+fn prune_revoked(file: &mut DevicesFile) {
+    let mut revoked: Vec<(u64, usize)> = file
+        .devices
+        .iter()
+        .enumerate()
+        .filter_map(|(index, d)| d.revoked_unix_secs.map(|at| (at, index)))
+        .collect();
+    let excess = revoked.len().saturating_sub(MAX_REVOKED);
+    if excess == 0 {
+        return;
+    }
+    revoked.sort_unstable();
+    let drop: HashSet<usize> = revoked[..excess].iter().map(|&(_, i)| i).collect();
+    let mut index = 0;
+    file.devices.retain(|_| {
+        let keep = !drop.contains(&index);
+        index += 1;
+        keep
+    });
 }
 
 /// Move every active device not of `installation` to quarantine, dropping
@@ -1101,11 +1311,13 @@ fn quarantine_devices(file: &mut DevicesFile, installation: &str) {
 pub(super) struct MemoryBinding {
     items: Mutex<HashMap<String, Vec<u8>>>,
     pub(super) fail_reads: std::sync::atomic::AtomicBool,
+    pub(super) reads: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 impl OsBinding for MemoryBinding {
     fn read(&self, installation_id: &str) -> Result<Option<Vec<u8>>, String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("injected credential store failure".into());
         }

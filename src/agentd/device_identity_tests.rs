@@ -29,6 +29,27 @@ fn identity(root: &Path, os: &Arc<MemoryBinding>) -> Arc<DesktopIdentity> {
     DesktopIdentity::new(root, os.clone() as Arc<dyn OsBinding>)
 }
 
+/// Re-checks an unavailable store at once; retries a failed revoke save
+/// after `revoke_retry`.
+fn identity_with(
+    root: &Path,
+    os: &Arc<MemoryBinding>,
+    revoke_retry: std::time::Duration,
+) -> Arc<DesktopIdentity> {
+    DesktopIdentity::with_retries(
+        root,
+        os.clone() as Arc<dyn OsBinding>,
+        std::time::Duration::ZERO,
+        revoke_retry,
+    )
+}
+
+const NO_BACKGROUND_RETRY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn reads(os: &MemoryBinding) -> usize {
+    os.reads.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn installation(identity: &DesktopIdentity) -> String {
     match identity.status() {
         InstallationStatus::Verified(id) => id,
@@ -181,6 +202,221 @@ fn failed_durable_revoke_denies_now_and_is_retried_until_saved() {
     assert!(!restarted
         .revoke(&owner(), Some(&admin_proof), &target.device_id)
         .unwrap());
+}
+
+#[test]
+fn only_device_revoking_itself_can_retry_a_failed_save() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity_with(root.path(), &os, NO_BACKGROUND_RETRY);
+    let only = enroll(&identity, "only", [1; 32]);
+    let own = proof(&only, [1; 32]);
+    identity.set_fail_writes(true);
+    let status = identity
+        .revoke(&owner(), Some(&own), &only.device_id)
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(identity.authenticate(Some(&own)).is_err());
+    // Its own retry is accepted (no other device exists to send one), and
+    // reports the save still failing.
+    assert_eq!(
+        identity
+            .revoke(&owner(), Some(&own), &only.device_id)
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    // A wrong secret for the same ID is still refused.
+    assert_eq!(
+        identity
+            .revoke(
+                &owner(),
+                Some(&device_proof(&only.device_id, &[2; 32])),
+                &only.device_id
+            )
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    identity.set_fail_writes(false);
+    assert!(identity
+        .revoke(&owner(), Some(&own), &only.device_id)
+        .unwrap());
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert!(restarted.authenticate(Some(&own)).is_err());
+    // Once saved, the revoked device is just denied.
+    assert_eq!(
+        restarted
+            .revoke(&owner(), Some(&own), &only.device_id)
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+}
+
+#[test]
+fn failed_revoke_save_is_retried_in_the_background_until_saved() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity_with(root.path(), &os, std::time::Duration::from_millis(10));
+    let only = enroll(&identity, "only", [1; 32]);
+    let own = proof(&only, [1; 32]);
+    identity.set_fail_writes(true);
+    assert!(identity
+        .revoke(&owner(), Some(&own), &only.device_id)
+        .is_err());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let unsaved = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert!(unsaved.authenticate(Some(&own)).is_ok());
+    identity.set_fail_writes(false);
+    // Nobody calls again: the agent saves it by itself.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+        if restarted.authenticate(Some(&own)).is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "revocation never saved"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(identity.authenticate(Some(&own)).is_err());
+}
+
+#[test]
+fn enrollment_replay_after_rotation_returns_no_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    // Positive control: before rotation the replay returns the receipt.
+    assert_eq!(enroll(&identity, "enroll", [1; 32]), device);
+    identity
+        .rotate(Some(&proof(&device, [1; 32])), "rot", &[2; 32])
+        .unwrap();
+    let status = identity
+        .enroll(&owner(), "enroll", &[1; 32], "laptop")
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+}
+
+#[test]
+fn rebind_refuses_records_that_are_not_local_desktops() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let installation_id = installation(&identity);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    let path = root.path().join(DEVICES_FILE);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["devices"][0]["kind"] = serde_json::json!("phone");
+    let quarantined = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id, "kind": kind, "label": "", "created_unix_secs": 1,
+            "source_installation": "old", "quarantined_unix_secs": 1
+        })
+    };
+    value["quarantined"] = serde_json::json!([
+        quarantined("q-phone", "phone"),
+        quarantined("q-desk", LOCAL_DESKTOP)
+    ]);
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert_eq!(installation(&restarted), installation_id);
+    for (id, generation) in [(device.device_id.as_str(), 1), ("q-phone", 0)] {
+        let status = restarted
+            .rebind(&owner(), id, id, generation, &[3; 32], "")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{id}");
+    }
+    // Positive control: a quarantined local desktop is rebindable.
+    assert!(restarted
+        .rebind(&owner(), "ok", "q-desk", 0, &[4; 32], "")
+        .is_ok());
+}
+
+#[test]
+fn revoked_records_are_bounded_to_the_newest() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let keeper = enroll(&identity, "keeper", [1; 32]);
+    let keeper_proof = proof(&keeper, [1; 32]);
+    let mut revoked = Vec::new();
+    for i in 0..(MAX_REVOKED + 6) {
+        let secret = [(i + 10) as u8; 32];
+        let device = enroll(&identity, &format!("d{i}"), secret);
+        assert!(identity
+            .revoke(&owner(), Some(&keeper_proof), &device.device_id)
+            .unwrap());
+        revoked.push(device);
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join(DEVICES_FILE)).unwrap()).unwrap();
+    let ids: Vec<&str> = saved["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), MAX_REVOKED + 1);
+    assert!(ids.contains(&keeper.device_id.as_str()));
+    assert!(ids.contains(&revoked.last().unwrap().device_id.as_str()));
+    assert!(!ids.contains(&revoked[0].device_id.as_str()));
+    // A pruned record's enrollment replay still says no.
+    assert_eq!(
+        identity
+            .enroll(&owner(), "d0", &[10; 32], "laptop")
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[test]
+fn bindings_ignore_the_device_number() {
+    assert_eq!(
+        without_device_number("volume=ab;dir=16777220:42:1700000000"),
+        "volume=ab;dir=42:1700000000"
+    );
+    assert_eq!(
+        without_device_number("volume=ab;dir=42:1700000000"),
+        "volume=ab;dir=42:1700000000"
+    );
+    assert_eq!(without_device_number("dir=42"), "dir=42");
+}
+
+/// A binding written by round 1 (with st_dev) still verifies; another
+/// directory still does not.
+#[cfg(target_os = "macos")]
+#[test]
+fn legacy_binding_with_a_device_number_still_verifies() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let id = installation(&identity);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    let rewrite = |change: &dyn Fn(&str) -> String| {
+        let mut items = os.items.lock().unwrap();
+        let mut value: BindingValue = serde_json::from_slice(&items[&id]).unwrap();
+        value.root = change(&value.root);
+        items.insert(id.clone(), serde_json::to_vec(&value).unwrap());
+    };
+    rewrite(&|root| root.replace(";dir=", ";dir=16777220:"));
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert_eq!(installation(&restarted), id);
+    assert!(restarted
+        .authenticate(Some(&proof(&device, [1; 32])))
+        .is_ok());
+    rewrite(&|root| {
+        let (volume, _) = root.split_once(";dir=").unwrap();
+        format!("{volume};dir=16777220:1:2")
+    });
+    let moved = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert_eq!(moved.status(), InstallationStatus::SetupRequired);
 }
 
 #[test]
@@ -358,7 +594,7 @@ fn transient_credential_store_error_leaves_admission_unavailable_then_retries() 
     let first = installation(&identity(root.path(), &os));
     os.fail_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let identity = identity(root.path(), &os);
+    let identity = identity_with(root.path(), &os, NO_BACKGROUND_RETRY);
     assert_eq!(identity.status(), InstallationStatus::Unavailable);
     assert_eq!(
         identity
@@ -370,6 +606,33 @@ fn transient_credential_store_error_leaves_admission_unavailable_then_retries() 
     os.fail_reads
         .store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(identity.status(), InstallationStatus::Verified(first));
+}
+
+#[test]
+fn unavailable_store_is_rechecked_at_most_once_per_interval() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    installation(&identity(root.path(), &os));
+    os.fail_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The production interval.
+    let identity = identity(root.path(), &os);
+    let before = reads(&os);
+    assert_eq!(identity.status(), InstallationStatus::Unavailable);
+    assert_eq!(reads(&os), before + 1);
+    os.fail_reads
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        assert_eq!(identity.status(), InstallationStatus::Unavailable);
+        assert_eq!(
+            identity
+                .enroll(&owner(), "r", &[1; 32], "")
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+    }
+    assert_eq!(reads(&os), before + 1, "re-checked inside the interval");
 }
 
 #[test]
@@ -410,6 +673,12 @@ struct Agent {
     legacy: SocketAddr,
 }
 
+impl Agent {
+    fn records(&self) -> &Path {
+        self._dirs.0.path()
+    }
+}
+
 async fn agent(os: &Arc<MemoryBinding>) -> Agent {
     let records = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -432,6 +701,9 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
             .unwrap()
             .parse()
             .unwrap();
+    service
+        .desktop_listener()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::spawn(crate::agentd::local_owner_server::serve(
         service.clone(),
         identity,
@@ -512,6 +784,11 @@ async fn old_client_without_enrollment_keeps_v6_behaviour() {
         .capabilities
         .iter()
         .any(|c| c.starts_with("desktop_identity")));
+    // It does say the local-owner listener is up.
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|c| c == local_owner::LOCAL_OWNER_LISTENER_CAPABILITY));
     // Owner operations still pass the legacy owner check: the browser host
     // is simply not installed (PermissionDenied would mean refused).
     let owner_op = old
@@ -561,6 +838,85 @@ async fn old_client_without_enrollment_keeps_v6_behaviour() {
             .code(),
         tonic::Code::Unimplemented
     );
+}
+
+/// The legacy Handshake tells "desktop identity unavailable" apart from an
+/// older agent, which sends neither capability.
+#[tokio::test]
+async fn legacy_handshake_reports_desktop_identity_unavailable_without_a_listener() {
+    use crate::agentd::protocol::v6::git_term_agent_server::GitTermAgent;
+    let service = GitTermAgentService::new("fixture".into());
+    let handshake = service
+        .handshake(Request::new(handshake_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|c| c == local_owner::DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY));
+    assert!(!handshake
+        .capabilities
+        .iter()
+        .any(|c| c == local_owner::LOCAL_OWNER_LISTENER_CAPABILITY));
+    service
+        .desktop_listener()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let handshake = service
+        .handshake(Request::new(handshake_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|c| c == local_owner::LOCAL_OWNER_LISTENER_CAPABILITY));
+    assert!(!handshake
+        .capabilities
+        .iter()
+        .any(|c| c == local_owner::DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY));
+}
+
+#[tokio::test]
+async fn unauthenticated_connect_touches_no_keychain_and_creates_no_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    // A caller without the token, a plain gRPC client and raw bytes.
+    assert!(
+        local_owner::channel(agent.local_owner, "guessed".into(), None)
+            .await
+            .is_err()
+    );
+    if let Ok(plain) =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", agent.local_owner))
+            .unwrap()
+            .connect()
+            .await
+    {
+        assert!(GitTermAgentClient::new(plain)
+            .handshake(with_bearer(handshake_request(), TOKEN))
+            .await
+            .is_err());
+    }
+    let mut raw = tokio::net::TcpStream::connect(agent.local_owner)
+        .await
+        .unwrap();
+    raw.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut sink = Vec::new();
+    let _ = tokio::time::timeout(local_owner::PROOF_TIMEOUT * 2, raw.read_to_end(&mut sink)).await;
+    assert_eq!(reads(&os), 0);
+    assert!(os.items.lock().unwrap().is_empty());
+    assert!(!agent.records().join(INSTALLATION_FILE).exists());
+    assert!(!agent.records().join(DEVICES_FILE).exists());
+    // Positive control: a proven connection makes the binding, and gets the
+    // installation ID inside TLS on its very first connection.
+    let (_, installation_id) = local_owner::connect(agent.local_owner, TOKEN, None)
+        .await
+        .unwrap();
+    assert!(!installation_id.is_empty());
+    assert!(!os.items.lock().unwrap().is_empty());
+    assert!(agent.records().join(INSTALLATION_FILE).exists());
 }
 
 #[tokio::test]

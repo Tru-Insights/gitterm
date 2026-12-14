@@ -60,12 +60,14 @@ Today's listener admits the loopback owner token as a bearer on plain gRPC
 loopback-only listener and mutually prove possession of the existing owner token
 before admitting gRPC. Use fresh client and server nonces and HMAC-SHA-256 with
 distinct server and client proof labels. Cover a canonical transcript with the
-protocol version, both nonces, the installation ID and the server's TLS certificate
-digest. The server sends its proof first. The client checks the proof and uses
+protocol version, both nonces and the server's TLS certificate digest. The
+server sends its proof first. The client checks the proof and uses
 the authenticated digest to verify the server certificate for TLS 1.3 on that
 same socket. The client sends its proof inside TLS, covering the same transcript
-and the TLS exporter channel binding. The agent verifies the client proof and
-acknowledges local owner admission inside TLS. Use a single bounded, expiring
+and the TLS exporter channel binding. The agent verifies the client proof,
+only then checks its installation binding (so an unauthenticated connection
+never reaches the OS credential store), and acknowledges local owner admission
+inside TLS with the installation ID. Use a single bounded, expiring
 exchange per fresh connection, verify proofs in constant time, and allow no
 early data. Send the device bearer and enrollment secrets only after the
 acknowledgement. The owner token never goes on the wire in this path. Proof
@@ -75,9 +77,10 @@ or token through a proxy or a mirror. [TLS exporter channel binding (RFC 9266)](
 
 Persist a random installation ID in the agent root and bind it to a non-syncing
 OS-protected item outside that root, such as a Keychain item on macOS. Bind the
-item to the installation ID and the canonical root's persistent volume and
-directory identifiers so a second directory on the same host also fails
-verification. Verify the binding before desktop admission and before
+item to the installation ID and the canonical root's persistent volume UUID and
+directory identifiers (inode and birth time, not the device number, which can
+change across a reboot or OS update) so a second directory on the same host
+also fails verification. Verify the binding before desktop admission and before
 advertising the ID as usable. On normal reconnect the client requires the
 authenticated Handshake ID to match the proof and its saved installation ID
 before offering a device bearer. A first enrollment takes the ID from the
