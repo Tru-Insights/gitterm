@@ -42,6 +42,23 @@ impl TaskLeases {
         &self.destination
     }
 
+    pub(super) fn backup_worker_migration(&self) -> Result<(), String> {
+        let root = self.destination.root();
+        let path = TaskStore::path_for_config_root(root);
+        let bytes = read(&path)?.ok_or_else(|| format!("Missing task store {}", path.display()))?;
+        let digest: String = digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let original = root.join(format!(
+            ".task-store-before-worker-recovery-v1-{digest}.json.bak"
+        ));
+        if exists(&original)? {
+            return Ok(());
+        }
+        write(&original, &bytes)
+    }
+
     pub(super) fn backup(&self) -> Result<(), String> {
         let root = self.destination.root();
         let path = TaskStore::path_for_config_root(root);
@@ -111,8 +128,9 @@ impl TaskLeases {
                 return Err(format!("Missing task cutover fence {}", fence_path.display()).into());
             }
             let prepared = prepare()?;
+            // An active cutover can retain a worker's guarded checkout.
+            // Only first import must prove that the legacy writer drained.
             let store = load_existing(&task_path)?;
-            validate(&store, true)?;
             let recovery_notice = archive_reappeared_tasks(&source_path)?;
             return Ok((
                 Self {
@@ -586,7 +604,13 @@ mod tests {
             .insert(task.clone())
             .unwrap();
         let reappeared = fs::read(&source).unwrap();
-        let (leases, store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let (leases, store, ()) = TaskLeases::open(
+            desktop.path(),
+            agent.path(),
+            || Ok(()),
+            |_, _| panic!("an active store is reconciled after opening it"),
+        )
+        .unwrap();
         let backup = fs::read_dir(desktop.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -658,6 +682,8 @@ mod tests {
                 harness: None,
                 conversation: None,
                 objective_delivery: Default::default(),
+                worker: None,
+                extra: Default::default(),
                 launch_identity: Some(gitterm_core::tasks::LaunchIdentity {
                     pid: 1,
                     birth: "1".into(),
@@ -687,6 +713,112 @@ mod tests {
             expected.len(),
             store.tasks().len()
         );
+    }
+
+    #[test]
+    fn imports_an_uninspectable_session_and_allows_owner_release() {
+        use gitterm_core::tasks::*;
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let old = "2026-12-13T00:00:00Z";
+        let new = "2026-12-14T00:00:00Z";
+        let mut source = TaskStore::load(TaskStore::path_for_config_root(desktop.path())).unwrap();
+        for (id, birth) in [("uninspectable", "invalid"), ("healthy", "1")] {
+            let mut task = TaskRecord::new_draft(
+                NewTaskRecord {
+                    task_id: id.into(),
+                    title: id.into(),
+                    objective: "Reopen a saved checkout".into(),
+                    workspace: WorkspaceIdentity {
+                        name: "fixture".into(),
+                        location: WorkspaceLocationIdentity::Local {
+                            directory: desktop.path().into(),
+                        },
+                    },
+                    repository: RepositoryIdentity {
+                        common_dir: desktop.path().join(".git"),
+                        remote_url: None,
+                    },
+                    issue: None,
+                    base: GitBase {
+                        reference: "main".into(),
+                        commit: "a".repeat(40),
+                    },
+                    branch: format!("task/{id}"),
+                    executor: ExecutorTarget::Local,
+                    harness: None,
+                    stopping_boundary: StoppingBoundary::PlanOnly,
+                },
+                old,
+            );
+            task.worktree = TaskWorktree {
+                state: TaskWorktreeState::Ready,
+                path: Some(desktop.path().join(id)),
+            };
+            task.sessions.push(TaskSessionRecord {
+                task_session_id: id.into(),
+                label: id.into(),
+                harness: None,
+                conversation: None,
+                objective_delivery: Default::default(),
+                worker: None,
+                extra: Default::default(),
+                launch_identity: Some(LaunchIdentity {
+                    pid: 1,
+                    birth: birth.into(),
+                }),
+                created_at: old.into(),
+                updated_at: old.into(),
+            });
+            source.insert(task).unwrap();
+        }
+        let (leases, mut store) = open_store(desktop.path(), agent.path(), |store| {
+            super::super::task_host::refuse_live_launches(store, false)
+        })
+        .unwrap();
+        let targets = store
+            .worker_recovery_targets()
+            .into_iter()
+            .map(|target| super::super::worker_recovery::RecoveryCheck::new(target, true))
+            .collect();
+        let pending = super::super::worker_recovery::reconcile(
+            &mut store,
+            targets,
+            agent.path(),
+            &leases,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(store
+            .get("healthy")
+            .unwrap()
+            .worker_recovery_fences
+            .is_empty());
+        let row = store.get("uninspectable").unwrap();
+        let [fence] = row.worker_recovery_fences.as_slice() else {
+            panic!("expected one checkout fence");
+        };
+        assert_eq!(fence.reason, WorkerRecoveryReason::InspectionUnavailable);
+        assert!(store
+            .attest_worker_folder(
+                "uninspectable",
+                &desktop.path().join("uninspectable"),
+                &row.updated_at.clone(),
+                &fence.clone(),
+                "local-owner",
+                new,
+            )
+            .unwrap());
+        assert!(store
+            .get("uninspectable")
+            .unwrap()
+            .worker_recovery_fences
+            .is_empty());
+        assert!(!store
+            .worker_recovery_targets()
+            .iter()
+            .any(|target| target.task_id == "uninspectable"));
     }
 
     #[test]
@@ -824,5 +956,99 @@ mod tests {
             .to_string()
             .contains("Missing task store"));
         assert!(!destination.exists());
+    }
+    #[test]
+    fn migration_backups_follow_source_contents() {
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let (leases, store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let before = fs::read(store.path()).unwrap();
+        leases.backup_worker_migration().unwrap();
+        leases.backup_worker_migration().unwrap();
+        let mut after = before.clone();
+        after.push(b'\n');
+        fs::write(store.path(), &after).unwrap();
+        leases.backup_worker_migration().unwrap();
+
+        let mut backups = fs::read_dir(agent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".task-store-before-worker-recovery-v1-")
+            })
+            .map(|path| fs::read(path).unwrap())
+            .collect::<Vec<_>>();
+        backups.sort();
+        assert_eq!(backups, [before, after]);
+    }
+
+    #[test]
+    #[ignore = "uses the isolated December rehearsal copy"]
+    fn measure_worker_recovery_on_copied_store() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        let source = PathBuf::from(
+            std::env::var_os("GITTERM_STAGE5_REHEARSAL_COPY")
+                .expect("set GITTERM_STAGE5_REHEARSAL_COPY to a scratch copy"),
+        );
+        let source = source.canonicalize().unwrap();
+        assert!(
+            source.starts_with("/private/tmp/stage5/fixtures")
+                || source.starts_with("/tmp/stage5/fixtures")
+        );
+        std::thread::spawn(move || {
+            let desktop = tempfile::tempdir().unwrap();
+            let agent = tempfile::tempdir().unwrap();
+            fs::copy(&source, desktop.path().join("tasks.json")).unwrap();
+            let opened = Instant::now();
+            let (leases, mut store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+            let open_elapsed = opened.elapsed();
+            let scanned = Instant::now();
+            let targets = store.worker_recovery_targets();
+            let scan_elapsed = scanned.elapsed();
+            let sampled = Instant::now();
+            let observations = targets.into_iter().map(|target| {
+                let evidence = super::super::worker_recovery::inspect(agent.path(), &target, true, true);
+                (target, evidence)
+            }).collect::<Vec<_>>();
+            let probe_elapsed = sampled.elapsed();
+            let started = Instant::now();
+            let mut backup_elapsed = Duration::ZERO;
+            let timestamp = "2026-12-14T04:30:00Z";
+            let affected = store.reconcile_worker_recovery(&observations, timestamp, true, || {
+                let backup_started = Instant::now();
+                leases.backup_worker_migration()?;
+                backup_elapsed = backup_started.elapsed();
+                Ok(())
+            }).unwrap();
+            let december = [1156, 12785, 17107, 19140, 68605];
+            for pid in december {
+                let (target, evidence) = observations.iter().find(|(target, _)| {
+                    target.identity.as_ref().is_some_and(|identity| identity.pid == pid)
+                }).unwrap_or_else(|| panic!("December PID {pid} missing from real observations"));
+                let row = store.get(&target.task_id).unwrap();
+                eprintln!("December PID {pid}: {evidence:?}; task {:?}", row.lifecycle);
+                assert_eq!(*evidence, gitterm_core::tasks::WorkerRecoveryEvidence::Drained(
+                    gitterm_core::tasks::WorkerExitDisposition::Interrupted,
+                ));
+                assert!(row.worker_recovery_fences.iter().all(|fence| fence.session_id != target.session_id));
+            }
+            let committed = started.elapsed() - backup_elapsed;
+            let migrated = fs::read(store.path()).unwrap();
+            let prior_revision = store.revision();
+            assert_eq!(store.reconcile_worker_recovery(&observations, timestamp, true, || {
+                panic!("migration repeated its backup");
+            }).unwrap(), 0);
+            assert_eq!(store.revision(), prior_revision);
+            assert_eq!(fs::read(store.path()).unwrap(), migrated);
+            let bytes = fs::metadata(&source).unwrap().len();
+            eprintln!(
+                "stage 5 migration: {bytes} input bytes, {} committed bytes, {} observations, {affected} changed,                  open={open_elapsed:?} scan={scan_elapsed:?} probe={probe_elapsed:?} backup={backup_elapsed:?}                  recovery_candidate_and_commit={committed:?}",
+                migrated.len(), observations.len()
+            );
+        }).join().unwrap();
     }
 }

@@ -25,6 +25,8 @@ use crate::workers::{provider_for_command, WorkerProvider};
 use std::path::PathBuf;
 
 const STORE_GONE: &str = "GitTerm's task store became unavailable";
+/// Private saved launch data. Session extras are omitted from task tool responses.
+pub(crate) const WORKER_LAUNCH_COMMAND: &str = "worker_launch_command";
 
 /// A launch the local concurrency limit or plan policy deferred: the task
 /// sits in the store as `Queued`; this remembers which preset to start when
@@ -242,6 +244,8 @@ pub struct LaunchedSession {
     pub conversation: Option<HarnessConversationRef>,
     pub objective_delivery: ObjectiveDeliveryState,
     pub timestamp: String,
+    pub guarded_identity: Option<crate::tasks::LaunchIdentity>,
+    pub worker_launch_command: Option<String>,
 }
 
 /// One step of queue promotion.
@@ -421,6 +425,42 @@ impl TaskHost {
         } = ticket;
         let saved = (|| {
             let store = self.store_mut().as_mut().ok_or(STORE_GONE)?;
+            if let Some(guard) = session.guarded_identity {
+                return store
+                    .publish_guarded_worker(
+                        &task_id,
+                        TaskSessionRecord {
+                            task_session_id: session_id.clone(),
+                            label: session.label,
+                            harness: session.harness,
+                            conversation: session.conversation,
+                            objective_delivery: session.objective_delivery,
+                            launch_identity: Some(guard),
+                            worker: Some(Box::new(crate::tasks::WorkerSessionFacts {
+                                guarded: true,
+                                tracks_groups: true,
+                                ..Default::default()
+                            })),
+                            extra: session
+                                .worker_launch_command
+                                .into_iter()
+                                .map(|command| {
+                                    (
+                                        WORKER_LAUNCH_COMMAND.into(),
+                                        serde_json::Value::String(command),
+                                    )
+                                })
+                                .collect(),
+                            created_at: session.timestamp.clone(),
+                            updated_at: session.timestamp.clone(),
+                        },
+                        worker.as_deref(),
+                        None,
+                        &session.timestamp,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+            }
             let conversation = session.conversation.clone();
             let before = store.get(&task_id).cloned();
             store
@@ -432,6 +472,8 @@ impl TaskHost {
                         harness: session.harness,
                         conversation: session.conversation,
                         objective_delivery: session.objective_delivery,
+                        worker: None,
+                        extra: Default::default(),
                         launch_identity: None,
                         created_at: session.timestamp.clone(),
                         updated_at: session.timestamp.clone(),
@@ -489,11 +531,14 @@ impl TaskHost {
         let Some(head) = self.launch_queue.first() else {
             return Promotion::Stop;
         };
-        let worktree = self
+        let task = self
             .store()
             .as_ref()
-            .and_then(|store| store.get(&head.task_id))
-            .and_then(|task| task.worktree.path.clone());
+            .and_then(|store| store.get(&head.task_id));
+        if task.is_some_and(|task| !task.worker_recovery_fences.is_empty()) {
+            return Promotion::Stop;
+        }
+        let worktree = task.and_then(|task| task.worktree.path.clone());
         if self
             .services
             .runner(RunnerEffect::QueuePromotion, worktree.as_deref())

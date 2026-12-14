@@ -1,3 +1,7 @@
+#[path = "worker_recovery.rs"]
+mod worker_recovery;
+pub use worker_recovery::{WorkerRecoveryEvidence, WorkerRecoveryTarget};
+
 use super::model::*;
 use super::{validate_task, validate_task_transition};
 use std::collections::{HashMap, HashSet};
@@ -443,29 +447,7 @@ impl TaskStore {
                 format!("task {task_id} does not exist"),
             )
         })?;
-        if session.harness.is_some() {
-            task.harness = session.harness.clone();
-        }
-        if let Some(existing) = task
-            .sessions
-            .iter_mut()
-            .find(|existing| existing.task_session_id == session.task_session_id)
-        {
-            *existing = session;
-        } else {
-            task.sessions.push(session);
-        }
-        let starts: Vec<String> = task
-            .sessions
-            .iter()
-            .map(|session| session.created_at.clone())
-            .collect();
-        let progress = task.progress.get_or_insert_with(TaskProgress::default);
-        progress.last_activity_at = clamp_activity_to_session_start(
-            progress.last_activity_at.as_deref(),
-            starts.iter().map(String::as_str),
-        );
-        task.updated_at = timestamp.to_string();
+        update_task_session(&mut task, session, timestamp);
         self.replace(task)
     }
 
@@ -522,7 +504,7 @@ impl TaskStore {
         handoff: TaskHandoff,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
-        self.update_handoff_and_report(task_id, handoff, timestamp, None)
+        self.update_handoff_and_report(task_id, handoff, timestamp, None, None)
     }
 
     /// Persist the task's handoff and its delegation result in the same commit.
@@ -530,9 +512,10 @@ impl TaskStore {
     pub(crate) fn update_handoff_and_report(
         &mut self,
         task_id: &str,
-        handoff: TaskHandoff,
+        mut handoff: TaskHandoff,
         timestamp: &str,
         report: Option<(&str, HandoffStatus)>,
+        worker_report: Option<(&str, WorkerReportStatus)>,
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "update handoff in";
         let mut candidate = self.document.clone();
@@ -553,6 +536,38 @@ impl TaskStore {
                 &self.path,
                 format!("task {task_id} handoff summary is empty"),
             ));
+        }
+        if let Some((session_id, status)) = worker_report {
+            let session = task
+                .sessions
+                .iter_mut()
+                .find(|session| session.task_session_id == session_id)
+                .ok_or_else(|| {
+                    TaskStoreError::new(
+                        OPERATION,
+                        &self.path,
+                        format!("task {task_id} has no session {session_id}"),
+                    )
+                })?;
+            let worker = session.worker.get_or_insert_with(Default::default);
+            if worker.report.is_some() || worker.exit.is_some() {
+                return Err(TaskStoreError::new(
+                    OPERATION,
+                    &self.path,
+                    format!("task {task_id} session {session_id} is already finished"),
+                ));
+            }
+            handoff.updated_by_session_id = Some(session_id.to_owned());
+            worker.report = Some(WorkerReport {
+                status,
+                handoff: handoff.clone(),
+            });
+            let lifecycle = match status {
+                WorkerReportStatus::Done => TaskLifecycle::Completed,
+                WorkerReportStatus::Blocked => TaskLifecycle::WaitingForInput,
+            };
+            update_task_lifecycle(task, lifecycle, None, timestamp)
+                .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
         }
         if let Some((id, status)) = report {
             let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
@@ -670,117 +685,11 @@ impl TaskStore {
         if current == target && last_error.is_none() {
             return Ok(false);
         }
-        let direct = current.can_transition_to(target);
-        let current_is_outcome = matches!(
-            current,
-            TaskLifecycle::Completed
-                | TaskLifecycle::Failed
-                | TaskLifecycle::Stopped
-                | TaskLifecycle::Interrupted
-        );
-        let via_running = (target.is_active() || !current_is_outcome)
-            && current.can_transition_to(TaskLifecycle::Running)
-            && TaskLifecycle::Running.can_transition_to(target);
-        if !(direct || via_running) {
-            return Err(TaskStoreError::new(
-                "record lifecycle signal in",
-                &self.path,
-                format!(
-                    "task {task_id} session signal cannot transition {current:?} to {target:?}"
-                ),
-            ));
-        }
         let mut candidate = self.document.clone();
         let task = &mut candidate.tasks[index];
-        task.lifecycle = target;
-        if let Some(state) = AttemptState::for_lifecycle(target) {
-            let active_index = task.attempts.iter().position(|item| item.state.is_active());
-            match (state.is_active(), active_index) {
-                (true, Some(existing)) => {
-                    task.attempts[existing].state = state;
-                }
-                (true, None) => {
-                    let attempt_id = uuid::Uuid::new_v4().simple().to_string();
-                    task.attempts.push(TaskExecutionAttempt {
-                        attempt_id: attempt_id.clone(),
-                        executor: task.executor.clone(),
-                        harness: task.harness.clone(),
-                        state,
-                        started_at: timestamp.to_string(),
-                        ended_at: None,
-                        session_ref: None,
-                        failure: None,
-                    });
-                    task.active_attempt_id = Some(attempt_id);
-                }
-                (false, Some(existing)) => {
-                    let attempt = &mut task.attempts[existing];
-                    attempt.state = state;
-                    attempt.ended_at = Some(timestamp.to_string());
-                    if state == AttemptState::Failed {
-                        attempt.failure = last_error.clone();
-                    }
-                    task.active_attempt_id = None;
-                }
-                (false, None) if current != target => {
-                    // The hop case: the run happened unobserved and is already
-                    // over. Record it as an attempt that started and ended at
-                    // the moment we learned about it.
-                    task.attempts.push(TaskExecutionAttempt {
-                        attempt_id: uuid::Uuid::new_v4().simple().to_string(),
-                        executor: task.executor.clone(),
-                        harness: task.harness.clone(),
-                        state,
-                        started_at: timestamp.to_string(),
-                        ended_at: Some(timestamp.to_string()),
-                        session_ref: None,
-                        failure: (state == AttemptState::Failed)
-                            .then(|| last_error.clone())
-                            .flatten(),
-                    });
-                }
-                (false, None) => {}
-            }
-        } else if let Some(existing) = task.attempts.iter().position(|item| item.state.is_active())
-        {
-            // A between-runs target (Ready via queue cancel) closes the
-            // attempt that never got to run.
-            let attempt = &mut task.attempts[existing];
-            attempt.state = AttemptState::Stopped;
-            attempt.ended_at = Some(timestamp.to_string());
-            task.active_attempt_id = None;
-        }
-        let has_new_detail = last_error.is_some();
-        if let Some(detail) = last_error {
-            task.last_error = Some(detail);
-        }
-        if target == TaskLifecycle::Failed {
-            task.attention = TaskAttention::raised(
-                TaskAttentionReason::ExecutionFailed,
-                &task.attention,
-                timestamp,
-            );
-        } else if target == TaskLifecycle::Completed && current != target {
-            // Completion is attention until the task is visited — the visit
-            // (not a glance at the rail) acknowledges it. The current==target
-            // guard keeps a repeated completion signal from re-marking a task
-            // the user already read.
-            task.attention = TaskAttention::raised(
-                TaskAttentionReason::CompletedUnread,
-                &task.attention,
-                timestamp,
-            );
-        } else if target.is_active() {
-            // The task is observably running again, so any failure/outcome
-            // attention from a previous attempt is superseded — otherwise the
-            // rail keeps shouting "Failed" over a healthy resumed session.
-            // The old detail stays recorded on the closed attempt's `failure`.
-            task.attention = TaskAttention::default();
-            if !has_new_detail {
-                task.last_error = None;
-            }
-        }
-        task.updated_at = timestamp.to_string();
+        update_task_lifecycle(task, target, last_error, timestamp).map_err(|error| {
+            TaskStoreError::new("record lifecycle signal in", &self.path, error)
+        })?;
         if current == TaskLifecycle::Queued && target == TaskLifecycle::Ready {
             for delegation in &mut candidate.delegations {
                 if delegation
@@ -951,110 +860,6 @@ impl TaskStore {
     /// delegations this touched.
     pub fn reconcile_after_restart(&mut self, timestamp: &str) -> Result<usize, TaskStoreError> {
         self.reconcile_startup(timestamp, reconcile_legacy_delegations)
-    }
-
-    /// Reconcile using launch evidence from this store's owning host.
-    /// Missing or unreadable evidence for a potentially live launch fences the checkout.
-    pub fn reconcile_agent_after_restart(
-        &mut self,
-        timestamp: &str,
-        is_live: impl Fn(&LaunchIdentity) -> Result<bool, String>,
-    ) -> Result<usize, TaskStoreError> {
-        self.reconcile_startup(timestamp, |document, timestamp| {
-            let local_tasks: HashMap<_, _> = document
-                .tasks
-                .iter()
-                .filter(|task| {
-                    task.executor == ExecutorTarget::Local
-                        && matches!(
-                            task.workspace.location,
-                            WorkspaceLocationIdentity::Local { .. }
-                        )
-                })
-                .map(|task| (task.task_id.as_str(), task.lifecycle))
-                .collect();
-            let identities: HashMap<_, _> = document
-                .tasks
-                .iter()
-                .filter(|task| local_tasks.contains_key(task.task_id.as_str()))
-                .flat_map(|task| {
-                    task.sessions.iter().filter_map(|session| {
-                        session.launch_identity.as_ref().map(|identity| {
-                            (
-                                (task.task_id.as_str(), session.task_session_id.as_str()),
-                                identity,
-                            )
-                        })
-                    })
-                })
-                .collect();
-            let mut changed = 0;
-            for delegation in &mut document.delegations {
-                if delegation.status == DelegationStatus::Cancelled {
-                    if delegation.worker_recovery_required {
-                        delegation.worker_recovery_required = false;
-                        delegation.updated_at = timestamp.to_string();
-                        changed += 1;
-                    }
-                    continue;
-                }
-                if !delegation.status.is_active() && !delegation.worker_recovery_required {
-                    continue;
-                }
-                let dead = match &delegation.child {
-                    DelegationChild::TaskSession {
-                        task_id,
-                        task_session_id,
-                        ..
-                    } => {
-                        let lifecycle = local_tasks.get(task_id.as_str()).copied();
-                        if task_session_id.is_none() && lifecycle == Some(TaskLifecycle::Queued) {
-                            if delegation.worker_recovery_required {
-                                delegation.worker_recovery_required = false;
-                                delegation.updated_at = timestamp.to_string();
-                                changed += 1;
-                            }
-                            continue;
-                        }
-                        let identity = task_session_id
-                            .as_deref()
-                            .and_then(|session| identities.get(&(task_id.as_str(), session)));
-                        match identity.map(|identity| is_live(identity)) {
-                            Some(Ok(false)) => true,
-                            None if task_session_id.is_some()
-                                && lifecycle.is_some_and(|state| !state.is_active()) =>
-                            {
-                                true
-                            }
-                            evidence => {
-                                if !delegation.worker_recovery_required {
-                                    delegation.worker_recovery_required = true;
-                                    delegation.updated_at = timestamp.to_string();
-                                    changed += 1;
-                                }
-                                if let Some(Err(error)) = evidence {
-                                    eprintln!(
-                                        "[agent] worker {} recovery required: {error}",
-                                        delegation.delegation_id
-                                    );
-                                }
-                                false
-                            }
-                        }
-                    }
-                    _ => true,
-                };
-                if dead {
-                    if delegation.status.is_active() {
-                        delegation.status = DelegationStatus::Interrupted;
-                    }
-                    delegation.worker_recovery_required = false;
-                    delegation.updated_at = timestamp.to_string();
-                    changed += 1;
-                }
-            }
-            changed
-        })
     }
 
     fn reconcile_startup(
@@ -1399,6 +1204,191 @@ impl TaskStore {
         self.commit_delegation(index, delegation)
     }
 
+    /// The guard cannot execute its provider until this publication succeeds.
+    pub(crate) fn publish_guarded_worker(
+        &mut self,
+        task_id: &str,
+        session: TaskSessionRecord,
+        delegation_id: Option<&str>,
+        previous: Option<&str>,
+        timestamp: &str,
+    ) -> Result<Option<String>, TaskStoreError> {
+        const OPERATION: &str = "publish guarded worker in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        let launches_agent = session.harness.is_some() || session.conversation.is_some();
+        let session_id = session.task_session_id.clone();
+        if task
+            .sessions
+            .iter()
+            .any(|session| session.task_session_id == session_id && session.worker.is_some())
+        {
+            return Err(error(format!(
+                "task {task_id} already has worker session {session_id}"
+            )));
+        }
+        let delegation_id = if let Some(previous) = previous {
+            let old = self.delegation(previous)
+                .filter(|d| d.status == DelegationStatus::Interrupted && matches!(
+                    &d.child, DelegationChild::TaskSession { task_id: prior, .. } if prior == task_id
+                ))
+                .ok_or_else(|| error(format!("unknown interrupted worker round {previous}")))?;
+            let mut child = old.child.clone();
+            let DelegationChild::TaskSession {
+                task_session_id,
+                conversation,
+                ..
+            } = &mut child
+            else {
+                unreachable!("matched task-session delegation")
+            };
+            *task_session_id = Some(session_id.clone());
+            *conversation = session.conversation.clone();
+            let mut delegation = Delegation::new_requested(
+                NewDelegation {
+                    kind: old.kind,
+                    parent: old.parent.clone(),
+                    child,
+                    brief: old.brief.clone(),
+                    target: old.target.clone(),
+                    previous: Some(previous.into()),
+                    options: old.options.clone(),
+                },
+                timestamp,
+            );
+            delegation.status = DelegationStatus::Running;
+            delegation.time_limit_deadline_unix_ms = delegation
+                .options
+                .time_limit_minutes
+                .map(|minutes| worker_deadline(timestamp, minutes))
+                .transpose()
+                .map_err(error)?;
+            let new_id = delegation.delegation_id.clone();
+            candidate.delegations.push(delegation);
+            Some(new_id)
+        } else if let Some(id) = delegation_id {
+            let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
+            let DelegationChild::TaskSession {
+                task_id: child,
+                task_session_id,
+                conversation,
+                ..
+            } = &mut delegation.child
+            else {
+                return Err(error(format!("delegation {id} has no task-session worker")));
+            };
+            let previous_live = task_session_id.as_deref().is_some_and(|id| {
+                task.sessions.iter().any(|session| {
+                    session.task_session_id == id
+                        && session
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.exit.is_none())
+                })
+            });
+            if child != task_id
+                || previous_live
+                || delegation.result.is_some()
+                || !delegation.status.accepts_completion()
+            {
+                return Err(error(format!(
+                    "delegation {id} is no longer waiting to start task {task_id}"
+                )));
+            }
+            *task_session_id = Some(session_id.clone());
+            *conversation = session.conversation.clone();
+            delegation.status = DelegationStatus::Running;
+            delegation.time_limit_deadline_unix_ms = delegation
+                .options
+                .time_limit_minutes
+                .map(|minutes| worker_deadline(timestamp, minutes))
+                .transpose()
+                .map_err(error)?;
+            delegation.updated_at = timestamp.to_string();
+            candidate.delegations[index] = delegation;
+            Some(id.to_string())
+        } else {
+            None
+        };
+        update_task_session(task, session, timestamp);
+        if launches_agent {
+            if task.worktree.state == TaskWorktreeState::Ready
+                && matches!(
+                    task.lifecycle,
+                    TaskLifecycle::Draft | TaskLifecycle::Preparing
+                )
+            {
+                task.lifecycle = TaskLifecycle::Ready;
+            }
+            update_task_lifecycle(task, TaskLifecycle::Running, None, timestamp).map_err(error)?;
+            if let Some(active) = task.attempts.iter_mut().find(|attempt| {
+                Some(attempt.attempt_id.as_str()) == task.active_attempt_id.as_deref()
+            }) {
+                active.session_ref.get_or_insert(session_id);
+            }
+        }
+        self.commit_candidate(candidate)?;
+        Ok(delegation_id)
+    }
+
+    /// The guard's proof and the task outcome publish together. The caller
+    /// keeps the receipt until this succeeds, so a failed write is retryable.
+    #[cfg(any(feature = "agent-host", test))]
+    pub(crate) fn record_guarded_exit(
+        &mut self,
+        task_id: &str,
+        receipt: &WorkerExitReceipt,
+        timestamp: &str,
+    ) -> Result<(), TaskStoreError> {
+        const OPERATION: &str = "commit guarded worker exit in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        if !receipt.disposition.proves_drain() || receipt.tracking_failed {
+            return Err(error("worker receipt has no drain proof".into()));
+        }
+        if self
+            .get(task_id)
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|session| receipt.matches(session))
+            })
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| worker.exit.is_some())
+        {
+            return Ok(());
+        }
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        if !task.sessions.iter().any(|session| receipt.matches(session)) {
+            return Err(error(format!(
+                "worker receipt does not match task {task_id} session {}",
+                receipt.session_id
+            )));
+        }
+        let delegation = candidate.delegations.iter_mut().rev().find(|delegation| {
+            matches!(&delegation.child, DelegationChild::TaskSession {
+                task_id: child, task_session_id: Some(id), ..
+            } if child == task_id && id == &receipt.session_id)
+        });
+        worker_recovery::resolve_worker(
+            task,
+            Some(&receipt.session_id),
+            delegation,
+            Some(receipt.disposition),
+            timestamp,
+        );
+        self.commit_candidate(candidate)
+    }
+
     /// Implementation delegations still open on `task_id` (a worker may
     /// still report: requested, running, interrupted or blocked), newest
     /// first.
@@ -1407,7 +1397,11 @@ impl TaskStore {
             .delegations
             .iter()
             .rev()
-            .filter(|delegation| delegation.status.accepts_completion())
+            .filter(|delegation| {
+                delegation.status.accepts_completion()
+                    && !(delegation.status == DelegationStatus::Interrupted
+                        && delegation.has_result())
+            })
             .filter(|delegation| {
                 matches!(
                     &delegation.child,
@@ -1425,15 +1419,40 @@ impl TaskStore {
         })
     }
 
+    /// Persisted finality for the agent's authenticated worker session,
+    /// including sessions that have no delegation.
+    pub fn worker_session_report(&self, task_id: &str, session_id: &str) -> Option<&WorkerReport> {
+        self.get(task_id)?
+            .sessions
+            .iter()
+            .find(|session| session.task_session_id == session_id)?
+            .worker
+            .as_ref()?
+            .report
+            .as_ref()
+    }
+
     /// Match the session, not the whole task: user-opened siblings restore.
     /// Cancelled means Stop tracking, so its terminal stays user-owned.
     pub fn worker_session_is_final(&self, task_id: &str, session_id: Option<&str>) -> bool {
-        if session_id.is_none() {
+        let Some(session_id) = session_id else {
             return false;
+        };
+        if self
+            .get(task_id)
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|session| session.task_session_id == session_id)
+            })
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| worker.report.is_some() || worker.exit.is_some())
+        {
+            return true;
         }
         self.document.delegations.iter().rev().find(|delegation| {
             matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, task_session_id, .. }
-                if child == task_id && task_session_id.as_deref() == session_id)
+                if child == task_id && task_session_id.as_deref() == Some(session_id))
         }).is_some_and(|delegation| matches!(delegation.status, DelegationStatus::Completed | DelegationStatus::Failed { .. }))
     }
 
@@ -1505,7 +1524,7 @@ impl TaskStore {
                         )
                     })?;
                 delegation.delivered = true;
-                if delegation.status.has_result() {
+                if delegation.has_result() {
                     delegation.delivered_at = Some(timestamp.to_string());
                 }
                 delegation.updated_at = timestamp.to_string();
@@ -1548,7 +1567,7 @@ impl TaskStore {
                     ),
                 ));
             }
-            if !delegation.status.is_sendable() {
+            if !delegation.is_sendable() {
                 return Err(TaskStoreError::new(
                     OPERATION,
                     &self.path,
@@ -1559,7 +1578,7 @@ impl TaskStore {
                 ));
             }
             delegation.delivered = true;
-            if delegation.status.has_result() {
+            if delegation.has_result() {
                 delegation.delivered_at = Some(timestamp.to_string());
             }
             delegation.updated_at = timestamp.to_string();
@@ -1761,6 +1780,155 @@ impl TaskStore {
     }
 }
 
+fn update_task_session(task: &mut TaskRecord, mut session: TaskSessionRecord, timestamp: &str) {
+    if session.harness.is_some() {
+        task.harness = session.harness.clone();
+    }
+    if let Some(existing) = task
+        .sessions
+        .iter_mut()
+        .find(|existing| existing.task_session_id == session.task_session_id)
+    {
+        if session.worker.is_none() {
+            session.worker = existing.worker.take();
+        }
+        let mut extra = std::mem::take(&mut existing.extra);
+        extra.append(&mut session.extra);
+        session.extra = extra;
+        *existing = session;
+    } else {
+        task.sessions.push(session);
+    }
+    let starts = task
+        .sessions
+        .iter()
+        .map(|session| session.created_at.as_str());
+    let progress = task.progress.get_or_insert_with(TaskProgress::default);
+    progress.last_activity_at =
+        clamp_activity_to_session_start(progress.last_activity_at.as_deref(), starts);
+    task.updated_at = timestamp.to_string();
+}
+
+fn update_task_lifecycle(
+    task: &mut TaskRecord,
+    target: TaskLifecycle,
+    last_error: Option<String>,
+    timestamp: &str,
+) -> Result<(), String> {
+    let current = task.lifecycle;
+    if current == target && last_error.is_none() {
+        return Ok(());
+    }
+    let direct = current.can_transition_to(target);
+    let current_is_outcome = matches!(
+        current,
+        TaskLifecycle::Completed
+            | TaskLifecycle::Failed
+            | TaskLifecycle::Stopped
+            | TaskLifecycle::Interrupted
+    );
+    let via_running = (target.is_active() || !current_is_outcome)
+        && current.can_transition_to(TaskLifecycle::Running)
+        && TaskLifecycle::Running.can_transition_to(target);
+    if !(direct || via_running) {
+        return Err(format!(
+            "task {} session signal cannot transition {current:?} to {target:?}",
+            task.task_id
+        ));
+    }
+    task.lifecycle = target;
+    if let Some(state) = AttemptState::for_lifecycle(target) {
+        let active_index = task.attempts.iter().position(|item| item.state.is_active());
+        match (state.is_active(), active_index) {
+            (true, Some(existing)) => {
+                task.attempts[existing].state = state;
+            }
+            (true, None) => {
+                let attempt_id = uuid::Uuid::new_v4().simple().to_string();
+                task.attempts.push(TaskExecutionAttempt {
+                    attempt_id: attempt_id.clone(),
+                    executor: task.executor.clone(),
+                    harness: task.harness.clone(),
+                    state,
+                    started_at: timestamp.to_string(),
+                    ended_at: None,
+                    extra: Default::default(),
+                    session_ref: None,
+                    failure: None,
+                });
+                task.active_attempt_id = Some(attempt_id);
+            }
+            (false, Some(existing)) => {
+                let attempt = &mut task.attempts[existing];
+                attempt.state = state;
+                attempt.ended_at = Some(timestamp.to_string());
+                if state == AttemptState::Failed {
+                    attempt.failure = last_error.clone();
+                }
+                task.active_attempt_id = None;
+            }
+            (false, None) if current != target => {
+                // The hop case: the run happened unobserved and is already
+                // over. Record it as an attempt that started and ended at
+                // the moment we learned about it.
+                task.attempts.push(TaskExecutionAttempt {
+                    attempt_id: uuid::Uuid::new_v4().simple().to_string(),
+                    executor: task.executor.clone(),
+                    harness: task.harness.clone(),
+                    state,
+                    started_at: timestamp.to_string(),
+                    ended_at: Some(timestamp.to_string()),
+                    extra: Default::default(),
+                    session_ref: None,
+                    failure: (state == AttemptState::Failed)
+                        .then(|| last_error.clone())
+                        .flatten(),
+                });
+            }
+            (false, None) => {}
+        }
+    } else if let Some(existing) = task.attempts.iter().position(|item| item.state.is_active()) {
+        // A between-runs target (Ready via queue cancel) closes the
+        // attempt that never got to run.
+        let attempt = &mut task.attempts[existing];
+        attempt.state = AttemptState::Stopped;
+        attempt.ended_at = Some(timestamp.to_string());
+        task.active_attempt_id = None;
+    }
+    let has_new_detail = last_error.is_some();
+    if let Some(detail) = last_error {
+        task.last_error = Some(detail);
+    }
+    if target == TaskLifecycle::Failed {
+        task.attention = TaskAttention::raised(
+            TaskAttentionReason::ExecutionFailed,
+            &task.attention,
+            timestamp,
+        );
+    } else if target == TaskLifecycle::Completed && current != target {
+        // Completion is attention until the task is visited — the visit
+        // (not a glance at the rail) acknowledges it. The current==target
+        // guard keeps a repeated completion signal from re-marking a task
+        // the user already read.
+        task.attention = TaskAttention::raised(
+            TaskAttentionReason::CompletedUnread,
+            &task.attention,
+            timestamp,
+        );
+    } else if target.is_active() {
+        // The task is observably running again, so any failure/outcome
+        // attention from a previous attempt is superseded — otherwise the
+        // rail keeps shouting "Failed" over a healthy resumed session.
+        // The old detail stays recorded on the closed attempt's `failure`.
+        task.attention = TaskAttention::default();
+        if !has_new_detail {
+            task.last_error = None;
+        }
+    }
+    task.updated_at = timestamp.to_string();
+    Ok(())
+}
+
 pub use crate::atomic_file::replace_file_atomically;
 
 fn cleanup_temporary_file(path: &Path, primary_error: String) -> String {
@@ -1904,7 +2072,7 @@ fn validate_delegation(delegation: &Delegation) -> Result<(), String> {
         (DelegationStatus::Completed | DelegationStatus::Blocked, Some(result)) => {
             validate_delegation_result(delegation, result)?
         }
-        (DelegationStatus::Failed { .. }, Some(result))
+        (DelegationStatus::Failed { .. } | DelegationStatus::Interrupted, Some(result))
             if matches!(delegation.child, DelegationChild::TaskSession { .. }) =>
         {
             validate_delegation_result(delegation, result)?
@@ -1923,13 +2091,13 @@ fn validate_delegation(delegation: &Delegation) -> Result<(), String> {
             delegation.status.label()
         ));
     }
-    if delegation.delivered && !delegation.status.is_sendable() {
+    if delegation.delivered && !delegation.is_sendable() {
         return Err(format!(
             "delegation {id} is marked delivered but is {}",
             delegation.status.label()
         ));
     }
-    if delegation.delivered_at.is_some() && !delegation.status.has_result() {
+    if delegation.delivered_at.is_some() && !delegation.has_result() {
         return Err(format!(
             "delegation {id} is marked delivered but is {}",
             delegation.status.label()
@@ -2032,7 +2200,7 @@ fn validate_document(document: &TaskStoreDocument) -> Result<(), String> {
                 .find(|delegation| delegation.delegation_id == *id)
                 .ok_or_else(|| format!("agent outbox references missing delegation {id}"))?;
             let parent = &delegation.parent;
-            if !delegation.status.is_sendable()
+            if !delegation.is_sendable()
                 || delegation.is_delivered()
                 || parent.session_uid != recipient.session_uid
                 || parent.workspace != recipient.workspace

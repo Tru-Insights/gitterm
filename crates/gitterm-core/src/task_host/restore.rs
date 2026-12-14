@@ -300,6 +300,8 @@ mod tests {
                 session_id: session_id.to_string(),
             }),
             objective_delivery: ObjectiveDeliveryState::Unknown,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "2026-11-22T10:00:00Z".to_string(),
             updated_at: "2026-11-22T10:00:00Z".to_string(),

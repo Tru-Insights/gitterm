@@ -160,6 +160,8 @@ mod tests {
                 harness: None,
                 conversation,
                 objective_delivery: ObjectiveDeliveryState::Unknown,
+                worker: None,
+                extra: Default::default(),
                 launch_identity: None,
                 created_at: "2026-10-08T10:00:00Z".to_string(),
                 updated_at: "2026-10-08T10:00:00Z".to_string(),

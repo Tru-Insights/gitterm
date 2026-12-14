@@ -123,6 +123,7 @@ fn task(id: &str, lifecycle: TaskLifecycle) -> TaskRecord {
             state,
             started_at: task.created_at.clone(),
             ended_at: None,
+            extra: Default::default(),
             session_ref: None,
             failure: None,
         });
