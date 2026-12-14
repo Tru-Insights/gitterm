@@ -445,7 +445,7 @@ mod tests {
             let started = Instant::now();
             let mut attempted = false;
             let stopped = stop_marked_workers(&marker, &mut attempted);
-            let exited = (|| {
+            let exited = {
                 let deadline = Instant::now() + std::time::Duration::from_secs(1);
                 loop {
                     if let Some(status) = child.try_wait().unwrap() {
@@ -458,7 +458,7 @@ mod tests {
                     }
                     std::thread::sleep(super::super::EXIT_POLL);
                 }
-            })();
+            };
             assert_eq!(ready, "ready\n");
             assert!(stopped.unwrap());
             assert!(attempted);
