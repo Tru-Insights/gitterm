@@ -85,6 +85,7 @@ pub mod preview;
 #[cfg(test)]
 mod region_tests;
 pub mod remote;
+mod remote_catalog;
 pub mod remote_client;
 mod remote_shell;
 #[cfg(test)]

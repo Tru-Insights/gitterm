@@ -122,8 +122,11 @@ resolved there.
   Shared desktop principals admit a root by explicitly creating a workspace.
   Resolve legacy names only when unique. Phones can start a granted session in
   a parked or closed workspace without changing its state. Workspace deletion
-  closes the row and preserves chats. Wake rules update catalog state without
-  launching a session when no client is present.
+  closes the row and preserves chats. Persist the Keep Running choice so the
+  agent can return a workspace when one of its retained sessions asks for
+  attention, finishes or fails. A wake changes catalog state without launching
+  a session. Starting a phone chat in a parked or closed workspace leaves the
+  existing park and wake rules intact.
 - Give creation an intent ID scoped to its principal and installation.
   Validate the complete intent before preparing the folder. Record the
   receipt with the row and durable initial tab/draft IDs. Retry after a lost
@@ -147,7 +150,7 @@ independently of those startup and runtime changes.
 | + → Create | Route `workspace_config.rs` draft and preselected/decisions repos to Create, including directory and initial tab intent. Mount only after the receipt. |
 | Open workspace, native folder picker, named new workspace, empty startup | Route `workspace_config.rs` and `live.rs` to resolve/open or the idempotent seed. Preserve the initial CLI or terminal through the Stage 1 PTY API. |
 | Add repo, discovered joins, repo edits | Route `workspace_settings_sheet.rs` and `workspace_config.rs` to membership, ordering, home/decisions, env and repo defaults operations. Validate the owning host and admitted checkout on the agent. |
-| Reopen, startup restore, close, park/unpark/done | Route `park.rs`, `workspace_config.rs` and `sessions.rs` by UID. Apply committed state before mount/close. Move persisted wake rules and scheduling to the agent. Restore named, parked, closed and background rows. |
+| Reopen, startup restore, close, park/unpark/done | Route `park.rs`, `workspace_config.rs` and `sessions.rs` by UID. Apply committed state before mount/close. Move running-park attention and exit events to the agent. Restore named, parked, closed and background rows. |
 | Find, recent chats, Work rail, task links, native picker | Route saved and new chat-folder intents through the same open path. Resolve backend/session and checkout first. Use Stage 1 attach/resume for chat and terminal handles. |
 | Remote named workspace, remote folder and remote Find | In `remote_workspaces.rs`, resolve on the owning host within its grants. Keep the device view by host ID and host workspace UID. Resolve old name keys exactly and resolve old path keys to the containing host workspace. Surface “needs a workspace on <host>” when no host workspace contains the path. Offline views show cached names and host availability. Flag an agent missing the capability as incompatible. |
 | Phone and task/work callers | Replace file admission/listing in `agentd/phone_http.rs`, the core phone host adapter and task admission with the catalog service. Keep existing scopes and expose all local rows, including parked/closed rows. |

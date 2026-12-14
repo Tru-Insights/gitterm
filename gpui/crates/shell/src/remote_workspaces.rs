@@ -189,6 +189,9 @@ pub(crate) fn closed_on_host(uid: String, cx: &mut Context<crate::task_host::Tas
 #[derive(Default)]
 pub(crate) struct State {
     pub catalogs: HashMap<String, Result<Vec<AgentWorkspace>, String>>,
+    catalog_watches: HashMap<String, (WorkerKey, gpui::Task<()>)>,
+    catalog_errors: HashMap<String, String>,
+    catalog_hosts: HashMap<String, WorkerKey>,
     pending: HashSet<String>,
     workers: HashMap<WorkerKey, Vec<gitterm_core::remote::protocol::v6::WorkerSummary>>,
     busy_chats: HashSet<WorkerKey>,
@@ -329,15 +332,84 @@ fn detach_root_chat(
     };
     Ok(index)
 }
-fn unique<'a>(catalog: &'a [AgentWorkspace], name: &str) -> Result<&'a AgentWorkspace, String> {
-    let mut matches = catalog.iter().filter(|w| w.name == name);
-    let first = matches
+fn host_workspace_key(workspace: &AgentWorkspace) -> &str {
+    workspace
+        .workspace_uid
+        .as_deref()
+        .unwrap_or(&workspace.name)
+}
+
+fn unique<'a>(catalog: &'a [AgentWorkspace], key: &str) -> Result<&'a AgentWorkspace, String> {
+    let mut by_uid = catalog
+        .iter()
+        .filter(|row| row.workspace_uid.as_deref() == Some(key));
+    if let Some(row) = by_uid.next() {
+        return if by_uid.next().is_none() {
+            Ok(row)
+        } else {
+            Err(format!("Duplicate host workspace UID: {key}"))
+        };
+    }
+    let mut by_name = catalog.iter().filter(|row| row.name == key);
+    let first = by_name
         .next()
-        .ok_or_else(|| format!("Host workspace {name} is missing"))?;
-    if matches.next().is_some() {
-        return Err(format!("Duplicate host workspace name: {name}"));
+        .ok_or_else(|| format!("Host workspace {key} is missing"))?;
+    if by_name.next().is_some() {
+        return Err(format!("Duplicate host workspace name: {key}"));
     }
     Ok(first)
+}
+
+#[cfg(test)]
+fn workspace_containing<'a>(
+    catalog: &'a [AgentWorkspace],
+    cwd: &Path,
+    host: &str,
+) -> Result<&'a AgentWorkspace, String> {
+    let mut best = None;
+    let mut ambiguous = false;
+    for workspace in catalog {
+        let depth = std::iter::once(&workspace.dir)
+            .chain(&workspace.repos)
+            .map(Path::new)
+            .filter(|root| root.is_absolute() && cwd.starts_with(root))
+            .map(|root| root.components().count())
+            .max();
+        let Some(depth) = depth else {
+            continue;
+        };
+        match best {
+            Some((_, previous)) if depth < previous => {}
+            Some((_, previous)) if depth == previous => ambiguous = true,
+            _ => {
+                ambiguous = false;
+                best = Some((workspace, depth));
+            }
+        }
+    }
+    if ambiguous {
+        return Err(format!(
+            "Multiple workspaces on {host} contain {}",
+            cwd.display()
+        ));
+    }
+    best.map(|(workspace, _)| workspace)
+        .ok_or_else(|| format!("{} needs a workspace on {host}", cwd.display()))
+}
+
+fn host_view_matches(row: &WorkspaceConfig, host: &AgentWorkspace) -> bool {
+    match (&row.location, &host.workspace_uid) {
+        (Some(WorkspaceLocationConfig::RemoteAgent { workspace_id, .. }), Some(uid))
+            if workspace_id == uid =>
+        {
+            true
+        }
+        (Some(WorkspaceLocationConfig::RemoteAgent { workspace_id, .. }), Some(_)) => {
+            workspace_id == &host.name && name(row) == Some(&host.name)
+        }
+        (_, None) => name(row) == Some(&host.name),
+        _ => false,
+    }
 }
 fn key(chat: &RunningClaudeChat) -> &str {
     if chat.session_uid.is_empty() {
@@ -494,7 +566,7 @@ fn open_mirror(
         .workspaces
         .iter()
         .enumerate()
-        .filter(|(_, w)| remote_id(w) == Some(&remote.id) && name(w) == Some(&host.name))
+        .filter(|(_, w)| remote_id(w) == Some(&remote.id) && host_view_matches(w, host))
         .map(|(i, _)| i)
         .collect();
     if matches.len() > 1 {
@@ -515,7 +587,7 @@ fn open_mirror(
         .insert("agent_enabled".into(), host.agent_enabled.into());
     w.location = Some(WorkspaceLocationConfig::RemoteAgent {
         remote_id: remote.id.clone(),
-        workspace_id: host.name.clone(),
+        workspace_id: host_workspace_key(host).into(),
         root: host.dir.clone(),
     });
     w.dir = host.dir.clone();
@@ -524,57 +596,6 @@ fn open_mirror(
     w.active = true;
     w.parked = None;
     w.done_at = None;
-    Ok(index)
-}
-
-fn fallback_workspace(
-    file: &mut WorkspacesFile,
-    remote: &RemoteAgentConfig,
-    entry: &gitterm_core::chats::ChatIndexEntry,
-    active: Option<usize>,
-) -> Result<usize, String> {
-    use gitterm_core::remote::folders::{ChatWorkspace, chat_workspace_prefer_active};
-    let locations = |open| {
-        file.workspaces
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, w)| match &w.location {
-                Some(WorkspaceLocationConfig::RemoteAgent {
-                    remote_id, root, ..
-                }) if w.active == open && root != "/" => {
-                    Some((i, remote_id.as_str(), root.as_str()))
-                }
-                _ => None,
-            })
-    };
-    let index = match chat_workspace_prefer_active(
-        locations(true),
-        locations(false),
-        active,
-        &remote.id,
-        &entry.cwd,
-        entry.repo_root.as_deref(),
-    ) {
-        ChatWorkspace::Open(i) | ChatWorkspace::Closed(i) => i,
-        ChatWorkspace::Create => {
-            let root = entry
-                .repo_root
-                .as_deref()
-                .unwrap_or(&entry.cwd)
-                .to_string_lossy();
-            let w =
-                file.open_remote_folder(&remote.id, &remote.name, &root, true, usize::MAX, &[])?;
-            file.workspaces
-                .iter()
-                .position(|s| s.name == w.name && s.location == w.location)
-                .ok_or("Chat workspace missing")?
-        }
-    };
-    let w = &mut file.workspaces[index];
-    w.active = true;
-    w.parked = None;
-    w.done_at = None;
-    w.extra.insert(DETACH.into(), true.into());
     Ok(index)
 }
 
@@ -637,7 +658,7 @@ impl Shell {
                                 .chain(catalog.closed())
                                 .any(|saved| {
                                     remote_id(saved) == Some(&remote.id)
-                                        && name(saved) == Some(&host.name)
+                                        && host_view_matches(saved, host)
                                         && here.iter().any(|row| row.name == saved.name)
                                 })
                         });
@@ -649,7 +670,7 @@ impl Shell {
                                 } else {
                                     format!("on {}, chats off", remote.name)
                                 },
-                                action: RemoteRowAction::OpenHost(host.name.clone()),
+                                action: RemoteRowAction::OpenHost(host_workspace_key(host).into()),
                             });
                         }
                     }
@@ -685,6 +706,147 @@ impl Shell {
     pub(crate) fn poll_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_mirrors_for(None, window, cx);
     }
+    fn watch_host_catalogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::remote_catalog::{Event, Position};
+        use gitterm_core::remote::catalog::CAPABILITY;
+
+        let eligible: HashMap<_, _> = self.remote.remotes.iter().filter(|remote| {
+            matches!(self.remote.connections.get(&remote.id), Some(crate::remote_shell::Connection::Connected { capabilities }) if capabilities.iter().any(|capability| capability == CAPABILITY))
+        }).map(|remote| (remote.id.clone(), worker_key(remote, ""))).collect();
+        self.remote
+            .mirrors
+            .catalog_watches
+            .retain(|id, (key, _)| eligible.get(id) == Some(key));
+        let new: Vec<_> = self
+            .remote
+            .remotes
+            .iter()
+            .filter(|remote| {
+                eligible.contains_key(&remote.id)
+                    && !self.remote.mirrors.catalog_watches.contains_key(&remote.id)
+            })
+            .cloned()
+            .collect();
+        for remote in new {
+            let id = remote.id.clone();
+            let watch_id = id.clone();
+            let key = worker_key(&remote, "");
+            let current_key = key.clone();
+            if self
+                .remote
+                .mirrors
+                .catalog_hosts
+                .insert(id.clone(), key.clone())
+                .is_some_and(|old| old != key)
+            {
+                self.remote.mirrors.catalogs.remove(&id);
+            }
+            self.remote
+                .mirrors
+                .catalog_errors
+                .insert(id.clone(), "Connecting to host workspaces…".into());
+            let client = self.remote.client.clone();
+            let opening = cx
+                .background_executor()
+                .spawn(async move { client.watch_workspaces(&remote) });
+            let watch = cx.spawn_in(window, async move |shell, cx| {
+                let mut position = Position::default();
+                let mut events = match opening.await {
+                    Ok(events) => Some(events),
+                    Err(error) => {
+                        _ = shell.update_in(cx, |s, _, cx| s.host_catalog_notice(&id, error, cx));
+                        None
+                    }
+                };
+                if let Some(events) = &mut events {
+                    while let Some(event) = events.recv().await {
+                        let result = shell.update_in(cx, |s, _, cx| {
+                            let valid = s
+                                .remote
+                                .mirrors
+                                .catalog_watches
+                                .get(&id)
+                                .is_some_and(|(key, _)| *key == current_key);
+                            if !valid {
+                                return false;
+                            }
+                            match event {
+                                Event::Unavailable(error) => s.host_catalog_notice(&id, error, cx),
+                                event => {
+                                    let rows = s
+                                        .remote
+                                        .mirrors
+                                        .catalogs
+                                        .entry(id.clone())
+                                        .or_insert_with(|| Ok(vec![]));
+                                    if rows.is_err() {
+                                        *rows = Ok(vec![]);
+                                    }
+                                    match position
+                                        .apply(event, rows.as_mut().expect("workspace projection"))
+                                    {
+                                        Ok(changed) => {
+                                            let recovered = s
+                                                .remote
+                                                .mirrors
+                                                .catalog_errors
+                                                .remove(&id)
+                                                .is_some();
+                                            if changed || recovered {
+                                                s.notify_host_catalog(&id, cx);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            s.host_catalog_notice(&id, error, cx);
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            true
+                        });
+                        if !matches!(result, Ok(true)) {
+                            break;
+                        }
+                    }
+                }
+                _ = shell.update_in(cx, |s, _, _| {
+                    if s.remote
+                        .mirrors
+                        .catalog_watches
+                        .get(&id)
+                        .is_some_and(|(key, _)| *key == current_key)
+                    {
+                        s.remote.mirrors.catalog_watches.remove(&id);
+                    }
+                });
+            });
+            self.remote
+                .mirrors
+                .catalog_watches
+                .insert(watch_id, (key, watch));
+        }
+    }
+
+    fn notify_host_catalog(&self, id: &str, cx: &mut Context<Self>) {
+        if self.new_work_sheet.is_some() {
+            self.refresh_sheet_remote_groups(cx);
+        }
+        if self
+            .active_workspace(cx)
+            .is_some_and(|workspace| self.mirror_root(workspace, cx).as_deref() == Some(id))
+        {
+            cx.notify();
+        }
+    }
+
+    fn host_catalog_notice(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
+        if self.remote.mirrors.catalog_errors.get(id) != Some(&error) {
+            self.remote.mirrors.catalog_errors.insert(id.into(), error);
+            self.notify_host_catalog(id, cx);
+        }
+    }
+
     fn poll_mirrors_for(
         &mut self,
         host: Option<&str>,
@@ -697,6 +859,7 @@ impl Shell {
         {
             return;
         }
+        self.watch_host_catalogs(window, cx);
         self.prune_mirror_workers(cx);
         for remote in self
             .remote
@@ -716,6 +879,22 @@ impl Shell {
             {
                 continue;
             }
+            let streaming = self.remote.mirrors.catalog_watches.contains_key(&remote.id);
+            let catalog = if streaming {
+                if self.remote.mirrors.catalog_errors.contains_key(&remote.id) {
+                    self.remote.mirrors.pending.remove(&remote.id);
+                    continue;
+                }
+                match self.remote.mirrors.catalogs.get(&remote.id) {
+                    Some(Ok(catalog)) => Some(catalog.clone()),
+                    _ => {
+                        self.remote.mirrors.pending.remove(&remote.id);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let capabilities = match self.remote.connections.get(&remote.id) {
                 Some(crate::remote_shell::Connection::Connected { capabilities }) => {
                     capabilities.clone()
@@ -758,7 +937,10 @@ impl Shell {
                     }
                     _ => (HashMap::new(), HashSet::new()),
                 };
-                let catalog = client.list_workspaces(&request)?;
+                let catalog = match catalog {
+                    Some(catalog) => catalog,
+                    None => client.list_workspaces(&request)?,
+                };
                 let (chats, closed) = client.chat_snapshot(&request)?;
                 let closed_copy = closed.clone();
                 let busy = chats
@@ -773,6 +955,7 @@ impl Shell {
                 let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
                 let copy = catalog.clone();
                 let id = request.id.clone();
+                let request_name = request.name.clone();
                 let update = if let Some(store) = store {
                     let root = store.root().to_path_buf();
                     let previous =
@@ -794,7 +977,18 @@ impl Shell {
                                         .cloned()
                                         .unwrap_or_default();
                                     if let Some(n) = name(w) {
-                                        let host = unique(&copy, n)?;
+                                        let catalog_key = match &w.location {
+                                            Some(WorkspaceLocationConfig::RemoteAgent {
+                                                workspace_id,
+                                                ..
+                                            }) => workspace_id,
+                                            _ => n,
+                                        };
+                                        let host = unique(&copy, catalog_key)?;
+                                        if w.name == format!("{n} · {}", request_name) {
+                                            w.name = format!("{} · {}", host.name, request_name);
+                                        }
+                                        w.extra.insert(MIRROR.into(), host.name.clone().into());
                                         w.extra.insert(
                                             "agent_enabled".into(),
                                             host.agent_enabled.into(),
@@ -875,8 +1069,10 @@ impl Shell {
                                         changed = true;
                                     }
                                 });
-                                changed |= !matches!(s.remote.mirrors.catalogs.get(&remote.id), Some(Ok(old)) if old == &catalog);
-                                s.remote.mirrors.catalogs.insert(remote.id.clone(), Ok(catalog));
+                                if !streaming {
+                                    changed |= !matches!(s.remote.mirrors.catalogs.get(&remote.id), Some(Ok(old)) if old == &catalog);
+                                    s.remote.mirrors.catalogs.insert(remote.id.clone(), Ok(catalog));
+                                }
                                 if s.owner.read(cx).workspace_save_pending {
                                     return;
                                 }
@@ -919,8 +1115,10 @@ impl Shell {
                                         cx.notify();
                                     }
                                 });
-                                changed |= s.remote.mirrors.catalogs.get(&remote.id) != Some(&Err(error.clone()));
-                                s.remote.mirrors.catalogs.insert(remote.id.clone(), Err(error));
+                                if !streaming {
+                                    changed |= s.remote.mirrors.catalogs.get(&remote.id) != Some(&Err(error.clone()));
+                                    s.remote.mirrors.catalogs.insert(remote.id.clone(), Err(error));
+                                }
                             }
                         }
                         s.prune_mirror_workers(cx);
@@ -1138,6 +1336,8 @@ impl Shell {
         browse_root(w).then_some(id)
     }
     pub(crate) fn mirror_home(&self, id: &str, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        use crate::remote_shell::Connection;
+        use gitterm_core::remote::catalog::{CAPABILITY, LEGACY_WRITER_PRESENT, SOURCE_CHANGED};
         let mut view = div()
             .id("host-workspaces")
             .flex_1()
@@ -1147,19 +1347,65 @@ impl Shell {
             .flex_col()
             .gap_2()
             .child("Workspaces on this Mac");
+        let connection = self.remote.connections.get(id);
+        let host_name = self
+            .remote
+            .remotes
+            .iter()
+            .find(|remote| remote.id == id)
+            .map_or(id, |remote| remote.name.as_str());
+        let unavailable = match connection {
+            Some(Connection::Connected { capabilities }) => {
+                if !capabilities
+                    .iter()
+                    .any(|capability| capability == CAPABILITY)
+                {
+                    Some(format!(
+                        "Update GitTerm on {host_name} to open its workspaces"
+                    ))
+                } else {
+                    if capabilities
+                        .iter()
+                        .any(|capability| capability == LEGACY_WRITER_PRESENT)
+                    {
+                        view = view.child(format!("Close the older GitTerm on {host_name}. It still holds the historical workspace lock."));
+                    }
+                    if capabilities
+                        .iter()
+                        .any(|capability| capability == SOURCE_CHANGED)
+                    {
+                        view = view.child(format!(
+                            "Historical workspaces changed on {host_name} after the move."
+                        ));
+                    }
+                    self.remote.mirrors.catalog_errors.get(id).cloned()
+                }
+            }
+            Some(Connection::Connecting) => Some(format!("Connecting to {host_name}…")),
+            _ => Some(format!("{host_name} offline")),
+        };
+        if let Some(error) = unavailable {
+            view = view.child(error);
+            if let Some(Ok(rows)) = self.remote.mirrors.catalogs.get(id) {
+                for workspace in rows {
+                    view = view.child(workspace.name.clone());
+                }
+            }
+            return view;
+        }
         match self.remote.mirrors.catalogs.get(id) {
             None => view = view.child("Connecting to host workspaces…"),
             Some(Err(error)) => view = view.child(error.clone()),
             Some(Ok(catalog)) => {
                 for host in catalog {
-                    if let Err(error) = unique(catalog, &host.name) {
+                    if let Err(error) = unique(catalog, host_workspace_key(host)) {
                         view = view.child(error);
                         continue;
                     }
                     let remote_id = id.to_owned();
-                    let name = host.name.clone();
+                    let key = host_workspace_key(host).to_owned();
                     view = view.child(
-                        Button::new(format!("open-host-{}", host.name))
+                        Button::new(format!("open-host-{key}"))
                             .label(format!(
                                 "{}{}",
                                 host.name,
@@ -1170,7 +1416,7 @@ impl Shell {
                                 }
                             ))
                             .on_click(cx.listener(move |s, _, window, cx| {
-                                s.open_host_workspace(&remote_id, &name, window, cx);
+                                s.open_host_workspace(&remote_id, &key, window, cx);
                             })),
                     );
                 }
@@ -1264,7 +1510,6 @@ impl Shell {
         let Some(store) = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone()) else {
             return;
         };
-        let active = self.active_saved_workspace_target(cx);
         let moved_target = moving.as_ref().map(|m| m.target.clone());
         let client = self.remote.client.clone();
         let sheet_open = name
@@ -1291,54 +1536,62 @@ impl Shell {
                     .filter(|c| !c.workspace.is_empty())
                     .map(|c| c.workspace.clone())
             });
-            let catalog = if host_name.is_some() {
-                if !handshake.capabilities.iter().any(|c| c == "workspaces") {
-                    return Err("Agent does not support host workspaces".into());
+            if !handshake
+                .capabilities
+                .iter()
+                .any(|capability| capability == "workspaces")
+            {
+                return Err("Agent does not support host workspaces".into());
+            }
+            let catalog = client.list_workspaces(&remote)?;
+            let host = match host_name {
+                Some(key) => unique(&catalog, &key),
+                None => {
+                    let entry = entry.as_ref().ok_or("Chat metadata is missing")?;
+                    let uid = client
+                        .resolve_workspace_checkout(&remote, &entry.cwd)
+                        .map_err(|error| {
+                            format!(
+                                "{} needs a workspace on {} ({error})",
+                                entry.cwd.display(),
+                                remote.name
+                            )
+                        })?;
+                    unique(&catalog, &uid)
                 }
-                client.list_workspaces(&remote)?
-            } else {
-                vec![]
-            };
-            let host = host_name
-                .as_ref()
-                .map(|n| unique(&catalog, n).cloned())
-                .transpose()?;
-            if moving.is_some() && host.is_none() {
-                return Err("Chat no longer belongs to a listed host workspace".into());
+            }?
+            .clone();
+            if let Some(uid) = &host.workspace_uid {
+                let cwd = entry
+                    .as_ref()
+                    .map_or_else(|| Path::new(&host.dir), |entry| &entry.cwd);
+                client.admit_workspace_checkout(&remote, uid, cwd)?;
             }
             let activate = running.as_ref().map(|c| key(c).to_string());
             let (order, (mut update, selected, mut detached)) = store
                 .transact_workspaces_with(
                     move |file| {
                         let mut transition = None;
-                        let index = if let Some(host) = host {
-                            let before = file
-                                .workspaces
-                                .iter()
-                                .find(|row| {
-                                    remote_id(row) == Some(&remote.id)
-                                        && crate::remote_workspaces::name(row) == Some(&host.name)
-                                })
-                                .map(|row| {
-                                    (
-                                        row.dir.clone(),
-                                        row.location.clone(),
-                                        crate::workspace_config::SavedWorkspaceTarget::of(row),
-                                    )
-                                });
-                            let index = open_mirror(file, &remote, &host)?;
-                            if let Some((dir, location, target)) = before
-                                && (file.workspaces[index].dir != dir
-                                    || file.workspaces[index].location != location)
-                            {
-                                transition = Some(target);
-                            }
-                            index
-                        } else {
-                            let e = entry.as_ref().ok_or("Chat metadata is missing")?;
-                            let active = active.and_then(|target| target.index(file).ok());
-                            fallback_workspace(file, &remote, e, active)?
-                        };
+                        let before = file
+                            .workspaces
+                            .iter()
+                            .find(|row| {
+                                remote_id(row) == Some(&remote.id) && host_view_matches(row, &host)
+                            })
+                            .map(|row| {
+                                (
+                                    row.dir.clone(),
+                                    row.location.clone(),
+                                    crate::workspace_config::SavedWorkspaceTarget::of(row),
+                                )
+                            });
+                        let index = open_mirror(file, &remote, &host)?;
+                        if let Some((dir, location, target)) = before
+                            && (file.workspaces[index].dir != dir
+                                || file.workspaces[index].location != location)
+                        {
+                            transition = Some(target);
+                        }
                         let detached = moving
                             .as_ref()
                             .map(|moving| detach_root_chat(file, moving, &remote.id))
@@ -2317,6 +2570,15 @@ mod tests {
         >,
     }
     impl crate::remote_client::RemoteClient for Fake {
+        fn resolve_workspace_checkout(
+            &self,
+            remote: &RemoteAgentConfig,
+            cwd: &Path,
+        ) -> Result<String, String> {
+            workspace_containing(&self.list_workspaces(remote)?, cwd, &remote.name)
+                .map(|row| host_workspace_key(row).to_owned())
+        }
+
         fn list_worker_summaries(
             &self,
             _: &RemoteAgentConfig,
@@ -3987,39 +4249,29 @@ mod tests {
         );
     }
     #[test]
-    fn unscoped_find_uses_folder_rule_without_consuming_the_machine_root() {
-        let mut file:WorkspacesFile=serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Mac Mini:remote","abbrev":"MM","dir":"/","color":"blue","location":{"kind":"remote_agent","remote_id":"mini","workspace_id":"/","root":"/"},"tabs":[]}]})).unwrap();
-        let entry = gitterm_core::chats::ChatIndexEntry {
-            id: "unscoped".into(),
-            backend: gitterm_core::chats::ChatBackend::Claude,
-            path: "/host/chat.jsonl".into(),
-            cwd: "/host/repo/nested".into(),
-            repo_root: Some("/host/repo".into()),
-            is_worktree: false,
-            branch: None,
-            title: "unscoped".into(),
-            latest: None,
-            mtime: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-            dead_cwd: false,
-            facts: None,
-            root_id: None,
-        };
-        let i = fallback_workspace(&mut file, &remote(), &entry, None).unwrap();
-        assert_ne!(i, 0);
-        assert_eq!(file.workspaces[i].name, "Mac Mini:repo");
+    fn remote_find_uses_the_most_specific_admitted_workspace() {
+        let mut outer = host();
+        outer.dir = "/host".into();
+        outer.workspace_uid = Some("outer".into());
+        let mut inner = host();
+        inner.dir = "/host/repo".into();
+        inner.workspace_uid = Some("inner".into());
+        let catalog = [outer, inner];
         assert_eq!(
-            i,
-            fallback_workspace(&mut file, &remote(), &entry, None).unwrap()
+            host_workspace_key(
+                workspace_containing(&catalog, Path::new("/host/repo/nested"), "Mac Mini").unwrap()
+            ),
+            "inner",
         );
-        assert!(detaches(&file.workspaces[i]));
-        assert!(!detaches(&file.workspaces[0]));
-        let mut chat = chat();
-        chat.session_uid.clear();
-        poll(&mut file.workspaces[i], &[chat.clone()]);
-        let removed = file.workspaces[i].tabs.pop().unwrap();
-        suppress(&mut file.workspaces[i], &removed);
-        poll(&mut file.workspaces[i], &[chat]);
-        assert!(suppression_ids(&file.workspaces[i]).contains(&"chat-handle".into()));
+        assert!(
+            workspace_containing(&catalog, Path::new("/elsewhere/repo"), "Mac Mini")
+                .unwrap_err()
+                .contains("needs a workspace on Mac Mini")
+        );
+        assert_eq!(
+            host_workspace_key(unique(&catalog, "inner").unwrap()),
+            "inner"
+        );
+        assert!(unique(&catalog, &catalog[0].name).is_err());
     }
 }

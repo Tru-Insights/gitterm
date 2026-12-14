@@ -5,6 +5,8 @@
 
 pub(crate) mod source;
 
+pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
+
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -32,6 +34,27 @@ pub trait RemoteClient: Send + Sync {
         _remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         Err("Host workspace listing unavailable".into())
+    }
+    fn watch_workspaces(
+        &self,
+        _remote: &RemoteAgentConfig,
+    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
+        Err("Host workspace watch unavailable".into())
+    }
+    fn resolve_workspace_checkout(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _cwd: &Path,
+    ) -> Result<String, String> {
+        Err("Host workspace lookup unavailable".into())
+    }
+    fn admit_workspace_checkout(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _workspace_uid: &str,
+        _cwd: &Path,
+    ) -> Result<(), String> {
+        Err("Host workspace admission unavailable".into())
     }
     fn list_worker_summaries(
         &self,
@@ -399,7 +422,75 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());
-        block_on(async { backend.list_workspaces().await.map_err(|e| e.to_string()) })?
+        block_on(async {
+            let catalog = backend
+                .catalog_host_rows()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(catalog
+                .rows
+                .into_iter()
+                .map(|row| gitterm_core::remote::client::AgentWorkspace {
+                    workspace_uid: Some(row.workspace_uid),
+                    agent_enabled: true,
+                    name: row.name,
+                    dir: row.root,
+                    repos: row.repos,
+                    color: row.color,
+                })
+                .collect())
+        })?
+    }
+    fn watch_workspaces(
+        &self,
+        remote: &RemoteAgentConfig,
+    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
+        super::remote_catalog::subscribe(PreviewSourceHost::backend(remote.clone().into()))
+    }
+    fn resolve_workspace_checkout(
+        &self,
+        remote: &RemoteAgentConfig,
+        cwd: &Path,
+    ) -> Result<String, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let cwd = cwd
+            .to_str()
+            .ok_or("Host checkout path is not UTF-8")?
+            .to_owned();
+        block_on(async {
+            let catalog = backend
+                .catalog_host_rows()
+                .await
+                .map_err(|error| error.to_string())?;
+            backend
+                .resolve_catalog_checkout(catalog.catalog_id, cwd)
+                .await
+                .map(|admitted| admitted.workspace_uid)
+                .map_err(|error| error.to_string())
+        })?
+    }
+    fn admit_workspace_checkout(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspace_uid: &str,
+        cwd: &Path,
+    ) -> Result<(), String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let cwd = cwd
+            .to_str()
+            .ok_or("Host checkout path is not UTF-8")?
+            .to_owned();
+        block_on(async {
+            let catalog = backend
+                .catalog_host_rows()
+                .await
+                .map_err(|error| error.to_string())?;
+            backend
+                .admit_catalog_checkout(catalog.catalog_id, workspace_uid.into(), cwd)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })?
     }
     fn list_worker_summaries(
         &self,
