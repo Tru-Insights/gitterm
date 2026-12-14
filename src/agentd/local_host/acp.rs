@@ -257,6 +257,7 @@ impl LocalHost {
             acp.closed = true;
             acp.closed_at = Some(close_time());
             record.start.gitterm_tools = false;
+            record.tools_rejected = false;
             self.commit_acp(&mut records, record)?;
             changed = true;
         }
@@ -917,6 +918,7 @@ fn record_from_start(
         allowed_tools_set: true,
         legacy_pending: false,
         recovery_required: false,
+        tools_rejected: false,
         phone_start: None,
     }
 }

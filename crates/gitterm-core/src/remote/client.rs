@@ -145,9 +145,10 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 pub use super::protocol::v6::{
     host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
     CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, LaunchFromUiAction, PrWatchAction, PublishTaskAction,
-    ReleaseWorkerFolderAction, ResumeTaskWorkerAction, SendDelegationAction, StopTaskAction,
-    TaskControlRequest, TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
+    HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
+    PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
+    SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
+    TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -700,11 +701,16 @@ impl RemoteAgentBackend {
         &self,
         action: HostAction,
     ) -> Result<HostActionResponse, RemoteAgentClientError> {
+        let backfill = matches!(action, HostAction::IndexOlderChats(_));
         let mut request = Request::new(HostActionRequest {
             action: Some(action),
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = if backfill {
+            connect_long_lived_channel(&self.config.endpoint).await?
+        } else {
+            connect_channel(&self.config.endpoint).await?
+        };
         GitTermAgentClient::new(channel)
             .host_action(request)
             .await

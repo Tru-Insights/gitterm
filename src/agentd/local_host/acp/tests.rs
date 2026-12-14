@@ -167,9 +167,14 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         Arc::new(|_| panic!("unexpected Claude launch")),
         Arc::new(std::time::SystemTime::now),
     );
-    let mut host =
-        LocalHost::new_with_workspace_root(&chats, &store, "fixture".into(), Some(desktop.clone()))
-            .unwrap();
+    let mut host = LocalHost::new_with_workspace_root(
+        &chats,
+        &store,
+        "fixture".into(),
+        Some(desktop.clone()),
+        true,
+    )
+    .unwrap();
     Arc::get_mut(&mut host).unwrap().acp_test_probe = Some(|root| {
         if root.join("probe-error").exists() {
             return Err("unrecognized process inventory row".into());

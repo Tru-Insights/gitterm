@@ -572,7 +572,9 @@ message HostActionRequest {
     PublishTaskAction publish_task = 9;
     CleanupTaskWorktreeAction cleanup_task_worktree = 10;
     ResumeTaskWorkerAction resume_task_worker = 11;
-    ReleaseWorkerFolderAction release_worker_folder = 12;
+    SetRoutingPinAction set_routing_pin = 12;
+    IndexOlderChatsAction index_older_chats = 13;
+    ReleaseWorkerFolderAction release_worker_folder = 14;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -586,6 +588,9 @@ message DismissDelegationAction { string session_uid = 1; string delegation_id =
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
 // JSON encoding of core work::pr_watch::Command; local owner only.
 message PrWatchAction { string command_json = 1; }
+// JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
+message SetRoutingPinAction { string pin_json = 1; }
+message IndexOlderChatsAction {}
 message ArchiveTaskAction { string task_id = 1; }
 message CancelTaskQueueAction { string task_id = 1; }
 message PublishTaskAction {

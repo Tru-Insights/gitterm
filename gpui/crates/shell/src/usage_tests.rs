@@ -163,6 +163,30 @@ fn fixture_input() -> UsageInput {
 }
 
 #[test]
+fn usage_shows_the_saved_pin_when_a_limit_hold_overrides_it() {
+    let mut input = fixture_input();
+    input.plan_limits.pin = Some(RoutingPin {
+        provider: Provider::Claude,
+        until: input.now + 3600,
+    });
+    let weekly = input
+        .plan_limits
+        .claude
+        .as_mut()
+        .unwrap()
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "7d")
+        .unwrap();
+    weekly.used_percent = Some(95.0);
+    let lines = UsagePage::from_input(input).display_lines();
+    assert!(lines.iter().any(|line| {
+        line.contains("start nothing new on Claude")
+            && line.contains("pin to Claude Code set until")
+    }));
+}
+
+#[test]
 fn fixture_matches_iced_section_order_and_labels() {
     let lines = UsagePage::from_input(fixture_input()).display_lines();
     let mut previous = 0;

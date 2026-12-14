@@ -24,7 +24,7 @@ pub enum PlanLimitsEvent {
     Saved(Result<(), String>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PlanLimitsState {
     /// The last reading of each provider (`plan-limits.json`).
     file: PlanLimitsFile,

@@ -435,7 +435,17 @@ pub(super) async fn action(
                 .map(ActionResult::Ready)
                 .map_err(|error| error.to_string());
         }
-        Action::PrWatch(_) => return Err("PR actions must bypass the task executor".into()),
+        Action::SetRoutingPin(action) => {
+            let pin = serde_json::from_str(&action.pin_json)
+                .map_err(|e| format!("Read routing pin: {e}"))?;
+            let saved = exec.set_worker_routing_pin(pin).await?;
+            return serde_json::to_value(saved)
+                .map(ActionResult::Ready)
+                .map_err(|e| format!("Encode saved plan limits: {e}"));
+        }
+        Action::PrWatch(_) | Action::IndexOlderChats(_) => {
+            return Err("Host action must bypass the task executor queue".into());
+        }
         Action::SendDelegation(action) => {
             exec.callers.caller(&action.session_uid)?;
             exec.send_delegation(

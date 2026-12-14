@@ -1541,6 +1541,31 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             chrono::Utc::now().timestamp(),
         );
     }
+
+    pub async fn set_worker_routing_pin(
+        &mut self,
+        pin: Option<crate::plan_limits::RoutingPin>,
+    ) -> Result<&crate::plan_limits::PlanLimitsFile, String> {
+        use crate::limits::PlanLimitsEvent;
+        let now = chrono::Utc::now().timestamp();
+        if pin.as_ref().is_some_and(|pin| pin.until <= now) {
+            return Err("Routing pin expiry must be in the future".into());
+        }
+        let path = crate::plan_limits::PlanLimitsFile::path_in(self.host.services().state_root());
+        // The executor serializes writes. Publish the new policy only once it
+        // is durable, so a failed click cannot affect worker admission later.
+        let mut staged = self.workers.plan_limits.clone();
+        staged.complete_event(PlanLimitsEvent::PinChanged(pin), &path, now);
+        if let Some(job) = staged.begin_save(path.clone()) {
+            let PlanLimitsEvent::Saved(result) = job.run().await else {
+                unreachable!("a plan limits save always returns Saved");
+            };
+            result?;
+            staged.finish_save(Ok(()), &path);
+        }
+        self.workers.plan_limits = staged;
+        Ok(self.workers.plan_limits.file())
+    }
 }
 
 fn original_worker_command(
