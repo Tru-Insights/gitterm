@@ -110,17 +110,30 @@ pub struct OwnedWorker {
 #[derive(Default)]
 pub struct CatalogDrain {
     pub accept_unflushed_iced: bool,
+    pub accept_unflushed_gpui: bool,
     pub agent_workers: HashSet<OwnedWorker>,
 }
 
-/// Catalog cutover fences legacy desktop writers. The agent retains its
-/// separate task lock and supplies the worker identities it actually owns.
+/// Catalog cutover fences legacy desktop writers. The agent supplies the
+/// worker identities it owns. .agent-tasks.lock is not part of the catalog lease.
 pub fn acquire_for_catalog(
     source: &Path,
     options: &CatalogDrain,
 ) -> Result<IcedQuiescence, String> {
     acquire_with(source, &System, WAIT_FOR_EXIT, Some(options))
         .map_err(|reason| format!("Workspace catalog activation is blocked. {reason}."))
+}
+
+/// Inspect the cooperating legacy writer without creating or locking any file.
+pub(crate) fn legacy_writer_present(root: &Path) -> Result<bool, String> {
+    let path = root.join(state_lock::LOCK_FILE);
+    if !path
+        .try_exists()
+        .map_err(|error| format!("inspect legacy state lock: {error}"))?
+    {
+        return Ok(false);
+    }
+    System.holders(&path).map(|holders| !holders.is_empty())
 }
 
 #[cfg(test)]
@@ -291,7 +304,7 @@ fn acquire_with(
     if let Some(process) = after.iter().find(|process| process.is_iced()) {
         return Err(format!("Iced PID {} is still running", process.pid));
     }
-    if catalog.is_some() {
+    if let Some(options) = catalog {
         if let Some(owner) = request.gpui {
             wait_for_exit(owner, timeout)?;
         }
@@ -305,8 +318,9 @@ fn acquire_with(
                 }
             })
             .map_err(|error| format!("verify GPUI shutdown marker: {error}"))?
+            && !options.accept_unflushed_gpui
         {
-            return Err("GPUI has an unresolved shutdown; reopen the legacy GPUI on this root, quit it normally after resolving save errors, then retry activation".into());
+            return Err("GPUI has an unresolved shutdown; quit the legacy GPUI normally and retry, or acknowledge its last saved workspace state".into());
         }
     }
     verify_flush(&source, &request, catalog)?;
@@ -984,6 +998,26 @@ mod tests {
         assert!(error.contains("is busy"), "{error}");
         drop(desktop);
         assert!(acquire_with(root.path(), &fixture, Duration::ZERO, Some(&options)).is_ok());
+    }
+
+    #[test]
+    fn crashed_gpui_requires_acknowledgement_and_a_free_desktop_lock() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".gpui-shutdown-pending"), b"legacy marker").unwrap();
+        let options = CatalogDrain {
+            accept_unflushed_gpui: true,
+            ..CatalogDrain::default()
+        };
+        let fixture = Fixture::default();
+        let activate = || acquire_with(root.path(), &fixture, Duration::ZERO, Some(&options));
+        assert!(acquire_catalog_fixture(root.path())
+            .unwrap_err()
+            .contains("GPUI has an unresolved shutdown"));
+        let desktop = StateLock::acquire(root.path()).unwrap();
+        assert!(activate().unwrap_err().contains("is busy"));
+        drop(desktop);
+        assert!(activate().is_ok());
+        assert!(root.path().join(".gpui-shutdown-pending").is_file());
     }
 
     const CHILD_ROOT: &str = "GITTERM_ICED_RETIREMENT_FIXTURE_ROOT";

@@ -1722,6 +1722,7 @@ mod tests {
     }
     fn host() -> AgentWorkspace {
         AgentWorkspace {
+            workspace_uid: None,
             name: "Garden".into(),
             dir: "/host/work".into(),
             repos: vec!["/host/repo".into()],

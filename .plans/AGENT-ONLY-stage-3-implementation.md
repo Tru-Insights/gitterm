@@ -2,8 +2,9 @@
 
 The source of record is Stage 3 of the master plan at `dcf7b315`. Use the
 Stage A workspace UIDs, keep closed and parked rows, and expose all local
-workspaces to paired phones under their existing scopes. Host mirrors belong
-to the originating host. Follow the Iced lifetime-lock check for legacy
+workspaces to paired phones under their existing scopes. Remote-agent rows
+belong in the remote host's catalog, with device-local view entries keyed by
+host and workspace UID. Follow the Iced lifetime-lock check for legacy
 provider-session adoption and retain history while continuation is blocked.
 
 ## A. Catalog and writer
@@ -16,9 +17,10 @@ provider-session adoption and retain history while continuation is blocked.
   version, immutable catalog ID, monotonic revision, activation receipt,
   ordered `WorkspacesFile` document and an intent receipt map. Persist the
   activation and seed document in the same atomic replacement. Keep
-  top-level fields, presentation selections, opaque properties, remote
-  references, tab/session IDs and tombstones. Assign absent UIDs on import
-  without rewriting the source. Preserve duplicate preassigned UIDs and
+  top-level fields, presentation selections, opaque properties, connections,
+  tab/session IDs and tombstones. Assign absent workspace UIDs and catalog
+  tab IDs on import without rewriting the source. Plain terminals and bottom
+  shells need only a catalog tab ID. Preserve duplicate preassigned UIDs and
   reject ambiguous lookup until repaired explicitly. Checkout equality
   never merges identities. Keep row and tab metadata separate from runtime
   presentation handles.
@@ -31,8 +33,8 @@ provider-session adoption and retain history while continuation is blocked.
 - Batch consecutive replaceable tab field patches by row and stable tab ID.
   Durable create, move, close and settings intents delimit batches. Order
   every receipt, preserve each committed intent, and emit one committed delta
-  per changed transaction. A delta carries affected rows and order changes
-  only. No-op patches publish nothing. Subscribers recover an explicit
+  per changed transaction. A delta addresses affected rows by workspace UID
+  and includes order changes and removals when needed. No-op patches publish nothing. Subscribers recover an explicit
   revision gap with a fresh snapshot. Never poll or parse a store per chat
   event.
 - Startup ingest is linear in saved rows, repos and tab metadata. A mutation
@@ -47,51 +49,81 @@ provider-session adoption and retain history while continuation is blocked.
   `src/iced_retirement.rs` for a catalog caller. Keep the retirement gate,
   source-root checks, Iced/helper drain, and source `.task-host.lock` then
   `.workspaces.lock` held through activation. Retain the gate lock until
-  release. The task host keeps its own `.agent-tasks.lock`. A current agent
+  release. `.agent-tasks.lock` is not part of the catalog lease. A current agent
   may exclude a legacy task-worker record only when its task host proves
   ownership of that exact task session and process identity. Keep the
   remaining worker and browser profile checks.
-- Require normal quit and flush from prior GPUI before import. If the Iced
-  shutdown receipt indicates a failed flush, block by default and tell the
-  operator how to relaunch the compatible client and retry. Expose a separate
-  local-owner acknowledgement for importing the last committed disk state
-  after a crash. It applies only to the flush check, after writer exclusion
-  and process identity verification.
+- Require normal quit and flush from prior GPUI before import. The installer
+  requests normal Quit before bundle replacement. An Iced failed-flush receipt
+  or a GPUI shutdown marker blocks activation unless the local owner explicitly
+  accepts the last saved state. Process identity, worker, profile, source lease
+  and verified backup checks still apply. A GPUI acknowledgement requires the
+  source lifetime lock and proof that the recorded process is gone.
 - Resolve and verify source and agent root identities, refuse overlap,
   symlinks and aliases between the source and destination files, and read the
-  legacy document under the source locks. Existing catalog activation for the
-  same source returns its receipt without reading or rewriting the old file.
-  Refuse a different source or malformed/unsupported destination.
+  legacy document under the source locks. The local client supplies its
+  canonical source root and the host verifies the match. A missing workspace
+  document is eligible for empty activation only if no historical state
+  remains. Existing activation for the same canonical root returns its receipt
+  without consulting the historical filesystem. Refuse another source or
+  malformed/unsupported destination.
 - Read the existing Live activation record using the format in GPUI
   `live.rs`. Reuse its backup only after core `backup::verify` for the
   same canonical source. Otherwise create and verify a backup outside both
   roots. Keep existing backup and record untouched. Bind the verified backup
-  path and source identity to the agent activation receipt. If backup
-  creation/verification, import parsing or commit fails, publish nothing.
-  Retry an interrupted import by receipt. A catalog is visible only after
+  path and source identity to the agent activation receipt. Record the intended
+  backup path before creating it so an interrupted import can resume or clean
+  up its partial output. Keep the exact source bytes beside the catalog, in
+  mode 0600, with source size, mtime and SHA-256 in the activation receipt.
+  If backup creation/verification, import parsing or commit fails, publish
+  nothing. Retry an interrupted import by receipt. A catalog is visible only after
   durable activation. Release source locks immediately after this step.
 - Keep historical paths for Iced and old GPUI. Installation and discovery
   never repoint those clients to the agent root. A current GPUI uses
   installation-scoped presentation single-instance coordination without
   taking either source store lock. Remove its backup and activation writes.
 
+On a headless host, the local owner can run `gitterm-v6-agent catalog-activate`
+after installing the agent. Repeat it to retrieve the existing receipt.
+To reset and re-import a verified historical source, run the same command
+with `--replace-catalog CURRENT_CATALOG_ID`. The agent retains the previous
+catalog and completes the source lease and backup checks before replacement.
+The separate `--accept-last-saved-iced` and `--accept-last-saved-gpui` options
+record the operator's choice to use the last committed disk state.
+
+On the destination host, `gitterm-v6-agent catalog-import-legacy WORKSPACE_UID FILE`
+imports the staged settings, tabs and bottom terminals into that host's
+workspace. The JSON object carries an `import_id` UUID and optional
+`settings`, `tabs` and `bottom_terminals`. Keep the same import ID on retry.
+Directory containment is checked on the destination Mac so host aliases are
+resolved there.
+
 ## C. Admission, operations and receipts
 
-- Production registration requires a local-owner credential isolated from
-  shared-bearer file and terminal access. The starting base exposes
-  `ReadFile` and `StartSession` to the existing shared bearer.
-  Keep the catalog service available to isolated fixtures until the host can
-  enforce this principal boundary without removing supported remote actions.
-- Add the versioned catalog capability and snapshot/delta/mutation
-  endpoints to `proto/` and the core client. Bind handshake and receipts
-  to the installation and owning host. Use the proven local-owner credential
-  for administration, never the LAN shared bearer or a phone scope.
+- Register catalog RPCs with three principals. The loopback owner can
+  activate, reset and re-import, accept a failed flush, import legacy host
+  tabs, manage permission policy and access the full catalog. The desktop
+  shared bearer can create, rename, close, reorder and change colour,
+  abbreviation and run command. Paired phones can read the projection.
+  Desktop shared-bearer and phone projections carry workspace UID, name,
+  directory, repos, colour and state. The existing bearer access to file and
+  runtime RPCs continues under the host OS account.
+- Advertise the versioned catalog capability. Activation requires an explicit
+  local-owner request after the new GPUI's first handshake or from the installer
+  on headless hosts. Until activation, workspace-bound operations return a
+  typed catalog-not-activated error. After activation, workspace-bound calls
+  from clients missing the capability return “Update GitTerm.” Check the
+  historical source stat at agent start and handshake and surface divergence.
+  The GPUI warns if the historical source lifetime lock is held.
 - In `src/agentd/server.rs` and `local_host.rs`, take a short-lived copy
   of required registry identities and delegate into the catalog service.
   Resolve chat, terminal and task intents by host/workspace UID and admitted
   checkout. Verify canonical paths and repo membership server-side.
-  Discovered paths are candidates, and a remote bearer cannot admit a new
-  root. Use exact-unique legacy resolution for existing links.
+  Shared desktop principals admit a root by explicitly creating a workspace.
+  Resolve legacy names only when unique. Phones can start a granted session in
+  a parked or closed workspace without changing its state. Workspace deletion
+  closes the row and preserves chats. Wake rules update catalog state without
+  launching a session when no client is present.
 - Give creation an intent ID scoped to its principal and installation.
   Validate the complete intent before preparing the folder. Record the
   receipt with the row and durable initial tab/draft IDs. Retry after a lost
@@ -111,11 +143,21 @@ provider-session adoption and retain history while continuation is blocked.
 | Add repo, discovered joins, repo edits | Route `workspace_settings_sheet.rs` and `workspace_config.rs` to membership, ordering, home/decisions, env and repo defaults operations. Validate the owning host and admitted checkout on the agent. |
 | Reopen, startup restore, close, park/unpark/done | Route `park.rs`, `workspace_config.rs` and `sessions.rs` by UID. Apply committed state before mount/close. Move persisted wake rules and scheduling to the agent. Restore named, parked, closed and background rows. |
 | Find, recent chats, Work rail, task links, native picker | Route saved and new chat-folder intents through the same open path. Resolve backend/session and checkout first. Use Stage 1 attach/resume for chat and terminal handles. |
-| Remote named workspace, remote folder and remote Find | In `remote_workspaces.rs`, resolve on the owning host within its grants. Save the local mirror by host ID and host workspace UID or admitted host-qualified folder. Flag an agent missing the capability as incompatible. |
+| Remote named workspace, remote folder and remote Find | In `remote_workspaces.rs`, resolve on the owning host within its grants. Keep the device view by host ID and host workspace UID. Resolve old name keys exactly and resolve old path keys to the containing host workspace. Surface “needs a workspace on <host>” when no host workspace contains the path. Offline views show cached names and host availability. Flag an agent missing the capability as incompatible. |
 | Phone and task/work callers | Replace file admission/listing in `agentd/phone_http.rs`, the core phone host adapter and task admission with the catalog service. Keep existing scopes and expose all local rows, including parked/closed rows. |
 | Tab/bottom terminal, moves, registration/adoption/close | Route `sessions.rs`, tab capture and shutdown paths through targeted UID-addressed operations. Stage 1 runtime handles remain the same. Preserve tombstones and suppress metadata events when no saved field changed. |
 
 Keep `data.rs` runtime WorkspaceId bindings by catalog UID across deltas.
+An inactive or blocked catalog shows “Moving workspaces” with retry and a
+separate acknowledgement for the last saved state. Phones show instructions
+to activate on the host. Use `workspace_uid` on the wire and resolve older
+iOS names when unique. All local rows are enabled for phone discovery.
+
+Keep each legacy remote-agent connection and convert its rows into device-local
+open views. Import the saved settings, tabs and bottom terminals on the
+destination host with a local-owner operation. Merge tabs by session UID.
+For the mini, use the two cree8 workspaces, A better Alexa and Mini scratch as
+destinations. Preserve history from the former whole-disk view.
 Retain local pane entities, input and presentation. Remove workspace file
 transactions from the live `desktop_store.rs` path and remove client-side
 directory/repo preparation and normal, debounced and shutdown captures.
@@ -124,7 +166,9 @@ retain drafts, disable mutations and retry uncertain operations by intent.
 
 ## E. Fence and verification
 
-- Guard the GPUI/mobile dependency and workspace writer call sites. Trace
+- Guard the GPUI/mobile dependency and workspace writer call sites. Fail a
+  guard check on any production use of the literal historical workspace path
+  outside the import and retirement code. Trace
   startup, create, reconnect, parking and quit against isolated fixtures.
   Relaunch old clients on the historical root and prove its writes cannot
   change the active catalog. Verify no new desktop source lock, backup or

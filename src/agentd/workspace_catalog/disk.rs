@@ -135,6 +135,21 @@ pub(super) fn persist(
     destination: &Path,
     payload: &impl serde::Serialize,
 ) -> Result<()> {
+    persist_with(lock, destination, |writer| {
+        serde_json::to_writer(writer, payload).map_err(io::Error::other)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn persist_bytes(lock: &StateLock, destination: &Path, bytes: &[u8]) -> Result<()> {
+    persist_with(lock, destination, |writer| writer.write_all(bytes))
+}
+
+fn persist_with(
+    lock: &StateLock,
+    destination: &Path,
+    write: impl FnOnce(&mut io::BufWriter<File>) -> io::Result<()>,
+) -> Result<()> {
     let root = lock.root();
     let name = destination
         .file_name()
@@ -153,10 +168,8 @@ pub(super) fn persist(
     let file = options.open(&path).map_err(|error| io_at(&path, error))?;
     let temporary = Temporary(path);
     let mut writer = io::BufWriter::new(file);
-    serde_json::to_writer(&mut writer, payload)
-        .map_err(|error| CatalogError::Io(format!("encode {}: {error}", destination.display())))?;
-    writer
-        .flush()
+    write(&mut writer)
+        .and_then(|()| writer.flush())
         .and_then(|()| writer.get_ref().sync_all())
         .map_err(|error| io_at(&temporary.0, error))?;
     drop(writer);

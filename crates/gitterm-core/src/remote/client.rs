@@ -29,6 +29,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentWorkspace {
     pub agent_enabled: bool,
+    pub workspace_uid: Option<String>,
     pub name: String,
     pub dir: String,
     pub repos: Vec<String>,
@@ -726,6 +727,10 @@ impl RemoteAgentBackend {
     pub async fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::ListWorkspacesRequest {});
         self.authorize(&mut request)?;
+        request.metadata_mut().insert(
+            super::catalog::REQUEST_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
+        );
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = GitTermAgentClient::new(channel)
             .list_workspaces(request)
@@ -737,6 +742,8 @@ impl RemoteAgentBackend {
             .into_iter()
             .map(|workspace| AgentWorkspace {
                 agent_enabled: workspace.agent_enabled,
+                workspace_uid: (!workspace.workspace_uid.is_empty())
+                    .then_some(workspace.workspace_uid),
                 name: workspace.name,
                 dir: workspace.dir,
                 repos: workspace.repos,

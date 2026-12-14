@@ -9,12 +9,17 @@ pub mod import;
 #[cfg(target_os = "macos")]
 mod managed_folder;
 #[cfg(target_os = "macos")]
+mod projection;
+#[cfg(target_os = "macos")]
 pub mod rpc;
+mod selection;
+mod tabs;
 mod workspace_patch;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 use gitterm_core::remote::catalog::ChangedRow;
@@ -22,17 +27,30 @@ pub use gitterm_core::remote::catalog::{CatalogDelta as Delta, SetOpen};
 use gitterm_core::{remote::catalog::Mutation, state_lock::StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const SCHEMA: u32 = 1;
 const QUEUE_CAPACITY: usize = 128;
+const INTENT_LIMIT: usize = 512;
+const INTENT_LIFETIME: u64 = 7 * 24 * 60 * 60;
 const WRITER_LOCK: &str = ".workspace-catalog-writer.lock";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SourceFile {
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+    pub sha256: String,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Activation {
     pub source: PathBuf,
     pub source_identity: Option<(u64, u64)>,
     pub backup: Option<PathBuf>,
+    #[serde(default)]
+    pub source_file: Option<SourceFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,6 +61,28 @@ pub struct Snapshot {
     // Use the shared DTO to validate/project this document. Preserve the raw
     // values so opaque fields nested inside older DTOs survive the cutover.
     pub document: Map<String, Value>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip, default = "unpublished_phone_rows")]
+    pub(crate) phone_rows: PhoneRows,
+    #[cfg(target_os = "macos")]
+    #[serde(skip, default = "unpublished_task_workspaces")]
+    pub(crate) task_workspaces: TaskWorkspaces,
+}
+
+#[cfg(target_os = "macos")]
+type TaskWorkspaces = Result<Arc<gitterm_core::workspace_config::WorkspacesFile>>;
+
+#[cfg(target_os = "macos")]
+fn unpublished_task_workspaces() -> TaskWorkspaces {
+    Err(CatalogError::Inactive)
+}
+
+#[cfg(target_os = "macos")]
+type PhoneRows = Result<Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>>;
+
+#[cfg(target_os = "macos")]
+fn unpublished_phone_rows() -> PhoneRows {
+    Err(CatalogError::Inactive)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -83,17 +123,28 @@ pub struct TabMetadata {
     pub worker_shutdown_refused: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct CommittedIntent {
+    #[serde(default)]
+    committed_at: u64,
     operation: Mutation,
     receipt: Receipt,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Catalog {
     schema: u32,
     snapshot: Snapshot,
     intents: BTreeMap<String, BTreeMap<String, CommittedIntent>>,
+    #[serde(default)]
+    row_revisions: BTreeMap<String, u64>,
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl Catalog {
@@ -116,8 +167,39 @@ impl Catalog {
             .get_mut("workspaces")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| CatalogError::Invalid("legacy workspaces has no row array".into()))?;
-        for (row, typed_row) in rows.iter_mut().zip(typed.workspaces) {
-            if typed_row.workspace_uid.is_none() {
+        let mut retained = Vec::with_capacity(rows.len());
+        let mut legacy_views = Vec::new();
+        let mut active_workspace = 0;
+        for (index, (mut row, typed_row)) in std::mem::take(rows)
+            .into_iter()
+            .zip(typed.workspaces)
+            .enumerate()
+        {
+            use gitterm_core::remote::config::WorkspaceLocationConfig;
+            if let Some(WorkspaceLocationConfig::RemoteAgent {
+                remote_id,
+                workspace_id,
+                root,
+            }) = typed_row.location
+            {
+                legacy_views.push(serde_json::json!({
+                    "remote_id": remote_id,
+                    "workspace_id": workspace_id,
+                    "root": root,
+                    "name": typed_row.name,
+                    "open": typed_row.active,
+                    "selected": typed.active_workspace == index,
+                }));
+                continue;
+            }
+            if typed.active_workspace == index {
+                active_workspace = retained.len();
+            }
+            if typed_row
+                .workspace_uid
+                .as_ref()
+                .is_none_or(String::is_empty)
+            {
                 let uid = loop {
                     let uid = uuid::Uuid::new_v4().to_string();
                     if used.insert(uid.clone()) {
@@ -128,6 +210,19 @@ impl Catalog {
                     .expect("validated workspace row")
                     .insert("workspace_uid".into(), Value::String(uid));
             }
+            tabs::assign_ids(row.as_object_mut().expect("validated workspace row"));
+            retained.push(row);
+        }
+        *rows = retained;
+        document.insert(
+            "active_workspace".into(),
+            serde_json::json!(active_workspace),
+        );
+        if !legacy_views.is_empty() {
+            document.insert("legacy_host_views".into(), Value::Array(legacy_views));
+        }
+        if let Some(Value::Array(repos)) = document.get_mut("repos") {
+            repos.retain(|repo| repo["location"]["kind"] != "remote_agent");
         }
         Ok(Self {
             schema: SCHEMA,
@@ -136,8 +231,13 @@ impl Catalog {
                 revision: 1,
                 activation,
                 document,
+                #[cfg(target_os = "macos")]
+                phone_rows: unpublished_phone_rows(),
+                #[cfg(target_os = "macos")]
+                task_workspaces: unpublished_task_workspaces(),
             },
             intents: BTreeMap::new(),
+            row_revisions: BTreeMap::new(),
         })
     }
 
@@ -167,8 +267,18 @@ impl Catalog {
         }
     }
 
-    fn delta(&mut self, changed: BTreeSet<usize>) -> Result<Option<Delta>> {
-        if changed.is_empty() {
+    fn delta(
+        &mut self,
+        changed: BTreeSet<usize>,
+        order: Option<Vec<String>>,
+        active_workspace: Option<usize>,
+        phone_allow_auto_mode: Option<bool>,
+    ) -> Result<Option<Delta>> {
+        if changed.is_empty()
+            && order.is_none()
+            && active_workspace.is_none()
+            && phone_allow_auto_mode.is_none()
+        {
             return Ok(None);
         }
         let from_revision = self.snapshot.revision;
@@ -178,17 +288,27 @@ impl Catalog {
         let rows = self.rows()?;
         let changed_rows = changed
             .into_iter()
-            .map(|index| ChangedRow {
-                index,
-                row: rows[index].clone(),
+            .map(|index| {
+                let row = &rows[index];
+                Ok(ChangedRow {
+                    workspace_uid: row["workspace_uid"]
+                        .as_str()
+                        .ok_or(CatalogError::Target)?
+                        .into(),
+                    row: row.clone(),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         self.snapshot.revision = revision;
         Ok(Some(Delta {
             catalog_id: self.snapshot.catalog_id.clone(),
             from_revision,
             revision,
             rows: changed_rows,
+            order,
+            removed: vec![],
+            active_workspace,
+            phone_allow_auto_mode,
         }))
     }
 
@@ -208,6 +328,9 @@ impl Catalog {
             .intents
             .get(&principal)
             .and_then(|intents| intents.get(&intent))
+            .filter(|previous| {
+                unix_seconds().saturating_sub(previous.committed_at) <= INTENT_LIFETIME
+            })
         {
             return if previous.operation == operation {
                 Ok((previous.receipt.clone(), None, false))
@@ -217,38 +340,145 @@ impl Catalog {
                 ))
             };
         }
-        self.check_revision(expected)?;
-        let rows = self.rows()?;
-        let (index, changed, workspace_uid, initial_session_uid) =
-            if let Some(workspace_uid) = operation.workspace_uid() {
-                let index = unique_index(rows, "workspace_uid", workspace_uid)?;
+        let mut order = None;
+        let mut active_workspace = None;
+        let mut phone_allow_auto_mode = None;
+        let (changed, workspace_uid, initial_session_uid) = match &operation {
+            Mutation::SetPhoneAutoMode { enabled } => {
+                self.check_revision(expected)?;
+                let key = "phone_allow_auto_mode";
+                if self.snapshot.document.get(key).and_then(Value::as_bool) != Some(*enabled) {
+                    self.snapshot.document.insert(key.into(), (*enabled).into());
+                    phone_allow_auto_mode = Some(*enabled);
+                }
+                (None, None, None)
+            }
+            Mutation::Reorder { workspace_uids } => {
+                self.check_revision(expected)?;
+                (order, active_workspace) = self.reorder(workspace_uids)?;
+                (None, None, None)
+            }
+            Mutation::SelectWorkspace { .. } => {
+                return Err(CatalogError::Invalid(
+                    "selection requires a replaceable patch".into(),
+                ));
+            }
+            _ if operation.workspace_uid().is_some() => {
+                let uid = operation.workspace_uid().expect("workspace mutation");
+                let last_revision = self.row_revisions.get(uid).copied().unwrap_or(1);
+                if expected < last_revision || expected > self.snapshot.revision {
+                    return Err(CatalogError::Conflict {
+                        revision: self.snapshot.revision,
+                    });
+                }
+                let rows = self.rows()?;
+                let index = unique_index(rows, "workspace_uid", uid)?;
                 let row = rows[index].as_object_mut().ok_or(CatalogError::Target)?;
                 let changed = workspace_patch::apply(row, &operation)?;
-                (index, changed, workspace_uid.to_owned(), None)
-            } else {
-                let created = creation::apply(owner, rows, &intent, &operation)?;
+                (changed.then_some(index), Some(uid.to_owned()), None)
+            }
+            _ => {
+                self.check_revision(expected)?;
+                let rows = self.rows()?;
+                let created = creation::apply(owner, rows, &principal, &intent, &operation)?;
                 (
-                    created.row_index,
-                    created.changed,
-                    created.workspace_uid,
+                    created.changed.then_some(created.row_index),
+                    Some(created.workspace_uid),
                     created.initial_session_uid,
                 )
-            };
-        let delta = self.delta(changed.then_some(index).into_iter().collect())?;
+            }
+        };
+        let delta = self.delta(
+            changed.into_iter().collect(),
+            order,
+            active_workspace,
+            phone_allow_auto_mode,
+        )?;
+        if let Some((delta, uid)) = delta.as_ref().zip(workspace_uid.as_ref()) {
+            self.row_revisions.insert(uid.clone(), delta.revision);
+        }
         let receipt = Receipt {
-            workspace_uid: Some(workspace_uid),
+            workspace_uid,
             initial_session_uid,
             ..self.receipt()
         };
-        self.intents.entry(principal).or_default().insert(
+        let now = unix_seconds();
+        let intents = self.intents.entry(principal).or_default();
+        intents.retain(|_, record| now.saturating_sub(record.committed_at) <= INTENT_LIFETIME);
+        if intents.len() >= INTENT_LIMIT {
+            let oldest = intents
+                .iter()
+                .min_by_key(|(_, record)| (record.committed_at, record.receipt.revision))
+                .map(|(intent, _)| intent.clone())
+                .expect("full intent table");
+            intents.remove(&oldest);
+        }
+        intents.insert(
             intent,
             CommittedIntent {
+                committed_at: now,
                 operation,
                 receipt: receipt.clone(),
             },
         );
         Ok((receipt, delta, true))
     }
+
+    fn select(&mut self, index: usize) -> Option<usize> {
+        let position = serde_json::json!(index);
+        if self.snapshot.document.get("active_workspace") == Some(&position) {
+            return None;
+        }
+        self.snapshot
+            .document
+            .insert("active_workspace".into(), position);
+        Some(index)
+    }
+
+    fn reorder(&mut self, order: &[String]) -> Result<(Option<Vec<String>>, Option<usize>)> {
+        let active = self
+            .snapshot
+            .document
+            .get("active_workspace")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok());
+        let rows = self.rows()?;
+        let before = workspace_order(rows)?;
+        if order == before {
+            return Ok((None, None));
+        }
+        let expected: BTreeSet<_> = before.iter().collect();
+        if expected.len() != before.len()
+            || order.len() != expected.len()
+            || order.iter().collect::<BTreeSet<_>>() != expected
+        {
+            return Err(CatalogError::Target);
+        }
+        let active = active
+            .and_then(|index| before.get(index))
+            .and_then(|uid| order.iter().position(|candidate| candidate == uid));
+        let mut by_uid: BTreeMap<_, _> = before.into_iter().zip(std::mem::take(rows)).collect();
+        rows.extend(
+            order
+                .iter()
+                .map(|uid| by_uid.remove(uid).expect("validated workspace order")),
+        );
+        Ok((
+            Some(order.to_vec()),
+            active.and_then(|index| self.select(index)),
+        ))
+    }
+}
+
+fn workspace_order(rows: &[Value]) -> Result<Vec<String>> {
+    rows.iter()
+        .map(|row| {
+            row["workspace_uid"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(CatalogError::Target)
+        })
+        .collect()
 }
 
 fn unique_index(rows: &[Value], field: &str, id: &str) -> Result<usize> {
@@ -267,34 +497,39 @@ fn unique_index(rows: &[Value], field: &str, id: &str) -> Result<usize> {
 }
 
 struct MetadataRequest {
-    expected: u64,
     patch: TabMetadata,
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
+struct MutationRequest {
+    catalog_id: Option<String>,
+    principal: String,
+    intent: String,
+    expected: u64,
+    operation: Mutation,
+}
+
 enum Command {
-    Snapshot(oneshot::Sender<Result<Snapshot>>),
     Mutate {
-        catalog_id: Option<String>,
-        principal: String,
-        intent: String,
-        expected: u64,
-        operation: Mutation,
+        request: MutationRequest,
         reply: oneshot::Sender<Result<Receipt>>,
     },
     #[cfg(target_os = "macos")]
     Activate {
         paths: std::sync::Arc<import::ImportPaths>,
         options: crate::iced_retirement::CatalogDrain,
+        replace_catalog_id: Option<String>,
         reply: oneshot::Sender<Result<Snapshot>>,
     },
     TabMetadata(MetadataRequest),
+    Selection(selection::Request),
 }
 
 #[derive(Clone)]
 pub struct CatalogWriter {
     queue: mpsc::Sender<Command>,
     deltas: broadcast::Sender<Delta>,
+    published: watch::Receiver<Result<Arc<Snapshot>>>,
 }
 
 impl CatalogWriter {
@@ -302,6 +537,7 @@ impl CatalogWriter {
         let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (deltas, _) = broadcast::channel(QUEUE_CAPACITY);
         let (started, ready) = oneshot::channel();
+        let (publish, published) = watch::channel(Err(CatalogError::Inactive));
         let publications = deltas.clone();
         std::thread::Builder::new()
             .name("workspace-catalog".into())
@@ -310,8 +546,9 @@ impl CatalogWriter {
                     .map_err(disk::lock_error);
                 match result {
                     Ok(lock) => {
+                        let state = WriterState::load(&lock, publish);
                         if started.send(Ok(())).is_ok() {
-                            run(&lock, receiver, publications);
+                            run(&lock, receiver, publications, state);
                         }
                     }
                     Err(error) => {
@@ -321,7 +558,11 @@ impl CatalogWriter {
             })
             .map_err(|error| CatalogError::Io(format!("start catalog writer: {error}")))?;
         ready.await.map_err(|_| CatalogError::Offline)??;
-        Ok(Self { queue, deltas })
+        Ok(Self {
+            queue,
+            deltas,
+            published,
+        })
     }
 
     /// Subscribe before fetching the snapshot, ignore already observed
@@ -330,8 +571,8 @@ impl CatalogWriter {
         self.deltas.subscribe()
     }
 
-    pub async fn snapshot(&self) -> Result<Snapshot> {
-        self.request(Command::Snapshot).await
+    pub fn snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.published.borrow().clone()
     }
 
     #[cfg(test)]
@@ -360,17 +601,37 @@ impl CatalogWriter {
         expected: u64,
         operation: Mutation,
     ) -> Result<Receipt> {
+        if let Mutation::SelectWorkspace {
+            workspace_uid,
+            active_tab,
+            collapsed_issue_groups,
+        } = operation
+        {
+            return self
+                .request(|reply| {
+                    Command::Selection(selection::Request {
+                        catalog_id,
+                        workspace_uid,
+                        active_tab,
+                        collapsed_issue_groups,
+                        reply,
+                    })
+                })
+                .await;
+        }
         if principal.is_empty() || intent.is_empty() {
             return Err(CatalogError::Invalid(
                 "catalog intent requires principal and ID".into(),
             ));
         }
         self.request(|reply| Command::Mutate {
-            catalog_id,
-            principal,
-            intent,
-            expected,
-            operation,
+            request: MutationRequest {
+                catalog_id,
+                principal,
+                intent,
+                expected,
+                operation,
+            },
             reply,
         })
         .await
@@ -381,24 +642,20 @@ impl CatalogWriter {
         &self,
         paths: std::sync::Arc<import::ImportPaths>,
         options: crate::iced_retirement::CatalogDrain,
+        replace_catalog_id: Option<String>,
     ) -> Result<Snapshot> {
         self.request(|reply| Command::Activate {
             paths,
             options,
+            replace_catalog_id,
             reply,
         })
         .await
     }
 
-    pub async fn patch_tab(&self, expected: u64, patch: TabMetadata) -> Result<Receipt> {
-        self.request(|reply| {
-            Command::TabMetadata(MetadataRequest {
-                expected,
-                patch,
-                reply,
-            })
-        })
-        .await
+    pub async fn patch_tab(&self, patch: TabMetadata) -> Result<Receipt> {
+        self.request(|reply| Command::TabMetadata(MetadataRequest { patch, reply }))
+            .await
     }
 
     async fn request<T>(
@@ -416,53 +673,225 @@ impl CatalogWriter {
     }
 }
 
-fn run(lock: &StateLock, mut receiver: mpsc::Receiver<Command>, deltas: broadcast::Sender<Delta>) {
+struct WriterState {
+    catalog: Result<Catalog>,
+    published: watch::Sender<Result<Arc<Snapshot>>>,
+    pending_publication: Option<Option<Delta>>,
+    #[cfg(target_os = "macos")]
+    recover_activation: bool,
+}
+
+impl WriterState {
+    fn load(lock: &StateLock, published: watch::Sender<Result<Arc<Snapshot>>>) -> Self {
+        let state = Self {
+            catalog: disk::load(lock),
+            published,
+            pending_publication: None,
+            #[cfg(target_os = "macos")]
+            recover_activation: false,
+        };
+        state.publish_snapshot();
+        state
+    }
+
+    fn publish_snapshot(&self) {
+        let _ = self.published.send_replace(
+            self.catalog
+                .as_ref()
+                .map(|catalog| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mut snapshot = catalog.snapshot.clone();
+                        snapshot.phone_rows = admission::owned_rows(&snapshot).map(Arc::from);
+                        snapshot.task_workspaces =
+                            admission::task_workspaces(&snapshot).map(Arc::new);
+                        Arc::new(snapshot)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    Arc::new(catalog.snapshot.clone())
+                })
+                .map_err(Clone::clone),
+        );
+    }
+
+    fn finish_pending(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Delta>,
+    ) -> Result<()> {
+        if self.pending_publication.is_some() {
+            disk::sync_root(lock)?;
+            let delta = self
+                .pending_publication
+                .take()
+                .expect("pending publication");
+            self.publish_snapshot();
+            publish(deltas, delta);
+        }
+        #[cfg(target_os = "macos")]
+        if self.recover_activation {
+            disk::sync_root(lock)?;
+            self.recover_activation = false;
+            self.install_activation(disk::load(lock), deltas);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn activate(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Delta>,
+        paths: &import::ImportPaths,
+        options: &crate::iced_retirement::CatalogDrain,
+        replace_catalog_id: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Snapshot> {
+        self.finish_pending(lock, deltas)?;
+        if let Ok(catalog) = &self.catalog {
+            if catalog.snapshot.activation.source != paths.source {
+                return Err(CatalogError::Invalid(
+                    "catalog already activated for a different source".into(),
+                ));
+            }
+            if replace_catalog_id.is_none() {
+                return Ok(catalog.snapshot.clone());
+            }
+        }
+        let result =
+            import::activate_on_writer(paths, lock, options, replace_catalog_id, |_, _, _, _| {
+                if cancelled() {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            });
+        self.recover_activation = matches!(result, Err(CatalogError::Uncertain(_)));
+        let catalog = result?;
+        let snapshot = catalog.snapshot.clone();
+        self.install_activation(Ok(catalog), deltas);
+        Ok(snapshot)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_activation(&mut self, catalog: Result<Catalog>, deltas: &broadcast::Sender<Delta>) {
+        let reset = self
+            .catalog
+            .as_ref()
+            .ok()
+            .zip(catalog.as_ref().ok())
+            .and_then(|(prior, next)| {
+                (prior.snapshot.catalog_id != next.snapshot.catalog_id).then(|| Delta {
+                    catalog_id: next.snapshot.catalog_id.clone(),
+                    from_revision: prior.snapshot.revision,
+                    revision: next.snapshot.revision,
+                    rows: vec![],
+                    removed: vec![],
+                    order: None,
+                    active_workspace: None,
+                    phone_allow_auto_mode: None,
+                })
+            });
+        self.catalog = catalog;
+        self.publish_snapshot();
+        publish(deltas, reset);
+    }
+
+    fn mutate(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Delta>,
+        request: MutationRequest,
+    ) -> Result<Receipt> {
+        let MutationRequest {
+            catalog_id,
+            principal,
+            intent,
+            expected,
+            operation,
+        } = request;
+        self.finish_pending(lock, deltas)?;
+        let mut catalog = self.catalog.as_ref().map_err(Clone::clone)?.clone();
+        let (receipt, delta, write) =
+            catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
+        if write {
+            self.commit(lock, deltas, catalog, delta)?;
+        }
+        Ok(receipt)
+    }
+
+    fn commit(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Delta>,
+        catalog: Catalog,
+        delta: Option<Delta>,
+    ) -> Result<()> {
+        let saved = disk::save(lock, &catalog);
+        match &saved {
+            Ok(()) => {
+                self.catalog = Ok(catalog);
+                if delta.is_some() {
+                    self.publish_snapshot();
+                    publish(deltas, delta);
+                }
+            }
+            Err(CatalogError::Uncertain(_)) => {
+                self.catalog = Ok(catalog);
+                self.pending_publication = Some(delta);
+            }
+            Err(_) => {}
+        }
+        saved
+    }
+}
+
+fn run(
+    lock: &StateLock,
+    mut receiver: mpsc::Receiver<Command>,
+    deltas: broadcast::Sender<Delta>,
+    mut state: WriterState,
+) {
     let mut next = None;
     while let Some(command) = next.take().or_else(|| receiver.blocking_recv()) {
         match command {
-            Command::Snapshot(reply) => {
-                let result = disk::with_document_lock(lock, || {
-                    disk::load(lock).map(|catalog| catalog.snapshot)
-                });
-                let _ = reply.send(result);
-            }
-            Command::Mutate {
-                catalog_id,
-                principal,
-                intent,
-                expected,
-                operation,
-                reply,
-            } => {
-                let result = disk::with_document_lock(lock, || {
-                    let mut catalog = disk::load(lock)?;
-                    let (receipt, delta, write) =
-                        catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
-                    if write {
-                        disk::save(lock, &catalog)?;
-                    }
-                    publish(&deltas, delta);
-                    Ok(receipt)
-                });
+            Command::Mutate { request, reply } => {
+                let result =
+                    disk::with_document_lock(lock, || state.mutate(lock, &deltas, request));
                 let _ = reply.send(result);
             }
             #[cfg(target_os = "macos")]
             Command::Activate {
                 paths,
                 options,
+                replace_catalog_id,
                 reply,
             } => {
                 if !reply.is_closed() {
-                    let result =
-                        import::activate_on_writer(&paths, lock, &options, |_, _, _, _| {
-                            if reply.is_closed() {
-                                std::ops::ControlFlow::Break(())
-                            } else {
-                                std::ops::ControlFlow::Continue(())
-                            }
-                        });
+                    let result = state.activate(
+                        lock,
+                        &deltas,
+                        &paths,
+                        &options,
+                        replace_catalog_id.as_deref(),
+                        || reply.is_closed(),
+                    );
                     let _ = reply.send(result);
                 }
+            }
+            Command::Selection(request) => {
+                let mut batch = vec![request];
+                while batch.len() < QUEUE_CAPACITY {
+                    match receiver.try_recv() {
+                        Ok(Command::Selection(request)) => batch.push(request),
+                        Ok(command) => {
+                            next = Some(command);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                selection::commit(lock, &deltas, &mut state, batch);
             }
             Command::TabMetadata(request) => {
                 let mut batch = vec![request];
@@ -476,7 +905,7 @@ fn run(lock: &StateLock, mut receiver: mpsc::Receiver<Command>, deltas: broadcas
                         Err(_) => break,
                     }
                 }
-                write_metadata(lock, &deltas, batch);
+                write_metadata(lock, &deltas, &mut state, batch);
             }
         }
     }
@@ -496,31 +925,70 @@ type Field = (usize, usize, &'static str);
 fn write_metadata(
     lock: &StateLock,
     deltas: &broadcast::Sender<Delta>,
+    state: &mut WriterState,
     batch: Vec<MetadataRequest>,
 ) {
     let mut replies = Vec::with_capacity(batch.len());
     let mut batch = batch.into_iter();
     let result = disk::with_document_lock(lock, || {
-        let mut catalog = disk::load(lock)?;
+        state.finish_pending(lock, deltas)?;
+        let catalog = state.catalog.as_mut().map_err(|error| error.clone())?;
+        let prior_revision = catalog.snapshot.revision;
         let mut original = BTreeMap::<Field, Option<Value>>::new();
         for request in batch.by_ref() {
-            let result =
-                apply_metadata(&mut catalog, &mut original, request.expected, request.patch);
+            let result = apply_metadata(catalog, &mut original, request.patch);
             replies.push((request.reply, result));
         }
-        let rows = catalog.rows()?;
-        let changed = original
-            .into_iter()
-            .filter_map(|((row, tab, key), before)| {
-                (rows[row]["tabs"][tab].get(key) != before.as_ref()).then_some(row)
-            })
-            .collect();
-        let delta = catalog.delta(changed)?;
-        if delta.is_some() {
-            disk::save(lock, &catalog)?;
+        let changed = {
+            let rows = catalog.rows()?;
+            original
+                .iter()
+                .filter_map(|(&(row, tab, key), before)| {
+                    (rows[row]["tabs"][tab].get(key) != before.as_ref()).then_some(row)
+                })
+                .collect()
+        };
+        let delta = catalog.delta(changed, None, None, None);
+        let saved = delta.and_then(|delta| {
+            let saved = if delta.is_some() {
+                disk::save(lock, catalog)
+            } else {
+                Ok(())
+            };
+            match saved {
+                Ok(()) => Ok(delta),
+                Err(error @ CatalogError::Uncertain(_)) => {
+                    state.pending_publication = Some(delta);
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
+        });
+        match saved {
+            Ok(delta) => {
+                let receipt = catalog.receipt();
+                if delta.is_some() {
+                    state.publish_snapshot();
+                    publish(deltas, delta);
+                }
+                Ok(receipt)
+            }
+            Err(error) => {
+                if !matches!(error, CatalogError::Uncertain(_)) {
+                    catalog.snapshot.revision = prior_revision;
+                    let rows = catalog.rows()?;
+                    for ((row, tab, key), old) in original {
+                        let fields = rows[row]["tabs"][tab].as_object_mut().expect("patched tab");
+                        if let Some(old) = old {
+                            fields.insert(key.into(), old);
+                        } else {
+                            fields.remove(key);
+                        }
+                    }
+                }
+                Err(error)
+            }
         }
-        publish(deltas, delta);
-        Ok(catalog.receipt())
     });
     for (reply, validated) in replies {
         let _ = reply.send(validated.and(result.clone()));
@@ -533,10 +1001,8 @@ fn write_metadata(
 fn apply_metadata(
     catalog: &mut Catalog,
     original: &mut BTreeMap<Field, Option<Value>>,
-    expected: u64,
     patch: TabMetadata,
 ) -> Result<()> {
-    catalog.check_revision(expected)?;
     let rows = catalog.rows()?;
     let row = unique_index(rows, "workspace_uid", &patch.workspace_uid)?;
     let tabs = rows[row]

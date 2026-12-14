@@ -8,6 +8,8 @@ pub(super) fn activation(root: &Path) -> Activation {
         source: root.join("historical-source"),
         source_identity: Some((41, 42)),
         backup: Some(root.join("fixture-backup")),
+        source_file: None,
+        replaces: None,
     }
 }
 
@@ -76,7 +78,7 @@ async fn publishes_only_committed_rows_and_replays_same_intent() {
     assert_eq!((event.from_revision, event.revision), (1, 2));
     assert_eq!(receipt.revision, 2);
     assert_eq!(event.rows.len(), 1);
-    assert_eq!(event.rows[0].index, 0);
+    assert_eq!(event.rows[0].workspace_uid, "row-0");
     assert_eq!(event.rows[0].row["active"], false);
     assert_eq!(
         event.rows[0].row["tabs"][0]["opaque_tab"]["history"],
@@ -100,13 +102,13 @@ async fn publishes_only_committed_rows_and_replays_same_intent() {
                 "another-owner".into(),
                 "close".into(),
                 1,
-                open("row-15", false)
+                open("row-0", true)
             )
             .await,
         Err(CatalogError::Conflict { revision: 2 })
     );
     assert!(events.try_recv().is_err());
-    let last = writer.snapshot().await.unwrap();
+    let last = writer.snapshot().unwrap();
     assert_eq!(last.catalog_id, first.catalog_id);
     for index in 1..43 {
         assert_eq!(
@@ -139,7 +141,7 @@ async fn single_writer_and_exact_identity() {
         .await
         .is_ok());
     assert_eq!(
-        writer.snapshot().await.unwrap().document["workspaces"][1]["workspace_uid"],
+        writer.snapshot().unwrap().document["workspaces"][1]["workspace_uid"],
         "row-0"
     );
 }
@@ -153,35 +155,37 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
     let lock = StateLock::acquire_named_in_existing_root(root.path(), WRITER_LOCK).unwrap();
     let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
     let (deltas, mut events) = broadcast::channel(QUEUE_CAPACITY);
-    let enqueue = |expected, patch| {
+    let enqueue = |patch| {
         let (reply, receipt) = oneshot::channel();
         assert!(queue
-            .try_send(Command::TabMetadata(MetadataRequest {
-                expected,
-                patch,
-                reply
-            }))
+            .try_send(Command::TabMetadata(MetadataRequest { patch, reply }))
             .is_ok());
         receipt
     };
-    let first = enqueue(1, patch("0", "first"));
-    let second = enqueue(1, patch("0", "second"));
+    let first = enqueue(patch("0", "first"));
+    let second = enqueue(patch("0", "second"));
     let (reply, closed) = oneshot::channel();
     assert!(queue
         .try_send(Command::Mutate {
-            catalog_id: None,
-            principal: "owner".into(),
-            intent: "close".into(),
-            expected: 2,
-            operation: Mutation::SetOpen(open("row-0", false)),
+            request: MutationRequest {
+                catalog_id: None,
+                principal: "owner".into(),
+                intent: "close".into(),
+                expected: 2,
+                operation: Mutation::SetOpen(open("row-0", false)),
+            },
             reply,
         })
         .is_ok());
-    let last = enqueue(3, patch("0", "second"));
+    let last = enqueue(patch("0", "second"));
     drop(queue);
-    thread::spawn(move || run(&lock, receiver, deltas))
-        .join()
-        .unwrap();
+    thread::spawn(move || {
+        let (publish, _) = watch::channel(Err(CatalogError::Inactive));
+        let state = WriterState::load(&lock, publish);
+        run(&lock, receiver, deltas, state)
+    })
+    .join()
+    .unwrap();
 
     assert_eq!(first.blocking_recv().unwrap().unwrap().revision, 2);
     assert_eq!(second.blocking_recv().unwrap().unwrap().revision, 2);
@@ -205,6 +209,7 @@ async fn busy_document_lock_rejects_edit_without_publication_and_allows_retry() 
     let lock =
         StateLock::acquire_named(root.path(), gitterm_core::workspace_document::LOCK_FILE).unwrap();
     let mut events = writer.subscribe();
+    assert_eq!(writer.snapshot().unwrap().revision, 1);
     let operation = Mutation::SetOpen(open("row-0", false));
     let result = writer
         .mutate(
@@ -273,4 +278,132 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
     assert_eq!(row["tabs"][0]["startup_command"], "claude");
     assert!(notices.try_recv().is_err());
     assert_eq!(std::fs::read_dir(work).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn durable_intents_check_the_row_and_reorder_sends_its_own_delta() {
+    let root = tempfile::tempdir().unwrap();
+    initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let mut deltas = writer.subscribe();
+    writer
+        .set_open("owner".into(), "close-0".into(), 1, open("row-0", false))
+        .await
+        .unwrap();
+    writer
+        .set_open("owner".into(), "open-1".into(), 1, open("row-1", true))
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer
+            .set_open("owner".into(), "stale-0".into(), 1, open("row-0", true))
+            .await,
+        Err(CatalogError::Conflict { revision: 3 })
+    ));
+    let snapshot = writer.snapshot().unwrap();
+    let mut order = workspace_order(snapshot.document["workspaces"].as_array().unwrap()).unwrap();
+    order.swap(2, 3);
+    writer
+        .mutate(
+            None,
+            "owner".into(),
+            "reorder".into(),
+            3,
+            Mutation::Reorder {
+                workspace_uids: order.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(deltas.try_recv().unwrap().rows[0].workspace_uid, "row-0");
+    assert_eq!(deltas.try_recv().unwrap().rows[0].workspace_uid, "row-1");
+    let delta = deltas.try_recv().unwrap();
+    assert!(delta.rows.is_empty());
+    assert_eq!(delta.order, Some(order));
+    assert_eq!(delta.active_workspace, Some(2));
+}
+
+#[test]
+fn mirror_rows_become_open_view_descriptors_and_plain_tabs_get_only_catalog_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    let rows = document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    rows[1]["location"] =
+        json!({"kind":"remote_agent","remote_id":"mini","workspace_id":"name","root":"/fixture"});
+    rows[0]["bottom_terminals"] = json!([{"dir":"/fixture"}]);
+    rows[0]["tabs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("session_uid");
+    let imported = initialize(root.path(), activation(root.path()), document).unwrap();
+    assert_eq!(
+        imported.document["workspaces"].as_array().unwrap().len(),
+        42
+    );
+    assert_eq!(
+        imported.document["legacy_host_views"][0]["remote_id"],
+        "mini"
+    );
+    assert_eq!(
+        imported.document["legacy_host_views"][0]["workspace_id"],
+        "name"
+    );
+    let saved = &imported.document["workspaces"][0];
+    for tab in [&saved["tabs"][0], &saved["bottom_terminals"][0]] {
+        assert!(tab.get("session_uid").is_none());
+        assert!(uuid::Uuid::parse_str(tab["catalog_tab_id"].as_str().unwrap()).is_ok());
+    }
+    assert_ne!(
+        saved["tabs"][0]["catalog_tab_id"],
+        saved["bottom_terminals"][0]["catalog_tab_id"]
+    );
+}
+
+#[test]
+fn coalesces_owner_selection_without_discarding_per_workspace_fields() {
+    use gitterm_core::issues::IssueGroup;
+
+    let root = tempfile::tempdir().unwrap();
+    let first = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let lock = StateLock::acquire_named_in_existing_root(root.path(), WRITER_LOCK).unwrap();
+    let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
+    let (deltas, mut events) = broadcast::channel(QUEUE_CAPACITY);
+    let enqueue = |uid: &str, groups| {
+        let (reply, receipt) = oneshot::channel();
+        assert!(queue
+            .try_send(Command::Selection(selection::Request {
+                catalog_id: Some(first.catalog_id.clone()),
+                workspace_uid: uid.into(),
+                active_tab: Some(0),
+                collapsed_issue_groups: groups,
+                reply,
+            }))
+            .is_ok());
+        receipt
+    };
+    let first = enqueue("row-0", Some(IssueGroup::default_collapsed()));
+    let second = enqueue("row-6", Some(vec![]));
+    drop(queue);
+    std::thread::spawn(move || {
+        let (publication, _) = watch::channel(Err(CatalogError::Inactive));
+        let state = WriterState::load(&lock, publication);
+        run(&lock, receiver, deltas, state);
+    })
+    .join()
+    .unwrap();
+    let first = first.blocking_recv().unwrap().unwrap();
+    let second = second.blocking_recv().unwrap().unwrap();
+    assert_eq!((first.revision, second.revision), (2, 2));
+    assert_eq!(first.workspace_uid.as_deref(), Some("row-0"));
+    assert_eq!(second.workspace_uid.as_deref(), Some("row-6"));
+    let delta = events.try_recv().unwrap();
+    assert_eq!(delta.active_workspace, Some(6));
+    assert_eq!(delta.rows.len(), 2);
+    assert_eq!(delta.rows[0].workspace_uid, "row-0");
+    assert_eq!(delta.rows[1].workspace_uid, "row-6");
+    assert!(events.try_recv().is_err());
 }

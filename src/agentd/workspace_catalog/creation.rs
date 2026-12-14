@@ -23,6 +23,7 @@ pub(super) struct Created {
 pub(super) fn apply(
     lock: &StateLock,
     rows: &mut Vec<Value>,
+    principal: &str,
     intent: &str,
     operation: &Mutation,
 ) -> Result<Created> {
@@ -83,7 +84,7 @@ pub(super) fn apply(
                     }
                 }
             }
-            let folder = managed(lock, intent, operation, parent, name)?;
+            let folder = managed(lock, principal, intent, operation, parent, name)?;
             (
                 new_work_config(name, &folder, *color, start),
                 initial_tab.as_ref(),
@@ -102,18 +103,16 @@ pub(super) fn apply(
         let tab = decode_tab(initial)?;
         let root = workspace.dir.clone();
         workspace.tabs = vec![prepare_tab(tab, &workspace, Path::new(&root))?];
-    } else if let Some(tab) = workspace.tabs.first_mut() {
-        tab.session_uid = Some(uuid::Uuid::new_v4().to_string());
     }
     let initial_session_uid = workspace
         .tabs
         .first()
         .and_then(|tab| tab.session_uid.clone());
     let row_index = rows.len();
-    rows.push(
-        serde_json::to_value(workspace)
-            .map_err(|e| CatalogError::Invalid(format!("encode new workspace: {e}")))?,
-    );
+    let mut row = serde_json::to_value(workspace)
+        .map_err(|e| CatalogError::Invalid(format!("encode new workspace: {e}")))?;
+    super::tabs::assign_ids(row.as_object_mut().expect("serialized workspace"));
+    rows.push(row);
     Ok(Created {
         row_index,
         changed: true,
@@ -125,6 +124,7 @@ pub(super) fn apply(
 #[cfg(target_os = "macos")]
 fn managed(
     lock: &StateLock,
+    principal: &str,
     intent: &str,
     operation: &Mutation,
     parent: &str,
@@ -135,11 +135,18 @@ fn managed(
         .map_err(|e| CatalogError::Invalid(format!("encode workspace creation: {e}")))?;
     let fingerprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(ring::digest::digest(&ring::digest::SHA256, &serialized).as_ref());
-    super::managed_folder::prepare(lock, intent, fingerprint, Path::new(parent), name)
+    super::managed_folder::prepare(
+        lock,
+        principal,
+        intent,
+        fingerprint,
+        Path::new(parent),
+        name,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
-fn managed(_: &StateLock, _: &str, _: &Mutation, _: &str, _: &str) -> Result<PathBuf> {
+fn managed(_: &StateLock, _: &str, _: &str, _: &Mutation, _: &str, _: &str) -> Result<PathBuf> {
     Err(CatalogError::Invalid(
         "managed workspace folders require the macOS catalog service".into(),
     ))
@@ -223,6 +230,7 @@ fn reopen(
                 CatalogError::Invalid(format!("encode initial workspace tab: {e}"))
             })?);
     }
+    super::tabs::assign_ids(object);
     Ok(Created {
         row_index,
         changed: *row != before,
@@ -267,6 +275,8 @@ fn prepare_tab<C>(
         return Err(CatalogError::Target);
     }
     tab.dir = cwd.to_str().ok_or(CatalogError::Target)?.to_owned();
-    tab.session_uid = Some(uuid::Uuid::new_v4().to_string());
+    if tab.session_uid.is_none() && (tab.agent_config.is_some() || tab.startup_command.is_some()) {
+        tab.session_uid = Some(uuid::Uuid::new_v4().to_string());
+    }
     Ok(tab)
 }

@@ -521,6 +521,7 @@ message TaskHostReject { string session_uid = 1; string reason = 2; }
 message ListWorkspacesRequest {}
 message AgentWorkspace {
   bool agent_enabled = 5;
+  string workspace_uid = 6;
   string name = 1;
   string dir = 2;
   repeated string repos = 3;
@@ -669,6 +670,11 @@ message CatalogActivateRequest {
   // A local operator may explicitly accept the last saved Iced state after
   // a failed flush. Process, lock, worker and backup checks still apply.
   bool accept_unflushed_iced = 1;
+  string source_root = 2;
+  bool accept_unflushed_gpui = 3;
+  // Replace this active catalog only after the source has passed the full
+  // import gate again. The previous catalog is retained for recovery.
+  optional string replace_catalog_id = 4;
 }
 
 message CatalogSnapshotRequest {}
@@ -729,4 +735,5 @@ message CatalogHostWorkspace {
   string root = 3;
   repeated string repos = 4;
   string color = 5;
+  string state = 6;
 }

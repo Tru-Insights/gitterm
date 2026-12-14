@@ -150,6 +150,8 @@ pub struct LocalHost {
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     browser_generation: std::sync::atomic::AtomicU64,
     task_host_error: Mutex<String>,
+    #[cfg(target_os = "macos")]
+    workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -289,6 +291,8 @@ impl LocalHost {
             task_events: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
+            #[cfg(target_os = "macos")]
+            workspace_catalog: std::sync::OnceLock::new(),
         });
         for record in records {
             super::server::validate_claude_session_id(&record.chat_id)
@@ -689,6 +693,34 @@ impl LocalHost {
         self.start_recorded(start, after, true, false)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_workspace_catalog(
+        &self,
+        writer: super::workspace_catalog::CatalogWriter,
+    ) {
+        assert!(
+            self.workspace_catalog.set(writer).is_ok(),
+            "catalog already installed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn workspace_catalog(&self) -> Option<&super::workspace_catalog::CatalogWriter> {
+        self.workspace_catalog.get()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn phone_workspace_uid(&self, chat_id: &str) -> Option<String> {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .get(chat_id)?
+            .phone_start
+            .as_ref()?
+            .workspace_uid
+            .clone()
+    }
+
     #[allow(clippy::result_large_err)]
     pub(super) fn start_phone(&self, request: PhoneStart<'_>) -> Result<StartReceipt, Status> {
         let chats = self
@@ -722,11 +754,10 @@ impl LocalHost {
                         .as_ref()
                         .filter(|start| {
                             start.pairing == request.pairing
-                                && record.start.workspace == request.workspace
-                                && start
-                                    .workspace_uid
-                                    .as_ref()
-                                    .is_none_or(|id| workspace.workspace_uid.as_ref() == Some(id))
+                                && start.workspace_uid.as_ref().map_or_else(
+                                    || record.start.workspace == workspace.name,
+                                    |id| workspace.workspace_uid.as_ref() == Some(id),
+                                )
                                 && start.selection == request.selection
                         })
                         .ok_or_else(|| {
@@ -1628,9 +1659,13 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn own_token(root: &Path) -> Result<String, String> {
+    host_token(root, "token")
+}
+
+pub(super) fn host_token(root: &Path, file_name: &str) -> Result<String, String> {
     std::fs::create_dir_all(root)
         .map_err(|e| format!("create agent root {}: {e}", root.display()))?;
-    let path = root.join("token");
+    let path = root.join(file_name);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if !meta.is_file() {

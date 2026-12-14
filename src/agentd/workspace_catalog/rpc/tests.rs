@@ -1,0 +1,326 @@
+use super::*;
+use crate::agentd::workspace_catalog::{
+    initialize,
+    tests::{activation, fixture},
+};
+use gitterm_core::remote::{
+    catalog::SetOpen,
+    protocol::v6::{
+        workspace_catalog_client::WorkspaceCatalogClient,
+        workspace_catalog_server::WorkspaceCatalogServer,
+    },
+};
+use tonic::transport::{Channel, Server};
+
+fn authenticated<T>(token: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn connect(address: std::net::SocketAddr) -> WorkspaceCatalogClient<Channel> {
+    WorkspaceCatalogClient::connect(format!("http://{address}"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rejects_using_the_shared_token_as_the_installation_credential() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let shared = Arc::new(String::from("fixture-shared"));
+    let result = CatalogService::start(
+        ImportPaths {
+            source: root.join("source"),
+            agent: root.clone(),
+            legacy_live_record: root.join("record"),
+            backups: root.join("backups"),
+        },
+        shared.clone(),
+        shared,
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(CatalogError::Invalid(message)) if message.contains("distinct")));
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    serve: tokio::task::JoinHandle<()>,
+    client: WorkspaceCatalogClient<Channel>,
+    catalog: Snapshot,
+    phone: String,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut document = fixture();
+        let row = &mut document.get_mut("workspaces").unwrap()[0];
+        row["env"] = serde_json::json!({"GH_TOKEN": "workspace-secret"});
+        row["opaque"] = serde_json::json!({"PRIVATE_ENV_KEY": "opaque-secret"});
+        document.insert(
+            "opaque_document".into(),
+            serde_json::json!({"remote_agents": [{"token_ref": "remote-agent-token"}]}),
+        );
+        let catalog = initialize(&root, activation(&root), document).unwrap();
+        let phones = PhoneRegistry::load(&root).unwrap();
+        let pairing = phones
+            .create_pairing("fixture", crate::agentd::phones::PhoneScope::Full)
+            .unwrap();
+        let phone = phones.redeem(&pairing.code).unwrap().token;
+        let service = CatalogService::start(
+            ImportPaths {
+                source: catalog.activation.source.clone(),
+                agent: root.clone(),
+                legacy_live_record: root.join("unused-record"),
+                backups: root.join("unused-backups"),
+            },
+            Arc::new("fixture-owner".into()),
+            Arc::new("fixture-shared".into()),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_phones(phones);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            Server::builder()
+                .add_service(WorkspaceCatalogServer::new(service))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        Self {
+            _temp: temp,
+            serve,
+            client: connect(address).await,
+            catalog,
+            phone,
+        }
+    }
+
+    fn activation(&self, token: &str) -> Request<CatalogActivateRequest> {
+        authenticated(
+            token,
+            CatalogActivateRequest {
+                source_root: self.catalog.activation.source.display().to_string(),
+                accept_unflushed_iced: true,
+                accept_unflushed_gpui: true,
+                replace_catalog_id: None,
+            },
+        )
+    }
+
+    fn mutation(&self, operation: Mutation) -> CatalogMutationRequest {
+        CatalogMutationRequest {
+            catalog_id: self.catalog.catalog_id.clone(),
+            revision: 1,
+            intent_id: uuid::Uuid::new_v4().to_string(),
+            operation_json: serde_json::to_vec(&operation).unwrap(),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.serve.abort();
+    }
+}
+
+fn patch(fields: serde_json::Value) -> Mutation {
+    Mutation::PatchWorkspace {
+        workspace_uid: "row-0".into(),
+        fields: fields.as_object().unwrap().clone(),
+    }
+}
+
+#[tokio::test]
+async fn loopback_owner_can_activate_read_and_write_private_metadata() {
+    let mut fixture = Fixture::start().await;
+    let mut wrong = fixture.activation("fixture-owner");
+    wrong.get_mut().source_root.push_str("-different");
+    assert_eq!(
+        fixture.client.activate(wrong).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition,
+    );
+    let activation = fixture.activation("fixture-owner");
+    let full = fixture
+        .client
+        .activate(activation)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(String::from_utf8(full.document_json)
+        .unwrap()
+        .contains("GH_TOKEN"));
+    let mut request = fixture.mutation(patch(serde_json::json!({"env": {"GH_TOKEN": "updated"}})));
+    let wrong_catalog = uuid::Uuid::new_v4().to_string();
+    let right_catalog = std::mem::replace(&mut request.catalog_id, wrong_catalog);
+    assert_eq!(
+        fixture
+            .client
+            .mutate(authenticated("fixture-owner", request.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    request.catalog_id = right_catalog;
+    let receipt = fixture
+        .client
+        .mutate(authenticated("fixture-owner", request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.revision, 2);
+    assert_eq!(
+        receipt,
+        fixture
+            .client
+            .mutate(authenticated("fixture-owner", request))
+            .await
+            .unwrap()
+            .into_inner()
+    );
+}
+
+#[tokio::test]
+async fn shared_desktop_can_rename_but_cannot_override_activation_or_write_private_metadata() {
+    let mut fixture = Fixture::start().await;
+    let activation = fixture.activation("fixture-shared");
+    assert_eq!(
+        fixture
+            .client
+            .activate(activation)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let forbidden = fixture.mutation(patch(
+        serde_json::json!({"name":"Allowed", "env":{"GH_TOKEN":"bad"}}),
+    ));
+    assert_eq!(
+        fixture
+            .client
+            .mutate(authenticated("fixture-shared", forbidden))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let policy = fixture.mutation(Mutation::SetPhoneAutoMode { enabled: true });
+    assert_eq!(
+        fixture
+            .client
+            .mutate(authenticated("fixture-shared", policy))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    let rename = fixture.mutation(patch(serde_json::json!({"name":"Remote rename"})));
+    let receipt = fixture
+        .client
+        .mutate(authenticated("fixture-shared", rename))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.workspace_uid, "row-0");
+    assert_eq!(receipt.revision, 2);
+}
+
+#[tokio::test]
+async fn paired_phone_can_read_even_if_closed_but_cannot_mutate_the_catalog() {
+    let mut fixture = Fixture::start().await;
+    let listed = fixture
+        .client
+        .list_host_rows(authenticated(&fixture.phone, CatalogHostRowsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.rows.len(), 43);
+    assert_eq!(listed.rows[2].state, "closed");
+    let close = fixture.mutation(Mutation::SetOpen(SetOpen {
+        workspace_uid: "row-0".into(),
+        active: false,
+    }));
+    assert_eq!(
+        fixture
+            .client
+            .mutate(authenticated(&fixture.phone, close))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let activate = fixture.activation(&fixture.phone);
+    assert_eq!(
+        fixture.client.activate(activate).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn denied_credentials_get_no_catalog_and_read_projections_never_include_private_fields() {
+    let mut fixture = Fixture::start().await;
+    let request = || authenticated("unknown", CatalogSnapshotRequest {});
+    assert_eq!(
+        fixture.client.snapshot(request()).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        fixture.client.watch(request()).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let clean = |bytes: &[u8]| {
+        let json = std::str::from_utf8(bytes).unwrap();
+        for forbidden in [
+            "GH_TOKEN",
+            "workspace-secret",
+            "PRIVATE_ENV_KEY",
+            "opaque-secret",
+            "remote_agents",
+            "remote-agent-token",
+        ] {
+            assert!(!json.contains(forbidden), "projection included {forbidden}");
+        }
+    };
+    let mut watches = Vec::new();
+    for token in ["fixture-shared", &fixture.phone] {
+        let mut watch = fixture
+            .client
+            .watch(authenticated(token, CatalogSnapshotRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let Event::Snapshot(snapshot) = watch.message().await.unwrap().unwrap().event.unwrap()
+        else {
+            panic!("expected a snapshot")
+        };
+        assert!(snapshot.activation_json.is_empty());
+        clean(&snapshot.document_json);
+        watches.push(watch);
+    }
+    let change = fixture.mutation(patch(serde_json::json!({"name": "Changed"})));
+    fixture
+        .client
+        .mutate(authenticated("fixture-owner", change))
+        .await
+        .unwrap();
+    for mut watch in watches {
+        let Event::DeltaJson(json) = watch.message().await.unwrap().unwrap().event.unwrap() else {
+            panic!("expected a delta")
+        };
+        clean(&json);
+        let delta: Delta = serde_json::from_slice(&json).unwrap();
+        assert_eq!(delta.rows[0].workspace_uid, "row-0");
+        assert_eq!(delta.rows[0].row["name"], "Changed");
+        assert_eq!(delta.rows[0].row.as_object().unwrap().len(), 6);
+    }
+}

@@ -4725,6 +4725,7 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
                 return Err("offline".into());
             }
             Ok(vec![AgentWorkspace {
+                workspace_uid: None,
                 name: "Orchard".into(),
                 dir: "/host/orchard".into(),
                 repos: vec![],

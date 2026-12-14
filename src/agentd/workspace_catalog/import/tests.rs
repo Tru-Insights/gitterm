@@ -36,22 +36,52 @@ fn verified_activation_preserves_legacy_rows_and_reimport_is_a_disk_noop() {
     fs::write(&source, &historical).unwrap();
     let imported = import(&paths).unwrap();
     assert_eq!(imported.revision, 1);
-    assert_eq!(
-        imported.document["active_workspace"],
-        document["active_workspace"]
-    );
+    if !imported.document.contains_key("legacy_host_views") {
+        assert_eq!(
+            imported.document["active_workspace"],
+            document["active_workspace"]
+        );
+    }
     let rows = imported.document["workspaces"].as_array().unwrap();
-    assert_eq!(rows.len(), 43);
-    for (actual, original) in rows.iter().zip(document["workspaces"].as_array().unwrap()) {
+    let original_rows = document["workspaces"].as_array().unwrap();
+    assert_eq!(original_rows.len(), 43);
+    let local = original_rows
+        .iter()
+        .filter(|row| row["location"]["kind"] != "remote_agent");
+    assert_eq!(rows.len(), local.clone().count());
+    for (actual, original) in rows.iter().zip(local) {
         let mut expected = original.clone();
         if original.get("workspace_uid").is_none_or(Value::is_null) {
             let uid = actual["workspace_uid"].as_str().unwrap();
             assert!(uuid::Uuid::parse_str(uid).is_ok());
             expected["workspace_uid"] = json!(uid);
         }
+        for field in ["tabs", "bottom_terminals"] {
+            if let Some(tabs) = expected.get_mut(field).and_then(Value::as_array_mut) {
+                for (index, tab) in tabs.iter_mut().enumerate() {
+                    let uid = actual[field][index]["catalog_tab_id"].as_str().unwrap();
+                    assert!(uuid::Uuid::parse_str(uid).is_ok());
+                    tab["catalog_tab_id"] = json!(uid);
+                }
+            }
+        }
         assert_eq!(actual, &expected);
     }
     assert_eq!(fs::read(&source).unwrap(), historical);
+    let fingerprint = imported.activation.source_file.as_ref().unwrap();
+    let exact_copy = source_copy(&paths.agent, fingerprint);
+    assert_eq!(fs::read(&exact_copy).unwrap(), historical);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(exact_copy).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fingerprint.size, historical.len() as u64);
+    assert_eq!(
+        fingerprint.modified,
+        fs::metadata(&source).unwrap().modified().unwrap()
+    );
+    assert_eq!(fingerprint.sha256.len(), 64);
     let backup = imported.activation.backup.as_ref().unwrap();
     assert!(backup::verify(backup, &paths.source).is_ok());
 
@@ -70,6 +100,37 @@ fn verified_activation_preserves_legacy_rows_and_reimport_is_a_disk_noop() {
     assert_eq!(reimport.revision, 1);
     assert_eq!(file_before.ino(), file_after.ino());
     assert_eq!(fs::read(&catalog_path).unwrap(), bytes_before);
+}
+
+#[test]
+fn missing_workspace_document_requires_an_empty_source() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = paths(sandbox.path());
+    for name in ["tasks.json", "chat-meta", "workspaces.json.before-upgrade"] {
+        let leftover = paths.source.join(name);
+        fs::write(&leftover, b"legacy data").unwrap();
+        assert!(
+            matches!(import(&paths), Err(CatalogError::Invalid(message)) if message.contains(name))
+        );
+        assert!(!paths.agent.join("workspace-catalog.json").exists());
+        fs::remove_file(leftover).unwrap();
+    }
+    let imported = import(&paths).unwrap();
+    assert_eq!(imported.document["workspaces"], json!([]));
+    assert!(imported.activation.source_file.is_none());
+}
+
+#[test]
+fn active_catalog_receipt_survives_replacement_of_the_historical_root() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = paths(sandbox.path());
+    let activation = import(&paths).unwrap();
+    let restored = sandbox.path().join("restored");
+    fs::rename(&paths.source, restored).unwrap();
+    std::os::unix::fs::symlink(&paths.agent, &paths.source).unwrap();
+    let snapshot = import(&paths).unwrap();
+    assert_eq!(snapshot.catalog_id, activation.catalog_id);
+    assert_eq!(snapshot.activation, activation.activation);
 }
 
 #[test]
@@ -122,6 +183,8 @@ fn retries_at_the_verified_backup_receipt_after_interruption() {
         source: paths.source.clone(),
         source_identity: source.source_identity(),
         backup: None,
+        source_file: None,
+        replaces: None,
     };
     let saved = verified_backup(&paths, &owner, &pending, |_, _, _, _| {
         ControlFlow::Continue(())
@@ -164,4 +227,80 @@ fn rejects_aliases_before_copying_or_activating() {
     );
     assert_eq!(fs::metadata(original).unwrap().nlink(), 2);
     assert!(!paths.agent.join("workspace-catalog.json").exists());
+}
+
+#[test]
+fn reset_and_reimport_retains_the_prior_catalog_and_is_safe_to_retry() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = paths(sandbox.path());
+    let source = paths.source.join(LEGACY_DOCUMENT);
+    let initial = import(&paths).unwrap();
+    let owner = StateLock::acquire_named_in_existing_root(&paths.agent, WRITER_LOCK).unwrap();
+    let reimport = || {
+        activate_on_writer_with(
+            &paths,
+            &owner,
+            Some(&initial.catalog_id),
+            acquire_catalog_fixture,
+            |_, _, _, _| ControlFlow::Continue(()),
+        )
+    };
+    fs::write(&source, b"corrupt historical restore").unwrap();
+    assert!(reimport().is_err());
+    assert_eq!(
+        disk::load(&owner).unwrap().snapshot.catalog_id,
+        initial.catalog_id
+    );
+    fs::write(&source, serde_json::to_vec(&fixture()).unwrap()).unwrap();
+    let next = reimport().unwrap().snapshot;
+    assert_ne!(next.catalog_id, initial.catalog_id);
+    assert_eq!(
+        next.activation.replaces.as_deref(),
+        Some(initial.catalog_id.as_str())
+    );
+    let archive = paths.agent.join(format!(
+        "workspace-catalog-before-{}.json",
+        initial.catalog_id
+    ));
+    let archived: Catalog = serde_json::from_slice(&fs::read(archive).unwrap()).unwrap();
+    assert_eq!(archived.snapshot.catalog_id, initial.catalog_id);
+    fs::remove_file(source).unwrap();
+    assert_eq!(reimport().unwrap().snapshot.catalog_id, next.catalog_id);
+}
+
+#[test]
+fn recover_an_interrupted_backup_reservation() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = paths(sandbox.path());
+    fs::write(
+        paths.source.join(LEGACY_DOCUMENT),
+        serde_json::to_vec(&fixture()).unwrap(),
+    )
+    .unwrap();
+    let owner = StateLock::acquire_named_in_existing_root(&paths.agent, WRITER_LOCK).unwrap();
+    let source = acquire_catalog_fixture(&paths.source).unwrap();
+    fs::create_dir_all(&paths.backups).unwrap();
+    let incomplete = paths.backups.join("reserved");
+    fs::create_dir(&incomplete).unwrap();
+    fs::write(incomplete.join("partial-state"), b"partial").unwrap();
+    disk::persist(
+        &owner,
+        &paths.agent.join(IMPORT_RECEIPT),
+        &BackupReceipt {
+            activation: Activation {
+                source: paths.source.clone(),
+                source_identity: source.source_identity(),
+                backup: Some(incomplete.clone()),
+                source_file: None,
+                replaces: None,
+            },
+            preparing: true,
+        },
+    )
+    .unwrap();
+    drop(source);
+    drop(owner);
+    let activated = import(&paths).unwrap();
+    assert!(!incomplete.exists());
+    assert!(backup::verify(activated.activation.backup.as_ref().unwrap(), &paths.source).is_ok());
 }

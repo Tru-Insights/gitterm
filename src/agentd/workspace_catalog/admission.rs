@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use gitterm_core::{
     remote::config::WorkspaceLocationConfig,
@@ -8,16 +8,26 @@ use serde_json::Value;
 
 use super::{CatalogError, Result, Snapshot};
 
-pub(super) fn owned_rows(snapshot: Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
+pub(super) fn owned_rows(snapshot: &Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
     Ok(rows(snapshot)?.into_iter().filter(is_local).collect())
 }
 
-fn rows(snapshot: Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
-    let document: WorkspacesFile<String> = serde_json::from_value(Value::Object(snapshot.document))
-        .map_err(|error| {
+fn rows(snapshot: &Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
+    let document: WorkspacesFile<String> =
+        serde_json::from_value(Value::Object(snapshot.document.clone())).map_err(|error| {
             CatalogError::Invalid(format!("decode workspace catalog rows: {error}"))
         })?;
     Ok(document.workspaces)
+}
+
+pub(super) fn task_workspaces(snapshot: &Snapshot) -> Result<WorkspacesFile> {
+    let mut file =
+        serde_json::from_value::<WorkspacesFile>(Value::Object(snapshot.document.clone()))
+            .map_err(|error| {
+                CatalogError::Invalid(format!("decode workspace settings: {error}"))
+            })?;
+    file.normalize_repos();
+    Ok(file)
 }
 
 fn is_local(row: &WorkspaceConfig<String>) -> bool {
@@ -29,7 +39,7 @@ fn is_local(row: &WorkspaceConfig<String>) -> bool {
 }
 
 pub(super) fn admit(
-    snapshot: Snapshot,
+    snapshot: &Snapshot,
     host_id: &str,
     workspace_uid: &str,
     cwd: &str,
@@ -37,11 +47,16 @@ pub(super) fn admit(
     if host_id != snapshot.catalog_id || workspace_uid.is_empty() {
         return Err(CatalogError::Target);
     }
-    let mut matches = rows(snapshot)?
-        .into_iter()
+    let workspaces = snapshot
+        .phone_rows
+        .as_ref()
+        .map(Arc::clone)
+        .or_else(|_| owned_rows(snapshot).map(Arc::from))?;
+    let mut matches = workspaces
+        .iter()
         .filter(|row| row.workspace_uid.as_deref() == Some(workspace_uid));
     let row = matches.next().ok_or(CatalogError::Target)?;
-    if matches.next().is_some() || !is_local(&row) {
+    if matches.next().is_some() {
         return Err(CatalogError::Target);
     }
     let cwd = canonical_checkout(cwd)?;
@@ -52,7 +67,7 @@ pub(super) fn admit(
     if !admitted {
         return Err(CatalogError::Target);
     }
-    Ok((row, cwd))
+    Ok((row.clone(), cwd))
 }
 
 fn canonical_checkout(path: &str) -> Result<String> {
@@ -103,9 +118,8 @@ mod tests {
         });
         let snapshot = initialize(root, activation(root), document).unwrap();
         let host = &snapshot.catalog_id;
-        let check = |host: &str, uid: &str, cwd: &Path| {
-            admit(snapshot.clone(), host, uid, cwd.to_str().unwrap())
-        };
+        let check =
+            |host: &str, uid: &str, cwd: &Path| admit(&snapshot, host, uid, cwd.to_str().unwrap());
         assert!(check(host, "row-0", &home).is_ok());
         assert!(check(host, "row-0", &repo).is_ok());
         assert!(matches!(
@@ -124,7 +138,7 @@ mod tests {
         ambiguous.document.get_mut("workspaces").unwrap()[2]["workspace_uid"] =
             serde_json::json!("row-0");
         assert!(matches!(
-            admit(ambiguous, host, "row-0", home.to_str().unwrap()),
+            admit(&ambiguous, host, "row-0", home.to_str().unwrap()),
             Err(CatalogError::Target)
         ));
 

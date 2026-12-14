@@ -538,7 +538,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .scoped(root)
                 .map_err(|error| error.to_string())?;
         }
-        let workspaces = self.saved_workspaces();
+        let workspaces = self.saved_workspaces()?;
         let saved = workspaces.iter().find(|ws| ws.name == workspace);
         let workspace_off = saved.is_some_and(|ws| ws.guidelines_off);
         let places = saved.and_then(crate::guidelines::config_document_places);

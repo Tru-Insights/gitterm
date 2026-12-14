@@ -26,6 +26,9 @@ use super::protocol::v6::{
     StartSessionRequest, StopSessionRequest, StopSessionResponse, TerminalInput, TerminalOutput,
 };
 use super::sessions::{SessionManager, SessionOutput};
+#[cfg(target_os = "macos")]
+use super::workspace_catalog::rpc::CatalogService;
+
 use crate::harness::claude::{ClaudeSessionConfig, RemoteClaudeChatStart};
 use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
@@ -88,6 +91,8 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     tasks: Option<Arc<super::task_host::AgentTaskHost>>,
     task_host_error: String,
+    #[cfg(target_os = "macos")]
+    catalog: Option<CatalogService>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
 }
@@ -108,6 +113,8 @@ impl GitTermAgentService {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            #[cfg(target_os = "macos")]
+            catalog: None,
             #[cfg(test)]
             summary_reads: Arc::default(),
         }
@@ -130,6 +137,21 @@ impl GitTermAgentService {
 
     #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            return Ok(catalog
+                .host_rows()?
+                .into_iter()
+                .map(|workspace| super::protocol::v6::AgentWorkspace {
+                    workspace_uid: workspace.workspace_uid,
+                    agent_enabled: true,
+                    name: workspace.name,
+                    dir: workspace.dir,
+                    repos: workspace.repos,
+                    color: workspace.color,
+                })
+                .collect());
+        }
         Ok(
             gitterm_core::remote::phone::agent_host::local_workspaces(
                 self.workspace_config_root()?,
@@ -142,6 +164,7 @@ impl GitTermAgentService {
                     .get("run_chats_in_agent")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true),
+                workspace_uid: workspace.workspace_uid.unwrap_or_default(),
                 name: workspace.name,
                 dir: workspace.dir,
                 repos: workspace.repos,
@@ -171,6 +194,19 @@ impl GitTermAgentService {
         // Discovery already advertises those workspace rows as resumable.
         let root = self.workspace_config_root()?.to_path_buf();
         let host = host.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            let rows = catalog.phone_rows()?;
+            return tokio::task::spawn_blocking(move || {
+                gitterm_core::remote::phone::agent_host::saved_catalog_claude_start(
+                    &root, &resume, &rows,
+                )?
+                .map(|start| host.start_saved(start, after))
+                .transpose()
+            })
+            .await
+            .map_err(|error| Status::internal(format!("resolve saved Claude chat: {error}")))?;
+        }
         tokio::task::spawn_blocking(move || {
             gitterm_core::remote::phone::agent_host::saved_claude_start(&root, &resume)?
                 .map(|start| host.start_saved(start, after))
@@ -489,6 +525,11 @@ impl GitTermAgent for GitTermAgentService {
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
             gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
         ];
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
+            capabilities.extend(catalog.source_notices().await);
+        }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
         }
@@ -520,8 +561,21 @@ impl GitTermAgent for GitTermAgentService {
 
     async fn list_workspaces(
         &self,
-        _request: Request<super::protocol::v6::ListWorkspacesRequest>,
+        request: Request<super::protocol::v6::ListWorkspacesRequest>,
     ) -> Result<Response<super::protocol::v6::ListWorkspacesResponse>, Status> {
+        #[cfg(target_os = "macos")]
+        if self.catalog.as_ref().is_some_and(CatalogService::is_active)
+            && request
+                .metadata()
+                .get(gitterm_core::remote::catalog::REQUEST_CAPABILITY)
+                .and_then(|entry| entry.to_str().ok())
+                != Some(gitterm_core::remote::catalog::CAPABILITY)
+        {
+            return Err(Status::failed_precondition(
+                "Update GitTerm to open workspaces from this host.",
+            ));
+        }
+        let _ = request;
         Ok(Response::new(super::protocol::v6::ListWorkspacesResponse {
             workspaces: self.host_workspaces()?,
         }))
@@ -1656,8 +1710,39 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
-    .with_local_host(&config.store_dir, own_token.clone())?
-    .with_task_host(&config.store_dir)?;
+    .with_local_host(&config.store_dir, own_token.clone())?;
+    #[cfg(target_os = "macos")]
+    {
+        service.catalog = Some(
+            CatalogService::for_agent(
+                &config.store_dir,
+                service.workspace_config_root()?,
+                expected_token.clone(),
+                service.tasks.clone(),
+                None,
+            )
+            .await
+            .map_err(|error| format!("start workspace catalog: {error:?}"))?,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
+        local.install_workspace_catalog(catalog.writer());
+    }
+    service = service.with_task_host(&config.store_dir)?;
+    #[cfg(target_os = "macos")]
+    {
+        service.catalog = service
+            .catalog
+            .take()
+            .map(|catalog| catalog.with_task_host(service.tasks.clone()));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(catalog) = &service.catalog {
+        for notice in catalog.source_notices().await {
+            eprintln!("[workspace catalog] {notice}");
+        }
+    }
     if let Some(phone_config) = &config.phone {
         let recordings = service
             .tasks
@@ -1675,24 +1760,46 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             .0
             .clone();
         let policy_path = config.store_dir.join("config.json");
-        let host = Arc::new(
-            super::phone_http::AgentPhoneHost::new(
-                (*service.claude_chats()).clone(),
-                recordings,
-                root.clone(),
-                dirs::home_dir().ok_or("resolve transcript home directory")?,
-            )
-            .with_phone_settings(
-                move |request| local.start_phone(request),
-                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
-            ),
+        let phone_local = local.clone();
+        #[cfg(target_os = "macos")]
+        let policy_catalog = service.catalog.clone().expect("catalog registered above");
+        let host = super::phone_http::AgentPhoneHost::new(
+            (*service.claude_chats()).clone(),
+            recordings,
+            root.clone(),
+            dirs::home_dir().ok_or("resolve transcript home directory")?,
+        )
+        .with_phone_settings(
+            move |request| phone_local.start_phone(request),
+            move || {
+                #[cfg(target_os = "macos")]
+                if let Some(enabled) = policy_catalog.phone_allows_auto() {
+                    return enabled;
+                }
+                super::config::AgentConfigFile::phone_allows_auto(&policy_path)
+            },
         );
+        #[cfg(target_os = "macos")]
+        let host = {
+            let catalog = service.catalog.clone().expect("catalog registered above");
+            host.with_catalog_workspaces(
+                move || catalog.phone_rows(),
+                move |chat| local.phone_workspace_uid(chat),
+            )
+        };
         let controller = super::phone_http::AgentPhoneController::new(
             phone_config,
             root.clone(),
             config.agent_name.clone(),
-            host,
+            Arc::new(host),
         )?;
+        #[cfg(target_os = "macos")]
+        {
+            service.catalog = service
+                .catalog
+                .take()
+                .map(|catalog| catalog.with_phones(controller.phones.clone()));
+        }
         if let Some(apns) = &phone_config.apns {
             let sender = super::phone_push::ApnsSender::new(apns.clone())?;
             service.claude_chats.add_watcher(super::phone_push::start(
@@ -1778,6 +1885,11 @@ async fn serve_address(
     own: Arc<String>,
     address: SocketAddr,
 ) -> Result<(), tonic::transport::Error> {
+    #[cfg(target_os = "macos")]
+    let catalog = service
+        .catalog
+        .clone()
+        .map(super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::new);
     let authenticated_service =
         GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
             if is_authorized_metadata(request.metadata(), &expected)
@@ -1791,12 +1903,13 @@ async fn serve_address(
                 Err(Status::unauthenticated("missing or invalid bearer token"))
             }
         });
-    Server::builder()
+    let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(authenticated_service)
-        .serve(address)
-        .await
+        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
+    let router = server.add_service(authenticated_service);
+    #[cfg(target_os = "macos")]
+    let router = router.add_optional_service(catalog);
+    router.serve(address).await
 }
 
 pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> bool {
@@ -2521,6 +2634,8 @@ mod tests {
             workspace_config_root: None,
             tasks: None,
             task_host_error: String::new(),
+            #[cfg(target_os = "macos")]
+            catalog: None,
             summary_reads: Arc::default(),
         };
         if let Some(root) = local_root {

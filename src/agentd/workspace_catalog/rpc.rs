@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use gitterm_core::remote::{
     catalog::Mutation,
@@ -11,14 +11,56 @@ use gitterm_core::remote::{
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    agentd::{server::is_authorized_metadata, task_host::AgentTaskHost},
+    agentd::{phones::PhoneRegistry, server::is_authorized_metadata, task_host::AgentTaskHost},
     iced_retirement::CatalogDrain,
 };
 
-use super::{admission, import::ImportPaths, CatalogError, CatalogWriter, Snapshot};
+use super::{
+    admission, import::ImportPaths, projection, CatalogError, CatalogWriter, Delta, Snapshot,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DesktopPrincipal {
+    LocalOwner,
+    Shared,
+}
+
+impl DesktopPrincipal {
+    fn receipt_namespace(self) -> &'static str {
+        match self {
+            Self::LocalOwner => "local-owner",
+            Self::Shared => "desktop-shared",
+        }
+    }
+
+    fn can_mutate(self, operation: &Mutation) -> bool {
+        self == Self::LocalOwner
+            || match operation {
+                Mutation::SetOpen(open) => !open.active,
+                Mutation::CreateWorkspace { initial_tab, .. } => initial_tab.is_none(),
+                Mutation::OpenFolder {
+                    name, initial_tab, ..
+                } => name.is_some() && initial_tab.is_none(),
+                Mutation::Reorder { .. } => true,
+                Mutation::PatchWorkspace { fields, .. } => {
+                    !fields.is_empty()
+                        && fields.keys().all(|key| {
+                            matches!(key.as_str(), "name" | "color" | "abbrev" | "run_command")
+                        })
+                }
+                _ => false,
+            }
+    }
+}
+
+struct ReadAccess {
+    full: bool,
+    revoked: CancellationToken,
+}
 
 #[derive(Clone)]
 pub struct CatalogService {
@@ -27,12 +69,12 @@ pub struct CatalogService {
     local_token: Arc<String>,
     remote_token: Arc<String>,
     task_host: Option<Arc<AgentTaskHost>>,
+    phones: Option<Arc<PhoneRegistry>>,
 }
 
 impl CatalogService {
-    /// Register this service only on a host whose runtime and file operations
-    /// enforce the same principal boundary. Its loopback owner credential
-    /// must be isolated from the remote shared bearer and its sessions.
+    /// A dedicated loopback credential gates owner catalog operations. The
+    /// shared bearer retains the existing agent runtime and file permissions.
     pub async fn start(
         paths: ImportPaths,
         local_token: Arc<String>,
@@ -52,25 +94,170 @@ impl CatalogService {
             local_token,
             remote_token,
             task_host,
+            phones: None,
         })
     }
 
+    pub(crate) async fn for_agent(
+        agent_root: &std::path::Path,
+        source_root: &std::path::Path,
+        expected: Arc<String>,
+        tasks: Option<Arc<AgentTaskHost>>,
+        phones: Option<Arc<PhoneRegistry>>,
+    ) -> super::Result<Self> {
+        use gitterm_core::remote::catalog::OWNER_TOKEN_FILE;
+
+        let root = agent_root.to_path_buf();
+        let local_token = tokio::task::spawn_blocking(move || {
+            crate::agentd::local_host::host_token(&root, OWNER_TOKEN_FILE)
+        })
+        .await
+        .map_err(|error| {
+            CatalogError::Io(format!("start workspace catalog authorization: {error}"))
+        })?
+        .map_err(CatalogError::Io)?;
+        let mut service = Self::start(
+            ImportPaths::for_agent(agent_root, source_root)?,
+            Arc::new(local_token),
+            expected,
+            tasks,
+        )
+        .await?;
+        if let Some(phones) = phones {
+            service = service.with_phones(phones);
+        }
+        Ok(service)
+    }
+
+    pub(crate) fn writer(&self) -> CatalogWriter {
+        self.writer.clone()
+    }
+
+    pub(crate) fn with_task_host(mut self, task_host: Option<Arc<AgentTaskHost>>) -> Self {
+        self.task_host = task_host;
+        self
+    }
+
+    pub fn with_phones(mut self, phones: Arc<PhoneRegistry>) -> Self {
+        self.phones = Some(phones);
+        self
+    }
+
     #[allow(clippy::result_large_err)]
-    fn check<T>(&self, request: &Request<T>, owner_only: bool) -> Result<(), Status> {
-        let local = request
+    pub(crate) fn phone_rows(
+        &self,
+    ) -> Result<Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>, Status> {
+        self.writer
+            .snapshot()
+            .map_err(status)?
+            .phone_rows
+            .clone()
+            .map_err(status)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn host_rows(
+        &self,
+    ) -> Result<Vec<gitterm_core::remote::catalog::HostWorkspace>, Status> {
+        let snapshot = self.writer.snapshot().map_err(status)?;
+        projection::rows(&snapshot).map_err(status)
+    }
+
+    pub(crate) fn phone_allows_auto(&self) -> Option<bool> {
+        self.writer
+            .snapshot()
+            .ok()?
+            .document
+            .get("phone_allow_auto_mode")?
+            .as_bool()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.writer.snapshot().is_ok()
+    }
+
+    pub async fn source_notices(&self) -> Vec<String> {
+        use gitterm_core::remote::catalog::{LEGACY_WRITER_PRESENT, SOURCE_CHANGED};
+        let Ok(snapshot) = self.writer.snapshot() else {
+            return vec![];
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut notices = Vec::new();
+            if super::import::source_changed(&snapshot.activation) {
+                notices.push(SOURCE_CHANGED.into());
+            }
+            match crate::iced_retirement::legacy_writer_present(&snapshot.activation.source) {
+                Ok(true) => notices.push(LEGACY_WRITER_PRESENT.into()),
+                Ok(false) => {}
+                Err(error) => eprintln!("[workspace catalog] {error}"),
+            }
+            notices
+        })
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("[workspace catalog] source notice check failed: {error}");
+            vec![]
+        })
+    }
+
+    fn desktop<T>(&self, request: &Request<T>) -> Option<DesktopPrincipal> {
+        if request
             .remote_addr()
             .is_some_and(|address| address.ip().is_loopback())
-            && is_authorized_metadata(request.metadata(), &self.local_token);
-        if local || (!owner_only && is_authorized_metadata(request.metadata(), &self.remote_token))
+            && is_authorized_metadata(request.metadata(), &self.local_token)
         {
+            Some(DesktopPrincipal::LocalOwner)
+        } else if is_authorized_metadata(request.metadata(), &self.remote_token) {
+            Some(DesktopPrincipal::Shared)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn require_owner<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self.desktop(request) == Some(DesktopPrincipal::LocalOwner) {
             Ok(())
         } else {
-            Err(Status::permission_denied(if owner_only {
-                "workspace catalog administration requires the owning host's local token"
-            } else {
-                "workspace catalog requires a valid owning host credential"
-            }))
+            Err(Status::permission_denied(
+                "workspace catalog administration requires the owning host's local token",
+            ))
         }
+    }
+
+    #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
+    async fn read_access<T: Sync>(&self, request: &Request<T>) -> Result<ReadAccess, Status> {
+        if let Some(principal) = self.desktop(request) {
+            return Ok(ReadAccess {
+                full: principal == DesktopPrincipal::LocalOwner,
+                revoked: CancellationToken::new(),
+            });
+        }
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        let denied = || {
+            Status::permission_denied(
+                "workspace catalog requires a valid owning host or phone credential",
+            )
+        };
+        let (phones, token) = self.phones.clone().zip(token).ok_or_else(denied)?;
+        let revoked = tokio::task::spawn_blocking(move || {
+            phones
+                .authenticate(&token)
+                .map(|phone| phones.revocation(&phone.id))
+        })
+        .await
+        .map_err(|_| Status::internal("workspace catalog phone authorization failed"))?
+        .filter(|revoked| !revoked.is_cancelled())
+        .ok_or_else(denied)?;
+        Ok(ReadAccess {
+            full: false,
+            revoked,
+        })
     }
 }
 
@@ -80,7 +267,13 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogActivateRequest>,
     ) -> Result<Response<CatalogDocument>, Status> {
-        self.check(&request, true)?;
+        self.require_owner(&request)?;
+        let request = request.into_inner();
+        if std::path::Path::new(&request.source_root) != self.paths.source {
+            return Err(Status::failed_precondition(
+                "workspace catalog source does not match the owning host's canonical root",
+            ));
+        }
         let agent_workers = match &self.task_host {
             Some(task_host) => task_host.catalog_worker_identities().await,
             None => Default::default(),
@@ -90,13 +283,15 @@ impl WorkspaceCatalog for CatalogService {
             .activate(
                 self.paths.clone(),
                 CatalogDrain {
-                    accept_unflushed_iced: request.into_inner().accept_unflushed_iced,
+                    accept_unflushed_iced: request.accept_unflushed_iced,
+                    accept_unflushed_gpui: request.accept_unflushed_gpui,
                     agent_workers,
                 },
+                request.replace_catalog_id,
             )
             .await
             .map_err(status)?;
-        encode_snapshot(snapshot)
+        encode_snapshot(Arc::new(snapshot), true)
             .await
             .map(Response::new)
             .map_err(status)
@@ -106,8 +301,8 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogSnapshotRequest>,
     ) -> Result<Response<CatalogDocument>, Status> {
-        self.check(&request, true)?;
-        encode_snapshot(self.writer.snapshot().await.map_err(status)?)
+        let access = self.read_access(&request).await?;
+        encode_snapshot(self.writer.snapshot().map_err(status)?, access.full)
             .await
             .map(Response::new)
             .map_err(status)
@@ -119,14 +314,30 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogSnapshotRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        self.check(&request, true)?;
+        let access = self.read_access(&request).await?;
         let mut changes = self.writer.subscribe();
-        let initial = encode_snapshot(self.writer.snapshot().await.map_err(status)?)
+        let initial = encode_snapshot(self.writer.snapshot().map_err(status)?, access.full)
             .await
             .map_err(status)?;
+        let mut visible = HashSet::new();
+        if !access.full {
+            #[derive(serde::Deserialize)]
+            struct Projection {
+                workspaces: Vec<gitterm_core::remote::catalog::HostWorkspace>,
+            }
+            let projection = serde_json::from_slice::<Projection>(&initial.document_json)
+                .map_err(|error| status(encoding_error(error)))?;
+            visible.extend(
+                projection
+                    .workspaces
+                    .into_iter()
+                    .map(|row| row.workspace_uid),
+            );
+        }
         let (send, stream) = mpsc::channel(4);
         tokio::spawn(async move {
             let mut revision = initial.revision;
+            let catalog_id = initial.catalog_id.clone();
             if send
                 .send(Ok(CatalogWatchEvent {
                     event: Some(Event::Snapshot(initial)),
@@ -140,18 +351,38 @@ impl WorkspaceCatalog for CatalogService {
                 let next = tokio::select! {
                     result = changes.recv() => result,
                     () = send.closed() => break,
+                    () = access.revoked.cancelled() => break,
                 };
                 let result = match next {
-                    Ok(delta) if delta.revision <= revision => continue,
-                    Ok(delta) if delta.from_revision == revision => {
+                    Ok(delta) if delta.catalog_id == catalog_id && delta.revision <= revision => {
+                        continue
+                    }
+                    Ok(mut delta)
+                        if delta.catalog_id == catalog_id && delta.from_revision == revision =>
+                    {
                         revision = delta.revision;
-                        match tokio::task::spawn_blocking(move || serde_json::to_vec(&delta)).await
+                        if !access.full {
+                            delta.rows.retain(|change| {
+                                if projection::visible(&change.row) {
+                                    visible.insert(change.workspace_uid.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            delta.removed.retain(|uid| visible.remove(uid));
+                            if let Some(order) = &mut delta.order {
+                                order.retain(|uid| visible.contains(uid));
+                            }
+                        }
+                        match tokio::task::spawn_blocking(move || encode_delta(delta, access.full))
+                            .await
                         {
                             Ok(encoded) => encoded
                                 .map(|delta| CatalogWatchEvent {
                                     event: Some(Event::DeltaJson(delta)),
                                 })
-                                .map_err(|error| status(encoding_error(error))),
+                                .map_err(status),
                             Err(error) => Err(Status::internal(error.to_string())),
                         }
                     }
@@ -165,8 +396,9 @@ impl WorkspaceCatalog for CatalogService {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                if send.send(result).await.is_err() {
-                    break;
+                tokio::select! {
+                    sent = send.send(result) => if sent.is_err() { break; },
+                    () = access.revoked.cancelled() => break,
                 }
             }
         });
@@ -177,7 +409,9 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogMutationRequest>,
     ) -> Result<Response<CatalogMutationReceipt>, Status> {
-        self.check(&request, true)?;
+        let principal = self.desktop(&request).ok_or_else(|| {
+            Status::permission_denied("workspace catalog mutations require a desktop credential")
+        })?;
         let CatalogMutationRequest {
             catalog_id,
             revision,
@@ -191,11 +425,16 @@ impl WorkspaceCatalog for CatalogService {
         }
         let operation = serde_json::from_slice::<Mutation>(&operation_json)
             .map_err(|_| Status::invalid_argument("invalid workspace catalog operation"))?;
+        if !principal.can_mutate(&operation) {
+            return Err(Status::permission_denied(
+                "this operation requires the owning host’s local credential",
+            ));
+        }
         let receipt = self
             .writer
             .mutate(
                 Some(catalog_id),
-                "local-owner".into(),
+                principal.receipt_namespace().into(),
                 intent_id,
                 revision,
                 operation,
@@ -205,9 +444,7 @@ impl WorkspaceCatalog for CatalogService {
         Ok(Response::new(CatalogMutationReceipt {
             catalog_id: receipt.catalog_id,
             revision: receipt.revision,
-            workspace_uid: receipt
-                .workspace_uid
-                .ok_or_else(|| Status::internal("mutated workspace receipt has no UID"))?,
+            workspace_uid: receipt.workspace_uid.unwrap_or_default(),
             initial_session_uid: receipt.initial_session_uid,
         }))
     }
@@ -216,24 +453,23 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogHostRowsRequest>,
     ) -> Result<Response<CatalogHostRows>, Status> {
-        self.check(&request, false)?;
-        let snapshot = self.writer.snapshot().await.map_err(status)?;
+        self.read_access(&request).await?;
+        let snapshot = self.writer.snapshot().map_err(status)?;
         let catalog_id = snapshot.catalog_id.clone();
         let revision = snapshot.revision;
-        let rows = tokio::task::spawn_blocking(move || admission::owned_rows(snapshot))
+        let rows = tokio::task::spawn_blocking(move || projection::rows(&snapshot))
             .await
             .map_err(|error| Status::internal(error.to_string()))?
             .map_err(status)?;
         let rows = rows
             .into_iter()
-            .filter_map(|row| {
-                Some(CatalogHostWorkspace {
-                    workspace_uid: row.workspace_uid?,
-                    name: row.name,
-                    root: row.dir,
-                    repos: row.repos,
-                    color: row.color,
-                })
+            .map(|row| CatalogHostWorkspace {
+                workspace_uid: row.workspace_uid,
+                name: row.name,
+                root: row.dir,
+                repos: row.repos,
+                color: row.color,
+                state: row.state,
             })
             .collect();
         Ok(Response::new(CatalogHostRows {
@@ -247,16 +483,18 @@ impl WorkspaceCatalog for CatalogService {
         &self,
         request: Request<CatalogAdmissionRequest>,
     ) -> Result<Response<CatalogAdmission>, Status> {
-        self.check(&request, false)?;
+        self.desktop(&request).ok_or_else(|| {
+            Status::permission_denied("workspace admission requires a desktop credential")
+        })?;
         let CatalogAdmissionRequest {
             catalog_id,
             workspace_uid,
             cwd,
         } = request.into_inner();
-        let snapshot = self.writer.snapshot().await.map_err(status)?;
+        let snapshot = self.writer.snapshot().map_err(status)?;
         let revision = snapshot.revision;
         let (catalog_id, workspace, cwd) = tokio::task::spawn_blocking(move || {
-            admission::admit(snapshot, &catalog_id, &workspace_uid, &cwd)
+            admission::admit(&snapshot, &catalog_id, &workspace_uid, &cwd)
                 .map(|(row, cwd)| (catalog_id, row, cwd))
         })
         .await
@@ -272,17 +510,42 @@ impl WorkspaceCatalog for CatalogService {
     }
 }
 
-async fn encode_snapshot(snapshot: Snapshot) -> super::Result<CatalogDocument> {
+async fn encode_snapshot(snapshot: Arc<Snapshot>, full: bool) -> super::Result<CatalogDocument> {
     tokio::task::spawn_blocking(move || {
+        let (document_json, activation_json) = if full {
+            (
+                serde_json::to_vec(&snapshot.document).map_err(encoding_error)?,
+                serde_json::to_vec(&snapshot.activation).map_err(encoding_error)?,
+            )
+        } else {
+            let workspaces = projection::rows(&snapshot)?;
+            (
+                serde_json::to_vec(&serde_json::json!({ "workspaces": workspaces }))
+                    .map_err(encoding_error)?,
+                vec![],
+            )
+        };
         Ok(CatalogDocument {
-            catalog_id: snapshot.catalog_id,
+            catalog_id: snapshot.catalog_id.clone(),
             revision: snapshot.revision,
-            document_json: serde_json::to_vec(&snapshot.document).map_err(encoding_error)?,
-            activation_json: serde_json::to_vec(&snapshot.activation).map_err(encoding_error)?,
+            document_json,
+            activation_json,
         })
     })
     .await
     .map_err(|error| CatalogError::Io(format!("encode workspace catalog snapshot: {error}")))?
+}
+
+fn encode_delta(mut delta: Delta, full: bool) -> super::Result<Vec<u8>> {
+    if !full {
+        delta.active_workspace = None;
+        delta.phone_allow_auto_mode = None;
+        for change in &mut delta.rows {
+            change.row =
+                serde_json::to_value(projection::row(&change.row)?).map_err(encoding_error)?;
+        }
+    }
+    serde_json::to_vec(&delta).map_err(encoding_error)
 }
 
 fn encoding_error(error: serde_json::Error) -> CatalogError {
@@ -292,7 +555,11 @@ fn encoding_error(error: serde_json::Error) -> CatalogError {
 fn status(error: CatalogError) -> Status {
     match error {
         CatalogError::Inactive => {
-            Status::failed_precondition("workspace catalog activation is required")
+            Status::with_details(
+                tonic::Code::FailedPrecondition,
+                "Catalog not activated. Open or update GitTerm on the owning Mac to move its workspaces.",
+                gitterm_core::remote::catalog::INACTIVE_STATUS.as_bytes().into(),
+            )
         }
         CatalogError::Busy => {
             Status::resource_exhausted("workspace catalog writer is busy; retry the same intent")
@@ -311,157 +578,4 @@ fn status(error: CatalogError) -> Status {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agentd::workspace_catalog::{
-        initialize,
-        tests::{activation, fixture},
-    };
-    use gitterm_core::remote::{
-        catalog::SetOpen,
-        protocol::v6::{
-            workspace_catalog_client::WorkspaceCatalogClient,
-            workspace_catalog_server::WorkspaceCatalogServer,
-        },
-    };
-    use tonic::transport::{Channel, Server};
-
-    fn authenticated<T>(token: &str, message: T) -> Request<T> {
-        let mut request = Request::new(message);
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    }
-
-    async fn connect(address: std::net::SocketAddr) -> WorkspaceCatalogClient<Channel> {
-        WorkspaceCatalogClient::connect(format!("http://{address}"))
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn rejects_using_the_shared_token_as_the_installation_credential() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let shared = Arc::new(String::from("fixture-shared"));
-        let result = CatalogService::start(
-            ImportPaths {
-                source: root.join("source"),
-                agent: root.clone(),
-                legacy_live_record: root.join("record"),
-                backups: root.join("backups"),
-            },
-            shared.clone(),
-            shared,
-            None,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(CatalogError::Invalid(message)) if message.contains("distinct"))
-        );
-    }
-
-    #[tokio::test]
-    async fn bearer_can_read_host_rows_but_cannot_watch_or_mutate_owner_document() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let catalog = initialize(&root, activation(&root), fixture()).unwrap();
-        let service = CatalogService::start(
-            ImportPaths {
-                source: catalog.activation.source,
-                agent: root.clone(),
-                legacy_live_record: root.join("unused-record"),
-                backups: root.join("unused-backups"),
-            },
-            Arc::new("fixture-owner".into()),
-            Arc::new("fixture-shared".into()),
-            None,
-        )
-        .await
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            Server::builder()
-                .add_service(WorkspaceCatalogServer::new(service))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-
-        let mut remote = connect(address).await;
-        let listed = remote
-            .list_host_rows(authenticated("fixture-shared", CatalogHostRowsRequest {}))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(listed.rows.len(), 43);
-        assert_eq!(listed.catalog_id, catalog.catalog_id);
-        let error = remote
-            .snapshot(authenticated("fixture-shared", CatalogSnapshotRequest {}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-        let intent_id = uuid::Uuid::new_v4().to_string();
-        let operation_json = serde_json::to_vec(&Mutation::SetOpen(SetOpen {
-            workspace_uid: "row-0".into(),
-            active: false,
-        }))
-        .unwrap();
-        let change = CatalogMutationRequest {
-            catalog_id: catalog.catalog_id.clone(),
-            revision: 1,
-            intent_id,
-            operation_json,
-        };
-        let error = remote
-            .mutate(authenticated("fixture-shared", change.clone()))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-
-        let mut owner = connect(address).await;
-        let mut watch = owner
-            .watch(authenticated("fixture-owner", CatalogSnapshotRequest {}))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(matches!(
-            watch.message().await.unwrap().unwrap().event,
-            Some(Event::Snapshot(_))
-        ));
-        let mut wrong_host = change.clone();
-        wrong_host.catalog_id = uuid::Uuid::new_v4().to_string();
-        let error = owner
-            .mutate(authenticated("fixture-owner", wrong_host))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-        let receipt = owner
-            .mutate(authenticated("fixture-owner", change.clone()))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(receipt.revision, 2);
-        assert_eq!(
-            receipt,
-            owner
-                .mutate(authenticated("fixture-owner", change))
-                .await
-                .unwrap()
-                .into_inner()
-        );
-        let event = watch.message().await.unwrap().unwrap().event.unwrap();
-        let Event::DeltaJson(delta) = event else {
-            panic!("expected catalog delta");
-        };
-        let delta: crate::agentd::workspace_catalog::Delta =
-            serde_json::from_slice(&delta).unwrap();
-        assert_eq!(delta.rows.len(), 1);
-        assert_eq!(delta.rows[0].row["workspace_uid"], "row-0");
-        assert_eq!(delta.rows[0].row["active"], false);
-
-        handle.abort();
-    }
-}
+mod tests;

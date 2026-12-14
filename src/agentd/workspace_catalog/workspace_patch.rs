@@ -65,12 +65,89 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
                 return Err(CatalogError::Invalid("invalid workspace name".into()));
             }
             validate_checkout_edits(&workspace, fields)?;
+            if fields.contains_key("tabs") || fields.contains_key("bottom_terminals") {
+                super::tabs::assign_ids(&mut next);
+            }
             *row = next;
             Ok(true)
         }
-        Mutation::OpenFolder { .. } | Mutation::CreateWorkspace { .. } => Err(
-            CatalogError::Invalid("folder intent used as a settings operation".into()),
-        ),
+        Mutation::ImportLegacyTabs {
+            workspace_uid,
+            import_id,
+            settings,
+            tabs,
+            bottom_terminals,
+        } => {
+            let mut next = row.clone();
+            let mut imported = next
+                .get("legacy_tab_imports")
+                .cloned()
+                .unwrap_or(Value::Array(vec![]));
+            let receipts = imported.as_array_mut().ok_or(CatalogError::Target)?;
+            let import_id = uuid::Uuid::parse_str(import_id)
+                .map_err(|_| CatalogError::Invalid("legacy host import requires a UUID".into()))?;
+            if receipts
+                .iter()
+                .any(|receipt| receipt.as_str() == Some(import_id.to_string().as_str()))
+            {
+                return Ok(false);
+            }
+            if settings.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "abbrev"
+                        | "color"
+                        | "run_command"
+                        | "env"
+                        | "env_overrides"
+                        | "guidelines_off"
+                        | "claude_in_chrome"
+                        | "home"
+                        | "decisions_repo"
+                        | "repos"
+                        | "repos_added"
+                        | "repos_removed"
+                )
+            }) {
+                return Err(CatalogError::Invalid(
+                    "invalid legacy workspace settings".into(),
+                ));
+            }
+            // Validate and merge in a candidate row so one invalid tab cannot
+            // apply settings or leave a partially imported workspace.
+            apply(
+                &mut next,
+                &Mutation::PatchWorkspace {
+                    workspace_uid: workspace_uid.clone(),
+                    fields: settings.clone(),
+                },
+            )?;
+            let workspace =
+                serde_json::from_value::<WorkspaceConfig<String>>(Value::Object(next.clone()))
+                    .map_err(|_| {
+                        CatalogError::Invalid("invalid host workspace for legacy import".into())
+                    })?;
+            if workspace.remote_session.is_some()
+                || matches!(
+                    &workspace.location,
+                    Some(WorkspaceLocationConfig::RemoteAgent { .. })
+                )
+            {
+                return Err(CatalogError::Target);
+            }
+            super::tabs::merge_legacy(&mut next, &workspace, tabs, bottom_terminals)?;
+            receipts.push(Value::String(import_id.to_string()));
+            next.insert("legacy_tab_imports".into(), imported);
+            *row = next;
+            Ok(true)
+        }
+        Mutation::OpenFolder { .. }
+        | Mutation::CreateWorkspace { .. }
+        | Mutation::SelectWorkspace { .. }
+        | Mutation::Reorder { .. }
+        | Mutation::SetPhoneAutoMode { .. } => Err(CatalogError::Invalid(
+            "folder intent used as a settings operation".into(),
+        )),
     }
 }
 

@@ -450,7 +450,62 @@ pub fn create_with_progress(
     browser_released: bool,
     progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
 ) -> io::Result<CreatedBackup> {
-    create_with(root, parent, browser_released, progress, |_| Ok(()))
+    create_with(
+        root,
+        parent,
+        browser_released,
+        progress,
+        |_| Ok(()),
+        |_| Ok(()),
+    )
+}
+
+/// Record the intended destination durably before creating it.
+pub fn create_with_reservation(
+    root: &Path,
+    parent: &Path,
+    progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
+    reserve: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<CreatedBackup> {
+    create_with(root, parent, true, progress, reserve, |_| Ok(()))
+}
+
+/// Remove the partial destination recorded by a reservation. Completed
+/// backups are never removed by recovery.
+pub fn remove_incomplete_reservation(parent: &Path, destination: &Path) -> io::Result<()> {
+    if destination.parent() != Some(parent) || fs::canonicalize(parent)? != parent {
+        return Err(invalid("backup reservation escaped its parent"));
+    }
+    let name = CString::new(
+        destination
+            .file_name()
+            .ok_or_else(|| invalid("missing backup name"))?
+            .as_bytes(),
+    )?;
+    let parent_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)?;
+    let directory = match open_directory_at(&parent_fd, &name) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match stat_at(&directory, c"complete") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return Err(invalid(
+                "refusing to remove a backup with a completion marker",
+            ))
+        }
+    }
+    remove_directory_at(
+        &parent_fd,
+        &name,
+        directory_identity(&directory.metadata()?),
+    )?;
+    parent_fd.sync_all()
 }
 
 struct Progress<F> {
@@ -492,6 +547,7 @@ fn create_with(
     parent: &Path,
     browser_released: bool,
     callback: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
+    reserve: impl FnOnce(&Path) -> io::Result<()>,
     before_verify: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<CreatedBackup> {
     let mut progress = Progress {
@@ -602,6 +658,7 @@ fn create_with(
         chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ"),
         uuid::Uuid::new_v4().simple()
     ));
+    reserve(&destination)?;
     let parent_fd = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -858,6 +915,7 @@ mod tests {
             &parent,
             true,
             |_, _, _, _| ControlFlow::Continue(()),
+            |_| Ok(()),
             |path| fs::write(path.join("state/workspaces.json"), b"corrupt"),
         )
         .unwrap_err();
@@ -890,6 +948,7 @@ mod tests {
                 }
                 ControlFlow::Continue(())
             },
+            |_| Ok(()),
             |_| fs::write(&source, b"changed again after copy"),
         )
         .unwrap();

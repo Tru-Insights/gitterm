@@ -489,13 +489,20 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .path
             .as_deref()
             .ok_or("task worktree disappeared")?;
-        let mut file = match std::fs::read(root.join("workspaces.json")) {
-            Ok(bytes) => serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes)
-                .map_err(|error| format!("read workspace environment: {error}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(error) => return Err(format!("read workspace environment: {error}")),
+        let file = if let Some(document) = self.callers.workspace_document() {
+            document?
+        } else {
+            let mut file = match std::fs::read(root.join("workspaces.json")) {
+                Ok(bytes) => {
+                    serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes)
+                        .map_err(|error| format!("read workspace environment: {error}"))?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(error) => return Err(format!("read workspace environment: {error}")),
+            };
+            file.normalize_repos();
+            std::sync::Arc::new(file)
         };
-        file.normalize_repos();
         let mut env: Vec<_> = file
             .workspace_env(&task.workspace.name, Some(cwd))
             .into_iter()

@@ -719,6 +719,20 @@ fn identity_hash(value: impl Hash) -> u64 {
     hash.finish()
 }
 impl CallerFacts for AgentCallerFacts {
+    #[cfg(target_os = "macos")]
+    fn workspace_document(
+        &self,
+    ) -> Option<Result<Arc<gitterm_core::workspace_config::WorkspacesFile>, String>> {
+        let local = self.local.upgrade()?;
+        let writer = local.workspace_catalog()?;
+        Some(
+            writer
+                .snapshot()
+                .and_then(|snapshot| snapshot.task_workspaces.clone())
+                .map_err(|error| format!("workspace catalog unavailable: {error:?}")),
+        )
+    }
+
     fn caller(&self, uid: &str) -> Result<Caller, String> {
         let local = self.local.upgrade().ok_or("agent shutting down")?;
         if let Some(chat) = local
@@ -726,23 +740,33 @@ impl CallerFacts for AgentCallerFacts {
             .into_iter()
             .find(|c| c.session_uid == uid)
         {
-            // Read the current workspace's roots on every call. Saved chat IDs
-            // alone never widen the set of allowed delegation directories.
-            let path = self.root.join("workspaces.json");
-            let file: gitterm_core::workspace_config::WorkspacesFile<String> =
-                serde_json::from_slice(
-                    &std::fs::read(&path).map_err(|e| format!("read caller workspaces: {e}"))?,
-                )
-                .map_err(|e| format!("parse caller workspaces: {e}"))?;
-            let mut matches = file.workspaces.into_iter().filter(|w| {
-                w.active
-                    && w.name == chat.workspace
-                    && w.remote_session.is_none()
-                    && matches!(
-                        w.location,
-                        None | Some(
-                            gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
-                        )
+            #[cfg(target_os = "macos")]
+            let catalog_rows = local
+                .workspace_catalog()
+                .map(|writer| {
+                    writer
+                        .snapshot()
+                        .and_then(|snapshot| snapshot.phone_rows.clone())
+                        .map_err(|error| format!("workspace catalog unavailable: {error:?}"))
+                })
+                .transpose()?;
+            #[cfg(not(target_os = "macos"))]
+            let catalog_rows = None;
+            let workspaces = match catalog_rows {
+                Some(rows) => rows,
+                None => Arc::from(gitterm_core::remote::phone::agent_host::local_workspaces(
+                    &self.root,
+                )?),
+            };
+            #[cfg(target_os = "macos")]
+            let workspace_uid = local.phone_workspace_uid(&chat.chat_id);
+            #[cfg(not(target_os = "macos"))]
+            let workspace_uid: Option<String> = None;
+            let mut matches = workspaces.iter().filter(|workspace| {
+                workspace.active
+                    && workspace_uid.as_ref().map_or_else(
+                        || workspace.name == chat.workspace,
+                        |uid| workspace.workspace_uid.as_ref() == Some(uid),
                     )
             });
             let workspace = matches
@@ -766,12 +790,15 @@ impl CallerFacts for AgentCallerFacts {
                     task_id: None,
                     task_session_id: None,
                 },
-                workspace_uid: identity_hash((&workspace.name, &home, &repos)),
+                workspace_uid: workspace.workspace_uid.as_ref().map_or_else(
+                    || identity_hash((&workspace.name, &home, &repos)),
+                    identity_hash,
+                ),
                 local_root: Some(home.clone()),
                 tab: CallerTab {
                     session_uid: uid.into(),
                     chat_session_id: chat.claude_session_id,
-                    workspace: chat.workspace,
+                    workspace: workspace.name.clone(),
                     cwd: chat.cwd.into(),
                     remote: false,
                     home,

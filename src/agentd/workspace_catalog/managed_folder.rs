@@ -24,6 +24,7 @@ struct PendingFolder {
 
 pub(super) fn prepare(
     lock: &StateLock,
+    principal: &str,
     intent: &str,
     fingerprint: String,
     parent: &Path,
@@ -38,7 +39,14 @@ pub(super) fn prepare(
     }
     let parent = gitterm_core::state_lock::resolve_root(parent)
         .map_err(|e| context("resolve workspace parent", parent, e))?;
-    let pending_path = lock.root().join(format!(".workspace-folder-{intent}.json"));
+    use base64::Engine;
+    let namespace = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        principal.as_bytes(),
+    ));
+    let pending_path = lock
+        .root()
+        .join(format!(".workspace-folder-{namespace}-{intent}.json"));
     let mut pending = match disk::open_regular(&pending_path) {
         Ok(file) => serde_json::from_reader(file)
             .map_err(|e| CatalogError::Invalid(format!("read workspace folder intent: {e}")))?,
@@ -172,14 +180,21 @@ mod tests {
         fs::create_dir_all(parent.join("project")).unwrap();
         fs::write(parent.join("project/existing"), b"keep").unwrap();
         let intent = uuid::Uuid::new_v4().to_string();
-        let created = prepare(&lock, &intent, "fixed".into(), &parent, "Project").unwrap();
+        let created = prepare(&lock, "owner", &intent, "fixed".into(), &parent, "Project").unwrap();
         assert_eq!(created.file_name().unwrap(), "project-2");
         assert_eq!(
-            prepare(&lock, &intent, "fixed".into(), &parent, "Project"),
+            prepare(&lock, "owner", &intent, "fixed".into(), &parent, "Project"),
             Ok(created)
         );
         assert!(matches!(
-            prepare(&lock, &intent, "changed".into(), &parent, "Project"),
+            prepare(
+                &lock,
+                "owner",
+                &intent,
+                "changed".into(),
+                &parent,
+                "Project"
+            ),
             Err(CatalogError::Invalid(_))
         ));
         assert_eq!(fs::read(parent.join("project/existing")).unwrap(), b"keep");
