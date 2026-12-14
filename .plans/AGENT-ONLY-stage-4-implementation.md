@@ -232,13 +232,18 @@ Implementation starts only after these are on `v6`:
   write without the agent (now `AGENT_DOWN_EDIT`), and the GPUI root
   writer's disk queue (`preview::Writer` keeps saves in memory; a guarded
   store reads this session's saves back through `Writer::read`).
-- **Guard.** `tests/stage4_state_guard.rs` scans the GPUI shell's
-  production code (test files and inline `#[cfg(test)] mod` blocks
-  skipped) for the deleted writers by symbol, checks the one Live desktop
-  store construction names the device shard, and that the build names
-  `d` and `p`. Deviation: by writer symbol, not by filename, because
-  Preview keeps read-only readers of the historical files
-  (`load_iced_settings_from`, `load_focus`, the launch-mode reads).
+- **Guard.** `tests/stage4_state_guard.rs` scans the production code of
+  every GPUI crate and `gpui/src` (comments blanked; test files and inline
+  `#[cfg(test)]` modules, functions and impls skipped) for the deleted
+  writers by symbol, in method and UFCS form, plus `DesktopStore::open(`
+  and `with_lock(`. It also fails on any function that holds a write call
+  (`fs::write`, `write_atomically`, `File::create`) next to `settings.json`,
+  `layout-` or `overview-focus.json`, except `remember_first_live_source`.
+  It checks that the one Live desktop store call passes the device shard
+  as an argument, and that the build names `d` and `p` (review fix 5).
+  Bare file names are not forbidden, because Preview keeps read-only
+  readers of the historical files (`load_iced_settings_from`, `load_focus`,
+  the launch-mode reads).
 - **`old_writers_fenced`, GPUI half.** `agent_down_connect_writes_nothing`
   (connect with no agent waits, writes nothing to the desktop, GPUI or
   agent root, and leaves the desktop lock free) and
