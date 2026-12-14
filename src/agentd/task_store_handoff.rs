@@ -779,10 +779,7 @@ mod tests {
         let targets = store
             .worker_recovery_targets()
             .into_iter()
-            .map(|target| super::super::worker_recovery::RecoveryCheck {
-                target,
-                after_restart: true,
-            })
+            .map(|target| super::super::worker_recovery::RecoveryCheck::new(target, true))
             .collect();
         let pending = super::super::worker_recovery::reconcile(
             &mut store,

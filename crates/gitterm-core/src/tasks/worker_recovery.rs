@@ -40,9 +40,82 @@ impl WorkerRecoveryTarget {
             .filter(|task| task.task_id == self.task_id)
             .or_else(|| store.get(&self.task_id))
     }
+
+    fn matches_task(&self, task: &TaskRecord) -> bool {
+        let session = self.session_id.as_deref().and_then(|id| {
+            task.sessions
+                .iter()
+                .find(|session| session.task_session_id == id)
+        });
+        let worker = session.and_then(|session| session.worker.as_ref());
+        task.worktree.path == self.checkout
+            && session.and_then(|session| session.launch_identity.as_ref())
+                == self.identity.as_ref()
+            && worker.is_some_and(|worker| worker.guarded) == self.guarded
+            && worker.is_some_and(|worker| worker.tracks_groups) == self.tracks_groups
+            && !worker.is_some_and(|worker| worker.exit.is_some())
+            && !task
+                .worker_folder_releases
+                .iter()
+                .any(|release| same_fence(&release.fence, self))
+    }
 }
 
 impl TaskStore {
+    pub fn worker_recovery_is_current(&self, target: &WorkerRecoveryTarget) -> bool {
+        target
+            .check_task(self)
+            .is_some_and(|task| target.matches_task(task))
+    }
+
+    pub fn worker_recovery_exit_recorded(&self, target: &WorkerRecoveryTarget) -> bool {
+        let Some(session_id) = target.session_id.as_deref() else {
+            return false;
+        };
+        target.check_task(self).is_some_and(|task| {
+            task.sessions.iter().any(|session| {
+                session.task_session_id == session_id
+                    && session.launch_identity == target.identity
+                    && session
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.exit.is_some())
+            })
+        })
+    }
+
+    pub fn worker_recovery_target_for_fence(
+        &self,
+        task_id: &str,
+        fence: &WorkerRecoveryFence,
+    ) -> Option<WorkerRecoveryTarget> {
+        let task_index = self
+            .tasks()
+            .iter()
+            .position(|task| task.task_id == task_id)?;
+        let task = &self.tasks()[task_index];
+        if !task.worker_recovery_fences.contains(fence) {
+            return None;
+        }
+        let session = fence.session_id.as_deref().and_then(|id| {
+            task.sessions
+                .iter()
+                .find(|session| session.task_session_id == id)
+        });
+        let worker = session.and_then(|session| session.worker.as_ref());
+        Some(WorkerRecoveryTarget {
+            task_id: task_id.into(),
+            task_index,
+            session_id: fence.session_id.clone(),
+            delegation_id: fence.delegation_id.clone(),
+            identity: session.and_then(|session| session.launch_identity.clone()),
+            guarded: worker.is_some_and(|worker| worker.guarded),
+            tracks_groups: worker.is_some_and(|worker| worker.tracks_groups),
+            checkout: task.worktree.path.clone(),
+            fence_if_unproven: false,
+        })
+    }
+
     pub fn has_worker_recovery_fence(&self, target: &WorkerRecoveryTarget) -> bool {
         target.check_task(self).is_some_and(|task| {
             task.worker_recovery_fences
@@ -356,17 +429,7 @@ impl TaskStore {
             .iter()
             .filter_map(|(target, evidence)| {
                 let task = target.check_task(self)?;
-                let session = target.session_id.as_deref().and_then(|id| {
-                    task.sessions
-                        .iter()
-                        .find(|session| session.task_session_id == id)
-                });
-                if session.and_then(|session| session.launch_identity.as_ref())
-                    != target.identity.as_ref()
-                    || session
-                        .and_then(|session| session.worker.as_ref())
-                        .is_some_and(|worker| worker.exit.is_some())
-                {
+                if !target.matches_task(task) {
                     return None;
                 }
                 let prior = task
@@ -376,14 +439,6 @@ impl TaskStore {
                 if prior.is_none()
                     && target.fence_if_unproven
                     && matches!(evidence, WorkerRecoveryEvidence::Drained(_))
-                {
-                    return None;
-                }
-                if prior.is_none()
-                    && task
-                        .worker_folder_releases
-                        .iter()
-                        .any(|release| same_fence(&release.fence, target))
                 {
                     return None;
                 }

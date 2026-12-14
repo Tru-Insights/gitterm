@@ -151,8 +151,8 @@ impl Snapshot {
             if !process_info(process.pid)?.is_some_and(|current| {
                 current.live
                     && current.birth == process.birth
-                    && current.group == process.group
-                    && current.session == process.session
+                    && (guard.is_none()
+                        || (current.group == process.group && current.session == process.session))
             }) {
                 continue;
             }
@@ -183,22 +183,63 @@ pub(in crate::agentd) fn marker_has_live_members(marker: &str) -> io::Result<boo
     Ok(!snapshot_with_marker(marker)?.1.is_empty())
 }
 
-pub(in crate::agentd) fn stop_marked_workers(marker: &str) -> io::Result<bool> {
+pub(in crate::agentd) fn stop_marked_workers(
+    marker: &str,
+    attempted: &mut bool,
+) -> io::Result<bool> {
     let (processes, marked) = snapshot_with_marker(marker)?;
     if marked.is_empty() {
         return Ok(false);
     }
-    let owned = processes
-        .into_iter()
-        .filter(|process| marked.contains(&process.pid))
-        .collect();
     // With no guard, signal only the birth-checked PIDs that exposed the marker.
-    Snapshot {
-        owned,
+    let mut survivors = Snapshot {
+        owned: other_marked_workers(processes, &marked)?,
         clear: false,
+    };
+    if survivors.owned.is_empty() {
+        return Ok(true);
     }
-    .signal(None, libc::SIGKILL)?;
+    *attempted = true;
+    survivors.signal(None, libc::SIGTERM)?;
+    let deadline = super::Instant::now() + super::GRACE;
+    while !survivors.owned.is_empty() {
+        let mut live = Vec::new();
+        for process in survivors.owned {
+            if process_info(process.pid)?
+                .is_some_and(|current| current.live && current.birth == process.birth)
+            {
+                live.push(process);
+            }
+        }
+        survivors.owned = live;
+        let remaining = deadline.saturating_duration_since(super::Instant::now());
+        if remaining.is_zero() {
+            survivors.signal(None, libc::SIGKILL)?;
+            break;
+        }
+        if !survivors.owned.is_empty() {
+            std::thread::sleep(remaining.min(super::EXIT_POLL));
+        }
+    }
     Ok(true)
+}
+
+fn other_marked_workers(
+    processes: Vec<Process>,
+    marked: &HashSet<Pid>,
+) -> io::Result<Vec<Process>> {
+    let mut protected = HashSet::from([unsafe { libc::getpid() }]);
+    let mut parent = unsafe { libc::getppid() };
+    while parent > 1 && protected.insert(parent) {
+        // The parent chain may cross users and is not limited to the marker snapshot.
+        let process = process_info(parent)?
+            .ok_or_else(|| io::Error::other("agent ancestor disappeared during worker recovery"))?;
+        parent = process.parent;
+    }
+    Ok(processes
+        .into_iter()
+        .filter(|process| marked.contains(&process.pid) && !protected.contains(&process.pid))
+        .collect())
 }
 
 fn snapshot_with_marker(marker: &str) -> io::Result<(Vec<Process>, HashSet<Pid>)> {
@@ -337,6 +378,99 @@ fn process_info(pid: Pid) -> io::Result<Option<Process>> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn recovery_excludes_the_agent_and_its_ancestors_from_signals() {
+        let current = unsafe { libc::getpid() };
+        let parent = unsafe { libc::getppid() };
+        assert!(parent > 1);
+        let grandparent = process_info(parent).unwrap().unwrap().parent;
+        let process = |pid| Process {
+            pid,
+            parent: 0,
+            group: 0,
+            session: 0,
+            birth: Some(1),
+            live: true,
+        };
+        let other = Pid::MAX;
+        let candidates = [current, parent, grandparent, other];
+        assert_eq!(
+            other_marked_workers(
+                candidates
+                    .into_iter()
+                    .filter(|&pid| pid > 1)
+                    .map(process)
+                    .collect(),
+                &candidates.into_iter().collect()
+            )
+            .unwrap()
+            .into_iter()
+            .map(|process| process.pid)
+            .collect::<Vec<_>>(),
+            [other]
+        );
+    }
+
+    #[test]
+    fn marked_worker_gets_term_before_kill() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::process::{CommandExt, ExitStatusExt},
+            process::{Command, Stdio},
+        };
+
+        for (trap, expected_signal) in [("exit 0", None), ("", Some(libc::SIGKILL))] {
+            let marker = uuid::Uuid::new_v4().to_string();
+            let mut shell = Command::new(if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/sh"
+            });
+            shell
+                .arg0(format!("/gitterm-worker/{marker}/zsh"))
+                .env(MARKER_ENV, &marker)
+                .args([
+                    "-fc",
+                    "trap \"$1\" TERM; printf 'ready\\n'; while :; do /bin/sleep 0.05; done",
+                    "worker",
+                    trap,
+                ])
+                .stdout(Stdio::piped());
+            let mut child = shell.spawn().unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            let started = Instant::now();
+            let mut attempted = false;
+            let stopped = stop_marked_workers(&marker, &mut attempted);
+            let exited = (|| {
+                let deadline = Instant::now() + std::time::Duration::from_secs(1);
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break Some(status);
+                    }
+                    if Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        break None;
+                    }
+                    std::thread::sleep(super::super::EXIT_POLL);
+                }
+            })();
+            assert_eq!(ready, "ready\n");
+            assert!(stopped.unwrap());
+            assert!(attempted);
+            let status = exited.expect("marked fixture worker remained alive");
+            assert_eq!(status.signal(), expected_signal);
+            if expected_signal.is_none() {
+                assert!(status.success());
+            } else {
+                assert!(started.elapsed() >= super::super::GRACE);
+            }
+        }
+    }
 
     #[test]
     fn a_reparented_descendant_keeps_ownership_only_for_the_same_birth() {

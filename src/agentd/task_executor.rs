@@ -415,13 +415,10 @@ pub(super) async fn action(
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
-        Action::ReleaseWorkerFolder(action) => {
-            return super::task_panel::release_worker_folder(exec, action)
-                .await
-                .map(ActionResult::Ready)
-        }
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
-        Action::CleanupTaskWorktree(_) | Action::PublishTask(_) => {
+        Action::CleanupTaskWorktree(_)
+        | Action::PublishTask(_)
+        | Action::ReleaseWorkerFolder(_) => {
             return Err("Worktree actions require the background runner".into())
         }
         Action::ResumeTaskWorker(action) => {

@@ -48,9 +48,13 @@ surviving groups, the marker and the checkout when the guard is killed before
 that write. Consume the receipt after committing the matching exit or recovery.
 Startup sweeps files that no unresolved guarded row owns. While the recorded
 guard lives, it retains drain authority. After it dies, recovery stops workers
-whose attempt marker and birth it verifies, and rechecks until they are gone.
-A newer guarded row with no receipt requires independent proof before checkout
-reuse.
+whose attempt marker and birth it verifies, excluding the agent and its
+ancestors. Once per attempt per agent start, recovery sends SIGTERM, gives
+the marked processes up to two seconds to exit, then sends SIGKILL to
+survivors. Each signal re-verifies process birth. Recovery probes again
+without signalling. The guard publishes its receipt before starting the
+provider. If the receipt is absent, an empty session and cwd check releases
+the checkout with the restart notice.
 
 On macOS, a drain or recovery sweep checks same-user processes with
 `KERN_PROCARGS2` for the attempt marker. After a lost guard, a failed drain,
@@ -60,17 +64,17 @@ checkout. It names the oldest live member of the occupant's process group, so
 a rotating child leaves the fence and the task file unchanged. The owner sees
 the PID and command with **Release folder**.
 
-The detached system zsh in the round 7 fixture inherited the environment
-marker, and Darwin returned only its arguments. Guarded launches mark the
-system zsh in its first argument when it is invoked directly by the guard,
-resolved through the worker's PATH, or selected as Claude Code's system zsh.
-The sweep checks that exact argument on the system executable as well as
-complete environment entries. A descendant that explicitly executes an
-unmarked protected binary, clears the environment, or overwrites its
-arguments can escape attribution. Jobs started through `launchctl` or `open`
-can also escape attribution. Shared daemons a worker starts first, such as a
-tmux server, an ssh ControlMaster or sccache, inherit the worker marker and
-are stopped during drain. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c#L1307)
+Darwin hides the environment marker for every Apple system binary, including
+`/bin/bash`, `/bin/sh`, `/bin/dash`, `/bin/sleep`, and Apple binaries in
+`/usr/bin`. The argv marker covers only system zsh started through the
+worker launcher. After a guard is killed, the cwd fence is the only backstop
+for every other detached system-binary writer. The fence names the occupant
+and persists until it exits or the owner attests. A writer with its cwd
+outside the checkout is invisible to that fence, a known limit shared with
+v6. Clearing the environment, overwriting argv, and jobs started through
+`launchctl` or `open` can also escape attribution. Shared daemons a worker
+starts first, such as a tmux server, an ssh ControlMaster or sccache, inherit
+the worker marker and are stopped during drain. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c#L1307)
 
 Fold the launch link and guard's native identity (PID and birth, with PID
 equal to SID) into the existing launch commit before acknowledging or
@@ -90,7 +94,7 @@ Use the latest task, session and delegation associations available after 1(b).
 | --- | --- |
 | Matching durable receipt proves drain | Apply it after checking for surviving tracked groups and, during recovery, the marker. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout and release the reservation. |
 | Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. Check the recorded SID for surviving session members and use any persisted group and marker data for a guarded launch. Commit **Interrupted** if there is no accepted final report, and release the reservation when the checkout is clear. |
-| Live same-birth guard, or absent guard with surviving members | Keep a per-checkout recovery fence. A current guard can finish its drain and supply proof. When drain is uncertain and the guard has died, signal matching birth-checked marked PIDs and recheck with backoff. A successful empty marker, group, session and cwd check releases the reservation. |
+| Live same-birth guard, or absent guard with surviving members | Keep a per-checkout recovery fence. A current guard can finish its drain and supply proof. When drain is uncertain and the guard has died, signal matching birth-checked marked PIDs once per agent start. Each fence retries independently from two seconds to a maximum of sixty seconds. Release folder rechecks its row immediately. The sweep runs outside the executor lock, then revalidates the row before committing. A successful empty marker, group, session and cwd check releases the reservation. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
 | A saved launch with unavailable process inspection, a previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the affected reservation and show **Recovery required** with the reason and **Release folder**. Import and startup continue for other rows. |
 | Host unavailable or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
@@ -211,6 +215,15 @@ keeps one backup, and a different unmarked store gets its own backup.
 The stop completion tick examines only outstanding stops, with no pane or
 transcript reads at 70 panes or 10,000 events.
 
+## Behaviour changes
+
+- Launcher-started system zsh sees `$0` as `/gitterm-worker/<uuid>/zsh`.
+- The worker's `PATH` gains `worker-shell` and the launcher rewrites
+  `CLAUDE_CODE_SHELL`.
+- Rows with a missing identity can show `CheckoutInUse`.
+- After a guard is killed, any same-user process in the checkout keeps the
+  folder fenced until the process exits or the owner attests.
+
 ## Verification
 
 - **Real-binary hard kill.** In isolated desktop, agent and provider roots
@@ -261,6 +274,8 @@ transcript reads at 70 panes or 10,000 events.
   The round 7 native scan at 1,219 processes averaged 28.4 ms with the
   marker and 8.6 ms for the cwd sweep. A recheck with the same occupant
   leaves the task store revision and its view notifications unchanged.
+  Recovery selects only rows whose deadlines are due. Each sweep runs on
+  the blocking pool while the executor continues handling other task events.
   At 70 panes and a 10,000-event chat, recovery adds no per-event transcript
   scan, all-pane notify or hidden-view work. Check the affected task row,
   worker view and parent card, and the standing
@@ -422,6 +437,10 @@ observations in one commit and performed zero writes on the second pass.
 
 ## Moved or dropped
 
+- **Known limit carried forward from v6.** Darwin hides the environment marker
+  for every Apple system binary. Only launcher-started zsh has an argv marker.
+  After a guard is killed, other detached system-binary writers are visible
+  only through the cwd fence. Writers with a cwd elsewhere are invisible.
 - **Stage 6.** Design any journal/checkpoint once with the coupled
   task/PR/delivery transaction. Defer the versioned projection and delta
   stream to Stage 6's publication work. Keep the existing task view transport

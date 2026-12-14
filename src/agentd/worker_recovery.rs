@@ -10,10 +10,44 @@ use gitterm_core::{
 
 use super::task_store_handoff::TaskLeases;
 
-#[derive(Clone)]
 pub(super) struct RecoveryCheck {
     pub target: WorkerRecoveryTarget,
-    pub after_restart: bool,
+    after_restart: bool,
+    stop_attempted: bool,
+}
+
+impl RecoveryCheck {
+    pub(super) fn new(target: WorkerRecoveryTarget, after_restart: bool) -> Self {
+        Self {
+            target,
+            after_restart,
+            stop_attempted: false,
+        }
+    }
+
+    pub(super) fn prepare(&self, store: &TaskStore, startup: bool) -> Option<(bool, bool)> {
+        if !store.worker_recovery_is_current(&self.target) {
+            return None;
+        }
+        Some((
+            startup || !store.has_worker_recovery_fence(&self.target),
+            owns_unresolved_guard(store, &self.target),
+        ))
+    }
+
+    pub(super) fn sweep(
+        &mut self,
+        receipts: &Path,
+        (log_failures, owns_guard): (bool, bool),
+    ) -> WorkerRecoveryEvidence {
+        inspect_target(
+            receipts,
+            &self.target,
+            log_failures,
+            self.after_restart,
+            owns_guard.then_some(&mut self.stop_attempted),
+        )
+    }
 }
 
 pub(super) fn reconcile(
@@ -23,51 +57,52 @@ pub(super) fn reconcile(
     leases: &TaskLeases,
     startup: bool,
 ) -> Result<Vec<RecoveryCheck>, String> {
-    let (observed, restart_flags): (Vec<_>, Vec<_>) = checks
+    let mut current = Vec::with_capacity(checks.len());
+    let mut observed = Vec::with_capacity(checks.len());
+    for mut check in checks {
+        if let Some(options) = check.prepare(store, startup) {
+            observed.push((check.target.clone(), check.sweep(receipts, options)));
+            current.push(check);
+        }
+    }
+    commit_observations(store, &observed, receipts, leases, startup)?;
+    Ok(current
         .into_iter()
-        .map(
-            |RecoveryCheck {
-                 target,
-                 after_restart,
-             }| {
-                let log_failures = startup || !store.has_worker_recovery_fence(&target);
-                let evidence = inspect_target(
-                    receipts,
-                    &target,
-                    log_failures,
-                    after_restart,
-                    owns_unresolved_guard(store, &target),
-                );
-                ((target, evidence), after_restart)
-            },
-        )
-        .unzip();
+        .zip(observed)
+        .filter_map(|(check, (target, evidence))| {
+            needs_recheck(store, &target, &evidence).then_some(check)
+        })
+        .collect())
+}
+
+pub(super) fn commit_observations(
+    store: &mut TaskStore,
+    observed: &[(WorkerRecoveryTarget, WorkerRecoveryEvidence)],
+    receipts: &Path,
+    leases: &TaskLeases,
+    startup: bool,
+) -> Result<(), String> {
     store
-        .reconcile_worker_recovery(&observed, &chrono::Utc::now().to_rfc3339(), startup, || {
+        .reconcile_worker_recovery(observed, &chrono::Utc::now().to_rfc3339(), startup, || {
             leases.backup_worker_migration()
         })
         .map_err(|error| error.to_string())?;
-    let mut pending = Vec::new();
-    for ((target, evidence), after_restart) in observed.into_iter().zip(restart_flags) {
-        match evidence {
-            WorkerRecoveryEvidence::Drained(_) => {
-                consume_committed_receipt(store, receipts, &target)
-            }
-            WorkerRecoveryEvidence::Fenced(
-                WorkerRecoveryReason::LiveWorker
-                | WorkerRecoveryReason::TrackedGroupsLive
-                | WorkerRecoveryReason::CheckoutInUse { .. }
-                | WorkerRecoveryReason::InspectionUnavailable,
-            ) if store.has_worker_recovery_fence(&target) => {
-                pending.push(RecoveryCheck {
-                    target,
-                    after_restart,
-                });
-            }
-            WorkerRecoveryEvidence::Fenced(_) => (),
+    for (target, evidence) in observed {
+        if matches!(evidence, WorkerRecoveryEvidence::Drained(_)) {
+            consume_committed_receipt(store, receipts, target);
         }
     }
-    Ok(pending)
+    Ok(())
+}
+
+pub(super) fn needs_recheck(
+    store: &TaskStore,
+    target: &WorkerRecoveryTarget,
+    evidence: &WorkerRecoveryEvidence,
+) -> bool {
+    matches!(evidence, WorkerRecoveryEvidence::Fenced(_))
+        && store.worker_recovery_is_current(target)
+        && store.has_worker_recovery_fence(target)
 }
 
 fn owns_unresolved_guard(store: &TaskStore, target: &WorkerRecoveryTarget) -> bool {
@@ -102,7 +137,7 @@ pub(super) fn inspect(
     log_failures: bool,
     startup: bool,
 ) -> WorkerRecoveryEvidence {
-    inspect_target(receipts, target, log_failures, startup, false)
+    inspect_target(receipts, target, log_failures, startup, None)
 }
 
 fn inspect_target(
@@ -110,7 +145,7 @@ fn inspect_target(
     target: &WorkerRecoveryTarget,
     log_failures: bool,
     after_restart: bool,
-    stop_orphans: bool,
+    stop_attempted: Option<&mut bool>,
 ) -> WorkerRecoveryEvidence {
     let Some(identity) = target.identity.as_ref() else {
         let reason = if target.session_id.is_some() {
@@ -125,22 +160,36 @@ fn inspect_target(
     } else {
         WorkerExitDisposition::GuardFailed
     };
+    let mut unreadable_receipt = false;
     if target.guarded {
         match receipt_for(receipts, target) {
             Ok(Some(receipt)) if receipt.leader == *identity => {
-                return inspect_receipt(target, &receipt, disposition, log_failures, stop_orphans);
+                return inspect_receipt(
+                    target,
+                    &receipt,
+                    disposition,
+                    log_failures,
+                    stop_attempted,
+                );
             }
-            Err(error) if log_failures => eprintln!("[agent] worker {}: {error}", target.task_id),
-            _ => (),
+            Ok(None) => (),
+            Ok(Some(_)) => {
+                unreadable_receipt = true;
+                log_inspection_failure(target, log_failures, "worker receipt identity changed");
+            }
+            Err(error) => {
+                unreadable_receipt = true;
+                log_inspection_failure(target, log_failures, &error);
+            }
         }
     }
     match inspect_launch(identity, target.guarded) {
-        // A dead guard without its tracking receipt says nothing about detached groups.
-        Ok(false) if target.tracks_groups => check_checkout(
+        Ok(false) if unreadable_receipt => check_checkout(
             target,
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable),
             log_failures,
         ),
+        // The guard publishes its marker receipt before admitting the provider.
         Ok(false) if target.guarded => check_checkout(
             target,
             WorkerRecoveryEvidence::Drained(disposition),
@@ -157,7 +206,7 @@ fn inspect_receipt(
     receipt: &WorkerExitReceipt,
     lost_guard: WorkerExitDisposition,
     log_failures: bool,
-    stop_orphans: bool,
+    stop_attempted: Option<&mut bool>,
 ) -> WorkerRecoveryEvidence {
     let inspect = || -> Result<WorkerRecoveryEvidence, String> {
         let drain_proven = receipt.disposition.proves_drain()
@@ -169,7 +218,7 @@ fn inspect_receipt(
             ));
         }
         let groups = receipt_groups_live(receipt);
-        let marked = probe_receipt_marker(receipt, !drain_proven && stop_orphans);
+        let marked = probe_receipt_marker(receipt, stop_attempted.filter(|_| !drain_proven));
         if matches!(groups, Ok(true)) || matches!(marked, Ok(true)) {
             return Ok(WorkerRecoveryEvidence::Fenced(
                 WorkerRecoveryReason::TrackedGroupsLive,
@@ -266,13 +315,16 @@ pub(super) fn target_marker_live(
 ) -> Result<bool, String> {
     match receipt_for(receipts, target)? {
         Some(receipt) if target.identity.as_ref() == Some(&receipt.leader) => {
-            probe_receipt_marker(&receipt, false)
+            probe_receipt_marker(&receipt, None)
         }
         _ => Ok(false),
     }
 }
 
-fn probe_receipt_marker(receipt: &WorkerExitReceipt, _stop_orphans: bool) -> Result<bool, String> {
+fn probe_receipt_marker(
+    receipt: &WorkerExitReceipt,
+    _stop_attempted: Option<&mut bool>,
+) -> Result<bool, String> {
     let Some(tracking) = &receipt.tracking else {
         return Ok(false);
     };
@@ -280,12 +332,13 @@ fn probe_receipt_marker(receipt: &WorkerExitReceipt, _stop_orphans: bool) -> Res
     {
         uuid::Uuid::parse_str(&tracking.marker)
             .map_err(|error| format!("invalid worker attempt marker: {error}"))?;
-        let probe = if _stop_orphans {
-            super::worker_guard::stop_marked_workers
-        } else {
-            super::worker_guard::marker_has_live_members
+        let result = match _stop_attempted {
+            Some(attempted) if !*attempted => {
+                super::worker_guard::stop_marked_workers(&tracking.marker, attempted)
+            }
+            _ => super::worker_guard::marker_has_live_members(&tracking.marker),
         };
-        probe(&tracking.marker).map_err(|error| format!("inspect worker attempt marker: {error}"))
+        result.map_err(|error| format!("inspect worker attempt marker: {error}"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -455,17 +508,7 @@ fn consume_committed_receipt(store: &TaskStore, receipts: &Path, target: &Worker
     let Some(session) = &target.session_id else {
         return;
     };
-    let settled = store
-        .get(&target.task_id)
-        .and_then(|task| {
-            task.sessions.iter().find(|row| {
-                row.task_session_id == *session && row.launch_identity == target.identity
-            })
-        })
-        .and_then(|row| row.worker.as_ref())
-        .and_then(|worker| worker.exit)
-        .is_some();
-    if settled {
+    if store.worker_recovery_exit_recorded(target) {
         let path = receipt_path(receipts, session);
         if let Err(error) = std::fs::remove_file(&path) {
             if error.kind() != ErrorKind::NotFound {
@@ -482,6 +525,16 @@ fn consume_committed_receipt(store: &TaskStore, receipts: &Path, target: &Worker
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    fn run_checks(
+        store: &mut TaskStore,
+        checks: Vec<RecoveryCheck>,
+        receipts: &Path,
+        leases: &TaskLeases,
+        startup: bool,
+    ) -> Vec<RecoveryCheck> {
+        reconcile(store, checks, receipts, leases, startup).unwrap()
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -549,23 +602,54 @@ mod tests {
             checkout_busy: true,
         };
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        let mut pending = reconcile(
+        let mut pending = run_checks(
             &mut store,
-            vec![RecoveryCheck {
-                target,
-                after_restart: true,
-            }],
+            vec![RecoveryCheck::new(target, true)],
             &receipts,
             &leases,
             true,
-        )
-        .unwrap();
+        );
         assert_eq!(
             store.get(&task_id).unwrap().worker_recovery_fences[0].reason,
             WorkerRecoveryReason::InspectionUnavailable
         );
-        receipt.tracking.as_mut().unwrap().marker = reliable_marker;
+        receipt.tracking.as_mut().unwrap().marker = reliable_marker.clone();
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+        let mut line = String::new();
+        // Absence of a marked process does not spend the grace sequence.
+        // Once a process gets it, later observations of the attempt are read-only.
+        for first in [true, false] {
+            let mut marked = Command::new("/bin/zsh")
+                .arg0(format!("/gitterm-worker/{reliable_marker}/zsh"))
+                .args(["-fc", "trap 'exit 0' TERM; print ready; read -r release"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let marked_input = marked.stdin.take().unwrap();
+            line.clear();
+            BufReader::new(marked.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ready\n");
+            pending = run_checks(&mut store, pending, &receipts, &leases, false);
+            assert_eq!(
+                store.get(&task_id).unwrap().worker_recovery_fences[0].reason,
+                WorkerRecoveryReason::TrackedGroupsLive
+            );
+            if first {
+                assert!(marked
+                    .try_wait()
+                    .unwrap()
+                    .expect("first sighting sent SIGTERM")
+                    .success());
+            } else {
+                assert!(marked.try_wait().unwrap().is_none());
+            }
+            drop(marked_input);
+            marked.wait().unwrap();
+        }
 
         let mut shell = Command::new("/bin/zsh");
         shell
@@ -583,7 +667,7 @@ mod tests {
                 "#,
                 "occupant",
             ])
-            .arg(checkout)
+            .arg(&checkout)
             .current_dir(root.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -610,7 +694,7 @@ mod tests {
             previous_child = child;
             // Keep the previous inode open so a replacement cannot reuse it.
             let before = fs::File::open(&store_path).unwrap();
-            pending = reconcile(&mut store, pending, &receipts, &leases, false).unwrap();
+            pending = run_checks(&mut store, pending, &receipts, &leases, false);
             writes += usize::from(
                 fs::metadata(&store_path).unwrap().ino() != before.metadata().unwrap().ino(),
             );
@@ -623,9 +707,59 @@ mod tests {
         assert_eq!(writes, 1);
         drop(input);
         occupant.wait().unwrap();
-        assert!(reconcile(&mut store, pending, &receipts, &leases, false)
-            .unwrap()
-            .is_empty());
+
+        // A detached, SIP-protected writer inherits the marker in its
+        // environment, but gets no zsh argv marker. Recovery can only fence it.
+        let mut shell = Command::new("/bin/bash");
+        shell
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"
+                cd "$1" || exit 1
+                while read -r line; do
+                    printf '%s\n' "$line" >> fixture-writes
+                    printf 'wrote\n'
+                done
+            "#,
+                "writer",
+            ])
+            .arg(&checkout)
+            .env("GITTERM_V6_WORKER_ATTEMPT", &reliable_marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut writer = shell.spawn().unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        let mut output = BufReader::new(writer.stdout.take().unwrap());
+        writeln!(input, "before recovery").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "wrote\n");
+        assert_eq!(probe_receipt_marker(&receipt, None), Ok(false));
+        pending = run_checks(&mut store, pending, &receipts, &leases, false);
+        assert!(matches!(
+            &store.get(&task_id).unwrap().worker_recovery_fences[0].reason,
+            WorkerRecoveryReason::CheckoutInUse { pid, command, .. }
+                if *pid == writer.id() && command == "bash"
+        ));
+        assert!(writer.try_wait().unwrap().is_none());
+        writeln!(input, "after recovery").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "wrote\n");
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+
+        assert!(run_checks(&mut store, pending, &receipts, &leases, false).is_empty());
         let row = store.get(&task_id).unwrap();
         assert!(row.worker_recovery_fences.is_empty());
         assert_eq!(row.lifecycle, TaskLifecycle::Interrupted);
@@ -638,6 +772,7 @@ mod tests {
 
     #[test]
     fn missing_receipt_uses_zero_signal_evidence_after_the_guard_is_gone() {
+        use gitterm_core::tasks::{TaskLifecycle, TaskWorktreeState};
         let root = tempfile::tempdir().unwrap();
         let mut command = std::process::Command::new("/bin/sleep");
         command.arg("10");
@@ -652,24 +787,35 @@ mod tests {
         }
         let mut child = command.spawn().unwrap();
         let observed = gitterm_core::worker_process::capture_identity(child.id());
-        let mut task =
-            gitterm_core::tasks::TaskStore::load(root.path().join("tasks.json")).unwrap();
+        let desktop = root.path().join("desktop");
+        let agent = root.path().join("agent");
+        let checkout = root.path().join("checkout");
+        for path in [&desktop, &agent, &checkout] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let (leases, mut task, ()) =
+            TaskLeases::open(&desktop, &agent, || Ok(()), |_, _| Ok(())).unwrap();
         let mut fixture: gitterm_core::tasks::TaskStoreDocument = serde_json::from_str(
             include_str!("../../tests/fixtures/stage45/tasks/old.tasks.json"),
         )
         .unwrap();
         let mut record = fixture.tasks.remove(0);
+        record.lifecycle = TaskLifecycle::Ready;
+        record.worktree.state = TaskWorktreeState::Ready;
+        record.worktree.path = Some(checkout);
         record.sessions.push(
             serde_json::from_value(serde_json::json!({
                 "task_session_id":"guard-death","label":"isolated guard",
                 "created_at":"fixture","updated_at":"fixture",
-                "launch_identity":observed.unwrap(),"worker":{"guarded":true}
+                "launch_identity":observed.unwrap(),"worker":{"guarded":true,"tracks_groups":true}
             }))
             .unwrap(),
         );
         let id = record.sessions[0].task_session_id.clone();
         let task_id = record.task_id.clone();
         task.insert(record).unwrap();
+        task.record_lifecycle_signal(&task_id, TaskLifecycle::Running, None, "fixture")
+            .unwrap();
         let target = task
             .worker_recovery_target_for_session(&task_id, &id)
             .unwrap();
@@ -683,7 +829,7 @@ mod tests {
             leader: target.identity.as_ref().unwrap().clone(),
             disposition: WorkerExitDisposition::DrainFailed,
             code: Some(1),
-            groups: None,
+            groups: Some(Vec::new()),
             tracking_failed: false,
             tracking: None,
             checkout_busy: false,
@@ -761,11 +907,20 @@ mod tests {
             inspect(root.path(), &target, true, true),
             WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
         );
-        let mut target = target;
-        target.tracks_groups = true;
+        assert!(run_checks(
+            &mut task,
+            vec![RecoveryCheck::new(target, true)],
+            root.path(),
+            &leases,
+            true,
+        )
+        .is_empty());
+        let record = task.get(&task_id).unwrap();
+        assert!(record.worker_recovery_fences.is_empty());
+        assert_eq!(record.lifecycle, TaskLifecycle::Interrupted);
         assert_eq!(
-            inspect(root.path(), &target, true, true),
-            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+            record.last_error.as_deref(),
+            Some("Agent restarted while this worker was active")
         );
     }
 }

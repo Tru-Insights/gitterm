@@ -1039,8 +1039,30 @@ async fn verify_killed_guard_folder_release(
         .host_action(HostAction::ReleaseWorkerFolder(unconfirmed))
         .await
         .is_err());
-    let released = rpc
+    let mut replacement = checkout_occupant(checkout);
+    let replacement_pid = replacement.id().unwrap();
+    let replacement_birth = capture_identity(replacement_pid)
+        .unwrap()
+        .birth
+        .parse()
+        .unwrap();
+    occupant.kill().await.unwrap();
+    let stale = rpc
         .host_action(HostAction::ReleaseWorkerFolder(with_occupant))
+        .await
+        .unwrap_err();
+    assert!(
+        stale.to_string().contains("worker recovery changed"),
+        "{stale}"
+    );
+    let with_replacement = action_with_reason(CheckoutInUse {
+        pid: replacement_pid,
+        command: "sleep".into(),
+        birth: Some(replacement_birth),
+    })
+    .expect("Release folder immediately published the replacement occupant");
+    let released = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(with_replacement))
         .await
         .unwrap();
     assert_eq!(
@@ -1051,9 +1073,9 @@ async fn verify_killed_guard_folder_release(
     let task = store.get("standalone-worker").unwrap();
     assert!(task.worker_recovery_fences.is_empty());
     assert!(matches!(task.worker_folder_releases[0].fence.reason,
-        CheckoutInUse { pid: recorded, .. } if recorded == pid));
-    assert!(occupant.try_wait().unwrap().is_none());
-    occupant.kill().await.unwrap();
+        CheckoutInUse { pid: recorded, .. } if recorded == replacement_pid));
+    assert!(replacement.try_wait().unwrap().is_none());
+    replacement.kill().await.unwrap();
 }
 
 fn checkout_occupant(checkout: &Path) -> tokio::process::Child {
