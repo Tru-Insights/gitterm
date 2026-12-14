@@ -1656,6 +1656,7 @@ fn adopt(
         return Err("Agent session identity is already saved in another workspace".into());
     }
     let w = &mut file.workspaces[i];
+    let acp = recipient.agent_chat_id.strip_prefix("acp-") == Some(recipient.session_uid.as_str());
     let mut next = crate::chat::resume::tab(
         &recipient.cwd,
         recipient.session_uid.clone(),
@@ -1671,7 +1672,8 @@ fn adopt(
                 .get(crate::local_agent::CHAT_ID)
                 .and_then(|v| v.as_str())
                 == Some(&recipient.agent_chat_id)
-            || (crate::local_agent::is_agent_tab(t)
+            || (!acp
+                && crate::local_agent::is_agent_tab(t)
                 && recipient.claude_session_id.is_some()
                 && t.chat_session_id == recipient.claude_session_id)
     }) {
@@ -1683,6 +1685,10 @@ fn adopt(
         if recipient.claude_session_id.is_some() {
             old.chat_session_id = recipient.claude_session_id.clone();
         }
+    } else if acp {
+        // ACP saves its backend and provider settings before requesting an open.
+        // A registration alone does not carry the configuration to recreate it.
+        return Ok(None);
     } else {
         w.tabs.push(next);
     }
@@ -2273,6 +2279,52 @@ mod tests {
         assert_eq!(adopt(&mut file, &new).unwrap(), Some(0));
         assert_eq!(file.workspaces[0].tabs.len(), 2);
     }
+    #[test]
+    fn acp_adoption_updates_its_saved_tab_without_creating_a_claude_tab() {
+        use gitterm_core::chat::types::{AcpAgent, AgentBackendConfig};
+
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{"name": "Garden", "abbrev": "A", "dir": "/host/work",
+                "color": "blue", "tabs": []}]
+        }))
+        .unwrap();
+        let session_uid = chat().session_uid;
+        let recipient = gitterm_core::tasks::AgentDeliveryRecipient {
+            agent_chat_id: format!("acp-{session_uid}"),
+            session_uid: session_uid.clone(),
+            workspace: "Garden".into(),
+            cwd: "/host/repo".into(),
+            claude_session_id: Some("acp-provider".into()),
+        };
+        assert_eq!(adopt(&mut file, &recipient).unwrap(), None);
+        assert!(file.workspaces[0].tabs.is_empty());
+
+        let mut tab = crate::chat::resume::tab(&recipient.cwd, session_uid, None);
+        let config = AgentBackendConfig::Acp {
+            agent: AcpAgent::OpenCode,
+            model: "fixture-model".into(),
+            mode: None,
+            effort: None,
+        };
+        tab.agent_config = Some(config);
+        file.workspaces[0].tabs.push(tab);
+
+        assert_eq!(adopt(&mut file, &recipient).unwrap(), Some(0));
+        assert_eq!(file.workspaces[0].tabs.len(), 1);
+        let tab = &file.workspaces[0].tabs[0];
+        assert!(matches!(
+            tab.agent_config.as_ref(),
+            Some(AgentBackendConfig::Acp {
+                agent: AcpAgent::OpenCode,
+                model,
+                mode: None,
+                effort: None,
+            }) if model == "fixture-model"
+        ));
+        assert_eq!(tab.chat_session_id.as_deref(), Some("acp-provider"));
+    }
+
     #[derive(Default)]
     struct Fake {
         catalog: Option<Vec<AgentWorkspace>>,

@@ -6,7 +6,7 @@ pub(crate) mod agent_fixture;
 #[cfg(test)]
 mod auth;
 mod background;
-pub(crate) use acp::live_acp_catalog;
+pub(crate) use acp::{host_attention as acp_host_attention, live_acp_catalog};
 mod checkout;
 mod controls;
 pub(crate) use controls::delegation_workspace;
@@ -52,6 +52,7 @@ use gitterm_gpui_chat::{
     adapter::{Admission, AttemptId, ChatAdapter, Receipt, Update},
     events::{Entry, Record},
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
     Render, Styled, Window, div,
@@ -510,6 +511,9 @@ pub(crate) struct ChatPane {
     persisted_id: Option<String>,
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
+    acp_visible: tokio::sync::watch::Sender<bool>,
+    acp_attention_owner: Option<gpui::EntityId>,
+    acp_read_only: Option<String>,
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
@@ -538,6 +542,14 @@ impl EventEmitter<SavedChat> for ChatPane {}
 impl EventEmitter<TurnEnded> for ChatPane {}
 impl EventEmitter<gitterm_gpui_chat::model::roster::RosterOutcome> for ChatPane {}
 impl ChatPane {
+    pub(crate) fn set_acp_visible(&self, visible: bool) {
+        self.acp_visible.send_if_modified(|previous| {
+            let changed = *previous != visible;
+            *previous = visible;
+            changed
+        });
+    }
+
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.view
             .update(cx, |view, cx| view.focus_composer(window, cx));
@@ -693,6 +705,9 @@ impl ChatPane {
             persisted_id: None,
             _history_load: None,
             saved,
+            acp_visible: tokio::sync::watch::channel(false).0,
+            acp_attention_owner: None,
+            acp_read_only: None,
             view,
             pending: vec![],
             shutdown,
@@ -883,17 +898,27 @@ impl ChatPane {
         host: Option<&crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Receipt {
+        if let Some(reason) = &self.acp_read_only {
+            return Receipt::rejected(reason.clone());
+        }
         if self.defaults_loading {
             return Receipt::rejected("Chat settings are still loading");
         }
         if self.history_loading {
             return Receipt::rejected("Saved chat history is still loading");
         }
+        if self.is_live_acp()
+            && self.controller.runtime.is_none()
+            && matches!(&intent, ChatIntent::Send { .. })
+        {
+            self.resume_error = None;
+        }
         if let Some(error) = &self.resume_error {
             return Receipt::rejected(error.clone());
         }
-        if (self.durable_host_workspace_uid().is_some()
-            || (self.is_agent_local() && self.live_tab.is_some()))
+        if !self.is_live_acp()
+            && (self.durable_host_workspace_uid().is_some()
+                || (self.is_agent_local() && self.live_tab.is_some()))
             && !self.durable_open_saved
             && let ChatIntent::Send { text, images } = &intent
         {
@@ -1137,7 +1162,7 @@ impl ChatPane {
             self.controller.config.backend(),
             gitterm_core::chat::types::AgentBackend::Acp(_)
         ) {
-            return self.launch_acp(host, cx);
+            return self.launch_acp(cx);
         }
         if self.is_agent_local() {
             let binding = crate::local_agent::ready_binding(cx)
@@ -1251,6 +1276,9 @@ impl ChatPane {
             persisted_id: None,
             _history_load: None,
             saved,
+            acp_visible: tokio::sync::watch::channel(false).0,
+            acp_attention_owner: None,
+            acp_read_only: None,
             view,
             pending: vec![],
             shutdown,
@@ -1371,6 +1399,9 @@ impl ChatPane {
             .is_some_and(|binding| !binding.agent_local)
     }
     pub(crate) fn is_agent_local(&self) -> bool {
+        if self.is_live_acp() {
+            return self.controller.remote;
+        }
         if let Some(binding) = &self.remote {
             return binding.agent_local;
         }
@@ -1394,6 +1425,11 @@ impl ChatPane {
             .update(cx, |view, cx| view.note_warning(notice, cx));
     }
     pub(crate) fn is_working(&self) -> bool {
+        if !*self.acp_visible.borrow()
+            && let Some(busy) = self.notification_attention.acp_busy()
+        {
+            return busy;
+        }
         matches!(
             self.controller.adapter.state().state,
             gitterm_core::chat::types::AgentSessionState::Streaming
@@ -1467,7 +1503,7 @@ impl ChatPane {
             return false;
         }
         self.agent_delivery_open_failed(cx);
-        if !agent_owns_recorder {
+        if !agent_owns_recorder && self.acp_read_only.is_none() {
             self.cleanup_turn_snapshots(cx);
         }
         self.view.update(cx, |view, cx| {
@@ -1505,9 +1541,14 @@ impl ChatPane {
         {
             self.preview_start = None;
         }
-        if let Err(error) = self.stop_restoring_remote() {
-            eprintln!("Stop restoring remote chat: {error:#}");
-            self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
+        let (stopped, label) = if self.is_live_acp() {
+            (self.stop_acp(cx), "Stop agent chat")
+        } else {
+            (self.stop_restoring_remote(), "Stop restoring remote chat")
+        };
+        if let Err(error) = stopped {
+            eprintln!("{label}: {error:#}");
+            self.show_notice(format!("{label}: {error:#}"), cx);
             return false;
         }
         self.send_after_save = None;
@@ -1518,12 +1559,14 @@ impl ChatPane {
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
+        self.unregister_acp_attention(cx);
         self.controller.ready = false;
         self.finish_chat_facts(cx);
         self.shutdown_runtime(cx);
         true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
+        self.unregister_acp_attention(cx);
         #[cfg(unix)]
         {
             self.preview_start = None;
@@ -1588,13 +1631,13 @@ impl ChatPane {
         if let Some(id) = self.controller.adapter.state().session_id.clone() {
             self.saved.session_id = Some(id);
         }
-        if !self.controller.live
-            || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
+        if !self.controller.live {
+            self.saved.records = self.project_records();
+            cx.emit(self.saved.clone());
+        } else if !self.is_live_acp()
+            && self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
         {
             self.saved.records = self.project_records();
-        }
-        if !self.controller.live {
-            cx.emit(self.saved.clone());
         }
         cx.notify();
     }
@@ -1826,6 +1869,24 @@ impl ChatPane {
         let previous_settings = self.controller.adapter.state().acknowledged.clone();
         let update = match event {
             RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries }) => {
+                if self
+                    .controller
+                    .adapter
+                    .state()
+                    .history_ticket(
+                        self.controller.target.clone(),
+                        self.controller.config.backend(),
+                    )
+                    .is_none()
+                {
+                    // The replacement runtime's history covers the old timeline.
+                    // Keep the old projection until that history arrives.
+                    self.pending.push(self.controller.adapter.reset_history());
+                    let _ = self.controller.adapter.begin_history(
+                        self.controller.target.clone(),
+                        self.controller.config.clone(),
+                    );
+                }
                 let delegations = self.history_delegations(cx);
                 self.controller
                     .apply_acp_history(source, entries, &delegations)
@@ -1892,7 +1953,7 @@ impl ChatPane {
             ) {
                 self.history_loading = false;
                 if let Some(error) = self.resume_error.clone() {
-                    self.resume_failed(error, cx);
+                    self.acp_open_failed(error, cx);
                 }
                 return;
             }
@@ -1983,6 +2044,51 @@ impl ChatPane {
             let mut batch = Vec::with_capacity(batch_size);
             while events.recv_many(&mut batch, batch_size).await != 0 {
                 let full_batch = batch_size > 1 && batch.len() == batch_size;
+                if batch_size == 1
+                    && matches!(
+                        batch.first(),
+                        Some(RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { .. }))
+                    )
+                {
+                    let RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries }) =
+                        batch.pop().expect("one replay event")
+                    else {
+                        unreachable!();
+                    };
+                    let Ok(delegations) = pane.update(cx, |pane, cx| pane.history_delegations(cx))
+                    else {
+                        break;
+                    };
+                    let replay = cx
+                        .background_executor()
+                        .spawn(async move { acp::build_acp_replay(entries, &delegations) })
+                        .await;
+                    if pane
+                        .update(cx, |pane, cx| {
+                            if pane.controller.source != source {
+                                return;
+                            }
+                            if !pane.history_loading && pane.saved.session_id.is_some() {
+                                let _ = pane.controller.adapter.begin_history(
+                                    pane.controller.target.clone(),
+                                    pane.controller.config.clone(),
+                                );
+                            }
+                            pane.history_loading = false;
+                            if let Some(update) =
+                                pane.controller.complete_acp_replay(&source, replay)
+                            {
+                                pane.saved.records.clear();
+                                pane.pending.push(update);
+                                pane.changed(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if pane
                     .update(cx, |pane, cx| {
                         #[cfg(test)]
@@ -2012,7 +2118,7 @@ impl ChatPane {
             });
         })
         .detach();
-        if !waiting_for_preview {
+        if !waiting_for_preview && self.acp_read_only.is_none() {
             let view = self.view.clone();
             cx.defer(move |cx| view.update(cx, |view, cx| view.set_read_only(None, cx)));
         }
@@ -2199,6 +2305,7 @@ enum ShutdownCommand {
     ),
     Session(OwnedRuntime),
     StopRemote(Box<remote::PendingStop>),
+    StopAcp(FactsJob),
     Persist(
         gitterm_core::desktop_store::Receipt<()>,
         std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -2278,6 +2385,12 @@ impl RuntimeShutdown {
                             errors.push(error);
                         }
                     }
+                    ShutdownCommand::StopAcp(stop) => {
+                        if let Err(error) = stop() {
+                            eprintln!("Stop ACP chat: {error}");
+                            errors.push(error);
+                        }
+                    }
                     ShutdownCommand::Session(mut session) => {
                         if let Err(error) = executor.block_on(session.completed()) {
                             eprintln!("Reap preview Claude: {error}");
@@ -2346,7 +2459,8 @@ impl RuntimeShutdown {
                 | ShutdownCommand::SnapshotMaintenance(_)
                 | ShutdownCommand::Drain(_)
                 | ShutdownCommand::Persist(..)
-                | ShutdownCommand::StopRemote(_) => unreachable!(),
+                | ShutdownCommand::StopRemote(_)
+                | ShutdownCommand::StopAcp(_) => unreachable!(),
                 #[cfg(test)]
                 ShutdownCommand::Wait(_) => unreachable!(),
             })
@@ -2384,6 +2498,15 @@ impl Drop for RuntimeShutdown {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_live_acp() {
+            self.set_acp_visible(true);
+        }
+        if self.is_live_acp() && self.history_loading && self.controller.runtime.is_none() {
+            let pane = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = pane.update(cx, |pane, cx| pane.load_acp_history(cx));
+            });
+        }
         self.view.update(cx, |view, cx| {
             view.set_appearance(crate::theme::chat_appearance(cx), cx);
             view.set_width(crate::theme::chat_width(cx), cx);
@@ -2426,6 +2549,15 @@ impl Render for ChatPane {
             self.show_cards(cx);
         }
         div()
+            .when(self.acp_read_only.is_some(), |pane| {
+                pane.capture_any_mouse_down(cx.listener(
+                    |pane, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.button == gpui::MouseButton::Left {
+                            pane.reopen_acp_history(cx);
+                        }
+                    },
+                ))
+            })
             .on_action(
                 cx.listener(|pane, _: &crate::app_menus::Escape, window, cx| {
                     if !pane
@@ -2444,7 +2576,11 @@ impl Render for ChatPane {
                     gpui_component::button::Button::new("stop-agent-chat")
                         .label("Stop chat")
                         .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.stop_agent_chat(cx);
+                            if pane.is_live_acp() {
+                                pane.stop_runtime(cx);
+                            } else {
+                                pane.stop_agent_chat(cx);
+                            }
                         })),
                 )
             }))

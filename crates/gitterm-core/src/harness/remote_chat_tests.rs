@@ -161,6 +161,7 @@ async fn finished(task: tokio::task::JoinHandle<()>) {
 }
 fn opened(head_seq: u64, gap: bool) -> ClaudeChatFrame {
     ClaudeChatFrame::Opened(ClaudeChatOpened {
+        runtime_generation: None,
         chat_id: "fixture-chat".into(),
         attached: true,
         claude_session_id: "fixture-session".into(),
@@ -656,6 +657,7 @@ fn link() -> (
         durable_open: false,
         read_only_reason: None,
         last_seq: 0,
+        runtime_generation: None,
         replay_only: false,
         open_requests: std::collections::HashSet::new(),
         queued: VecDeque::new(),
@@ -663,12 +665,14 @@ fn link() -> (
         shutdown_requested: None,
         disconnected: false,
         backoff: RECONNECT_FIRST_DELAY,
+        visibility: None,
     };
     (link, events_rx)
 }
 
 fn opened_info(head_seq: u64, gap: bool) -> ClaudeChatOpened {
     ClaudeChatOpened {
+        runtime_generation: None,
         chat_id: "chat-1".into(),
         attached: true,
         claude_session_id: "s1".into(),
@@ -752,6 +756,97 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> Vec<HarnessEvent> {
         out.push(ev);
     }
     out
+}
+
+#[tokio::test]
+async fn hidden_chat_detaches_and_resumes_at_its_last_event() {
+    let (calls, mut received) = mpsc::unbounded_channel();
+    let (commands, input) = mpsc::unbounded_channel();
+    let (events, mut output) = mpsc::unbounded_channel();
+    let (visibility, visible) = tokio::sync::watch::channel(true);
+    let link = RemoteChatLink::new(
+        Transport {
+            config: RemoteAgentClientConfig {
+                remote_id: "fixture".into(),
+                name: "fixture".into(),
+                endpoint: "http://127.0.0.1:1".into(),
+                token_ref: "env:UNUSED".into(),
+            },
+            persistent: true,
+            calls,
+        },
+        "fixture".into(),
+        "fixture".into(),
+        "{}".into(),
+        input,
+        events,
+        None,
+    )
+    .with_visibility(visible);
+    let task = tokio::spawn(link.run());
+    let Call::Attach { frames, .. } = recv(&mut received).await else {
+        panic!("first attach");
+    };
+    frames.send(Ok(opened(0, false))).unwrap();
+    let delta = HarnessEvent::TextDelta("visible".into());
+    frames
+        .send(Ok(ClaudeChatFrame::Event {
+            json: wire(&delta),
+            seq: 1,
+            redelivered: false,
+        }))
+        .unwrap();
+    assert_eq!(recv(&mut output).await, delta);
+    visibility.send(false).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), frames.closed())
+        .await
+        .unwrap();
+    assert!(received.try_recv().is_err());
+    assert!(output.try_recv().is_err());
+    visibility.send(true).unwrap();
+    let Call::Attach { open, .. } = recv(&mut received).await else {
+        panic!("reattach");
+    };
+    assert_eq!(
+        open,
+        ClaudeChatOpen::Chat {
+            chat_id: "fixture-chat".into(),
+            after_seq: Some(1)
+        }
+    );
+    drop(commands);
+    finished(task).await;
+}
+
+#[test]
+fn a_restarted_acp_runtime_forces_a_gap_even_when_the_old_cursor_fits() {
+    let (mut link, mut events) = link();
+    let mut old = opened_info(3, false);
+    old.runtime_generation = Some("old".into());
+    assert!(link.on_opened(old));
+    let mut replacement = opened_info(12, false);
+    replacement.runtime_generation = Some("replacement".into());
+    assert!(link.on_opened(replacement));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        HarnessEvent::RemoteReconnected {
+            machine: "mini".into(),
+            history_gap: true,
+        }
+    );
+    assert!(!link.replay_only);
+}
+
+#[test]
+fn acp_start_accepts_additive_wire_fields() {
+    assert!(serde_json::from_value::<RemoteAcpChatStart>(json!({
+        "workspace_uid": "fixture-workspace",
+        "session_uid": "fixture-chat",
+        "cwd": "/fixture",
+        "config": {"backend": "acp", "agent": "opencode", "model": ""},
+        "next_version_field": true,
+    }))
+    .is_ok());
 }
 
 #[test]

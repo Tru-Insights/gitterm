@@ -19,6 +19,7 @@ mod store_tests;
 pub(super) struct LiveTab {
     pub services: ServiceContext,
     pub workspace_name: String,
+    pub workspace_uid: Option<String>,
     pub workspace_dir: String,
     pub tab: WorkspaceTabConfig,
     pub location: Option<gitterm_core::remote::config::WorkspaceLocationConfig>,
@@ -33,6 +34,7 @@ impl LiveTab {
         Self {
             services,
             workspace_name: workspace.name.clone(),
+            workspace_uid: workspace.workspace_uid.clone(),
             workspace_dir: workspace.dir.clone(),
             tab,
             location: workspace.location.clone(),
@@ -269,6 +271,7 @@ impl ChatPane {
             && live.workspace_dir == previous.dir
         {
             live.workspace_name = next.name.clone();
+            live.workspace_uid = next.workspace_uid.clone();
             live.workspace_dir = next.dir.clone();
             live.location = next.location.clone();
             live.legacy_session = next
@@ -470,6 +473,7 @@ impl ChatPane {
             .agent_config
             .clone()
             .context("Saved chat has no recorded backend configuration")?;
+        let acp = matches!(config.backend(), AgentBackend::Acp(_));
         anyhow::ensure!(
             config.backend() == AgentBackend::Claude
                 || (policy::is_live(cx) && matches!(config.backend(), AgentBackend::Acp(_))),
@@ -494,7 +498,9 @@ impl ChatPane {
             })
             .unwrap_or_else(|| PathBuf::from(&tab.dir));
         let mut pane = Self::new_with_defaults(shutdown, preview, cwd, false, window, cx);
-        pane.bind_remote(remote, cx);
+        if !acp {
+            pane.bind_remote(remote, cx);
+        }
         pane.controller.target.session_uid = tab
             .session_uid
             .clone()
@@ -551,6 +557,9 @@ impl ChatPane {
                     .context("Saved ACP history cannot be restored")?;
             }
             pane.configure_acp(config, cx);
+            if pane.controller.config.read_only_note().is_none() {
+                pane.register_acp_attention(cx);
+            }
             if restoring && !crate::safe_mode::active(cx) {
                 pane.history_loading = true;
             }
@@ -810,6 +819,7 @@ impl ChatPane {
         self.rejected_agent_open = false;
         self.failed_agent_open = None;
         if let Some(tab) = &mut self.live_tab {
+            tab.tab.extra.remove(super::acp::OWNER_WORKSPACE_UID);
             tab.tab.chat_session_id = None;
             tab.tab.session_uid = Some(self.saved.uid.clone());
             tab.tab.repo_dir = Some(self.saved.cwd.to_string_lossy().into_owned());

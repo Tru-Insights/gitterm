@@ -1167,6 +1167,8 @@ fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut Test
                 session_uid: uid.clone(),
                 busy: true,
                 turn_ended: false,
+                acp_attention: None,
+                acp_awaiting_input: None,
                 rate_limit_json: None,
             },
             cx,

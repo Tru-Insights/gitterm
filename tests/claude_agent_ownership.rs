@@ -44,6 +44,7 @@ async fn open(
         message: Some(Message::Attach(ClaudeChatAttach {
             chat_id: String::new(),
             after_seq: None,
+            runtime_generation: None,
             start_json: json!({
                 "workspace_uid": WORKSPACE,
                 "session_uid": SESSION,

@@ -75,7 +75,7 @@ pub trait PhoneHost: Send + Sync {
     }
     /// Complete admission through the host's authoritative command/permission path.
     fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
-        if !self.chat_available(&chat) {
+        if chat.is_acp() || !self.chat_available(&chat) {
             return Box::pin(async { Err("chat is not running".into()) });
         }
         let request = chat.phone_request_instance(&command);

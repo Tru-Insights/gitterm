@@ -1,3 +1,22 @@
+//! The desktop links the ACP client transport and shared replay projection.
+//!
+//! ```
+//! use gitterm_core::harness::acp::ACP_PROTOCOL_VERSION;
+//! assert_eq!(ACP_PROTOCOL_VERSION, 1);
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_worker_session_harness;
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_hosted_session_harness;
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_session_harness;
+//! ```
+
 #![cfg(target_os = "macos")]
 extern crate gpui_kit as gpui;
 
@@ -257,6 +276,7 @@ pub struct Shell {
     settings_subscription: Option<Subscription>,
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
+    visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
     find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
@@ -595,6 +615,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
                         shell.owner.update(cx, |owner, cx| {
@@ -824,6 +845,7 @@ impl Shell {
             settings_subscription: None,
             new_work_subscription: None,
             find_state: Default::default(),
+            visible_acp: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
             find_expiry: std::cell::Cell::new(None),
@@ -932,6 +954,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
+        shell.sync_acp_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
@@ -958,6 +981,58 @@ impl Shell {
         shell.sync_task_directories(cx);
         Ok(shell)
     }
+    fn sync_acp_visibility(&self, show: bool, cx: &App) {
+        let active = self.active_workspace(cx);
+        let next: HashMap<_, _> = self
+            .workspaces
+            .iter()
+            .filter(|state| show && Some(state.workspace.id) == active)
+            .flat_map(|state| {
+                state
+                    .panes
+                    .iter()
+                    .filter_map(move |(id, pane)| match &pane.read(cx).content {
+                        pane::PaneContent::PreviewChat(chat)
+                            if chat.read(cx).is_live_acp()
+                                && content_pane_visible(state, id, cx) =>
+                        {
+                            Some((chat.entity_id(), chat.downgrade()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let mut previous = self.visible_acp.borrow_mut();
+        for (id, chat) in &*previous {
+            if !next.contains_key(id)
+                && let Some(chat) = chat.upgrade()
+            {
+                chat.read(cx).set_acp_visible(false);
+            }
+        }
+        for (id, chat) in &next {
+            if !previous.contains_key(id)
+                && let Some(chat) = chat.upgrade()
+            {
+                chat.read(cx).set_acp_visible(true);
+            }
+        }
+        *previous = next;
+    }
+
+    fn retry_visible_read_only_acp(&self, cx: &mut Context<Self>) {
+        for chat in self
+            .visible_acp
+            .borrow()
+            .values()
+            .filter_map(|chat| chat.upgrade())
+        {
+            if chat.read(cx).can_reopen_acp_history(cx) {
+                chat.update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
+        }
+    }
+
     fn sync_content_selection(&self, cx: &mut Context<Self>) {
         let find_selected = self.active_workspace(cx).is_some()
             && self
@@ -965,6 +1040,7 @@ impl Shell {
                 .borrow()
                 .selected(&self.find_owner(cx))
                 .is_some();
+        self.sync_acp_visibility(!find_selected, cx);
         let mut visible: Vec<String> = self
             .workspaces
             .iter()
@@ -1494,6 +1570,12 @@ impl Shell {
     /// selected task's sessions.
     fn select_session_id(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.activate_session_id(id, window, cx) {
+            if let Some(pane) = self.active_chat_pane(cx)
+                && let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
+            {
+                chat.clone()
+                    .update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
             self.persist_live_selection(workspace, Some(id), cx);
         }
     }

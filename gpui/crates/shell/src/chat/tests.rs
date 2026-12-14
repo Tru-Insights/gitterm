@@ -1978,6 +1978,7 @@ fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
         pane.live_tab = Some(resume::LiveTab {
             services,
             workspace_name: "Facts".into(),
+            workspace_uid: None,
             workspace_dir: dir.path().display().to_string(),
             location: None,
             legacy_session: None,
