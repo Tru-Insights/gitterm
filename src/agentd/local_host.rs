@@ -619,6 +619,21 @@ impl LocalHost {
         }
     }
 
+    pub(super) fn hosted_claude_sessions(&self) -> HashSet<String> {
+        self.chats
+            .upgrade()
+            .into_iter()
+            .flat_map(|chats| chats.list())
+            .filter_map(|chat| chat.claude_session_id)
+            .chain(
+                self.pane_chats()
+                    .into_iter()
+                    .filter(|pane| !pane.remote)
+                    .filter_map(|pane| pane.chat_session_id),
+            )
+            .collect()
+    }
+
     #[allow(clippy::result_large_err)]
     pub(super) fn set_pane_chats(
         &self,

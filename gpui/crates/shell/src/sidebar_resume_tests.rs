@@ -123,9 +123,12 @@ fn work_sidebar_find_sidebar_live_go_to_closed_owner_and_focus_child(cx: &mut Te
 }
 
 #[gpui::test]
-fn work_sidebar_find_sidebar_live_index_older_chats_writes_and_refreshes(cx: &mut TestAppContext) {
-    if child("work_sidebar_find_sidebar_live_index_older_chats_writes_and_refreshes") { return; }
+fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &mut TestAppContext) {
+    if child("work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts") {
+        return;
+    }
     use crate::find_sidebar::FindOutcome;
+    use gitterm_core::{chat_facts, chats::ChatBackend};
     cx.background_executor.allow_parking();
     let _fake = LiveFake::new();
     let (fixture, git) = fixture();
@@ -133,9 +136,37 @@ fn work_sidebar_find_sidebar_live_index_older_chats_writes_and_refreshes(cx: &mu
     let (config, _) = fixture.config();
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
-    let services = Arc::new(ServiceContext::production(&fixture.iced, "backfill-test").unwrap().for_gpui_live());
-    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
-    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
+    let services = Arc::new(
+        ServiceContext::production(&fixture.iced, "backfill-test")
+            .unwrap()
+            .for_gpui_live(),
+    );
+    let agent = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&agent, &fixture);
+    let host = cx
+        .update(|cx| {
+            TaskHostOwner::start_agent_tasks_for_test(
+                config,
+                lock,
+                services.clone(),
+                true,
+                agent.clone(),
+                cx,
+            )
+        })
+        .unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
+        crate::pr_live::LivePrs::install(services, true, host.read(cx).pr_watch_link(), cx);
+    });
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+        })
+        .unwrap();
+    mirror_until(&mut peer, cx, |command| {
+        matches!(command, MirrorCommand::Ready)
+    });
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let projects = home.join(".claude/projects/placeholder");
     std::fs::create_dir_all(&projects).unwrap();
@@ -143,21 +174,67 @@ fn work_sidebar_find_sidebar_live_index_older_chats_writes_and_refreshes(cx: &mu
     for (id, work) in [("placeholder-work", true), ("placeholder-find", false)] {
         let transcript = json!({"type":"user", "cwd":git.repo, "timestamp":"2026-01-01T00:00:00Z", "message":{"content":"Implement TRU-274 placeholder"}}).to_string()+"\n";
         std::fs::write(projects.join(format!("{id}.jsonl")), transcript).unwrap();
+        let path = chat_facts::facts_path(
+            &chat_facts::facts_dir(&fixture.iced),
+            ChatBackend::Claude,
+            id,
+        )
+        .unwrap();
+        // Stand in for the agent's persisted result while GPUI still has a stale index.
+        chat_facts::write_facts(
+            &path,
+            &chat_facts::ChatFacts {
+                backfilled: true,
+                documents_backfilled: true,
+                issue_keys: vec!["TRU-274".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        *agent.action_reply.lock().unwrap() = Some(json!(chat_facts::runtime::BackfillReport {
+            scanned: 1,
+            ..Default::default()
+        }));
         shell.update_in(vcx, |shell, window, cx| {
             shell.find_home = Some(home.clone());
-            if work { shell.work_outcome(&crate::work_sidebar::WorkSidebarOutcome::IndexOlderChats, window, cx); }
-            else { let owner = shell.find_owner(cx); shell.find_outcome(&owner, &FindOutcome::IndexOlderChats, window, cx); }
+            shell.workspaces[0].store.regions.sidebar_mode = crate::SidebarMode::Find;
+            shell.workspaces[0].store.regions.sidebar_collapsed = false;
+            sidebar_index(
+                shell,
+                vec![sidebar_entry(id, &git.repo, ChatBackend::Claude)],
+            );
+            if work {
+                shell.work_outcome(
+                    &crate::work_sidebar::WorkSidebarOutcome::IndexOlderChats,
+                    window,
+                    cx,
+                );
+            } else {
+                let owner = shell.find_owner(cx);
+                shell.find_outcome(&owner, &FindOutcome::IndexOlderChats, window, cx);
+            }
             assert!(shell.chat_backfill_running);
         });
-        wait_until(vcx, |cx| shell.read_with(cx, |shell, _| !shell.chat_backfill_running));
-        let facts = gitterm_core::chat_facts::load_facts(&fixture.iced.join(format!("chat-meta/claude-{id}.json"))).unwrap().unwrap();
-        assert!(facts.backfilled && facts.documents_backfilled);
-        assert_eq!(facts.issue_keys, ["TRU-274"]);
-        wait_until(vcx, |cx| shell.read_with(cx, |shell, _| shell.find_state.borrow().index(&None).is_some_and(|index| index.entries.iter().any(|e| e.id == id && e.facts.is_some()))));
+        wait_until(vcx, |cx| {
+            shell.read_with(cx, |shell, _| !shell.chat_backfill_running)
+        });
+        wait_until(vcx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell.find_state.borrow().index(&None).is_some_and(|index| {
+                    index.entries.iter().any(|e| {
+                        e.id == id
+                            && e.facts.as_ref().is_some_and(|facts| {
+                                facts.backfilled
+                                    && facts.documents_backfilled
+                                    && facts.issue_keys == ["TRU-274"]
+                            })
+                    })
+                })
+            })
+        });
     }
     host.update(vcx, |host, cx| host.quit(cx));
 }
-
 
 fn sidebar_review_catalog(fixture: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
     let path = fixture.iced.join("workspaces.json");
