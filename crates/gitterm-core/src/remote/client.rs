@@ -56,6 +56,11 @@ pub enum ClaudeChatOpen {
         chat_id: String,
         after_seq: Option<u64>,
     },
+    AcpChat {
+        chat_id: String,
+        after_seq: u64,
+        runtime_generation: String,
+    },
     Start {
         start_json: String,
     },
@@ -72,6 +77,7 @@ pub struct ClaudeChatOpened {
     pub head_seq: u64,
     /// The events after the requested seq are gone: reload the history.
     pub gap: bool,
+    pub runtime_generation: Option<String>,
     pub read_only_reason: Option<String>,
 }
 
@@ -980,6 +986,41 @@ impl RemoteAgentBackend {
         open: ClaudeChatOpen,
         commands_json: tokio::sync::mpsc::UnboundedReceiver<String>,
     ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
+        self.attach_chat_stream(open, commands_json, false).await
+    }
+
+    pub async fn acp_chat_attach(
+        &self,
+        open: ClaudeChatOpen,
+        commands_json: tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
+        self.attach_chat_stream(open, commands_json, true).await
+    }
+
+    pub async fn stop_acp_chat(
+        &self,
+        session_uid: String,
+        close_tab: bool,
+    ) -> Result<(), RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::StopAcpChatRequest {
+            session_uid,
+            close_tab,
+        });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .stop_acp_chat(request)
+            .await
+            .map_err(|error| rpc_failed("stop_acp_chat", error))?;
+        Ok(())
+    }
+
+    async fn attach_chat_stream(
+        &self,
+        open: ClaudeChatOpen,
+        commands_json: tokio::sync::mpsc::UnboundedReceiver<String>,
+        acp: bool,
+    ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
         let channel = connect_long_lived_channel(&self.config.endpoint).await?;
@@ -988,11 +1029,23 @@ impl RemoteAgentBackend {
                 chat_id,
                 after_seq,
                 start_json: String::new(),
+                runtime_generation: None,
+            },
+            ClaudeChatOpen::AcpChat {
+                chat_id,
+                after_seq,
+                runtime_generation,
+            } => ClaudeChatAttach {
+                chat_id,
+                after_seq: Some(after_seq),
+                start_json: String::new(),
+                runtime_generation: Some(runtime_generation),
             },
             ClaudeChatOpen::Start { start_json } => ClaudeChatAttach {
                 chat_id: String::new(),
-                after_seq: None,
+                after_seq: acp.then_some(0),
                 start_json,
+                runtime_generation: None,
             },
         };
         let first = ClaudeChatClientMessage {
@@ -1007,17 +1060,23 @@ impl RemoteAgentBackend {
         );
         let mut request = Request::new(outbound);
         self.authorize(&mut request)?;
-        let stream = match GitTermAgentClient::new(channel).claude_chat(request).await {
+        let mut client = GitTermAgentClient::new(channel);
+        let (operation, response) = if acp {
+            ("acp_chat", client.acp_chat(request).await)
+        } else {
+            ("claude_chat", client.claude_chat(request).await)
+        };
+        let stream = match response {
             Ok(response) => response.into_inner(),
             Err(status) if status.code() == tonic::Code::NotFound => {
                 return Err(RemoteAgentClientError::not_found(format!(
-                    "claude_chat attach: {}",
+                    "{operation} attach: {}",
                     status.message()
                 )))
             }
-            Err(err) => return Err(rpc_failed("claude_chat attach", err)),
+            Err(err) => return Err(rpc_failed(operation, err)),
         };
-        Ok(Box::pin(stream.map(|item| {
+        Ok(Box::pin(stream.map(move |item| {
             item.map(|message| match message.opened {
                 Some(opened) => ClaudeChatFrame::Opened(ClaudeChatOpened {
                     chat_id: opened.chat_id,
@@ -1025,6 +1084,7 @@ impl RemoteAgentBackend {
                     claude_session_id: opened.claude_session_id,
                     head_seq: opened.head_seq,
                     gap: opened.gap,
+                    runtime_generation: opened.runtime_generation,
                     read_only_reason: opened.read_only_reason,
                 }),
                 None => ClaudeChatFrame::Event {
@@ -1033,7 +1093,7 @@ impl RemoteAgentBackend {
                     redelivered: message.redelivered,
                 },
             })
-            .map_err(|err| RemoteAgentClientError::new(format!("claude_chat stream: {err:?}")))
+            .map_err(|err| RemoteAgentClientError::new(format!("{operation} stream: {err:?}")))
         })))
     }
 

@@ -85,25 +85,61 @@ pub fn acquire(source: &Path) -> Result<IcedQuiescence, String> {
         .map_err(|reason| format!("Iced retirement is blocked. {reason}."))
 }
 
-/// Check for legacy Iced without asking it to quit. Release the lifetime lock before returning.
-pub fn iced_running(root: &Path) -> Result<bool, String> {
-    probe_iced_with(root, &System)
+#[must_use = "keep the Iced lifetime proof through ACP adoption"]
+pub struct IcedLifetimeLease {
+    _lock: Option<StateLock>,
 }
 
-fn probe_iced_with(root: &Path, system: &impl Inventory) -> Result<bool, String> {
-    let _lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
+/// Check for Iced without requesting Quit or acquiring the task lock.
+/// An active Iced process or an unverified lifetime lock fences adoption.
+pub fn try_iced_lifetime_lease(source: &Path) -> Result<Option<IcedLifetimeLease>, String> {
+    probe_iced_with(source, &System, true)
+}
+
+/// Check for legacy Iced without asking it to quit. Release the lifetime lock before returning.
+pub fn iced_running(root: &Path) -> Result<bool, String> {
+    probe_iced_with(root, &System, false).map(|proof| proof.is_none())
+}
+
+fn probe_iced_with(
+    root: &Path,
+    system: &impl Inventory,
+    require_lease: bool,
+) -> Result<Option<IcedLifetimeLease>, String> {
+    let lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
         Ok(lock) => Some(lock),
         Err(state_lock::LockError::Busy { .. }) => None,
         Err(state_lock::LockError::Io { source, .. })
-            if source.kind() == io::ErrorKind::NotFound && !root.try_exists().unwrap_or(true) =>
+            if !require_lease
+                && source.kind() == io::ErrorKind::NotFound
+                && !root.try_exists().unwrap_or(true) =>
         {
             None
         }
         Err(error) => return Err(error.to_string()),
     };
-    // GPUI also holds the lifetime lock. Process inventory distinguishes the
-    // owners and covers older Iced builds that used no lifetime lock.
-    Ok(system.processes()?.iter().any(Process::is_iced))
+    let gpui_candidate = if require_lease && lock.is_none() {
+        let holders = system.holders(&root.join(state_lock::LOCK_FILE))?;
+        let [pid] = holders.as_slice() else {
+            return Ok(None);
+        };
+        Some(*pid)
+    } else {
+        None
+    };
+    let processes = system.processes()?;
+    if processes.iter().any(Process::is_iced) {
+        return Ok(None);
+    }
+    // ACP also needs to exclude a concurrent Iced launch across adoption.
+    // GPUI Live can own the shared lifetime lock.
+    let gpui_holds_lock = gpui_candidate.is_some_and(|pid| {
+        processes
+            .iter()
+            .any(|process| process.pid == pid && process.name() == Some("gitterm-gpui"))
+    });
+    Ok((!require_lease || lock.is_some() || gpui_holds_lock)
+        .then_some(IcedLifetimeLease { _lock: lock }))
 }
 
 #[derive(Debug)]
@@ -1021,7 +1057,9 @@ mod tests {
     #[test]
     fn probe_releases_the_lifetime_lock_on_success() {
         let root = tempfile::tempdir().unwrap();
-        assert!(!probe_iced_with(root.path(), &Fixture::default()).unwrap());
+        assert!(probe_iced_with(root.path(), &Fixture::default(), false)
+            .unwrap()
+            .is_some());
         assert!(StateLock::acquire(root.path()).is_ok());
     }
 
@@ -1029,8 +1067,9 @@ mod tests {
     fn probe_leaves_iced_and_the_task_lock_alone() {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::spawn(root.path());
-        let running = probe_iced_with(root.path(), &fixture).unwrap();
-        assert!(running);
+        assert!(probe_iced_with(root.path(), &fixture, false)
+            .unwrap()
+            .is_none());
         assert!(fixture
             .child
             .borrow_mut()
@@ -1339,6 +1378,15 @@ mod tests {
             "{error}"
         );
         assert!(root.path().join(REQUEST).is_file());
+    }
+
+    #[test]
+    fn process_inventory_preserves_signed_macos_uids() {
+        let process = parse_process("   -2   222     1 /usr/libexec/unrelated-service").unwrap();
+        assert_eq!(process.uid, libc::uid_t::MAX - 1);
+        assert_eq!(process.pid, 222);
+        assert_eq!(process.parent, 1);
+        assert!(!process.is_iced());
     }
 
     #[test]

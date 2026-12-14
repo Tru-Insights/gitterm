@@ -355,7 +355,7 @@ impl ChatPane {
         if self.controller.runtime.is_some() {
             return Ok(());
         }
-        if !self.durable_open_saved {
+        if !self.is_live_acp() && !self.durable_open_saved {
             self.save_durable_open(cx)?;
             self.agent_delivery_after_save = true;
             return Ok(());

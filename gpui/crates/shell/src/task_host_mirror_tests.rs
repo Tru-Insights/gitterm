@@ -248,12 +248,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
             (gitterm_browser::browser_mcp::BROWSER_MCP_URL_ENV.into(), "http://127.0.0.1:23458/mcp?caller=pane".into()),
             (gitterm_browser::browser_mcp::BROWSER_MCP_TOKEN_ENV.into(), "browser-bearer".into()),
         ]);
-        assert_eq!(owner.acp_mcp_servers("pane")[1].url, "http://127.0.0.1:23458/mcp?caller=pane");
         assert_eq!(owner.claude_mcp_servers("pane")[1].config["mcpServers"]["gitterm_browser"]["url"], "http://127.0.0.1:23458/mcp?caller=pane");
-        assert_eq!(
-            owner.acp_mcp_servers("pane")[0].headers[0].1,
-            "Bearer fixture-agent-bearer"
-        );
     });
     peer.workers
         .send(Ok(MirrorSnapshot {
@@ -675,12 +670,12 @@ fn tru150_s6_full_panes_close_delivery_once_busy_held_and_reconnect(cx: &mut Tes
         )),
         receipt
     );
-    assert_eq!(
-        owner.read_with(cx, |owner, _| owner.acp_mcp_servers("pane")[0].headers[0]
-            .1
-            .clone()),
-        "Bearer second-bearer"
-    );
+    assert!(owner.read_with(cx, |owner, _| {
+        owner.claude_mcp_servers("pane")[0].env.contains(&(
+            gitterm_core::task_mcp::TASK_MCP_TOKEN_ENV.into(),
+            "second-bearer".into(),
+        ))
+    }));
     owner.update(cx, |owner, _| owner.shutdown());
 }
 

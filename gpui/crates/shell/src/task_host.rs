@@ -1108,23 +1108,6 @@ impl TaskHostOwner {
         })
     }
 
-    pub(crate) fn acp_mcp_servers(
-        &self,
-        caller: &str,
-    ) -> Vec<gitterm_core::harness::acp::AcpMcpServer> {
-        self.servers.as_ref().map_or_else(Vec::new, |_| {
-            self.host.issue_caller(caller);
-            let mut tools = Vec::new();
-            if let Some(connection) = self.task_connection() {
-                tools.push(connection.acp_mcp_server(Some(caller)));
-            }
-            if let Some(connection) = self.browser_connection() {
-                tools.push(connection.acp_mcp_server(Some(caller)));
-            }
-            tools
-        })
-    }
-
     /// The chrome uses exactly the MCP host's context, engine and runtime.
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
         let servers = self.servers.as_ref()?;

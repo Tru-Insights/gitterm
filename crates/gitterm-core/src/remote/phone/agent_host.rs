@@ -102,14 +102,22 @@ pub fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
     Ok(canonical)
 }
 
+/// Canonical, existing checkout directories from a workspace's saved grants.
+pub fn workspace_checkout_dirs<'a>(
+    dir: &'a str,
+    repos: &'a [String],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(dir)
+        .chain(repos.iter().map(String::as_str))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+}
+
 /// Resolve a launch directory within the host workspace's directory or repos.
 #[allow(clippy::result_large_err)]
 pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, Status> {
     let cwd = canonical_dir(cwd, "cwd")?;
-    let contained = std::iter::once(dir)
-        .chain(repos.iter().map(String::as_str))
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .any(|root| root.is_dir() && cwd.starts_with(root));
+    let contained = workspace_checkout_dirs(dir, repos).any(|root| cwd.starts_with(root));
     if !contained {
         return Err(Status::permission_denied(
             "cwd is outside workspace dir and repos",
@@ -604,6 +612,9 @@ impl PhoneHost for AgentPhoneHost {
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
+        if chat.is_acp() {
+            return false;
+        }
         let Ok(workspaces) = local_workspaces(&self.workspace_root) else {
             return false;
         };
@@ -757,6 +768,32 @@ mod tests {
             root.path().into(),
             root.path().into(),
         ));
+        #[cfg(feature = "acp-host")]
+        {
+            struct Watcher;
+            impl super::super::claude_chats::ChatEventWatcher for Watcher {
+                fn observe(&self, _: &str, _: &crate::chat::types::HarnessEvent) {}
+            }
+            let acp = registry
+                .restore_acp(
+                    "acp-fixture".into(),
+                    root.path().into(),
+                    ChatMetadata {
+                        workspace: "Second".into(),
+                        session_uid: "acp-fixture".into(),
+                        persist: true,
+                    },
+                    Box::new(|_| panic!("phone must not start an ACP provider")),
+                    false,
+                    false,
+                    Arc::new(Watcher),
+                    Some(root.path().into()),
+                )
+                .unwrap();
+            assert!(host.attach("acp-fixture", Some(0)).is_none());
+            assert!(!host.chat_available(&acp));
+            assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
+        }
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],

@@ -221,6 +221,9 @@ pub enum HarnessEvent {
     HistoryReplayed {
         entries: Vec<transcript::TranscriptEntry>,
     },
+    ReadOnly {
+        reason: String,
+    },
     Error(String),
     ProcessExited {
         code: Option<i32>,

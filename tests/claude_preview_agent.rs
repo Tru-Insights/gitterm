@@ -209,6 +209,7 @@ async fn exercise(fixture: PreviewFixture, signed_in: bool) {
             message: Some(Message::Attach(ClaudeChatAttach {
                 chat_id: String::new(),
                 after_seq: None,
+                runtime_generation: None,
                 start_json: serde_json::json!({
                     "workspace_uid": endpoint.workspace_uid,
                     "session_uid": CALLER,
