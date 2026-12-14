@@ -40,7 +40,10 @@ enum Plan {
 /// Every entry V5 keeps in its config dir, and what V6 does with it.
 /// Entries not listed here are skipped as unknown.
 const ITEMS: &[(&str, Plan)] = &[
-    ("workspaces.json", Plan::Workspaces),
+    (
+        gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE,
+        Plan::Workspaces,
+    ),
     ("remotes.json", Plan::Copy),
     ("remote-agents.json", Plan::RemoteAgents),
     ("profiles.json", Plan::Copy),

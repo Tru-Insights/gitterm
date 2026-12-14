@@ -19,7 +19,7 @@ use crate::iced_retirement::{self, CatalogDrain, IcedQuiescence};
 
 use super::{disk, Activation, Catalog, CatalogError, Result, Snapshot, SourceFile, WRITER_LOCK};
 
-const LEGACY_DOCUMENT: &str = "workspaces.json";
+const LEGACY_DOCUMENT: &str = gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE;
 const SOURCE_COPY: &str = "workspace-catalog-source";
 const IMPORT_RECEIPT: &str = ".workspace-catalog-import.json";
 

@@ -805,7 +805,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if let Some(document) = self.callers.workspace_document() {
             return document.map(|file| file.workspaces.clone());
         }
-        let path = self.host.services().state_root().join("workspaces.json");
+        let path = self
+            .host
+            .services()
+            .state_root()
+            .join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
         Ok(match std::fs::read(&path) {
             Ok(bytes) => {
                 match serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes) {

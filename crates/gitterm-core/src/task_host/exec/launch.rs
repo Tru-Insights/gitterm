@@ -492,14 +492,17 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let file = if let Some(document) = self.callers.workspace_document() {
             document?
         } else {
-            let mut file = match std::fs::read(root.join("workspaces.json")) {
-                Ok(bytes) => {
-                    serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes)
-                        .map_err(|error| format!("read workspace environment: {error}"))?
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
-                Err(error) => return Err(format!("read workspace environment: {error}")),
-            };
+            let mut file =
+                match std::fs::read(root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE)) {
+                    Ok(bytes) => {
+                        serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes)
+                            .map_err(|error| format!("read workspace environment: {error}"))?
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Default::default()
+                    }
+                    Err(error) => return Err(format!("read workspace environment: {error}")),
+                };
             file.normalize_repos();
             std::sync::Arc::new(file)
         };

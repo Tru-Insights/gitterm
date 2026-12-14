@@ -1754,7 +1754,7 @@ pub type WorkspaceUidSlot = std::sync::Arc<OnceLock<String>>;
 
 impl WorkspacesFile {
     pub fn file_path() -> PathBuf {
-        global_config_dir().join("workspaces.json")
+        global_config_dir().join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE)
     }
 
     /// Fills in the repo model (TRU-180) for entries written without it:

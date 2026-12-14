@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub const LEGACY_WORKSPACES_FILE: &str = "workspaces.json";
 pub const LOCK_FILE: &str = ".workspaces.lock";
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 

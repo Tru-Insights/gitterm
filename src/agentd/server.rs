@@ -2377,7 +2377,7 @@ pub async fn serve_claude_preview(
     preview.create_private_dir(&catalog)?;
     preview.create_private_dir(&records)?;
     super::local_host::atomic_write(
-        &catalog.join("workspaces.json"),
+        &catalog.join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE),
         &serde_json::to_vec(&serde_json::json!({
             "active_workspace": 0,
             "workspaces": [{

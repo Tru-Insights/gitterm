@@ -145,7 +145,7 @@ impl StoreState {
         if self.catalog.is_none() {
             return commit_workspace_edit(
                 &mut self.snapshot.workspaces,
-                &root.join("workspaces.json"),
+                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                 notices,
                 edit,
             );
@@ -301,7 +301,7 @@ impl DesktopStore {
     pub fn with_lock(lock: Arc<StateLock>) -> Result<Self, String> {
         let root = lock.root().to_path_buf();
         let snapshot = Snapshot {
-            workspaces: load(&root.join("workspaces.json")),
+            workspaces: load(&root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE)),
             settings: load(&root.join("settings.json")),
         };
         Self::start(lock, root, snapshot, None)
@@ -495,7 +495,7 @@ impl DesktopStore {
             if state.catalog.is_some() {
                 return Err("Initial workspaces must be opened by the owning agent".into());
             }
-            let path = root.join("workspaces.json");
+            let path = root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
             mutate(&mut state.workspaces, edit)?;
             let result = save_workspace_document(&mut state.workspaces, &path, notices);
             let LoadState::Valid(file) = &state.workspaces.loaded else {
@@ -558,7 +558,7 @@ impl DesktopStore {
             mutate(&mut state.workspaces, edit)?;
             save_workspace_document(
                 &mut state.workspaces,
-                &root.join("workspaces.json"),
+                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                 notices,
             )
         })
@@ -666,7 +666,7 @@ impl DesktopStore {
             state.workspaces.dirty = true;
             save_workspace_document(
                 &mut state.workspaces,
-                &root.join("workspaces.json"),
+                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                 notices,
             )?;
             let LoadState::Valid(committed) = &state.workspaces.loaded else {
@@ -791,7 +791,7 @@ impl DesktopStore {
             }
             save_workspace_document(
                 &mut state.workspaces,
-                &root.join("workspaces.json"),
+                &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                 notices,
             )
         })
@@ -811,7 +811,7 @@ impl DesktopStore {
             } else {
                 save_workspace_document_with(
                     &mut state.workspaces,
-                    &root.join("workspaces.json"),
+                    &root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
                     true,
                     notices,
                 )
@@ -998,9 +998,9 @@ fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
                 LoadState::Valid(document)
             }
             Err(error)
-                if path
-                    .file_name()
-                    .is_some_and(|name| name == "workspaces.json") =>
+                if path.file_name().is_some_and(|name| {
+                    name == crate::workspace_document::LEGACY_WORKSPACES_FILE
+                }) =>
             {
                 // Defer repair until an explicit edit has a replacement and holds
                 // the document lock. Live activation can back up the original first.

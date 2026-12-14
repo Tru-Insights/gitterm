@@ -17,7 +17,7 @@ use std::{
 pub const MANIFEST: &str = "manifest.json";
 pub const COMPLETE: &str = "complete";
 const EXPECTED: &[&str] = &[
-    "workspaces.json",
+    crate::workspace_document::LEGACY_WORKSPACES_FILE,
     "settings.json",
     "profiles.json",
     "remotes.json",

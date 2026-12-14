@@ -64,7 +64,7 @@ pub fn config_value(config: &AgentBackendConfig) -> Option<Value> {
 /// Read V5's `workspaces.json` in `v5_dir`. `Err` says why there is
 /// nothing to offer: no file, unreadable, or not a workspaces file.
 pub fn read_v5_workspaces(v5_dir: &Path) -> Result<Vec<V5Workspace>, String> {
-    let path = v5_dir.join("workspaces.json");
+    let path = v5_dir.join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
     let contents = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

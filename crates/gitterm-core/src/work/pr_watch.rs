@@ -1271,7 +1271,13 @@ impl LivePrs {
         gates.workers.begin(token, at, wall);
         drop(gates);
         let mut files = [None, None];
-        for (i, name) in ["tasks.json", "workspaces.json"].iter().enumerate() {
+        for (i, name) in [
+            "tasks.json",
+            crate::workspace_document::LEGACY_WORKSPACES_FILE,
+        ]
+        .iter()
+        .enumerate()
+        {
             if i == 1 && self.catalog_source.is_some() {
                 break;
             }
@@ -1688,7 +1694,7 @@ struct Catalog {
 }
 impl Catalog {
     fn read(root: &std::path::Path) -> Result<Self, String> {
-        let path = root.join("workspaces.json");
+        let path = root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
         let bytes = std::fs::read(&path).map_err(|e| format!("Read workspaces: {e}"))?;
         let mut file: crate::workspace_config::WorkspacesFile =
             serde_json::from_slice(&bytes).map_err(|e| format!("Read workspaces: {e}"))?;

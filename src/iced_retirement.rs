@@ -720,8 +720,9 @@ fn verify_workers(
             }
         }
     }
-    if let Some(document) = read_record::<WorkspacesFile<String>>(&source.join("workspaces.json"))?
-    {
+    if let Some(document) = read_record::<WorkspacesFile<String>>(
+        &source.join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE),
+    )? {
         for workspace in document.workspaces {
             if let Some(tab) = workspace
                 .tabs

@@ -25,7 +25,7 @@ use tonic::Status;
 /// preserves sidebar order within this Mac; remote machines own their catalogs.
 pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, String> {
     use crate::remote::config::WorkspaceLocationConfig;
-    let path = root.join("workspaces.json");
+    let path = root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

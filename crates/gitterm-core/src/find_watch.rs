@@ -169,7 +169,7 @@ fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
     .collect();
     if legacy_workspaces {
         slots.push(Slot {
-            logical: root.join("workspaces.json"),
+            logical: root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
             recursive: false,
             domains: bit(Domain::Discovery) | bit(Domain::Workers),
         });
