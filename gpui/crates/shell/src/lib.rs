@@ -6635,7 +6635,10 @@ impl LiveStartup {
             source,
             prepared.backend,
             prepared.document,
-            stage4.is_some(),
+            stage4.clone().map(|live| {
+                std::sync::Arc::new(live)
+                    as std::sync::Arc<dyn gitterm_core::stage4_settings::DeviceShard>
+            }),
         )
         .map_err(anyhow::Error::msg)?;
         let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;

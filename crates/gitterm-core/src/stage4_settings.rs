@@ -34,6 +34,17 @@ pub const GUIDELINES_GROUP: &str = "guidelines";
 pub const PROFILES_GROUP: &str = "profiles";
 pub use crate::stage4_outbox::GLOBAL_SHARD;
 
+/// This device's `global` presentation shard as the app holds it (handoff
+/// P). The desktop store keeps the device's workspace selection, active
+/// tabs, collapsed groups and remote workspace views here instead of in
+/// the shared catalog or `remote-workspace-views.json`.
+pub trait DeviceShard: Send + Sync {
+    /// The shard's fields as this device last saw them.
+    fn global(&self) -> Map<String, Value>;
+    /// Change fields: applied in memory now, sent to the agent once settled.
+    fn stage_global(&self, fields: Map<String, Value>);
+}
+
 fn settings_object(groups: &BTreeMap<String, Value>) -> Map<String, Value> {
     groups
         .iter()

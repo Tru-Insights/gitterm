@@ -174,26 +174,36 @@ Implementation starts only after these are on `v6`:
   shard once changes settle); workspace layouts as shards (I1, I2);
   `hold_source` and `remember_live_source` skipped; `launch_mode` reads
   the floor (I9, I13).
+- **Decision I4–I6 (coordinator, 2026-12-14): option (a).** The catalog
+  contract does not change (Stage 3 changes the catalog in a separate
+  PR; the two are not coupled). Selection (the active workspace and each
+  workspace's active tab), collapsed issue groups and collapsed repo
+  groups are per device: the device's `global` shard owns them. The
+  desktop store overlays them on the catalog document where it reaches
+  the app (`DeviceViews::project`, at startup and on every catalog
+  update), so every reader (`data.rs:894,1442` and the rest) sees the
+  shard's values. An edit that changes only them sends nothing to the
+  catalog (`keep_catalog_selection`). Edits and catalog actions that
+  create, open, move or close a workspace still select in the catalog as
+  before, and the store mirrors this device's choice into the shard in
+  the same step. A field the shard does not have yet is seeded once from
+  the catalog and written to the shard (a selection of `null` included),
+  so the catalog's copy is never read again. Tests:
+  `device_selection_and_folds_come_from_the_shard_not_the_catalog` (core)
+  and `settled_selection_skips_catalog` (GPUI, real agent).
+- **I7** is the same change: with Stage 4 `DeviceViews` keeps remote
+  views and a remote selection in the shard's `remote_views` and
+  `selected_workspace`, and has no file path (`remote_views_go_to_the_shard`).
+- **Follow-up (accepted deviation, no code yet):** a chat pick in flight
+  is not visible to a chat opened before the agent answers. The old
+  desktop-store queue gave that ordering.
 - **Still to build, in this order:**
-  1. **Selection and collapsed groups (I4–I6) need a design decision.**
-     Selection is not one write: catalog edits that create, open or move
-     a workspace also set `active_workspace`, and `data.rs` projects
-     `collapsed_issue_groups` from catalog rows. Moving them to the
-     global shard means overlaying the shard on the catalog document
-     wherever it reaches the app (startup and every catalog update) and
-     deciding whether those catalog edits still select in the catalog.
-     Options: (a) overlay at `DesktopStore` publish, catalog edits keep
-     selecting and the GPUI mirrors into the shard; (b) the agent stops
-     storing selection in the catalog (catalog contract change).
-  2. Remote views (I7): `DeviceViews` writes `remote-workspace-views.json`
-     on every catalog commit; it becomes the global shard's `remote_views`.
-  3. Preview: layout and presentation in memory only.
-  4. `tests/stage4_state_guard.rs`, `settled_selection_skips_catalog`,
-     the GPUI half of `old_writers_fenced`, and the idle budget with the
-     Stage 4 assertion.
-  5. Agent: park → presentation. S14 profile apply still reads
+  1. Preview: layout and presentation in memory only.
+  2. `tests/stage4_state_guard.rs`, the GPUI half of `old_writers_fenced`,
+     and the idle budget with the Stage 4 assertion.
+  3. Agent: park → presentation. S14 profile apply still reads
      `profiles.json` in the desktop store (nothing writes it).
-  6. `CLIENT_STORES = ["d", "p"]`, deleting the pre-cutover write paths
+  4. `CLIENT_STORES = ["d", "p"]`, deleting the pre-cutover write paths
      that are now only gated.
   The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 

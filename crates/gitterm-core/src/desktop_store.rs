@@ -209,6 +209,9 @@ impl StoreState {
                 .projection
                 .document;
             let mut host = host_only(&candidate, previous.active_workspace);
+            if views.owns_selection() {
+                keep_catalog_selection(previous, &mut host)?;
+            }
             if let Some(operation) = owner_edit(previous, &mut host)? {
                 self.catalog_mutation(operation)?;
             }
@@ -228,6 +231,23 @@ impl StoreState {
         Ok(Some(result))
     }
 
+    /// Stage 4: an action of this device's own that selected in the catalog
+    /// selects for this device too (decision I4–I6 (a)).
+    fn adopt_catalog_action(&mut self, before: Option<WorkspacesFile>) -> Result<(), String> {
+        let (Some(before), Some(catalog), Some(views)) =
+            (before, &self.catalog, &mut self.device_views)
+        else {
+            return Ok(());
+        };
+        if !views.owns_selection() {
+            return Ok(());
+        }
+        let host = catalog.projection.document.clone();
+        views.adopt_catalog_action(&before, &host);
+        self.project_catalog(host, None);
+        Ok(())
+    }
+
     fn catalog_mutation(&mut self, mutation: Mutation) -> Result<CatalogMutationReceipt, String> {
         self.refresh_catalog()?;
         let catalog = self
@@ -238,6 +258,36 @@ impl StoreState {
         self.accept_catalog_receipt(&receipt)?;
         Ok(receipt)
     }
+}
+
+/// Stage 4 (decision I4–I6 (a)): the device's selection, active tabs and
+/// folds are not catalog edits. Keep the catalog's own values in a host
+/// edit, so an edit that changes only them sends nothing to the catalog
+/// (`settled_selection_skips_catalog`). An edit that also changes the
+/// workspaces (create, open, move, close) still selects in the catalog, as
+/// before.
+fn keep_catalog_selection(
+    previous: &WorkspacesFile,
+    host: &mut WorkspacesFile,
+) -> Result<(), String> {
+    let selected = host.active_workspace;
+    host.active_workspace = previous.active_workspace;
+    host.collapsed_repo_groups
+        .clone_from(&previous.collapsed_repo_groups);
+    for row in &mut host.workspaces {
+        let Some(before) = previous.workspaces.iter().find(|before| {
+            before.workspace_uid.is_some() && before.workspace_uid == row.workspace_uid
+        }) else {
+            continue;
+        };
+        row.active_tab = before.active_tab;
+        row.collapsed_issue_groups
+            .clone_from(&before.collapsed_issue_groups);
+    }
+    if owner_edit(previous, &mut host.clone())?.is_some() {
+        host.active_workspace = selected;
+    }
+    Ok(())
 }
 
 fn acknowledged(file: WorkspacesFile) -> FileState<WorkspacesFile> {
@@ -336,21 +386,28 @@ impl DesktopStore {
     /// The app's presentation lease serializes its settings writer. The agent
     /// owns workspace persistence under its separate catalog lease.
     ///
-    /// With `settings_held_by_agent` (Stage 4, handoff D active) the
-    /// desktop `settings.json` and `agent-guidelines.json` are historical:
-    /// they are not read, and settings and guidelines edits are refused
-    /// with `SETTINGS_HELD_BY_AGENT` (the app sends them to the agent).
+    /// With `stage4` (handoffs D and P active) the desktop `settings.json`
+    /// and `agent-guidelines.json` are historical: they are not read, and
+    /// settings and guidelines edits are refused with
+    /// `SETTINGS_HELD_BY_AGENT` (the app sends them to the agent). The
+    /// device's workspace selection, active tabs, collapsed groups and
+    /// remote views live in its `global` shard (decision I4–I6 (a)), not in
+    /// the catalog or `remote-workspace-views.json`.
     pub fn with_workspace_catalog(
         presentation: Arc<StateLock>,
         source: &Path,
         backend: RemoteAgentBackend,
         initial: CatalogDocument,
-        settings_held_by_agent: bool,
+        stage4: Option<Arc<dyn crate::stage4_settings::DeviceShard>>,
     ) -> Result<Self, String> {
         let root = crate::state_lock::resolve_root(source).map_err(|error| error.to_string())?;
-        let views = DeviceViews::open(presentation.root())?;
         let host =
             crate::remote::catalog::decode_document(&initial).map_err(|error| error.to_string())?;
+        let settings_held_by_agent = stage4.is_some();
+        let views = match stage4 {
+            Some(shard) => DeviceViews::open_shard(shard, &host)?,
+            None => DeviceViews::open(presentation.root())?,
+        };
         let workspaces = acknowledged(views.project(host, None));
         let settings = if settings_held_by_agent {
             FileState {
@@ -481,7 +538,12 @@ impl DesktopStore {
         mutation: Mutation,
     ) -> Receipt<(CatalogMutationReceipt, WorkspacesFile)> {
         self.submit(move |state, _, _, _| {
+            let before = state
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.projection.document.clone());
             let receipt = state.catalog_mutation(mutation)?;
+            state.adopt_catalog_action(before)?;
             let LoadState::Valid(file) = &state.workspaces.loaded else {
                 return Err("Workspace catalog is unavailable".into());
             };

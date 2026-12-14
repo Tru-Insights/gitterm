@@ -524,6 +524,18 @@ pub(crate) fn show_window(
     Ok(())
 }
 
+/// The desktop store keeps this device's workspace selection, folds and
+/// remote views in the `global` shard (decision I4–I6 (a)).
+impl view::DeviceShard for Stage4Live {
+    fn global(&self) -> Map<String, Value> {
+        self.shard(GLOBAL_SHARD).unwrap_or_default()
+    }
+
+    fn stage_global(&self, fields: Map<String, Value>) {
+        self.stage_presentation(GLOBAL_SHARD, fields);
+    }
+}
+
 impl Stage4Live {
     fn new(
         runtime: tokio::runtime::Runtime,

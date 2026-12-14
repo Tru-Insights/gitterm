@@ -54,7 +54,7 @@ impl AgentFixture {
             gitterm_core::state_lock::StateLock::acquire(presentation).unwrap(),
         );
         gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
-            lock, source, backend, snapshot, false,
+            lock, source, backend, snapshot, None,
         )
         .unwrap()
     }
@@ -270,7 +270,7 @@ fn live_workspace_actions_survive_reconnect_with_historical_bytes_unchanged() {
             &desktop,
             backend.clone(),
             initial,
-            false,
+            None,
         )
         .unwrap()
     };
@@ -405,7 +405,7 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
             &laptop_state,
             agent.clone(),
             snapshot,
-            false,
+            None,
         )
         .unwrap()
     };
@@ -603,4 +603,145 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
         .await
         .expect("the retained terminal exit wakes the agent-owned workspace");
     });
+}
+
+/// Stage 4 (decision I4–I6 (a)): with the device's `global` shard holding
+/// selection and folds, a tab or workspace switch changes only the shard
+/// and leaves the catalog revision alone; a structural edit and a catalog
+/// action still reach the catalog and select there, mirrored into the
+/// shard; another device's catalog selection never moves this device's.
+#[test]
+fn settled_selection_skips_catalog() {
+    use gitterm_core::{
+        desktop_store::DesktopStore, remote::catalog::Mutation, stage4_settings::DeviceShard,
+        state_lock::StateLock,
+    };
+    use serde_json::{Map, Value, json};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Shard(Mutex<Map<String, Value>>);
+    impl DeviceShard for Shard {
+        fn global(&self) -> Map<String, Value> {
+            self.0.lock().unwrap().clone()
+        }
+        fn stage_global(&self, fields: Map<String, Value>) {
+            self.0.lock().unwrap().extend(fields);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (home, desktop, presentation) = (root.join("home"), root.join("desktop"), root.join("p"));
+    let (one, two) = (root.join("one"), root.join("two"));
+    for dir in [&home, &desktop, &presentation, &one, &two] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(
+        desktop.join("workspaces.json"),
+        b"{\"workspaces\":[],\"active_workspace\":0}\n",
+    )
+    .unwrap();
+    let fixture = AgentFixture::start(&home, &desktop, &root);
+    let backend = fixture.catalog_owner();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let shard = Arc::new(Shard::default());
+    let store = DesktopStore::with_workspace_catalog(
+        Arc::new(StateLock::acquire(&presentation).unwrap()),
+        &desktop,
+        backend.clone(),
+        runtime.block_on(backend.catalog_snapshot()).unwrap(),
+        Some(shard.clone() as Arc<dyn DeviceShard>),
+    )
+    .unwrap();
+    let open = |dir: &std::path::Path, name: &str| {
+        store
+            .catalog_action(Mutation::OpenFolder {
+                directory: dir.to_string_lossy().into_owned(),
+                name: Some(name.into()),
+                initial_tab: Some(json!({"dir": dir})),
+            })
+            .wait()
+            .unwrap()
+            .1
+    };
+    // The seed found no selection in the empty catalog; the first open
+    // selected "One" in the catalog, and this device took that selection.
+    assert_eq!(shard.global()["selected_workspace"], Value::Null);
+    open(&one, "One");
+    let opened = open(&two, "Two");
+    let uid = |index: usize| opened.workspaces[index].workspace_uid.clone().unwrap();
+    assert_eq!(opened.active_workspace, 0);
+    assert_eq!(
+        shard.global()["selected_workspace"],
+        json!({"workspace_uid": uid(0)})
+    );
+    let revision = || {
+        runtime
+            .block_on(backend.catalog_snapshot())
+            .unwrap()
+            .revision
+    };
+    let settled = revision();
+
+    // Switch workspace and fold a group: no catalog write.
+    let switched = store
+        .try_edit_workspaces(|file| {
+            file.active_workspace = 1;
+            file.workspaces[1].active_tab = Some(0);
+            file.workspaces[1].collapsed_issue_groups.clear();
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    assert_eq!(switched.active_workspace, 1);
+    assert_eq!(revision(), settled, "a selection change wrote the catalog");
+    assert_eq!(
+        shard.global()["selected_workspace"],
+        json!({"workspace_uid": uid(1)})
+    );
+    assert_eq!(shard.global()["collapsed_issue_groups"][uid(1)], json!([]));
+
+    // Another device selects "One" (tab and folds) in the catalog: this
+    // device stays on "Two".
+    let document = runtime.block_on(backend.catalog_snapshot()).unwrap();
+    runtime
+        .block_on(backend.mutate_catalog(
+            document.catalog_id,
+            document.revision,
+            uuid::Uuid::new_v4().to_string(),
+            &Mutation::SelectWorkspace {
+                workspace_uid: uid(0),
+                active_tab: Some(0),
+                collapsed_issue_groups: Some(vec![]),
+            },
+        ))
+        .unwrap();
+    // A structural edit reaches the catalog (and refreshes this store).
+    let renamed = store
+        .try_edit_workspaces(|file| {
+            file.workspaces[0].name = "Renamed".into();
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    assert!(
+        revision() > settled + 1,
+        "the rename did not reach the catalog"
+    );
+    assert_eq!(renamed.workspaces[0].name, "Renamed");
+    assert_eq!(
+        renamed.active_workspace, 1,
+        "another device moved this selection"
+    );
+    assert!(renamed.workspaces[1].collapsed_issue_groups.is_empty());
+    assert_eq!(
+        renamed.workspaces[0].collapsed_issue_groups,
+        gitterm_core::issues::IssueGroup::default_collapsed(),
+        "another device's folds reached this device"
+    );
+    store.drain().wait().unwrap();
 }
