@@ -365,6 +365,7 @@ esac
     #[cfg(target_os = "macos")]
     {
         use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+        let root = root.canonicalize().unwrap();
         activate(
             &ImportPaths {
                 source: desktop.canonicalize().unwrap(),

@@ -5763,11 +5763,12 @@ mod tests {
             .with_local_host(&config.store_dir, "own-token".into())
             .unwrap();
         let local = &service.local.as_ref().unwrap().0;
+        let root = dir.path().canonicalize().unwrap();
         let paths = super::super::workspace_catalog::import::ImportPaths {
             source: desktop.canonicalize().unwrap(),
             agent: config.store_dir.canonicalize().unwrap(),
-            legacy_live_record: dir.path().join("unused-activation"),
-            backups: dir.path().join("unused-backups"),
+            legacy_live_record: root.join("unused-activation"),
+            backups: root.join("unused-backups"),
         };
         let document =
             serde_json::from_slice(&std::fs::read(desktop.join("workspaces.json")).unwrap())

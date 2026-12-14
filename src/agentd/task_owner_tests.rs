@@ -748,6 +748,54 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
 }
 
 #[tokio::test]
+async fn routing_pin_host_action_acknowledges_only_saved_changes() {
+    use gitterm_core::plan_limits::{PlanLimitsFile, Provider, RoutingPin};
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let service = service(root.path(), agent.path());
+    let path = PlanLimitsFile::path_in(root.path());
+    let request_pin = |pin: Option<&RoutingPin>| HostActionRequest {
+        action: Some(host_action_request::Action::SetRoutingPin(
+            SetRoutingPinAction {
+                pin_json: serde_json::to_string(&pin).unwrap(),
+            },
+        )),
+    };
+    let pin = RoutingPin {
+        provider: Provider::Codex,
+        until: chrono::Utc::now().timestamp() + 3600,
+    };
+    let set = service
+        .host_action(request(request_pin(Some(&pin))))
+        .await
+        .unwrap();
+    let result: PlanLimitsFile = serde_json::from_str(&set.into_inner().result_json).unwrap();
+    assert_eq!(result.pin.as_ref(), Some(&pin));
+    assert_eq!(PlanLimitsFile::load(&path).pin.as_ref(), Some(&pin));
+
+    let backup = path.with_extension("saved");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = service
+        .host_action(request(request_pin(None)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("plan-limits.json"));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+
+    let clear = service
+        .host_action(request(request_pin(None)))
+        .await
+        .unwrap();
+    let result: PlanLimitsFile = serde_json::from_str(&clear.into_inner().result_json).unwrap();
+    assert!(result.pin.is_none());
+    assert!(PlanLimitsFile::load(&path).pin.is_none());
+    service.task_host().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();

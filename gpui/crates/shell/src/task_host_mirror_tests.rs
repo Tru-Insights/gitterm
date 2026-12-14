@@ -24,6 +24,7 @@ struct MirrorFake {
     actions: MirrorMutex<Vec<MirrorAction>>,
     controls: MirrorMutex<Vec<gitterm_core::remote::client::TaskControlRequest>>,
     fail_action: std::sync::atomic::AtomicBool,
+    action_reply: MirrorMutex<Option<serde_json::Value>>,
     resumed: MirrorMutex<Option<serde_json::Value>>,
     handshakes: std::sync::atomic::AtomicUsize,
 }
@@ -70,11 +71,14 @@ impl MirrorLink for MirrorFake {
     }
     fn host_action(&self, action: MirrorAction) -> Result<serde_json::Value, String> {
         let resume = matches!(&action, MirrorAction::ResumeTaskWorker(_));
+        let has_reply = matches!(&action, MirrorAction::SetRoutingPin(_) | MirrorAction::IndexOlderChats(_));
         self.actions.lock().unwrap().push(action);
         if self.fail_action.load(std::sync::atomic::Ordering::Relaxed) {
             Err("fixture action rejected".into())
         } else if resume {
             self.resumed.lock().unwrap().take().ok_or("missing fixture worker terminal".into())
+        } else if has_reply {
+            Ok(self.action_reply.lock().unwrap().take().unwrap_or(json!({})))
         } else {
             Ok(json!({}))
         }
@@ -1006,6 +1010,91 @@ fn tru150_pr_watch_capability_missing_never_claims_local_writer(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn round6_usage_pin_uses_agent_result(cx: &mut TestAppContext) {
+    if child("round6_usage_pin_uses_agent_result") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (host, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+        })
+        .unwrap();
+    mirror_until(&mut peer, cx, |command| {
+        matches!(command, MirrorCommand::Ready)
+    });
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let pin = gitterm_core::plan_limits::RoutingPin {
+        provider: gitterm_core::plan_limits::Provider::Codex,
+        until: chrono::Utc::now().timestamp() + 3600,
+    };
+    *fake.action_reply.lock().unwrap() = Some(json!({ "pin": pin }));
+    shell.update(vcx, |shell, cx| {
+        shell.usage_intent(crate::usage::UsageIntent::PinChanged(Some(pin.clone())), cx);
+    });
+    wait_until(vcx, |cx| {
+        shell.read_with(cx, |shell, _| {
+            shell.usage_input.plan_limits.pin.as_ref() == Some(&pin)
+        })
+    });
+    assert!(fake.actions.lock().unwrap().iter().any(|action| matches!(
+        action,
+        MirrorAction::SetRoutingPin(action)
+            if serde_json::from_str::<Option<gitterm_core::plan_limits::RoutingPin>>(&action.pin_json).unwrap().as_ref() == Some(&pin)
+    )));
+    shell.read_with(vcx, |shell, cx| {
+        assert!(
+            shell
+                .usage_page
+                .read(cx)
+                .display_lines()
+                .iter()
+                .any(|line| line == "clear")
+        )
+    });
+
+    fake.fail_action
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    shell.update(vcx, |shell, cx| {
+        shell.usage_intent(crate::usage::UsageIntent::PinChanged(None), cx)
+    });
+    wait_until(vcx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            shell
+                .usage_page
+                .read(cx)
+                .display_lines()
+                .iter()
+                .any(|line| line == "Could not save routing pin: fixture action rejected")
+        })
+    });
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.usage_input.plan_limits.pin.clone()),
+        Some(pin)
+    );
+
+    fake.fail_action
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    *fake.action_reply.lock().unwrap() = Some(json!({}));
+    shell.update(vcx, |shell, cx| {
+        shell.usage_intent(crate::usage::UsageIntent::PinChanged(None), cx)
+    });
+    wait_until(vcx, |cx| {
+        shell.read_with(cx, |shell, _| {
+            !shell.usage_input.pin_saving && shell.usage_input.plan_limits.pin.is_none()
+        })
+    });
+    assert!(!gitterm_core::plan_limits::PlanLimitsFile::path_in(&fixture.iced).exists());
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppContext) {
     if child("tru150_mirror_find_and_backfill_leave_pr_facts_to_agent") { return; }
     cx.background_executor.allow_parking();
@@ -1017,12 +1106,21 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     catalog["workspaces"][0]["chats"] = json!(["mirror-find"]);
     std::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
     let fake = Arc::new(MirrorFake::default());
-    let _peer = mirror_peer(&fake, &fixture);
+    let mut peer = mirror_peer(&fake, &fixture);
+    *fake.action_reply.lock().unwrap() =
+        Some(json!(gitterm_core::chat_facts::runtime::BackfillReport {
+            scanned: 1,
+            ..Default::default()
+        }));
     let (config, _) = fixture.config();
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
     let services = Arc::new(ServiceContext::production(&fixture.iced, "find-mirror-host").unwrap().for_gpui_live());
-    let host = cx.update(|cx| TaskHostOwner::start_agent_tasks_for_test(config, lock, services, true, fake, cx)).unwrap();
+    let host = cx.update(|cx| {
+        TaskHostOwner::start_agent_tasks_for_test(config, lock, services, true, fake.clone(), cx)
+    }).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+    mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     vcx.update(|_, cx| {
         cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
@@ -1047,9 +1145,24 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
     shell.update_in(vcx, |shell, window, cx| {
         shell.index_older_chats(window, cx);
-        assert!(!shell.chat_backfill_running);
+        assert!(shell.chat_backfill_running, "{:?}", shell.owner.read(cx).error);
     });
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, _| {
+        shell.chat_backfill_note.as_deref() == Some("Indexed 1 older chats")
+    }));
+    let actions = fake.actions.lock().unwrap();
+    assert_eq!(
+        actions.iter().filter(|action| matches!(action, MirrorAction::IndexOlderChats(_))).count(),
+        1
+    );
+    drop(actions);
     assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
+
+    fake.fail_action.store(true, std::sync::atomic::Ordering::Relaxed);
+    shell.update_in(vcx, |shell, window, cx| shell.index_older_chats(window, cx));
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, _| {
+        shell.chat_backfill_note.as_deref() == Some("Indexing failed: fixture action rejected")
+    }));
     host.update(vcx, |host, cx| host.quit(cx));
 }
 

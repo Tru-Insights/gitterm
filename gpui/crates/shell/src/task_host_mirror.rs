@@ -199,7 +199,7 @@ impl TaskHostOwner {
                 .as_ref()
         }
     }
-    pub(super) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
+    pub(crate) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
         if self.is_shut_down() || !self.agent.linked() {
             return Err("Agent task connection is unavailable".into());
         }

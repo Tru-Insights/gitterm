@@ -77,6 +77,8 @@ pub struct LivePrs {
     ingress: Arc<RwLock<()>>,
     pub(crate) serial: Arc<Mutex<()>>,
     action_serial: Arc<Mutex<()>>,
+    #[cfg(any(feature = "agent-host", test))]
+    backfill_serial: Arc<Mutex<()>>,
     discovery: Arc<Mutex<Option<crate::work::pr_discovery::Discovery>>>,
     discovery_dirty: Arc<AtomicBool>,
     catalog_dirty: Arc<AtomicBool>,
@@ -281,6 +283,7 @@ impl LivePrs {
             refresh_serial: Default::default(),
             ingress: Default::default(),
             action_serial: Default::default(),
+            backfill_serial: Default::default(),
             discovery: Default::default(),
             discovery_dirty: Default::default(),
             catalog_dirty: Default::default(),
@@ -1812,6 +1815,97 @@ pub enum Command {
     },
 }
 impl LivePrs {
+    /// Run only on a blocking worker. Finish waits on ingress before the
+    /// task host can release the facts writer's lease.
+    #[cfg(any(feature = "agent-host", test))]
+    pub fn index_older_chats(
+        &self,
+        mut hosted: HashSet<String>,
+    ) -> Result<chat_facts::runtime::BackfillReport, String> {
+        use crate::{
+            chat::types::AgentBackend, chat_facts::runtime as facts, chats::ChatBackend,
+            remote::config::WorkspaceLocationConfig,
+        };
+        let _ingress = self
+            .ingress
+            .read()
+            .map_err(|_| "PR ingress lock poisoned")?;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("PR watch is shutting down".into());
+        }
+        let _backfill = self
+            .backfill_serial
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => "Older chats are already being indexed",
+                std::sync::TryLockError::Poisoned(_) => "Chat backfill lock poisoned",
+            })?;
+        let home = self
+            .home
+            .as_deref()
+            .ok_or("Cannot locate local transcript source")?;
+        let source = self
+            .catalog_source
+            .as_ref()
+            .ok_or("workspace catalog unavailable")?;
+        let file = source()?;
+        let local = |location: Option<&WorkspaceLocationConfig>| {
+            location.is_none_or(|loc| matches!(loc, WorkspaceLocationConfig::Local { .. }))
+        };
+        hosted.extend(
+            file.workspaces
+                .iter()
+                .filter(|w| w.active && !w.is_legacy_remote() && local(w.location.as_ref()))
+                .flat_map(|w| &w.tabs)
+                .filter(|t| {
+                    t.tab_kind.as_deref() == Some("agent")
+                        && t.agent_config
+                            .as_ref()
+                            .is_some_and(|c| c.backend() == AgentBackend::Claude)
+                })
+                .filter_map(|t| t.chat_session_id.clone()),
+        );
+        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path).map_err(|e| {
+            format!(
+                "Read task links from {}: {e}",
+                self.task_store_path.display()
+            )
+        })?;
+        let links = chat_links(&file.workspaces, &store);
+        let repos: Vec<_> = file
+            .repos
+            .iter()
+            .filter(|r| local(r.location.as_ref()))
+            .map(|r| PathBuf::from(&r.dir))
+            .collect();
+        let index = crate::find::shared_local_index(home).refresh()?;
+        let targets = index
+            .entries
+            .iter()
+            .filter(|e| e.backend == ChatBackend::Claude)
+            .map(|e| facts::BackfillTarget {
+                id: e.id.clone(),
+                path: e.path.clone(),
+                mtime: e.mtime,
+            })
+            .collect();
+        let report = facts::backfill_claude(
+            targets,
+            &facts::facts_dir(&self.root),
+            &hosted,
+            &links,
+            facts::BACKFILL_BATCH,
+            facts::FactPaths {
+                home: Some(home),
+                repos: &repos,
+            },
+        );
+        if report.scanned > 0 {
+            self.wake();
+        }
+        Ok(report)
+    }
+
     pub fn command(&self, command: Command) -> Result<serde_json::Value, String> {
         let _ingress = self
             .ingress

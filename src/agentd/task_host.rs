@@ -497,15 +497,27 @@ impl AgentTaskHost {
     }
 
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
-        if let Some(super::protocol::v6::host_action_request::Action::PrWatch(action)) =
-            &request.action
-        {
-            let command = serde_json::from_str(&action.command_json)
-                .map_err(|e| format!("Read PR watch command: {e}"))?;
-            let prs = self.prs.clone();
-            return tokio::task::spawn_blocking(move || prs.command(command))
+        use super::protocol::v6::host_action_request::Action;
+        match &request.action {
+            Some(Action::PrWatch(action)) => {
+                let command = serde_json::from_str(&action.command_json)
+                    .map_err(|e| format!("Read PR watch command: {e}"))?;
+                let prs = self.prs.clone();
+                return tokio::task::spawn_blocking(move || prs.command(command))
+                    .await
+                    .map_err(|e| format!("PR action worker: {e}"))?;
+            }
+            Some(Action::IndexOlderChats(_)) => {
+                let prs = self.prs.clone();
+                let local = self.local.upgrade().ok_or("Local chat host stopped")?;
+                return tokio::task::spawn_blocking(move || {
+                    let report = prs.index_older_chats(local.hosted_claude_sessions())?;
+                    serde_json::to_value(report).map_err(|e| format!("Encode backfill result: {e}"))
+                })
                 .await
-                .map_err(|e| format!("PR action worker: {e}"))?;
+                .map_err(|e| format!("Index older chats worker: {e}"))?;
+            }
+            _ => {}
         }
 
         let conversation =

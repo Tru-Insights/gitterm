@@ -326,7 +326,10 @@ impl LocalAgentLink for TransportLink {
         &self,
         action: gitterm_core::remote::client::HostAction,
     ) -> Result<serde_json::Value, String> {
-        system_call(move |backend| {
+        use gitterm_core::remote::client::HostAction;
+        let timeout =
+            (!matches!(action, HostAction::IndexOlderChats(_))).then_some(REQUEST_TIMEOUT);
+        system_call_with_timeout(timeout, move |backend| {
             Box::pin(async move {
                 let result = backend
                     .host_action(action)
@@ -454,11 +457,21 @@ fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, 
 }
 // These synchronous transport methods run on background workers (startup is
 // before publishing the UI). No GPUI handle enters a Tokio runtime.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+type SystemFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>;
+
 fn system_call<T: Send + 'static>(
-    call: impl FnOnce(
-        gitterm_core::remote::client::RemoteAgentBackend,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>
+    call: impl FnOnce(gitterm_core::remote::client::RemoteAgentBackend) -> SystemFuture<T>
+    + Send
+    + 'static,
+) -> Result<T, String> {
+    system_call_with_timeout(Some(REQUEST_TIMEOUT), call)
+}
+
+fn system_call_with_timeout<T: Send + 'static>(
+    timeout: Option<std::time::Duration>,
+    call: impl FnOnce(gitterm_core::remote::client::RemoteAgentBackend) -> SystemFuture<T>
     + Send
     + 'static,
 ) -> Result<T, String> {
@@ -469,9 +482,13 @@ fn system_call<T: Send + 'static>(
             .build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), call(backend))
-                .await
-                .map_err(|_| "Local agent request timed out".to_string())?
+            let request = call(backend);
+            match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, request)
+                    .await
+                    .map_err(|_| "Local agent request timed out".to_string())?,
+                None => request.await,
+            }
         })
     })
     .join()

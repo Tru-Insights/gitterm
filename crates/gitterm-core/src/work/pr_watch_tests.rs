@@ -69,6 +69,42 @@ pub(crate) fn news(live: &LivePrs, key: &str) {
         .unwrap();
 }
 #[test]
+fn agent_indexes_older_claude_chats_without_rescanning_hosted_chats() {
+    use crate::chats::ChatBackend;
+    let (dir, mut live) = fixture();
+    let home = dir.path().join("home");
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    live.home = Some(home);
+    let line = serde_json::json!({
+        "type": "user", "cwd": dir.path(), "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"content": "Implement TRU-150 fixture"}
+    });
+    for id in ["older", "hosted"] {
+        std::fs::write(projects.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+    }
+    let hosted = HashSet::from(["hosted".to_owned()]);
+    let report = live.index_older_chats(hosted.clone()).unwrap();
+    assert_eq!(report.summary(), "Indexed 1 older chats");
+    assert_eq!(report.hosted, 1);
+    let facts_dir = chat_facts::facts_dir(dir.path());
+    let saved = chat_facts::load_facts(
+        &chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "older").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(saved.backfilled && saved.documents_backfilled);
+    assert_eq!(saved.issue_keys, ["TRU-150"]);
+    assert!(
+        !chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "hosted")
+            .unwrap()
+            .exists()
+    );
+    let next = live.index_older_chats(hosted).unwrap();
+    assert_eq!((next.scanned, next.already, next.hosted), (0, 1, 1));
+}
+
+#[test]
 fn agent_pr_watch_polls_saves_live_overlay_and_stream_roundtrips() {
     let (dir, live) = fixture();
     live.refresh().unwrap();

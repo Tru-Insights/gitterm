@@ -637,8 +637,20 @@ async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
             &ImportPaths {
                 source: fixture.desktop.canonicalize().unwrap(),
                 agent: fixture.store.canonicalize().unwrap(),
-                legacy_live_record: fixture.root.path().join("fixture-live-record.json"),
-                backups: fixture.root.path().join("fixture-backups"),
+                // The import refuses aliased paths, and macOS temp dirs sit
+                // behind the /var -> /private/var symlink.
+                legacy_live_record: fixture
+                    .root
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("fixture-live-record.json"),
+                backups: fixture
+                    .root
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("fixture-backups"),
             },
             &Default::default(),
             |_, _, _, _| std::ops::ControlFlow::Continue(()),

@@ -44,12 +44,13 @@ async fn managed_ptys_keep_the_provider_under_serve_across_detach() {
             .to_string(),
         )
         .unwrap();
+        let root = root.path().canonicalize().unwrap();
         activate(
             &ImportPaths {
                 source: desktop.canonicalize().unwrap(),
                 agent: agent.canonicalize().unwrap(),
-                legacy_live_record: root.path().join("fixture-live-record.json"),
-                backups: root.path().join("fixture-backups"),
+                legacy_live_record: root.join("fixture-live-record.json"),
+                backups: root.join("fixture-backups"),
             },
             &Default::default(),
             |_, _, _, _| std::ops::ControlFlow::Continue(()),
