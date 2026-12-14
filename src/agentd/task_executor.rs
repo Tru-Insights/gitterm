@@ -325,6 +325,11 @@ pub(super) async fn chat_state(exec: &mut AgentExecutor, state: ChatState) {
     }
 }
 pub(super) fn read_settings(root: &Path) -> Result<DesktopSettings, String> {
+    // After handoff D the agent's host settings snapshot is the source: no
+    // file read per event (Stage 4, S8 and S9).
+    if let Some(view) = gitterm_core::host_view::current(root) {
+        return Ok((*view.settings).clone());
+    }
     let path = root.join("settings.json");
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("read task settings: {e}")),

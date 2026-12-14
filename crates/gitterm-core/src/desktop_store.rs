@@ -1003,6 +1003,10 @@ impl Drop for Claim {
 }
 
 pub fn read_settings(root: &Path) -> LoadState<DesktopSettings> {
+    // Once the agent holds this root's settings, its file is historical.
+    if let Some(view) = crate::host_view::current(root) {
+        return LoadState::Valid((*view.settings).clone());
+    }
     load(&root.join("settings.json")).loaded
 }
 

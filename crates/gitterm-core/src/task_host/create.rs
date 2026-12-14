@@ -15,6 +15,15 @@ use std::path::{Path, PathBuf};
 /// Resolve Iced's saved worktree-root setting against the admitted V6 root.
 /// Missing settings use Iced's default; malformed settings are never guessed.
 pub fn saved_task_worktree_root(config_root: &Path) -> Result<PathBuf, String> {
+    // Once the agent holds this root's settings, its file is historical.
+    if let Some(view) = crate::host_view::current(config_root) {
+        return Ok(view
+            .settings
+            .task_worktree_root
+            .0
+            .clone()
+            .unwrap_or_else(|| config_root.join("worktrees")));
+    }
     let path = config_root.join("settings.json");
     let settings: crate::settings::DesktopSettings = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)

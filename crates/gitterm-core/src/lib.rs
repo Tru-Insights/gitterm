@@ -117,6 +117,8 @@ pub mod runner_guidelines;
 #[cfg(feature = "runtime")]
 pub mod guidelines;
 #[cfg(feature = "runtime")]
+pub mod host_view;
+#[cfg(feature = "runtime")]
 pub mod turn_snapshots;
 
 // PR/issue/merge-plan leaf state and optional runtime services.

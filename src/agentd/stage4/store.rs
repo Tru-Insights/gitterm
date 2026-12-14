@@ -134,6 +134,41 @@ impl RecordFile {
         &self.path
     }
 
+    /// A fresh record holding `groups` exactly as an import classified them
+    /// (`$extra` maps included), every group at revision 1. Group names are
+    /// the import's own: top-level settings keys, or `$extra`.
+    pub fn import(path: PathBuf, groups: &BTreeMap<String, Value>) -> Result<Self, HandoffError> {
+        let meta = Meta {
+            schema: RECORD_SCHEMA,
+            revision: 1,
+            revisions: groups.keys().map(|name| (name.clone(), 1)).collect(),
+            extra: Map::new(),
+        };
+        let mut document = Map::new();
+        document.insert(
+            META_KEY.to_owned(),
+            serde_json::to_value(&meta).map_err(|error| invalid(&path, error))?,
+        );
+        for (name, value) in groups {
+            if name == META_KEY {
+                return Err(invalid(&path, "an import group uses the revision key"));
+            }
+            document.insert(name.clone(), value.clone());
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(document))
+            .map_err(|error| invalid(&path, error))?;
+        if text.len() > MAX_FILE_BYTES {
+            return Err(invalid(
+                &path,
+                format!(
+                    "{} bytes is above the {MAX_FILE_BYTES} byte limit",
+                    text.len()
+                ),
+            ));
+        }
+        Self::parse(path, text)
+    }
+
     pub fn revision(&self) -> u64 {
         self.meta.revision
     }
