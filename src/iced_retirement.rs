@@ -27,6 +27,7 @@ const GATE_LOCK: &str = ".iced-retirement.lock";
 const ICED_LIFETIME_LOCK: &str = ".iced-lifetime.lock";
 const WAIT_FOR_EXIT: Duration =
     gitterm_core::shutdown::TIMEOUT.saturating_add(Duration::from_secs(5));
+const LSOF_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct Owner {
@@ -136,11 +137,8 @@ pub(crate) async fn legacy_writer_pids(root: &Path) -> Result<Vec<u32>, String> 
     }
     let path = root.join(state_lock::LOCK_FILE);
     let mut command = tokio::process::Command::new("/usr/sbin/lsof");
-    command
-        .args(["-Fp", "--"])
-        .arg(&path)
-        .stdin(std::process::Stdio::null());
-    let output = timed_lsof(command, Duration::from_secs(3)).await?;
+    command.args(["-Fp", "--"]).arg(&path);
+    let output = timed_lsof(command, LSOF_TIMEOUT).await?;
     let mut holders = lock_holders(&path, output)?;
     holders.retain(|&pid| pid != std::process::id());
     Ok(holders)
@@ -163,11 +161,53 @@ async fn timed_lsof(
     mut command: tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let output = command.kill_on_drop(true).output();
-    tokio::time::timeout(timeout, output)
-        .await
-        .map_err(|_| format!("lsof inventory timed out after {timeout:?}"))?
-        .map_err(|error| format!("run lsof inventory: {error}"))
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let failed = |error| format!("run lsof inventory: {error}");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            child.wait(),
+            stdout_pipe.read_to_end(&mut stdout),
+            stderr_pipe.read_to_end(&mut stderr),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok((status, _, _))) => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        Ok(Err(error)) => Err(failed(error)),
+        Err(_) => {
+            // Reap the killed probe before the blocking caller drops its runtime.
+            let _ = tokio::time::timeout(Duration::from_millis(100), child.kill()).await;
+            Err(format!("lsof inventory timed out after {timeout:?}"))
+        }
+    }
+}
+
+fn blocking_lsof(
+    command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("start lsof inventory runtime: {error}"))?;
+    runtime.block_on(timed_lsof(command, timeout))
 }
 
 #[cfg(test)]
@@ -313,7 +353,7 @@ struct Listener {
 trait Inventory {
     fn processes(&self) -> Result<Vec<Process>, String>;
     fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String>;
-    fn listeners(&self) -> Result<Vec<Listener>, String>;
+    fn listeners(&self, required_pid: Option<u32>) -> Result<Vec<Listener>, String>;
     fn holders(&self, path: &Path) -> Result<Vec<u32>, String>;
     fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String>;
 }
@@ -481,6 +521,7 @@ fn acquire_with(
         ));
     }
     let request_path = source.join(REQUEST);
+    let required_listener_pid = catalog.map(|_| std::process::id());
     let before = system.processes()?;
     let iced = if catalog.is_some() {
         catalog_source_processes(&source, system, &before)?
@@ -498,7 +539,7 @@ fn acquire_with(
                 }
             }
         }
-        for listener in system.listeners()? {
+        for listener in system.listeners(required_listener_pid)? {
             if listener.pid == owner.pid && !request.ports.contains(&listener.port) {
                 request.ports.push(listener.port);
             }
@@ -540,7 +581,7 @@ fn acquire_with(
     }
 
     let after = system.processes()?;
-    let listeners = system.listeners()?;
+    let listeners = system.listeners(required_listener_pid)?;
     let request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
     verify_iced_listeners(&request, &after, &listeners)?;
     if let Some(process) = after
@@ -1028,13 +1069,12 @@ impl Inventory for System {
         argv.map(Some)
     }
 
-    fn listeners(&self) -> Result<Vec<Listener>, String> {
+    fn listeners(&self, required_pid: Option<u32>) -> Result<Vec<Listener>, String> {
         let netstat = command_output("/usr/sbin/netstat", &["-anv", "-p", "tcp"])?;
-        listener_inventory(&netstat, || {
-            let output = Command::new("/usr/sbin/lsof")
-                .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
-                .output()
-                .map_err(|error| format!("run lsof TCP inventory: {error}"))?;
+        listener_inventory(&netstat, required_pid, || {
+            let mut command = tokio::process::Command::new("/usr/sbin/lsof");
+            command.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
+            let output = blocking_lsof(command, LSOF_TIMEOUT)?;
             if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
                 return Err(format!("lsof TCP inventory failed ({})", output.status));
             }
@@ -1045,10 +1085,9 @@ impl Inventory for System {
     }
 
     fn holders(&self, path: &Path) -> Result<Vec<u32>, String> {
-        let output = Command::new("/usr/sbin/lsof")
-            .args(["-Fp", "--"])
-            .arg(path)
-            .output()
+        let mut command = tokio::process::Command::new("/usr/sbin/lsof");
+        command.args(["-Fp", "--"]).arg(path);
+        let output = blocking_lsof(command, LSOF_TIMEOUT)
             .map_err(|error| format!("inventory owners of {}: {error}", path.display()))?;
         lock_holders(path, output)
     }
@@ -1117,8 +1156,27 @@ fn parse_process(line: &str) -> Option<Process> {
 
 fn listener_inventory(
     netstat: &str,
+    required_pid: Option<u32>,
     fallback: impl FnOnce() -> Result<Vec<Listener>, String>,
 ) -> Result<Vec<Listener>, String> {
+    if netstat.is_empty() {
+        // macOS 27.2.1 returns zero TCP inventory bytes from netstat when a
+        // process ancestor is not Apple-signed. lsof inventories descriptors.
+        static LOG_EMPTY_NETSTAT: std::sync::Once = std::sync::Once::new();
+        LOG_EMPTY_NETSTAT.call_once(|| {
+            eprintln!("[Iced retirement] netstat bytes=0; using lsof TCP inventory");
+        });
+        let listeners = fallback()?;
+        if listeners.is_empty() {
+            return Err("lsof returned an empty TCP listener inventory".into());
+        }
+        if let Some(pid) = required_pid.filter(|pid| !listeners.iter().any(|row| row.pid == *pid)) {
+            return Err(format!(
+                "lsof TCP listener inventory is missing agent PID {pid}"
+            ));
+        }
+        return Ok(listeners);
+    }
     let result = parse_listeners(netstat);
     if let Err(error) = &result {
         let prefix: Vec<_> = netstat
@@ -1134,11 +1192,6 @@ fn listener_inventory(
             "[Iced retirement] {error}; netstat bytes={} first lines={prefix:?}",
             netstat.len()
         );
-        // macOS can return an empty TCP PCB view to netstat even when the
-        // calling agent itself owns listeners. lsof inventories descriptors.
-        if netstat.is_empty() {
-            return fallback();
-        }
     }
     result
 }
@@ -1517,7 +1570,7 @@ mod tests {
             Ok((self.chrome_pid == Some(pid)).then(|| self.argv.clone()))
         }
 
-        fn listeners(&self) -> Result<Vec<Listener>, String> {
+        fn listeners(&self, _: Option<u32>) -> Result<Vec<Listener>, String> {
             Ok(self.listeners.clone())
         }
 
@@ -1940,19 +1993,38 @@ mod tests {
     fn empty_gate_mac_netstat_uses_descriptor_inventory() {
         // The macOS 27.2.1 agent received status 0 and zero stdout/stderr bytes.
         let observed_netstat = "";
-        let listeners = listener_inventory(observed_netstat, || {
+        let listeners = listener_inventory(observed_netstat, Some(333), || {
             parse_lsof_listeners("p333\nf15\nn127.0.0.1:35030\nf17\nn[::1]:35031\n")
         })
         .unwrap();
         assert_eq!(listeners.len(), 2);
         assert_eq!((listeners[0].port, listeners[0].pid), (35_030, 333));
         assert_eq!((listeners[1].port, listeners[1].pid), (35_031, 333));
-        assert!(listener_inventory(observed_netstat, || Err("lsof unavailable".into())).is_err());
-        assert!(listener_inventory("truncated", || panic!("unexpected fallback")).is_err());
+        assert!(
+            listener_inventory(observed_netstat, None, || Err("lsof unavailable".into())).is_err()
+        );
+        assert!(listener_inventory("truncated", None, || panic!("unexpected fallback")).is_err());
     }
 
-    #[tokio::test]
-    async fn lsof_timeout_kills_the_probe_process() {
+    #[test]
+    fn empty_netstat_requires_nonempty_lsof_inventory_even_without_an_agent() {
+        for required_pid in [None, Some(444)] {
+            let error =
+                listener_inventory("", required_pid, || parse_lsof_listeners("")).unwrap_err();
+            assert!(error.contains("empty TCP listener inventory"), "{error}");
+        }
+    }
+
+    #[test]
+    fn empty_netstat_requires_lsof_to_see_the_catalog_agent_listener() {
+        let fallback = || parse_lsof_listeners("p333\nf15\nn127.0.0.1:35030\np444\n");
+        let error = listener_inventory("", Some(444), fallback).unwrap_err();
+        assert!(error.contains("missing agent PID 444"), "{error}");
+        assert!(listener_inventory("", None, fallback).is_ok());
+    }
+
+    #[test]
+    fn lsof_timeout_kills_the_probe_process() {
         let temporary = tempfile::tempdir().unwrap();
         let pid_file = temporary.path().join("pid");
         let mut command = tokio::process::Command::new("/bin/sh");
@@ -1963,18 +2035,17 @@ mod tests {
                 "fixture",
             ])
             .arg(&pid_file);
-        let error = timed_lsof(command, Duration::from_secs(1))
-            .await
-            .unwrap_err();
+        let error = blocking_lsof(command, Duration::from_secs(1)).unwrap_err();
         assert!(error.contains("timed out"), "{error}");
         let pid = fs::read_to_string(pid_file).unwrap().parse().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while macos::recorded_launch_info(pid).unwrap().is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed-out inventory is still running");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while macos::recorded_launch_info(pid).unwrap().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "timed-out inventory is still running"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
