@@ -4111,7 +4111,9 @@ mod tests {
     #[tokio::test]
     async fn load_restores_tools_stripped_by_rejection_only() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
+        // A durable launch refuses a cwd that is not its canonical path, and
+        // macOS temp dirs sit behind the /var and /tmp symlinks.
+        let dir = &root.path().canonicalize().unwrap();
         let workspace_uid = "30000000-0000-4000-8000-000000000001";
         // The shape a GPUI durable open saves, after an old rejection dropped
         // `gitterm_tools` (false is not serialized).
@@ -4201,17 +4203,13 @@ mod tests {
             !saved[&format!("acp-{closed_acp}")],
             "a closed ACP chat keeps none"
         );
+        // The spawner runs inside request_launch.
         chats.get("owner-chat").unwrap().request_launch();
-        // The launch runs off this task; under full-suite load a fixed number
-        // of yields can check before it is recorded.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.lock().unwrap().configs.is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the restored chat never launched"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        assert_eq!(
+            state.lock().unwrap().configs.len(),
+            1,
+            "the restored chat launched"
+        );
         assert_eq!(
             state.lock().unwrap().configs[0].mcp_servers[0].allowed_tools,
             ["mcp__gitterm_tasks__task_get"],

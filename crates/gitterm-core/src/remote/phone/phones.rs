@@ -169,6 +169,10 @@ pub struct PhoneRecord {
     pub last_seen_unix_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushRegistration>,
+    /// Keys this build does not know, kept so a newer agent's fields survive
+    /// a write by this one. Never returned to phones (`PhoneInfo` omits it).
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +200,9 @@ struct PhonesFile {
     revoked: Vec<RevokedPhone>,
     #[serde(default, skip_serializing_if = "is_zero")]
     cutover_version: u32,
+    /// Unknown top-level keys, rebuilt into the envelope on every write.
+    #[serde(flatten, default)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -495,6 +502,7 @@ impl PhoneRegistry {
             created_unix_secs: created,
             last_seen_unix_secs: created,
             push: None,
+            extra: serde_json::Map::new(),
         };
         let mut candidate = inner.file.clone();
         candidate.phones.push(record.clone());
@@ -820,11 +828,15 @@ fn reconcile_pairings(current: &PhonesFile, desktop: Option<PhonesFile>) -> Phon
         .collect();
     let mut revoked: Vec<_> = retired.into_iter().collect();
     revoked.sort();
+    // The source's unknown top-level keys come too; the agent's own win.
+    let mut extra = desktop.map(|file| file.extra).unwrap_or_default();
+    extra.extend(current.extra.clone());
     PhonesFile {
         desktop_imported: true,
         cutover_version: PHONE_CUTOVER_VERSION,
         phones,
         revoked,
+        extra,
     }
 }
 
@@ -1000,6 +1012,67 @@ mod tests {
         (dir, registry, now)
     }
 
+    /// A newer agent's keys, at the root and in a record, survive this
+    /// build's load, mutation and save, and never reach a phone response.
+    #[test]
+    fn unknown_root_and_record_keys_survive_load_mutation_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PHONES_FILE_NAME);
+        let kept = |id: &str| {
+            serde_json::json!({
+                "id": id, "name": id, "scope": "view",
+                "token_sha256": hex(&sha256(id)), "created_unix_secs": 1,
+                "future_record_key": {"nested": [id]}
+            })
+        };
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "future_root_key": {"version": 7},
+                "phones": [kept("keep"), kept("drop")]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let registry = PhoneRegistry::load(dir.path()).unwrap();
+        // Two different writers: a revoke and a fresh pairing.
+        assert!(registry.revoke("drop").unwrap());
+        let code = registry.create_pairing("new", PhoneScope::View).unwrap();
+        registry.redeem(&code.code).unwrap();
+        assert_eq!(registry.authenticate("keep").unwrap().id, "keep");
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_root_key"], serde_json::json!({"version": 7}));
+        let phones = saved["phones"].as_array().unwrap();
+        assert_eq!(phones.len(), 2);
+        assert_eq!(
+            phones[0]["future_record_key"],
+            serde_json::json!({"nested": ["keep"]})
+        );
+        assert!(phones[1].get("future_record_key").is_none());
+        // A reload keeps them too (the envelope is rebuilt on each write).
+        drop(registry);
+        let reloaded = PhoneRegistry::load(dir.path()).unwrap();
+        reloaded
+            .register_push(
+                "keep",
+                PushRegistration {
+                    apns_token: "ab".repeat(32),
+                    environment: PushEnvironment::Sandbox,
+                    notify: Vec::new(),
+                },
+            )
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_root_key"], serde_json::json!({"version": 7}));
+        assert_eq!(
+            saved["phones"][0]["future_record_key"],
+            serde_json::json!({"nested": ["keep"]})
+        );
+    }
+
     #[test]
     fn desktop_import_preserves_authoritative_tokens_and_leaves_source_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -1071,6 +1144,34 @@ mod tests {
                 0o640
             );
         }
+    }
+
+    #[test]
+    fn desktop_import_keeps_the_source_root_extras_without_replacing_the_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            desktop.join(PHONES_FILE_NAME),
+            serde_json::json!({"from_desktop": 1, "shared": "desktop", "phones": []}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join(PHONES_FILE_NAME),
+            serde_json::json!({"shared": "agent", "phones": []}).to_string(),
+        )
+        .unwrap();
+        let agent = PhoneRegistry::load(&agent_dir).unwrap();
+        agent.import_desktop(&desktop).unwrap();
+        // A later write by another path keeps them too.
+        let code = agent.create_pairing("new", PhoneScope::View).unwrap();
+        agent.redeem(&code.code).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(agent.path()).unwrap()).unwrap();
+        assert_eq!(saved["from_desktop"], 1);
+        assert_eq!(saved["shared"], "agent");
     }
 
     #[test]

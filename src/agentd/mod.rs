@@ -3,6 +3,7 @@ pub mod claude_chats;
 mod claude_preview;
 pub mod client;
 pub mod config;
+pub mod device_identity;
 pub mod git;
 pub mod phone_http;
 pub mod phone_push;
@@ -12,6 +13,7 @@ pub mod server;
 pub mod sessions;
 
 pub mod local_host;
+pub mod local_owner_server;
 pub mod mcp_proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod worker_guard;
