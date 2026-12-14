@@ -2,7 +2,12 @@
 # Verify a packaged app without executing it. macOS command tools only.
 set -euo pipefail
 die() { echo "verify-gpui-bundle: $*" >&2; exit 1; }
-[ "$#" -eq 1 ] || die "Usage: $0 <GitTerm GPUI.app>"
+ROLLBACK=false
+if [ "${1:-}" = --rollback ]; then
+    ROLLBACK=true
+    shift
+fi
+[ "$#" -eq 1 ] || die "Usage: $0 [--rollback] <GitTerm GPUI.app>"
 APP=$1
 PLIST="$APP/Contents/Info.plist"
 [ -f "$PLIST" ] || die "Missing Info.plist: $APP"
@@ -12,20 +17,29 @@ read_key() {
     [ -n "$value" ] || die "Empty $1: $APP"
     printf '%s\n' "$value"
 }
-for key in CFBundleName CFBundleIdentifier CFBundlePackageType CFBundleVersion CFBundleShortVersionString CFBundleExecutable CFBundleIconFile LSMinimumSystemVersion NSMicrophoneUsageDescription; do
+[ "$(read_key CFBundleIdentifier)" = com.cree8.gitterm.gpui ] || die "Wrong bundle identifier: $APP"
+EXECUTABLE=$(read_key CFBundleExecutable)
+[ "$EXECUTABLE" = gitterm-gpui ] || die "Unexpected executable: $EXECUTABLE"
+BINARY="$APP/Contents/MacOS/$EXECUTABLE"
+[ -f "$BINARY" ] && [ ! -L "$BINARY" ] && [ -x "$BINARY" ] || die "Missing executable: $BINARY"
+LEGACY=$(find "$APP" \( -name gitterm-v6 -o -name gitterm-v6-bin -o -name 'GitTerm V6' -o -name 'GitTerm V6.app' -o -name gitterm-v6.exe \) -print -quit) || die "Cannot inspect bundle contents: $APP"
+[ -z "$LEGACY" ] || die "Legacy Iced entry found: $LEGACY"
+# Rollback can restore the original signed GPUI 0.0.0 bundle, which predates
+# the full set of release metadata and the bundled agent.
+if [ "$ROLLBACK" = true ]; then
+    codesign --verify --deep --strict "$APP" || die "Invalid rollback signature: $APP"
+    exit 0
+fi
+for key in CFBundleName CFBundleIconFile LSMinimumSystemVersion NSMicrophoneUsageDescription; do
     read_key "$key" > /dev/null
 done
-[ "$(read_key CFBundleIdentifier)" = com.cree8.gitterm.gpui ] || die "Wrong bundle identifier: $APP"
 [ "$(read_key CFBundlePackageType)" = APPL ] || die "Not an application: $APP"
 VERSION=$(read_key CFBundleVersion)
 SHORT_VERSION=$(read_key CFBundleShortVersionString)
 [ "$VERSION" != 0.0.0 ] && [ "$SHORT_VERSION" != 0.0.0 ] || die "Placeholder version: $APP"
-EXECUTABLE=$(read_key CFBundleExecutable)
-[ "$EXECUTABLE" = gitterm-gpui ] || die "Unexpected executable: $EXECUTABLE"
-BINARY="$APP/Contents/MacOS/$EXECUTABLE"
-[ -f "$BINARY" ] && [ -x "$BINARY" ] || die "Missing executable: $BINARY"
 lipo "$BINARY" -verify_arch arm64 || die "Executable must contain arm64: $BINARY"
-[ -x "$APP/Contents/MacOS/gitterm-v6-agent" ] || die "Missing bundled agent: $APP"
+AGENT="$APP/Contents/MacOS/gitterm-v6-agent"
+[ -f "$AGENT" ] && [ ! -L "$AGENT" ] && [ -x "$AGENT" ] || die "Missing bundled agent: $APP"
 # Inspect every Mach-O image without running it. Absolute non-system links are
 # rejected; dyld-relative links must resolve to a file inside this bundle.
 while IFS= read -r -d '' image; do
@@ -65,7 +79,7 @@ case "$ICON" in *.icns) ;; *) ICON="$ICON.icns" ;; esac
 codesign --verify --deep --strict "$APP" || die "Invalid code signature: $APP"
 # Unstripped release builds expose whisper's C entry points. Stripped builds
 # cannot prove the feature from their symbol table; report that limit explicitly.
-SYMBOLS=$(mktemp -t gitterm-gpui-symbols.XXXXXX)
+SYMBOLS=$(mktemp "${TMPDIR:-/tmp}/gitterm-gpui-symbols.XXXXXX")
 trap 'rm -f "$SYMBOLS"' EXIT
 if nm -arch arm64 -g "$BINARY" > "$SYMBOLS" 2>/dev/null && [ -s "$SYMBOLS" ]; then
     grep -E '[[:space:]]_whisper_(full|init_from_file)' "$SYMBOLS" > /dev/null || die "Missing stt/whisper symbols: $BINARY"
