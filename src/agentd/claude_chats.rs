@@ -4,20 +4,33 @@ use gitterm_core::chat::runtime::CommandCorrelation;
 use gitterm_core::remote::phone::claude_chats::ClaudeChatRegistry as Registry;
 pub use gitterm_core::remote::phone::claude_chats::{
     Chat, ChatActivity, ChatAttachment, ChatClock, ChatEventWatcher, ChatInfo, ChatLimits,
-    ChatOpened, ChatProcess, ChatSpawner, EventBuffer, Gap, SeqEvent, DEFAULT_BUFFER_MAX_BYTES,
-    DEFAULT_BUFFER_MAX_EVENTS, DEFAULT_IDLE_TIMEOUT,
+    ChatOpened, ChatProcess, ChatSpawner, DeliveryAdmission, EventBuffer, Gap, SeqEvent,
+    DEFAULT_BUFFER_MAX_BYTES, DEFAULT_BUFFER_MAX_EVENTS, DEFAULT_IDLE_TIMEOUT,
 };
 use std::sync::Arc;
 impl ChatProcess for ClaudeSession {
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
         ClaudeSession::send(self, command)
     }
+    fn close_tab(&self) -> Result<(), String> {
+        self.close_turn_snapshots();
+        self.send(HarnessCommand::CloseTab)
+    }
     fn send_answer(
         &self,
         command: HarnessCommand,
         correlation: CommandCorrelation,
     ) -> Result<(), String> {
-        self.send_chat(command, correlation).map(|_| ())
+        if matches!(
+            command,
+            HarnessCommand::SetPermissionMode(_)
+                | HarnessCommand::SetModel(_)
+                | HarnessCommand::SetEffort(_)
+        ) {
+            self.send_chat_setting(command, correlation)
+        } else {
+            self.send_chat(command, correlation).map(|_| ())
+        }
     }
 }
 pub struct ClaudeChatRegistry(Arc<Registry>);

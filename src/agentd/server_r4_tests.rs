@@ -114,7 +114,7 @@ async fn remote_tools_loopback_real_agent_fake_claude_and_app_link() {
     for p in [&config, &agent, &cwd, &repo, &outside] {
         std::fs::create_dir(p).unwrap();
     }
-    write_workspaces(&config, &cwd, &repo, true, false);
+    write_workspaces(&config, &cwd, &repo, false, false);
     let program = fixture.path().join("fake-claude");
     std::fs::write(&program, r##"#!/usr/bin/python3
 import sys,json,uuid
@@ -166,6 +166,7 @@ for line in sys.stdin:
         workspace_config_root: Some(config.clone()),
         tasks: None,
         task_host_error: String::new(),
+        preview_session: None,
         summary_reads: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
@@ -257,6 +258,7 @@ for line in sys.stdin:
                 chat_id: String::new(),
                 start_json: json,
                 after_seq: None,
+                runtime_generation: None,
             })
         } else {
             claude_chat_client_message::Message::StartJson(json)
@@ -366,25 +368,23 @@ for line in sys.stdin:
             tonic::Code::PermissionDenied
         );
     }
-    for (enabled, duplicate) in [(false, false), (true, true)] {
-        write_workspaces(&config, &cwd, &repo, enabled, duplicate);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(ClaudeChatClientMessage {
-            message: Some(claude_chat_client_message::Message::StartJson(
-                serde_json::to_string(&start(&cwd)).unwrap(),
-            )),
-        })
-        .unwrap();
-        assert_eq!(
-            client
-                .claude_chat(req(UnboundedReceiverStream::new(rx), "remote-token"))
-                .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::PermissionDenied
-        );
-    }
-    // Opt-out does not revoke accepted existing callers.
+    write_workspaces(&config, &cwd, &repo, true, true);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(ClaudeChatClientMessage {
+        message: Some(claude_chat_client_message::Message::StartJson(
+            serde_json::to_string(&start(&cwd)).unwrap(),
+        )),
+    })
+    .unwrap();
+    assert_eq!(
+        client
+            .claude_chat(req(UnboundedReceiverStream::new(rx), "remote-token"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    // Denying new ambiguous requests leaves admitted callers attached.
     let uid = chats.list()[0].session_uid.clone();
     assert_eq!(proxy(&host, &uid).await, hyper::StatusCode::OK);
     link_tx

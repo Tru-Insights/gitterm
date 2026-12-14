@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage before replacing; never terminate a running app. Only GPUI is managed.
+# Stage GPUI before replacing it. Request normal Quit from the old Iced runtime.
 set -euo pipefail
 shopt -s nullglob
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -74,13 +74,7 @@ else
 fi
 verify_candidate() {
     if [ -n "$ROLLBACK" ]; then
-        # The first versioned install may archive the previous 0.0.0 bundle.
-        # Permit restoring that signed legacy app, while checking its identity.
-        local plist="$1/Contents/Info.plist"
-        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.cree8.gitterm.gpui ] || die "Wrong rollback bundle identity: $1"
-        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" = gitterm-gpui ] || die "Wrong rollback executable: $1"
-        [ -x "$1/Contents/MacOS/gitterm-gpui" ] || die "Missing rollback executable: $1"
-        codesign --verify --deep --strict "$1"
+        "$SCRIPT_DIR/verify-gpui-bundle.sh" --rollback "$1"
     else
         "$SCRIPT_DIR/verify-gpui-bundle.sh" "$1"
     fi
@@ -98,6 +92,9 @@ fi
 STAGE=$(mktemp -d "$INSTALL_DIR/.gitterm-gpui-stage.XXXXXX")
 ditto "$SOURCE" "$STAGE/GitTerm GPUI.app"
 verify_candidate "$STAGE/GitTerm GPUI.app"
+if [ -z "$ROLLBACK" ]; then
+    "$STAGE/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent" quit-iced-for-install
+fi
 refuse_running
 if [ "$HAD_CURRENT" = true ]; then
     DEST="$INSTALL_DIR/GitTerm GPUI.prev-$OLD_VERSION.app"
@@ -115,7 +112,12 @@ mv -- "$STAGE/GitTerm GPUI.app" "$CURRENT"
 REPLACED=true
 codesign --verify --deep --strict "$CURRENT"
 COMMITTED=true
-if [ -n "$ROLLBACK" ]; then rm -rf -- "$ROLLBACK"; fi
+if [ -n "$ROLLBACK" ]; then
+    rm -rf -- "$ROLLBACK"
+else
+    "$CURRENT/Contents/MacOS/gitterm-v6-agent" retire-iced-launches "$INSTALL_DIR" ||
+        echo "install-gpui: Warning: could not complete GitTerm V6 retirement" >&2
+fi
 backups
 while [ "${#BACKUPS[@]}" -gt 3 ]; do
     OLDEST=${BACKUPS[${#BACKUPS[@]}-1]}

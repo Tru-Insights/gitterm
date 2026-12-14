@@ -221,9 +221,24 @@ pub enum HarnessEvent {
     HistoryReplayed {
         entries: Vec<transcript::TranscriptEntry>,
     },
+    ReadOnly {
+        reason: String,
+    },
     Error(String),
     ProcessExited {
         code: Option<i32>,
+    },
+    /// The durable chat open returned its agent-assigned handle.
+    RemoteChatRegistered {
+        chat_id: String,
+    },
+    /// An authenticated agent permits history but has withheld execution.
+    RemoteChatRecoveryRequired {
+        reason: String,
+    },
+    /// The registered stream failed before any queued prompt was forwarded.
+    RemoteChatOpenFailed {
+        reason: String,
     },
     /// A remote chat lost its connection to the machine it runs on and is
     /// reconnecting (TRU-152). The chat keeps running there. Raised by the

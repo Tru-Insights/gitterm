@@ -2516,6 +2516,7 @@ dependencies = [
  "tokio-tungstenite",
  "uniffi",
  "url",
+ "uuid",
  "warp",
 ]
 
@@ -2524,6 +2525,7 @@ name = "gitterm-v6"
 version = "6.0.0"
 dependencies = [
  "alacritty_terminal",
+ "anyhow",
  "axum 0.8.9",
  "base64 0.22.1",
  "chrono",

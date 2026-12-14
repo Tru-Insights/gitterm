@@ -3,752 +3,397 @@ use gitterm_core::{
     chat::types::AcpAgent,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
 };
-use std::{
-    cell::RefCell,
-    path::Path,
-    time::{Duration, Instant},
-};
-std::thread_local! {
-    pub(super) static PROGRAM: RefCell<Option<std::result::Result<PathBuf, String>>> = const { RefCell::new(None) };
-    pub(super) static SERVERS: RefCell<Option<Vec<AcpMcpServer>>> = const { RefCell::new(None) };
+
+#[derive(Default)]
+struct CaptureAgent {
+    starts: std::sync::Mutex<Vec<RemoteAcpChatStart>>,
+    streams: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>>,
 }
 
-#[test]
-fn antigravity_workspace_add_dirs_are_scoped_and_emitted() {
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    let other = root.path().join("other");
-    let cwd = home.join("nested");
-    let file = root.path().join("not-a-directory");
-    for dir in [&home, &other, &cwd] {
-        std::fs::create_dir_all(dir).unwrap();
+impl crate::remote_client::RemoteClient for CaptureAgent {
+    fn handshake(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+    ) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
+        unreachable!("ACP selects its agent through the live link")
     }
-    std::fs::write(&file, "file").unwrap();
-    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
-        "name":"Synthetic", "abbrev":"S", "color":"blue", "dir":home,
-        "home":home, "repos":[home, other, cwd, file, "relative/repo"], "tabs":[]
-    }))
-    .unwrap();
-    let mut config = gitterm_core::harness::acp_launch::session_config(
-        &AgentBackendConfig::Acp {
-            agent: AcpAgent::Antigravity,
-            model: String::new(),
-            mode: None,
-            effort: None,
-        },
-        cwd.clone(),
-        None,
-        vec![],
-        None,
-    )
-    .unwrap();
-    super::add_workspace_dirs(&mut config, Some(&workspace));
-    assert_eq!(
-        config.add_dirs,
-        vec![home.canonicalize().unwrap(), other.canonicalize().unwrap()]
-    );
-    let args = config.args();
-    assert_eq!(
-        args,
-        vec![
-            "acp",
-            "--add-dir",
-            home.canonicalize().unwrap().to_str().unwrap(),
-            "--add-dir",
-            other.canonicalize().unwrap().to_str().unwrap()
-        ]
-    );
-}
-
-#[test]
-fn workspace_add_dirs_skip_other_agents_missing_and_remote_folders() {
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    let other = root.path().join("other");
-    let cwd = root.path().join("cwd");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
-        "name":"Synthetic", "abbrev":"S", "color":"blue", "dir":home,
-        "home":home, "repos":[home, other, root.path().join("missing")], "tabs":[]
-    }))
-    .unwrap();
-    let mut config = gitterm_core::harness::acp_launch::session_config(
-        &AgentBackendConfig::Acp {
-            agent: AcpAgent::OpenCode,
-            model: String::new(),
-            mode: None,
-            effort: None,
-        },
-        cwd.clone(),
-        None,
-        vec![],
-        None,
-    )
-    .unwrap();
-    config.add_dirs = vec![cwd.clone()];
-    let original_add_dirs = config.add_dirs.clone();
-    super::add_workspace_dirs(&mut config, Some(&workspace));
-    assert_eq!(config.add_dirs, original_add_dirs);
-
-    let remote: WorkspaceConfig = serde_json::from_value(serde_json::json!({
-        "name":"Remote", "abbrev":"R", "color":"blue", "dir":home,
-        "home":home, "repos":[home, other], "location":{"kind":"remote_agent","remote_id":"machine","workspace_id":"work","root":"/remote"}, "tabs":[]
-    })).unwrap();
-    let mut antigravity = gitterm_core::harness::acp_launch::session_config(
-        &AgentBackendConfig::Acp {
-            agent: AcpAgent::Antigravity,
-            model: String::new(),
-            mode: None,
-            effort: None,
-        },
-        cwd.clone(),
-        None,
-        vec![],
-        None,
-    )
-    .unwrap();
-    super::add_workspace_dirs(&mut antigravity, Some(&remote));
-    assert!(antigravity.add_dirs.is_empty());
-    super::add_workspace_dirs(&mut antigravity, None);
-    assert!(antigravity.add_dirs.is_empty());
-}
-
-#[test]
-fn acp_live_regressions_in_isolated_process() {
-    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
-    for name in ["home", "bin", "state", "temp"] {
-        std::fs::create_dir(dir.path().join(name)).unwrap();
+    fn list_dir(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+        _: String,
+    ) -> gitterm_core::remote::source::SourceDirListing {
+        unreachable!("ACP does not discover remote folders in the view")
     }
-    super::super::tests::script(&dir.path().join("bin"), "agy", include_str!("fake.py"));
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["chat::acp::tests::case_", "--nocapture", "--test-threads=1"])
+    fn list_chats(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
+        unreachable!("ACP opens the recorded identity directly")
+    }
+    fn list_sessions(
+        &self,
+        _: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,
+    ) -> gitterm_core::remote::ssh_sessions::RemoteSessionsSnapshot {
+        unreachable!("ACP does not use terminal sessions")
+    }
+    fn list_phones(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+    ) -> Result<Vec<gitterm_core::remote::phone_panel::PairedPhoneInfo>, String> {
+        unreachable!("ACP uses the existing agent connection")
+    }
+    fn acp_chat_runtime(
+        &self,
+        _: &gitterm_core::remote::config::RemoteAgentConfig,
+        start: RemoteAcpChatStart,
+        _: gitterm_core::desktop_store::Receipt<()>,
+        _: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(Session, tokio::sync::mpsc::UnboundedReceiver<HarnessEvent>), String> {
+        self.starts.lock().unwrap().push(start);
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (wire, events) = tokio::sync::mpsc::unbounded_channel();
+        self.streams.lock().unwrap().push(wire);
+        Ok((Session::from_port(commands, false), events))
+    }
+}
+
+fn isolated_launch_probe(name: &str) -> Option<PathBuf> {
+    if let Some(trace) = std::env::var_os("GITTERM_TEST_ACP_LAUNCH_TRACE") {
+        return Some(trace.into());
+    }
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let trace = root.path().join("launches");
+    for program in ["agy", "opencode"] {
+        super::super::tests::script(
+            root.path(),
+            program,
+            "#!/bin/sh\nprintf '%s\n' \"$0\" >> \"$GITTERM_TEST_ACP_LAUNCH_TRACE\"\n",
+        );
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("chat::acp::tests::{name}"),
+            "--nocapture",
+        ])
         .env_clear()
-        .env("HOME", dir.path().join("home"))
-        .env("PATH", dir.path().join("bin"))
-        .env("TMPDIR", dir.path().join("temp"))
-        .env("GITTERM_V6_CONFIG_DIR", dir.path().join("state"))
-        .env("GITTERM_ACP_FIXTURE_ROOT", dir.path())
-        .env("PLACEHOLDER_INHERITED", "preserved")
+        .env("HOME", root.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+        .env("TMPDIR", root.path())
+        .env("GITTERM_V6_CONFIG_DIR", root.path().join("config"))
+        .env("GITTERM_TEST_ACP_LAUNCH_TRACE", &trace)
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
+        output.status.success(),
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!trace.exists(), "GPUI launched a provider");
+    None
 }
-fn prepare(
+
+fn install_capture_agent(
+    services: gitterm_core::preview::service::ServiceContext,
+    store: gitterm_core::desktop_store::DesktopStore,
+    client: &Arc<CaptureAgent>,
+    commands: &tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
     cx: &mut gpui::TestAppContext,
-    name: &str,
-) -> Option<(
-    PathBuf,
-    Arc<gitterm_core::preview::Preview>,
-    WorkspaceConfig,
-)> {
-    let root = PathBuf::from(std::env::var_os("GITTERM_ACP_FIXTURE_ROOT")?).join(name);
-    std::fs::create_dir_all(&root).unwrap();
-    cx.background_executor.allow_parking();
-    cx.update(gpui_component::init);
-    let (_, preview) = super::super::tests::fixture();
-    let state = root.join("state");
-    std::fs::create_dir(&state).unwrap();
-    let services = ServiceContext::production(&state, name).unwrap();
-    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"Placeholder", "abbrev":"P", "color":"blue", "dir":root, "tabs":[]})).unwrap();
-    std::fs::write(
-        state.join("workspaces.json"),
-        serde_json::to_vec(
-            &serde_json::json!({"active_workspace":0, "workspaces":[workspace.clone()]}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+) {
     cx.update(|cx| {
         policy::install_live(services, cx).unwrap();
-        cx.set_global(crate::workspace_config::LiveWorkspaces(
-            gitterm_core::desktop_store::DesktopStore::open(&state).unwrap(),
+        cx.set_global(crate::workspace_config::LiveWorkspaces(store));
+        cx.set_global(crate::local_agent::Access::linked(
+            super::super::remote::Binding {
+                agent_local: true,
+                tools_workspace: None,
+                agent: serde_json::from_value(serde_json::json!({
+                    "id":"fixture-agent", "name":"Fixture Agent", "endpoint":"http://127.0.0.1:1",
+                    "auth":{"type":"token","token_ref":"env:FIXTURE"},
+                }))
+                .unwrap(),
+                client: client.clone(),
+                running_chats: Default::default(),
+            },
+            commands,
         ));
     });
-    SERVERS.with(|servers| {
-        *servers.borrow_mut() = Some(vec![AcpMcpServer {
-            name: "gitterm_tasks".into(),
-            url: "http://127.0.0.1:1/mcp?caller=placeholder-caller".into(),
-            headers: vec![("Authorization".into(), "Bearer placeholder-token".into())],
-        }])
-    });
-    Some((root, preview, workspace))
 }
-fn saved(root: &Path, id: Option<&str>) -> WorkspaceTabConfig {
-    let mut tab = resume::tab(root, "placeholder-caller".into(), id.map(str::to_owned));
-    tab.agent_config = Some(AgentBackendConfig::Acp {
-        agent: AcpAgent::Antigravity,
-        model: "placeholder-retired-model".into(),
-        mode: Some("default".into()),
-        effort: None,
-    });
-    tab
-}
-fn wait(
-    pane: &Entity<ChatPane>,
-    cx: &mut gpui::VisualTestContext,
-    done: impl Fn(&ChatPane) -> bool,
-) {
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        cx.run_until_parked();
-        if pane.read_with(cx, |pane, _| done(pane)) {
-            return;
-        }
-        assert!(
-            Instant::now() < until,
-            "ACP fixture timed out: {:?}",
-            pane.read_with(cx, |pane, _| pane.resume_error.clone())
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-fn wire(root: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(root.join("wire.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
+
 #[gpui::test]
-fn case_saved_acp_restores_and_resumes_recorded_session(cx: &mut gpui::TestAppContext) {
-    let Some((root, preview, workspace)) = prepare(cx, "restore") else {
+fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAppContext) {
+    let Some(trace) =
+        isolated_launch_probe("saved_acp_opens_its_recorded_checkout_through_the_agent")
+    else {
         return;
     };
-    let shutdown = RuntimeShutdown::new();
-    let tab: WorkspaceTabConfig = serde_json::from_value(
-        serde_json::to_value(saved(&root, Some("placeholder-recorded-session"))).unwrap(),
+    for program in ["agy", "opencode"] {
+        // Positive control for the same PATH resolver and OS process creation.
+        let resolved = acp_launch::resolve_program(program).unwrap();
+        assert_eq!(resolved, trace.parent().unwrap().join(program));
+        assert!(
+            std::process::Command::new(resolved)
+                .arg("acp")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 2);
+    std::fs::remove_file(&trace).unwrap();
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let (root, preview) = super::super::tests::fixture();
+    let state = root.path().join("acp-state");
+    std::fs::create_dir(&state).unwrap();
+    let services =
+        gitterm_core::preview::service::ServiceContext::production(&state, "acp-fixture").unwrap();
+    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": root.path(),
+        "workspace_uid": "10000000-0000-4000-8000-000000000001", "tabs": [],
+        "run_chats_in_agent": false,
+    }))
+    .unwrap();
+    std::fs::write(
+        state.join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({"workspaces":[workspace.clone()]})).unwrap(),
     )
     .unwrap();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(shutdown.clone(), preview, workspace, tab, None, window, cx).unwrap()
-    });
-    pane.update(cx, |pane, cx| pane.load_acp_history(cx));
-    wait(&pane, cx, |pane| pane.controller.ready);
-    pane.read_with(cx, |pane, _| {
-        assert_eq!(pane.saved.session_id.as_deref(), Some("placeholder-recorded-session"));
-        assert_eq!(pane.target().session_uid, "placeholder-caller");
-        assert!(pane.saved.records.iter().any(|record| matches!(&record.entry, Entry::UserPrompt(text) if text == "placeholder saved prompt")));
-        assert!(pane.saved.records.iter().any(|record| matches!(&record.entry, Entry::Harness(HarnessEvent::TextDelta(text)) if text == "placeholder saved reply")));
-        assert!(!pane.history_loading);
-        assert!(pane.resume_error.is_none());
-        let other = provider::ConversationClaim::claim(
-            &pane.deferred_live.as_ref().unwrap().services,
-            "placeholder-other-caller",
-        ).unwrap();
-        let id = "placeholder-recorded-session";
-        assert!(other.acp_id(AcpAgent::Antigravity, id).is_err());
-        other.provider_id(id).unwrap();
-        other.remote_provider_id("placeholder-remote", id).unwrap();
-    });
-    std::fs::write(root.join("permission"), "").unwrap();
-    pane.update(cx, |pane, cx| {
-        pane.dispatch(
-            ChatIntent::Send {
-                text: "placeholder next turn".into(),
-                images: vec![],
-            },
-            cx,
+    let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+    let client = Arc::new(CaptureAgent::default());
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    install_capture_agent(services, store, &client, &commands, cx);
+    let shutdown = RuntimeShutdown::new();
+    for (agent, id) in [
+        (AcpAgent::Antigravity, "saved-agy"),
+        (AcpAgent::OpenCode, "saved-opencode"),
+    ] {
+        let uid = uuid::Uuid::new_v4().to_string();
+        let mut tab = resume::tab(root.path(), uid.clone(), Some(id.into()));
+        tab.agent_config = Some(AgentBackendConfig::Acp {
+            agent,
+            model: "recorded".into(),
+            mode: None,
+            effort: None,
+        });
+        let mut background = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            background = Some(cx.new(|cx| {
+                ChatPane::resume(
+                    shutdown.clone(),
+                    preview.clone(),
+                    workspace.clone(),
+                    tab,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            }));
+            gpui::Empty
+        });
+        let pane = background.unwrap();
+        // The saved chat is mounted in the background and has never opened a
+        // provider stream. The task-host link already knows its persisted UID.
+        assert!(client.starts.lock().unwrap().is_empty());
+        pane.read_with(cx, |pane, _| {
+            assert!(!*pane.acp_visible.borrow());
+            assert!(pane.controller.runtime.is_none());
+            assert_eq!(pane.notification_attention.test_reason(), None);
+        });
+        cx.update(|_, cx| host_attention(&uid, true, true, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            Some(gitterm_core::attention::AttentionReason::HumanInputRequired),
         );
-    });
-    wait(&pane, cx, |pane| {
-        pane.controller.adapter.state().has_pending_requests()
-    });
-    pane.update(cx, |pane, cx| {
-        let request = pane.controller.adapter.state().pending_requests[0].clone();
-        let identity = pane
-            .controller
-            .adapter
-            .state()
-            .request_identity(&pane.controller.source, &[], &request)
-            .unwrap();
-        let suggestion = pane
-            .saved
-            .records
-            .iter()
-            .find_map(|record| match &record.entry {
-                Entry::Harness(HarnessEvent::RuntimeRequest {
-                    kind:
-                        gitterm_core::chat::types::RuntimeRequestKind::Permission {
-                            suggestions, ..
-                        },
-                    ..
-                }) => suggestions.first().cloned(),
-                _ => None,
-            })
-            .unwrap();
-        let receipt = pane.dispatch(
-            ChatIntent::Answer {
-                identity,
-                answer: Box::new(ChatIntent::Permission {
-                    request_id: request,
-                    decision: gitterm_gpui_chat::PermissionDecision::AllowAlways { suggestion },
+        cx.update(|_, cx| host_attention(&uid, true, false, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            None
+        );
+        pane.update(cx, |pane, cx| pane.load_acp_history(cx));
+        let start = client.starts.lock().unwrap().pop().unwrap();
+        assert_eq!(start.session_uid, uid);
+        assert_eq!(
+            start.workspace_uid,
+            workspace.workspace_uid.clone().unwrap()
+        );
+        assert_eq!(start.resume.as_deref(), Some(id));
+        assert_eq!(start.config.backend(), AgentBackend::Acp(agent));
+        pane.update(cx, |pane, cx| {
+            let note = "Close the old GitTerm (Iced) to continue this chat here";
+            assert!(pane.receive_acp_event(
+                &RuntimeEvent::Harness(HarnessEvent::ReadOnly {
+                    reason: note.into(),
                 }),
-            },
-            cx,
+                cx
+            ));
+            assert_eq!(pane.acp_read_only.as_deref(), Some(note));
+        });
+        pane.update(cx, |pane, cx| pane.close(cx));
+        cx.update(|_, cx| host_attention(&uid, true, true, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            None
         );
-        assert!(matches!(
-            receipt.state,
-            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        ));
-    });
-    wait(&pane, cx, |pane| {
-        pane.saved.records.iter().any(|record| matches!(&record.entry, Entry::Harness(HarnessEvent::TextDelta(text)) if text == "placeholder continued reply"))
-    });
-    let frames = wire(&root);
-    assert!(frames.iter().any(|f| f["method"] == "session/load"
-        && f["params"]["sessionId"] == "placeholder-recorded-session"));
-    assert!(!frames.iter().any(|f| f["method"] == "session/new"));
-    assert!(frames.iter().any(|f| f["method"] == "session/set_model"
-        && f["params"]["modelId"] == "placeholder-retired-model"));
-    assert!(frames.iter().any(|f| f["method"] == "session/prompt"
-        && f["params"]["sessionId"] == "placeholder-recorded-session"));
-    pane.update(cx, |pane, cx| pane.close(cx));
+    }
     shutdown.drain().unwrap();
-}
-#[gpui::test]
-fn case_new_acp_uses_iced_argv_env_and_chat_config(cx: &mut gpui::TestAppContext) {
-    let Some((root, preview, workspace)) = prepare(cx, "new") else {
-        return;
-    };
-    let defaults = gitterm_core::settings::ChatDefaults {
-        antigravity_model: " placeholder-model ".into(),
-        ..Default::default()
-    };
-    assert!(
-        live_acp_catalog(&defaults)
-            .iter()
-            .any(|chat| chat.id == AcpAgent::Antigravity && chat.model == "placeholder-model")
-    );
-    let mut tab = saved(&root, None);
-    tab.agent_config = Some(acp_launch::new_chat_config(
-        &defaults,
-        AcpAgent::Antigravity,
-    ));
-    let shutdown = RuntimeShutdown::new();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(shutdown.clone(), preview, workspace, tab, None, window, cx).unwrap()
-    });
-    assert!(pane.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
-    pane.update(cx, |pane, cx| {
-        pane.dispatch(
-            ChatIntent::Send {
-                text: "placeholder first turn".into(),
-                images: vec![],
-            },
-            cx,
-        );
-    });
-    wait(&pane, cx, |pane| pane.controller.ready);
-    let child: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("child.json")).unwrap()).unwrap();
-    assert_eq!(child["argv"], serde_json::json!(["acp"]));
-    assert_eq!(child["cwd"], root.to_string_lossy().as_ref());
-    assert_eq!(child["env"]["PLACEHOLDER_INHERITED"], "preserved");
-    assert_eq!(child["env"]["HOME"], std::env::var("HOME").unwrap());
-    assert_eq!(
-        child["env"]["PATH"],
-        gitterm_core::harness::local_launch::child_path()
-            .to_string_lossy()
-            .as_ref()
-    );
-    assert!(child["env"].get("OPENCODE_CONFIG_CONTENT").is_none());
-    assert!(child["env"].get("CLAUDE_CODE_ENTRYPOINT").is_none());
-    // Apple's Python launcher adds SDK/locale variables itself. Compare the
-    // complete environment to the same interpreter launched directly with
-    // Iced's PATH, so these additions cannot hide transport overrides.
-    let baseline = std::process::Command::new("/usr/bin/python3")
-        .args(["-c", "import json,os; print(json.dumps(dict(os.environ)))"])
-        .env("PATH", gitterm_core::harness::local_launch::child_path())
-        .output()
-        .unwrap();
-    assert!(baseline.status.success());
-    assert_eq!(
-        child["env"],
-        serde_json::from_slice::<serde_json::Value>(&baseline.stdout).unwrap()
-    );
-    let frames = wire(&root);
-    let new = frames
-        .iter()
-        .find(|f| f["method"] == "session/new")
-        .unwrap();
-    assert_eq!(new["params"]["cwd"], root.to_string_lossy().as_ref());
-    assert_eq!(new["params"]["mcpServers"][0]["name"], "gitterm-tasks");
-    assert!(!frames.iter().any(|f| f["method"] == "session/load"));
-    pane.update(cx, |pane, cx| pane.close(cx));
-    shutdown.drain().unwrap();
-    let document: gitterm_core::workspace_config::WorkspacesFile =
-        serde_json::from_slice(&std::fs::read(root.join("state/workspaces.json")).unwrap())
-            .unwrap();
-    let tab = &document.workspaces[0].tabs[0];
-    assert_eq!(
-        tab.chat_session_id.as_deref(),
-        Some("placeholder-new-session")
-    );
-    assert!(matches!(
-        tab.agent_config,
-        Some(AgentBackendConfig::Acp {
-            agent: AcpAgent::Antigravity,
-            ..
-        })
-    ));
-}
-#[gpui::test]
-fn case_missing_acp_reports_iced_message_and_retired_gemini_is_read_only(
-    cx: &mut gpui::TestAppContext,
-) {
-    let Some((root, preview, workspace)) = prepare(cx, "missing") else {
-        return;
-    };
-    let expected = acp_launch::resolve_program_on_path("agy", root.as_os_str()).unwrap_err();
-    PROGRAM.with(|program| *program.borrow_mut() = Some(Err(expected.clone())));
-    let shutdown = RuntimeShutdown::new();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(
-            shutdown.clone(),
-            preview.clone(),
-            workspace.clone(),
-            saved(&root, Some("placeholder-missing-session")),
-            None,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
-    pane.update(cx, |pane, cx| pane.load_acp_history(cx));
-    wait(&pane, cx, |pane| {
-        pane.resume_error.is_some() && pane.controller.runtime.is_none()
-    });
-    pane.read_with(cx, |pane, _| {
-        assert_eq!(pane.resume_error.as_deref(), Some(expected.as_str()))
-    });
-    let mut tab = saved(&root, Some("placeholder-retired-session"));
-    tab.session_uid = Some("placeholder-retired-caller".into());
-    tab.agent_config = Some(AgentBackendConfig::Acp {
-        agent: AcpAgent::Gemini,
-        model: "retired-model".into(),
-        mode: None,
-        effort: None,
-    });
-    let (retired, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(shutdown.clone(), preview, workspace, tab, None, window, cx).unwrap()
-    });
-    retired.read_with(cx, |pane, _| {
-        assert!(pane.controller.runtime.is_none());
-        assert!(pane.controller.config.read_only_note().is_some());
-    });
-    shutdown.drain().unwrap();
+    assert!(!trace.exists());
 }
 
 #[gpui::test]
-fn case_preview_keeps_acp_resume_and_persistent_permissions_unavailable(
-    cx: &mut gpui::TestAppContext,
-) {
-    let Some(root) = std::env::var_os("GITTERM_ACP_FIXTURE_ROOT").map(PathBuf::from) else {
+fn read_only_acp_retries_on_window_activation_and_pane_click(cx: &mut gpui::TestAppContext) {
+    let Some(_) =
+        isolated_launch_probe("read_only_acp_retries_on_window_activation_and_pane_click")
+    else {
         return;
     };
+    cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
-    let (_fixture, preview) = super::super::tests::fixture();
-    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"Placeholder", "abbrev":"P", "color":"blue", "dir":root, "tabs":[]})).unwrap();
-    let (_pane, _) = cx.add_window_view(|window, cx| {
-        let result = ChatPane::resume(RuntimeShutdown::new(), preview.clone(), workspace, saved(&root, Some("placeholder-preview-session")), None, window, cx);
-        assert!(matches!(result, Err(error) if error.to_string() == "Resume for this recorded backend is unavailable"));
-        let mut pane = ChatPane::history(RuntimeShutdown::new(), SavedChat { uid:"placeholder-preview".into(), cwd:root.clone(), provider:preview.provider(), session_id:None, records:vec![] }, window, cx);
-        pane.controller.config = saved(&root, None).agent_config.unwrap();
-        let (receipt, _) = pane.controller.dispatch(ChatIntent::Permission { request_id:"placeholder-request".into(), decision:gitterm_gpui_chat::PermissionDecision::AllowAlways { suggestion:serde_json::json!({"type":"acp_option","optionId":"placeholder-always"}) } });
-        assert!(matches!(receipt.state, gitterm_gpui_chat::adapter::ReceiptState::Rejected(error) if error == "Allow and remember · not available in preview"));
-        pane
-    });
-}
-
-fn send(pane: &mut ChatPane, text: &str, cx: &mut Context<ChatPane>) -> Receipt {
-    pane.dispatch(
-        ChatIntent::Send {
-            text: text.into(),
-            images: vec![],
-        },
-        cx,
+    let (root, preview) = super::super::tests::fixture();
+    let state = root.path().join("acp-state");
+    std::fs::create_dir(&state).unwrap();
+    let services =
+        gitterm_core::preview::service::ServiceContext::production(&state, "acp-fixture").unwrap();
+    std::fs::write(
+        state.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": root.path(),
+                "workspace_uid": uuid::Uuid::new_v4(),
+                "tabs": [{
+                    "dir": root.path(), "tab_kind": "agent", "session_uid": uuid::Uuid::new_v4(),
+                    "chat_session_id": "saved-opencode",
+                    "agent_config": {"backend": "acp", "agent": "opencode", "model": ""}
+                }]
+            }]
+        })
+        .to_string(),
     )
-}
-
-#[gpui::test]
-fn case_f1_initialize_uses_desktop_client_version(cx: &mut gpui::TestAppContext) {
-    let Some((root, preview, workspace)) = prepare(cx, "f1-version") else {
-        return;
-    };
-    let shutdown = RuntimeShutdown::new();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(
-            shutdown.clone(),
-            preview,
-            workspace,
-            saved(&root, None),
-            None,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
-    pane.update(cx, |pane, cx| {
-        send(pane, "placeholder version prompt", cx);
-    });
-    wait(&pane, cx, |pane| pane.controller.ready);
-    let desktop: toml::Value =
-        toml::from_str(include_str!("../../../../../../Cargo.toml")).unwrap();
-    let frames = wire(&root);
-    let init = frames
-        .iter()
-        .find(|frame| frame["method"] == "initialize")
-        .unwrap();
-    assert_eq!(
-        init["params"]["clientInfo"]["version"].as_str(),
-        desktop["package"]["version"].as_str()
-    );
-    pane.update(cx, |pane, cx| pane.close(cx));
-    shutdown.drain().unwrap();
-}
-
-fn shell<'a>(
-    cx: &'a mut gpui::TestAppContext,
-    root: &Path,
-    workspaces: serde_json::Value,
-) -> (Entity<crate::Shell>, &'a mut gpui::VisualTestContext) {
-    let state = root.join("state");
-    let document =
-        serde_json::from_value(serde_json::json!({"active_workspace":0, "workspaces":workspaces}))
-            .unwrap();
-    cx.read(|cx| {
-        cx.global::<crate::workspace_config::LiveWorkspaces>()
-            .0
-            .transact_workspaces(move |file| {
-                *file = document;
-                Ok(())
-            })
-            .wait()
-            .unwrap()
-    });
-    let mut store = crate::preview::tests::guarded_store(&root.join("preview"));
-    let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &state);
-    let layout = store.guard.as_ref().unwrap().preview().layout();
-    cx.add_window_view(|window, cx| {
-        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+    .unwrap();
+    let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+    let client = Arc::new(CaptureAgent::default());
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    install_capture_agent(services, store, &client, &commands, cx);
+    let mut workspace_store = crate::preview::tests::guarded_store(preview.root());
+    let model = crate::workspace_config::load_iced_workspaces_from(&mut workspace_store, &state);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(workspace_store), cx));
         crate::Shell::with_owner(
-            Rc::new(crate::data::LocalData(owner.clone())),
+            std::rc::Rc::new(crate::data::LocalData(owner.clone())),
             owner,
-            &layout,
+            preview.root(),
             true,
             window,
             cx,
         )
         .unwrap()
-    })
-}
-fn shell_chat(
-    shell: &Entity<crate::Shell>,
-    workspace: crate::WorkspaceId,
-    index: usize,
-    cx: &gpui::App,
-) -> (crate::data::SessionId, Entity<ChatPane>) {
-    let state = shell.read(cx).workspace(workspace);
-    let id = state.sessions[index].id;
-    let pane = state.panes[&crate::session_pane_id(id)].read(cx);
-    let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
-        panic!("saved ACP tab was not registered")
-    };
-    (id, chat.clone())
-}
-fn launches(root: &Path) -> usize {
-    std::fs::read_to_string(root.join("launches"))
-        .unwrap_or_default()
-        .lines()
-        .count()
-}
-
-#[gpui::test]
-fn case_f2_background_restore_launches_only_selected_acp(cx: &mut gpui::TestAppContext) {
-    let Some((root, _, workspace)) = prepare(cx, "f2-lazy") else {
-        return;
-    };
-    let first = root.join("first");
-    let second = root.join("second");
-    std::fs::create_dir(&first).unwrap();
-    std::fs::create_dir(&second).unwrap();
-    let mut other = saved(&second, Some("placeholder-second-session"));
-    other.session_uid = Some("placeholder-second-caller".into());
-    let mut background = workspace.clone();
-    background.name = "Placeholder background".into();
-    background.dir = first.to_string_lossy().into_owned();
-    background.tabs = vec![saved(&first, Some("placeholder-first-session")), other];
-    background.done_at = Some("2026-01-01T00:00:00Z".into());
-    let (shell, cx) = shell(cx, &root, serde_json::json!([workspace, background]));
-    shell.update_in(cx, |shell, window, cx| {
-        shell.restore_live_workspace_sessions(crate::WorkspaceId::fixture(2), window, cx)
     });
+    let pane = shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("expected the saved ACP pane");
+        };
+        chat.clone()
+    });
+    let read_only = |cx: &mut gpui::VisualTestContext, attempts: usize, replayed| {
+        assert_eq!(client.starts.lock().unwrap().len(), attempts);
+        pane.update(cx, |pane, cx| {
+            assert!(pane.controller.runtime.is_some());
+            let event = HarnessEvent::ReadOnly {
+                reason: "Close the old GitTerm".into(),
+            };
+            let source = pane.controller.source.clone();
+            pane.receive_runtime_event(&source, RuntimeEvent::Harness(event), cx);
+            if replayed {
+                pane.receive_runtime_event(
+                    &source,
+                    RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries: vec![] }),
+                    cx,
+                );
+            }
+            pane.receive_runtime_event(
+                &source,
+                RuntimeEvent::Harness(HarnessEvent::ProcessExited { code: Some(0) }),
+                cx,
+            );
+            assert!(pane.can_reopen_acp_history(cx));
+        });
+        cx.run_until_parked();
+    };
     cx.run_until_parked();
-    let (selected, first_chat) =
-        cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 0, cx));
-    let (_, second_chat) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(2), 1, cx));
-    assert!(first_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
-    assert!(second_chat.read_with(cx, |pane, _| pane.controller.runtime.is_none()));
-    assert_eq!(launches(&first) + launches(&second), 0);
-    shell.update_in(cx, |shell, window, cx| {
-        shell.reopen_workspace(crate::WorkspaceId::fixture(2), window, cx);
-        shell.select_workspace_id(crate::WorkspaceId::fixture(2), window, cx);
-        shell.select_session_id(selected, window, cx);
-    });
-    wait(&first_chat, cx, |pane| pane.controller.ready);
-    assert_eq!(launches(&first), 1);
-    assert_eq!(launches(&second), 0);
-    shell.update_in(cx, |shell, window, cx| {
-        shell.load_active_iced_history(window, cx)
-    });
-    assert_eq!(launches(&first), 1);
-    let shutdown = first_chat.read_with(cx, |pane, _| pane.shutdown.clone());
-    first_chat.update(cx, |pane, cx| pane.close(cx));
-    shutdown.drain().unwrap();
+    assert!(shell.read_with(cx, |shell, _| {
+        shell.visible_acp.borrow().contains_key(&pane.entity_id())
+    }));
+    read_only(cx, 1, false);
+
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    read_only(cx, 2, true);
+
+    let note = cx
+        .debug_bounds("chat-read-only-note")
+        .expect("read-only note");
+    cx.simulate_click(note.center(), gpui::Modifiers::none());
+    assert_eq!(client.starts.lock().unwrap().len(), 3);
+    cx.simulate_click(note.center(), gpui::Modifiers::none());
+    assert_eq!(client.starts.lock().unwrap().len(), 3);
 }
 
 #[gpui::test]
-fn case_f3_startup_selection_resumes_saved_acp(cx: &mut gpui::TestAppContext) {
-    let Some((root, _, mut workspace)) = prepare(cx, "f3-startup") else {
-        return;
-    };
-    let terminal: WorkspaceTabConfig =
-        serde_json::from_value(serde_json::json!({"dir":root})).unwrap();
-    workspace.tabs = vec![terminal, saved(&root, Some("placeholder-startup-session"))];
-    let (shell, cx) = shell(cx, &root, serde_json::json!([workspace]));
-    let selected = shell.read_with(cx, |shell, _| {
-        shell.workspace(crate::WorkspaceId::fixture(1)).sessions[1].id
-    });
-    assert_eq!(launches(&root), 0);
-    shell.update_in(cx, |shell, window, cx| {
-        shell.select_session_id(selected, window, cx)
-    });
-    let (_, pane) = cx.read(|cx| shell_chat(&shell, crate::WorkspaceId::fixture(1), 1, cx));
-    wait(&pane, cx, |pane| pane.controller.ready);
-    assert_eq!(launches(&root), 1);
-    assert!(wire(&root).iter().any(|f| f["method"] == "session/load"
-        && f["params"]["sessionId"] == "placeholder-startup-session"));
-    assert_eq!(
-        pane.read_with(cx, |pane, _| pane.saved.session_id.clone())
-            .as_deref(),
-        Some("placeholder-startup-session")
-    );
-    let shutdown = pane.read_with(cx, |pane, _| pane.shutdown.clone());
-    pane.update(cx, |pane, cx| pane.close(cx));
-    shutdown.drain().unwrap();
-}
-
-#[gpui::test]
-fn case_f4_resume_fallback_finishes_history_and_accepts_send(cx: &mut gpui::TestAppContext) {
-    let Some((fixture, preview, workspace)) = prepare(cx, "f4-fallback") else {
-        return;
-    };
-    for marker in ["fail-load", "no-load"] {
-        let root = fixture.join(marker);
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join(marker), "").unwrap();
-        let shutdown = RuntimeShutdown::new();
+fn saved_chat_keeps_its_provider_identity_when_the_agent_is_unavailable(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let (_, preview) = super::super::tests::fixture();
+    let state = root.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let services =
+        gitterm_core::preview::service::ServiceContext::production(&state, "acp-fixture").unwrap();
+    let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
+        "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": root.path(),
+        "workspace_uid": "10000000-0000-4000-8000-000000000001", "tabs": [],
+    }))
+    .unwrap();
+    cx.update(|cx| policy::install_live(services, cx).unwrap());
+    for agent in [AcpAgent::Antigravity, AcpAgent::OpenCode, AcpAgent::Gemini] {
+        let tab: WorkspaceTabConfig = serde_json::from_value(serde_json::json!({
+            "dir": root.path(), "tab_kind": "agent", "chat_session_id": "fixture-original",
+            "session_uid": uuid::Uuid::new_v4().to_string(),
+            "agent_config": { "backend": "acp", "agent": agent, "model": "" }
+        }))
+        .unwrap();
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            let mut pane = ChatPane::resume(
-                shutdown.clone(),
+            ChatPane::resume(
+                RuntimeShutdown::new(),
                 preview.clone(),
                 workspace.clone(),
-                saved(&root, Some("placeholder-fallback-session")),
+                tab,
                 None,
                 window,
                 cx,
             )
-            .unwrap();
-            pane.load_acp_history(cx);
-            pane
+            .unwrap()
         });
-        wait(&pane, cx, |pane| pane.controller.ready);
         pane.update(cx, |pane, cx| {
-            assert!(!pane.history_loading);
-            assert!(pane.resume_error.is_none());
-            assert_eq!(
-                pane.controller.adapter.state().history,
-                gitterm_core::chat::types::HistoryLoad::Loaded
-            );
-            assert!(matches!(
-                send(pane, "placeholder fallback prompt", cx).state,
-                gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-            ));
+            pane.load_acp_history(cx);
+            assert_eq!(pane.saved.session_id.as_deref(), Some("fixture-original"));
+            assert!(pane.controller.runtime.is_none());
+            if agent == AcpAgent::Gemini {
+                assert!(pane.controller.config.read_only_note().is_some());
+            } else {
+                assert_eq!(
+                    pane.resume_error.as_deref(),
+                    Some("The owning GitTerm agent is unavailable")
+                );
+            }
         });
-        wait(&pane, cx, |pane| {
-            pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(text)) if text == "placeholder continued reply"))
-        });
-        assert!(wire(&root).iter().any(|f| f["method"] == "session/new"));
-        assert!(wire(&root).iter().any(|f| f["method"] == "session/prompt"
-            && f["params"]["sessionId"] == "placeholder-new-session"));
-        pane.update(cx, |pane, cx| pane.close(cx));
-        shutdown.drain().unwrap();
     }
-}
-
-#[gpui::test]
-fn case_f5_send_after_exit_resets_runtime_lifecycle(cx: &mut gpui::TestAppContext) {
-    let Some((root, preview, workspace)) = prepare(cx, "f5-replacement") else {
-        return;
-    };
-    std::fs::write(root.join("exit-after-prompt"), "").unwrap();
-    let shutdown = RuntimeShutdown::new();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(
-            shutdown.clone(),
-            preview,
-            workspace,
-            saved(&root, None),
-            None,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
-    pane.update(cx, |pane, cx| {
-        assert!(matches!(
-            send(pane, "placeholder first prompt", cx).state,
-            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        ));
-    });
-    wait(&pane, cx, |pane| pane.controller.runtime.is_none());
-    let source = pane.read_with(cx, |pane, _| pane.controller.source.clone());
-    pane.update(cx, |pane, cx| {
-        let receipt = send(pane, "placeholder replacement prompt", cx);
-        assert!(
-            matches!(
-                receipt.state,
-                gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-            ),
-            "{receipt:?}"
-        );
-        assert_ne!(pane.controller.source, source);
-        // An old receiver cannot terminate the replacement.
-        pane.receive_runtime_event(
-            &source,
-            RuntimeEvent::Harness(HarnessEvent::ProcessExited { code: Some(0) }),
-            cx,
-        );
-        assert!(pane.controller.runtime.is_some());
-    });
-    wait(&pane, cx, |pane| pane.controller.runtime.is_none());
-    pane.update(cx, |pane, cx| pane.close(cx));
-    assert_eq!(launches(&root), 2);
-    assert_eq!(
-        wire(&root)
-            .iter()
-            .filter(|f| f["method"] == "session/prompt")
-            .count(),
-        2
-    );
-    shutdown.drain().unwrap();
 }
 
 #[test]
@@ -825,46 +470,4 @@ fn acp_replay_restores_requested_worker_anchor() {
         Some("placeholder-worker")
     );
     assert_eq!(model.rows[anchor + 1].body, "after worker");
-}
-
-#[gpui::test]
-fn case_safe_mode_restored_acp_starts_only_on_send(cx: &mut gpui::TestAppContext) {
-    let Some((root, preview, workspace)) = prepare(cx, "safe-mode") else {
-        return;
-    };
-    cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(true)));
-    let shutdown = RuntimeShutdown::new();
-    let (pane, cx) = cx.add_window_view(|window, cx| {
-        ChatPane::resume(
-            shutdown.clone(),
-            preview,
-            workspace,
-            saved(&root, Some("placeholder-safe-session")),
-            None,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
-    pane.update(cx, |pane, cx| pane.load_acp_history(cx));
-    cx.run_until_parked();
-    assert_eq!(launches(&root), 0);
-    pane.update(cx, |pane, cx| {
-        assert!(!pane.history_loading);
-        assert_eq!(
-            send(pane, "placeholder safe prompt", cx).state,
-            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        );
-    });
-    wait(&pane, cx, |pane| {
-        pane.controller.ready && !pane.is_working()
-    });
-    assert_eq!(launches(&root), 1);
-    assert!(
-        wire(&root)
-            .iter()
-            .any(|frame| frame["method"] == "session/prompt")
-    );
-    pane.update(cx, |pane, cx| pane.close(cx));
-    shutdown.drain().unwrap();
 }

@@ -77,6 +77,7 @@ pub struct PhonePanel {
     name: Entity<InputState>,
     pub(crate) local: bool,
     pub(crate) full: bool,
+    pub(crate) chat_start_grant: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -109,6 +110,7 @@ impl PhonePanel {
             list_generation: 0,
             local: false,
             full: false,
+            chat_start_grant: false,
             name,
             _subscriptions: vec![subscription],
         }
@@ -129,6 +131,14 @@ impl PhonePanel {
 
     pub fn allow_act(&self) -> bool {
         self.panel.allow_act
+    }
+
+    pub(crate) fn offers_chat_start_grant(&self, cx: &App) -> bool {
+        self.local
+            && self.panel.allow_act
+            && cx
+                .try_global::<crate::phone_host::PhoneAccess>()
+                .is_some_and(|access| access.0.read(cx).agent.is_some())
     }
 
     pub fn notice(&self) -> Option<&str> {
@@ -290,6 +300,9 @@ impl Render for PhonePanel {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.panel.set_allow_act(act);
                             this.full = full;
+                            if !act {
+                                this.chat_start_grant = false;
+                            }
                             cx.notify();
                         })),
                 );
@@ -300,6 +313,23 @@ impl Render for PhonePanel {
                 .gap(px(6.))
                 .child(text("Access for this phone".into(), 11., p.subtext0))
                 .child(scopes);
+            if self.offers_chat_start_grant(cx) {
+                allow = allow.child(
+                    div()
+                        .self_start()
+                        .debug_selector(|| "phone-allow-new-chats".into())
+                        .child(
+                            Checkbox::new("phone-allow-new-chats-box")
+                                .label("Allow new chats")
+                                .checked(self.chat_start_grant)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.chat_start_grant = *checked;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
         }
         let mut card = div()
             .id("phone-panel-card")
@@ -435,8 +465,13 @@ impl Render for PhonePanel {
                                     .child(text(phone.name.clone().into(), 12., p.text))
                                     .child(text(
                                         format!(
-                                            "{} · {}",
+                                            "{}{} · {}",
                                             scope_label(&phone.scope),
+                                            if phone.chat_start_grant {
+                                                " · can start chats"
+                                            } else {
+                                                ""
+                                            },
                                             seen_text(phone.last_seen_unix_secs)
                                         )
                                         .into(),

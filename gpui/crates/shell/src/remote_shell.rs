@@ -1044,9 +1044,13 @@ impl Shell {
                 .spawn(async move {
                     match request {
                         PhoneRequest::List => Answer::List(client.list_phones(&remote)),
-                        PhoneRequest::Create { device_name, scope } => Answer::Create(
-                            client.create_phone_pairing(&remote, device_name, scope.into()),
-                        ),
+                        PhoneRequest::Create {
+                            device_name, scope, ..
+                        } => Answer::Create(client.create_phone_pairing(
+                            &remote,
+                            device_name,
+                            scope.into(),
+                        )),
                         PhoneRequest::Revoke { id } => {
                             Answer::Revoke(client.revoke_phone(&remote, id))
                         }
@@ -1466,8 +1470,7 @@ impl Shell {
             .or(previous)
     }
 
-    /// The SSH/tmux Shell, Codex and Claude buttons share Iced's selection
-    /// and command bytes. Reopening a command selects its existing tab.
+    /// Legacy Shell and Codex reopen the recorded SSH/tmux command.
     pub(crate) fn open_remote_session_terminal(
         &mut self,
         kind: gitterm_core::remote::launch::SessionKind,
@@ -1485,6 +1488,15 @@ impl Shell {
                 launch::SessionKind::Claude => "Claude",
             };
             self.chrome_unavailable(label, cx);
+            return;
+        }
+        if matches!(kind, launch::SessionKind::Claude) {
+            if let Err(error) = self.open_host_claude(window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Open remote Claude chat: {error:#}"));
+                    cx.notify();
+                });
+            }
             return;
         }
         let Some(config) = self.active_remote_session(cx) else {
@@ -1576,6 +1588,73 @@ impl Shell {
             .ok_or("Agent worker terminal could not be adopted")?;
         self.select_workspace_id(workspace, window, cx);
         Ok(true)
+    }
+
+    fn open_host_claude(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let workspace = self.active_workspace(cx).context("Select a workspace")?;
+        let saved = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace)
+            .context("Workspace unavailable")?;
+        let Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id,
+            workspace_id,
+            root,
+        }) = self.remote_agent_location(saved)
+        else {
+            anyhow::bail!("This remote workspace has no configured agent for Claude chats");
+        };
+        let uid = self.host_workspace_uid(saved, &remote_id, &workspace_id, &root)?;
+        let mut tab =
+            crate::chat::resume::tab(Path::new(&root), uuid::Uuid::new_v4().to_string(), None);
+        tab.agent_config = Some(gitterm_core::chats::new_claude_chat_config(
+            &self.chat_defaults,
+        ));
+        tab.extra
+            .insert(crate::local_agent::HOST_WORKSPACE_UID.into(), uid.into());
+        self.mount_live_chat(workspace, tab, None, true, window, cx)
+    }
+
+    fn host_workspace_uid<'a>(
+        &'a self,
+        saved: &'a gitterm_core::workspace_config::WorkspaceConfig,
+        remote_id: &str,
+        workspace_id: &str,
+        root: &str,
+    ) -> anyhow::Result<&'a str> {
+        use anyhow::Context as _;
+        if let Some(uid) = saved
+            .extra
+            .get(crate::local_agent::HOST_WORKSPACE_UID)
+            .and_then(serde_json::Value::as_str)
+        {
+            return Ok(uid);
+        }
+        let catalog = self
+            .remote
+            .mirrors
+            .catalogs
+            .get(remote_id)
+            .and_then(|result| result.as_ref().ok())
+            .context("Connect to the remote agent to load its workspaces")?;
+        let selected = crate::remote_workspaces::name(saved).unwrap_or(workspace_id);
+        let host = chat_host_workspace(catalog, selected, root).with_context(|| {
+            let host = self
+                .configured_remotes()
+                .iter()
+                .find(|remote| remote.id == remote_id)
+                .map_or(remote_id, |remote| remote.name.as_str());
+            format!("This folder needs a workspace on {host}")
+        })?;
+        host.workspace_uid
+            .as_deref()
+            .context("Update the remote agent to register Claude chats")
     }
 
     fn open_remote_attach_terminal(
@@ -2016,6 +2095,29 @@ impl Shell {
                 continue;
             };
             pane.update(cx, |pane, _| pane.imported_tab = Some(tab.clone()));
+            if let Some(config) = &saved.remote_session
+                && let Some(command) = &tab.startup_command
+                && command.starts_with("exec ssh -t -i ")
+                && command.contains(
+                    launch::shell_quote(&format!(
+                        "SESSION={};",
+                        launch::shell_quote(&claude_session_name(&config.session_name)),
+                    ))
+                    .trim_end_matches('\''),
+                )
+            {
+                // Old Claude bridge commands can create a new remote process.
+                // Preserve the saved row and keep it inert.
+                let notice = "Open Claude through the remote agent to start a chat. This SSH tab is read-only.";
+                if !matches!(&pane.read(cx).content, crate::pane::PaneContent::Error(message) if message == notice)
+                {
+                    pane.update(cx, |pane, cx| {
+                        pane.content = crate::pane::PaneContent::Error(notice.into());
+                        cx.notify();
+                    });
+                }
+                continue;
+            }
             if (remote_agent && tab.startup_command.is_none())
                 || (!remote_agent
                     && tab.tab_kind.as_deref() == Some("agent")
@@ -2268,7 +2370,12 @@ mod connect_tests {
                 active_tab: None,
             },
         );
-        assert!(result.err().unwrap().contains("changed before saving"));
+        assert!(
+            result
+                .map(drop)
+                .unwrap_err()
+                .contains("changed before saving")
+        );
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
@@ -3198,4 +3305,24 @@ mod parity_tests {
         draw(cx);
         assert_eq!(fake.attempts.load(Ordering::SeqCst), 3);
     }
+}
+
+fn chat_host_workspace<'a>(
+    catalog: &'a [gitterm_core::remote::client::AgentWorkspace],
+    name: &str,
+    root: &str,
+) -> Option<&'a gitterm_core::remote::client::AgentWorkspace> {
+    let checkout = Path::new(root);
+    let contains_checkout = |workspace: &&gitterm_core::remote::client::AgentWorkspace| {
+        std::iter::once(&workspace.dir)
+            .chain(&workspace.repos)
+            .any(|grant| checkout.starts_with(grant))
+    };
+    let mut named = catalog.iter().filter(|workspace| workspace.name == name);
+    if let Some(workspace) = named.next() {
+        return (named.next().is_none() && contains_checkout(&workspace)).then_some(workspace);
+    }
+    let mut granted = catalog.iter().filter(contains_checkout);
+    let workspace = granted.next()?;
+    granted.next().is_none().then_some(workspace)
 }

@@ -154,6 +154,8 @@ pub enum Event {
         busy: bool,
         turn_ended: bool,
         rate_limit_json: Option<String>,
+        acp_awaiting_input: Option<bool>,
+        acp_attention: Option<crate::attention::AttentionReason>,
     },
     DeliveryResult {
         id: String,
@@ -306,12 +308,22 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         Message::ChatClosed(r) => Event::Closed {
             session_uid: r.session_uid,
         },
-        Message::ChatState(s) => Event::State {
-            session_uid: s.session_uid,
-            busy: s.busy,
-            turn_ended: s.turn_ended,
-            rate_limit_json: s.rate_limit_json,
-        },
+        Message::ChatState(s) => {
+            use crate::attention::AttentionReason;
+            let acp_attention = match s.acp_attention() {
+                wire::AcpAttention::Completed => Some(AttentionReason::CompletedUnread),
+                wire::AcpAttention::Failed => Some(AttentionReason::AgentFailed),
+                wire::AcpAttention::Unspecified => None,
+            };
+            Event::State {
+                session_uid: s.session_uid,
+                busy: s.busy,
+                turn_ended: s.turn_ended,
+                rate_limit_json: s.rate_limit_json,
+                acp_awaiting_input: s.acp_awaiting_input,
+                acp_attention,
+            }
+        }
         Message::DeliveryResult(r) => Event::DeliveryResult {
             id: r.id,
             status: r.status,
@@ -481,6 +493,8 @@ mod tests {
                     session_uid: "uid".into(),
                     busy: false,
                     turn_ended: true,
+                    acp_attention: None,
+                    acp_awaiting_input: None,
                     rate_limit_json: Some(json.into()),
                 }))
             }),
@@ -488,6 +502,8 @@ mod tests {
                 session_uid: "uid".into(),
                 busy: false,
                 turn_ended: true,
+                acp_attention: None,
+                acp_awaiting_input: None,
                 rate_limit_json: Some(json.into())
             })
         );

@@ -1,3 +1,22 @@
+//! The desktop links the ACP client transport and shared replay projection.
+//!
+//! ```
+//! use gitterm_core::harness::acp::ACP_PROTOCOL_VERSION;
+//! assert_eq!(ACP_PROTOCOL_VERSION, 1);
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_worker_session_harness;
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_hosted_session_harness;
+//! ```
+//!
+//! ```compile_fail
+//! use gitterm_core::harness::acp::run_session_harness;
+//! ```
+
 #![cfg(target_os = "macos")]
 extern crate gpui_kit as gpui;
 
@@ -258,6 +277,7 @@ pub struct Shell {
     settings_subscription: Option<Subscription>,
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
+    visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
     find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
@@ -597,6 +617,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
                         shell.owner.update(cx, |owner, cx| {
@@ -827,6 +848,7 @@ impl Shell {
             settings_subscription: None,
             new_work_subscription: None,
             find_state: Default::default(),
+            visible_acp: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
             find_expiry: std::cell::Cell::new(None),
@@ -936,6 +958,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
+        shell.sync_acp_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
@@ -962,6 +985,58 @@ impl Shell {
         shell.sync_task_directories(cx);
         Ok(shell)
     }
+    fn sync_acp_visibility(&self, show: bool, cx: &App) {
+        let active = self.active_workspace(cx);
+        let next: HashMap<_, _> = self
+            .workspaces
+            .iter()
+            .filter(|state| show && Some(state.workspace.id) == active)
+            .flat_map(|state| {
+                state
+                    .panes
+                    .iter()
+                    .filter_map(move |(id, pane)| match &pane.read(cx).content {
+                        pane::PaneContent::PreviewChat(chat)
+                            if chat.read(cx).is_live_acp()
+                                && content_pane_visible(state, id, cx) =>
+                        {
+                            Some((chat.entity_id(), chat.downgrade()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        let mut previous = self.visible_acp.borrow_mut();
+        for (id, chat) in &*previous {
+            if !next.contains_key(id)
+                && let Some(chat) = chat.upgrade()
+            {
+                chat.read(cx).set_acp_visible(false);
+            }
+        }
+        for (id, chat) in &next {
+            if !previous.contains_key(id)
+                && let Some(chat) = chat.upgrade()
+            {
+                chat.read(cx).set_acp_visible(true);
+            }
+        }
+        *previous = next;
+    }
+
+    fn retry_visible_read_only_acp(&self, cx: &mut Context<Self>) {
+        for chat in self
+            .visible_acp
+            .borrow()
+            .values()
+            .filter_map(|chat| chat.upgrade())
+        {
+            if chat.read(cx).can_reopen_acp_history(cx) {
+                chat.update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
+        }
+    }
+
     fn sync_content_selection(&self, cx: &mut Context<Self>) {
         let find_selected = self.active_workspace(cx).is_some()
             && self
@@ -969,6 +1044,7 @@ impl Shell {
                 .borrow()
                 .selected(&self.find_owner(cx))
                 .is_some();
+        self.sync_acp_visibility(!find_selected, cx);
         let mut visible: Vec<String> = self
             .workspaces
             .iter()
@@ -1498,6 +1574,12 @@ impl Shell {
     /// selected task's sessions.
     fn select_session_id(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.activate_session_id(id, window, cx) {
+            if let Some(pane) = self.active_chat_pane(cx)
+                && let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
+            {
+                chat.clone()
+                    .update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
             self.persist_live_selection(workspace, Some(id), cx);
         }
     }
@@ -1552,23 +1634,42 @@ impl Shell {
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };
-        if let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
-            && crate::remote_workspaces::name(saved).is_some()
-            && (!saved.extra.get("agent_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
-                || !crate::workspace_config::workspace_remote_id(saved).is_some_and(|id| matches!(self.remote.connections.get(&id), Some(remote_shell::Connection::Connected {capabilities}) if capabilities.iter().any(|c| c == "remote_tools_start"))))
+        if history.is_none()
+            && self.live_chat_enabled(cx)
+            && self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .is_some_and(|saved| {
+                    saved.is_legacy_remote() || remote_workspaces::name(saved).is_some()
+                })
         {
-            self.owner.update(cx, |o,cx| {o.error=Some("New chats require an agent-enabled host workspace and remote tools support".into());cx.notify();});
+            self.open_remote_session_terminal(
+                gitterm_core::remote::launch::SessionKind::Claude,
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.live_chat_enabled(cx)
+            && self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .is_some_and(|w| {
+                    !w.is_legacy_remote() && workspace_config::workspace_remote_id(w).is_none()
+                })
+        {
+            if let Err(error) = self.new_live_claude_chat(workspace, history, window, cx) {
+                self.owner.update(cx, |owner, cx| {
+                    owner.error = Some(format!("Open Claude chat: {error:#}"));
+                    cx.notify();
+                });
+            }
             return;
         }
         let remote = match self.remote_chat_binding(workspace, cx) {
-            Ok(remote) => remote.or_else(|| {
-                self.owner
-                    .read(cx)
-                    .iced_workspace(workspace)
-                    .and_then(|workspace| {
-                        local_agent::new_binding(workspace, self.live_chat_enabled(cx), cx)
-                    })
-            }),
+            Ok(binding) => binding,
             Err(error) => {
                 self.owner.update(cx, |owner, cx| {
                     owner.error = Some(format!("Start remote chat: {error:#}"));
@@ -1577,37 +1678,6 @@ impl Shell {
                 return;
             }
         };
-        if remote.as_ref().is_some_and(|binding| binding.agent_local)
-            && let Some(saved) = &history
-            && let Some(id) = &saved.session_id
-        {
-            let mut tab = self
-                .owner
-                .read(cx)
-                .iced_workspace(workspace)
-                .and_then(|workspace| {
-                    workspace
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.chat_session_id.as_ref() == Some(id))
-                })
-                .cloned()
-                .unwrap_or_else(|| {
-                    chat::resume::tab(&saved.cwd, saved.uid.clone(), Some(id.clone()))
-                });
-            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
-                chat::saved_history_config(catalog.workspaces(), Some(id)).cloned()
-            }) {
-                tab.agent_config = Some(config);
-            }
-            if let Err(error) = self.mount_opened_live_chat(workspace, tab, None, window, cx) {
-                self.owner.update(cx, |owner, cx| {
-                    owner.error = Some(format!("Open agent chat: {error:#}"));
-                    cx.notify();
-                });
-            }
-            return;
-        }
         let cwd = remote
             .as_ref()
             .and_then(|_| {
@@ -1678,6 +1748,50 @@ impl Shell {
         self.workspace_mut_for_context(workspace).active_session = Some(id);
         self.show_pane(&pane_id, window, cx);
     }
+    fn new_live_claude_chat(
+        &mut self,
+        workspace: WorkspaceId,
+        history: Option<chat::SavedChat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        if let Some(saved) = history
+            && let Some(id) = saved.session_id
+        {
+            let mut tab = self
+                .owner
+                .read(cx)
+                .iced_workspace(workspace)
+                .and_then(|row| {
+                    row.tabs
+                        .iter()
+                        .find(|tab| tab.chat_session_id.as_ref() == Some(&id))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    chat::resume::tab(
+                        &saved.cwd,
+                        uuid::Uuid::new_v4().to_string(),
+                        Some(id.clone()),
+                    )
+                });
+            if let Some(config) = self.owner.read(cx).iced_catalog().and_then(|catalog| {
+                chat::saved_history_config(catalog.workspaces(), Some(&id)).cloned()
+            }) {
+                tab.agent_config = Some(config);
+            }
+            return self.mount_opened_live_chat(workspace, tab, None, window, cx);
+        }
+        let cwd = self
+            .session_working_directory(workspace, cx)
+            .or_else(|| self.data.terminal_cwd(workspace, cx))
+            .context("Chat checkout unavailable")?;
+        let mut tab = chat::resume::tab(&cwd, uuid::Uuid::new_v4().to_string(), None);
+        tab.agent_config = Some(chat::initial_live_config(cx));
+        self.mount_live_chat(workspace, tab, None, true, window, cx)
+    }
+
     fn active_saved_workspace_target(
         &self,
         cx: &App,
@@ -3608,7 +3722,6 @@ impl Shell {
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx));
         let saved = state.and_then(|w| self.owner.read(cx).iced_workspace(w.workspace.id));
         session_strip::Input {
-            new_session_notice: saved.filter(|w| remote_workspaces::name(w).is_some() && w.extra.get("agent_enabled").and_then(|v| v.as_bool()) != Some(true)).map(|_| "New chats disabled on host".into()),
             workspace: state.map(|w| w.workspace.id),
             workspace_name: state.map(|w| w.workspace.name.clone()).unwrap_or_default(),
             workspace_color: saved

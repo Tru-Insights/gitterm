@@ -97,7 +97,7 @@ mod tests {
         ] {
             let effect = state.reduce(TaskReadCommand { reply: id, query });
             assert_eq!(effect.reply, id);
-            assert_eq!(effect.projection.err().unwrap(), error);
+            assert_eq!(effect.projection.map(drop).unwrap_err(), error);
         }
     }
 

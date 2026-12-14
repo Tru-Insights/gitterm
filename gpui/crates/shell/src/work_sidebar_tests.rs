@@ -1918,7 +1918,13 @@ fn missing_and_malformed_task_stores_are_read_only_and_errors_are_visible() {
         None,
         |_| {},
     );
-    assert!(result.err().unwrap().to_string().contains("task store"));
+    assert!(
+        result
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+            .contains("task store")
+    );
     assert_eq!(tree_snapshot(fixture.root.path()), before);
 }
 
@@ -4725,6 +4731,7 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
                 return Err("offline".into());
             }
             Ok(vec![AgentWorkspace {
+                workspace_uid: None,
                 name: "Orchard".into(),
                 dir: "/host/orchard".into(),
                 repos: vec![],

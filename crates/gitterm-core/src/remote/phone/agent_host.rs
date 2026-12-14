@@ -1,11 +1,15 @@
 //! Workspace-owned Claude phone discovery for the headless agent.
 use super::{
     claude_chats::{Chat, ChatAttachment, ChatInfo, ClaudeChatRegistry},
-    phone_http, PhoneHost,
+    phone_http,
+    phones::{PhoneInfo, PhoneRegistry},
+    settings::{self, StartReceipt, StartRequest, StartSelection},
+    PhoneHost,
 };
 use crate::{
     chat::types::AgentBackendConfig,
     chats::ChatIndexEntry,
+    desktop_store::{read_settings, LoadState},
     harness::remote_chat::RemoteClaudeChatStart,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
 };
@@ -42,25 +46,40 @@ pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, Str
         .collect())
 }
 
+/// Legacy name-addressed workspace links require an unambiguous local row.
+pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&str, bool> {
+    let mut exposure = HashMap::new();
+    for workspace in workspaces {
+        exposure
+            .entry(workspace.name.as_str())
+            .and_modify(|unique| *unique = false)
+            .or_insert(true);
+    }
+    exposure
+}
+
 fn agent_workspaces(
     workspaces: &[WorkspaceConfig<String>],
 ) -> impl Iterator<Item = &WorkspaceConfig<String>> {
-    workspaces.iter().filter(|workspace| {
-        workspace
+    let exposure = workspace_exposure(workspaces);
+    workspaces
+        .iter()
+        .filter(move |workspace| exposure[workspace.name.as_str()])
+}
+
+fn is_registered_claude_tab(tab: &WorkspaceTabConfig) -> bool {
+    tab.extra.get("agent_local").and_then(Value::as_bool) != Some(false)
+        && (tab
             .extra
-            .get("run_chats_in_agent")
-            .and_then(Value::as_bool)
-            == Some(true)
-            && workspaces
-                .iter()
-                .filter(|w| w.name == workspace.name)
-                .nth(1)
-                .is_none()
-    })
+            .get("agent_chat_session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            || tab.extra.get("agent_chat_ended").and_then(Value::as_bool) == Some(true))
 }
 
 fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
-    tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+    (tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+        || is_registered_claude_tab(tab))
         && tab.tab_kind.as_deref() == Some("agent")
         && matches!(tab.agent_config, Some(AgentBackendConfig::Claude { .. }))
 }
@@ -83,14 +102,22 @@ pub fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
     Ok(canonical)
 }
 
+/// Canonical, existing checkout directories from a workspace's saved grants.
+pub fn workspace_checkout_dirs<'a>(
+    dir: &'a str,
+    repos: &'a [String],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(dir)
+        .chain(repos.iter().map(String::as_str))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+}
+
 /// Resolve a launch directory within the host workspace's directory or repos.
 #[allow(clippy::result_large_err)]
 pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, Status> {
     let cwd = canonical_dir(cwd, "cwd")?;
-    let contained = std::iter::once(dir)
-        .chain(repos.iter().map(String::as_str))
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .any(|root| root.is_dir() && cwd.starts_with(root));
+    let contained = workspace_checkout_dirs(dir, repos).any(|root| cwd.starts_with(root));
     if !contained {
         return Err(Status::permission_denied(
             "cwd is outside workspace dir and repos",
@@ -147,6 +174,11 @@ pub fn saved_claude_start(
     Ok(Some(RemoteClaudeChatStart {
         cwd,
         workspace: workspace.name.clone(),
+        workspace_uid: if is_registered_claude_tab(tab) {
+            workspace.workspace_uid.clone()
+        } else {
+            None
+        },
         session_uid,
         gitterm_tools: true,
         persist: true,
@@ -165,6 +197,99 @@ pub struct AgentPhoneHost {
     recordings: PathBuf,
     workspace_root: PathBuf,
     transcript_home: PathBuf,
+    settings: Option<AgentPhoneSettings>,
+}
+
+type PhoneStartHandler = dyn Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync;
+
+struct AgentPhoneSettings {
+    start: Arc<PhoneStartHandler>,
+    auto_mode: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub struct PhoneStart<'a> {
+    pub workspace: &'a str,
+    pub pairing: &'a str,
+    pub session_uid: String,
+    pub selection: StartSelection,
+    root: &'a Path,
+    phones: &'a PhoneRegistry,
+    auto_mode: &'a dyn Fn() -> bool,
+}
+
+#[allow(clippy::result_large_err)]
+impl PhoneStart<'_> {
+    pub fn admit(&self) -> Result<WorkspaceConfig<String>, Status> {
+        self.admit_phone()?;
+        enabled_workspace(self.root, self.workspace)
+    }
+
+    pub fn admit_phone(&self) -> Result<PhoneInfo, Status> {
+        let phone = self
+            .phones
+            .get(self.pairing)
+            .ok_or_else(|| Status::unauthenticated("this phone was revoked"))?;
+        settings::require_start(&phone).map_err(Status::permission_denied)?;
+        Ok(phone)
+    }
+
+    pub fn allows_auto(&self) -> bool {
+        (self.auto_mode)()
+    }
+
+    pub fn resolve(
+        &self,
+        phone: &PhoneInfo,
+        workspace: &WorkspaceConfig<String>,
+        allow_auto: bool,
+    ) -> Result<RemoteClaudeChatStart, Status> {
+        let resolved = settings::resolve_start(&host_chat_defaults(self.root), &self.selection)
+            .map_err(Status::invalid_argument)?;
+        settings::admit_start_mode(phone, &resolved.permission_mode, allow_auto)?;
+        let cwd = workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
+        let guidelines = crate::guidelines::for_launch(
+            self.root,
+            Path::new(&cwd),
+            workspace.guidelines_off,
+            crate::guidelines::InstructionFile::Unknown,
+        )
+        .map(|guidelines| guidelines.text);
+        Ok(RemoteClaudeChatStart {
+            cwd,
+            workspace: workspace.name.clone(),
+            workspace_uid: None,
+            session_uid: self.session_uid.clone(),
+            gitterm_tools: true,
+            persist: true,
+            allowed_tools: Vec::new(),
+            model: resolved.model,
+            effort: resolved.effort,
+            permission_mode: resolved.permission_mode,
+            resume: None,
+            chrome: workspace.claude_in_chrome,
+            guidelines,
+        })
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn enabled_workspace(root: &Path, id: &str) -> Result<WorkspaceConfig<String>, Status> {
+    let workspaces = local_workspaces(root).map_err(Status::internal)?;
+    let workspace = agent_workspaces(&workspaces)
+        .find(|ws| ws.name == id)
+        .cloned();
+    workspace.ok_or_else(|| Status::not_found("workspace is unavailable to this phone"))
+}
+
+fn host_chat_defaults(root: &Path) -> crate::settings::ChatDefaults {
+    match read_settings(root) {
+        LoadState::Valid(settings) => settings.chat,
+        LoadState::Missing => Default::default(),
+        LoadState::Refused(error) => {
+            eprintln!("[phone] launch settings refused: {error}");
+            Default::default()
+        }
+    }
 }
 
 struct Catalog {
@@ -186,16 +311,31 @@ impl AgentPhoneHost {
             recordings,
             workspace_root,
             transcript_home,
+            settings: None,
         }
+    }
+
+    pub fn with_phone_settings(
+        mut self,
+        start: impl Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync + 'static,
+        auto_mode: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.settings = Some(AgentPhoneSettings {
+            start: Arc::new(start),
+            auto_mode: Arc::new(auto_mode),
+        });
+        self
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
         let workspaces = local_workspaces(&self.workspace_root)?;
         let mut by_session = HashMap::new();
         let mut ordered = Vec::new();
+        let mut admitted = HashMap::new();
         for workspace in agent_workspaces(&workspaces) {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
+            admitted.insert(workspace.name.as_str(), row.clone());
             for tab in &workspace.tabs {
                 let Some(id) = &tab.chat_session_id else {
                     continue;
@@ -214,13 +354,13 @@ impl AgentPhoneHost {
             .list()
             .into_iter()
             .filter(|chat| {
-                let Some(workspace) = ordered.iter().find(|w| w["id"] == chat.workspace) else {
+                let Some(row) = admitted.get(chat.workspace.as_str()) else {
                     return false;
                 };
-                by_chat.insert(chat.chat_id.clone(), workspace.clone());
+                by_chat.insert(chat.chat_id.clone(), row.clone());
                 if let Some(id) = &chat.claude_session_id {
                     // Runtime ownership wins over an older saved tab identity.
-                    by_session.insert(id.clone(), workspace.clone());
+                    by_session.insert(id.clone(), row.clone());
                 }
                 true
             })
@@ -379,14 +519,109 @@ impl PhoneHost for AgentPhoneHost {
         if !self.chat_available(&chat) {
             return None;
         }
-        chat.attach(after, true)
+        chat.attach_phone(after)
+    }
+
+    fn capabilities(&self) -> &[&str] {
+        if self.settings.is_some() {
+            settings::CAPABILITIES
+        } else {
+            &[]
+        }
+    }
+
+    fn launch_options(&self, phone: &PhoneInfo, workspace: &str) -> Result<Value, Status> {
+        let workspace = enabled_workspace(&self.workspace_root, workspace)?;
+        workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
+        Ok(settings::launch_options(
+            &host_chat_defaults(&self.workspace_root),
+            phone,
+            self.allow_auto_mode(),
+        ))
+    }
+
+    fn start_chat(
+        &self,
+        phones: &PhoneRegistry,
+        pairing: &str,
+        workspace: &str,
+        request: StartRequest,
+    ) -> Result<StartReceipt, Status> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("new chats are unavailable"))?;
+        let (session_uid, selection) = request.selection().map_err(Status::invalid_argument)?;
+        (settings.start)(PhoneStart {
+            workspace,
+            pairing,
+            session_uid,
+            selection,
+            root: &self.workspace_root,
+            phones,
+            auto_mode: &*settings.auto_mode,
+        })
+    }
+
+    fn running_chat(&self, id: &str) -> Option<Arc<Chat>> {
+        let chat = self.chats.get(id)?;
+        self.chat_available(&chat).then_some(chat)
+    }
+
+    fn allow_auto_mode(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| (settings.auto_mode)())
+    }
+
+    fn device_command(
+        &self,
+        phone: PhoneInfo,
+        phones: Arc<PhoneRegistry>,
+        chat: Arc<Chat>,
+        command: crate::chat::types::HarnessCommand,
+    ) -> super::CommandFuture {
+        if !self.chat_available(&chat) {
+            return Box::pin(async { Err("chat is not running".into()) });
+        }
+        let request = chat.phone_request_instance(&command);
+        let auto = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.auto_mode.clone());
+        Box::pin(async move {
+            let current = phones.get(&phone.id).ok_or("this phone was revoked")?;
+            current.scope.may_send_commands()?;
+            chat.send_phone_with_mode_policy(
+                command,
+                request,
+                Arc::new(move |mode| {
+                    phones.get(&phone.id).is_some_and(|phone| {
+                        settings::admit_mode(
+                            &phone,
+                            mode,
+                            mode == "auto" && auto.as_ref().is_some_and(|read| read()),
+                        )
+                        .is_ok()
+                    })
+                }),
+            )
+        })
     }
 
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
-        self.catalog()
-            .is_ok_and(|catalog| catalog.ordered.iter().any(|w| w["id"] == chat.workspace()))
+        if chat.is_acp() {
+            return false;
+        }
+        let Ok(workspaces) = local_workspaces(&self.workspace_root) else {
+            return false;
+        };
+        let mut matching = workspaces
+            .iter()
+            .filter(|workspace| workspace.name == chat.workspace());
+        matching.next().is_some() && matching.next().is_none()
     }
 }
 
@@ -466,6 +701,9 @@ mod tests {
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
         let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
+        let mut registered = tab("saved");
+        registered.as_object_mut().unwrap().remove("agent_local");
+        registered["agent_chat_session_id"] = json!("registered-handle");
         let mut missing_uid = tab("missing-uid");
         missing_uid.as_object_mut().unwrap().remove("session_uid");
         let mut outside_tab = tab("outside-root");
@@ -477,7 +715,7 @@ mod tests {
         mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[registered, missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -492,9 +730,14 @@ mod tests {
             ("running", "Second"),
             ("unowned", ""),
             ("hidden", "Disabled"),
+            ("owner-outside", "First"),
         ] {
             let config = ClaudeSessionConfig {
-                cwd: root.path().into(),
+                cwd: if id == "owner-outside" {
+                    outside.path().into()
+                } else {
+                    root.path().into()
+                },
                 resume: Some(id.into()),
                 snapshot_facts_dir: None,
                 model: None,
@@ -525,17 +768,54 @@ mod tests {
             root.path().into(),
             root.path().into(),
         ));
+        #[cfg(feature = "acp-host")]
+        {
+            struct Watcher;
+            impl super::super::claude_chats::ChatEventWatcher for Watcher {
+                fn observe(&self, _: &str, _: &crate::chat::types::HarnessEvent) {}
+            }
+            let acp = registry
+                .restore_acp(
+                    "acp-fixture".into(),
+                    root.path().into(),
+                    ChatMetadata {
+                        workspace: "Second".into(),
+                        session_uid: "acp-fixture".into(),
+                        persist: true,
+                    },
+                    Box::new(|_| panic!("phone must not start an ACP provider")),
+                    false,
+                    false,
+                    Arc::new(Watcher),
+                    Some(root.path().into()),
+                )
+                .unwrap();
+            assert!(host.attach("acp-fixture", Some(0)).is_none());
+            assert!(!host.chat_available(&acp));
+            assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
+        }
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],
-            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}])
+            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
         );
-        assert_eq!(listing["running"].as_array().unwrap().len(), 1);
-        assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
+        let running = listing["running"].as_array().unwrap();
+        assert_eq!(running.len(), 3);
+        assert!(host.attach("owner-outside", None).is_some());
+        for (chat, workspace) in [
+            ("running", "Second"),
+            ("hidden", "Disabled"),
+            ("owner-outside", "First"),
+        ] {
+            assert!(running
+                .iter()
+                .any(|row| { row["chat_id"] == chat && row["workspace"]["id"] == workspace }));
+        }
         let recent = listing["recent"].as_array().unwrap();
         assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
         assert!(recent.iter().all(|r| r["session_id"] != "outside-root"));
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 3);
+        assert!(host.history("disabled").unwrap().is_some());
         assert!(recent
             .iter()
             .any(|r| r["session_id"] == "saved" && r["workspace"]["id"] == "First"));
@@ -585,7 +865,6 @@ mod tests {
             "missing-uid",
             "outside-root",
             "terminal",
-            "disabled",
             "foreign",
             "unowned",
             "app-hosted",

@@ -1,16 +1,16 @@
 # GitTerm V6
 
-A Git status viewer with integrated terminal, built with Iced.
+A Git status viewer with an integrated terminal and coding agents. The macOS desktop ships as GitTerm GPUI with the GitTerm agent.
 
 ![GitTerm V6](assets/icon.png)
 
 GitTerm V6 is an isolated development lane for the next browser-aware GitTerm
 architecture. It uses its own configuration, application identity, local port
 range, helper state, and Chrome profile so it can run alongside the V5 daily
-driver without mutating V5 state. On first launch, when `~/.config/gitterm-v6`
-does not exist yet, V6 copies V5's workspaces, remotes, remote agents, tokens,
-profiles and whisper models from `~/.config/gitterm-v5` (read-only; see
-`src/config_import.rs` for what is skipped and why).
+driver without mutating V5 state. On first launch, the retained Iced desktop
+can import V5 workspaces, remotes, profiles, tokens and whisper models into a
+missing V6 configuration directory. See `src/config_import.rs` for the import
+rules.
 
 ## Features
 
@@ -26,13 +26,18 @@ profiles and whisper models from `~/.config/gitterm-v5` (read-only; see
 
 ### macOS
 
-Download the latest release or build from source:
+Download the GitTerm GPUI app zip from the latest release, or build and install
+it from source.
 
 ```bash
-cargo build --release
-./scripts/bundle.sh
-open "target/GitTerm V6.app"
+scripts/bundle.sh
+scripts/install-gpui.sh 'gpui/target/GitTerm GPUI.app'
+open "$HOME/Applications/GitTerm GPUI.app"
 ```
+
+For an upgrade from GitTerm V6, run `scripts/install-gpui.sh` with the
+unpacked release bundle. See the [macOS installer guide](gpui/README.md#versioned-package-install-and-rollback)
+for retirement and rollback details.
 
 ### Features Overview
 
@@ -127,24 +132,21 @@ See [docs/PERFORMANCE_TUNING.md](docs/PERFORMANCE_TUNING.md) for:
 
 ## Architecture
 
-GitTerm is built on:
-- **Iced** - Cross-platform GUI framework
-- **iced_term** - Terminal emulator widget (custom fork)
-- **git2** - Git integration
-- **warp** - HTTP server for log viewer
-- **muda** - Native menu bar (macOS)
+The macOS desktop uses GPUI. The GitTerm agent and desktop share Rust core
+and browser crates. Windows and Linux still ship the legacy Iced desktop
+and its `iced_term` terminal widget.
 
 ## Development
 
 ```bash
-# Run in development
-cargo run
+# Run the agent CLI
+scripts/cargo.sh run -- --help
 
-# Build release
-cargo build --release
+# Run the macOS desktop in Preview
+scripts/cargo.sh run --manifest-path gpui/Cargo.toml -- --preview
 
-# Create macOS app bundle
-./scripts/bundle.sh
+# Create the macOS app bundle
+scripts/bundle.sh
 ```
 
 V6 defaults to `~/.config/gitterm-v6`. Tests or temporary development

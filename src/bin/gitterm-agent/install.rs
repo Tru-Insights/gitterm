@@ -10,10 +10,10 @@ use serde_json::{Map, Value};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-trait Launchctl {
+pub(super) trait Launchctl {
     fn run(&self, args: &[&str]) -> Result<bool>;
 }
-struct SystemLaunchctl;
+pub(super) struct SystemLaunchctl;
 impl Launchctl for SystemLaunchctl {
     fn run(&self, args: &[&str]) -> Result<bool> {
         let output = std::process::Command::new("/bin/launchctl")
@@ -32,7 +32,10 @@ impl Launchctl for SystemLaunchctl {
     }
 }
 
-pub(super) fn run() -> Result<()> {
+pub(super) fn run(
+    launchctl: &dyn Launchctl,
+    #[cfg(target_os = "macos")] probe: impl FnOnce() -> std::result::Result<(), String>,
+) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Err("install is supported only on macOS".into());
     }
@@ -40,7 +43,9 @@ pub(super) fn run() -> Result<()> {
     let home = Path::new(&home);
     // SAFETY: getuid has no preconditions and does not modify process state.
     let uid = unsafe { libc::getuid() };
-    install(home, &std::env::current_exe()?, uid, &SystemLaunchctl)?;
+    install(home, &std::env::current_exe()?, uid, launchctl)?;
+    #[cfg(target_os = "macos")]
+    super::desktop_install::retire_if_iced_closed(home, None, probe);
     println!(
         "Installed {}",
         home.join(".local/bin/gitterm-v6-agent").display()
@@ -386,6 +391,148 @@ mod tests {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    mod running_hosts {
+        use super::*;
+        use gitterm_core::{
+            config_paths::CONFIG_DIR_ENV,
+            loopback::V6_PORT_BANDS,
+            state_lock::{StateLock, LOCK_FILE, TASK_LOCK_FILE},
+        };
+        use std::{
+            io::{self, BufRead, BufReader},
+            net::{Ipv4Addr, TcpListener},
+            path::PathBuf,
+            process::{Command, Stdio},
+        };
+
+        const ROLE: &str = "GITTERM_AGENT_INSTALL_TEST_ROLE";
+
+        fn fixture(home: &Path, root: &Path, role: &str) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "install::tests::running_hosts::fixture_process",
+                    "--nocapture",
+                ])
+                .env(ROLE, role)
+                .env("HOME", home)
+                .env(CONFIG_DIR_ENV, root);
+            command
+        }
+
+        #[test]
+        fn fixture_process() {
+            let Ok(role) = std::env::var(ROLE) else {
+                return;
+            };
+            if role.starts_with("install") {
+                let ctl = FakeLaunchctl {
+                    loaded: true,
+                    ..Default::default()
+                };
+                run(&ctl, || match role.as_str() {
+                    "install" => Ok(()),
+                    "install-running" => Err("Iced PID 601 is still running".into()),
+                    "install-unverifiable" => Err("unrecognized process inventory row".into()),
+                    _ => panic!("unexpected fixture role {role}"),
+                })
+                .unwrap();
+                let ops: Vec<_> = ctl
+                    .calls
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .map(|call| call.into_iter().next().unwrap())
+                    .collect();
+                assert_eq!(ops, ["print", "bootout", "print", "bootstrap"]);
+                return;
+            }
+            let name = match role.as_str() {
+                "gpui" => LOCK_FILE,
+                "agent" => TASK_LOCK_FILE,
+                _ => panic!("unexpected fixture role {role}"),
+            };
+            let root = PathBuf::from(std::env::var_os(CONFIG_DIR_ENV).unwrap());
+            let _lock = StateLock::acquire_named(&root, name).unwrap();
+            let mut ports = V6_PORT_BANDS;
+            let _listener = ports
+                .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+                .expect("available fixture listener port");
+            // The serial test harness writes a status prefix without a newline.
+            println!("\nREADY");
+            io::stdout().flush().unwrap();
+            io::stdin().read_line(&mut String::new()).unwrap();
+        }
+
+        #[test]
+        fn plain_install_only_retires_after_a_successful_exit_probe() {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".config/gitterm-v6");
+            let app = home.path().join("Applications/GitTerm V6.app");
+            fs::create_dir_all(app.join("Contents")).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), "com.cree8.gitterm.v6".into());
+            info.insert("CFBundleExecutable".into(), "gitterm-v6".into());
+            plist::Value::Dictionary(info)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+
+            for role in ["install-running", "install-unverifiable", "install"] {
+                let output = fixture(home.path(), &root, role).output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{role}: {stderr}");
+                assert!(home.path().join(".local/bin/gitterm-v6-agent").is_file());
+                assert!(!root.exists());
+                if role == "install" {
+                    assert!(!app.exists());
+                    assert!(app
+                        .with_extension("retired")
+                        .join("RetiredContents/Info.plist")
+                        .is_file());
+                } else {
+                    assert!(app.join("Contents/Info.plist").is_file());
+                    assert!(
+                        stderr.contains("close GitTerm V6 to finish retiring it"),
+                        "{stderr}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn install_runs_while_gpui_and_agent_hold_locks_and_listeners() {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".config/gitterm-v6");
+            let mut hosts = ["gpui", "agent"].map(|role| {
+                let mut child = fixture(home.path(), &root, role)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut output = BufReader::new(child.stdout.take().unwrap());
+                assert!(output.by_ref().lines().any(|line| line.unwrap() == "READY"));
+                child.stdout = Some(output.into_inner());
+                child
+            });
+            let install = fixture(home.path(), &root, "install").output().unwrap();
+            for host in &mut hosts {
+                assert!(host.try_wait().unwrap().is_none());
+                assert!(host.wait().unwrap().success());
+            }
+            assert!(
+                install.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&install.stdout),
+                String::from_utf8_lossy(&install.stderr)
+            );
+            assert!(home.path().join(".local/bin/gitterm-v6-agent").is_file());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        }
+    }
+
     #[test]
     fn reinstall_waits_for_bootout_and_retries_bootstrap() {
         let home = tempfile::tempdir().unwrap();

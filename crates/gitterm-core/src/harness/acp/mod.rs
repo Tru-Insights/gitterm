@@ -1755,10 +1755,10 @@ mod tests {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "acp-host")]
 pub(crate) mod runtime;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "acp-host")]
 pub async fn run_session_harness(
     launch: super::acp_launch::Launch,
     commands: tokio::sync::mpsc::UnboundedReceiver<crate::chat::types::HarnessCommand>,
@@ -1774,7 +1774,7 @@ pub async fn run_session_harness(
 }
 
 /// The worker's stop signal also interrupts a pending protocol write.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "acp-host")]
 pub async fn run_worker_session_harness(
     launch: super::acp_launch::Launch,
     commands: tokio::sync::mpsc::UnboundedReceiver<crate::chat::types::HarnessCommand>,
@@ -1785,6 +1785,26 @@ pub async fn run_worker_session_harness(
         launch,
         commands,
         crate::chat::runtime::EventSink::Harness(events),
+        Some(shutdown),
+    )
+    .await;
+}
+
+/// Hosted chats use the worker's bounded shutdown and return write receipts.
+#[cfg(feature = "acp-host")]
+pub async fn run_hosted_session_harness(
+    launch: super::acp_launch::Launch,
+    commands: tokio::sync::mpsc::UnboundedReceiver<(
+        crate::chat::types::HarnessCommand,
+        Option<crate::chat::runtime::CommandCorrelation>,
+    )>,
+    events: tokio::sync::mpsc::UnboundedSender<crate::chat::runtime::RuntimeEvent>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
+    runtime::run_session(
+        launch,
+        commands,
+        crate::chat::runtime::EventSink::Runtime(events),
         Some(shutdown),
     )
     .await;

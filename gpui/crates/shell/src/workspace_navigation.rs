@@ -785,21 +785,27 @@ mod tests {
 
     /// Puts the strip part-way to the next workspace, as an animated
     /// selection passes through. Swipes no longer move it (Tracey 2026-12-03).
-    fn scroll_panel(cx: &mut VisualTestContext, shell: &Entity<Shell>, fraction: f32) {
+    /// Keep the clock frozen while inspecting the mid-slide frame.
+    fn scroll_panel(
+        cx: &mut VisualTestContext,
+        shell: &Entity<Shell>,
+        fraction: f32,
+    ) -> SlideClock {
+        let clock = SlideClock::new();
+        let now = SLIDE_TIME.get().unwrap();
         let bounds = cx.debug_bounds("workspace-slide-host").unwrap();
         cx.update(|_, cx| {
             let count = shell.read(cx).workspaces.len();
             let viewport = cx.global::<SlideProbe>().0.upgrade().unwrap();
             viewport.update(cx, |state, cx| {
-                state.slide.scroll(
-                    f32::from(bounds.size.width) * fraction,
-                    count,
-                    Instant::now(),
-                );
+                state
+                    .slide
+                    .scroll(f32::from(bounds.size.width) * fraction, count, now);
                 cx.notify();
             });
         });
         draw(cx);
+        clock
     }
 
     fn assert_x(cx: &mut VisualTestContext, selector: &'static str, expected: gpui::Pixels) {
@@ -843,7 +849,7 @@ mod tests {
         assert_eq!(sidebar.size.width, px(240.));
         assert_eq!(main.origin.x, divider.right());
         assert!(cx.debug_bounds("workspace-sidebar-2").is_none());
-        scroll_panel(cx, &shell, 0.25);
+        let clock = scroll_panel(cx, &shell, 0.25);
         let shift = host.size.width * 0.25;
         assert_x(cx, "sidebar", sidebar.origin.x - shift);
         assert_x(cx, "sidebar-divider", divider.origin.x - shift);
@@ -873,6 +879,7 @@ mod tests {
                 "{selector} stays outside the strip"
             );
         }
+        drop(clock);
         settle_slide(cx, 0);
         assert_x(cx, "sidebar", sidebar.origin.x);
         assert_x(cx, "sidebar-divider", divider.origin.x);
@@ -940,7 +947,7 @@ mod tests {
         let host = cx.debug_bounds("workspace-slide-host").unwrap();
         let close = cx.debug_bounds("close-file-viewer").unwrap();
         let main = cx.debug_bounds("workspace-main-1").unwrap();
-        scroll_panel(cx, &shell, 0.25);
+        let clock = scroll_panel(cx, &shell, 0.25);
         assert_x(
             cx,
             "close-file-viewer",
@@ -956,13 +963,14 @@ mod tests {
             "workspace-sidebar-2",
             host.origin.x + host.size.width * 0.75,
         );
+        drop(clock);
         settle_slide(cx, 0);
         assert_x(cx, "close-file-viewer", close.origin.x);
         assert_x(cx, "workspace-main-1", main.origin.x);
         assert!(cx.debug_bounds("workspace-sidebar-2").is_none());
         // The same retained viewer is rendered when it belongs to the outgoing
         // neighbour once the next workspace is selected mid-slide.
-        scroll_panel(cx, &shell, 0.75);
+        let clock = scroll_panel(cx, &shell, 0.75);
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell.select_workspace_id(WorkspaceId::fixture(2), window, cx)
@@ -980,6 +988,7 @@ mod tests {
             "close-file-viewer",
             close.origin.x - host.size.width * 0.75,
         );
+        drop(clock);
         settle_slide(cx, 1);
         assert!(cx.debug_bounds("close-file-viewer").is_none());
         assert_x(cx, "sidebar", host.origin.x);

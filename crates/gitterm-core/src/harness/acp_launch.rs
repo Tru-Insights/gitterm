@@ -1,6 +1,6 @@
-//! Shared Iced/GPUI ACP launch policy. ACP inherits the desktop environment;
-//! only OpenCode receives the permission overlay. Hosts supply snapshot roots.
+//! ACP launch policy and the desktop's backend defaults.
 use super::acp::*;
+#[cfg(feature = "acp-host")]
 use super::claude::SnapshotRecorder;
 use crate::chat::types::AgentBackendConfig;
 use serde_json::{json, Value};
@@ -167,13 +167,57 @@ pub fn redact_frame(frame: &Value) -> Value {
     out
 }
 
+#[cfg(feature = "acp-host")]
 pub struct Launch {
     pub client_version: &'static str,
     pub config: AcpSessionConfig,
     pub program: PathBuf,
     pub snapshots: Box<dyn SnapshotRecorder>,
+    pub(crate) strict_resume: bool,
+    pub(crate) history_only: bool,
+    pub(crate) register_process: Option<ProcessRegistration>,
+    pub(crate) confirm_identity: Option<IdentityConfirmation>,
 }
 
+#[cfg(feature = "acp-host")]
+pub(crate) type ProcessRegistration = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
+
+#[cfg(feature = "acp-host")]
+pub(crate) type IdentityConfirmation = Box<dyn FnOnce(&str) -> Result<(), String> + Send>;
+
+#[cfg(feature = "acp-host")]
+impl Launch {
+    pub fn require_resume_identity(mut self) -> Self {
+        self.strict_resume = true;
+        self
+    }
+
+    /// Replay a saved session, then exit before applying settings or accepting input.
+    pub fn history_only(mut self) -> Self {
+        self.strict_resume = true;
+        self.history_only = true;
+        self
+    }
+
+    /// Persist ownership before sending any ACP request to the child.
+    pub fn with_process_registration(
+        mut self,
+        register: impl FnOnce(u32) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        self.register_process = Some(Box::new(register));
+        self
+    }
+
+    pub fn with_identity_confirmation(
+        mut self,
+        confirm: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        self.confirm_identity = Some(Box::new(confirm));
+        self
+    }
+}
+
+#[cfg(feature = "acp-host")]
 pub fn local_launch(
     client_version: &'static str,
     config: AcpSessionConfig,
@@ -185,6 +229,10 @@ pub fn local_launch(
         config,
         program,
         snapshots,
+        strict_resume: false,
+        history_only: false,
+        register_process: None,
+        confirm_identity: None,
     }
 }
 
