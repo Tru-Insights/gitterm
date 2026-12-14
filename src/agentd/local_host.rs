@@ -141,6 +141,10 @@ fn write_closed(path: &Path, closed: &HashMap<String, u64>) -> Result<(), String
 
 use gitterm_core::session::valid_task_host_uid;
 
+/// Test stand-in for the Iced probe.
+#[cfg(test)]
+type AcpTestProbe = fn(&Path) -> Result<bool, String>;
+
 pub struct LocalHost {
     chats: Weak<ClaudeChatRegistry>,
     pub proxy: McpProxy,
@@ -153,7 +157,7 @@ pub struct LocalHost {
     acp_recovery: Mutex<()>,
     acp_exit: std::sync::Condvar,
     #[cfg(test)]
-    acp_test_probe: Option<fn(&Path) -> Result<bool, String>>,
+    acp_test_probe: Option<AcpTestProbe>,
     workspace_root: Option<PathBuf>,
     delivery_path: PathBuf,
     closed_path: PathBuf,
