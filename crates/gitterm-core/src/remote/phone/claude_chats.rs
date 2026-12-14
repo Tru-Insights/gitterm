@@ -346,6 +346,22 @@ pub enum ChatActivity {
     AwaitingInput,
 }
 
+#[derive(Clone, Copy)]
+pub enum DeliveryAdmission {
+    IdleOnly,
+    DuringTurn,
+}
+
+impl DeliveryAdmission {
+    pub fn allows(self, activity: ChatActivity) -> bool {
+        matches!(activity, ChatActivity::Idle)
+            || matches!(
+                (self, activity),
+                (Self::DuringTurn, ChatActivity::TurnRunning)
+            )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatInfo {
     pub chat_id: String,
@@ -404,6 +420,17 @@ impl Standing {
     }
 }
 
+type QueuedDelivery = (
+    crate::chat::types::UserPrompt,
+    oneshot::Sender<DeliveryOutcome>,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnAdmission {
+    User,
+    Delivery(CommandCorrelation),
+}
+
 struct ChatState {
     claude_session_id: Option<String>,
     head_seq: u64,
@@ -417,11 +444,10 @@ struct ChatState {
     exited: bool,
     /// The idle reap asked the process to stop.
     stopping: bool,
-    admission: bool,
-    deliveries: VecDeque<(
-        crate::chat::types::UserPrompt,
-        oneshot::Sender<DeliveryOutcome>,
-    )>,
+    admission: Option<TurnAdmission>,
+    // Idle-only notifications can wait behind the active turn while worker results go through.
+    deliveries: VecDeque<QueuedDelivery>,
+    turn_deliveries: VecDeque<QueuedDelivery>,
     receipts: HashMap<CommandCorrelation, oneshot::Sender<DeliveryOutcome>>,
     settings: Option<Arc<ChatSettings>>,
     setting_control: Option<SettingControl>,
@@ -534,7 +560,7 @@ impl ChatState {
     fn activity(&self) -> ChatActivity {
         if !self.standing.requests.is_empty() {
             ChatActivity::AwaitingInput
-        } else if self.standing.turn.is_some() || self.admission {
+        } else if self.standing.turn.is_some() || self.admission.is_some() {
             ChatActivity::TurnRunning
         } else {
             ChatActivity::Idle
@@ -552,7 +578,7 @@ impl ChatState {
                 self.standing.turn = Some(seq_event.clone());
             }
             HarnessEvent::TurnCompleted { .. } => {
-                self.admission = false;
+                self.admission = None;
                 self.standing.turn = None;
                 self.standing.requests.clear();
                 self.answers.clear();
@@ -579,6 +605,7 @@ impl ChatState {
             HarnessEvent::ModelChanged(_) => self.standing.model = Some(seq_event.clone()),
             HarnessEvent::EffortChanged { .. } => self.standing.effort = Some(seq_event.clone()),
             HarnessEvent::ProcessExited { .. } => {
+                self.deliveries.append(&mut self.turn_deliveries);
                 self.exited = true;
                 self.setting_control = None;
                 self.plan_exit = None;
@@ -661,8 +688,9 @@ impl Chat {
                 last_activity: now,
                 exited: false,
                 stopping: false,
-                admission: false,
+                admission: None,
                 deliveries: VecDeque::new(),
+                turn_deliveries: VecDeque::new(),
                 receipts: HashMap::new(),
                 settings: None,
                 setting_control: None,
@@ -854,7 +882,7 @@ impl Chat {
                 self.chat_id
             ),
             HarnessCommand::SendUserMessage(prompt) => {
-                self.lock().admission = true;
+                self.lock().admission = Some(TurnAdmission::User);
                 self.ingest(&HarnessEvent::UserMessageEcho {
                     id: prompt.id.clone(),
                     text: prompt.text.clone(),
@@ -867,7 +895,7 @@ impl Chat {
         self.lock().last_activity = (self.clock)();
         let result = self.process.send(command);
         if result.is_err() {
-            self.lock().admission = false;
+            self.lock().admission = None;
         }
         result
     }
@@ -921,6 +949,15 @@ impl Chat {
         &self,
         prompt: crate::chat::types::UserPrompt,
     ) -> (bool, oneshot::Receiver<DeliveryOutcome>) {
+        self.deliver_with(prompt, DeliveryAdmission::IdleOnly)
+    }
+
+    /// Admit a delivery under the caller's turn policy and report its stdin outcome.
+    pub fn deliver_with(
+        &self,
+        prompt: crate::chat::types::UserPrompt,
+        admission: DeliveryAdmission,
+    ) -> (bool, oneshot::Receiver<DeliveryOutcome>) {
         let _gate = self
             .command_gate
             .lock()
@@ -931,8 +968,11 @@ impl Chat {
             let _ = tx.send(DeliveryOutcome::Rejected("chat is stopped".into()));
             return (false, rx);
         }
-        let held = state.activity() != ChatActivity::Idle;
-        state.deliveries.push_back((prompt, tx));
+        let held = !admission.allows(state.activity()) || !state.receipts.is_empty();
+        match admission {
+            DeliveryAdmission::IdleOnly => state.deliveries.push_back((prompt, tx)),
+            DeliveryAdmission::DuringTurn => state.turn_deliveries.push_back((prompt, tx)),
+        }
         drop(state);
         self.flush_delivery_locked();
         (held, rx)
@@ -949,15 +989,26 @@ impl Chat {
     fn flush_delivery_locked(&self) {
         loop {
             let mut state = self.lock();
-            if state.exited || state.stopping || state.activity() != ChatActivity::Idle {
+            if state.exited || state.stopping || !state.receipts.is_empty() {
                 return;
             }
-            let Some((prompt, reply)) = state.deliveries.pop_front() else {
+            let activity = state.activity();
+            let next = match activity {
+                ChatActivity::Idle => state
+                    .deliveries
+                    .pop_front()
+                    .or_else(|| state.turn_deliveries.pop_front()),
+                ChatActivity::TurnRunning => state.turn_deliveries.pop_front(),
+                ChatActivity::AwaitingInput => None,
+            };
+            let Some((prompt, reply)) = next else {
                 return;
             };
             let correlation = CommandCorrelation(state.next_answer);
             state.next_answer += 1;
-            state.admission = true;
+            if activity == ChatActivity::Idle {
+                state.admission = Some(TurnAdmission::Delivery(correlation));
+            }
             state.receipts.insert(correlation, reply);
             drop(state);
             self.ingest(&HarnessEvent::UserMessageEcho {
@@ -1017,8 +1068,10 @@ impl Chat {
             state.answers.remove(&correlation);
         }
         if let Some(reply) = state.receipts.remove(&correlation) {
-            if matches!(outcome, DeliveryOutcome::Rejected(_)) {
-                state.admission = false;
+            if matches!(outcome, DeliveryOutcome::Rejected(_))
+                && state.admission == Some(TurnAdmission::Delivery(correlation))
+            {
+                state.admission = None;
             }
             let _ = reply.send(outcome);
         }
@@ -1166,9 +1219,24 @@ impl Chat {
         if let Some(watcher) = watcher {
             watcher.observe(&self.chat_id, event);
         }
-        if matches!(event, HarnessEvent::TurnCompleted { .. }) {
+        if matches!(
+            event,
+            HarnessEvent::TurnCompleted { .. } | HarnessEvent::RuntimeRequestResolved { .. }
+        ) {
             self.flush_delivery();
         }
+    }
+
+    pub fn delivery_activity(&self, session_uid: &str) -> Option<ChatActivity> {
+        if self
+            .metadata
+            .get()
+            .is_none_or(|metadata| metadata.session_uid != session_uid)
+        {
+            return None;
+        }
+        let state = self.lock();
+        (!state.exited && !state.stopping).then(|| state.activity())
     }
 
     pub fn info(&self) -> Option<ChatInfo> {
@@ -1595,8 +1663,9 @@ impl ClaudeChatRegistry {
                 last_activity: now,
                 exited: false,
                 stopping: false,
-                admission: false,
+                admission: None,
                 deliveries: VecDeque::new(),
+                turn_deliveries: VecDeque::new(),
                 receipts: HashMap::new(),
                 settings: Some(settings),
                 setting_control: None,
@@ -2370,6 +2439,40 @@ mod tests {
             .redelivered
             .iter()
             .all(|event| !matches!(decode(event), HarnessEvent::UserMessageEcho { .. })));
+    }
+
+    #[tokio::test]
+    async fn turn_delivery_waits_for_final_admission_and_write_receipt() {
+        let h = Harness::new(ChatLimits::default());
+        let attachment = h.registry.start_or_attach(config(Some("session")), None);
+        let chat = &attachment.chat;
+        chat.ingest(&turn_started("session"));
+        let (held, _idle_receipt) = chat.deliver("idle-only result".into());
+        assert!(held);
+
+        // A request can arrive after the executor selected this chat.
+        chat.ingest(&request("permission"));
+        let prompt = crate::chat::types::UserPrompt::from("worker result");
+        let (held, mut receipt) = chat.deliver_with(prompt.clone(), DeliveryAdmission::DuringTurn);
+        assert!(held);
+        assert!(h.commands(0).is_empty());
+
+        chat.ingest(&HarnessEvent::RuntimeRequestResolved {
+            request_id: "permission".into(),
+        });
+        assert_eq!(chat.info().unwrap().activity, ChatActivity::TurnRunning);
+        assert_eq!(h.commands(0), vec![HarnessCommand::SendUserMessage(prompt)]);
+        assert_eq!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let correlation = *chat.lock().receipts.keys().next().unwrap();
+        h.spawned.lock().unwrap()[0]
+            .events
+            .outcome(correlation, DeliveryOutcome::Written);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Written);
     }
 
     #[tokio::test]
