@@ -241,6 +241,7 @@ pub enum TerminalRecv {
         data: prost::bytes::Bytes,
         modes: prost::bytes::Bytes,
         agent_instance: String,
+        position: Option<super::protocol::v6::TerminalOutputPosition>,
     },
     Exited(i32),
 }
@@ -1068,6 +1069,7 @@ impl RemoteAgentBackend {
                         data: replay.data,
                         modes: replay.modes,
                         agent_instance: replay.agent_instance,
+                        position: replay.position,
                     },
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })

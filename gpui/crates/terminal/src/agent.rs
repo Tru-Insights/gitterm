@@ -12,7 +12,7 @@ use alacritty_terminal::{
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, TerminalAttachment, TerminalChannels, TerminalRecv},
     launch::{AgentSessionLaunch, managed_terminal_id},
-    protocol::v6::TerminalLaunchIdentity,
+    protocol::v6::{TerminalLaunchIdentity, TerminalOutputPosition},
 };
 use std::{
     future, io,
@@ -108,7 +108,7 @@ impl AgentTerminal {
                 fresh_start = Some((workspace, launch, uid, reattach));
             }
 
-            let mut agent_instance = None;
+            let mut output_state = OutputState::default();
             let mut attachment = if fresh_start.as_ref().is_none_or(|start| start.3) {
                 attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
                     .await?
@@ -154,7 +154,8 @@ impl AgentTerminal {
                     Attachment::Live(stream) => stream,
                     Attachment::Missing(current) => {
                         owns_session = false;
-                        let restarted = agent_instance
+                        let restarted = output_state
+                            .instance
                             .as_ref()
                             .zip(current.as_ref())
                             .is_some_and(|(previous, current)| previous != current);
@@ -172,13 +173,13 @@ impl AgentTerminal {
                     &term,
                     events,
                     io,
-                    &mut agent_instance,
+                    &mut output_state,
                     scrollback,
                     expected_launch.is_some(),
                 )
                 .await;
                 if expected_launch.is_some() {
-                    owns_session = agent_instance.is_some() && matches!(retry, Ok(false));
+                    owns_session = output_state.instance.is_some() && retry.is_ok();
                 }
                 if !retry? {
                     break;
@@ -186,15 +187,27 @@ impl AgentTerminal {
                 if io.wait_or_stop(Duration::from_millis(150)).await {
                     break;
                 }
-                attachment =
-                    attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
-                        .await?;
+                attachment = match attach_with_retry(
+                    &backend,
+                    &session_id,
+                    expected_launch.as_ref(),
+                    false,
+                    io,
+                )
+                .await
+                {
+                    Ok(attachment) => attachment,
+                    Err(error) => {
+                        owns_session &= expected_launch.is_none();
+                        return Err(error);
+                    }
+                };
             }
             Ok(())
         }
         .await;
         if let Err(error) = &result {
-            events.record_error(error.clone());
+            events.record_agent_error(error.clone());
         }
         // An exited view remains explicitly closable until the app detaches it.
         // This lets Close delete its replay immediately instead of waiting for expiry.
@@ -356,6 +369,84 @@ fn restore_history(terminal: &mut Term<EventProxy>, mut primary: Grid<Cell>) {
     }
 }
 
+#[derive(Default)]
+struct OutputState {
+    instance: Option<String>,
+    position: Option<TerminalOutputPosition>,
+    parser: Processor,
+    reports: crate::reports::Reports,
+}
+
+impl OutputState {
+    async fn replay(
+        &mut self,
+        term: &FairMutex<Term<EventProxy>>,
+        events: &EventProxy,
+        io: &IoControl,
+        (data, modes): (&[u8], &[u8]),
+        position: Option<TerminalOutputPosition>,
+        scrollback: usize,
+    ) {
+        // A replay is a suffix of the PTY byte stream. If it covers our
+        // cursor, continue the emulator from the first unseen byte.
+        let overlap = self
+            .position
+            .as_ref()
+            .zip(position.as_ref())
+            .and_then(|(old, new)| {
+                let start = new.end.checked_sub(data.len() as u64)?;
+                (old.stream_id == new.stream_id && (start..=new.end).contains(&old.end))
+                    .then(|| (old.end - start) as usize)
+            });
+        self.position = position;
+        if let Some(overlap) = overlap {
+            let data = &data[overlap..];
+            if !data.is_empty() {
+                parse_replay(term, events, io, data, &mut self.parser, &mut self.reports).await;
+                let mut terminal = term.lock();
+                events.set_replaying(true);
+                self.parser.stop_sync(&mut *terminal);
+                events.set_replaying(false);
+                events.record_output();
+                events.invalidate();
+                events.send_event(Event::Wakeup);
+                // A partial escape in replay must not finish against live input.
+                self.parser = Processor::new();
+                self.reports = crate::reports::Reports::default();
+            }
+        } else {
+            apply_replay(term, events, io, data, modes, scrollback).await;
+            self.parser = Processor::new();
+            self.reports = crate::reports::Reports::default();
+        }
+    }
+}
+
+async fn parse_replay(
+    term: &FairMutex<Term<EventProxy>>,
+    events: &EventProxy,
+    io: &IoControl,
+    data: &[u8],
+    parser: &mut Processor,
+    reports: &mut crate::reports::Reports,
+) {
+    for chunk in data.chunks(PARSE_CHUNK) {
+        if io.stopped() {
+            return;
+        }
+        {
+            let mut terminal = term.lock();
+            events.set_replaying(true);
+            parser.advance(&mut *terminal, chunk);
+            reports.advance(chunk, events);
+            events.set_replaying(false);
+        }
+        if data.len() > PARSE_CHUNK {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 async fn apply_replay(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
@@ -395,20 +486,9 @@ async fn apply_replay(
         events.set_replaying(false);
         history
     };
-    for chunk in data.chunks(PARSE_CHUNK) {
-        if io.stopped() {
-            return;
-        }
-        {
-            let mut terminal = term.lock();
-            events.set_replaying(true);
-            parser.advance(&mut *terminal, chunk);
-            reports.advance(chunk, events);
-            events.set_replaying(false);
-        }
-        if data.len() > PARSE_CHUNK {
-            tokio::task::yield_now().await;
-        }
+    parse_replay(term, events, io, data, &mut parser, &mut reports).await;
+    if io.stopped() {
+        return;
     }
     {
         let mut terminal = term.lock();
@@ -418,15 +498,9 @@ async fn apply_replay(
         // the ring's last bytes are part of an unfinished control.
         let mut mode_parser: Processor = Processor::new();
         let cursor = terminal.grid().cursor.clone();
-        let alternate = terminal
-            .mode()
-            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+        let alternate = terminal.mode().contains(TermMode::ALT_SCREEN);
         mode_parser.advance(&mut *terminal, modes);
-        if alternate
-            == terminal
-                .mode()
-                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-        {
+        if alternate == terminal.mode().contains(TermMode::ALT_SCREEN) {
             terminal.grid_mut().cursor = cursor;
         }
         if let Some(history) = history {
@@ -447,12 +521,10 @@ async fn drive(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
-    instance: &mut Option<String>,
+    state: &mut OutputState,
     scrollback: usize,
     require_launch_proof: bool,
 ) -> Result<bool, String> {
-    let mut parser: Processor = Processor::new();
-    let mut reports = crate::reports::Reports::default();
     let first = tokio::select! {
         _ = stopped(io) => return Ok(false),
         first = tokio::time::timeout(CONNECT_TIMEOUT, output.next()) => first,
@@ -462,13 +534,16 @@ async fn drive(
             data,
             modes,
             agent_instance,
+            position,
         }))) => {
             if require_launch_proof && agent_instance.is_empty() {
-                *instance = None;
+                state.instance = None;
                 return Err("Update the GitTerm agent to verify the saved terminal launch".into());
             }
-            *instance = (!agent_instance.is_empty()).then_some(agent_instance);
-            apply_replay(term, events, io, &data, &modes, scrollback).await;
+            state.instance = (!agent_instance.is_empty()).then_some(agent_instance);
+            state
+                .replay(term, events, io, (&data, &modes), position, scrollback)
+                .await;
             io.resend_size();
         }
         Ok(Some(Ok(_))) => return Err("Update the GitTerm agent for safe terminal replay".into()),
@@ -477,7 +552,7 @@ async fn drive(
     // Empty input leaves the queue untouched while bulk output arrives.
     let mut pending_input = true;
     while !io.stopped() {
-        let sync_until = parser.sync_timeout().sync_timeout();
+        let sync_until = state.parser.sync_timeout().sync_timeout();
         tokio::select! {
             _ = io.changed() => pending_input = true,
             permit = input.reserve(), if pending_input => {
@@ -494,25 +569,30 @@ async fn drive(
                         if io.stopped() { return Ok(false); }
                         {
                             let mut terminal = term.try_lock_unfair().unwrap_or_else(|| term.lock());
-                            parser.advance(&mut *terminal, chunk);
-                            reports.advance(chunk, events);
+                            state.parser.advance(&mut *terminal, chunk);
+                            state.reports.advance(chunk, events);
                             events.record_output();
                             events.invalidate();
-                            if parser.sync_bytes_count() < chunk.len() {
+                            if state.parser.sync_bytes_count() < chunk.len() {
                                 events.send_event(Event::Wakeup);
                             }
                         }
                         if bytes.len() > PARSE_CHUNK { tokio::task::yield_now().await; }
+                    }
+                    if let Some(position) = &mut state.position {
+                        if let Some(end) = position.end.checked_add(bytes.len() as u64) {
+                            position.end = end;
+                        } else {
+                            state.position = None;
+                        }
                     }
                 }
                 Some(Ok(TerminalRecv::Exited(code))) => {
                     events.set_state(SessionState::Exited(Some(code)));
                     return Ok(false);
                 }
-                Some(Ok(TerminalRecv::Replay { data, modes, .. })) => {
-                    apply_replay(term, events, io, &data, &modes, scrollback).await;
-                    parser = Processor::new();
-                    reports = crate::reports::Reports::default();
+                Some(Ok(TerminalRecv::Replay { data, modes, position, .. })) => {
+                    state.replay(term, events, io, (&data, &modes), position, scrollback).await;
                 }
                 Some(Err(_)) | None => return Ok(true),
             },
@@ -523,7 +603,7 @@ async fn drive(
                 }
             } => {
                 let mut terminal = term.lock();
-                parser.stop_sync(&mut *terminal);
+                state.parser.stop_sync(&mut *terminal);
                 events.invalidate();
                 events.send_event(Event::Wakeup);
             }
@@ -539,6 +619,82 @@ mod tests {
         index::Column,
         term::{Config, test::TermSize},
     };
+
+    #[test]
+    fn replay_adds_only_lines_beyond_the_rendered_byte_position() {
+        let events = EventProxy::default();
+        let scrollback = 32;
+        let term = FairMutex::new(Term::new(
+            Config {
+                scrolling_history: scrollback,
+                ..Config::default()
+            },
+            &TermSize::new(40, 4),
+            events.clone(),
+        ));
+        let mut state = OutputState::default();
+        let replay = |data: &'static [u8], end, initial: bool| TerminalRecv::Replay {
+            data: data.into(),
+            modes: Default::default(),
+            position: Some(TerminalOutputPosition {
+                stream_id: "fixture".into(),
+                end,
+            }),
+            agent_instance: if initial {
+                "fixture".into()
+            } else {
+                String::new()
+            },
+        };
+        let io = IoControl::agent();
+        runtime().unwrap().block_on(async {
+            let (input, _receiver) = tokio::sync::mpsc::channel(4);
+            let first = tokio_stream::iter([
+                Ok(replay(b"1\r\n2\r\n", 6, true)),
+                Ok(TerminalRecv::Data(
+                    b"3\r\n4\r\n5\r\n6\r\n".as_slice().into(),
+                )),
+            ]);
+            assert!(
+                drive(
+                    (input.clone(), Box::pin(first)),
+                    &term,
+                    &events,
+                    &io,
+                    &mut state,
+                    scrollback,
+                    true
+                )
+                .await
+                .unwrap()
+            );
+            let second = tokio_stream::iter([
+                Ok(replay(b"3\r\n4\r\n5\r\n6\r\n7\r\n", 21, true)),
+                Ok(replay(b"5\r\n6\r\n7\r\n8\r\n", 24, false)),
+                Ok(TerminalRecv::Exited(0)),
+            ]);
+            assert!(
+                !drive(
+                    (input, Box::pin(second)),
+                    &term,
+                    &events,
+                    &io,
+                    &mut state,
+                    scrollback,
+                    true
+                )
+                .await
+                .unwrap()
+            );
+        });
+        let terminal = term.lock();
+        let grid = terminal.grid();
+        assert_eq!(grid.total_lines(), 9);
+        let rows: Vec<_> = (grid.topmost_line().0..grid.screen_lines() as i32)
+            .map(|line| grid[Line(line)][Column(0)].c)
+            .collect();
+        assert_eq!(rows, ['1', '2', '3', '4', '5', '6', '7', '8', ' ']);
+    }
 
     #[test]
     fn replay_reset_keeps_primary_history_when_the_retained_ring_starts_in_alt_screen() {

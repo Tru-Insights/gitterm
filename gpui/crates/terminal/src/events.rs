@@ -171,6 +171,12 @@ impl EventProxy {
         self.set_state(SessionState::Error(error.clone()));
         self.record_failure(error);
     }
+    pub(crate) fn record_agent_error(&self, error: String) {
+        // An RPC failure can leave a live session for Close to stop.
+        self.set_state(SessionState::Error(error.clone()));
+        self.queue_effect(|pending| pending.error = Some(error));
+        self.mark_dirty();
+    }
     pub(crate) fn set_replaying(&self, replaying: bool) {
         self.0.replaying.store(replaying, Ordering::Relaxed);
     }

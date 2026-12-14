@@ -798,6 +798,51 @@ fn competing_reader_recovers_lag_with_replay() {
 }
 
 #[test]
+fn close_after_start_error_stops_the_agent_session() {
+    use gitterm_core::remote::client::RemoteAgentClientError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fail_start_once(token_ref: &str) -> Result<String, RemoteAgentClientError> {
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        // Handshake succeeds. The next token lookup belongs to Start.
+        if REQUESTS.fetch_add(1, Ordering::Relaxed) == 1 {
+            return Err(RemoteAgentClientError::new("fixture start failure"));
+        }
+        resolve_token_ref(token_ref)
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = fixture_agent(root.path(), free_address());
+    let launch = launch_spec(root.path(), false);
+    let runtime = crate::agent::runtime().unwrap();
+    let uid = "pty-start-error";
+    // Model a child already started by a request whose acknowledgement was lost.
+    let info = runtime
+        .block_on(client.start_managed_terminal("pty-benchmark".into(), launch, uid.into()))
+        .unwrap();
+    let failing_client =
+        RemoteAgentBackend::new(client.config().clone(), fail_start_once, "fixture");
+    let mut pane = mount(root.path(), Some(&failing_client), uid.into(), false);
+    await_model(|| {
+        matches!(pane.state(), crate::SessionState::Error(error) if error.contains("fixture start failure"))
+            && pane.take_events().exited
+    });
+    assert!(
+        pane.close_for_shutdown()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.stop_session(info.session_id))
+            .unwrap_err()
+            .is_not_found()
+    );
+}
+
+#[test]
 fn positional_reattach_checks_the_launch_and_preserves_the_unrelated_pty() {
     let root = tempfile::tempdir().unwrap();
     let (_agent, client) = fixture_agent(root.path(), free_address());
@@ -841,10 +886,17 @@ fn positional_reattach_checks_the_launch_and_preserves_the_unrelated_pty() {
 
     let mut matched = mount(launch);
     wait_cell(&mut matched, 'R');
+    matched
+        .close_for_shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
     assert!(
         runtime
             .block_on(client.stop_session(info.session_id))
-            .unwrap()
+            .unwrap_err()
+            .is_not_found()
     );
 }
 

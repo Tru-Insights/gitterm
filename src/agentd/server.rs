@@ -1268,6 +1268,7 @@ impl GitTermAgent for GitTermAgentService {
                         data: handles.replay.into(),
                         modes: handles.modes.into(),
                         agent_instance: instance.to_string(),
+                        position: Some(handles.output_rx.position()),
                     },
                 )),
             }))
@@ -1310,6 +1311,7 @@ impl GitTermAgent for GitTermAgentService {
                                     data: data.into(),
                                     modes: modes.into(),
                                     agent_instance: String::new(),
+                                    position: Some(receiver.position()),
                                 },
                             ),
                             Some(receiver),

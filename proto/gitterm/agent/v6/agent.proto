@@ -278,6 +278,14 @@ message TerminalReplay {
   bytes modes = 2;
   // Changes only when the agent restarts. Sent on the initial replay.
   string agent_instance = 3;
+  TerminalOutputPosition position = 4;
+}
+
+message TerminalOutputPosition {
+  // Unique to this PTY, including when a managed session ID is reused.
+  string stream_id = 1;
+  // Exclusive byte offset at the end of the replay, even when data is empty.
+  uint64 end = 2;
 }
 
 message SessionExited {

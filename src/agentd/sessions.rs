@@ -47,6 +47,7 @@ pub enum SessionOutput {
 }
 
 struct OutputBuffer {
+    stream_id: uuid::Uuid,
     history: Mutex<OutputHistory>,
     changed: Notify,
     space: Notify,
@@ -154,6 +155,7 @@ impl OutputBuffer {
             TerminalModes(Term::new(config, &TermSize::new(2, 2), VoidListener)),
         );
         Self {
+            stream_id: uuid::Uuid::new_v4(),
             history: Mutex::new(OutputHistory {
                 emulator: Some(emulator),
                 ..Default::default()
@@ -360,6 +362,13 @@ enum OutputRead {
 }
 
 impl OutputReceiver {
+    pub(crate) fn position(&self) -> gitterm_core::remote::protocol::v6::TerminalOutputPosition {
+        gitterm_core::remote::protocol::v6::TerminalOutputPosition {
+            stream_id: self.output.stream_id.to_string(),
+            end: self.cursor.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn reset_to_replay(&mut self) -> (Vec<u8>, Vec<u8>) {
         let mut history = self
             .output
@@ -1132,7 +1141,12 @@ impl SessionHandle {
             {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
-            return Err(error);
+            // The group signal can be denied even when the unreaped leader
+            // can still be signalled directly.
+            if unsafe { libc::kill(group, libc::SIGKILL) } == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
         }
         killer.kill()
     }
