@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::path::Path;
 
 use super::*;
 
@@ -10,7 +11,7 @@ fn activation(root: &Path) -> Activation {
     }
 }
 
-fn fixture() -> Map<String, Value> {
+pub(super) fn fixture() -> Map<String, Value> {
     let rows: Vec<_> = (0..43)
         .map(|index| {
             json!({

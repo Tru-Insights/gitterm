@@ -1,13 +1,15 @@
 //! Agent-owned workspace persistence. Clients exchange snapshots and intents
 //! with the service and never open the active catalog file.
 mod disk;
+#[cfg(target_os = "macos")]
+pub mod import;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
 };
 
-use gitterm_core::{state_lock::StateLock, workspace_config::WorkspacesFile};
+use gitterm_core::state_lock::StateLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -102,7 +104,11 @@ struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(any(test, target_os = "macos"))]
     fn imported(activation: Activation, mut document: Map<String, Value>) -> Result<Self> {
+        use gitterm_core::workspace_config::WorkspacesFile;
+        use std::collections::HashSet;
+
         let typed =
             serde_json::from_value::<WorkspacesFile<String>>(Value::Object(document.clone()))
                 .map_err(|error| {
@@ -496,11 +502,9 @@ fn apply_metadata(
     Ok(())
 }
 
-/// Prepare the initial catalog under its destination lock. The cutover
-/// caller must hold the legacy quiescence lease and verify the backup before
-/// invoking this operation.
-pub fn initialize(
-    root: &Path,
+#[cfg(test)]
+fn initialize(
+    root: &std::path::Path,
     activation: Activation,
     document: Map<String, Value>,
 ) -> Result<Snapshot> {
