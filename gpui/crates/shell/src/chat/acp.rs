@@ -64,6 +64,7 @@ impl ChatPane {
                     self.acp_read_only = Some(reason.clone());
                     self.view
                         .update(cx, |view, cx| view.set_read_only(Some(reason.clone()), cx));
+                    cx.notify();
                 }
                 return true;
             }
@@ -148,23 +149,21 @@ impl ChatPane {
         }
     }
 
+    pub(crate) fn can_reopen_acp_history(&self, cx: &gpui::App) -> bool {
+        self.acp_read_only.is_some()
+            && self.controller.runtime.is_none()
+            && !crate::safe_mode::active(cx)
+    }
+
     pub(crate) fn reopen_acp_history(&mut self, cx: &mut Context<Self>) {
-        if self.acp_read_only.is_none() || self.controller.runtime.is_some() {
+        if !self.can_reopen_acp_history(cx) {
             return;
         }
-        if self
-            .controller
-            .adapter
-            .begin_history(
-                self.controller.target.clone(),
-                self.controller.config.clone(),
-            )
-            .is_some()
-        {
-            self.resume_error = None;
-            self.history_loading = true;
-            self.load_acp_history(cx);
-        }
+        // A read-only stream can exit with history already loaded or before
+        // replay completes. Retry admission without discarding that history.
+        self.resume_error = None;
+        self.history_loading = true;
+        self.load_acp_history(cx);
     }
 
     pub(super) fn acp_open_failed(&mut self, error: String, cx: &mut Context<Self>) {

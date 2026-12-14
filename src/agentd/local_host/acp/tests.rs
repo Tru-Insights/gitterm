@@ -167,14 +167,42 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         Arc::new(|_| panic!("unexpected Claude launch")),
         Arc::new(std::time::SystemTime::now),
     );
-    let host =
+    let mut host =
         LocalHost::new_with_workspace_root(&chats, &store, "fixture".into(), Some(desktop.clone()))
             .unwrap();
+    Arc::get_mut(&mut host).unwrap().acp_test_probe = Some(|root| {
+        if root.join("probe-error").exists() {
+            return Err("unrecognized process inventory row".into());
+        }
+        let pass_once = root.join("probe-pass-once");
+        if pass_once.exists() {
+            fs::rename(pass_once, root.join("probe-error")).unwrap();
+        }
+        Ok(!root.join("iced-running").exists())
+    });
+    let mut saved = start(&checkout);
+    saved.resume = Some("fixture-acp-session".into());
+    let error = desktop.join("probe-error");
+    fs::write(&error, "").unwrap();
+    let opened = host
+        .open_durable_acp(desktop.clone(), saved.clone(), Some(0), None)
+        .unwrap();
+    assert!(matches!(
+        opened,
+        OpenAcp::History {
+            reason: ICED_CHECK_FAILED_NOTE,
+            ..
+        }
+    ));
+    assert!(host.records.lock().unwrap().is_empty());
+    assert!(!checkout.join("launches").exists());
+    fs::remove_file(&error).unwrap();
+
     let OpenAcp::Live(mut attachment) = host
-        .open_durable_acp(desktop, start(&checkout), Some(0), None)
+        .open_durable_acp(desktop.clone(), saved.clone(), Some(0), None)
         .unwrap()
     else {
-        panic!("new ACP chat should open live");
+        panic!("legacy ACP chat should open live");
     };
     let id = attachment.chat.chat_id().to_owned();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -207,6 +235,51 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         session_uid: SESSION.into(),
         prompt: "delegation result once".into(),
     };
+    let iced = desktop.join("iced-running");
+    fs::write(&iced, "").unwrap();
+    let opened = host
+        .open_durable_acp(desktop.clone(), saved.clone(), Some(0), None)
+        .unwrap();
+    assert!(matches!(
+        opened,
+        OpenAcp::History {
+            reason: ICED_RUNNING_NOTE,
+            ..
+        }
+    ));
+    let blocked = DeliveryRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..request.clone()
+    };
+    assert_eq!(
+        sink.deliver(blocked.clone()).await.unwrap(),
+        DeliveryStatus::Held
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = sink.receipt(&blocked.id).unwrap() {
+                assert_eq!(
+                    status,
+                    DeliveryStatus::Failed {
+                        detail: ICED_RUNNING_NOTE.into()
+                    }
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(checkout.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    fs::remove_file(iced).unwrap();
+
     assert_eq!(
         sink.deliver(request.clone()).await.unwrap(),
         DeliveryStatus::Held
@@ -239,13 +312,47 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
     })
     .await
     .unwrap();
+    // Iced can start after admission while the lazy launch is being prepared.
+    fs::write(desktop.join("probe-pass-once"), "").unwrap();
+    let OpenAcp::Live(mut attachment) = host
+        .open_durable_acp(desktop, saved, Some(0), None)
+        .unwrap()
+    else {
+        panic!("the admission probe should succeed");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_read_only = false;
+        loop {
+            let event = attachment.live.recv().await.unwrap();
+            match serde_json::from_str(&event.json).unwrap() {
+                HarnessEvent::ReadOnly { reason } => {
+                    assert_eq!(reason, ICED_CHECK_FAILED_NOTE);
+                    saw_read_only = true;
+                }
+                HarnessEvent::ProcessExited { .. } => break,
+                HarnessEvent::Ready { .. } => panic!("provider launched after late probe error"),
+                _ => {}
+            }
+        }
+        assert!(saw_read_only);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(checkout.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
     let methods = fs::read_to_string(checkout.join("methods")).unwrap();
     assert_eq!(
         methods
             .lines()
             .filter(|method| *method == "session/load")
             .count(),
-        1
+        2
     );
     assert_eq!(
         methods

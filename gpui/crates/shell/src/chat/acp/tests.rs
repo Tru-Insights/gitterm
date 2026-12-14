@@ -94,6 +94,33 @@ fn isolated_launch_probe(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn install_capture_agent(
+    services: gitterm_core::preview::service::ServiceContext,
+    store: gitterm_core::desktop_store::DesktopStore,
+    client: &Arc<CaptureAgent>,
+    commands: &tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        policy::install_live(services, cx).unwrap();
+        cx.set_global(crate::workspace_config::LiveWorkspaces(store));
+        cx.set_global(crate::local_agent::Access::linked(
+            super::super::remote::Binding {
+                agent_local: true,
+                tools_workspace: None,
+                agent: serde_json::from_value(serde_json::json!({
+                    "id":"fixture-agent", "name":"Fixture Agent", "endpoint":"http://127.0.0.1:1",
+                    "auth":{"type":"token","token_ref":"env:FIXTURE"},
+                }))
+                .unwrap(),
+                client: client.clone(),
+                running_chats: Default::default(),
+            },
+            commands,
+        ));
+    });
+}
+
 #[gpui::test]
 fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAppContext) {
     let Some(trace) =
@@ -136,24 +163,7 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
     let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
     let client = Arc::new(CaptureAgent::default());
     let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
-    cx.update(|cx| {
-        policy::install_live(services, cx).unwrap();
-        cx.set_global(crate::workspace_config::LiveWorkspaces(store));
-        cx.set_global(crate::local_agent::Access::linked(
-            super::super::remote::Binding {
-                agent_local: true,
-                tools_workspace: None,
-                agent: serde_json::from_value(serde_json::json!({
-                    "id":"fixture-agent", "name":"Fixture Agent", "endpoint":"http://127.0.0.1:1",
-                    "auth":{"type":"token","token_ref":"env:FIXTURE"},
-                }))
-                .unwrap(),
-                client: client.clone(),
-                running_chats: Default::default(),
-            },
-            &commands,
-        ));
-    });
+    install_capture_agent(services, store, &client, &commands, cx);
     let shutdown = RuntimeShutdown::new();
     for (agent, id) in [
         (AcpAgent::Antigravity, "saved-agy"),
@@ -230,6 +240,107 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
     }
     shutdown.drain().unwrap();
     assert!(!trace.exists());
+}
+
+#[gpui::test]
+fn read_only_acp_retries_on_window_activation_and_pane_click(cx: &mut gpui::TestAppContext) {
+    let Some(_) =
+        isolated_launch_probe("read_only_acp_retries_on_window_activation_and_pane_click")
+    else {
+        return;
+    };
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let (root, preview) = super::super::tests::fixture();
+    let state = root.path().join("acp-state");
+    std::fs::create_dir(&state).unwrap();
+    let services =
+        gitterm_core::preview::service::ServiceContext::production(&state, "acp-fixture").unwrap();
+    std::fs::write(
+        state.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": root.path(),
+                "workspace_uid": uuid::Uuid::new_v4(),
+                "tabs": [{
+                    "dir": root.path(), "tab_kind": "agent", "session_uid": uuid::Uuid::new_v4(),
+                    "chat_session_id": "saved-opencode",
+                    "agent_config": {"backend": "acp", "agent": "opencode", "model": ""}
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+    let client = Arc::new(CaptureAgent::default());
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    install_capture_agent(services, store, &client, &commands, cx);
+    let mut workspace_store = crate::preview::tests::guarded_store(preview.root());
+    let model = crate::workspace_config::load_iced_workspaces_from(&mut workspace_store, &state);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(workspace_store), cx));
+        crate::Shell::with_owner(
+            std::rc::Rc::new(crate::data::LocalData(owner.clone())),
+            owner,
+            preview.root(),
+            true,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    let pane = shell.read_with(cx, |shell, cx| {
+        let pane = shell.active_chat_pane(cx).unwrap();
+        let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
+            panic!("expected the saved ACP pane");
+        };
+        chat.clone()
+    });
+    let read_only = |cx: &mut gpui::VisualTestContext, attempts: usize, replayed| {
+        assert_eq!(client.starts.lock().unwrap().len(), attempts);
+        pane.update(cx, |pane, cx| {
+            assert!(pane.controller.runtime.is_some());
+            let event = HarnessEvent::ReadOnly {
+                reason: "Close the old GitTerm".into(),
+            };
+            let source = pane.controller.source.clone();
+            pane.receive_runtime_event(&source, RuntimeEvent::Harness(event), cx);
+            if replayed {
+                pane.receive_runtime_event(
+                    &source,
+                    RuntimeEvent::Harness(HarnessEvent::HistoryReplayed { entries: vec![] }),
+                    cx,
+                );
+            }
+            pane.receive_runtime_event(
+                &source,
+                RuntimeEvent::Harness(HarnessEvent::ProcessExited { code: Some(0) }),
+                cx,
+            );
+            assert!(pane.can_reopen_acp_history(cx));
+        });
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |shell, _| {
+        shell.visible_acp.borrow().contains_key(&pane.entity_id())
+    }));
+    read_only(cx, 1, false);
+
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    read_only(cx, 2, true);
+
+    let note = cx
+        .debug_bounds("chat-read-only-note")
+        .expect("read-only note");
+    cx.simulate_click(note.center(), gpui::Modifiers::none());
+    assert_eq!(client.starts.lock().unwrap().len(), 3);
+    cx.simulate_click(note.center(), gpui::Modifiers::none());
+    assert_eq!(client.starts.lock().unwrap().len(), 3);
 }
 
 #[gpui::test]

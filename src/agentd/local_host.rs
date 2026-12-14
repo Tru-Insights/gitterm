@@ -151,6 +151,9 @@ pub struct LocalHost {
     acp_path: PathBuf,
     acp_replay: Option<PathBuf>,
     acp_recovery: Mutex<()>,
+    acp_exit: std::sync::Condvar,
+    #[cfg(test)]
+    acp_test_probe: Option<fn(&Path) -> Result<bool, String>>,
     workspace_root: Option<PathBuf>,
     delivery_path: PathBuf,
     closed_path: PathBuf,
@@ -310,6 +313,9 @@ impl LocalHost {
             acp_path,
             acp_replay,
             acp_recovery: Mutex::new(()),
+            acp_exit: std::sync::Condvar::new(),
+            #[cfg(test)]
+            acp_test_probe: None,
             workspace_root,
             delivery_path,
             closed_path,
@@ -1389,9 +1395,13 @@ impl LocalHost {
                                 .map_err(|error| error.to_string())?
                                 .to_path_buf(),
                         };
-                        host.attach_acp(root, &id, None, None)
-                            .map(|attachment| attachment.chat.clone())
-                            .map_err(|error| error.message().to_owned())
+                        match host
+                            .attach_acp(root, &id, None, None)
+                            .map_err(|error| error.message().to_owned())?
+                        {
+                            acp::OpenAcp::Live(attachment) => Ok(attachment.chat.clone()),
+                            acp::OpenAcp::History { reason, .. } => Err(reason.to_owned()),
+                        }
                     })
                     .await;
                     match result {

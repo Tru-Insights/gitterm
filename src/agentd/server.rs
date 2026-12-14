@@ -1042,14 +1042,13 @@ impl GitTermAgent for GitTermAgentService {
                     Some(attach.after_seq.unwrap_or(0)),
                     attach.runtime_generation.as_deref(),
                 )
-                .map(|attachment| OpenAcp::Live(Box::new(attachment)))
             }
         })
         .await
         .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
         Ok(Response::new(match opened {
             OpenAcp::Live(attachment) => chat_stream(input, *attachment, true),
-            OpenAcp::History(launch) => acp_history_stream(*launch),
+            OpenAcp::History { launch, reason } => acp_history_stream(*launch, reason),
         }))
     }
 
@@ -1342,8 +1341,8 @@ type ChatTx = tokio::sync::mpsc::Sender<Result<ClaudeChatServerMessage, Status>>
 
 fn acp_history_stream(
     launch: gitterm_core::harness::acp_launch::Launch,
+    reason: &'static str,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
-    use super::local_host::acp::ICED_RUNNING_NOTE;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         if tx
@@ -1356,7 +1355,7 @@ fn acp_history_stream(
             || send_stream_notice(
                 &tx,
                 &HarnessEvent::ReadOnly {
-                    reason: ICED_RUNNING_NOTE.into(),
+                    reason: reason.into(),
                 },
             )
             .await

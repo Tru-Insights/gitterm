@@ -46,6 +46,8 @@ for line in sys.stdin:
             {"id": "plan", "name": "Plan"},
         ]}}
     elif method == "session/new":
+        if (cwd / "exit-before-ready").exists():
+            sys.exit(1)
         if (cwd / "pause-new-session").exists():
             (cwd / "new-session-entered").touch()
             while (cwd / "pause-new-session").exists():

@@ -617,6 +617,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
                         shell.owner.update(cx, |owner, cx| {
@@ -957,6 +958,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
+        shell.sync_acp_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
@@ -1020,6 +1022,19 @@ impl Shell {
             }
         }
         *previous = next;
+    }
+
+    fn retry_visible_read_only_acp(&self, cx: &mut Context<Self>) {
+        for chat in self
+            .visible_acp
+            .borrow()
+            .values()
+            .filter_map(|chat| chat.upgrade())
+        {
+            if chat.read(cx).can_reopen_acp_history(cx) {
+                chat.update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
+        }
     }
 
     fn sync_content_selection(&self, cx: &mut Context<Self>) {

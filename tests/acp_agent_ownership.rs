@@ -658,30 +658,56 @@ async fn busy_iced_gets_agent_history_with_no_write_commands_or_registration() {
 }
 
 #[tokio::test]
-async fn a_new_uid_can_reopen_an_agent_owned_closed_provider_session() {
-    use gitterm_core::state_lock::StateLock;
+async fn a_new_uid_waits_for_the_closed_provider_before_reopening() {
+    use gitterm_core::{remote::protocol::v6::StopAcpChatRequest, state_lock::StateLock};
     let fixture = Fixture::new("opencode");
     let _iced = StateLock::acquire(&fixture.desktop).unwrap();
+    let hold = fixture.checkout.join("keep-provider-after-eof");
+    fs::write(&hold, "").unwrap();
     let mut host = fixture.launch();
     let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
-    let (commands, mut stream) = open(
+    let (_commands, mut original) = open(
         channel.clone(),
         &fixture.token,
         fixture.start("opencode", SESSION, None).to_string(),
     )
     .await;
-    wait_for_event(&mut stream, |event| {
+    wait_for_event(&mut original, |event| {
         matches!(event, HarnessEvent::Ready { .. })
     })
     .await;
-    send_command(&commands, HarnessCommand::CloseTab);
-    wait_for_event(&mut stream, |event| {
-        matches!(event, HarnessEvent::ProcessExited { .. })
-    })
-    .await;
+    GitTermAgentClient::new(channel.clone())
+        .stop_acp_chat(authenticate(
+            StopAcpChatRequest {
+                session_uid: SESSION.into(),
+                close_tab: true,
+            },
+            &fixture.token,
+        ))
+        .await
+        .unwrap();
+    let row = &fixture.records()[0]["acp"];
+    assert_eq!(row["closed"], true);
+    assert_eq!(row["unreaped"], true);
+
     let fresh = uuid::Uuid::new_v4().to_string();
     let reopened = fixture.start("opencode", &fresh, Some(PROVIDER_ID));
-    let (commands, mut stream) = open(channel.clone(), &fixture.token, reopened.to_string()).await;
+    let pending = open(channel.clone(), &fixture.token, reopened.to_string());
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.checkout.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    fs::remove_file(hold).unwrap();
+    let (commands, mut stream) = pending.await;
     assert_eq!(
         next(&mut stream).await.opened.unwrap().chat_id,
         format!("acp-{fresh}")
@@ -726,6 +752,43 @@ fn send_command(
 }
 
 #[tokio::test]
+async fn an_observed_exit_before_ready_can_retry_a_fresh_session() {
+    let fixture = Fixture::new("opencode");
+    let exit = fixture.checkout.join("exit-before-ready");
+    fs::write(&exit, "").unwrap();
+    let mut host = fixture.launch();
+    let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
+    let start = fixture.start("opencode", SESSION, None).to_string();
+    let (_commands, mut original) = open(channel.clone(), &fixture.token, start.clone()).await;
+    wait_for_event(&mut original, |event| {
+        assert!(!matches!(event, HarnessEvent::Ready { .. }));
+        matches!(event, HarnessEvent::ProcessExited { .. })
+    })
+    .await;
+    let record = &fixture.records()[0];
+    assert_eq!(record["confirmed"], false);
+    assert!(record["start"]["resume"].is_null());
+    assert_eq!(record["acp"]["unresolved"], false);
+
+    fs::remove_file(exit).unwrap();
+    let (commands, mut retried) = open(channel, &fixture.token, start).await;
+    wait_for_event(&mut retried, |event| {
+        matches!(event, HarnessEvent::Ready { .. })
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(fixture.checkout.join("methods")).unwrap(),
+        "initialize\nsession/new\ninitialize\nsession/new\n"
+    );
+    send_command(&commands, HarnessCommand::Shutdown);
+    wait_for_event(&mut retried, |event| {
+        matches!(event, HarnessEvent::ProcessExited { .. })
+    })
+    .await;
+    host.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_crash_after_spawn_but_before_identity_confirmation_cannot_start_a_new_session() {
     let fixture = Fixture::new("opencode");
     fs::write(fixture.checkout.join("pause-new-session"), "").unwrap();
@@ -758,6 +821,10 @@ async fn a_crash_after_spawn_but_before_identity_confirmation_cannot_start_a_new
     .await
     .expect_err("an unconfirmed session must require resolution");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        "This chat did not finish starting. Close it and start a new one"
+    );
     assert_eq!(fixture.records()[0]["acp"]["unresolved"], true);
     assert_agent_launcher(&fixture.checkout.join("launches"), original_pid).unwrap();
     host.kill().await.unwrap();

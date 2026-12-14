@@ -45,6 +45,7 @@ use gitterm_gpui_chat::{
     adapter::{Admission, AttemptId, ChatAdapter, Receipt, Update},
     events::{Entry, Record},
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
     Render, Styled, Window, div,
@@ -2244,6 +2245,15 @@ impl Render for ChatPane {
             self.show_cards(cx);
         }
         div()
+            .when(self.acp_read_only.is_some(), |pane| {
+                pane.capture_any_mouse_down(cx.listener(
+                    |pane, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.button == gpui::MouseButton::Left {
+                            pane.reopen_acp_history(cx);
+                        }
+                    },
+                ))
+            })
             .on_action(
                 cx.listener(|pane, _: &crate::app_menus::Escape, window, cx| {
                     if !pane
