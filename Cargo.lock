@@ -2545,6 +2545,7 @@ dependencies = [
  "plist",
  "portable-pty",
  "prost",
+ "prost-types",
  "protoc-bin-vendored",
  "pulldown-cmark",
  "rfd",

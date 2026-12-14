@@ -92,6 +92,10 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     catalog: Option<CatalogService>,
+    /// Stage 4 client floor (TRU-150): the handoffs a local desktop must
+    /// name on its handshake.
+    #[cfg(target_os = "macos")]
+    stage4_floor: Option<Arc<super::stage4::floor::Stage4Floor>>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
@@ -144,6 +148,8 @@ impl GitTermAgentService {
             workspace_config_root: None,
             #[cfg(target_os = "macos")]
             catalog: None,
+            #[cfg(target_os = "macos")]
+            stage4_floor: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -159,6 +165,12 @@ impl GitTermAgentService {
         identity: Arc<super::device_identity::DesktopIdentity>,
     ) -> Self {
         self.desktop = Some(identity);
+        self
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn with_stage4_floor(mut self, floor: super::stage4::floor::Stage4Floor) -> Self {
+        self.stage4_floor = Some(Arc::new(floor));
         self
     }
 
@@ -1056,6 +1068,14 @@ impl GitTermAgent for GitTermAgentService {
         // Desktop identity is advertised only where the proof ran.
         let proven = super::local_owner_server::owner_proof(&request).is_some();
         let desktop = self.desktop.clone().filter(|_| proven);
+        // A local desktop must name every active Stage 4 handoff, or it
+        // would keep writing stores the agent now owns ("Update app").
+        #[cfg(target_os = "macos")]
+        if proven || desktop_pid.is_some() {
+            if let Some(floor) = &self.stage4_floor {
+                floor.check(request.metadata())?;
+            }
+        }
         let request = request.into_inner();
         if request.protocol_version > PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -3176,6 +3196,9 @@ pub async fn serve_at(
             .await
             .map_err(|error| format!("start workspace catalog: {error:?}"))?,
         );
+        service.stage4_floor = Some(Arc::new(super::stage4::floor::Stage4Floor::load(
+            &config.store_dir,
+        )));
     }
     #[cfg(target_os = "macos")]
     if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
@@ -4414,6 +4437,8 @@ mod tests {
             workspace_config_root: None,
             #[cfg(target_os = "macos")]
             catalog: None,
+            #[cfg(target_os = "macos")]
+            stage4_floor: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,

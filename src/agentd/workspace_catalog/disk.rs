@@ -1,15 +1,16 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
+    fs::{self, File},
+    io,
+    path::Path,
     time::{Duration, Instant},
 };
 
 use gitterm_core::{
-    atomic_file::replace_file_atomically,
     state_lock::{LockError, StateLock},
     workspace_document::{LOCK_FILE, LOCK_TIMEOUT},
 };
+
+use crate::agentd::state_handoff;
 
 use super::{Catalog, CatalogError, Result, SCHEMA};
 
@@ -49,38 +50,8 @@ pub(super) fn with_document_lock<T>(
     }
 }
 
-fn unsafe_file(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("unverified catalog file {}", path.display()),
-    )
-}
-
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(unsafe_file(path));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() {
-        return Err(unsafe_file(path));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.nlink() != 1 || (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
-            return Err(unsafe_file(path));
-        }
-    }
-    Ok(file)
+    crate::agentd::state_handoff::open_regular(path)
 }
 
 fn io_at(path: &Path, error: io::Error) -> CatalogError {
@@ -118,14 +89,6 @@ pub(super) fn load(lock: &StateLock) -> Result<Catalog> {
     Ok(catalog)
 }
 
-struct Temporary(PathBuf);
-
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 pub(super) fn save(lock: &StateLock, catalog: &Catalog) -> Result<()> {
     persist(lock, &lock.root().join(FILE_NAME), catalog)
 }
@@ -135,88 +98,14 @@ pub(super) fn persist(
     destination: &Path,
     payload: &impl serde::Serialize,
 ) -> Result<()> {
-    persist_with(lock, destination, |writer| {
-        serde_json::to_writer(writer, payload).map_err(io::Error::other)
-    })
+    Ok(state_handoff::persist(lock, destination, payload)?)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn persist_bytes(lock: &StateLock, destination: &Path, bytes: &[u8]) -> Result<()> {
-    persist_with(lock, destination, |writer| writer.write_all(bytes))
-}
-
-fn persist_with(
-    lock: &StateLock,
-    destination: &Path,
-    write: impl FnOnce(&mut io::BufWriter<File>) -> io::Result<()>,
-) -> Result<()> {
-    let root = lock.root();
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|_| destination.parent() == Some(root))
-        .ok_or_else(|| CatalogError::Invalid("workspace catalog path escaped its root".into()))?;
-    verify_root(lock)?;
-    let path = root.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path).map_err(|error| io_at(&path, error))?;
-    let temporary = Temporary(path);
-    let mut writer = io::BufWriter::new(file);
-    write(&mut writer)
-        .and_then(|()| writer.flush())
-        .and_then(|()| writer.get_ref().sync_all())
-        .map_err(|error| io_at(&temporary.0, error))?;
-    drop(writer);
-    verify_root(lock)?;
-    replace_file_atomically(&temporary.0, destination)
-        .map_err(|error| io_at(destination, error))?;
-    sync_root(lock)
-}
-
-fn verify_root(lock: &StateLock) -> Result<()> {
-    let root = lock.root();
-    let metadata = fs::symlink_metadata(root).map_err(|error| io_at(root, error))?;
-    if !metadata.is_dir() {
-        return Err(CatalogError::Invalid(
-            "workspace catalog root changed".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (metadata.dev(), metadata.ino()) != lock.identity() {
-            return Err(CatalogError::Invalid(
-                "workspace catalog root changed".into(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(state_handoff::persist_bytes(lock, destination, bytes)?)
 }
 
 pub(super) fn sync_root(lock: &StateLock) -> Result<()> {
-    #[cfg(unix)]
-    File::open(lock.root())
-        .and_then(|directory| {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = directory.metadata()?;
-            if lock.identity() != (metadata.dev(), metadata.ino()) {
-                return Err(io::Error::other("workspace catalog root changed"));
-            }
-            directory.sync_all()
-        })
-        .map_err(|error| {
-            CatalogError::Uncertain(format!(
-                "sync {}: {error}; retry the same intent",
-                lock.root().display()
-            ))
-        })?;
-    #[cfg(not(unix))]
-    let _ = lock;
-    Ok(())
+    Ok(state_handoff::sync_root(lock)?)
 }

@@ -37,12 +37,7 @@ const INTENT_LIMIT: usize = 512;
 const INTENT_LIFETIME: u64 = 7 * 24 * 60 * 60;
 const WRITER_LOCK: &str = ".workspace-catalog-writer.lock";
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct SourceFile {
-    pub size: u64,
-    pub modified: std::time::SystemTime,
-    pub sha256: String,
-}
+pub use crate::agentd::state_handoff::SourceFile;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Activation {
@@ -134,6 +129,17 @@ pub enum CatalogError {
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
+
+impl From<crate::agentd::state_handoff::HandoffError> for CatalogError {
+    fn from(error: crate::agentd::state_handoff::HandoffError) -> Self {
+        use crate::agentd::state_handoff::HandoffError;
+        match error {
+            HandoffError::Invalid(message) => Self::Invalid(message),
+            HandoffError::Io(message) => Self::Io(message),
+            HandoffError::Uncertain(message) => Self::Uncertain(message),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

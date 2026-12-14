@@ -1,0 +1,217 @@
+//! Stage 4 (TRU-150) contract shared by the agent and its local clients:
+//! request headers, capability names, handoff names and the client floor.
+//!
+//! Each Stage 4 handoff moves one group of desktop stores into the agent.
+//! Once a handoff is active, a local client that has not cut over to it
+//! would keep writing the old files, so the agent refuses its handshake
+//! ("Update app") and records the active set in `stage4-floor.json`, which a
+//! launcher reads while the agent is down.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Request header a Stage 4 client sends on every call (value `v1`).
+pub const REQUEST_CAPABILITY: &str = "gitterm-stage4";
+pub const REQUEST_VERSION: &str = "v1";
+/// Request header naming the handoffs a client has cut over to, as a comma
+/// separated list such as `d,p`.
+pub const STORES_HEADER: &str = "gitterm-stage4-stores";
+/// The active handoffs, in the agent root. Missing means none.
+pub const FLOOR_FILE: &str = "stage4-floor.json";
+pub const FLOOR_SCHEMA: u32 = 1;
+
+/// The five handoffs, in activation order.
+pub const HANDOFF_DESKTOP_SETTINGS: &str = "d";
+pub const HANDOFF_PRESENTATION: &str = "p";
+pub const HANDOFF_CONNECTIONS: &str = "n";
+pub const HANDOFF_WORK: &str = "k";
+pub const HANDOFF_REVIEW_MARKS: &str = "v";
+pub const HANDOFFS: [&str; 5] = [
+    HANDOFF_DESKTOP_SETTINGS,
+    HANDOFF_PRESENTATION,
+    HANDOFF_CONNECTIONS,
+    HANDOFF_WORK,
+    HANDOFF_REVIEW_MARKS,
+];
+
+/// The handoffs this build of the client has cut over to. Each slice that
+/// activates a store adds its name here together with the client cutover.
+pub const CLIENT_STORES: &[&str] = &[];
+
+/// Capabilities, each advertised only while its store is active.
+pub const HOST_SETTINGS_CAPABILITY: &str = "host_settings_v1";
+pub const DEVICE_PRESENTATION_CAPABILITY: &str = "device_presentation_v1";
+pub const CONNECTIONS_CAPABILITY: &str = "connections_v1";
+pub const CONNECTION_RELAY_CAPABILITY: &str = "connection_relay_v1";
+pub const WORK_CAPABILITY: &str = "work_v1";
+pub const REVIEW_MARKS_CAPABILITY: &str = "review_marks_v1";
+pub const ACTIVATION_CAPABILITY: &str = "stage4_activation_v1";
+
+/// The diagnostic an older local client gets once a handoff it does not
+/// name is active. The launcher shows the same text with the agent down.
+pub const UPDATE_APP: &str =
+    "Update app: this GitTerm is older than the settings its agent now keeps";
+/// Shown when the floor file exists but cannot be read; never "Update app".
+pub const AGENT_UNAVAILABLE: &str = "Agent unavailable";
+
+/// The header value naming `stores`.
+pub fn stores_header_value(stores: &[&str]) -> String {
+    stores.join(",")
+}
+
+/// The handoffs a `gitterm-stage4-stores` value names. Unknown names are
+/// kept: they can only make a client look newer, never older.
+pub fn parse_stores(value: &str) -> BTreeSet<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Active handoffs that `named` does not include, in sorted order.
+pub fn missing(active: &BTreeSet<String>, named: &BTreeSet<String>) -> Vec<String> {
+    active.difference(named).cloned().collect()
+}
+
+/// The refusal for a client that does not name every active handoff.
+pub fn refusal(missing: &[String]) -> String {
+    format!("{UPDATE_APP} (missing: {})", missing.join(","))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloorFile {
+    pub schema: u32,
+    pub active: BTreeSet<String>,
+}
+
+/// Read the floor file. A missing file is an empty floor. Anything else
+/// that cannot be read or parsed is an error the caller must not treat as
+/// "no handoff active".
+pub fn read_floor(agent_root: &Path) -> Result<BTreeSet<String>, String> {
+    let path = agent_root.join(FLOOR_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    let file: FloorFile = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    if file.schema != FLOOR_SCHEMA {
+        return Err(format!(
+            "{} has unsupported schema {}",
+            path.display(),
+            file.schema
+        ));
+    }
+    Ok(file.active)
+}
+
+/// What a launcher may do while the agent is down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherFloor {
+    /// Every active handoff is named by this build.
+    Mount,
+    /// Show "Update app": these active handoffs are not named.
+    UpdateApp { missing: Vec<String> },
+    /// The floor file exists but cannot be read; mount nothing.
+    AgentUnavailable { reason: String },
+}
+
+/// The launcher check: read-only, never creates or repairs the file.
+pub fn launcher_check(agent_root: &Path, named: &[&str]) -> LauncherFloor {
+    match read_floor(agent_root) {
+        Ok(active) => {
+            let named = named.iter().map(|name| (*name).to_owned()).collect();
+            let missing = missing(&active, &named);
+            if missing.is_empty() {
+                LauncherFloor::Mount
+            } else {
+                LauncherFloor::UpdateApp { missing }
+            }
+        }
+        Err(reason) => LauncherFloor::AgentUnavailable { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_ignores_blanks_and_keeps_unknown_names() {
+        assert_eq!(parse_stores(" d, p,,zz "), set(&["d", "p", "zz"]));
+        assert!(parse_stores("").is_empty());
+    }
+
+    #[test]
+    fn floor_refuses_unnamed() {
+        let active = set(&["x"]);
+        assert_eq!(missing(&active, &set(&[])), vec!["x".to_string()]);
+        assert!(missing(&active, &set(&["x"])).is_empty());
+        assert!(missing(&active, &set(&["x", "y"])).is_empty());
+    }
+
+    #[test]
+    fn launcher_mounts_without_a_floor_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(launcher_check(dir.path(), &[]), LauncherFloor::Mount);
+    }
+
+    #[test]
+    fn launcher_refuses_unknown_active_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FloorFile {
+            schema: FLOOR_SCHEMA,
+            active: set(&["d", "q"]),
+        };
+        std::fs::write(
+            dir.path().join(FLOOR_FILE),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            launcher_check(dir.path(), &["d"]),
+            LauncherFloor::UpdateApp {
+                missing: vec!["q".into()]
+            }
+        );
+        assert_eq!(
+            launcher_check(dir.path(), &["d", "q"]),
+            LauncherFloor::Mount
+        );
+    }
+
+    #[test]
+    fn floor_file_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FLOOR_FILE);
+        // Truncated.
+        std::fs::write(&path, b"{\"schema\":1,\"act").unwrap();
+        assert!(matches!(
+            launcher_check(dir.path(), &HANDOFFS),
+            LauncherFloor::AgentUnavailable { .. }
+        ));
+        // Unknown schema.
+        std::fs::write(&path, b"{\"schema\":9,\"active\":[]}").unwrap();
+        assert!(matches!(
+            launcher_check(dir.path(), &[]),
+            LauncherFloor::AgentUnavailable { .. }
+        ));
+        // Unreadable: a directory in its place.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            launcher_check(dir.path(), &[]),
+            LauncherFloor::AgentUnavailable { .. }
+        ));
+    }
+}

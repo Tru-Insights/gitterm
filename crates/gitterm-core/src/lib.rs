@@ -15,6 +15,7 @@ pub mod harness;
 pub mod park;
 pub mod preview;
 pub mod session;
+pub mod stage4;
 pub mod state_lock;
 pub mod status;
 pub mod workspace;
@@ -61,6 +62,7 @@ pub mod plans;
 
 pub mod atomic_file;
 pub mod file_read_cache;
+pub mod json_splice;
 pub mod limits;
 pub mod plan_limits;
 pub mod workers;
