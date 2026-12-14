@@ -98,11 +98,45 @@ impl CatalogOwner {
                 return Err(error.to_string());
             }
         };
-        self.revision = self.revision.max(receipt.revision);
+        self.accept_receipt(&receipt)?;
         Ok(receipt)
     }
 
-    pub(super) fn snapshot(&mut self) -> Result<WorkspacesFile, String> {
+    fn accept_receipt(&mut self, receipt: &CatalogMutationReceipt) -> Result<(), String> {
+        if receipt.catalog_id != self.catalog_id {
+            return Err(
+                "The owning agent returned a receipt for a different workspace catalog".into(),
+            );
+        }
+        if receipt.revision > self.projection.revision {
+            if !receipt.delta_json.is_empty() {
+                let delta: CatalogDelta = serde_json::from_slice(&receipt.delta_json)
+                    .map_err(|error| format!("Decode workspace command delta: {error}"))?;
+                if delta.catalog_id != receipt.catalog_id || delta.revision != receipt.revision {
+                    return Err(
+                        "The owning agent returned an invalid workspace command delta".into(),
+                    );
+                }
+                if delta.from_revision == self.projection.revision {
+                    self.projection
+                        .apply_delta(delta)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            if receipt.revision > self.projection.revision {
+                self.resync()?;
+                if receipt.revision > self.projection.revision {
+                    return Err(
+                        "Workspace catalog resync did not include the committed revision".into(),
+                    );
+                }
+            }
+        }
+        self.revision = self.projection.revision;
+        Ok(())
+    }
+
+    fn resync(&mut self) -> Result<(), String> {
         let wire = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(15), self.backend.catalog_snapshot())
                 .await
@@ -118,7 +152,7 @@ impl CatalogOwner {
             CatalogProjection::from_snapshot(wire).map_err(|error| error.to_string())?;
         self.revision = self.projection.revision;
         self.stale = None;
-        Ok(self.projection.document.clone())
+        Ok(())
     }
     pub(super) fn accept_watch(&mut self, event: CatalogWatchEvent) -> Result<bool, String> {
         match event.event {
@@ -421,4 +455,53 @@ pub(super) fn watch(
         })
         .map(|_| ())
         .map_err(|error| format!("Start catalog subscription: {error}"))
+}
+
+#[test]
+fn a_contiguous_receipt_updates_the_projection_without_another_rpc() {
+    use crate::remote::client::RemoteAgentClientConfig;
+
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "fixture".into(),
+            name: "Fixture".into(),
+            endpoint: "http://127.0.0.1:0".into(),
+            token_ref: "fixture".into(),
+        },
+        |_| panic!("applying a contiguous receipt must not call the agent"),
+        "fixture",
+    );
+    let mut catalog = CatalogOwner::new(
+        backend,
+        CatalogDocument {
+            catalog_id: "fixture".into(),
+            revision: 1,
+            document_json: br#"{"workspaces":[],"active_workspace":0}"#.to_vec(),
+            activation_json: vec![],
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "catalog_id": "fixture", "from_revision": 1, "revision": 2,
+        "rows": [], "phone_allow_auto_mode": true
+    }))
+    .unwrap();
+    catalog
+        .accept_receipt(&CatalogMutationReceipt {
+            catalog_id: "fixture".into(),
+            revision: 2,
+            delta_json: bytes.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        catalog.projection.document.extra["phone_allow_auto_mode"],
+        true
+    );
+    assert_eq!(catalog.revision, 2);
+    assert!(!catalog
+        .accept_watch(CatalogWatchEvent {
+            event: Some(catalog_watch_event::Event::DeltaJson(bytes))
+        })
+        .unwrap());
 }

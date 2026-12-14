@@ -174,7 +174,7 @@ impl AgentTaskHost {
         } else {
             Vec::new()
         };
-        let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
+        let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local)));
         let terminals = AgentWorkerTerminals::new(sessions);
         let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
         task_host.restore_launch_queue(queue);
@@ -788,11 +788,28 @@ impl DeliverySink for WorkerResultSink {
 
 pub struct AgentCallerFacts {
     local: Weak<LocalHost>,
-    root: PathBuf,
 }
 impl AgentCallerFacts {
-    pub(super) fn new(local: Weak<LocalHost>, root: PathBuf) -> Self {
-        Self { local, root }
+    pub(super) fn new(local: Weak<LocalHost>) -> Self {
+        Self { local }
+    }
+}
+type ChatWorkspaces = (
+    Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>,
+    Option<String>,
+);
+
+impl AgentCallerFacts {
+    fn chat_workspaces(&self, _local: &LocalHost, _chat: &str) -> Result<ChatWorkspaces, String> {
+        #[cfg(target_os = "macos")]
+        if let Some(writer) = _local.workspace_catalog() {
+            let rows = writer
+                .snapshot()
+                .and_then(|snapshot| snapshot.phone_rows.clone())
+                .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
+            return Ok((rows, _local.phone_workspace_uid(_chat)));
+        }
+        Err("workspace catalog unavailable".into())
     }
 }
 fn identity_hash(value: impl Hash) -> u64 {
@@ -822,28 +839,7 @@ impl CallerFacts for AgentCallerFacts {
             .into_iter()
             .find(|c| c.session_uid == uid)
         {
-            #[cfg(target_os = "macos")]
-            let catalog_rows = local
-                .workspace_catalog()
-                .map(|writer| {
-                    writer
-                        .snapshot()
-                        .and_then(|snapshot| snapshot.phone_rows.clone())
-                        .map_err(|error| format!("workspace catalog unavailable: {error:?}"))
-                })
-                .transpose()?;
-            #[cfg(not(target_os = "macos"))]
-            let catalog_rows = None;
-            let workspaces = match catalog_rows {
-                Some(rows) => rows,
-                None => Arc::from(gitterm_core::remote::phone::agent_host::local_workspaces(
-                    &self.root,
-                )?),
-            };
-            #[cfg(target_os = "macos")]
-            let workspace_uid = local.phone_workspace_uid(&chat.chat_id);
-            #[cfg(not(target_os = "macos"))]
-            let workspace_uid: Option<String> = None;
+            let (workspaces, workspace_uid) = self.chat_workspaces(&local, &chat.chat_id)?;
             let mut matches = workspaces.iter().filter(|workspace| {
                 workspace.active
                     && workspace_uid.as_ref().map_or_else(
@@ -1031,6 +1027,8 @@ mod tests {
         let agent = tempfile::tempdir().unwrap();
         let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
         let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
+        #[cfg(target_os = "macos")]
+        local.install_catalog_fixture(root.path(), agent.path());
         let owner = AgentTaskHost::start(
             root.path(),
             agent.path(),

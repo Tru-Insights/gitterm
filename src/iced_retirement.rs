@@ -126,15 +126,15 @@ pub fn acquire_for_catalog(
 }
 
 /// Inspect the cooperating legacy writer without creating or locking any file.
-pub(crate) fn legacy_writer_present(root: &Path) -> Result<bool, String> {
+pub(crate) fn legacy_writer_pids(root: &Path) -> Result<Vec<u32>, String> {
     let path = root.join(state_lock::LOCK_FILE);
     if !path
         .try_exists()
         .map_err(|error| format!("inspect legacy state lock: {error}"))?
     {
-        return Ok(false);
+        return Ok(Vec::new());
     }
-    System.holders(&path).map(|holders| !holders.is_empty())
+    System.holders(&path)
 }
 
 #[cfg(test)]

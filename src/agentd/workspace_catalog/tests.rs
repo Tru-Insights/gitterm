@@ -308,7 +308,7 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
 
     assert_eq!(first.blocking_recv().unwrap().unwrap().revision, 2);
     assert_eq!(second.blocking_recv().unwrap().unwrap().revision, 2);
-    assert_eq!(closed.blocking_recv().unwrap().unwrap().revision, 3);
+    assert_eq!(closed.blocking_recv().unwrap().unwrap().0.revision, 3);
     assert_eq!(last.blocking_recv().unwrap().unwrap().revision, 3);
     let patched = events.try_recv().unwrap();
     assert_eq!(patched.rows.len(), 1);
@@ -544,8 +544,9 @@ fn coalesces_owner_selection_without_discarding_per_workspace_fields() {
     })
     .join()
     .unwrap();
-    let first = first.blocking_recv().unwrap().unwrap();
-    let second = second.blocking_recv().unwrap().unwrap();
+    let (first, acknowledged) = first.blocking_recv().unwrap().unwrap();
+    let (second, _) = second.blocking_recv().unwrap().unwrap();
+    assert_eq!(acknowledged.unwrap().revision, first.revision);
     assert_eq!((first.revision, second.revision), (2, 2));
     assert_eq!(first.workspace_uid.as_deref(), Some("row-0"));
     assert_eq!(second.workspace_uid.as_deref(), Some("row-6"));
@@ -607,7 +608,7 @@ async fn a_run_command_edit_updates_the_shared_repo_and_its_legacy_home_copies()
             .collect::<Vec<_>>(),
         ["row-0", "row-10", "row-20", "row-30", "row-40"]
     );
-    owner.apply_delta(delta).unwrap();
+    owner.apply_delta(Arc::unwrap_or_clone(delta)).unwrap();
     let repo = &owner.document.repos[0];
     assert_eq!(repo.run_command.as_deref(), Some("new"));
     assert_eq!(repo.env["PRIVATE_ENV_KEY"], "value");
@@ -701,4 +702,58 @@ async fn a_replaceable_tab_field_update_accepts_a_stale_revision_and_keeps_opaqu
     assert_eq!(row["tabs"][0][CATALOG_TAB_ID], id);
     assert_eq!(row["tabs"][0]["chat_session_id"], "confirmed");
     assert_eq!(row["tabs"][0]["opaque_tab"]["history"], json!([1, 2, 3]));
+}
+
+#[tokio::test]
+async fn legacy_intents_replay_and_shrink_on_the_next_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("workspace-catalog.json");
+    let initial = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let large_operation = Mutation::PatchWorkspace {
+        workspace_uid: "row-0".into(),
+        fields: [("run_command".into(), Value::String("x".repeat(16_384)))]
+            .into_iter()
+            .collect(),
+    };
+    let receipt = json!({"revision": initial.revision, "catalog_id": initial.catalog_id});
+    let count = 24;
+    for index in 0..count {
+        raw["intents"]["owner"][&format!("fixture-{index}")] = json!({
+            "committed_at": unix_seconds(), "operation": large_operation, "receipt": receipt
+        });
+    }
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    assert_eq!(
+        writer
+            .mutate(
+                None,
+                "owner".into(),
+                "fixture-0".into(),
+                initial.revision,
+                large_operation
+            )
+            .await
+            .unwrap()
+            .revision,
+        initial.revision
+    );
+    writer
+        .set_open(
+            "owner".into(),
+            "new".into(),
+            initial.revision,
+            open("row-0", false),
+        )
+        .await
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let intents = saved["intents"]["owner"].as_object().unwrap();
+    assert_eq!(intents.len(), count + 1);
+    for intent in intents.values() {
+        assert!(intent.get("operation").is_none());
+        assert_eq!(intent["operation_digest"].as_str().unwrap().len(), 64);
+    }
+    assert!(serde_json::to_vec(intents).unwrap().len() < 256 * (count + 1));
 }

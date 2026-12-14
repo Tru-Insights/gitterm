@@ -922,16 +922,20 @@ fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAp
         receipt.state,
         gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
     );
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !trace_path.exists() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let trace = loop {
+        if let Ok(trace) = fs::read_to_string(&trace_path)
+            && trace.ends_with('\n')
+        {
+            break trace;
+        }
         assert!(
             std::time::Instant::now() < until,
             "the fixture Claude did not start"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
         cx.run_until_parked();
-    }
-    let trace = fs::read_to_string(&trace_path).unwrap();
+    };
     assert_eq!(trace.lines().collect::<Vec<_>>(), [agent_pid.trim()]);
     let rows: serde_json::Value =
         serde_json::from_slice(&fs::read(service.join("chats.json")).unwrap()).unwrap();

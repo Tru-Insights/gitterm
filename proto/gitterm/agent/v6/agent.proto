@@ -799,6 +799,8 @@ message CatalogMutationReceipt {
   uint64 revision = 2;
   string workspace_uid = 3;
   optional string initial_session_uid = 4;
+  // Present for a newly committed local-owner change. Replays retain only the receipt.
+  bytes delta_json = 5;
 }
 
 message CatalogAdmissionRequest {

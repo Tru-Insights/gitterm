@@ -301,7 +301,12 @@ impl LocalAgentLink for TransportLink {
     }
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
         system_call(|backend| {
-            Box::pin(async move { backend.handshake().await.map_err(|e| e.to_string()) })
+            Box::pin(async move {
+                backend
+                    .handshake_from_local_desktop()
+                    .await
+                    .map_err(|e| e.to_string())
+            })
         })
     }
     fn connect_mirror(&self, hello: Hello) -> Result<Connection, LinkError> {

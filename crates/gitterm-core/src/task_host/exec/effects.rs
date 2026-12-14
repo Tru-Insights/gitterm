@@ -802,30 +802,10 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     pub(super) fn saved_workspaces(
         &self,
     ) -> Result<Vec<crate::workspace_config::WorkspaceConfig>, String> {
-        if let Some(document) = self.callers.workspace_document() {
-            return document.map(|file| file.workspaces.clone());
-        }
-        let path = self
-            .host
-            .services()
-            .state_root()
-            .join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
-        Ok(match std::fs::read(&path) {
-            Ok(bytes) => {
-                match serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes) {
-                    Ok(file) => file.workspaces,
-                    Err(error) => {
-                        eprintln!("read workspaces {}: {error}", path.display());
-                        Vec::new()
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                eprintln!("read workspaces {}: {error}", path.display());
-                Vec::new()
-            }
-        })
+        self.callers
+            .workspace_document()
+            .ok_or_else(|| "workspace catalog unavailable".to_owned())?
+            .map(|file| file.workspaces.clone())
     }
     fn caller_conversation(
         &self,

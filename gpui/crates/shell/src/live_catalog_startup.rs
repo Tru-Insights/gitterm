@@ -38,7 +38,7 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
     runtime.block_on(async {
         let handshake = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::remote_client::PreviewSourceHost::backend_local(agent.clone()).handshake(),
+            crate::remote_client::PreviewSourceHost::backend_local(agent.clone()).handshake_from_local_desktop(),
         )
         .await
         .map_err(|_| failure("This Mac's agent did not answer. Start or update it, then retry.".into()))?
@@ -168,30 +168,35 @@ impl Render for MovingWorkspaces {
     }
 }
 
-pub(crate) fn show(source: PathBuf, waiting: Waiting) {
-    gpui_kit::application()
-        .with_restart_arguments(
-            std::env::args_os()
-                .skip(1)
-                .filter(|arg| arg != "--preview" && arg != "--live")
-                .chain([std::ffi::OsString::from("--live")])
-                .collect(),
-        )
-        .run(move |cx| {
-            gpui_component::init(cx);
-            let result = show_window(source, waiting, cx);
-            if let Err(error) = result {
-                crate::startup_failure::show(cx, &format!("Open workspace move window: {error}"));
-                return;
+struct Connecting;
+
+impl Render for Connecting {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_6()
+            .child("Connecting to this Mac's workspace catalog…")
+    }
+}
+
+pub(crate) fn connect_window<T: Send + 'static>(
+    cx: &mut gpui::App,
+    connect: impl FnOnce() -> T + Send + 'static,
+    ready: impl FnOnce(T, &mut gpui::App) + 'static,
+) -> anyhow::Result<()> {
+    let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Connecting))?;
+    let connecting = cx.background_executor().spawn(async move { connect() });
+    cx.spawn(async move |cx| {
+        let result = connecting.await;
+        cx.update(|cx| {
+            if window.update(cx, |_, _, _| ()).is_ok() {
+                ready(result, cx);
+                let _ = window.update(cx, |_, window, _| window.remove_window());
             }
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            cx.activate(true);
         });
+    })
+    .detach();
+    cx.activate(true);
+    Ok(())
 }
 
 pub(crate) fn show_window(

@@ -30,6 +30,8 @@ struct View {
     key: Key,
     name: String,
     open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    done_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -81,6 +83,7 @@ impl DeviceViews {
                     root: String::new(),
                 });
                 row.active = view.open;
+                row.done_at = view.done_at.clone();
                 row
             })
             .collect();
@@ -159,6 +162,7 @@ impl DeviceViews {
                 key,
                 name: row.name.clone(),
                 open: row.active,
+                done_at: row.done_at.clone(),
             };
             if let Some(old) = updated.views.iter_mut().find(|old| old.key == view.key) {
                 *old = view;
@@ -206,8 +210,13 @@ impl DeviceViews {
         for row in &mut preferred.workspaces {
             let Some(key) = view_key(row)? else { continue };
             let old = known.get(&key).copied();
+            if !row.active
+                && row.done_at.is_some()
+                && old.is_some_and(|before| before.done_at != row.done_at)
+            {
+                continue;
+            }
             let mut fields = serde_json::Map::new();
-            let mut close = false;
             if let Some(before) = old {
                 for (field, changed, value) in [
                     ("name", before.name != row.name, row.name.clone().into()),
@@ -231,7 +240,6 @@ impl DeviceViews {
                         fields.insert(field.into(), value);
                     }
                 }
-                close = row.done_at != before.done_at && row.done_at.is_some() && !row.active;
             }
             let before: HashMap<_, _> = old
                 .into_iter()
@@ -269,8 +277,8 @@ impl DeviceViews {
                 .filter(|id| !after.contains(*id))
                 .cloned()
                 .collect();
-            if !upsert.is_empty() || !remove.is_empty() || !fields.is_empty() || close {
-                work.push((key, upsert, remove, fields, close));
+            if !upsert.is_empty() || !remove.is_empty() || !fields.is_empty() {
+                work.push((key, upsert, remove, fields));
             }
         }
         if work.is_empty() {
@@ -291,7 +299,7 @@ impl DeviceViews {
             .enable_all()
             .build()
             .map_err(|error| format!("Start host workspace update: {error}"))?;
-        for (key, upsert, remove, fields, close) in work {
+        for (key, upsert, remove, fields) in work {
             let host = definitions
                 .iter()
                 .find(|host| host.id == key.host)
@@ -333,13 +341,6 @@ impl DeviceViews {
                             workspace_uid: key.workspace_uid.clone(),
                             fields,
                         };
-                        revision = send_intent(&backend, &catalog, revision, &mutation).await?;
-                    }
-                    if close {
-                        let mutation = Mutation::SetOpen(crate::remote::catalog::SetOpen {
-                            workspace_uid: key.workspace_uid,
-                            active: false,
-                        });
                         send_intent(&backend, &catalog, revision, &mutation).await?;
                     }
                     Ok::<_, crate::remote::client::RemoteAgentClientError>(())
@@ -434,4 +435,38 @@ pub(super) fn host_only(file: &WorkspacesFile, local_selection: usize) -> Worksp
         })
         .unwrap_or(local_selection.min(max));
     host
+}
+
+#[test]
+fn completing_a_remote_workspace_only_persists_the_device_view() {
+    let root = tempfile::tempdir().unwrap();
+    let mut views = DeviceViews::open(root.path()).unwrap();
+    let mut presented = WorkspacesFile {
+        workspaces: vec![new_work_config(
+            "Remote workspace",
+            Path::new("/fixture"),
+            WorkspaceColor::Blue,
+            Default::default(),
+        )],
+        ..Default::default()
+    };
+    presented.workspaces[0].workspace_uid = Some("fixture-workspace-uid".into());
+    presented.workspaces[0].location = Some(WorkspaceLocationConfig::RemoteAgent {
+        remote_id: "fixture-host".into(),
+        workspace_id: "fixture-workspace-uid".into(),
+        root: "/fixture".into(),
+    });
+    views.commit(views.prepare(&presented).unwrap()).unwrap();
+    let previous = presented.clone();
+    presented.workspaces[0].active = false;
+    presented.workspaces[0].done_at = Some("2026-12-01T00:00:00Z".into());
+    // No host is configured. Done must succeed without a host edit.
+    views
+        .commit_host_edits(root.path(), &previous, &mut presented)
+        .unwrap();
+    views.commit(views.prepare(&presented).unwrap()).unwrap();
+    let reopened = DeviceViews::open(root.path()).unwrap();
+    let reopened = reopened.project(WorkspacesFile::default(), None);
+    assert!(!reopened.workspaces[0].active);
+    assert!(reopened.workspaces[0].done_at.is_some());
 }

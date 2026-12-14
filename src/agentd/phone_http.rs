@@ -298,16 +298,19 @@ mod tests {
             apns: None,
             app_config_root: addr.is_none().then(|| desktop.clone()),
         };
-        let host = Arc::new(AgentPhoneHost::new(
-            ClaudeChatRegistry::with_parts(
-                Default::default(),
-                Arc::new(|_| panic!("fixture must not launch Claude")),
-                Arc::new(std::time::SystemTime::now),
-            ),
-            root.join("recordings"),
-            desktop.clone(),
-            root.join("home"),
-        ));
+        let host = Arc::new(
+            AgentPhoneHost::new(
+                ClaudeChatRegistry::with_parts(
+                    Default::default(),
+                    Arc::new(|_| panic!("fixture must not launch Claude")),
+                    Arc::new(std::time::SystemTime::now),
+                ),
+                root.join("recordings"),
+                desktop.clone(),
+                root.join("home"),
+            )
+            .with_catalog_workspaces(|| Ok(Arc::from([])), |_| None),
+        );
         AgentPhoneController::new(&config, desktop, "fixture".into(), host).unwrap()
     }
 

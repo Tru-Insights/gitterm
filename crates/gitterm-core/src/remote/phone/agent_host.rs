@@ -21,31 +21,6 @@ use std::{
 };
 use tonic::Status;
 
-/// Read the same local workspace document used by ListWorkspaces. File order
-/// preserves sidebar order within this Mac; remote machines own their catalogs.
-pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, String> {
-    use crate::remote::config::WorkspaceLocationConfig;
-    let path = root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
-    };
-    let file: crate::workspace_config::WorkspacesFile<String> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    Ok(file
-        .workspaces
-        .into_iter()
-        .filter(|workspace| {
-            workspace.remote_session.is_none()
-                && matches!(
-                    workspace.location,
-                    None | Some(WorkspaceLocationConfig::Local { .. })
-                )
-        })
-        .collect())
-}
-
 /// Legacy name-addressed workspace links require an unambiguous local row.
 pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&str, bool> {
     let mut exposure = HashMap::new();
@@ -133,21 +108,12 @@ pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, S
 
 /// Resolve recent phone opens against the same host-owned tabs as discovery.
 #[allow(clippy::result_large_err)]
-pub fn saved_claude_start(
+pub fn saved_legacy_claude_start(
     root: &Path,
     session: &str,
+    rows: &[WorkspaceConfig<String>],
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
-    resolve_saved_claude_start(root, session, false)
-}
-
-#[allow(clippy::result_large_err)]
-fn resolve_saved_claude_start(
-    root: &Path,
-    session: &str,
-    phone: bool,
-) -> Result<Option<RemoteClaudeChatStart>, Status> {
-    let workspaces = local_workspaces(root).map_err(Status::internal)?;
-    resolve_saved_claude(root, session, &workspaces, false, phone)
+    resolve_saved_claude(root, session, rows, false, false)
 }
 
 #[allow(clippy::result_large_err)]
@@ -280,7 +246,12 @@ impl PhoneWake<'_> {
         self.root
     }
 
-    pub fn admit_checkout(&self, workspace: &str, cwd: &str) -> Result<(), Status> {
+    pub fn admit_checkout(
+        &self,
+        workspace: &str,
+        workspace_uid: Option<&str>,
+        cwd: &str,
+    ) -> Result<(), Status> {
         let phone = self
             .phones
             .get(self.pairing)
@@ -289,18 +260,18 @@ impl PhoneWake<'_> {
             .scope
             .may_send_commands()
             .map_err(Status::permission_denied)?;
-        let workspace = enabled_workspace(self.root, self.catalog_source, workspace)?;
+        let selector = if self.catalog_source.is_some() {
+            workspace_uid.unwrap_or(workspace)
+        } else {
+            workspace
+        };
+        let workspace = enabled_workspace(self.catalog_source, selector)?;
         workspace_cwd(cwd, &workspace.dir, &workspace.repos)?;
         Ok(())
     }
 
     pub fn admit_start(&self, start: &RemoteClaudeChatStart) -> Result<(), Status> {
-        let workspace = if self.catalog_source.is_some() {
-            start.workspace_uid.as_deref().unwrap_or(&start.workspace)
-        } else {
-            &start.workspace
-        };
-        self.admit_checkout(workspace, &start.cwd)?;
+        self.admit_checkout(&start.workspace, start.workspace_uid.as_deref(), &start.cwd)?;
         if !has_wake_mode(&start.permission_mode) {
             return Err(Status::failed_precondition(
                 "chat has no host-owned permission mode",
@@ -310,7 +281,7 @@ impl PhoneWake<'_> {
     }
 
     pub fn saved_start(&self) -> Result<Option<RemoteClaudeChatStart>, Status> {
-        let rows = workspace_rows(self.root, self.catalog_source)?;
+        let rows = workspace_rows(self.catalog_source)?;
         resolve_saved_claude(
             self.root,
             self.id,
@@ -343,7 +314,7 @@ pub struct PhoneStart<'a> {
 impl PhoneStart<'_> {
     pub fn admit(&self) -> Result<WorkspaceConfig<String>, Status> {
         self.admit_phone()?;
-        enabled_workspace(self.root, self.catalog_source, self.workspace)
+        enabled_workspace(self.catalog_source, self.workspace)
     }
 
     pub fn admit_phone(&self) -> Result<PhoneInfo, Status> {
@@ -396,11 +367,10 @@ impl PhoneStart<'_> {
 
 #[allow(clippy::result_large_err)]
 fn enabled_workspace(
-    root: &Path,
     catalog_source: Option<&CatalogSource>,
     id: &str,
 ) -> Result<WorkspaceConfig<String>, Status> {
-    let workspaces = workspace_rows(root, catalog_source)?;
+    let workspaces = workspace_rows(catalog_source)?;
     let all_local = catalog_source.is_some();
     let mut by_uid = agent_workspaces(&workspaces, all_local)
         .filter(|workspace| workspace.workspace_uid.as_deref() == Some(id));
@@ -425,14 +395,11 @@ fn enabled_workspace(
 
 #[allow(clippy::result_large_err)]
 fn workspace_rows(
-    root: &Path,
     catalog_source: Option<&CatalogSource>,
 ) -> Result<Arc<[WorkspaceConfig<String>]>, Status> {
     match catalog_source {
         Some(source) => (source.read)(),
-        None => local_workspaces(root)
-            .map(Arc::from)
-            .map_err(Status::internal),
+        None => Err(Status::unavailable("workspace catalog unavailable")),
     }
 }
 
@@ -533,7 +500,7 @@ impl AgentPhoneHost {
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
-        let workspaces = workspace_rows(&self.workspace_root, self.catalog_source.as_ref())
+        let workspaces = workspace_rows(self.catalog_source.as_ref())
             .map_err(|error| error.message().to_owned())?;
         let all_local = self.catalog_source.is_some();
         let mut by_session = HashMap::new();
@@ -789,11 +756,7 @@ impl PhoneHost for AgentPhoneHost {
     }
 
     fn launch_options(&self, phone: &PhoneInfo, workspace: &str) -> Result<Value, Status> {
-        let workspace = enabled_workspace(
-            &self.workspace_root,
-            self.catalog_source.as_ref(),
-            workspace,
-        )?;
+        let workspace = enabled_workspace(self.catalog_source.as_ref(), workspace)?;
         workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
         Ok(settings::launch_options(
             &host_chat_defaults(&self.workspace_root),
@@ -901,7 +864,6 @@ impl PhoneHost for AgentPhoneHost {
             .as_ref()
             .and_then(|source| (source.chat_workspace_uid)(chat.chat_id()));
         enabled_workspace(
-            &self.workspace_root,
             self.catalog_source.as_ref(),
             id.as_deref().unwrap_or(chat.workspace()),
         )
@@ -910,9 +872,23 @@ impl PhoneHost for AgentPhoneHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::claude_chats::ChatMetadata;
     use super::*;
+    pub(in crate::remote::phone) fn use_fixture_catalog(
+        host: AgentPhoneHost,
+        root: &Path,
+    ) -> AgentPhoneHost {
+        let root = root.to_path_buf();
+        #[allow(clippy::result_large_err)]
+        let rows = move || {
+            crate::workspace_document::read_legacy_local_workspaces(&root)
+                .map(Arc::from)
+                .map_err(Status::internal)
+        };
+        host.with_catalog_workspaces(rows, |_| None)
+    }
+
     use crate::{chat::types::HarnessCommand, harness::claude::ClaudeSessionConfig};
 
     #[test]
@@ -1046,11 +1022,14 @@ mod tests {
                 )
                 .unwrap();
         }
-        let host = Arc::new(AgentPhoneHost::new(
-            registry.clone(),
-            root.path().join("recordings"),
-            root.path().into(),
-            root.path().into(),
+        let host = Arc::new(use_fixture_catalog(
+            AgentPhoneHost::new(
+                registry.clone(),
+                root.path().join("recordings"),
+                root.path().into(),
+                root.path().into(),
+            ),
+            root.path(),
         ));
         #[cfg(feature = "acp-host")]
         {
@@ -1079,10 +1058,15 @@ mod tests {
             assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
         }
         let listing = host.listing().unwrap();
+        let listed = listing["workspaces"].as_array().unwrap();
         assert_eq!(
-            listing["workspaces"],
-            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
+            listed
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Second", "First", "Disabled"]
         );
+        assert!(listed.iter().all(|row| row["state"] == "open"));
         let running = listing["running"].as_array().unwrap();
         assert_eq!(
             running

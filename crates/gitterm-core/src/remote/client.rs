@@ -426,6 +426,32 @@ impl RemoteAgentBackend {
     pub async fn handshake_with_task_activity(
         &self,
     ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
+        self.handshake_inner(None).await
+    }
+
+    pub async fn handshake_from_local_desktop(
+        &self,
+    ) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        if !self
+            .config
+            .endpoint
+            .strip_prefix("http://")
+            .and_then(|endpoint| endpoint.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|endpoint| endpoint.ip().is_loopback())
+        {
+            return Err(RemoteAgentClientError::new(
+                "Local desktop handshake requires a loopback agent",
+            ));
+        }
+        self.handshake_inner(Some(std::process::id()))
+            .await
+            .map(|(handshake, _)| handshake)
+    }
+
+    async fn handshake_inner(
+        &self,
+        desktop_pid: Option<u32>,
+    ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let mut client = GitTermAgentClient::new(channel);
@@ -440,6 +466,14 @@ impl RemoteAgentBackend {
             .parse()
             .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
         request.metadata_mut().insert("authorization", auth_value);
+        if let Some(pid) = desktop_pid {
+            request.metadata_mut().insert(
+                crate::remote::catalog::LOCAL_DESKTOP_PID,
+                pid.to_string()
+                    .parse()
+                    .expect("PID is valid ASCII metadata"),
+            );
+        }
 
         let response = client
             .handshake(request)

@@ -2637,9 +2637,33 @@ mod tests {
     fn remote_bar_park_unpark_and_close_both_kinds(cx: &mut gpui::TestAppContext) {
         use gitterm_core::park::{Intent, Mode};
         let _cleanup = crate::test_app::Cleanup::new(cx);
-        let (root, shell, cx) = remote_bar_fixture(cx);
+        let mut document = remote_bar_document();
+        let picker = &mut document.workspaces[3];
+        let uid = "39000000-0000-4000-8000-000000000002";
+        picker
+            .extra
+            .insert("agent_workspace_uid".into(), uid.into());
+        picker.workspace_uid = Some(uid.into());
+        if let Some(WorkspaceLocationConfig::RemoteAgent { workspace_id, .. }) =
+            &mut picker.location
+        {
+            *workspace_id = uid.into();
+        }
+        let views = document.workspaces[2..4].to_vec();
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+            *file = serde_json::to_value(document).unwrap();
+        });
         let source = root.path().join("iced");
-        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+        let historical = std::fs::read(source.join("workspaces.json")).unwrap();
+        let (_agent, desktop) =
+            crate::chat::agent_fixture::AgentFixture::desktop(root.path(), &source);
+        desktop
+            .edit_runtime_workspaces(move |file| {
+                file.workspaces.extend(views);
+                Ok(())
+            })
+            .wait()
+            .unwrap();
         cx.update(|_, cx| {
             cx.set_global(LiveWorkspaces(desktop.clone()));
             shell.update(cx, |shell, _| {
@@ -2737,9 +2761,11 @@ mod tests {
                         ))
                 );
             });
-            let file: WorkspacesFile =
-                serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap())
-                    .unwrap();
+            let file = desktop.committed_workspaces().wait().unwrap();
+            assert_eq!(
+                std::fs::read(source.join("workspaces.json")).unwrap(),
+                historical
+            );
             let closed = file.workspaces.iter().find(|w| w.name == name).unwrap();
             assert!(!closed.active);
             assert!(closed.done_at.is_some());

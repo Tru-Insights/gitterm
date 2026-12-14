@@ -16,12 +16,14 @@ type Changes = (
     Option<Vec<String>>,
     Option<usize>,
     Option<OwnerCatalogDelta>,
+    bool,
 );
 
 pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<Changes> {
     let mut changed = BTreeSet::new();
     let mut targeted = HashSet::new();
     let order;
+    let mut visibility_changed = false;
     {
         let rows = catalog.rows()?;
         let requested_tabs: HashSet<_> = edit
@@ -103,6 +105,8 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
             match position {
                 Some(index) if rows[index] == row => {}
                 Some(index) => {
+                    visibility_changed |= super::projection::visible(&rows[index])
+                        != super::projection::visible(&row);
                     rows[index] = row;
                     changed.insert(uid.to_owned());
                 }
@@ -216,7 +220,7 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
         repos,
         collapsed_repo_groups: groups,
     });
-    Ok((changed, order, active, owner))
+    Ok((changed, order, active, owner, visibility_changed))
 }
 
 fn update_owner_field<T: serde::Serialize + Clone>(

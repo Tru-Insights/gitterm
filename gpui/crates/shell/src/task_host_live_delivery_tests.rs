@@ -368,9 +368,17 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let bin = home.join(".local/bin/claude");
     std::fs::copy(program, bin).unwrap();
+    // This case exercises desktop-owned delivery with an agent-hosted chat.
+    let agent_desktop = temporary.join("delivery-agent-desktop");
+    std::fs::create_dir(&agent_desktop).unwrap();
+    std::fs::copy(
+        d.fixture.iced.join("workspaces.json"),
+        agent_desktop.join("workspaces.json"),
+    )
+    .unwrap();
     let agent = Some(crate::chat::agent_fixture::AgentFixture::start(
         &home,
-        &d.fixture.iced,
+        &agent_desktop,
         temporary,
     ));
     let agent_config = agent.as_ref().unwrap().config.clone();

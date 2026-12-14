@@ -67,6 +67,10 @@ impl Fixture {
             "opaque_document".into(),
             serde_json::json!({"remote_agents": [{"token_ref": "remote-agent-token"}]}),
         );
+        document.get_mut("workspaces").unwrap()[9]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"dir": "/fixture/9", "session_uid": "tab-9-second"}));
         let catalog = initialize(&root, activation(&root), document).unwrap();
         let phones = PhoneRegistry::load(&root).unwrap();
         let pairing = phones
@@ -179,8 +183,13 @@ async fn loopback_owner_can_activate_read_and_write_private_metadata() {
         .unwrap()
         .into_inner();
     assert_eq!(receipt.revision, 2);
+    let delta: Delta = serde_json::from_slice(&receipt.delta_json).unwrap();
+    assert_eq!((delta.from_revision, delta.revision), (1, 2));
     assert_eq!(
-        receipt,
+        CatalogMutationReceipt {
+            delta_json: Vec::new(),
+            ..receipt
+        },
         fixture
             .client
             .mutate(authenticated("fixture-owner", request))
@@ -493,4 +502,191 @@ async fn legacy_tabs_import_only_on_the_owner_and_keep_the_host_inventory_on_ret
             .unwrap()
     )
     .is_ok());
+}
+
+#[tokio::test]
+async fn phone_watch_skips_host_selection_and_keeps_its_revision_chain() {
+    let mut fixture = Fixture::start().await;
+    let mut watch = fixture
+        .client
+        .watch(authenticated(&fixture.phone, CatalogSnapshotRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let Event::Snapshot(snapshot) = watch.message().await.unwrap().unwrap().event.unwrap() else {
+        panic!("expected initial snapshot");
+    };
+    let selection = fixture.mutation(Mutation::SelectWorkspace {
+        workspace_uid: "row-9".into(),
+        active_tab: Some(1),
+        collapsed_issue_groups: None,
+    });
+    let receipt = fixture
+        .client
+        .mutate(authenticated("fixture-owner", selection))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(receipt.revision > snapshot.revision);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), watch.message())
+            .await
+            .is_err()
+    );
+    let mut rename = fixture.mutation(patch(serde_json::json!({"name": "renamed"})));
+    rename.revision = receipt.revision;
+    fixture
+        .client
+        .mutate(authenticated("fixture-owner", rename))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), watch.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .event
+        .unwrap();
+    let Event::DeltaJson(bytes) = event else {
+        panic!("expected projected delta");
+    };
+    let delta: Delta = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(delta.from_revision, snapshot.revision);
+    assert_eq!(delta.revision, receipt.revision + 1);
+    assert_eq!(delta.rows[0].row["name"], "renamed");
+}
+
+#[tokio::test]
+async fn shared_desktop_cannot_close_a_host_workspace() {
+    let mut fixture = Fixture::start().await;
+    let close = fixture.mutation(Mutation::SetOpen(SetOpen {
+        workspace_uid: "row-0".into(),
+        active: false,
+    }));
+    let error = fixture
+        .client
+        .mutate(authenticated("fixture-shared", close.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    let response = fixture
+        .client
+        .list_host_rows(authenticated("fixture-shared", CatalogHostRowsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.rows[0].state, "open");
+    fixture
+        .client
+        .mutate(authenticated("fixture-owner", close))
+        .await
+        .unwrap();
+    let response = fixture
+        .client
+        .list_host_rows(authenticated("fixture-shared", CatalogHostRowsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.rows[0].state, "closed");
+}
+
+#[tokio::test]
+async fn the_local_desktop_does_not_warn_about_its_own_lifetime_lock() {
+    use gitterm_core::remote::catalog::LEGACY_WRITER_PRESENT;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let activation = activation(&root);
+    initialize(&root, activation.clone(), fixture()).unwrap();
+    let mut service = CatalogService::start(
+        ImportPaths {
+            source: activation.source,
+            agent: root.clone(),
+            legacy_live_record: root.join("unused-record"),
+            backups: root.join("unused-backups"),
+        },
+        Arc::new("owner".into()),
+        Arc::new("shared".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    let desktop = std::process::id();
+    service.startup_legacy_writers = Arc::from([desktop]);
+    let warns = |notices: Vec<String>| notices.iter().any(|notice| notice == LEGACY_WRITER_PRESENT);
+    assert!(warns(service.source_notices(None).await));
+    assert!(!warns(service.source_notices(Some(desktop)).await));
+}
+
+#[tokio::test]
+async fn phone_watch_keeps_catalog_order_when_a_legacy_row_becomes_visible() {
+    use gitterm_core::remote::catalog::{ChangedRow, OwnerWorkspaceEdit};
+
+    let mut fixture = Fixture::start().await;
+    let mut watch = fixture
+        .client
+        .watch(authenticated(&fixture.phone, CatalogSnapshotRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    async fn next_event(watch: &mut tonic::Streaming<CatalogWatchEvent>) -> Event {
+        tokio::time::timeout(std::time::Duration::from_secs(2), watch.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .event
+            .unwrap()
+    }
+    next_event(&mut watch).await;
+
+    let mut row = fixture.catalog.document["workspaces"][1].clone();
+    row["color"] = serde_json::to_value(gitterm_core::settings::WorkspaceColor::Blue).unwrap();
+    row["remote_session"] = serde_json::json!({
+        "label": "Legacy SSH",
+        "host_name": "Fixture",
+        "ssh_target": "fixture",
+        "identity_file": "/fixture/key",
+        "session_name": "fixture",
+        "remote_dir": "/fixture"
+    });
+    let edit = |row| {
+        Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+            workspaces: vec![ChangedRow {
+                workspace_uid: "row-1".into(),
+                row,
+            }],
+            closed: vec![],
+            order: None,
+            active_workspace: None,
+            repos: None,
+            collapsed_repo_groups: None,
+        })
+    };
+    let hide = fixture.mutation(edit(row.clone()));
+    let hidden = fixture
+        .client
+        .mutate(authenticated("fixture-owner", hide))
+        .await
+        .unwrap()
+        .into_inner();
+    let Event::DeltaJson(bytes) = next_event(&mut watch).await else {
+        panic!("expected removal");
+    };
+    let removed: Delta = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(removed.removed, ["row-1"]);
+
+    row.as_object_mut().unwrap().remove("remote_session");
+    let mut show = fixture.mutation(edit(row));
+    show.revision = hidden.revision;
+    fixture
+        .client
+        .mutate(authenticated("fixture-owner", show))
+        .await
+        .unwrap();
+    let Event::DeltaJson(bytes) = next_event(&mut watch).await else {
+        panic!("expected addition");
+    };
+    let shown: Delta = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(&shown.order.unwrap()[..3], ["row-0", "row-1", "row-2"]);
 }

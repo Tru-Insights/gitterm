@@ -20,6 +20,7 @@ use crate::workspace_config::{RepoConfig, WorkspaceConfig, WorkspacesFile};
 pub const CAPABILITY: &str = "workspace_catalog_v1";
 pub const INACTIVE_STATUS: &str = "workspace_catalog_not_activated";
 pub const SOURCE_CHANGED: &str = "workspace_catalog_source_changed";
+pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
 pub const LEGACY_WRITER_PRESENT: &str = "workspace_catalog_legacy_writer_present";
 pub const REQUEST_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const OWNER_TOKEN_FILE: &str = "catalog-owner-token";

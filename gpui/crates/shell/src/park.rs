@@ -496,13 +496,27 @@ impl Shell {
                 }
                 crate::save_layout(state, cx);
                 if mode == Mode::Stop {
+                    let detach_remote_view = closing
+                        && cx
+                            .try_global::<crate::workspace_config::LiveWorkspaces>()
+                            .is_some_and(|live| live.0.uses_agent_catalog())
+                        && self
+                            .owner
+                            .read(cx)
+                            .iced_workspace(state.workspace.id)
+                            .is_some_and(|saved| {
+                                crate::workspace_config::workspace_remote_id(saved).is_some()
+                            });
                     for pane in state.panes.values() {
                         if let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content
                         {
                             let view = view.clone();
                             let target = view.read(cx).target();
                             let stopped = view.update(cx, |view, cx| {
-                                if closing && view.is_agent_local() {
+                                if detach_remote_view {
+                                    view.detach_for_move(cx);
+                                    true
+                                } else if closing && view.is_agent_local() {
                                     view.close(cx)
                                 } else {
                                     view.stop_runtime(cx)
@@ -520,7 +534,13 @@ impl Shell {
                             });
                         }
                         if let Some(target) = pane.read(cx).session.clone() {
-                            pane.update(cx, |pane, cx| pane.stop_target(&target, cx));
+                            pane.update(cx, |pane, cx| {
+                                if detach_remote_view {
+                                    pane.detach_target(&target, cx);
+                                } else {
+                                    pane.stop_target(&target, cx);
+                                }
+                            });
                         }
                     }
                     self.owner.update(cx, |owner, _| {

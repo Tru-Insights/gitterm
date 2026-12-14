@@ -155,8 +155,37 @@ pub struct TabMetadata {
 struct CommittedIntent {
     #[serde(default)]
     committed_at: u64,
-    operation: Mutation,
+    #[serde(alias = "operation", deserialize_with = "read_operation_digest")]
+    operation_digest: String,
     receipt: Receipt,
+}
+
+fn operation_digest(operation: &Mutation) -> std::result::Result<String, serde_json::Error> {
+    let mut operation = serde_json::to_value(operation)?;
+    operation.sort_all_objects();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&operation)?);
+    Ok(digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn read_operation_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredOperation {
+        Digest(String),
+        Legacy(Box<Mutation>),
+    }
+    match StoredOperation::deserialize(deserializer)? {
+        StoredOperation::Digest(digest) => Ok(digest),
+        StoredOperation::Legacy(operation) => {
+            operation_digest(&operation).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -382,6 +411,8 @@ impl Catalog {
         if catalog_id.is_some_and(|id| id != self.snapshot.catalog_id) {
             return Err(CatalogError::Target);
         }
+        let digest = operation_digest(&operation)
+            .map_err(|error| CatalogError::Invalid(format!("encode catalog operation: {error}")))?;
         if let Some(previous) = self
             .intents
             .get(&principal)
@@ -390,7 +421,7 @@ impl Catalog {
                 unix_seconds().saturating_sub(previous.committed_at) <= INTENT_LIFETIME
             })
         {
-            return if previous.operation == operation {
+            return if previous.operation_digest == digest {
                 Ok((previous.receipt.clone(), None, false))
             } else {
                 Err(CatalogError::Invalid(
@@ -405,6 +436,7 @@ impl Catalog {
         let mut repo = None;
         let mut additional_rows = BTreeSet::new();
         let mut owner_delta = None;
+        let mut visibility_changed = false;
         let (changed, workspace_uid, initial_session_uid) = match &operation {
             Mutation::SetPhoneAutoMode { enabled } => {
                 self.check_revision(expected)?;
@@ -442,8 +474,13 @@ impl Catalog {
                         self.check_row_revision(uid, expected)?;
                     }
                 }
-                (additional_rows, order, active_workspace, owner_delta) =
-                    desktop_edits::apply(self, edit)?;
+                (
+                    additional_rows,
+                    order,
+                    active_workspace,
+                    owner_delta,
+                    visibility_changed,
+                ) = desktop_edits::apply(self, edit)?;
                 (None, None, None)
             }
             Mutation::MoveTab {
@@ -528,6 +565,9 @@ impl Catalog {
             });
             active_workspace = self.select(ordinal);
         }
+        if visibility_changed && order.is_none() {
+            order = Some(workspace_order(self.rows()?)?);
+        }
         let delta = self.delta(
             changed,
             order,
@@ -559,7 +599,7 @@ impl Catalog {
             intent,
             CommittedIntent {
                 committed_at: now,
-                operation,
+                operation_digest: digest,
                 receipt: receipt.clone(),
             },
         );
@@ -680,10 +720,12 @@ struct MutationRequest {
     operation: Mutation,
 }
 
+type MutationOutcome = (Receipt, Option<Arc<Delta>>);
+
 enum Command {
     Mutate {
         request: MutationRequest,
-        reply: oneshot::Sender<Result<Receipt>>,
+        reply: oneshot::Sender<Result<MutationOutcome>>,
     },
     #[cfg(target_os = "macos")]
     Activate {
@@ -699,7 +741,7 @@ enum Command {
 #[derive(Clone)]
 pub struct CatalogWriter {
     queue: mpsc::Sender<Command>,
-    deltas: broadcast::Sender<Delta>,
+    deltas: broadcast::Sender<Arc<Delta>>,
     published: watch::Receiver<Result<Arc<Snapshot>>>,
 }
 
@@ -738,7 +780,7 @@ impl CatalogWriter {
 
     /// Subscribe before fetching the snapshot, ignore already observed
     /// revisions, and fetch a fresh snapshot after a reported gap.
-    pub fn subscribe(&self) -> broadcast::Receiver<Delta> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Delta>> {
         self.deltas.subscribe()
     }
 
@@ -772,6 +814,19 @@ impl CatalogWriter {
         expected: u64,
         operation: Mutation,
     ) -> Result<Receipt> {
+        self.mutate_with_delta(catalog_id, principal, intent, expected, operation)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub(super) async fn mutate_with_delta(
+        &self,
+        catalog_id: Option<String>,
+        principal: String,
+        intent: String,
+        expected: u64,
+        operation: Mutation,
+    ) -> Result<MutationOutcome> {
         if let Mutation::SelectWorkspace {
             workspace_uid,
             active_tab,
@@ -901,7 +956,7 @@ impl CatalogWriter {
 struct WriterState {
     catalog: Result<Catalog>,
     published: watch::Sender<Result<Arc<Snapshot>>>,
-    pending_publication: Option<Option<Delta>>,
+    pending_publication: Option<Option<Arc<Delta>>>,
     #[cfg(target_os = "macos")]
     recover_activation: bool,
 }
@@ -959,7 +1014,7 @@ impl WriterState {
     fn finish_pending(
         &mut self,
         lock: &StateLock,
-        deltas: &broadcast::Sender<Delta>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
     ) -> Result<()> {
         if self.pending_publication.is_some() {
             disk::sync_root(lock)?;
@@ -967,7 +1022,7 @@ impl WriterState {
                 .pending_publication
                 .take()
                 .expect("pending publication");
-            self.publish_snapshot(delta.as_ref());
+            self.publish_snapshot(delta.as_deref());
             publish(deltas, delta);
         }
         #[cfg(target_os = "macos")]
@@ -983,7 +1038,7 @@ impl WriterState {
     fn activate(
         &mut self,
         lock: &StateLock,
-        deltas: &broadcast::Sender<Delta>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
         paths: &import::ImportPaths,
         options: &crate::iced_retirement::CatalogDrain,
         replace_catalog_id: Option<&str>,
@@ -1016,7 +1071,11 @@ impl WriterState {
     }
 
     #[cfg(target_os = "macos")]
-    fn install_activation(&mut self, catalog: Result<Catalog>, deltas: &broadcast::Sender<Delta>) {
+    fn install_activation(
+        &mut self,
+        catalog: Result<Catalog>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
+    ) {
         let reset = catalog.as_ref().ok().and_then(|next| {
             let prior = self.catalog.as_ref().ok();
             prior
@@ -1036,15 +1095,15 @@ impl WriterState {
         });
         self.catalog = catalog;
         self.publish_snapshot(None);
-        publish(deltas, reset);
+        publish(deltas, reset.map(Arc::new));
     }
 
     fn mutate(
         &mut self,
         lock: &StateLock,
-        deltas: &broadcast::Sender<Delta>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
         request: MutationRequest,
-    ) -> Result<Receipt> {
+    ) -> Result<MutationOutcome> {
         let MutationRequest {
             catalog_id,
             principal,
@@ -1056,25 +1115,26 @@ impl WriterState {
         let mut catalog = self.catalog.as_ref().map_err(Clone::clone)?.clone();
         let (receipt, delta, write) =
             catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
+        let delta = delta.map(Arc::new);
         if write {
-            self.commit(lock, deltas, catalog, delta)?;
+            self.commit(lock, deltas, catalog, delta.clone())?;
         }
-        Ok(receipt)
+        Ok((receipt, delta))
     }
 
     fn commit(
         &mut self,
         lock: &StateLock,
-        deltas: &broadcast::Sender<Delta>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
         catalog: Catalog,
-        delta: Option<Delta>,
+        delta: Option<Arc<Delta>>,
     ) -> Result<()> {
         let saved = disk::save(lock, &catalog);
         match &saved {
             Ok(()) => {
                 self.catalog = Ok(catalog);
                 if delta.is_some() {
-                    self.publish_snapshot(delta.as_ref());
+                    self.publish_snapshot(delta.as_deref());
                     publish(deltas, delta);
                 }
             }
@@ -1091,7 +1151,7 @@ impl WriterState {
 fn run(
     lock: &StateLock,
     mut receiver: mpsc::Receiver<Command>,
-    deltas: broadcast::Sender<Delta>,
+    deltas: broadcast::Sender<Arc<Delta>>,
     mut state: WriterState,
 ) {
     let mut next = None;
@@ -1153,7 +1213,7 @@ fn run(
     }
 }
 
-fn publish(deltas: &broadcast::Sender<Delta>, delta: Option<Delta>) {
+fn publish(deltas: &broadcast::Sender<Arc<Delta>>, delta: Option<Arc<Delta>>) {
     if let Some(delta) = delta {
         let _ = deltas.send(delta);
     }
@@ -1166,7 +1226,7 @@ type Field = (usize, usize, &'static str);
 
 fn write_metadata(
     lock: &StateLock,
-    deltas: &broadcast::Sender<Delta>,
+    deltas: &broadcast::Sender<Arc<Delta>>,
     state: &mut WriterState,
     batch: Vec<MetadataRequest>,
 ) {
@@ -1190,7 +1250,9 @@ fn write_metadata(
                 })
                 .collect()
         };
-        let delta = catalog.delta(changed, None, None, None, None, None);
+        let delta = catalog
+            .delta(changed, None, None, None, None, None)
+            .map(|delta| delta.map(Arc::new));
         let mut previous_row_revisions = Vec::new();
         let saved = delta.and_then(|delta| {
             if let Some(delta) = &delta {
@@ -1220,7 +1282,7 @@ fn write_metadata(
             Ok(delta) => {
                 let receipt = catalog.receipt();
                 if delta.is_some() {
-                    state.publish_snapshot(delta.as_ref());
+                    state.publish_snapshot(delta.as_deref());
                     publish(deltas, delta);
                 }
                 Ok(receipt)

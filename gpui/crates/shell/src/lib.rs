@@ -6531,87 +6531,173 @@ fn install_app_menus(cx: &mut App) {
     });
 }
 
-pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: bool) -> Result<()> {
-    let started = Instant::now();
-    let prepared = if mode == launch::LaunchMode::Live {
-        ensure!(
-            !sample && folders.is_empty(),
-            "Live uses the V6 workspace catalog; --sample and --workspace are Preview inputs"
-        );
-        let source = live::selected_root()?;
-        match live_catalog_startup::open(&source) {
-            Ok(prepared) => Some((source, prepared)),
-            Err(waiting) => {
-                live_catalog_startup::show(source, waiting);
-                return Ok(());
+struct LiveStartup {
+    settings: workspace_config::IcedSettings,
+    roots: std::sync::Arc<gitterm_core::preview::Preview>,
+    lifetime: lifetime::Lifetime,
+    services: std::sync::Arc<gitterm_core::preview::service::ServiceContext>,
+    desktop: gitterm_core::desktop_store::DesktopStore,
+    workspaces: gitterm_core::workspace_config::WorkspacesFile,
+    notice: Option<String>,
+}
+
+impl LiveStartup {
+    fn prepare(source: &std::path::Path, prepared: live_catalog_startup::Prepared) -> Result<Self> {
+        use gitterm_core::desktop_store::{DesktopStore, LoadState};
+
+        let roots = preview::roots_from_environment(false)?;
+        let mut lifetime = lifetime::Lifetime::acquire(&roots)?;
+        lifetime.hold_source(source)?;
+        let desktop = DesktopStore::with_workspace_catalog(
+            lifetime.lock.clone(),
+            source,
+            prepared.backend,
+            prepared.document,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;
+        let settings = match &snapshot.settings.loaded {
+            LoadState::Valid(settings) => serde_json::from_value(serde_json::to_value(settings)?)?,
+            LoadState::Missing => workspace_config::IcedSettings::default(),
+            LoadState::Refused(error) => {
+                eprintln!("Live settings refused (saves disabled): {error}");
+                workspace_config::IcedSettings::default()
             }
+        };
+        let services = std::sync::Arc::new(
+            gitterm_core::preview::service::ServiceContext::production(
+                source,
+                std::process::id().to_string(),
+            )?
+            .for_gpui_live(),
+        );
+        let workspaces = live::startup_workspaces(&desktop)?;
+        live::remember_live_source(source)?;
+        let settings_refused = matches!(snapshot.settings.loaded, LoadState::Refused(_));
+        let draining = desktop.clone();
+        lifetime.barrier.register("desktop-store", move || {
+            if settings_refused {
+                draining.save_workspaces().wait()
+            } else {
+                draining.drain().wait()
+            }
+            .map_err(anyhow::Error::msg)
+        });
+        Ok(Self {
+            settings,
+            roots,
+            lifetime,
+            services,
+            desktop,
+            workspaces,
+            notice: prepared.notice,
+        })
+    }
+}
+
+pub fn run(
+    mode: launch::LaunchMode,
+    folders: Vec<std::path::PathBuf>,
+    sample: bool,
+    detect_catalog: bool,
+) -> Result<()> {
+    let started = Instant::now();
+    let live_requested = mode == launch::LaunchMode::Live;
+    ensure!(
+        !live_requested || (!sample && folders.is_empty()),
+        "Live uses the V6 workspace catalog; --sample and --workspace are Preview inputs"
+    );
+    let connect = live_requested || (detect_catalog && !sample && folders.is_empty());
+    let source = connect.then(live::selected_root).transpose()?;
+    let platform = gpui_kit::platform::current_platform(false);
+    let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(
+        std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--restart-normally")
+            .chain([std::ffi::OsString::from("--restart-normally")])
+            .collect(),
+    );
+    let lifetime = Rc::new(std::cell::RefCell::<Option<lifetime::Shutdown>>::new(None));
+    let active = lifetime.clone();
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                lifetime::quit(cx);
+            }
+        })
+        .detach();
+        let open = move |live, cx: &mut App| match open_shell(
+            live, folders, sample, started, platform, cx,
+        ) {
+            Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
+            Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+        };
+        let Some(source) = source else {
+            open(None, cx);
+            return;
+        };
+        let result = live_catalog_startup::connect_window(
+            cx,
+            {
+                let source = source.clone();
+                move || match live_catalog_startup::open(&source) {
+                    Ok(prepared) => LiveStartup::prepare(&source, prepared).map(Ok),
+                    Err(waiting) => Ok(Err(waiting)),
+                }
+            },
+            move |prepared, cx| match prepared {
+                Ok(Ok(ready)) => open(Some(ready), cx),
+                Ok(Err(_)) if !live_requested => open(None, cx),
+                Ok(Err(waiting)) => {
+                    if let Err(error) = live_catalog_startup::show_window(source, waiting, cx) {
+                        startup_failure::show(cx, &format!("{error:#}"));
+                    }
+                }
+                Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+            },
+        );
+        if let Err(error) = result {
+            startup_failure::show(cx, &format!("Connect to workspace catalog: {error:#}"));
         }
+    });
+    if let Some(shutdown) = lifetime.take() {
+        shutdown.finish()?;
+    }
+    Ok(())
+}
+
+fn open_shell(
+    live: Option<LiveStartup>,
+    folders: Vec<std::path::PathBuf>,
+    sample: bool,
+    started: Instant,
+    platform: Rc<dyn gpui::Platform>,
+    cx: &mut App,
+) -> Result<lifetime::Shutdown> {
+    let mode = if live.is_some() {
+        launch::LaunchMode::Live
     } else {
-        None
+        launch::LaunchMode::Preview
     };
     let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
-    let (settings, roots, lifetime, live_services, live_desktop, workspace_notice) = match mode {
-        launch::LaunchMode::Preview => {
+    let (settings, roots, lifetime, live_services, live_desktop, live_workspaces, workspace_notice) =
+        if let Some(ready) = live {
+            (
+                ready.settings,
+                ready.roots,
+                ready.lifetime,
+                Some(ready.services),
+                Some(ready.desktop),
+                Some(ready.workspaces),
+                ready.notice,
+            )
+        } else {
             let settings = workspace_config::load_iced_settings();
             let roots = preview::roots_from_environment(sample)?;
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
-            (settings, roots, lifetime, None, None, None)
-        }
-        launch::LaunchMode::Live => {
-            let (source, prepared) = prepared.expect("verified Live catalog");
-            let roots = preview::roots_from_environment(false)?;
-            let lifetime = lifetime::Lifetime::acquire(&roots)?;
-            live::remember_live_source(&source)?;
-            let desktop = gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
-                lifetime.lock.clone(),
-                &source,
-                prepared.backend,
-                prepared.document,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;
-            let services = std::sync::Arc::new(
-                gitterm_core::preview::service::ServiceContext::production(
-                    &source,
-                    std::process::id().to_string(),
-                )?
-                .for_gpui_live(),
-            );
-            let settings = match &snapshot.settings.loaded {
-                gitterm_core::desktop_store::LoadState::Valid(settings) => {
-                    serde_json::from_value(serde_json::to_value(settings)?)?
-                }
-                gitterm_core::desktop_store::LoadState::Missing => {
-                    workspace_config::IcedSettings::default()
-                }
-                gitterm_core::desktop_store::LoadState::Refused(error) => {
-                    eprintln!("Live settings refused (saves disabled): {error}");
-                    workspace_config::IcedSettings::default()
-                }
-            };
-            let live_desktop = desktop.clone();
-            let settings_refused = matches!(
-                snapshot.settings.loaded,
-                gitterm_core::desktop_store::LoadState::Refused(_)
-            );
-            lifetime.barrier.register("desktop-store", move || {
-                if settings_refused {
-                    desktop.save_workspaces().wait()
-                } else {
-                    desktop.drain().wait()
-                }
-                .map_err(anyhow::Error::msg)
-            });
-            (
-                settings,
-                roots,
-                lifetime,
-                Some(services),
-                Some(live_desktop),
-                prepared.notice,
-            )
-        }
-    };
+            (settings, roots, lifetime, None, None, None, None)
+        };
     let preview = preview::PreviewContext::from_roots(roots)?;
     let writer = preview.writer();
     lifetime
@@ -6629,24 +6715,24 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let local_catalog_watch = live_desktop
         .as_ref()
         .and_then(|store| Some((store.root().to_owned(), store.watch_catalog()?)));
-    let (mut model, startup_workspace_warning) = if let Some(desktop) = &live_desktop {
-        let (file, warning) = live::startup_workspaces(desktop)?;
-        store.load()?;
-        store.parked.clear();
-        let catalog = workspace_config::IcedCatalog::from_document(desktop.root(), file);
-        let model = WorkspaceStatus::from_iced(&catalog);
-        store.iced = Some(catalog);
-        (model, warning.or(workspace_notice))
-    } else if sample {
-        (WorkspaceStatus::default(), None)
-    } else {
-        ensure!(
-            folders.is_empty(),
-            "Preview workspaces come from Iced; add work in Iced GitTerm"
-        );
-        let model = workspace_config::load_iced_workspaces(&mut store)?;
-        (model, None)
-    };
+    let (mut model, startup_workspace_warning) =
+        if let (Some(desktop), Some(file)) = (&live_desktop, live_workspaces) {
+            store.load()?;
+            store.parked.clear();
+            let catalog = workspace_config::IcedCatalog::from_document(desktop.root(), file);
+            let model = WorkspaceStatus::from_iced(&catalog);
+            store.iced = Some(catalog);
+            (model, workspace_notice)
+        } else if sample {
+            (WorkspaceStatus::default(), None)
+        } else {
+            ensure!(
+                folders.is_empty(),
+                "Preview workspaces come from Iced; add work in Iced GitTerm"
+            );
+            let model = workspace_config::load_iced_workspaces(&mut store)?;
+            (model, None)
+        };
     let empty_preview_start =
         mode == launch::LaunchMode::Preview && !sample && model.workspaces.is_empty();
     if empty_preview_start {
@@ -6692,174 +6778,149 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let task_host = (!sample)
         .then(|| task_host::HostConfig::production(preview.roots.clone()))
         .transpose()?;
-    let platform = gpui_kit::platform::current_platform(false);
-    let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(
-        std::env::args_os()
-            .skip(1)
-            .filter(|arg| arg != "--restart-normally")
-            .chain([std::ffi::OsString::from("--restart-normally")])
-            .collect(),
-    );
-    app.run(move |cx| {
-        cx.set_global(safe_mode);
-        launch_marker.install(started.elapsed(), cx);
-        // Replace GPUI's native App::shutdown-only callback: AppKit termination
-        // does not return from run(), so cleanup after run() cannot own drains.
-        platform.on_quit(lifetime::native_quit_callback(cx));
-        if let Some(desktop) = live_desktop {
-            cx.set_global(workspace_config::LiveWorkspaces(desktop));
-        }
-        cx.set_global(barrier);
-        cx.set_global(app_shutdown);
-        preview.release_on_quit(cx);
-        if live_services.is_some() {
-            let connect = connect_form::LiveConnectRoot::with_source(
-                host_lock.clone(),
-                live_services
-                    .as_ref()
-                    .expect("Live services")
-                    .state_root()
-                    .to_path_buf(),
-            );
-            let draining = connect.clone();
-            cx.global::<lifetime::Barrier>()
-                .register("remote-connect", move || {
-                    draining.close().map_err(anyhow::Error::msg)
-                });
-            cx.set_global(connect);
-        }
-        // Before the window's workspace owner, so the host's quit callback
-        // runs ahead of its chat drains.
-        if let Some(config) = task_host {
-            // Live chat must use the host's own production context (its MCP
-            // namespace included), so keep a copy of the one the host gets.
-            let chat_services = live_services.as_deref().cloned();
-            let pr_services = live_services.clone();
-            let started = if let Some(services) = live_services {
-                work_background::LiveWork::install(services.state_root(), &settings, cx);
-                task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
-            } else {
-                task_host::TaskHostOwner::start_locked(config, host_lock, cx)
-            };
-            match started {
-                Ok(owner) => {
-                    if let Some(services) = pr_services {
-                        let mirror = owner.read(cx).pr_watch_link();
-                        pr_live::LivePrs::install(
-                            services,
-                            settings.pr_watch.auto_tell,
-                            mirror,
-                            cx,
-                        );
-                    }
-                    cx.set_global(task_host::GpuiTaskHost(owner));
-                }
-                Err(error) => {
-                    lifetime::shutdown(cx);
-                    startup_failure::show(cx, &format!("start GPUI task host: {error:#}"));
-                    return;
-                }
-            }
-            if let Some(services) = chat_services
-                && let Err(error) = chat::policy::install_live(services, cx)
-            {
-                lifetime::shutdown(cx);
-                startup_failure::show(cx, &format!("start Live chat: {error:#}"));
-                return;
-            }
-        }
-        gpui_kit::init(cx);
-        theme::apply_settings(&settings, None, cx);
-        install_app_menus(cx);
-        if mode == launch::LaunchMode::Preview {
-            live::install_activation(cx);
-        }
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(layout::WINDOW_WIDTH), px(layout::WINDOW_HEIGHT)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(window_title.clone().into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let shell = cx.new(|cx| {
-                    if sample {
-                        let data: Rc<dyn ShellData> = Rc::new(data::SampleData);
-                        let model =
-                            WorkspaceStatus::sample(data.workspaces(cx).into_iter().map(|w| w.id));
-                        let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-                        Shell::with_owner_settings(
-                            data, owner, &config, false, &settings, window, cx,
-                        )
-                        .expect("create sample shell")
-                    } else {
-                        content::visual::install(cx);
-                        // Read-only: the Agent pane lists the agent's config.
-                        if let Some(home) = dirs::home_dir() {
-                            cx.set_global(agent_sidebar::AgentHome(home.join(".claude")));
-                        }
-                        let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-                        let data = Rc::new(data::LocalData(owner.clone()));
-                        let mut shell = Shell::with_owner_settings(
-                            data, owner, &config, true, &settings, window, cx,
-                        )
-                        .expect("create local shell");
-                        if let Some(warning) = startup_workspace_warning {
-                            eprintln!("[live-startup] {warning}");
-                            shell
-                                .owner
-                                .update(cx, |owner, _| owner.error = Some(warning));
-                        }
-                        if let Some(notices) = workspace_recovery {
-                            shell._subscriptions.push(cx.subscribe(
-                                &shell.owner,
-                                |_, _, _: &owner::WorkspaceRecoveryNotice, cx| cx.notify(),
-                            ));
-                            shell.owner.update(cx, |owner, cx| {
-                                owner.watch_workspace_recovery(notices, cx)
-                            });
-                        }
-                        if let Some((root, updates)) = local_catalog_watch {
-                            shell.owner.update(cx, |owner, cx| {
-                                owner.watch_local_catalog(root, updates, cx)
-                            });
-                        }
-                        if empty_preview_start && !safe_mode::active(cx) {
-                            terminal_setup::start_initial_terminal(&mut shell, window, cx);
-                        }
-                        shell.sync_git_visibility(false, cx);
-                        shell
-                    }
-                });
-                shell.update(cx, |shell, cx| {
-                    if !shell.focus_active_chat_composer(window, cx) {
-                        shell.focus_handle(cx).focus(window, cx);
-                    }
-                });
-                cx.new(|cx| Root::new(shell, window, cx))
-            },
+    cx.set_global(safe_mode);
+    launch_marker.install(started.elapsed(), cx);
+    // Replace GPUI's native App::shutdown-only callback: AppKit termination
+    // does not return from run(), so cleanup after run() cannot own drains.
+    platform.on_quit(lifetime::native_quit_callback(cx));
+    if let Some(desktop) = live_desktop {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop));
+    }
+    cx.set_global(barrier);
+    cx.set_global(app_shutdown);
+    preview.release_on_quit(cx);
+    if live_services.is_some() {
+        let connect = connect_form::LiveConnectRoot::with_source(
+            host_lock.clone(),
+            live_services
+                .as_ref()
+                .expect("Live services")
+                .state_root()
+                .to_path_buf(),
         );
-        if let Err(error) = opened {
-            lifetime::shutdown(cx);
-            startup_failure::show(cx, &format!("open GitTerm GPUI shell window: {error:#}"));
-            return;
-        }
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                lifetime::quit(cx);
+        let draining = connect.clone();
+        cx.global::<lifetime::Barrier>()
+            .register("remote-connect", move || {
+                draining.close().map_err(anyhow::Error::msg)
+            });
+        cx.set_global(connect);
+    }
+    // Before the window's workspace owner, so the host's quit callback
+    // runs ahead of its chat drains.
+    if let Some(config) = task_host {
+        // Live chat must use the host's own production context (its MCP
+        // namespace included), so keep a copy of the one the host gets.
+        let chat_services = live_services.as_deref().cloned();
+        let pr_services = live_services.clone();
+        let started = if let Some(services) = live_services {
+            work_background::LiveWork::install(services.state_root(), &settings, cx);
+            task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
+        } else {
+            task_host::TaskHostOwner::start_locked(config, host_lock, cx)
+        };
+        match started {
+            Ok(owner) => {
+                if let Some(services) = pr_services {
+                    let mirror = owner.read(cx).pr_watch_link();
+                    pr_live::LivePrs::install(services, settings.pr_watch.auto_tell, mirror, cx);
+                }
+                cx.set_global(task_host::GpuiTaskHost(owner));
             }
-        })
-        .detach();
-        cx.activate(true);
-    });
-    shutdown.finish()?;
-    Ok(())
+            Err(error) => {
+                lifetime::shutdown(cx);
+                startup_failure::show(cx, &format!("start GPUI task host: {error:#}"));
+                return Ok(shutdown);
+            }
+        }
+        if let Some(services) = chat_services
+            && let Err(error) = chat::policy::install_live(services, cx)
+        {
+            lifetime::shutdown(cx);
+            startup_failure::show(cx, &format!("start Live chat: {error:#}"));
+            return Ok(shutdown);
+        }
+    }
+    theme::apply_settings(&settings, None, cx);
+    install_app_menus(cx);
+    if mode == launch::LaunchMode::Preview {
+        live::install_activation(cx);
+    }
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(layout::WINDOW_WIDTH), px(layout::WINDOW_HEIGHT)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(window_title.clone().into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let shell = cx.new(|cx| {
+                if sample {
+                    let data: Rc<dyn ShellData> = Rc::new(data::SampleData);
+                    let model =
+                        WorkspaceStatus::sample(data.workspaces(cx).into_iter().map(|w| w.id));
+                    let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
+                    Shell::with_owner_settings(data, owner, &config, false, &settings, window, cx)
+                        .expect("create sample shell")
+                } else {
+                    content::visual::install(cx);
+                    // Read-only: the Agent pane lists the agent's config.
+                    if let Some(home) = dirs::home_dir() {
+                        cx.set_global(agent_sidebar::AgentHome(home.join(".claude")));
+                    }
+                    let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
+                    let data = Rc::new(data::LocalData(owner.clone()));
+                    let mut shell = Shell::with_owner_settings(
+                        data, owner, &config, true, &settings, window, cx,
+                    )
+                    .expect("create local shell");
+                    if let Some(warning) = startup_workspace_warning {
+                        eprintln!("[live-startup] {warning}");
+                        shell
+                            .owner
+                            .update(cx, |owner, _| owner.error = Some(warning));
+                    }
+                    if let Some(notices) = workspace_recovery {
+                        shell._subscriptions.push(cx.subscribe(
+                            &shell.owner,
+                            |_, _, _: &owner::WorkspaceRecoveryNotice, cx| cx.notify(),
+                        ));
+                        shell
+                            .owner
+                            .update(cx, |owner, cx| owner.watch_workspace_recovery(notices, cx));
+                    }
+                    if let Some((root, updates)) = local_catalog_watch {
+                        shell
+                            .owner
+                            .update(cx, |owner, cx| owner.watch_local_catalog(root, updates, cx));
+                    }
+                    if empty_preview_start && !safe_mode::active(cx) {
+                        terminal_setup::start_initial_terminal(&mut shell, window, cx);
+                    }
+                    shell.sync_git_visibility(false, cx);
+                    shell
+                }
+            });
+            shell.update(cx, |shell, cx| {
+                if !shell.focus_active_chat_composer(window, cx) {
+                    shell.focus_handle(cx).focus(window, cx);
+                }
+            });
+            cx.new(|cx| Root::new(shell, window, cx))
+        },
+    );
+    if let Err(error) = opened {
+        lifetime::shutdown(cx);
+        startup_failure::show(cx, &format!("open GitTerm GPUI shell window: {error:#}"));
+        return Ok(shutdown);
+    }
+    cx.activate(true);
+    Ok(shutdown)
 }
 
 fn window_title(app_name: &str, workspace: &str, active_tab: Option<&str>) -> String {

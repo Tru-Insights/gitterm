@@ -127,7 +127,7 @@ impl StoreState {
         if let Some(catalog) = &mut self.catalog {
             catalog.settle()?;
             if catalog.revision != self.catalog_revision {
-                let file = catalog.snapshot()?;
+                let file = catalog.projection.document.clone();
                 self.catalog_revision = catalog.revision;
                 self.project_catalog(file, None);
             }

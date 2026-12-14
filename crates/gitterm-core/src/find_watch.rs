@@ -148,7 +148,8 @@ fn source_slots(home: &Path) -> Vec<Slot> {
     })
     .collect()
 }
-fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
+fn config_slots(root: &Path, _legacy_workspaces: bool) -> Vec<Slot> {
+    #[allow(unused_mut)]
     let mut slots: Vec<_> = [
         ("chat-meta", true, bit(Domain::Discovery)),
         ("merge-plans", true, bit(Domain::Discovery)),
@@ -162,7 +163,8 @@ fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
         domains,
     })
     .collect();
-    if legacy_workspaces {
+    #[cfg(test)]
+    if _legacy_workspaces {
         slots.push(Slot {
             logical: root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
             recursive: false,

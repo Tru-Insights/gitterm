@@ -65,6 +65,7 @@ impl Barrier {
 pub(crate) struct Lifetime {
     pub(crate) lock: Arc<StateLock>,
     pub(crate) barrier: Barrier,
+    source_lock: Option<StateLock>,
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     active: bool,
@@ -77,6 +78,11 @@ impl Lifetime {
         let marker = roots.scoped(&roots.root().join(RECOVERY))?;
         Self::check(lock, marker, Some(roots.clone()))?.publish()
     }
+    pub(crate) fn hold_source(&mut self, source: &std::path::Path) -> Result<()> {
+        self.source_lock = Some(StateLock::acquire(source)?);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn check_live(root: &std::path::Path) -> Result<CheckedLifetime> {
         let lock = Arc::new(StateLock::acquire(root)?);
@@ -201,6 +207,7 @@ impl CheckedLifetime {
         Ok(Lifetime {
             lock,
             barrier: Barrier::default(),
+            source_lock: None,
             marker,
             roots,
             active: true,
@@ -295,10 +302,6 @@ pub(crate) fn quit(cx: &mut gpui::App) {
     // Action dispatch may be borrowing a window or entity. Defer until that
     // borrow ends so shutdown callbacks can update every owner and PTY.
     cx.defer(|cx| {
-        #[cfg(test)]
-        if crate::live::defer_quit_for_backup(cx) {
-            return;
-        }
         if shutdown(cx) {
             cx.quit();
         }
@@ -767,4 +770,27 @@ mod tests {
         assert!(!roots.root().join(RECOVERY).exists());
         StateLock::acquire(roots.root()).unwrap();
     }
+}
+
+#[test]
+fn live_lifetime_fences_the_source_from_a_different_presentation_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("desktop");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let preview = Arc::new(
+        Preview::validate(
+            &temp.path().join("presentation"),
+            gitterm_core::preview::ProtectedRoots::new(&home, [source.clone()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut lifetime = Lifetime::acquire(&preview).unwrap();
+    lifetime.hold_source(&source).unwrap();
+    assert!(matches!(
+        StateLock::acquire(&source),
+        Err(gitterm_core::state_lock::LockError::Busy { .. })
+    ));
+    lifetime.finish().unwrap();
+    StateLock::acquire(&source).unwrap();
 }

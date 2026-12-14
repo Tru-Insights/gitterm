@@ -27,6 +27,38 @@ impl AgentFixture {
         .unwrap()
     }
 
+    pub(crate) fn desktop(
+        temporary: &Path,
+        source: &Path,
+    ) -> (Self, gitterm_core::desktop_store::DesktopStore) {
+        let home = temporary.join("catalog-home");
+        fs::create_dir(&home).unwrap();
+        let fixture = Self::start(&home, source, temporary);
+        let desktop = fixture.connect_desktop(source, &temporary.join("catalog-presentation"));
+        (fixture, desktop)
+    }
+
+    pub(crate) fn connect_desktop(
+        &self,
+        source: &Path,
+        presentation: &Path,
+    ) -> gitterm_core::desktop_store::DesktopStore {
+        let backend = self.catalog_owner();
+        let snapshot = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(backend.catalog_snapshot())
+            .unwrap();
+        let lock = std::sync::Arc::new(
+            gitterm_core::state_lock::StateLock::acquire(presentation).unwrap(),
+        );
+        gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
+            lock, source, backend, snapshot,
+        )
+        .unwrap()
+    }
+
     pub(crate) fn start(home: &Path, desktop: &Path, temporary: &Path) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));

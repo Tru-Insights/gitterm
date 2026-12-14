@@ -1,22 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use gitterm_core::{issues::IssueGroup, state_lock::StateLock};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 
-use super::{disk, open_ordinal, unique_index, CatalogError, Delta, Receipt, Result, WriterState};
+use super::{
+    disk, open_ordinal, unique_index, CatalogError, Delta, MutationOutcome, Receipt, Result,
+    WriterState,
+};
 
 pub(super) struct Request {
     pub catalog_id: Option<String>,
     pub workspace_uid: String,
     pub active_tab: Option<usize>,
     pub collapsed_issue_groups: Option<Vec<IssueGroup>>,
-    pub reply: oneshot::Sender<Result<Receipt>>,
+    pub reply: oneshot::Sender<Result<MutationOutcome>>,
 }
 
 pub(super) fn commit(
     lock: &StateLock,
-    deltas: &broadcast::Sender<Delta>,
+    deltas: &broadcast::Sender<Arc<Delta>>,
     state: &mut WriterState,
     batch: Vec<Request>,
 ) {
@@ -69,7 +73,7 @@ pub(super) fn commit(
                 snapshot.document.get("active_workspace") != Some(&serde_json::json!(index))
             });
         if updates.is_empty() && active.is_none() {
-            return Ok(catalog.receipt());
+            return Ok((catalog.receipt(), None));
         }
         let mut next = catalog.clone();
         let rows = next.rows()?;
@@ -89,14 +93,20 @@ pub(super) fn commit(
             next.mark_row_revisions(delta);
         }
         let receipt = next.receipt();
-        state.commit(lock, deltas, next, delta)?;
-        Ok(receipt)
+        let delta = delta.map(Arc::new);
+        state.commit(lock, deltas, next, delta.clone())?;
+        Ok((receipt, delta))
     });
     for (reply, target) in processed {
         let _ = reply.send(target.and_then(|workspace_uid| {
-            result.clone().map(|receipt| Receipt {
-                workspace_uid: Some(workspace_uid),
-                ..receipt
+            result.clone().map(|(receipt, delta)| {
+                (
+                    Receipt {
+                        workspace_uid: Some(workspace_uid),
+                        ..receipt
+                    },
+                    delta,
+                )
             })
         }));
     }

@@ -184,9 +184,12 @@ impl GitTermAgentService {
                 })
                 .collect());
         }
-        use gitterm_core::remote::phone::agent_host::{local_workspaces, workspace_exposure};
-        let workspaces =
-            local_workspaces(self.workspace_config_root()?).map_err(Status::internal)?;
+        use gitterm_core::{
+            remote::phone::agent_host::workspace_exposure,
+            workspace_document::read_legacy_local_workspaces,
+        };
+        let workspaces = read_legacy_local_workspaces(self.workspace_config_root()?)
+            .map_err(Status::internal)?;
         let exposure = workspace_exposure(&workspaces);
         Ok(workspaces
             .iter()
@@ -262,7 +265,9 @@ impl GitTermAgentService {
             let rows = catalog.phone_rows()?;
             return agent_host::saved_catalog_claude_start(root, resume, &rows);
         }
-        agent_host::saved_claude_start(root, resume)
+        let rows = gitterm_core::workspace_document::read_legacy_local_workspaces(root)
+            .map_err(Status::internal)?;
+        agent_host::saved_legacy_claude_start(root, resume, &rows)
     }
 
     #[allow(clippy::result_large_err)]
@@ -307,9 +312,11 @@ impl GitTermAgentService {
         if let Some(catalog) = &self.catalog {
             return catalog.phone_rows();
         }
-        gitterm_core::remote::phone::agent_host::local_workspaces(self.workspace_config_root()?)
-            .map(Arc::from)
-            .map_err(Status::internal)
+        gitterm_core::workspace_document::read_legacy_local_workspaces(
+            self.workspace_config_root()?,
+        )
+        .map(Arc::from)
+        .map_err(Status::internal)
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -988,6 +995,17 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<HandshakeRequest>,
     ) -> Result<Response<HandshakeResponse>, Status> {
+        #[cfg(target_os = "macos")]
+        let desktop_pid = request
+            .remote_addr()
+            .filter(|address| address.ip().is_loopback())
+            .and_then(|_| {
+                request
+                    .metadata()
+                    .get(gitterm_core::remote::catalog::LOCAL_DESKTOP_PID)
+            })
+            .and_then(|pid| pid.to_str().ok())
+            .and_then(|pid| pid.parse().ok());
         let request = request.into_inner();
         if request.protocol_version > PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -1026,7 +1044,7 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
-            capabilities.extend(catalog.source_notices().await);
+            capabilities.extend(catalog.source_notices(desktop_pid).await);
         }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
@@ -3087,7 +3105,7 @@ pub async fn serve_at(
     }
     #[cfg(target_os = "macos")]
     if let Some(catalog) = &service.catalog {
-        for notice in catalog.source_notices().await {
+        for notice in catalog.source_notices(None).await {
             eprintln!("[workspace catalog] {notice}");
         }
     }
@@ -5713,6 +5731,7 @@ mod tests {
         request
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn agent_phone_listener_requires_local_grant_and_starts_from_host_defaults() {
         use gitterm_core::remote::phone::{
@@ -5740,9 +5759,42 @@ mod tests {
         };
         std::fs::create_dir(&config.store_dir).unwrap();
         let (service, spawned) = fake_chat_service();
-        let service = service
+        let mut service = service
             .with_local_host(&config.store_dir, "own-token".into())
-            .unwrap()
+            .unwrap();
+        let local = &service.local.as_ref().unwrap().0;
+        let paths = super::super::workspace_catalog::import::ImportPaths {
+            source: desktop.canonicalize().unwrap(),
+            agent: config.store_dir.canonicalize().unwrap(),
+            legacy_live_record: dir.path().join("unused-activation"),
+            backups: dir.path().join("unused-backups"),
+        };
+        let document =
+            serde_json::from_slice(&std::fs::read(desktop.join("workspaces.json")).unwrap())
+                .unwrap();
+        super::super::workspace_catalog::initialize(
+            &paths.agent,
+            super::super::workspace_catalog::Activation {
+                source: paths.source.clone(),
+                source_identity: None,
+                backup: None,
+                source_file: None,
+                replaces: None,
+            },
+            document,
+        )
+        .unwrap();
+        let catalog = CatalogService::start(
+            paths,
+            Arc::new("catalog-owner".into()),
+            Arc::new("remote-token".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        local.install_workspace_catalog(catalog.writer());
+        service.catalog = Some(catalog);
+        let service = service
             .with_phone_listener(&config, desktop, dir.path().join("home"))
             .unwrap();
 
@@ -5808,10 +5860,11 @@ mod tests {
                 .contains(&json!(capability)));
         }
 
+        let workspace_uid = listing["workspaces"][0]["id"].as_str().unwrap();
         let session_uid = uuid::Uuid::new_v4().to_string();
         let body = json!({"session_uid": session_uid, "launch_overrides": {}});
         let post = || {
-            hyper::Request::post(format!("{base}/api/workspaces/fixture/chats"))
+            hyper::Request::post(format!("{base}/api/workspaces/{workspace_uid}/chats"))
                 .header("authorization", &authorization)
                 .header(CAPABILITIES_HEADER, START_CAPABILITY)
                 .body(Body::from(body.to_string()))

@@ -1,7 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use gitterm_core::remote::{
-    catalog::Mutation,
+    catalog::{HostWorkspace, Mutation},
     protocol::v6::{
         catalog_watch_event::Event, workspace_catalog_server::WorkspaceCatalog,
         CatalogActivateRequest, CatalogAdmission, CatalogAdmissionRequest, CatalogDesktopTabs,
@@ -41,7 +41,6 @@ impl DesktopPrincipal {
     fn can_mutate(self, operation: &Mutation) -> bool {
         self == Self::LocalOwner
             || match operation {
-                Mutation::SetOpen(open) => !open.active,
                 Mutation::CreateWorkspace { initial_tab, .. } => initial_tab.is_none(),
                 Mutation::OpenFolder {
                     name, initial_tab, ..
@@ -74,6 +73,7 @@ pub struct CatalogService {
     remote_token: Arc<String>,
     task_host: Option<Arc<TaskHost>>,
     phones: Option<Arc<PhoneRegistry>>,
+    startup_legacy_writers: Arc<[u32]>,
 }
 
 impl CatalogService {
@@ -92,6 +92,21 @@ impl CatalogService {
             ));
         }
         let writer = CatalogWriter::start(paths.agent.clone()).await?;
+        let startup_legacy_writers = if let Ok(snapshot) = writer.snapshot() {
+            tokio::task::spawn_blocking(move || {
+                crate::iced_retirement::legacy_writer_pids(&snapshot.activation.source)
+                    .unwrap_or_else(|error| {
+                        eprintln!("[workspace catalog] {error}");
+                        Vec::new()
+                    })
+            })
+            .await
+            .map_err(|error| {
+                CatalogError::Io(format!("inspect legacy workspace writer: {error}"))
+            })?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             writer,
             paths: Arc::new(paths),
@@ -99,6 +114,7 @@ impl CatalogService {
             remote_token,
             task_host: task_host.map(|host| Arc::new(move || Some(host.clone())) as _),
             phones: None,
+            startup_legacy_writers: startup_legacy_writers.into(),
         })
     }
 
@@ -190,20 +206,22 @@ impl CatalogService {
         Ok(())
     }
 
-    pub async fn source_notices(&self) -> Vec<String> {
+    pub async fn source_notices(&self, desktop_pid: Option<u32>) -> Vec<String> {
         use gitterm_core::remote::catalog::{LEGACY_WRITER_PRESENT, SOURCE_CHANGED};
         let Ok(snapshot) = self.writer.snapshot() else {
             return vec![];
         };
+        let legacy = self
+            .startup_legacy_writers
+            .iter()
+            .any(|pid| Some(*pid) != desktop_pid);
         tokio::task::spawn_blocking(move || {
             let mut notices = Vec::new();
             if super::import::source_changed(&snapshot.activation) {
                 notices.push(SOURCE_CHANGED.into());
             }
-            match crate::iced_retirement::legacy_writer_present(&snapshot.activation.source) {
-                Ok(true) => notices.push(LEGACY_WRITER_PRESENT.into()),
-                Ok(false) => {}
-                Err(error) => eprintln!("[workspace catalog] {error}"),
+            if legacy {
+                notices.push(LEGACY_WRITER_PRESENT.into());
             }
             notices
         })
@@ -333,24 +351,14 @@ impl WorkspaceCatalog for CatalogService {
         let initial = encode_snapshot(self.writer.snapshot().map_err(status)?, access.full)
             .await
             .map_err(status)?;
-        let mut visible = HashSet::new();
-        if !access.full {
-            #[derive(serde::Deserialize)]
-            struct Projection {
-                workspaces: Vec<gitterm_core::remote::catalog::HostWorkspace>,
-            }
-            let projection = serde_json::from_slice::<Projection>(&initial.document_json)
-                .map_err(|error| status(encoding_error(error)))?;
-            visible.extend(
-                projection
-                    .workspaces
-                    .into_iter()
-                    .map(|row| row.workspace_uid),
-            );
-        }
+        let mut projection = (!access.full)
+            .then(|| WatchProjection::new(&initial.document_json))
+            .transpose()
+            .map_err(status)?;
         let (send, stream) = mpsc::channel(4);
         tokio::spawn(async move {
             let mut revision = initial.revision;
+            let mut sent_revision = revision;
             let catalog_id = initial.catalog_id.clone();
             if send
                 .send(Ok(CatalogWatchEvent {
@@ -371,27 +379,24 @@ impl WorkspaceCatalog for CatalogService {
                     Ok(delta) if delta.catalog_id == catalog_id && delta.revision <= revision => {
                         continue
                     }
-                    Ok(mut delta)
+                    Ok(delta)
                         if delta.catalog_id == catalog_id && delta.from_revision == revision =>
                     {
                         revision = delta.revision;
-                        if !access.full {
-                            delta.rows.retain(|change| {
-                                if projection::visible(&change.row) {
-                                    visible.insert(change.workspace_uid.clone());
-                                    true
-                                } else {
-                                    false
+                        let delta = if let Some(projection) = &mut projection {
+                            match projection.filter(&delta, sent_revision) {
+                                Ok(Some(delta)) => Arc::new(delta),
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    let _ = send.send(Err(status(error))).await;
+                                    break;
                                 }
-                            });
-                            delta.removed.retain(|uid| visible.remove(uid));
-                            if let Some(order) = &mut delta.order {
-                                order.retain(|uid| visible.contains(uid));
                             }
-                        }
-                        match tokio::task::spawn_blocking(move || encode_delta(delta, access.full))
-                            .await
-                        {
+                        } else {
+                            delta
+                        };
+                        sent_revision = revision;
+                        match tokio::task::spawn_blocking(move || encode_delta(&delta)).await {
                             Ok(encoded) => encoded
                                 .map(|delta| CatalogWatchEvent {
                                     event: Some(Event::DeltaJson(delta)),
@@ -444,9 +449,9 @@ impl WorkspaceCatalog for CatalogService {
                 "this operation requires the owning host’s local credential",
             ));
         }
-        let receipt = self
+        let (receipt, delta) = self
             .writer
-            .mutate(
+            .mutate_with_delta(
                 Some(catalog_id),
                 principal.receipt_namespace().into(),
                 intent_id,
@@ -455,11 +460,19 @@ impl WorkspaceCatalog for CatalogService {
             )
             .await
             .map_err(status)?;
+        let delta_json = match delta.filter(|_| principal == DesktopPrincipal::LocalOwner) {
+            Some(delta) => tokio::task::spawn_blocking(move || encode_delta(&delta))
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?
+                .map_err(status)?,
+            None => Vec::new(),
+        };
         Ok(Response::new(CatalogMutationReceipt {
             catalog_id: receipt.catalog_id,
             revision: receipt.revision,
             workspace_uid: receipt.workspace_uid.unwrap_or_default(),
             initial_session_uid: receipt.initial_session_uid,
+            delta_json,
         }))
     }
 
@@ -604,18 +617,103 @@ async fn encode_snapshot(snapshot: Arc<Snapshot>, full: bool) -> super::Result<C
     .map_err(|error| CatalogError::Io(format!("encode workspace catalog snapshot: {error}")))?
 }
 
-fn encode_delta(mut delta: Delta, full: bool) -> super::Result<Vec<u8>> {
-    if !full {
-        delta.active_workspace = None;
-        delta.phone_allow_auto_mode = None;
-        delta.repo = None;
-        delta.owner = None;
-        for change in &mut delta.rows {
-            change.row =
-                serde_json::to_value(projection::row(&change.row)?).map_err(encoding_error)?;
+struct WatchProjection {
+    rows: HashMap<String, HostWorkspace>,
+    order: Vec<String>,
+}
+
+impl WatchProjection {
+    fn new(document: &[u8]) -> super::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Projection {
+            workspaces: Vec<HostWorkspace>,
         }
+        let projection: Projection = serde_json::from_slice(document).map_err(encoding_error)?;
+        let order = projection
+            .workspaces
+            .iter()
+            .map(|row| row.workspace_uid.clone())
+            .collect();
+        let rows = projection
+            .workspaces
+            .into_iter()
+            .map(|row| (row.workspace_uid.clone(), row))
+            .collect();
+        Ok(Self { rows, order })
     }
-    serde_json::to_vec(&delta).map_err(encoding_error)
+
+    fn filter(&mut self, delta: &Delta, from_revision: u64) -> super::Result<Option<Delta>> {
+        let mut removed: Vec<_> = delta
+            .removed
+            .iter()
+            .filter(|uid| self.rows.remove(*uid).is_some())
+            .cloned()
+            .collect();
+        let mut rows = Vec::new();
+        let mut added = Vec::new();
+        for change in &delta.rows {
+            if !projection::visible(&change.row) {
+                if self.rows.remove(&change.workspace_uid).is_some() {
+                    removed.push(change.workspace_uid.clone());
+                }
+                continue;
+            }
+            let row = projection::row(&change.row)?;
+            if self.rows.get(&change.workspace_uid) == Some(&row) {
+                continue;
+            }
+            let row_json = serde_json::to_value(&row).map_err(encoding_error)?;
+            if self
+                .rows
+                .insert(change.workspace_uid.clone(), row)
+                .is_none()
+            {
+                added.push(change.workspace_uid.clone());
+            }
+            rows.push(super::ChangedRow {
+                workspace_uid: change.workspace_uid.clone(),
+                row: row_json,
+            });
+        }
+        let order = if let Some(order) = &delta.order {
+            let order: Vec<_> = order
+                .iter()
+                .filter(|uid| self.rows.contains_key(*uid))
+                .cloned()
+                .collect();
+            if order == self.order {
+                None
+            } else {
+                self.order.clone_from(&order);
+                Some(order)
+            }
+        } else if !removed.is_empty() {
+            self.order.retain(|uid| self.rows.contains_key(uid));
+            self.order.extend(added);
+            Some(self.order.clone())
+        } else {
+            self.order.extend(added);
+            None
+        };
+        Ok(
+            (!rows.is_empty() || !removed.is_empty() || order.is_some()).then(|| Delta {
+                catalog_id: delta.catalog_id.clone(),
+                from_revision,
+                revision: delta.revision,
+                rows,
+                removed,
+                order,
+                active_workspace: None,
+                phone_allow_auto_mode: None,
+                repo: None,
+                owner: None,
+            }),
+        )
+    }
+}
+
+fn encode_delta(delta: &Delta) -> super::Result<Vec<u8>> {
+    serde_json::to_vec(delta).map_err(encoding_error)
 }
 
 fn encoding_error(error: serde_json::Error) -> CatalogError {

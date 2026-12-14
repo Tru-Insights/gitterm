@@ -2195,11 +2195,14 @@ mod tests {
             modes: vec![],
             commands: vec![],
         });
-        fx.state.host = Arc::new(super::super::agent_host::AgentPhoneHost::new(
-            fx.chats.clone(),
-            fx._dir.path().join("recordings"),
-            fx._dir.path().into(),
-            fx._dir.path().into(),
+        fx.state.host = Arc::new(super::super::agent_host::tests::use_fixture_catalog(
+            super::super::agent_host::AgentPhoneHost::new(
+                fx.chats.clone(),
+                fx._dir.path().join("recordings"),
+                fx._dir.path().into(),
+                fx._dir.path().into(),
+            ),
+            fx._dir.path(),
         ));
         fx
     }
@@ -2433,7 +2436,7 @@ mod tests {
     #[allow(clippy::result_large_err)]
     fn agent_fixture_with_settings() -> Fixture {
         let mut fx = agent_fixture();
-        fx.state.host = Arc::new(
+        fx.state.host = Arc::new(super::super::agent_host::tests::use_fixture_catalog(
             super::super::agent_host::AgentPhoneHost::new(
                 fx.chats.clone(),
                 fx._dir.path().join("recordings"),
@@ -2444,7 +2447,8 @@ mod tests {
                 |_| Err(tonic::Status::unimplemented("fixture starts")),
                 || false,
             ),
-        );
+            fx._dir.path(),
+        ));
         fx
     }
 

@@ -129,7 +129,8 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mode = gitterm_gpui_shell::launch_mode(&mut args).map_err(|error| format!("{error:#}"))?;
+    let (mode, detect_catalog) =
+        gitterm_gpui_shell::launch_mode(&mut args).map_err(|error| format!("{error:#}"))?;
     let route = launch::parse(args).unwrap_or_else(|| usage());
     route
         .authorize(|| {
@@ -147,7 +148,8 @@ fn run() -> Result<(), String> {
         launch::Launch::Review(args) => gitterm_gpui_review::run_fixture(args),
         launch::Launch::ReviewRepo(path) => gitterm_gpui_review::run_repo(path),
         launch::Launch::Shell { folders, sample } => {
-            gitterm_gpui_shell::run(mode, folders, sample).map_err(|error| format!("{error:#}"))?;
+            gitterm_gpui_shell::run(mode, folders, sample, detect_catalog)
+                .map_err(|error| format!("{error:#}"))?;
         }
     }
     Ok(())

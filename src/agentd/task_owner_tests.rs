@@ -25,12 +25,18 @@ fn request<T>(value: T) -> Request<T> {
 }
 
 fn service(root: &Path, agent: &Path) -> GitTermAgentService {
-    GitTermAgentService::new("fixture".into())
+    let service = GitTermAgentService::new("fixture".into())
         .with_workspace_config_root(root.into())
         .with_local_host(agent, "owner-token".into())
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    service
+        .local
+        .as_ref()
         .unwrap()
-        .with_task_host(agent)
-        .unwrap()
+        .0
+        .install_catalog_fixture(root, agent);
+    service.with_task_host(agent).unwrap()
 }
 fn hello() -> TaskHostHello {
     TaskHostHello {
@@ -712,10 +718,7 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
     let agent = tempfile::tempdir().unwrap();
     let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
-    let facts = super::super::task_host::AgentCallerFacts::new(
-        std::sync::Arc::downgrade(host),
-        root.path().into(),
-    );
+    let facts = super::super::task_host::AgentCallerFacts::new(std::sync::Arc::downgrade(host));
     assert!(facts.open_sessions().is_empty());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let _guard = host.register(hello(), tx).unwrap();

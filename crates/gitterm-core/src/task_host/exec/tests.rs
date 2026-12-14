@@ -1021,11 +1021,21 @@ async fn executor_preview_store_symlink_swap_is_refused() {
 #[tokio::test]
 async fn executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs() {
     let mut f = Fixture::new();
-    let live = Arc::new(crate::work::pr_watch::LivePrs::new(
-        Arc::new(f.executor.host.services().clone()),
-        None,
-        Arc::new(|| Ok(Box::new(crate::work::pr_watch::tests::FakeGh))),
-    ));
+    let workspace_catalog: Arc<crate::workspace_config::WorkspacesFile> = Arc::new(
+        serde_json::from_value(json!({"active_workspace": 0, "workspaces": [{
+            "name": "Example", "dir": f.repo, "abbrev": "E", "color": "blue",
+            "tabs": [], "chats": ["conversation"]
+        }]}))
+        .unwrap(),
+    );
+    let live = Arc::new(
+        crate::work::pr_watch::LivePrs::new(
+            Arc::new(f.executor.host.services().clone()),
+            None,
+            Arc::new(|| Ok(Box::new(crate::work::pr_watch::tests::FakeGh))),
+        )
+        .with_catalog_source(move || Ok(workspace_catalog.clone())),
+    );
     live.note_live_prs(
         "conversation",
         &[crate::merge_plan::PrRef {
@@ -1046,7 +1056,6 @@ async fn executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs() {
     .await
     .0
     .unwrap();
-    std::fs::write(f.root.join("workspaces.json"), json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":f.repo,"abbrev":"E","color":"blue","tabs":[],"chats":["conversation"]}]}).to_string()).unwrap();
     // A failed file save leaves newer fetched state only in the watcher.
     // Reading the saved file alone must fail this overlay regression test.
     std::fs::create_dir(crate::prs::WatchFile::path_in(&f.root)).unwrap();
