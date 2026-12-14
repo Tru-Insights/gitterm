@@ -53,9 +53,11 @@ fn saved_remote_terminal_source(
     workspace: &str,
     uid: &str,
     startup: Option<&str>,
+    conversation: Option<&str>,
+    cwd: &str,
 ) -> Result<gitterm_terminal::AgentTerminal, String> {
+    use gitterm_core::chats::{ChatBackend, ChatBackendResume};
     use gitterm_core::remote::launch::{self, SessionKind};
-    use gitterm_core::workers::{WorkerProvider, provider_for_command};
     use gitterm_terminal::AgentTerminalSource;
 
     let startup = startup.ok_or("Saved remote terminal has no attach identity")?;
@@ -90,6 +92,34 @@ fn saved_remote_terminal_source(
         ));
     }
 
+    let direct = crate::task_host::prepare_saved_codex(startup, conversation, true)?;
+    let direct = match (direct, conversation, remote.session_commands.get("codex")) {
+        (None, Some(id), Some(base)) if ChatBackend::Codex.resume_command(base, id)? == startup => {
+            Some((startup.to_owned(), id.to_owned()))
+        }
+        (direct, _, _) => direct,
+    };
+    if let Some((command, conversation)) = direct {
+        let launch = launch::AgentSessionLaunch {
+            kind: "codex".into(),
+            cwd: cwd.into(),
+            command: vec!["/bin/sh".into(), "-lc".into(), command],
+            env: Vec::new(),
+            cols: 0,
+            rows: 0,
+            adopt_codex_session_id: Some(conversation),
+        };
+        return Ok(crate::terminal_setup::remote_pty(
+            AgentTerminalSource::Start {
+                workspace: workspace.into(),
+                launch,
+                terminal_uid: uid.into(),
+                reattach: true,
+            },
+            remote.clone(),
+        ));
+    }
+
     if let Some(legacy) = &saved.remote_session {
         let legacy = launch::RemoteSessionDefinition::from(legacy);
         if launch::remote_agent_for_session(std::slice::from_ref(remote), &legacy).is_none() {
@@ -102,26 +132,36 @@ fn saved_remote_terminal_source(
             if launch::remote_attach_command(&legacy, &name, &command) != startup {
                 continue;
             }
-            if matches!(kind, SessionKind::Codex)
-                || provider_for_command(&command) == WorkerProvider::Codex
-            {
-                return Err(crate::task_host::SAVED_CODEX_UNAVAILABLE.into());
-            }
-            let command = gitterm_core::harness::claude::configure_terminal_chrome(
-                &command,
-                saved.claude_in_chrome,
-            );
+            let adoption = crate::task_host::prepare_saved_codex(&command, conversation, true)?;
+            let (runtime, adopt_codex_session_id) = match adoption.as_ref() {
+                Some((resume, id)) if !id.is_empty() => (resume.clone(), Some(id.clone())),
+                _ if matches!(kind, SessionKind::Codex) || adoption.is_some() => match conversation
+                {
+                    Some(id) => (
+                        ChatBackend::Codex.resume_command(&command, id)?,
+                        Some(id.into()),
+                    ),
+                    None => (
+                        launch::tmux_session_script(&legacy, &name, &command),
+                        Some(String::new()),
+                    ),
+                },
+                _ => {
+                    let command = gitterm_core::harness::claude::configure_terminal_chrome(
+                        &command,
+                        saved.claude_in_chrome,
+                    );
+                    (launch::tmux_session_script(&legacy, &name, &command), None)
+                }
+            };
             let launch = launch::AgentSessionLaunch {
                 kind: title.to_ascii_lowercase(),
                 cwd: legacy.remote_dir.clone(),
-                command: vec![
-                    "/bin/sh".into(),
-                    "-lc".into(),
-                    launch::tmux_session_script(&legacy, &name, &command),
-                ],
+                command: vec!["/bin/sh".into(), "-lc".into(), runtime],
                 env: Vec::new(),
                 cols: 0,
                 rows: 0,
+                adopt_codex_session_id,
             };
             return Ok(crate::terminal_setup::remote_pty(
                 AgentTerminalSource::Start {
@@ -157,8 +197,16 @@ fn saved_terminal_uses_only_the_configured_agent() {
         session_commands: Default::default(),
     };
     let command = "'/old bundle/gitterm-v6-agent' attach --endpoint 'http://fixture.invalid:7777' --token-ref 'env:FIXTURE_OLD_TOKEN' --session 'fixture session'";
-    let attached =
-        saved_remote_terminal_source(&saved, &remote, "fixture", "uid", Some(command)).unwrap();
+    let attached = saved_remote_terminal_source(
+        &saved,
+        &remote,
+        "fixture",
+        "uid",
+        Some(command),
+        None,
+        &saved.dir,
+    )
+    .unwrap();
     assert!(
         matches!(attached.source, AgentTerminalSource::Attach { session_id, stop_on_close: false } if session_id == "fixture session")
     );
@@ -166,7 +214,16 @@ fn saved_terminal_uses_only_the_configured_agent() {
     assert_eq!(backend.config().token_ref, "env:FIXTURE_CURRENT_TOKEN");
     let mismatched = command.replace("fixture.invalid", "elsewhere.invalid");
     assert!(
-        saved_remote_terminal_source(&saved, &remote, "fixture", "uid", Some(&mismatched)).is_err()
+        saved_remote_terminal_source(
+            &saved,
+            &remote,
+            "fixture",
+            "uid",
+            Some(&mismatched),
+            None,
+            &saved.dir
+        )
+        .is_err()
     );
     assert!(
         saved_remote_terminal_source(
@@ -174,7 +231,9 @@ fn saved_terminal_uses_only_the_configured_agent() {
             &remote,
             "fixture",
             "uid",
-            Some("exec ssh fixture.invalid")
+            Some("exec ssh fixture.invalid"),
+            None,
+            &saved.dir,
         )
         .is_err()
     );
@@ -210,8 +269,16 @@ fn saved_legacy_shell_attaches_its_named_tmux_session_on_the_agent() {
     let legacy = launch::RemoteSessionDefinition::from(saved.remote_session.as_ref().unwrap());
     let (name, command, _) = launch::session_command(&legacy, SessionKind::Shell).unwrap();
     let startup = launch::remote_attach_command(&legacy, &name, &command);
-    let terminal =
-        saved_remote_terminal_source(&saved, &remote, "fixture", "uid", Some(&startup)).unwrap();
+    let terminal = saved_remote_terminal_source(
+        &saved,
+        &remote,
+        "fixture",
+        "uid",
+        Some(&startup),
+        None,
+        &saved.dir,
+    )
+    .unwrap();
     let AgentTerminalSource::Start { launch, .. } = terminal.source else {
         panic!("expected an agent PTY for the saved legacy session");
     };
@@ -1666,7 +1733,7 @@ impl Shell {
             self.chrome_unavailable(label, cx);
             return;
         }
-        if !self.launch_remote_terminal(preset, Some(kind), window, cx) {
+        if !self.launch_remote_terminal(preset, Some(kind), None, window, cx) {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some(format!(
                     "Configure a GitTerm agent for this host to open {label}"
@@ -1745,9 +1812,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::pane::Pane>> {
-        let host = cx
-            .try_global::<crate::task_host::GpuiTaskHost>()
-            .map(|h| h.0.clone())?;
         let (remote, session_id) = attach;
         let command = gitterm_core::remote::launch::remote_session_attach_command(
             &gitterm_core::remote::launch::agent_binary(),
@@ -1774,6 +1838,22 @@ impl Shell {
             worker_shutdown_refused: false,
             session_uid: None,
         };
+        self.mount_remote_terminal(workspace, tab, terminal, title, window, cx)
+    }
+
+    fn mount_remote_terminal(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        terminal: gitterm_terminal::AgentTerminal,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::pane::Pane>> {
+        let host = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|h| h.0.clone())?;
+        let cwd = PathBuf::from(&tab.dir);
         match host.update(cx, |host, cx| {
             host.open_remote_terminal(&tab, cwd, terminal, cx)
         }) {
@@ -1799,13 +1879,24 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.launch_remote_terminal(preset, None, window, cx)
+        self.launch_remote_terminal(preset, None, None, window, cx)
+    }
+
+    pub(crate) fn launch_remote_agent_preset(
+        &mut self,
+        preset: &str,
+        codex_resume: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.launch_remote_terminal(Some(preset), None, codex_resume, window, cx)
     }
 
     fn launch_remote_terminal(
         &mut self,
         preset: Option<&str>,
         legacy_kind: Option<gitterm_core::remote::launch::SessionKind>,
+        codex_resume: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1878,16 +1969,27 @@ impl Shell {
                 launch::tmux_session_script(&legacy, &name, &command)
             };
         }
-        if launch
-            .command
-            .last()
-            .is_some_and(|command| crate::task_host::opens_saved_codex(command))
-        {
-            self.owner.update(cx, |owner, cx| {
-                owner.error = Some(crate::task_host::SAVED_CODEX_UNAVAILABLE.into());
-                cx.notify();
-            });
-            return true;
+        if let Some(command) = launch.command.last_mut() {
+            match crate::task_host::prepare_saved_codex(command, None, false).and_then(|remote| {
+                if let (None, Some(resume)) = (&remote, codex_resume) {
+                    crate::task_host::prepare_saved_codex(resume, None, false)
+                } else {
+                    Ok(remote)
+                }
+            }) {
+                Ok(Some((prepared, id))) => {
+                    *command = prepared;
+                    launch.adopt_codex_session_id = Some(id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.owner.update(cx, |owner, cx| {
+                        owner.error = Some(error);
+                        cx.notify();
+                    });
+                    return true;
+                }
+            }
         }
         if let Err(error) = self.start_remote_agent_session(workspace, launch, None, window, cx) {
             self.owner.update(cx, |owner, cx| {
@@ -1916,10 +2018,12 @@ impl Shell {
             chats::{ChatEntryResume, ChatMachine, can_resume_as_chat},
             remote::folders::{ChatWorkspace, chat_workspace_prefer_active},
         };
-        anyhow::ensure!(
-            entry.backend != gitterm_core::chats::ChatBackend::Codex,
-            crate::task_host::SAVED_CODEX_UNAVAILABLE
-        );
+        let codex = entry.backend == gitterm_core::chats::ChatBackend::Codex;
+        let mode = if codex && mode == ResumeMode::Chat {
+            ResumeMode::Session
+        } else {
+            mode
+        };
         let remote_id = id.remote_id.as_deref().expect("remote indexed chat");
         let agent = self
             .fresh_remote_launch_config(remote_id, cx)
@@ -2047,6 +2151,7 @@ impl Shell {
             env: vec![],
             cols: 120,
             rows: 32,
+            adopt_codex_session_id: codex.then(|| entry.id.clone()),
         };
         self.start_remote_agent_session(workspace, launch, Some(entry), window, cx)
     }
@@ -2101,22 +2206,30 @@ impl Shell {
         let location = saved.location.clone();
         let kind_for_start = kind.clone();
         let running_chats = self.remote.running_chats.clone();
+        enum Start {
+            RunningClaude,
+            Attached(String),
+            AdoptCodex(String, gitterm_core::remote::launch::AgentSessionLaunch),
+        }
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let store = store.ok_or_else(|| "Live workspace store unavailable".to_string())?;
                     validate_remote_launch(&store, &key, &location)?;
+                    if launch.adopt_codex_session_id.is_some() {
+                        return Ok((remote, Start::AdoptCodex(workspace_id, launch)));
+                    }
                     if kind_for_start == "claude" && let Some(chat) = &chat_id {
                         match running_chats.lookup(client.as_ref(), &remote, chat) {
-                            Ok(Some(_)) => return Ok((remote, String::new(), true)),
+                            Ok(Some(_)) => return Ok((remote, Start::RunningClaude)),
                             Ok(None) => {},
                             Err(error) => return Err(error),
                         }
                     }
                     client
                         .start_session(&remote, workspace_id, launch)
-                        .map(|id| (remote, id, false))
+                        .map(|id| (remote, Start::Attached(id)))
                 })
                 .await;
             let mut result = Some(result);
@@ -2133,8 +2246,8 @@ impl Shell {
                     if shell.owner.read(cx).workspace_save_pending { return false; }
                     let Some(result) = result.take() else { return true; };
                     match result {
-                        Ok((remote, id, running)) => {
-                            if running {
+                        Ok((remote, start)) => {
+                            if matches!(start, Start::RunningClaude) {
                                 if let Some(entry) = resume.clone() {
                                     eprintln!("[chats] {} is running on {}; opening its chat instead of a second process", entry.id, remote.id);
                                     let chat = gitterm_core::chats::ChatRef::new(Some(&remote.id), &entry.id);
@@ -2152,7 +2265,7 @@ impl Shell {
                                 .filter(|remote| remote.endpoint == owner_endpoint)
                             else {
                                 shell.owner.update(cx, |owner, cx| {
-                                    owner.error = Some(format!("Remote session {id} started but its original agent configuration is unavailable"));
+                                    owner.error = Some("The original remote agent configuration is unavailable".into());
                                     cx.notify();
                                 });
                                 return true;
@@ -2165,16 +2278,40 @@ impl Shell {
                                 first.make_ascii_uppercase();
                             }
                             label = format!("{label} @ {}", remote.name);
-                            let pane = shell.open_remote_attach_terminal(
-                                workspace,
-                                (remote, id),
-                                dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
-                                label,
-                                window,
-                                cx,
-                            );
+                            let pane = match start {
+                                Start::Attached(id) => shell.open_remote_attach_terminal(
+                                    workspace,
+                                    (remote, id),
+                                    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+                                    label,
+                                    window,
+                                    cx,
+                                ),
+                                Start::AdoptCodex(remote_workspace, launch) => {
+                                    let uid = crate::terminal_setup::fresh_terminal_uid();
+                                    let mut tab = crate::chat::resume::tab(
+                                        Path::new(&launch.cwd), uid.clone(),
+                                        launch.adopt_codex_session_id.as_ref().filter(|id| !id.is_empty()).cloned(),
+                                    );
+                                    tab.tab_kind = None;
+                                    tab.startup_command = launch.command.last().cloned();
+                                    let terminal = crate::terminal_setup::remote_pty(
+                                        gitterm_terminal::AgentTerminalSource::Start {
+                                            workspace: remote_workspace,
+                                            launch,
+                                            terminal_uid: uid,
+                                            reattach: false,
+                                        },
+                                        remote,
+                                    );
+                                    shell.mount_remote_terminal(workspace, tab, terminal, label, window, cx)
+                                }
+                                Start::RunningClaude => unreachable!(),
+                            };
                             if let Some(pane) = pane {
-                                pane.update(cx, |pane, _| pane.chat_session_id = resume.as_ref().map(|e| e.id.clone()));
+                                if let Some(entry) = &resume {
+                                    pane.update(cx, |pane, _| pane.chat_session_id = Some(entry.id.clone()));
+                                }
                                 shell.persist_remote_tabs(workspace, cx);
                             }
                         }
@@ -2240,30 +2377,6 @@ impl Shell {
                 continue;
             };
             pane.update(cx, |pane, _| pane.imported_tab = Some(tab.clone()));
-            if tab.startup_command.as_deref().is_some_and(|command| {
-                use gitterm_core::workers::{WorkerProvider, provider_for_command};
-                provider_for_command(command) == WorkerProvider::Codex
-                    || (command.starts_with("exec ssh ")
-                        && saved.remote_session.as_ref().is_some_and(|session| {
-                            command.contains(&codex_session_name(&session.session_name))
-                        }))
-            }) {
-                pane.update(cx, |pane, cx| {
-                    let mut target = crate::sessions::fresh_target();
-                    if let Some(uid) = &tab.session_uid {
-                        target.session_uid.clone_from(uid);
-                    }
-                    pane.session = Some(target);
-                    pane.startup_command = tab.startup_command.clone();
-                    pane.chat_session_id = tab.chat_session_id.clone();
-                    pane.content = crate::pane::PaneContent::Error(
-                        crate::task_host::SAVED_CODEX_UNAVAILABLE.into(),
-                    );
-                    pane.exited = true;
-                    cx.notify();
-                });
-                continue;
-            }
             if (remote_agent && tab.startup_command.is_none())
                 || (!remote_agent
                     && tab.tab_kind.as_deref() == Some("agent")
@@ -2301,6 +2414,8 @@ impl Shell {
                             remote_workspace,
                             uid,
                             tab.startup_command.as_deref(),
+                            tab.chat_session_id.as_deref(),
+                            &tab.dir,
                         )
                     });
                 terminal.and_then(|terminal| {

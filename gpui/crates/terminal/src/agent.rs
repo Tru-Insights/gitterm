@@ -108,6 +108,10 @@ impl AgentTerminal {
                     .await
                     .map_err(|_| "Timed out starting agent terminal".to_string())?
                     .map_err(|error| error.to_string())?;
+                    if let Some(history) = info.read_only {
+                        show_read_only(&term, events, history);
+                        return Ok(());
+                    }
                     debug_assert_eq!(info.session_id, session_id);
                 }
                 (session_id, true, attachment)
@@ -141,6 +145,38 @@ impl AgentTerminal {
         }
         result
     }
+}
+
+fn show_read_only(
+    term: &FairMutex<Term<EventProxy>>,
+    events: &EventProxy,
+    read_only: gitterm_core::remote::client::TerminalReadOnly,
+) {
+    let mut text = String::new();
+    for message in read_only.history {
+        text.push_str(if message.is_user {
+            "You\r\n"
+        } else {
+            "Codex\r\n"
+        });
+        for ch in message.text.chars() {
+            match ch {
+                '\n' => text.push_str("\r\n"),
+                '\t' => text.push_str("    "),
+                // Transcript text is data. Never let it issue terminal controls.
+                ch if !ch.is_control() => text.push(ch),
+                _ => {}
+            }
+        }
+        text.push_str("\r\n\r\n");
+    }
+    let mut parser: Processor = Processor::new();
+    let mut terminal = term.lock();
+    parser.advance(&mut *terminal, text.as_bytes());
+    events.record_output();
+    events.invalidate();
+    events.send_event(Event::Wakeup);
+    events.set_state(SessionState::ReadOnly(read_only.notice));
 }
 
 async fn stopped(io: &IoControl) {

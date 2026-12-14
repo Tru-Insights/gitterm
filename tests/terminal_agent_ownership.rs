@@ -124,6 +124,7 @@ exit 7
                 env: vec![("TRACE".into(), trace.to_str().unwrap().into())],
                 cols: 80,
                 rows: 24,
+                adopt_codex_session_id: None,
             };
             let started = client
                 .start_managed_terminal("fixture".into(), launch.clone(), uid.clone())

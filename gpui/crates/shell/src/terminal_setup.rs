@@ -237,6 +237,7 @@ pub(crate) fn managed_start(
             // The terminal backend fills these from the view geometry.
             cols: 0,
             rows: 0,
+            adopt_codex_session_id: None,
         },
     })
 }

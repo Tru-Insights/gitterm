@@ -164,9 +164,13 @@ pub struct AgentSessionLaunch {
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+    pub adopt_codex_session_id: Option<String>,
 }
 
 pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
+pub const ADOPT_CODEX_CAPABILITY: &str = "adopt_saved_codex";
+pub const ICED_RUNNING_NOTICE: &str = "Close the old GitTerm (Iced) to continue this chat here";
+pub const ICED_PROBE_ERROR_NOTICE: &str = "Could not check whether the old GitTerm is running";
 
 /// A desktop supplies its saved terminal UUID before launch so it can find
 /// the same PTY after a lost acknowledgement or a desktop restart.
@@ -226,6 +230,7 @@ pub fn agent_session_launch(
         env: Vec::new(),
         cols: 120,
         rows: 32,
+        adopt_codex_session_id: None,
     }
 }
 
@@ -395,7 +400,8 @@ mod tests {
                 command: vec!["/bin/sh".into(), "-lc".into(), "/bin/bash -il".into()],
                 env: vec![],
                 cols: 120,
-                rows: 32
+                rows: 32,
+                adopt_codex_session_id: None,
             }
         );
         let claude = agent_session_launch(

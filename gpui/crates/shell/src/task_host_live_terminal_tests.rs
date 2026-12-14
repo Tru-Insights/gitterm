@@ -43,37 +43,31 @@ fn golive10_workspace(
 }
 
 #[gpui::test]
-fn saved_codex_session_refuses_to_launch_in_the_legacy_namespace(cx: &mut TestAppContext) {
-    if child("saved_codex_session_refuses_to_launch_in_the_legacy_namespace") {
+fn saved_codex_session_requests_its_recorded_conversation_on_the_agent(cx: &mut TestAppContext) {
+    if child("saved_codex_session_requests_its_recorded_conversation_on_the_agent") {
         return;
     }
     cx.background_executor.allow_parking();
-    let _fake = LiveFake::new();
     let (fixture, git) = fixture();
     let (host, _) = start(&fixture, cx);
-    let spawns = Rc::new(RefCell::new(0));
-    let count = spawns.clone();
-    host.update(cx, |host, _| {
-        host.terminal_spec_hook = Some(Box::new(move |_| *count.borrow_mut() += 1));
-    });
     let saved = crate::layout::TerminalSession {
         id: 17,
         cwd: git.repo,
-        startup_command: Some("codex -m placeholder resume --last".into()),
+        startup_command: Some("codex -m placeholder".into()),
         task_id: None,
         task_session_id: None,
         session_uid: Some("placeholder-layout-caller".into()),
-        chat_session_id: None,
+        chat_session_id: Some("fixture-conversation".into()),
         bottom: false,
     };
-    let result = host.update(cx, |host, cx| host.restore_terminal("Placeholder", &saved, cx));
+    let view = host.update(cx, |host, cx| {
+        let launched = host.restore_terminal("Placeholder", &saved, cx).unwrap();
+        assert_eq!(launched.startup_command.as_deref(), Some("codex -m placeholder resume fixture-conversation"));
+        assert_eq!(launched.chat_session_id.as_deref(), Some("fixture-conversation"));
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
     host.update(cx, |host, cx| host.quit(cx));
-    let Err(error) = result else { panic!("saved Codex session was launched") };
-    assert_eq!(
-        error,
-        "This Codex session may be open in an older GitTerm; quit it, then reopen"
-    );
-    assert_eq!(*spawns.borrow(), 0);
 }
 
 #[gpui::test]

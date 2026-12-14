@@ -24,6 +24,7 @@ use std::{
 const SHUTDOWN: &str = ".iced-shutdown.json";
 const REQUEST: &str = ".iced-retirement-request.json";
 const GATE_LOCK: &str = ".iced-retirement.lock";
+const ICED_LIFETIME_LOCK: &str = ".iced-lifetime.lock";
 const WAIT_FOR_EXIT: Duration =
     gitterm_core::shutdown::TIMEOUT.saturating_add(Duration::from_secs(5));
 
@@ -83,6 +84,39 @@ impl IcedQuiescence {
 pub fn acquire(source: &Path) -> Result<IcedQuiescence, String> {
     acquire_with(source, &System, WAIT_FOR_EXIT)
         .map_err(|reason| format!("Iced retirement is blocked. {reason}."))
+}
+
+/// Iced holds this alongside the desktop state lock. GPUI Live also holds
+/// the desktop state lock, so that lock alone cannot identify Iced.
+pub fn lock_iced_lifetime(root: &Path) -> Result<StateLock, state_lock::LockError> {
+    StateLock::acquire_named_in_existing_root(root, ICED_LIFETIME_LOCK)
+}
+
+/// Check for Iced without asking it to quit. Keep the lease through launch.
+/// Process inventory also detects installed Iced versions preceding this lock.
+pub fn try_iced_lifetime_lease(root: &Path) -> Result<Option<StateLock>, String> {
+    try_iced_lifetime_lease_with(root, &System)
+}
+
+fn try_iced_lifetime_lease_with(
+    root: &Path,
+    system: &impl Inventory,
+) -> Result<Option<StateLock>, String> {
+    let Some(lease) =
+        StateLock::try_acquire(root, ICED_LIFETIME_LOCK).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: getuid only reads the calling process's UID.
+    let uid = unsafe { libc::getuid() };
+    if system
+        .processes()?
+        .iter()
+        .any(|p| p.uid == uid && p.is_iced())
+    {
+        return Ok(None);
+    }
+    Ok(Some(lease))
 }
 
 #[derive(Debug)]
@@ -917,6 +951,39 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn lifetime_probe_distinguishes_gpui_state_from_iced_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let _gpui = StateLock::acquire(root.path()).unwrap();
+        let fixture = Fixture::default();
+        let lease = try_iced_lifetime_lease_with(root.path(), &fixture).unwrap();
+        assert!(lease.is_some());
+        assert!(lock_iced_lifetime(root.path()).is_err());
+        drop(lease);
+        let _iced = lock_iced_lifetime(root.path()).unwrap();
+        assert!(try_iced_lifetime_lease_with(root.path(), &fixture)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn lifetime_probe_leaves_pre_lock_iced_running() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        assert!(try_iced_lifetime_lease_with(root.path(), &fixture)
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join(REQUEST).exists());
     }
 
     #[test]

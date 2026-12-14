@@ -1998,10 +1998,6 @@ impl crate::Shell {
         let indexed = indexed
             .ok_or_else(|| anyhow::anyhow!("Saved conversation metadata unavailable: {id}"))?;
         anyhow::ensure!(
-            indexed.backend != gitterm_core::chats::ChatBackend::Codex,
-            crate::task_host::SAVED_CODEX_UNAVAILABLE
-        );
-        anyhow::ensure!(
             indexed.backend == gitterm_core::chats::ChatBackend::Claude,
             "Resume for this recorded backend is unavailable"
         );
@@ -2664,19 +2660,12 @@ impl crate::Shell {
         let Some(preset) = self.agent_presets.get(index).cloned() else {
             return;
         };
-        let selected_command = if resume {
-            preset.resume_command.as_deref().unwrap_or(&preset.command)
+        let resume_command = if resume {
+            Some(preset.resume_command.as_deref().unwrap_or(&preset.command))
         } else {
-            &preset.command
+            None
         };
-        if crate::task_host::opens_saved_codex(selected_command) {
-            self.owner.update(cx, |owner, cx| {
-                owner.error = Some(crate::task_host::SAVED_CODEX_UNAVAILABLE.into());
-                cx.notify();
-            });
-            return;
-        }
-        if self.launch_remote_agent_terminal(Some(&preset.name), window, cx) {
+        if self.launch_remote_agent_preset(&preset.name, resume_command, window, cx) {
             return;
         }
         if self
@@ -2741,7 +2730,7 @@ impl crate::Shell {
                 if let Some(pane) = self.adopt_task_terminal(&host, &launched, window, cx) {
                     pane.update(cx, |pane, _| {
                         pane.startup_command = launched.startup_command;
-                        pane.chat_session_id = chat_session_id;
+                        pane.chat_session_id = launched.chat_session_id;
                         pane.title = preset.name;
                     });
                 }
@@ -3005,10 +2994,13 @@ impl crate::Shell {
         let entry = indexed
             .or_else(|| self.indexed_chat(id, cx))
             .ok_or_else(|| anyhow::anyhow!("Saved conversation metadata unavailable: {}", id.id))?;
-        anyhow::ensure!(
-            entry.backend != gitterm_core::chats::ChatBackend::Codex,
-            crate::task_host::SAVED_CODEX_UNAVAILABLE
-        );
+        let mode = if mode == ResumeMode::Chat
+            && entry.backend == gitterm_core::chats::ChatBackend::Codex
+        {
+            ResumeMode::Session
+        } else {
+            mode
+        };
         if mode == ResumeMode::Chat {
             anyhow::ensure!(
                 can_resume_as_chat(&entry, ChatMachine::Local, false),

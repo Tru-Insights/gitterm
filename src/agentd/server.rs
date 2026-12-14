@@ -485,6 +485,7 @@ impl GitTermAgent for GitTermAgentService {
             "git_diff".to_string(),
             "sessions".to_string(),
             gitterm_core::remote::launch::MANAGED_TERMINAL_CAPABILITY.into(),
+            gitterm_core::remote::launch::ADOPT_CODEX_CAPABILITY.into(),
             "chats".to_string(),
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
@@ -751,44 +752,40 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
+        let desktop_root = request
+            .adopt_codex_session_id
+            .as_ref()
+            .and_then(|_| self.workspace_config_root.clone());
         let sessions = self.sessions.clone();
         let info = tokio::task::spawn_blocking(move || {
-            let env = request
-                .env
-                .into_iter()
-                .map(|var| (var.name, var.value))
-                .collect();
-            let cols = request.cols.min(u16::MAX as u32) as u16;
-            let rows = request.rows.min(u16::MAX as u32) as u16;
-            if request.terminal_uid.is_empty() {
-                sessions.start_session(
-                    request.workspace_id,
-                    request.cwd,
-                    request.kind,
-                    request.command,
-                    env,
-                    cols,
-                    rows,
-                )
-            } else {
-                sessions.start_managed_terminal(
-                    request.workspace_id,
-                    gitterm_core::remote::launch::AgentSessionLaunch {
-                        cwd: request.cwd,
-                        kind: request.kind,
-                        command: request.command,
-                        env,
-                        cols,
-                        rows,
-                    },
-                    &request.terminal_uid,
-                )
-            }
+            let home = request
+                .adopt_codex_session_id
+                .as_ref()
+                .and_then(|_| dirs::home_dir());
+            start_terminal_request(&sessions, request, home.as_deref(), || {
+                let root = match &desktop_root {
+                    Some(root) => root.as_path(),
+                    None => gitterm_core::config_paths::desktop_config_dir()
+                        .map_err(|error| error.to_string())?,
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    crate::iced_retirement::try_iced_lifetime_lease(root)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    gitterm_core::state_lock::StateLock::try_acquire(
+                        root,
+                        gitterm_core::state_lock::LOCK_FILE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
         })
         .await
         .map_err(|error| Status::internal(format!("terminal launch worker: {error}")))?
         .map_err(Status::invalid_argument)?;
-        Ok(Response::new(proto_session(info)))
+        Ok(Response::new(info))
     }
 
     async fn stop_session(
@@ -1505,6 +1502,125 @@ fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
     }
 }
 
+fn start_terminal_request(
+    sessions: &SessionManager,
+    request: StartSessionRequest,
+    home: Option<&Path>,
+    probe: impl FnOnce() -> Result<Option<gitterm_core::state_lock::StateLock>, String>,
+) -> Result<Session, String> {
+    use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
+
+    // Serialize the short exclusive probe/launch section. Multiple
+    // adopted terminals must not mistake each other's probe for Iced.
+    static ADOPTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut adoption = None;
+    let mut iced_lease = None;
+    if let Some(conversation) = &request.adopt_codex_session_id {
+        adoption = Some(ADOPTION.lock().expect("Codex adoption probe poisoned"));
+        let notice = match probe() {
+            Ok(Some(lease)) => {
+                iced_lease = Some(lease);
+                None
+            }
+            Ok(None) => Some(ICED_RUNNING_NOTICE),
+            Err(error) => {
+                eprintln!("[agent] check Iced lifetime before Codex launch: {error}");
+                Some(ICED_PROBE_ERROR_NOTICE)
+            }
+        };
+        if let Some(notice) = notice {
+            drop(adoption);
+            return Ok(codex_read_only(notice, conversation, home));
+        }
+    }
+    let env = request
+        .env
+        .into_iter()
+        .map(|var| (var.name, var.value))
+        .collect();
+    let cols = request.cols.min(u16::MAX as u32) as u16;
+    let rows = request.rows.min(u16::MAX as u32) as u16;
+    let info = if request.terminal_uid.is_empty() {
+        sessions.start_session(
+            request.workspace_id,
+            request.cwd,
+            request.kind,
+            request.command,
+            env,
+            cols,
+            rows,
+        )
+    } else {
+        sessions.start_managed_terminal(
+            request.workspace_id,
+            gitterm_core::remote::launch::AgentSessionLaunch {
+                cwd: request.cwd,
+                kind: request.kind,
+                command: request.command,
+                env,
+                cols,
+                rows,
+                adopt_codex_session_id: request.adopt_codex_session_id,
+            },
+            &request.terminal_uid,
+        )
+    };
+    drop(iced_lease);
+    drop(adoption);
+    info.map(proto_session)
+}
+
+fn codex_read_only(notice: &str, conversation: &str, home: Option<&Path>) -> Session {
+    fn history(conversation: &str, home: &Path) -> Result<Vec<ChatPreviewMessage>, String> {
+        if conversation.is_empty() {
+            return Ok(Vec::new());
+        }
+        let home = home.canonicalize().map_err(|error| error.to_string())?;
+        let index = gitterm_core::find::shared_local_index(&home).refresh()?;
+        let entry = index
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.backend == crate::chats::ChatBackend::Codex && entry.id == conversation
+            })
+            .ok_or("recorded Codex conversation is unavailable")?;
+        let path = entry
+            .path
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if !path.starts_with(&home) || !path.is_file() {
+            return Err("Codex transcript must be a regular file under the agent home".into());
+        }
+        Ok(gitterm_core::find::load_codex_history(&path)
+            .map_err(|error| format!("read Codex transcript {}: {error}", path.display()))?
+            .into_iter()
+            .map(|message| ChatPreviewMessage {
+                is_user: message.is_user,
+                text: message.text,
+            })
+            .collect())
+    }
+
+    let (notice, history) = match home
+        .ok_or_else(|| "agent home directory unavailable".to_string())
+        .and_then(|home| history(conversation, home))
+    {
+        Ok(history) => (notice.to_owned(), history),
+        Err(error) => {
+            eprintln!("[agent] open read-only Codex history: {error}");
+            (
+                format!("{notice}\nSaved history is unavailable"),
+                Vec::new(),
+            )
+        }
+    };
+    Session {
+        kind: "codex".into(),
+        read_only: Some(super::protocol::v6::TerminalReadOnly { notice, history }),
+        ..Default::default()
+    }
+}
+
 fn proto_session(info: super::sessions::SessionInfo) -> Session {
     Session {
         session_id: info.session_id,
@@ -1515,6 +1631,7 @@ fn proto_session(info: super::sessions::SessionInfo) -> Session {
         running: info.running,
         exit_code: info.exit_code,
         created_unix_secs: info.created_unix_secs,
+        read_only: None,
     }
 }
 
@@ -1862,6 +1979,67 @@ mod tests {
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_codex_checks_each_launch_and_returns_read_only_history_when_blocked() {
+        use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
+        use gitterm_core::state_lock::{StateLock, LOCK_FILE};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let transcripts = root.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let transcript = transcripts.join(format!("rollout-2026-12-13T10-00-00-{id}.jsonl"));
+        let meta = serde_json::json!({
+            "type": "session_meta", "payload": {"id": id, "cwd": root, "source": "cli"},
+        });
+        let line = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"A saved Codex message"}]}}"#;
+        std::fs::write(transcript, format!("{meta}\n{line}\n")).unwrap();
+
+        let manager = SessionManager::default();
+        let request = |terminal_uid: &str| StartSessionRequest {
+            workspace_id: "ws".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            kind: "codex".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            cols: 80,
+            rows: 24,
+            terminal_uid: terminal_uid.into(),
+            adopt_codex_session_id: Some(id.into()),
+            ..Default::default()
+        };
+        let start = |terminal_uid| {
+            start_terminal_request(&manager, request(terminal_uid), Some(root), || {
+                StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())
+            })
+            .unwrap()
+        };
+        let adopted = start("first");
+        assert_eq!(adopted.session_id, "term-first");
+        assert!(adopted.read_only.is_none());
+
+        let running_iced = StateLock::acquire(root).unwrap();
+        let blocked = start("second");
+        drop(running_iced);
+        assert!(blocked.session_id.is_empty());
+        let blocked = blocked.read_only.unwrap();
+        assert_eq!(blocked.notice, ICED_RUNNING_NOTICE);
+        assert_eq!(blocked.history[0].text, "A saved Codex message");
+        assert_eq!(manager.list_sessions("ws").len(), 1);
+        assert_eq!(start("second").session_id, "term-second");
+
+        let error = start_terminal_request(&manager, request("third"), Some(root), || {
+            Err("fixture probe error".into())
+        })
+        .unwrap();
+        assert!(error.session_id.is_empty());
+        let read_only = error.read_only.unwrap();
+        assert_eq!(read_only.notice, ICED_PROBE_ERROR_NOTICE);
+        assert_eq!(read_only.history, blocked.history);
+        assert_eq!(manager.list_sessions("ws").len(), 2);
     }
 
     #[tokio::test]

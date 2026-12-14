@@ -200,6 +200,13 @@ pub struct RemoteAgentSession {
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
+    pub read_only: Option<TerminalReadOnly>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadOnly {
+    pub notice: String,
+    pub history: Vec<crate::chats::ChatPreviewMessage>,
 }
 
 /// An attached session: the input/resize sender plus the live output
@@ -825,6 +832,7 @@ impl RemoteAgentBackend {
             cols: cols as u32,
             rows: rows as u32,
             terminal_uid: String::new(),
+            adopt_codex_session_id: None,
         })
         .await
     }
@@ -835,15 +843,22 @@ impl RemoteAgentBackend {
         launch: super::launch::AgentSessionLaunch,
         terminal_uid: String,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        if !self
-            .handshake()
-            .await?
-            .capabilities
+        let capabilities = self.handshake().await?.capabilities;
+        if !capabilities
             .iter()
             .any(|capability| capability == super::launch::MANAGED_TERMINAL_CAPABILITY)
         {
             return Err(RemoteAgentClientError::new(
                 "Update the GitTerm agent to open desktop terminals",
+            ));
+        }
+        if launch.adopt_codex_session_id.is_some()
+            && !capabilities
+                .iter()
+                .any(|capability| capability == super::launch::ADOPT_CODEX_CAPABILITY)
+        {
+            return Err(RemoteAgentClientError::new(
+                super::launch::ICED_PROBE_ERROR_NOTICE,
             ));
         }
         self.start_terminal_request(StartSessionRequest {
@@ -859,6 +874,7 @@ impl RemoteAgentBackend {
             cols: launch.cols.into(),
             rows: launch.rows.into(),
             terminal_uid,
+            adopt_codex_session_id: launch.adopt_codex_session_id,
         })
         .await
     }
@@ -1205,6 +1221,17 @@ fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSessi
         running: session.running,
         exit_code: session.exit_code,
         created_unix_secs: session.created_unix_secs,
+        read_only: session.read_only.map(|read_only| TerminalReadOnly {
+            notice: read_only.notice,
+            history: read_only
+                .history
+                .into_iter()
+                .map(|message| crate::chats::ChatPreviewMessage {
+                    is_user: message.is_user,
+                    text: message.text,
+                })
+                .collect(),
+        }),
     }
 }
 

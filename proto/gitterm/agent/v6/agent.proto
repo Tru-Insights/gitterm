@@ -188,6 +188,13 @@ message Session {
   bool running = 6;
   int32 exit_code = 7;
   uint64 created_unix_secs = 8;
+  // An adoption blocked by Iced has history but no PTY/session ID.
+  TerminalReadOnly read_only = 9;
+}
+
+message TerminalReadOnly {
+  string notice = 1;
+  repeated ChatPreviewMessage history = 2;
 }
 
 message StartSessionRequest {
@@ -204,6 +211,9 @@ message StartSessionRequest {
   // Optional durable desktop terminal identity. An empty value creates a
   // new independent session for clients using the original protocol.
   string terminal_uid = 8;
+  // Presence requests the non-quitting Iced check. An empty value is a
+  // resume preset which selects its own conversation.
+  optional string adopt_codex_session_id = 9;
 }
 
 message EnvVar {

@@ -644,6 +644,7 @@ mod tests {
             env: vec![],
             cols: 80,
             rows: 24,
+            adopt_codex_session_id: None,
         };
         let uid = "pty-placeholder";
         let started = manager

@@ -154,7 +154,7 @@ fn legacy_ssh_routes_keep_saved_rows_and_require_a_configured_agent(cx: &mut Tes
         }
         let codex = state.panes[&crate::session_pane_id(state.sessions[1].id)].read(cx);
         assert!(matches!(&codex.content, crate::pane::PaneContent::Error(error)
-            if error == crate::task_host::SAVED_CODEX_UNAVAILABLE));
+            if error.contains("Configure a GitTerm agent for this host")));
     });
     assert!(specs.borrow().is_empty(), "the legacy route must not start a desktop SSH bridge");
     let disk = golive19_disk_tabs(&fixture);

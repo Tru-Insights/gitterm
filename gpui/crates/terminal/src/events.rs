@@ -34,6 +34,7 @@ pub enum SessionState {
     Running,
     Exited(Option<i32>),
     Error(String),
+    ReadOnly(String),
     Cancelled,
 }
 impl SessionState {
@@ -45,6 +46,7 @@ impl SessionState {
             Self::Error(error) => {
                 Some(format!("Terminal error: {error} (exit status unavailable)"))
             }
+            Self::ReadOnly(notice) => Some(notice.clone()),
             Self::Cancelled => Some("Session closed".into()),
         }
     }

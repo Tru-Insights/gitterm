@@ -106,10 +106,7 @@ pub(crate) struct FinalWorkerClose {
 }
 impl gpui::EventEmitter<FinalWorkerClose> for TaskHostOwner {}
 
-pub(crate) const SAVED_CODEX_UNAVAILABLE: &str =
-    "This Codex session may be open in an older GitTerm; quit it, then reopen";
-
-pub(crate) fn opens_saved_codex(command: &str) -> bool {
+fn opens_saved_codex(command: &str) -> bool {
     provider_for_command(command) == WorkerProvider::Codex
         && shell_words::split(command).is_ok_and(|words| {
             words
@@ -136,6 +133,51 @@ fn terminal_conversation_id(command: &str) -> Option<String> {
     };
     let at = words.iter().position(|word| word == flag)?;
     words.get(at + 1).filter(|id| !id.starts_with('-')).cloned()
+}
+
+/// Carry the recorded conversation even when the old tab saved only a base
+/// command. The agent receives the identity separately from the shell flags.
+pub(crate) fn prepare_saved_codex(
+    command: &str,
+    recorded: Option<&str>,
+    restore: bool,
+) -> Result<Option<(String, String)>, String> {
+    use gitterm_core::chats::{ChatBackend, ChatBackendResume};
+
+    if provider_for_command(command) != WorkerProvider::Codex {
+        return Ok(None);
+    }
+    let resumes = opens_saved_codex(command);
+    let command_id = terminal_conversation_id(command);
+    let id = recorded.or(command_id.as_deref());
+    let prepared = match id {
+        Some(id) if !resumes => ChatBackend::Codex.resume_command(command, id)?,
+        Some(id) if command_id.as_deref() != Some(id) => {
+            // A saved tab can retain a picker/--last command even after the
+            // PTY reported which conversation it opened. Resume that ID.
+            ChatBackend::Codex.resume_command("codex", id)?;
+            let mut words = shell_words::split(command).map_err(|error| error.to_string())?;
+            let selection = words
+                .iter()
+                .position(|word| matches!(word.as_str(), "resume" | "--resume" | "--last"))
+                .expect("validated Codex resume command");
+            words[selection] = "resume".into();
+            if command_id.is_some() {
+                words[selection + 1] = id.into();
+            } else {
+                if words
+                    .get(selection + 1)
+                    .is_some_and(|word| word == "--last")
+                {
+                    words.remove(selection + 1);
+                }
+                words.insert(selection + 1, id.into());
+            }
+            shell_words::join(words)
+        }
+        _ => command.to_owned(),
+    };
+    Ok((resumes || restore || id.is_some()).then(|| (prepared, id.unwrap_or_default().to_owned())))
 }
 
 /// A launched terminal the host still owns. Dropping it kills the child's
@@ -1663,7 +1705,8 @@ impl TaskHostOwner {
                 chat_session_id: tab.chat_session_id.clone(),
             }
         };
-        let command = restored.startup_command;
+        let mut command = restored.startup_command;
+        let mut chat_session_id = restored.chat_session_id;
         // The UID identifies a PTY that this desktop reserved in the agent.
         // Looking up that PTY cannot adopt a conversation in the Codex home.
         let reattach_terminal = restore
@@ -1673,26 +1716,27 @@ impl TaskHostOwner {
                 .as_deref()
                 .and_then(|uid| uid.strip_prefix("pty-"))
                 .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
-        if tab.task_id.is_none()
-            && !reattach_terminal
-            && command.as_deref().is_some_and(|command| {
-                if restore || restored.chat_session_id.is_some() {
-                    provider_for_command(command) == WorkerProvider::Codex
-                } else {
-                    opens_saved_codex(command)
-                }
-            })
-        {
-            // Only the release retirement gate can exclude older frontends
-            // that share the provider's session directory.
-            return Err(SAVED_CODEX_UNAVAILABLE.into());
-        }
+        let adoption = match (&command, agent_kind) {
+            (Some(command), Some("codex")) => prepare_saved_codex(
+                command,
+                chat_session_id.as_deref(),
+                restore && !reattach_terminal,
+            )?,
+            _ => None,
+        };
+        let adopt_codex_session_id = adoption.map(|(prepared, id)| {
+            command = Some(prepared);
+            if !id.is_empty() {
+                chat_session_id = Some(id.clone());
+            }
+            id
+        });
         // Iced filters conversations open elsewhere when reopening workspaces.
         // Startup duplicates also need a reservation before either PTY starts.
         let conversation = command
             .as_deref()
             .and_then(terminal_conversation_id)
-            .or_else(|| restored.chat_session_id.clone());
+            .or_else(|| chat_session_id.clone());
         if let Some(id) = &conversation
             && self
                 .terminal_conversations
@@ -1753,7 +1797,10 @@ impl TaskHostOwner {
         let needs_input = Arc::new(AtomicBool::new(false));
         let terminal = if let Some(kind) = agent_kind {
             use gitterm_terminal::AgentTerminalSource;
-            let source = if reattach_terminal && matches!(kind, "codex" | "pi") {
+            let source = if reattach_terminal
+                && matches!(kind, "codex" | "pi")
+                && adopt_codex_session_id.is_none()
+            {
                 AgentTerminalSource::Attach {
                     session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
                     stop_on_close: true,
@@ -1763,13 +1810,17 @@ impl TaskHostOwner {
                 let workspace_uid = saved_workspace(workspace, cx)
                     .and_then(|workspace| workspace.workspace_uid.clone())
                     .unwrap_or_else(|| workspace.to_owned());
-                crate::terminal_setup::managed_start(
+                let mut source = crate::terminal_setup::managed_start(
                     launch,
                     workspace_uid,
                     session_id.clone(),
                     kind.into(),
                     restore,
-                )?
+                )?;
+                if let AgentTerminalSource::Start { launch, .. } = &mut source {
+                    launch.adopt_codex_session_id = adopt_codex_session_id;
+                }
+                source
             };
             let terminal = crate::terminal_setup::local_pty(source, cx);
             let view = make_host_terminal(
@@ -1825,7 +1876,7 @@ impl TaskHostOwner {
                 .map_or_else(|| "Terminal".into(), |t| t.title.clone()),
             cwd,
             startup_command: command,
-            chat_session_id: restored.chat_session_id,
+            chat_session_id,
             target,
         })
     }
