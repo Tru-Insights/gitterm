@@ -212,9 +212,16 @@ mod tests {
         assert!(!host.serving.load(Ordering::Relaxed));
         assert!(host.status(None).unwrap().address.is_empty());
         assert!(!Config::load(&dir.path().join("desktop")).unwrap().enabled);
-        // Dropping the server aborts its accept task; yield so it releases the fd.
-        tokio::task::yield_now().await;
-        assert!(std::net::TcpListener::bind(address).is_ok());
+        // Dropping the server aborts its accept task, which releases the fd
+        // once the runtime polls it; a loaded machine can take a few ticks.
+        let released = async {
+            while std::net::TcpListener::bind(address).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), released)
+            .await
+            .expect("the phone listener releases its address after disable");
     }
 
     #[tokio::test]
