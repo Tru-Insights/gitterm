@@ -193,6 +193,42 @@ fn assert_start(f: &Fixture, id: &str, cx: &mut VisualTestContext) -> Call {
 }
 
 #[gpui::test]
+fn fresh_local_agent_start_uses_the_queued_desktop_settings(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, _link, cx) = fixture(cx, true, true, true, 0);
+    let (release, pending) = mpsc::channel();
+    let write = f.store.edit_settings(move |settings| {
+        pending.recv().expect("release the settings update");
+        settings.chat.remember_model("default");
+        settings.chat.remember_effort(Some("high"));
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.new_claude_chat(None, window, cx)
+    });
+    release.send(()).unwrap();
+    write.wait().unwrap();
+    let pane = chat(&shell, cx);
+    send(&pane, cx);
+    let mut stream = call(&f, cx);
+    let ClaudeChatOpen::Start { start_json } = &stream.open else {
+        panic!("start")
+    };
+    let config: serde_json::Value = serde_json::from_str(start_json).unwrap();
+    assert_eq!(config.get("model"), Some(&serde_json::Value::Null));
+    assert_eq!(config["effort"], "high");
+    assert_eq!(config["permission_mode"], "default");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.store.root().join("workspaces.json")).unwrap())
+            .unwrap();
+    let tab = &saved["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["agent_config"]["model"], "default");
+    assert_eq!(tab["agent_config"]["effort"], "high");
+    opened(&stream, 0, false);
+    receive_command(&mut stream, cx);
+    detach(&pane, stream, &f, cx);
+}
+
+#[gpui::test]
 fn tru150_r3a_history_reopen_starts_and_registration_persists(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (f, shell, mut link, cx) = fixture(cx, true, true, true, 0);

@@ -1044,9 +1044,13 @@ impl Shell {
                 .spawn(async move {
                     match request {
                         PhoneRequest::List => Answer::List(client.list_phones(&remote)),
-                        PhoneRequest::Create { device_name, scope } => Answer::Create(
-                            client.create_phone_pairing(&remote, device_name, scope.into()),
-                        ),
+                        PhoneRequest::Create {
+                            device_name, scope, ..
+                        } => Answer::Create(client.create_phone_pairing(
+                            &remote,
+                            device_name,
+                            scope.into(),
+                        )),
                         PhoneRequest::Revoke { id } => {
                             Answer::Revoke(client.revoke_phone(&remote, id))
                         }
@@ -1640,8 +1644,14 @@ impl Shell {
             .and_then(|result| result.as_ref().ok())
             .context("Connect to the remote agent to load its workspaces")?;
         let selected = crate::remote_workspaces::name(saved).unwrap_or(workspace_id);
-        let host = chat_host_workspace(catalog, selected, root)
-            .context("The remote checkout does not name a unique host workspace")?;
+        let host = chat_host_workspace(catalog, selected, root).with_context(|| {
+            let host = self
+                .configured_remotes()
+                .iter()
+                .find(|remote| remote.id == remote_id)
+                .map_or(remote_id, |remote| remote.name.as_str());
+            format!("This folder needs a workspace on {host}")
+        })?;
         host.workspace_uid
             .as_deref()
             .context("Update the remote agent to register Claude chats")

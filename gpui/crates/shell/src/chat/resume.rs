@@ -493,8 +493,7 @@ impl ChatPane {
                     .and_then(|repo| repo.workdir().map(PathBuf::from))
             })
             .unwrap_or_else(|| PathBuf::from(&tab.dir));
-        let mut pane = Self::new(shutdown, preview, cwd, window, cx);
-        pane.defaults_loading = false;
+        let mut pane = Self::new_with_defaults(shutdown, preview, cwd, false, window, cx);
         pane.bind_remote(remote, cx);
         pane.controller.target.session_uid = tab
             .session_uid

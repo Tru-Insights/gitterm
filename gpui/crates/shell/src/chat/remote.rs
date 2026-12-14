@@ -157,10 +157,15 @@ impl ChatPane {
             }
         }
         if self.remote.is_some() {
-            self.defaults_loading = false;
+            if self.saved.session_id.is_some() || self.agent_chat_id().is_some() {
+                self.defaults_loading = false;
+            }
+            let loading = self.defaults_loading;
             self.view.update(cx, |view, cx| {
                 view.enable_live_permissions(cx);
-                view.set_read_only(None, cx);
+                if !loading {
+                    view.set_read_only(None, cx);
+                }
             });
         }
     }
@@ -266,6 +271,7 @@ impl ChatPane {
 
     pub(crate) fn save_durable_open(&mut self, cx: &mut Context<Self>) -> Result<()> {
         if (!self.is_agent_local() && self.durable_host_workspace_uid().is_none())
+            || self.defaults_loading
             || self.durable_open_saved
             || self.durable_open_save.is_some()
         {

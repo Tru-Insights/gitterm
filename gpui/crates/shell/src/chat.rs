@@ -598,6 +598,17 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_defaults(shutdown, preview, cwd, true, window, cx)
+    }
+
+    fn new_with_defaults(
+        shutdown: Arc<RuntimeShutdown>,
+        preview: Arc<gitterm_core::preview::Preview>,
+        cwd: PathBuf,
+        load_defaults: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut controller = Controller::new();
         let policy = policy::current(preview.clone(), cx);
         controller.live = matches!(policy, policy::ChatLaunchPolicy::Live { .. });
@@ -616,11 +627,11 @@ impl ChatPane {
             view.set_preview(cx);
             view.set_backend(gitterm_core::chat::types::AgentBackend::Claude, cx);
             view.set_checkout(saved.cwd.clone(), cx);
-            if controller.live {
+            if controller.live && load_defaults {
                 let selection = controls::new_chat_selection(cx);
                 view.set_live_launch_settings(&selection, cx);
                 controller.seed_launch(&selection);
-            } else {
+            } else if !controller.live {
                 view.set_read_only(Some("Preview activation unavailable".into()), cx);
             }
             view
@@ -711,7 +722,9 @@ impl ChatPane {
         };
         if pane.controller.live {
             pane.init_live_tab(cx);
-            pane.load_launch_defaults(cx);
+            if load_defaults {
+                pane.load_launch_defaults(false, cx);
+            }
         }
         if let Some(preview) = preview {
             pane.connect_preview_agent(preview, cx);

@@ -180,13 +180,16 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     let facts = ChatFacts {
         checkouts: [&granted, &unrelated]
             .into_iter()
-            .map(|repo| CheckoutTouch {
-                extra: Default::default(),
-                repo: repo.clone(),
-                dir: repo.clone(),
-                branch: None,
-                edits: 1,
-                last: "2000-01-01T00:00:00Z".into(),
+            .map(|repo| {
+                let canonical = repo.canonicalize().unwrap();
+                CheckoutTouch {
+                    extra: Default::default(),
+                    repo: canonical.clone(),
+                    dir: canonical,
+                    branch: None,
+                    edits: 1,
+                    last: "2000-01-01T00:00:00Z".into(),
+                }
             })
             .collect(),
         ..Default::default()

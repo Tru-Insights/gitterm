@@ -289,29 +289,68 @@ impl GitTermAgentService {
     ) -> Result<(PathBuf, Option<PathBuf>), Status> {
         // Canonicalize before reading the catalog or discovering a repository.
         let root = canonical_dir(root, "root")?;
-        let workspaces = self.local_workspaces()?;
-        let mut named = workspaces.iter().filter(|workspace| {
-            workspace.workspace_uid.as_deref() == Some(workspace_id)
-                || workspace.name == workspace_id
-        });
-        let ambiguous =
-            || Status::permission_denied("workspace is missing or ambiguous on this host");
-        let grants = match named.next() {
-            Some(workspace) if named.next().is_none() => Self::checkout_grants(workspace),
-            // Legacy remote rows used a root path in place of a workspace id.
-            None if Path::new(workspace_id).is_absolute() => {
-                let mut containing = workspaces
-                    .iter()
-                    .map(Self::checkout_grants)
-                    .filter(|grants| root.ancestors().any(|ancestor| grants.contains(ancestor)));
-                containing
-                    .next()
-                    .filter(|_| containing.next().is_none())
-                    .ok_or_else(ambiguous)?
-            }
-            _ => return Err(ambiguous()),
+        let grants = if Path::new(workspace_id).is_absolute() {
+            self.path_workspace_grants(workspace_id, &self.local_workspaces()?)?
+        } else {
+            Self::checkout_grants(&self.admitted_workspace(|workspace| {
+                workspace.workspace_uid.as_deref() == Some(workspace_id)
+                    || workspace.name == workspace_id
+            })?)
         };
         Self::workspace_git_checkout(root, &grants)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn path_workspace_grants(
+        &self,
+        workspace_id: &str,
+        workspaces: &[gitterm_core::workspace_config::WorkspaceConfig<String>],
+    ) -> Result<std::collections::BTreeSet<PathBuf>, Status> {
+        let workspace_required = || {
+            Status::with_details(
+                tonic::Code::FailedPrecondition,
+                format!("This folder needs a workspace on {}", self.agent_name),
+                gitterm_core::remote::protocol::WORKSPACE_REQUIRED.into(),
+            )
+        };
+        let selector = canonical_dir(workspace_id, "workspace path").map_err(|error| {
+            if error.code() == tonic::Code::NotFound {
+                workspace_required()
+            } else {
+                error
+            }
+        })?;
+        let mut containing = workspaces
+            .iter()
+            .map(Self::checkout_grants)
+            .filter(|grants| {
+                selector
+                    .ancestors()
+                    .any(|ancestor| grants.contains(ancestor))
+            });
+        let grants = containing.next().ok_or_else(workspace_required)?;
+        if containing.next().is_some() {
+            return Err(Status::permission_denied(
+                "workspace path is ambiguous on this host",
+            ));
+        }
+        Ok(grants)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn authorize_legacy_path(
+        &self,
+        workspace_id: &str,
+        requested: &str,
+    ) -> Result<PathBuf, Status> {
+        let grants = self.path_workspace_grants(workspace_id, &self.local_workspaces()?)?;
+        let root = canonical_dir(requested, "root")?;
+        if !root.ancestors().any(|ancestor| grants.contains(ancestor)) {
+            return Err(Status::permission_denied(
+                "root is outside this workspace's checkout grants",
+            ));
+        }
+        Ok(root)
     }
 
     fn checkout_grants(
@@ -817,23 +856,42 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(response))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn list_dir(
         &self,
         request: Request<ListDirRequest>,
     ) -> Result<Response<ListDirResponse>, Status> {
-        let request = request.into_inner();
-        let response = list_dir_response(request)?;
-        Ok(Response::new(response))
+        let mut request = request.into_inner();
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if Path::new(&request.workspace_id).is_absolute() {
+                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
+                request.root = root.to_string_lossy().into_owned();
+            }
+            list_dir_response(request).map(Response::new)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("list remote directory: {error}")))?
     }
 
     type ReadFileStream = tokio_stream::wrappers::ReceiverStream<Result<ReadFileChunk, Status>>;
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn read_file(
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
-        let request = request.into_inner();
-        let (path, total_size, read_limit) = validate_read_file_request(&request)?;
+        let mut request = request.into_inner();
+        let service = self.clone();
+        let (path, total_size, read_limit) = tokio::task::spawn_blocking(move || {
+            if Path::new(&request.workspace_id).is_absolute() {
+                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
+                request.root = root.to_string_lossy().into_owned();
+            }
+            validate_read_file_request(&request)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
 
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
@@ -1050,13 +1108,27 @@ impl GitTermAgent for GitTermAgentService {
         }))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn start_session(
         &self,
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
+        }
+        if Path::new(&request.workspace_id).is_absolute() {
+            let service = self.clone();
+            let workspace_id = request.workspace_id.clone();
+            let cwd = request.cwd;
+            request.cwd = tokio::task::spawn_blocking(move || {
+                service.authorize_legacy_path(&workspace_id, &cwd)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
         }
         let env = request
             .env
@@ -1431,12 +1503,17 @@ impl GitTermAgent for GitTermAgentService {
                 "agent pairing supports view or act",
             ));
         }
+        if request.chat_start_grant && (self.phone_host.is_none() || !local) {
+            return Err(Status::permission_denied(
+                "new chat grants require the local owner",
+            ));
+        }
         if phone.base_url.is_empty() {
             return Err(Status::failed_precondition("phone listener is not ready"));
         }
         let pairing = phone
             .phones
-            .create_pairing(&request.device_name, requested)
+            .create_pairing_with_grant(&request.device_name, requested, request.chat_start_grant)
             .map_err(|err| {
                 eprintln!("[phone] could not create a pairing: {err}");
                 Status::invalid_argument(err)
@@ -1473,6 +1550,7 @@ impl GitTermAgent for GitTermAgentService {
                 id: phone.id,
                 name: phone.name,
                 scope: phone.scope.label().to_string(),
+                chat_start_grant: phone.chat_start_grant,
                 created_unix_secs: phone.created_unix_secs,
                 last_seen_unix_secs: phone.last_seen_unix_secs,
             })
@@ -2314,12 +2392,25 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             Some(root) => root.clone(),
             None => gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
         };
-        let host = Arc::new(super::phone_http::AgentPhoneHost::new(
-            (*service.claude_chats()).clone(),
-            recordings,
-            root.clone(),
-            dirs::home_dir().ok_or("resolve transcript home directory")?,
-        ));
+        let local = service
+            .local
+            .as_ref()
+            .expect("agent local host installed")
+            .0
+            .clone();
+        let policy_path = config.store_dir.join("config.json");
+        let host = Arc::new(
+            super::phone_http::AgentPhoneHost::new(
+                (*service.claude_chats()).clone(),
+                recordings,
+                root.clone(),
+                dirs::home_dir().ok_or("resolve transcript home directory")?,
+            )
+            .with_phone_settings(
+                move |request| local.start_phone(request),
+                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
+            ),
+        );
         let controller = super::phone_http::AgentPhoneController::new(
             phone_config,
             root.clone(),
@@ -3569,6 +3660,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_iced_probe_leaves_a_saved_chat_read_only_until_a_retry() {
+        use gitterm_core::{remote::phone::claude_chats::ICED_PROBE_FAILED, state_lock::LOCK_FILE};
+
+        let root = tempfile::tempdir().unwrap();
+        let bad_lock = root.path().join(LOCK_FILE);
+        std::fs::create_dir(&bad_lock).unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        start["resume"] = "legacy-provider".into();
+        let open = attach_message("", None, &start.to_string());
+        let (_, mut blocked) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let opened = next_message(&mut blocked).await.opened.unwrap();
+        assert_eq!(opened.read_only_reason.as_deref(), Some(ICED_PROBE_FAILED));
+        assert_eq!(opened.claude_session_id, "legacy-provider");
+        assert!(spawned.lock().unwrap().is_empty());
+
+        std::fs::remove_dir(bad_lock).unwrap();
+        let (_, mut resumed) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        let resumed = next_message(&mut resumed).await.opened.unwrap();
+        assert_eq!(opened.chat_id, resumed.chat_id);
+        assert!(resumed.read_only_reason.is_none());
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn phone_wakes_post_cutover_saved_chat_in_its_saved_mode() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().to_str().unwrap();
@@ -3653,7 +3775,8 @@ mod tests {
         // Check per-chat command admission, including remembered answers, without a pending provider request.
         let service = GitTermAgentService::new("mirror".into())
             .with_workspace_config_root(root.path().into());
-        let start: RemoteClaudeChatStart = serde_json::from_value(start).unwrap();
+        let mut start: RemoteClaudeChatStart = serde_json::from_value(start).unwrap();
+        start.cwd = root.path().canonicalize().unwrap().to_str().unwrap().into();
         let answer = HarnessCommand::Answer {
             request_id: "request".into(),
             decision: RuntimeDecision::Allow {
@@ -3714,6 +3837,58 @@ mod tests {
                 .code(),
             tonic::Code::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn unregistered_legacy_path_requires_a_workspace_before_remote_access() {
+        use gitterm_core::remote::client::rpc_failed;
+
+        let folder = tempfile::tempdir().unwrap();
+        let outside = folder.path().to_str().unwrap().to_owned();
+        let config = tempfile::tempdir().unwrap();
+        workspace_fixture(config.path(), &[]);
+        let service = GitTermAgentService::new("Mini".into())
+            .with_workspace_config_root(config.path().to_path_buf());
+        let git = service
+            .git_status(Request::new(GitStatusRequest {
+                workspace_id: outside.clone(),
+                root: outside.clone(),
+            }))
+            .await
+            .unwrap_err();
+        let directory = service
+            .list_dir(Request::new(ListDirRequest {
+                workspace_id: outside.clone(),
+                root: outside.clone(),
+                current_dir: outside.clone(),
+                show_hidden: false,
+            }))
+            .await
+            .unwrap_err();
+        let terminal = service
+            .start_session(Request::new(StartSessionRequest {
+                workspace_id: outside.clone(),
+                cwd: outside.clone(),
+                kind: "terminal".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        let read = service
+            .read_file(Request::new(ReadFileRequest {
+                workspace_id: outside.clone(),
+                root: outside,
+                path: folder.path().join("sample").to_string_lossy().into_owned(),
+                max_bytes: 1,
+            }))
+            .await
+            .err()
+            .expect("file read requires a host workspace");
+        for error in [git, directory, terminal, read] {
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(error.message(), "This folder needs a workspace on Mini");
+            assert!(rpc_failed("legacy open", error).is_workspace_required());
+        }
     }
 
     #[tokio::test]
@@ -4482,6 +4657,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "view".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -4540,11 +4716,24 @@ mod tests {
             .await
             .iter()
             .any(|c| c == super::super::phone_http::PHONE_HOST_CAPABILITY));
+        let denied = service
+            .create_phone_pairing(local_request(
+                CreatePhonePairingRequest {
+                    device_name: "fixture".into(),
+                    scope: "act".into(),
+                    chat_start_grant: true,
+                },
+                "remote-token",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         let pairing = service
             .create_phone_pairing(local_request(
                 CreatePhonePairingRequest {
                     device_name: "fixture".into(),
                     scope: "full".into(),
+                    chat_start_grant: true,
                 },
                 "own-token",
             ))
@@ -4552,7 +4741,17 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(pairing.pairing_url.starts_with("http://127.0.0.1:"));
-        let paired = controller.phones.redeem(&pairing.code).unwrap();
+        let paired = controller.phones.redeem(&pairing.short_code).unwrap();
+        assert!(paired.phone.chat_start_grant);
+        assert!(
+            service
+                .list_phones(Request::new(ListPhonesRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .phones[0]
+                .chat_start_grant
+        );
         let request = local_request(
             PhoneHostRequest {
                 enabled: Some(false),
@@ -4606,7 +4805,8 @@ mod tests {
             service
                 .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                     device_name: "fixture".into(),
-                    scope: "view".into()
+                    scope: "view".into(),
+                    chat_start_grant: false,
                 }))
                 .await
                 .unwrap_err()
@@ -4646,6 +4846,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "admin".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -4655,6 +4856,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "full".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -4665,6 +4867,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "Fixture phone".into(),
                 scope: "act".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap()

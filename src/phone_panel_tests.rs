@@ -132,6 +132,7 @@ fn phone(id: &str, scope: &str) -> PairedPhoneInfo {
         id: id.into(),
         name: format!("phone {id}"),
         scope: scope.into(),
+        chat_start_grant: false,
         created_unix_secs: 1_800_000_000,
         last_seen_unix_secs: 0,
     }
@@ -595,6 +596,7 @@ fn iced_runs_the_core_calls_against_the_fixture_agent() {
         PhoneRequest::Create {
             device_name: "Work phone".into(),
             scope: "act",
+            chat_start_grant: false,
         }
     );
     let event = agent.runtime.block_on(run_phone_call(call));

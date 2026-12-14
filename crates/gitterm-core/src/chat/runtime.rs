@@ -27,6 +27,7 @@ pub enum RuntimeEvent {
 pub(crate) struct RuntimeCommand {
     pub command: HarnessCommand,
     pub correlation: Option<CommandCorrelation>,
+    pub confirm_setting: bool,
 }
 
 #[cfg(any(feature = "claude-native-host", test))]
@@ -35,6 +36,7 @@ impl From<HarnessCommand> for RuntimeCommand {
         Self {
             command,
             correlation: None,
+            confirm_setting: false,
         }
     }
 }
@@ -310,17 +312,36 @@ impl Session {
         command: HarnessCommand,
         correlation: CommandCorrelation,
     ) -> Result<(), String> {
+        self.send_with_receipt(command, correlation, false)
+    }
+
+    /// Agent settings need Claude's control reply rather than a stdin receipt.
+    pub fn send_setting_correlated(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+    ) -> Result<(), String> {
+        self.send_with_receipt(command, correlation, true)
+    }
+
+    fn send_with_receipt(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+        confirm_setting: bool,
+    ) -> Result<(), String> {
         if !self.supports_correlation {
             return Err("correlated writes require a native Claude host".into());
         }
         #[cfg(not(any(feature = "claude-native-host", test)))]
-        let _ = (command, correlation);
+        let _ = (command, correlation, confirm_setting);
         match &self.commands {
             #[cfg(any(feature = "claude-native-host", test))]
             CommandPort::Local(tx) => tx
                 .send(RuntimeCommand {
                     command,
                     correlation: Some(correlation),
+                    confirm_setting,
                 })
                 .map_err(|_| "the Claude session has exited".to_string()),
             CommandPort::Remote(_) | CommandPort::Closed => {

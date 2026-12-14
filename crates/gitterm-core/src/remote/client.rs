@@ -269,7 +269,21 @@ impl RemoteAgentBackend {
         device_name: String,
         scope: String,
     ) -> Result<PhonePairing, RemoteAgentClientError> {
-        let mut request = Request::new(CreatePhonePairingRequest { device_name, scope });
+        self.create_phone_pairing_with_grant(device_name, scope, false)
+            .await
+    }
+
+    pub async fn create_phone_pairing_with_grant(
+        &self,
+        device_name: String,
+        scope: String,
+        chat_start_grant: bool,
+    ) -> Result<PhonePairing, RemoteAgentClientError> {
+        let mut request = Request::new(CreatePhonePairingRequest {
+            device_name,
+            scope,
+            chat_start_grant,
+        });
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config().endpoint).await?;
         let response = GitTermAgentClient::new(channel)
@@ -310,6 +324,7 @@ impl RemoteAgentBackend {
                 id: phone.id,
                 name: phone.name,
                 scope: phone.scope,
+                chat_start_grant: phone.chat_start_grant,
                 created_unix_secs: phone.created_unix_secs,
                 last_seen_unix_secs: phone.last_seen_unix_secs,
             })
@@ -428,7 +443,7 @@ impl RemoteAgentBackend {
         let response = client
             .list_dir(request)
             .await
-            .map_err(|err| rpc_failed("list_dir", err))?
+            .map_err(|err| workspace_rpc_failed("list_dir", err, &self.config.name))?
             .into_inner();
 
         Ok(RemoteAgentDirectory {
@@ -475,7 +490,7 @@ impl RemoteAgentBackend {
         let mut stream = client
             .read_file(request)
             .await
-            .map_err(|err| rpc_failed("read_file", err))?
+            .map_err(|err| workspace_rpc_failed("read_file", err, &self.config.name))?
             .into_inner();
 
         let mut data = Vec::new();
@@ -519,7 +534,7 @@ impl RemoteAgentBackend {
         let response = client
             .git_status(request)
             .await
-            .map_err(|err| rpc_failed("git_status", err))?
+            .map_err(|err| workspace_rpc_failed("git_status", err, &self.config.name))?
             .into_inner();
 
         let map = |file: super::protocol::v6::GitFileStatus| RemoteAgentGitFile {
@@ -565,7 +580,7 @@ impl RemoteAgentBackend {
         let response = client
             .git_diff(request)
             .await
-            .map_err(|err| rpc_failed("git_diff", err))?
+            .map_err(|err| workspace_rpc_failed("git_diff", err, &self.config.name))?
             .into_inner();
 
         use super::protocol::v6::GitDiffLineKind;
@@ -818,7 +833,7 @@ impl RemoteAgentBackend {
         let response = GitTermAgentClient::new(channel)
             .start_session(request)
             .await
-            .map_err(|err| rpc_failed("start_session", err))?
+            .map_err(|err| workspace_rpc_failed("start_session", err, &self.config.name))?
             .into_inner();
         Ok(session_from_proto(response))
     }
@@ -1199,6 +1214,7 @@ pub struct RemoteAgentClientError {
     message: String,
     not_found: bool,
     failed_precondition: Option<String>,
+    workspace_required: bool,
     transport_unavailable: bool,
     authentication: bool,
 }
@@ -1222,17 +1238,36 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
     let mut error = RemoteAgentClientError::new(format!("{operation} failed: {status:?}"));
     error.failed_precondition =
         (status.code() == tonic::Code::FailedPrecondition).then(|| status.message().to_owned());
+    error.workspace_required = error.failed_precondition.is_some()
+        && status.details() == super::protocol::WORKSPACE_REQUIRED;
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
     error
 }
 
+fn workspace_rpc_failed(
+    operation: &str,
+    status: tonic::Status,
+    host: &str,
+) -> RemoteAgentClientError {
+    let mut error = rpc_failed(operation, status);
+    if error.is_workspace_required() {
+        error.message = format!("This folder needs a workspace on {host}");
+    }
+    error
+}
+
 impl RemoteAgentClientError {
+    pub fn is_workspace_required(&self) -> bool {
+        self.workspace_required
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             not_found: false,
             failed_precondition: None,
+            workspace_required: false,
             transport_unavailable: false,
             authentication: false,
         }
@@ -1243,6 +1278,7 @@ impl RemoteAgentClientError {
             message: message.into(),
             not_found: true,
             failed_precondition: None,
+            workspace_required: false,
             transport_unavailable: false,
             authentication: false,
         }
@@ -1284,6 +1320,18 @@ impl Error for RemoteAgentClientError {}
 #[cfg(test)]
 mod ownership_error_tests {
     use super::*;
+
+    #[test]
+    fn workspace_required_names_the_configured_mac() {
+        let status = tonic::Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "This folder needs a workspace on mac-hostname",
+            super::super::protocol::WORKSPACE_REQUIRED.into(),
+        );
+        let error = workspace_rpc_failed("git_status", status, "Mini");
+        assert!(error.is_workspace_required());
+        assert_eq!(error.to_string(), "This folder needs a workspace on Mini");
+    }
 
     #[test]
     fn local_task_owner_precondition_is_typed() {

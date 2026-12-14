@@ -1,0 +1,1237 @@
+//! Blocking macOS cutover check. Keep the returned lease through the final
+//! source read and destination activation.
+use gitterm_core::{
+    atomic_file::write_atomically,
+    codex_exec::{Libproc, Processes},
+    loopback::V6_PORT_BANDS,
+    state_lock::{self, StateLock},
+    tasks::TaskStore,
+    worker_process::macos,
+    workspace_config::WorkspacesFile,
+    workspace_document,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const SHUTDOWN: &str = ".iced-shutdown.json";
+const REQUEST: &str = ".iced-retirement-request.json";
+const GATE_LOCK: &str = ".iced-retirement.lock";
+const WAIT_FOR_EXIT: Duration =
+    gitterm_core::shutdown::TIMEOUT.saturating_add(Duration::from_secs(5));
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Owner {
+    pid: u32,
+    start_us: i64,
+}
+
+impl Owner {
+    fn current(pid: u32) -> Result<Option<Self>, String> {
+        Ok(macos::info(pid)?.map(|info| Self {
+            pid,
+            start_us: info.start_us,
+        }))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Shutdown {
+    owner: Owner,
+    flushed: bool,
+}
+
+/// Iced publishes this while holding its lifetime lock, before normal writes
+/// can start. Only the final shutdown barrier can replace it with success.
+pub fn record_iced_shutdown(root: &Path, flushed: bool) -> Result<(), String> {
+    let pid = std::process::id();
+    let owner = Owner::current(pid)?.ok_or("Iced process identity is unavailable")?;
+    write_record(&root.join(SHUTDOWN), &Shutdown { owner, flushed })
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct QuitRequest {
+    owner: Option<Owner>,
+    previous_record: Option<Owner>,
+    children: Vec<Owner>,
+    ports: Vec<u16>,
+}
+
+#[derive(Debug)]
+#[must_use = "keep the source locks held through the cutover"]
+pub struct IcedQuiescence {
+    source: PathBuf,
+    _locks: Option<[StateLock; 3]>,
+}
+
+impl IcedQuiescence {
+    pub fn source_root(&self) -> &Path {
+        &self.source
+    }
+}
+
+/// Prove the Iced source is quiescent and fence its cooperating writers.
+/// Call on a blocking thread. A missing source is quiescent without a lock.
+/// For an existing source, dropping the lease allows legacy writes again.
+pub fn acquire(source: &Path) -> Result<IcedQuiescence, String> {
+    acquire_with(source, &System, WAIT_FOR_EXIT)
+        .map_err(|reason| format!("Iced retirement is blocked. {reason}."))
+}
+
+/// Check for legacy Iced without asking it to quit or taking any store lock.
+pub fn iced_running(root: &Path) -> Result<bool, String> {
+    probe_iced(root).map(|(running, _)| running)
+}
+
+pub(crate) fn probe_iced(root: &Path) -> Result<(bool, Option<StateLock>), String> {
+    probe_iced_with(root, &System)
+}
+
+fn probe_iced_with(
+    root: &Path,
+    system: &impl Inventory,
+) -> Result<(bool, Option<StateLock>), String> {
+    let lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
+        Ok(lock) => Some(lock),
+        Err(state_lock::LockError::Busy { .. }) => None,
+        Err(state_lock::LockError::Io { source, .. })
+            if source.kind() == io::ErrorKind::NotFound && !root.try_exists().unwrap_or(true) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    // GPUI also holds the lifetime lock. Process inventory distinguishes the
+    // owners and covers older Iced builds that used no lifetime lock.
+    let running = system.processes()?.iter().any(Process::is_iced);
+    Ok((running, lock))
+}
+
+#[derive(Debug)]
+struct Process {
+    uid: u32,
+    pid: u32,
+    parent: u32,
+    executable: PathBuf,
+}
+
+impl Process {
+    fn name(&self) -> Option<&str> {
+        self.executable.file_name()?.to_str()
+    }
+
+    fn is_iced(&self) -> bool {
+        matches!(
+            self.name(),
+            Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")
+        )
+    }
+
+    fn is_agent_or_gpui(&self) -> bool {
+        matches!(self.name(), Some("gitterm-v6-agent" | "gitterm-gpui"))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Listener {
+    endpoint: String,
+    port: u16,
+    pid: u32,
+}
+
+trait Inventory {
+    fn processes(&self) -> Result<Vec<Process>, String>;
+    fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String>;
+    fn listeners(&self) -> Result<Vec<Listener>, String>;
+    fn holders(&self, path: &Path) -> Result<Vec<u32>, String>;
+    fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String>;
+}
+
+fn acquire_with(
+    source: &Path,
+    system: &impl Inventory,
+    timeout: Duration,
+) -> Result<IcedQuiescence, String> {
+    let source = state_lock::resolve_root(source)
+        .map_err(|error| format!("resolve legacy root {}: {error}", source.display()))?;
+    let initial = match fs::symlink_metadata(&source) {
+        Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+        Ok(_) => {
+            return Err(format!(
+                "legacy root {} is not a directory",
+                source.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(IcedQuiescence {
+                source,
+                _locks: None,
+            });
+        }
+        Err(error) => return Err(format!("verify legacy root {}: {error}", source.display())),
+    };
+    let cutover = lock(&source, GATE_LOCK, system)?;
+    if cutover.identity() != initial {
+        return Err(format!(
+            "legacy root {} changed while acquiring locks",
+            source.display()
+        ));
+    }
+    let request_path = source.join(REQUEST);
+    let before = system.processes()?;
+    let mut iced = before.iter().filter(|process| process.is_iced());
+    if let Some(process) = iced.next() {
+        let owner = Owner::current(process.pid)?
+            .ok_or_else(|| format!("Iced PID {} exited during discovery", process.pid))?;
+        if let Some(other) = iced.next() {
+            return Err(format!(
+                "multiple Iced processes (PIDs {} and {}); quit them normally",
+                process.pid, other.pid
+            ));
+        }
+        // SAFETY: getuid only reads the calling process's UID.
+        let own_uid = unsafe { libc::getuid() };
+        if process.uid != own_uid {
+            return Err(format!(
+                "Iced PID {} belongs to UID {}",
+                process.pid, process.uid
+            ));
+        }
+        let record = read_record::<Shutdown>(&source.join(SHUTDOWN))?;
+        let known = record.as_ref().is_some_and(|record| record.owner == owner);
+        if !known
+            && !system
+                .holders(&source.join(state_lock::LOCK_FILE))?
+                .contains(&owner.pid)
+        {
+            return Err(format!(
+                "Iced PID {} has an unverified source root; quit it normally",
+                owner.pid
+            ));
+        }
+
+        let mut request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
+        for child in descendants(&before, owner.pid) {
+            if let Some(identity) = Owner::current(child)? {
+                if !request.children.contains(&identity) {
+                    request.children.push(identity);
+                }
+            }
+        }
+        for listener in system.listeners()? {
+            if listener.pid == owner.pid && !request.ports.contains(&listener.port) {
+                request.ports.push(listener.port);
+            }
+        }
+        request.owner = Some(owner);
+        request.previous_record = record.map(|record| record.owner);
+        // Persist before requesting Quit so retries retain any receipt and
+        // worker evidence observed while the app was running.
+        write_record(&request_path, &request)?;
+        system.request_quit(process, owner).map_err(|error| {
+            format!(
+                "could not request normal Quit from Iced PID {}: {error}; quit it from its menu",
+                owner.pid
+            )
+        })?;
+        wait_for_exit(owner, timeout)?;
+    }
+
+    let state = lock(&source, state_lock::LOCK_FILE, system)?;
+    let tasks = lock(&source, state_lock::TASK_LOCK_FILE, system)?;
+    let workspaces = lock(&source, workspace_document::LOCK_FILE, system)?;
+    let meta = fs::metadata(&source)
+        .map_err(|error| format!("verify legacy root {}: {error}", source.display()))?;
+    let identity = (meta.dev(), meta.ino());
+    if [&cutover, &state, &tasks, &workspaces]
+        .iter()
+        .any(|lock| lock.identity() != identity)
+    {
+        return Err(format!(
+            "legacy root {} changed while acquiring locks",
+            source.display()
+        ));
+    }
+
+    let after = system.processes()?;
+    let listeners = system.listeners()?;
+    let request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
+    verify_iced_listeners(&request, &after, &listeners)?;
+    if let Some(process) = after.iter().find(|process| process.is_iced()) {
+        return Err(format!("Iced PID {} is still running", process.pid));
+    }
+    verify_flush(&source, &request)?;
+    verify_workers(&source, &request, &after)?;
+    verify_profile(&source, system, &listeners)?;
+
+    if request.owner.is_some() {
+        fs::remove_file(&request_path).map_err(|error| {
+            format!(
+                "clear satisfied quit request {}: {error}",
+                request_path.display()
+            )
+        })?;
+    }
+    Ok(IcedQuiescence {
+        source,
+        _locks: Some([state, tasks, workspaces]),
+    })
+}
+
+fn verify_iced_listeners(
+    request: &QuitRequest,
+    processes: &[Process],
+    listeners: &[Listener],
+) -> Result<(), String> {
+    let Some(owner) = request.owner else {
+        return Ok(());
+    };
+    let process = processes.iter().find(|process| process.pid == owner.pid);
+    if owner.pid == std::process::id()
+        || process.is_none_or(|process| process.is_agent_or_gpui() || !process.is_iced())
+    {
+        return Ok(());
+    }
+    if let Some(listener) = listeners.iter().find(|listener| {
+        listener.pid == owner.pid
+            && (V6_PORT_BANDS.contains(&listener.port) || request.ports.contains(&listener.port))
+    }) {
+        if Owner::current(owner.pid)? == Some(owner) {
+            return Err(format!(
+                "old listener {} is held by Iced PID {}; close its owner",
+                listener.endpoint, owner.pid
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn descendants(processes: &[Process], parent: u32) -> Vec<u32> {
+    let mut by_parent = HashMap::<_, Vec<_>>::new();
+    for process in processes {
+        by_parent
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
+    }
+    let mut pending = vec![parent];
+    let mut seen = HashSet::from([parent]);
+    let mut descendants = Vec::new();
+    while let Some(pid) = pending.pop() {
+        for child in by_parent.remove(&pid).unwrap_or_default() {
+            if seen.insert(child) {
+                descendants.push(child);
+                pending.push(child);
+            }
+        }
+    }
+    descendants
+}
+
+fn wait_for_exit(owner: Owner, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Owner::current(owner.pid)? == Some(owner) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Iced PID {} has not exited; finish its normal Quit and wait for its saves",
+                owner.pid
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    Ok(())
+}
+
+fn lock(source: &Path, name: &str, system: &impl Inventory) -> Result<StateLock, String> {
+    StateLock::acquire_named_in_existing_root(source, name).map_err(|error| {
+        let path = source.join(name);
+        if matches!(error, state_lock::LockError::Busy { .. }) {
+            let owners = match system.holders(&path) {
+                Ok(pids) if !pids.is_empty() => format!("open by PIDs {pids:?}"),
+                _ => "owner unverified".into(),
+            };
+            return format!(
+                "legacy lock {} is busy ({owners}); quit its owner",
+                path.display()
+            );
+        }
+        format!("verify legacy lock {}: {error}", path.display())
+    })
+}
+
+fn verify_flush(source: &Path, request: &QuitRequest) -> Result<(), String> {
+    let status = read_record::<Shutdown>(&source.join(SHUTDOWN))?;
+    // Older Iced builds have no receipt. The caller has already checked
+    // that Iced exited and acquired its lifetime and store locks.
+    if status.is_none() && request.previous_record.is_none() {
+        return Ok(());
+    }
+    let Some(expected) = request
+        .owner
+        .or_else(|| status.as_ref().map(|status| status.owner))
+    else {
+        return Ok(());
+    };
+    if status.is_some_and(|status| {
+        status.flushed
+            && (status.owner == expected || Some(status.owner) != request.previous_record)
+    }) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Iced PID {} has no verified shutdown flush for {}; reopen a compatible Iced build on that root and quit normally after resolving save errors",
+            expected.pid,
+            source.display()
+        ))
+    }
+}
+
+fn verify_workers(
+    source: &Path,
+    request: &QuitRequest,
+    processes: &[Process],
+) -> Result<(), String> {
+    for owner in &request.children {
+        if Owner::current(owner.pid)? == Some(*owner) {
+            return Err(format!(
+                "Iced child PID {} is still running; close it normally",
+                owner.pid
+            ));
+        }
+    }
+    let task_path = TaskStore::path_for_config_root(source);
+    match fs::symlink_metadata(&task_path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        Ok(_) => {
+            return Err(format!(
+                "unverified task store file {}",
+                task_path.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "verify task store {}: {error}",
+                task_path.display()
+            ))
+        }
+    }
+    let store = TaskStore::load(task_path)
+        .map_err(|error| format!("verify legacy task workers: {error}"))?;
+    let pids: HashSet<_> = processes.iter().map(|process| process.pid).collect();
+    for task in store.tasks() {
+        for session in &task.sessions {
+            if let Some(identity) = &session.launch_identity {
+                let start_us = identity
+                    .birth
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|start| *start > 0);
+                if identity.pid <= 1 || identity.pid > i32::MAX as u32 || start_us.is_none() {
+                    return Err(format!(
+                        "unverified worker {} (task {}, PID {})",
+                        session.task_session_id, task.task_id, identity.pid
+                    ));
+                }
+                if pids.contains(&identity.pid)
+                    && Owner::current(identity.pid)?
+                        .is_some_and(|owner| Some(owner.start_us) == start_us)
+                {
+                    return Err(format!(
+                        "worker {} (task {}, PID {}) is still running; close it normally",
+                        session.task_session_id, task.task_id, identity.pid
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(document) = read_record::<WorkspacesFile>(&source.join("workspaces.json"))? {
+        for workspace in document.workspaces {
+            if let Some(tab) = workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.worker_shutdown_refused)
+            {
+                return Err(format!(
+                    "unverified worker in workspace {} (task {}, session {}); resolve the worker in Iced and quit normally",
+                    workspace.name,
+                    tab.task_id.as_deref().unwrap_or("unknown"),
+                    tab.task_session_id.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_profile(
+    source: &Path,
+    system: &impl Inventory,
+    listeners: &[Listener],
+) -> Result<(), String> {
+    let profile = source.join("browser-profile");
+    let profile_id = match fs::symlink_metadata(&profile) {
+        Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+        Ok(_) => {
+            return Err(format!(
+                "unverified browser profile directory {}",
+                profile.display()
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "verify browser profile {}: {error}",
+                profile.display()
+            ))
+        }
+    };
+    let lock = profile.join("SingletonLock");
+    match fs::read_link(&lock) {
+        Ok(target) => {
+            let pid = target
+                .to_str()
+                .and_then(|name| name.rsplit_once('-'))
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
+                .filter(|pid| *pid > 1 && *pid <= i32::MAX as u32)
+                .ok_or_else(|| format!("unverified browser profile owner in {}", lock.display()))?;
+            if is_profile_chrome(profile_id, system, pid)? {
+                return Err(format!(
+                    "browser profile {} has live Chrome owner PID {pid}; close the browser normally",
+                    profile.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "verify browser profile owner at {}: {error}",
+                lock.display()
+            ))
+        }
+    }
+
+    let port_path = profile.join("DevToolsActivePort");
+    let port = match read_regular(&port_path) {
+        Ok(Some(contents)) => std::str::from_utf8(&contents)
+            .ok()
+            .and_then(|contents| contents.lines().next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "unverified browser debug endpoint in {}",
+                    port_path.display()
+                )
+            }),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!(
+            "read browser debug endpoint {}: {error}",
+            port_path.display()
+        )),
+    }?;
+    for listener in listeners
+        .iter()
+        .filter(|listener| Some(listener.port) == port)
+    {
+        if is_profile_chrome(profile_id, system, listener.pid)? {
+            return Err(format!(
+                "browser profile {} still has a Chrome listener at {} (PID {}); close the browser normally",
+                profile.display(), listener.endpoint, listener.pid
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_profile_chrome(
+    profile_id: (u64, u64),
+    system: &impl Inventory,
+    pid: u32,
+) -> Result<bool, String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Ok(false);
+    }
+    // The managed Chrome launcher sets one argv item with the complete path.
+    // Read it directly so a profile path with spaces keeps its boundaries.
+    let Some(argv) = system.chrome_argv(pid)? else {
+        return Ok(false);
+    };
+    Ok(argv
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| arg.strip_prefix("--user-data-dir="))
+        .last()
+        .filter(|path| Path::new(path).is_absolute())
+        .is_some_and(|path| {
+            fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == profile_id)
+        }))
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match read_regular(path) {
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("decode {}: {error}", path.display())),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
+fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("expected a regular file with one link"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn write_record(path: &Path, record: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|error| format!("encode {}: {error}", path.display()))?;
+    write_atomically(path, &bytes)?;
+    // Flush the contents and rename before exposing startup or sending Quit.
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| fs::File::open(path.parent().unwrap())?.sync_all())
+        .map_err(|error| format!("sync {}: {error}", path.display()))
+}
+
+struct System;
+
+impl Inventory for System {
+    fn processes(&self) -> Result<Vec<Process>, String> {
+        let output = command_output("/bin/ps", &["-ww", "-axo", "uid=,pid=,ppid=,comm="])?;
+        if output.is_empty() {
+            return Err("empty process inventory".into());
+        }
+        output
+            .lines()
+            .map(|line| parse_process(line).ok_or("unrecognized process inventory row".into()))
+            .collect()
+    }
+
+    fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String> {
+        let Some(process) = macos::recorded_launch_info(pid)? else {
+            return Ok(None);
+        };
+        if !crate::browser_control::is_chrome_process(pid) {
+            return Ok(None);
+        }
+        let argv = Libproc.argv(pid);
+        if macos::recorded_launch_info(pid)?
+            .is_none_or(|current| current.start_us != process.start_us)
+        {
+            return Ok(None);
+        }
+        argv.map(Some)
+    }
+
+    fn listeners(&self) -> Result<Vec<Listener>, String> {
+        parse_listeners(&command_output(
+            "/usr/sbin/netstat",
+            &["-anv", "-p", "tcp"],
+        )?)
+    }
+
+    fn holders(&self, path: &Path) -> Result<Vec<u32>, String> {
+        let output = Command::new("/usr/sbin/lsof")
+            .args(["-Fp", "--"])
+            .arg(path)
+            .output()
+            .map_err(|error| format!("inventory owners of {}: {error}", path.display()))?;
+        // lsof exits 1 when the file exists but has no open descriptors.
+        if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(format!(
+                "could not inventory owners of {} ({})",
+                path.display(),
+                output.status
+            ));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.starts_with('f'))
+            .map(|line| {
+                line.strip_prefix('p')
+                    .and_then(|pid| pid.parse().ok())
+                    .ok_or_else(|| format!("unrecognized owner inventory for {}", path.display()))
+            })
+            .collect()
+    }
+
+    fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String> {
+        native_quit(process, owner)
+    }
+}
+
+fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| format!("run {program}: {error}"))?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "{program} inventory failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|error| format!("decode {program} inventory: {error}"))
+}
+
+fn parse_process(line: &str) -> Option<Process> {
+    let mut rest = line.trim_start();
+    let mut number = || {
+        let (value, tail) = rest.split_once(char::is_whitespace)?;
+        rest = tail.trim_start();
+        value.parse().ok()
+    };
+    Some(Process {
+        uid: number()?,
+        pid: number()?,
+        parent: number()?,
+        executable: PathBuf::from(rest),
+    })
+}
+
+fn parse_listeners(netstat: &str) -> Result<Vec<Listener>, String> {
+    let mut lines = netstat.lines();
+    let Some(header) = lines.find(|line| line.starts_with("Proto ")) else {
+        return Err("missing macOS TCP inventory header".into());
+    };
+    // Current netstat writes a process name and PID together. Read from the
+    // right so a space in the process name does not shift the owner column.
+    let fields: Vec<_> = header.split_whitespace().collect();
+    let owner_column = fields
+        .iter()
+        .rev()
+        .position(|column| matches!(*column, "process:pid" | "pid"))
+        .ok_or("missing owner column in macOS TCP inventory")?;
+    lines
+        .filter_map(|line| {
+            let columns: Vec<_> = line.split_whitespace().collect();
+            if columns.get(5) != Some(&"LISTEN") {
+                return None;
+            }
+            let listener = (|| {
+                let owner = columns.iter().rev().nth(owner_column)?;
+                let pid = owner.rsplit_once(':').map_or(*owner, |(_, pid)| pid);
+                Some(Listener {
+                    endpoint: columns[3].into(),
+                    port: columns[3].rsplit_once('.')?.1.parse().ok()?,
+                    pid: u32::try_from(pid.parse::<i32>().ok()?).unwrap_or(0),
+                })
+            })();
+            Some(listener.ok_or("unrecognized macOS TCP listening endpoint".into()))
+        })
+        .collect()
+}
+
+fn native_quit(process: &Process, owner: Owner) -> Result<(), String> {
+    use objc2::{class, msg_send, msg_send_id, rc::autoreleasepool, runtime::AnyObject};
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    // SAFETY: a writable PROC_PIDPATHINFO_MAXSIZE buffer is supplied. Only
+    // use the result after checking success and the terminating NUL.
+    let mut buffer = [0u8; 4096];
+    let pid = i32::try_from(owner.pid).map_err(|error| error.to_string())?;
+    if unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) } <= 0 {
+        return Err(format!(
+            "verify Iced executable: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let actual = CStr::from_bytes_until_nul(&buffer).map_err(|error| error.to_string())?;
+    let actual = Path::new(std::ffi::OsStr::from_bytes(actual.to_bytes()));
+    if !process.is_iced()
+        || fs::canonicalize(actual)
+            .ok()
+            .zip(fs::canonicalize(&process.executable).ok())
+            .is_none_or(|(actual, observed)| actual != observed)
+    {
+        return Err("Iced executable identity is unverified".into());
+    }
+    autoreleasepool(|_| {
+        // SAFETY: NSRunningApplication's documented class method and
+        // instance methods are thread-safe. The retained object is tied to
+        // that application instance rather than a reused numeric PID.
+        unsafe {
+            let app: Option<objc2::rc::Retained<AnyObject>> = msg_send_id![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+            let app = app.ok_or("the process is not registered for native Quit")?;
+            let app_pid: libc::pid_t = msg_send![&*app, processIdentifier];
+            if app_pid != pid || Owner::current(owner.pid)? != Some(owner) {
+                return Err("Iced process identity changed".into());
+            }
+            let sent: objc2::runtime::Bool = msg_send![&*app, terminate];
+            if !sent.as_bool() {
+                return Err("macOS declined the normal Quit request".into());
+            }
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        io::{BufRead, BufReader, Write},
+        process::{Child, Stdio},
+    };
+
+    const CHILD_ROOT: &str = "GITTERM_ICED_RETIREMENT_FIXTURE_ROOT";
+    const CHILD_WITHOUT_RECEIPT: &str = "GITTERM_ICED_RETIREMENT_FIXTURE_WITHOUT_RECEIPT";
+
+    #[test]
+    fn iced_fixture_process() {
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+            return;
+        };
+        let _state = StateLock::acquire(&root).unwrap();
+        let _task = StateLock::acquire_named(&root, state_lock::TASK_LOCK_FILE).unwrap();
+        let records_shutdown = std::env::var_os(CHILD_WITHOUT_RECEIPT).is_none();
+        if records_shutdown {
+            record_iced_shutdown(&root, false).unwrap();
+        }
+        // The serial test harness writes a status prefix without a newline.
+        println!("\nREADY");
+        io::stdout().flush().unwrap();
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).unwrap() == 0 {
+            return;
+        }
+        assert_eq!(input.trim(), "quit");
+        let document = WorkspacesFile::<String>::default();
+        let saved =
+            workspace_document::commit_for_shutdown(&root.join("workspaces.json"), None, &document);
+        if saved.is_ok() && records_shutdown {
+            record_iced_shutdown(&root, true).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        owner: Option<Owner>,
+        child: RefCell<Option<Child>>,
+        reaper: RefCell<Option<std::thread::JoinHandle<()>>>,
+        refuse_quit: Cell<bool>,
+        stall_quit: Cell<bool>,
+        listeners: Vec<Listener>,
+        chrome_pid: Option<u32>,
+        argv: Vec<String>,
+    }
+
+    impl Fixture {
+        fn spawn(root: &Path) -> Self {
+            Self::spawn_iced(root, true)
+        }
+
+        fn spawn_iced(root: &Path, records_shutdown: bool) -> Self {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "iced_retirement::tests::iced_fixture_process",
+                    "--nocapture",
+                ])
+                .env(CHILD_ROOT, root);
+            if !records_shutdown {
+                command.env(CHILD_WITHOUT_RECEIPT, "1");
+            }
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            assert!(output.by_ref().lines().any(|line| line.unwrap() == "READY"));
+            child.stdout = Some(output.into_inner());
+            let owner = Owner::current(child.id()).unwrap();
+            assert!(owner.is_some());
+            let mut fixture = Self::default();
+            fixture.owner = owner;
+            *fixture.child.get_mut() = Some(child);
+            fixture
+        }
+
+        fn begin_quit(&self) {
+            if let Some(mut child) = self.child.borrow_mut().take() {
+                child.stdin.take().unwrap().write_all(b"quit\n").unwrap();
+                *self.reaper.borrow_mut() = Some(std::thread::spawn(move || {
+                    assert!(child.wait().unwrap().success());
+                }));
+            }
+        }
+
+        fn finish(&self) {
+            self.begin_quit();
+            if let Some(reaper) = self.reaper.borrow_mut().take() {
+                reaper.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.get_mut().take() {
+                drop(child.stdin.take());
+                _ = child.wait();
+            }
+            if let Some(reaper) = self.reaper.get_mut().take() {
+                reaper.join().unwrap();
+            }
+        }
+    }
+
+    impl Inventory for Fixture {
+        fn processes(&self) -> Result<Vec<Process>, String> {
+            let pid = self.child.borrow().as_ref().map(Child::id);
+            Ok(pid
+                .map(|pid| Process {
+                    // SAFETY: getuid only reads the current process's UID.
+                    uid: unsafe { libc::getuid() },
+                    pid,
+                    parent: std::process::id(),
+                    executable: "/isolated/gitterm-v6-bin".into(),
+                })
+                .into_iter()
+                .collect())
+        }
+
+        fn chrome_argv(&self, pid: u32) -> Result<Option<Vec<String>>, String> {
+            Ok((self.chrome_pid == Some(pid)).then(|| self.argv.clone()))
+        }
+
+        fn listeners(&self) -> Result<Vec<Listener>, String> {
+            Ok(self.listeners.clone())
+        }
+
+        fn holders(&self, _: &Path) -> Result<Vec<u32>, String> {
+            Ok(self.owner.map(|owner| owner.pid).into_iter().collect())
+        }
+
+        fn request_quit(&self, _: &Process, owner: Owner) -> Result<(), String> {
+            assert_eq!(self.owner, Some(owner));
+            if self.refuse_quit.get() {
+                return Err("fixture quit error".into());
+            }
+            if !self.stall_quit.get() {
+                self.begin_quit();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn probe_leaves_iced_and_the_task_lock_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        let (running, _) = probe_iced_with(root.path(), &fixture).unwrap();
+        assert!(running);
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join(REQUEST).exists());
+        assert!(matches!(
+            StateLock::acquire_named(root.path(), state_lock::TASK_LOCK_FILE),
+            Err(state_lock::LockError::Busy { .. })
+        ));
+    }
+
+    #[test]
+    fn live_iced_holds_the_gate_until_normal_quit_and_workspace_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        fixture.stall_quit.set(true);
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(error.contains("has not exited"), "{error}");
+        assert!(matches!(
+            StateLock::acquire(root.path()),
+            Err(state_lock::LockError::Busy { .. })
+        ));
+
+        fixture.stall_quit.set(false);
+        let lease = acquire_with(root.path(), &fixture, Duration::from_secs(2)).unwrap();
+        assert_eq!(lease.source_root(), root.path().canonicalize().unwrap());
+        assert!(root.path().join("workspaces.json").is_file());
+        for file in [
+            state_lock::LOCK_FILE,
+            state_lock::TASK_LOCK_FILE,
+            workspace_document::LOCK_FILE,
+        ] {
+            assert!(
+                StateLock::try_acquire(root.path(), file).unwrap().is_none(),
+                "{file}"
+            );
+        }
+        drop(lease);
+        assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_quit_error_keeps_the_gate_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        fixture.refuse_quit.set(true);
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(error.contains("fixture quit error"), "{error}");
+        fixture.finish();
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn lock_verified_iced_without_a_receipt_can_quit_and_release_the_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn_iced(root.path(), false);
+        assert!(!root.path().join(SHUTDOWN).exists());
+
+        let lease = acquire_with(root.path(), &fixture, Duration::from_secs(2)).unwrap();
+        fixture.finish();
+        assert!(root.path().join("workspaces.json").is_file());
+        assert!(!root.path().join(SHUTDOWN).exists());
+        assert!(!root.path().join(REQUEST).exists());
+        assert!(StateLock::try_acquire(root.path(), state_lock::LOCK_FILE)
+            .unwrap()
+            .is_none());
+        drop(lease);
+        assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn an_exit_after_a_failed_flush_blocks_even_on_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        let document = root.path().join("workspaces.json");
+        fs::create_dir(&document).unwrap();
+        for failure in 0..2 {
+            let error = acquire_with(root.path(), &fixture, Duration::from_secs(2)).unwrap_err();
+            assert!(
+                error.contains("no verified shutdown flush"),
+                "{failure}: {error}"
+            );
+        }
+        assert!(document.is_dir());
+        fs::remove_dir(&document).unwrap();
+        let restarted = Fixture::spawn(root.path());
+        assert!(acquire_with(root.path(), &restarted, Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn an_older_iced_exit_cannot_reuse_a_previous_shutdown_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        write_record(
+            &root.path().join(SHUTDOWN),
+            &Shutdown {
+                owner: Owner {
+                    pid: 1234,
+                    start_us: i64::MAX,
+                },
+                flushed: true,
+            },
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("workspaces.json")).unwrap();
+
+        // The older executable was seen holding the lifetime lock, then
+        // exited without publishing its own receipt, even after a clock adjustment.
+        let error = acquire_with(root.path(), &fixture, Duration::from_secs(2)).unwrap_err();
+        assert!(error.contains("no verified shutdown flush"), "{error}");
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(error.contains("no verified shutdown flush"), "{error}");
+    }
+
+    #[test]
+    fn a_busy_named_task_lock_blocks_without_iced() {
+        let root = tempfile::tempdir().unwrap();
+        let task = StateLock::acquire_named(root.path(), state_lock::TASK_LOCK_FILE).unwrap();
+        let fixture = Fixture::default();
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(error.contains(".agent-tasks.lock"), "{error}");
+        drop(task);
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn only_the_verified_iced_owner_can_block_with_a_v6_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        let owner = fixture.owner.unwrap();
+        let mut request = QuitRequest {
+            owner: Some(owner),
+            ..Default::default()
+        };
+        let mut processes = fixture.processes().unwrap();
+        let listeners = [Listener {
+            endpoint: "127.0.0.1.35030".into(),
+            port: 35_030,
+            pid: owner.pid,
+        }];
+        let error = verify_iced_listeners(&request, &processes, &listeners).unwrap_err();
+        assert!(error.contains("127.0.0.1.35030"), "{error}");
+
+        request.owner.as_mut().unwrap().start_us -= 1;
+        assert!(verify_iced_listeners(&request, &processes, &listeners).is_ok());
+        request.owner = Some(owner);
+        for name in ["gitterm-v6-agent", "gitterm-gpui", "unrelated"] {
+            processes[0].executable.set_file_name(name);
+            assert!(
+                verify_iced_listeners(&request, &processes, &listeners).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_root_is_quiescent_without_creating_directories_or_locks() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("missing/state");
+        let lease = acquire_with(&root, &Fixture::default(), Duration::ZERO).unwrap();
+        assert_eq!(
+            lease.source_root(),
+            parent.path().canonicalize().unwrap().join("missing/state")
+        );
+        assert!(parent.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn an_unverified_profile_owner_blocks_without_removing_its_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        fs::create_dir(&profile).unwrap();
+        let lock = profile.join("SingletonLock");
+        std::os::unix::fs::symlink("malformed", &lock).unwrap();
+        let error = acquire_with(root.path(), &Fixture::default(), Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains("unverified browser profile owner"),
+            "{error}"
+        );
+        assert_eq!(fs::read_link(lock).unwrap(), Path::new("malformed"));
+    }
+
+    #[test]
+    fn a_singleton_and_debug_port_only_block_for_chrome_on_the_legacy_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        let other = root.path().join("other profile");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&other).unwrap();
+        let pid = std::process::id();
+        let lock = profile.join("SingletonLock");
+        let target = format!("fixture-host-{pid}");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), "35031\n").unwrap();
+        let mut fixture = Fixture::default();
+        fixture.listeners.push(Listener {
+            endpoint: "127.0.0.1.35031".into(),
+            port: 35_031,
+            pid,
+        });
+        fixture.argv.extend([
+            "Google Chrome".into(),
+            format!("--user-data-dir={}", other.display()),
+        ]);
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+        fixture.chrome_pid = Some(pid);
+        assert!(acquire_with(root.path(), &fixture, Duration::ZERO).is_ok());
+        assert_eq!(fs::read_link(&lock).unwrap(), Path::new(&target));
+
+        fixture.argv[1] = format!("--user-data-dir={}", profile.display());
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains(&format!("live Chrome owner PID {pid}")),
+            "{error}"
+        );
+        fs::remove_file(lock).unwrap();
+        let error = acquire_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains("Chrome listener at 127.0.0.1.35031"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_observed_child_keeps_blocking_after_iced_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let child = Owner::current(std::process::id()).unwrap().unwrap();
+        let iced = Owner {
+            pid: 1234,
+            start_us: 1,
+        };
+        write_record(
+            &root.path().join(SHUTDOWN),
+            &Shutdown {
+                owner: iced,
+                flushed: true,
+            },
+        )
+        .unwrap();
+        write_record(
+            &root.path().join(REQUEST),
+            &QuitRequest {
+                owner: Some(iced),
+                children: vec![child],
+                ..QuitRequest::default()
+            },
+        )
+        .unwrap();
+
+        let error = acquire_with(root.path(), &Fixture::default(), Duration::ZERO).unwrap_err();
+        assert!(
+            error.contains(&format!("Iced child PID {} is still running", child.pid)),
+            "{error}"
+        );
+        assert!(root.path().join(REQUEST).is_file());
+    }
+
+    #[test]
+    fn reads_native_inventory_formats_without_treating_connections_as_listeners() {
+        let process = parse_process(
+            " 501   333     1 /Applications/GitTerm V6.app/Contents/MacOS/gitterm-v6-bin",
+        )
+        .unwrap();
+        assert_eq!(process.pid, 333);
+        assert!(process.is_iced());
+        let netstat = "Active Internet connections (including servers)\n\
+            Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat process:pid state options gencnt flags flags1 usecnt rtncnt fltrs\n\
+            tcp4 0 0 127.0.0.1.35030 *.* LISTEN 0 0 131072 131072 GitTerm V6:333 00000 00000002 1 0 0 1 0 0\n\
+            tcp4 0 0 127.0.0.1.34031 127.0.0.1.61200 ESTABLISHED 0 0 131072 131072 GitTerm V6:333 00000 00000002 1 0 0 1 0 0\n\
+            tcp6 0 0 *.35032 *.* LISTEN 0 0 131072 131072 :0 00000 00000002 1 0 0 1 0 0";
+        let listeners = parse_listeners(netstat).unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!((listeners[0].port, listeners[0].pid), (35_030, 333));
+        assert_eq!((listeners[1].port, listeners[1].pid), (35_032, 0));
+        assert!(parse_listeners("inventory denied or truncated").is_err());
+    }
+}

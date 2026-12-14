@@ -228,15 +228,17 @@ impl LocalAgentLink for TransportLink {
             PhoneRequest::List => PhoneReply::List(system_call(|b| {
                 Box::pin(async move { b.list_phones().await.map_err(|e| e.to_string()) })
             })),
-            PhoneRequest::Create { device_name, scope } => {
-                PhoneReply::Pair(system_call(move |b| {
-                    Box::pin(async move {
-                        b.create_phone_pairing(device_name, scope.into())
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                }))
-            }
+            PhoneRequest::Create {
+                device_name,
+                scope,
+                chat_start_grant,
+            } => PhoneReply::Pair(system_call(move |b| {
+                Box::pin(async move {
+                    b.create_phone_pairing_with_grant(device_name, scope.into(), chat_start_grant)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            })),
             PhoneRequest::Revoke { id } => PhoneReply::Revoke(system_call(move |b| {
                 Box::pin(async move { b.revoke_phone(id).await.map_err(|e| e.to_string()) })
             })),

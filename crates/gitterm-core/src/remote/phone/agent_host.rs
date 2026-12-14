@@ -1,11 +1,15 @@
 //! Workspace-owned Claude phone discovery for the headless agent.
 use super::{
     claude_chats::{Chat, ChatAttachment, ChatInfo, ClaudeChatRegistry},
-    phone_http, PhoneHost,
+    phone_http,
+    phones::{PhoneInfo, PhoneRegistry},
+    settings::{self, StartReceipt, StartRequest, StartSelection},
+    PhoneHost,
 };
 use crate::{
     chat::types::AgentBackendConfig,
     chats::ChatIndexEntry,
+    desktop_store::{read_settings, LoadState},
     harness::remote_chat::RemoteClaudeChatStart,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
 };
@@ -185,6 +189,99 @@ pub struct AgentPhoneHost {
     recordings: PathBuf,
     workspace_root: PathBuf,
     transcript_home: PathBuf,
+    settings: Option<AgentPhoneSettings>,
+}
+
+type PhoneStartHandler = dyn Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync;
+
+struct AgentPhoneSettings {
+    start: Arc<PhoneStartHandler>,
+    auto_mode: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub struct PhoneStart<'a> {
+    pub workspace: &'a str,
+    pub pairing: &'a str,
+    pub session_uid: String,
+    pub selection: StartSelection,
+    root: &'a Path,
+    phones: &'a PhoneRegistry,
+    auto_mode: &'a dyn Fn() -> bool,
+}
+
+#[allow(clippy::result_large_err)]
+impl PhoneStart<'_> {
+    pub fn admit(&self) -> Result<WorkspaceConfig<String>, Status> {
+        self.admit_phone()?;
+        enabled_workspace(self.root, self.workspace)
+    }
+
+    pub fn admit_phone(&self) -> Result<PhoneInfo, Status> {
+        let phone = self
+            .phones
+            .get(self.pairing)
+            .ok_or_else(|| Status::unauthenticated("this phone was revoked"))?;
+        settings::require_start(&phone).map_err(Status::permission_denied)?;
+        Ok(phone)
+    }
+
+    pub fn allows_auto(&self) -> bool {
+        (self.auto_mode)()
+    }
+
+    pub fn resolve(
+        &self,
+        phone: &PhoneInfo,
+        workspace: &WorkspaceConfig<String>,
+        allow_auto: bool,
+    ) -> Result<RemoteClaudeChatStart, Status> {
+        let resolved = settings::resolve_start(&host_chat_defaults(self.root), &self.selection)
+            .map_err(Status::invalid_argument)?;
+        settings::admit_start_mode(phone, &resolved.permission_mode, allow_auto)?;
+        let cwd = workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
+        let guidelines = crate::guidelines::for_launch(
+            self.root,
+            Path::new(&cwd),
+            workspace.guidelines_off,
+            crate::guidelines::InstructionFile::Unknown,
+        )
+        .map(|guidelines| guidelines.text);
+        Ok(RemoteClaudeChatStart {
+            cwd,
+            workspace: workspace.name.clone(),
+            workspace_uid: None,
+            session_uid: self.session_uid.clone(),
+            gitterm_tools: true,
+            persist: true,
+            allowed_tools: Vec::new(),
+            model: resolved.model,
+            effort: resolved.effort,
+            permission_mode: resolved.permission_mode,
+            resume: None,
+            chrome: workspace.claude_in_chrome,
+            guidelines,
+        })
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn enabled_workspace(root: &Path, id: &str) -> Result<WorkspaceConfig<String>, Status> {
+    let workspaces = local_workspaces(root).map_err(Status::internal)?;
+    let workspace = agent_workspaces(&workspaces)
+        .find(|ws| ws.name == id)
+        .cloned();
+    workspace.ok_or_else(|| Status::not_found("workspace is unavailable to this phone"))
+}
+
+fn host_chat_defaults(root: &Path) -> crate::settings::ChatDefaults {
+    match read_settings(root) {
+        LoadState::Valid(settings) => settings.chat,
+        LoadState::Missing => Default::default(),
+        LoadState::Refused(error) => {
+            eprintln!("[phone] launch settings refused: {error}");
+            Default::default()
+        }
+    }
 }
 
 struct Catalog {
@@ -206,7 +303,20 @@ impl AgentPhoneHost {
             recordings,
             workspace_root,
             transcript_home,
+            settings: None,
         }
+    }
+
+    pub fn with_phone_settings(
+        mut self,
+        start: impl Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync + 'static,
+        auto_mode: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.settings = Some(AgentPhoneSettings {
+            start: Arc::new(start),
+            auto_mode: Arc::new(auto_mode),
+        });
+        self
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
@@ -404,7 +514,94 @@ impl PhoneHost for AgentPhoneHost {
         if !self.chat_available(&chat) {
             return None;
         }
-        chat.attach(after, true)
+        chat.attach_phone(after)
+    }
+
+    fn capabilities(&self) -> &[&str] {
+        if self.settings.is_some() {
+            settings::CAPABILITIES
+        } else {
+            &[]
+        }
+    }
+
+    fn launch_options(&self, phone: &PhoneInfo, workspace: &str) -> Result<Value, Status> {
+        let workspace = enabled_workspace(&self.workspace_root, workspace)?;
+        workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
+        Ok(settings::launch_options(
+            &host_chat_defaults(&self.workspace_root),
+            phone,
+            self.allow_auto_mode(),
+        ))
+    }
+
+    fn start_chat(
+        &self,
+        phones: &PhoneRegistry,
+        pairing: &str,
+        workspace: &str,
+        request: StartRequest,
+    ) -> Result<StartReceipt, Status> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("new chats are unavailable"))?;
+        let (session_uid, selection) = request.selection().map_err(Status::invalid_argument)?;
+        (settings.start)(PhoneStart {
+            workspace,
+            pairing,
+            session_uid,
+            selection,
+            root: &self.workspace_root,
+            phones,
+            auto_mode: &*settings.auto_mode,
+        })
+    }
+
+    fn running_chat(&self, id: &str) -> Option<Arc<Chat>> {
+        let chat = self.chats.get(id)?;
+        self.chat_available(&chat).then_some(chat)
+    }
+
+    fn allow_auto_mode(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| (settings.auto_mode)())
+    }
+
+    fn device_command(
+        &self,
+        phone: PhoneInfo,
+        phones: Arc<PhoneRegistry>,
+        chat: Arc<Chat>,
+        command: crate::chat::types::HarnessCommand,
+    ) -> super::CommandFuture {
+        if !self.chat_available(&chat) {
+            return Box::pin(async { Err("chat is not running".into()) });
+        }
+        let request = chat.phone_request_instance(&command);
+        let auto = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.auto_mode.clone());
+        Box::pin(async move {
+            let current = phones.get(&phone.id).ok_or("this phone was revoked")?;
+            current.scope.may_send_commands()?;
+            chat.send_phone_with_mode_policy(
+                command,
+                request,
+                Arc::new(move |mode| {
+                    phones.get(&phone.id).is_some_and(|phone| {
+                        settings::admit_mode(
+                            &phone,
+                            mode,
+                            mode == "auto" && auto.as_ref().is_some_and(|read| read()),
+                        )
+                        .is_ok()
+                    })
+                }),
+            )
+        })
     }
 
     fn chat_available(&self, chat: &Chat) -> bool {

@@ -518,7 +518,7 @@ impl ClaudeFrameParser {
 /// Reads a `get_settings` reply after `apply_flag_settings {effortLevel}`.
 /// The flag-settings source holds the session's pinned level (absent once it
 /// is reset); `applied.effort` is what the model actually runs at.
-fn confirm_effort(requested: &Option<String>, body: &Value) -> HarnessEvent {
+pub(super) fn confirm_effort(requested: &Option<String>, body: &Value) -> HarnessEvent {
     let pinned = body["sources"]
         .as_array()
         .into_iter()

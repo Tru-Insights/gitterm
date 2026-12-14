@@ -1746,11 +1746,16 @@ impl crate::Shell {
             records: vec![],
         };
         let remote = self.remote_chat_binding(workspace, cx)?;
-        let local_claude = !saved.is_legacy_remote()
-            && crate::workspace_config::workspace_remote_id(&saved).is_none()
-            && tab.agent_config.as_ref().is_some_and(|config| {
-                config.backend() == gitterm_core::chat::types::AgentBackend::Claude
-            });
+        let claude = tab.agent_config.as_ref().is_some_and(|config| {
+            config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+        });
+        let local_claude = claude
+            && !saved.is_legacy_remote()
+            && crate::workspace_config::workspace_remote_id(&saved).is_none();
+        let fresh_claude = claude
+            && existing.is_none()
+            && tab.chat_session_id.is_none()
+            && !tab.extra.contains_key(crate::local_agent::CHAT_ID);
         let mut tab = tab;
         let remote = if local_claude {
             if let Some(uid) = &saved.workspace_uid {
@@ -1787,6 +1792,9 @@ impl crate::Shell {
         self.install_live_pane(workspace, view.clone(), existing, activate, window, cx);
         if activate && !self.owner.read(cx).workspace_save_pending {
             view.update(cx, |pane, cx| {
+                if fresh_claude && pane.load_launch_defaults(true, cx) {
+                    return;
+                }
                 if let Err(error) = pane.save_durable_open(cx) {
                     pane.show_notice(format!("Save Claude tab: {error:#}"), cx);
                 }

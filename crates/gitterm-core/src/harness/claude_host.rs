@@ -5,8 +5,9 @@ use crate::chat::types::{
     HarnessCommand, HarnessEvent, RuntimeDecision, RuntimeRequestKind, TurnStatus,
 };
 use crate::harness::claude_parser::{
-    control_request_frame, control_response_frame, permission_result, user_message_frame,
-    ClaudeFrameParser, ControlResponseBody, HostRequest, ParsedFrame, SnapshotHook,
+    confirm_effort, control_request_frame, control_response_frame, permission_result,
+    user_message_frame, ClaudeFrameParser, ControlResponseBody, HostRequest, ParsedFrame,
+    SnapshotHook,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -481,6 +482,8 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
         events,
     };
     let mut parser = ClaudeFrameParser::new();
+    let mut setting_receipts = HashMap::new();
+    let mut answered_plan = None;
     let mut pending: HashMap<String, PendingRequest> = HashMap::new();
     // Keep IDs after every resolution/cancellation, until this process exits.
     let mut seen_request_ids = HashSet::new();
@@ -551,6 +554,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                                     cost_usd,
                                     rate_limit,
                                 } => {
+                                    answered_plan = None;
                                     // A queued hook's deadline may already be running.
                                     // Leave room for its bounded baseline capture.
                                     if tokio::time::timeout(Duration::from_secs(5), snapshots.finish()).await.is_err() {
@@ -644,9 +648,13 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                             if pending.remove(&request_id).is_some() {
                                 harness_log(&format!("CLI withdrew request {request_id}"));
                                 io.emit(HarnessEvent::RuntimeRequestResolved { request_id });
+                            } else if answered_plan.as_ref().is_some_and(|(answered, _)| answered == &request_id) {
+                                let (_, correlation) = answered_plan.take().expect("matching exit-plan answer");
+                                io.events.outcome(Some(correlation), DeliveryOutcome::Rejected("Claude withdrew the plan approval".into()));
                             }
                         }
                         ParsedFrame::HostRequestDone { request_id, request, result } => {
+                            let correlation = setting_receipts.remove(&request_id);
                             harness_log(&format!(
                                 "{request:?} ({request_id}) -> {}",
                                 match &result {
@@ -679,8 +687,27 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                                     .await
                                 {
                                     harness_log(&e);
+                                    io.events.outcome(correlation, DeliveryOutcome::Uncertain(e.clone()));
                                     io.emit(HarnessEvent::Error(e));
+                                } else if let Some(correlation) = correlation {
+                                    setting_receipts.insert(id, correlation);
                                 }
+                            } else if correlation.is_some() {
+                                let outcome = match result {
+                                    Err(reason) => DeliveryOutcome::Rejected(reason),
+                                    Ok(body) => match request {
+                                        HostRequest::ConfirmEffort(requested) => match confirm_effort(&requested, &body) {
+                                            HarnessEvent::Error(reason) => DeliveryOutcome::Rejected(reason),
+                                            _ => DeliveryOutcome::Written,
+                                        },
+                                        HostRequest::SetPermissionMode(requested)
+                                            if body["mode"].as_str().is_some_and(|mode| mode != requested) => {
+                                            DeliveryOutcome::Rejected("Claude reported a different permission mode".into())
+                                        }
+                                        _ => DeliveryOutcome::Written,
+                                    },
+                                };
+                                io.events.outcome(correlation, outcome);
                             }
                         }
                         ParsedFrame::Unparsed(line) => {
@@ -697,8 +724,9 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                     io.stdin = None;
                     continue;
                 };
-                let RuntimeCommand { command, correlation } = cmd.into();
+                let RuntimeCommand { command, correlation, confirm_setting } = cmd.into();
                 let writes_stdin = !matches!(&command, HarnessCommand::SetWorkspaceContext(_) | HarnessCommand::Shutdown | HarnessCommand::CloseTab);
+                let mut awaiting_setting = None;
                 let result = match command {
                     HarnessCommand::SendUserMessage(prompt) => {
                         harness_log(&format!(
@@ -723,7 +751,17 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         .await
                     }
                     HarnessCommand::Answer { request_id, decision } => {
-                        io.answer(&mut pending, request_id, decision).await
+                        let plan_answer = correlation.filter(|_| {
+                            matches!(&decision, RuntimeDecision::Allow { .. })
+                                && pending.get(&request_id).is_some_and(|request| {
+                                    matches!(&request.kind, RuntimeRequestKind::Permission { tool_name, .. } if tool_name == "ExitPlanMode")
+                                })
+                        }).map(|correlation| (request_id.clone(), correlation));
+                        let result = io.answer(&mut pending, request_id, decision).await;
+                        if result.is_ok() && plan_answer.is_some() {
+                            answered_plan = plan_answer;
+                        }
+                        result
                     }
                     HarnessCommand::Interrupt => {
                         let id = new_request_id();
@@ -736,6 +774,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         let id = new_request_id();
                         harness_log(&format!("set_permission_mode {mode:?} ({id})"));
                         parser.register_host_request(id.clone(), HostRequest::SetPermissionMode(mode.clone()));
+                        awaiting_setting = Some(id.clone());
                         io.write_delivery(control_request_frame(
                             &id,
                             json!({"subtype": "set_permission_mode", "mode": mode}),
@@ -746,6 +785,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         let id = new_request_id();
                         harness_log(&format!("set_model {model:?} ({id})"));
                         parser.register_host_request(id.clone(), HostRequest::SetModel(model.clone()));
+                        awaiting_setting = Some(id.clone());
                         io.write_delivery(control_request_frame(
                             &id,
                             json!({"subtype": "set_model", "model": model}),
@@ -756,6 +796,7 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                         let id = new_request_id();
                         harness_log(&format!("apply_flag_settings effortLevel={effort:?} ({id})"));
                         parser.register_host_request(id.clone(), HostRequest::SetEffort(effort.clone()));
+                        awaiting_setting = Some(id.clone());
                         io.write_delivery(control_request_frame(
                             &id,
                             json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}),
@@ -784,7 +825,11 @@ pub(crate) async fn run_correlated_session_program<C: Into<RuntimeCommand>>(
                     Ok(()) => DeliveryOutcome::Rejected("command does not write to Claude stdin".into()),
                     Err(error) => error.outcome(),
                 };
-                io.events.outcome(correlation, outcome);
+                if let (true, Some(id), Some(correlation), Ok(())) = (confirm_setting, awaiting_setting, correlation, &result) {
+                    setting_receipts.insert(id, correlation);
+                } else {
+                    io.events.outcome(correlation, outcome);
+                }
                 if let Err(e) = result {
                     harness_log(&e.message);
                     io.emit(HarnessEvent::Error(e.message));
