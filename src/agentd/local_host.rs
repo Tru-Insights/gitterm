@@ -4202,7 +4202,16 @@ mod tests {
             "a closed ACP chat keeps none"
         );
         chats.get("owner-chat").unwrap().request_launch();
-        settle().await;
+        // The launch runs off this task; under full-suite load a fixed number
+        // of yields can check before it is recorded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.lock().unwrap().configs.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the restored chat never launched"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(
             state.lock().unwrap().configs[0].mcp_servers[0].allowed_tools,
             ["mcp__gitterm_tasks__task_get"],
