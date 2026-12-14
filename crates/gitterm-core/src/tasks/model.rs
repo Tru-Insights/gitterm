@@ -412,6 +412,15 @@ pub enum WorkerExitDisposition {
     Stopped,
     TimedOut,
     Interrupted,
+    LaunchFailed,
+    GuardFailed,
+    DrainFailed,
+}
+
+impl WorkerExitDisposition {
+    pub fn proves_drain(self) -> bool {
+        self != Self::DrainFailed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +472,7 @@ pub enum WorkerFolderReleaseDisposition {
     OwnerAttested,
 }
 
-/// The guard creates this record only after its session has drained.
+/// A guard exit outcome. A drain failure requires separate process evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerExitReceipt {

@@ -862,110 +862,6 @@ impl TaskStore {
         self.reconcile_startup(timestamp, reconcile_legacy_delegations)
     }
 
-    /// Reconcile using launch evidence from this store's owning host.
-    /// Missing or unreadable evidence for a potentially live launch fences the checkout.
-    pub fn reconcile_agent_after_restart(
-        &mut self,
-        timestamp: &str,
-        is_live: impl Fn(&LaunchIdentity) -> Result<bool, String>,
-    ) -> Result<usize, TaskStoreError> {
-        self.reconcile_startup(timestamp, |document, timestamp| {
-            let local_tasks: HashMap<_, _> = document
-                .tasks
-                .iter()
-                .filter(|task| {
-                    task.executor == ExecutorTarget::Local
-                        && matches!(
-                            task.workspace.location,
-                            WorkspaceLocationIdentity::Local { .. }
-                        )
-                })
-                .map(|task| (task.task_id.as_str(), task.lifecycle))
-                .collect();
-            let identities: HashMap<_, _> = document
-                .tasks
-                .iter()
-                .filter(|task| local_tasks.contains_key(task.task_id.as_str()))
-                .flat_map(|task| {
-                    task.sessions.iter().filter_map(|session| {
-                        session.launch_identity.as_ref().map(|identity| {
-                            (
-                                (task.task_id.as_str(), session.task_session_id.as_str()),
-                                identity,
-                            )
-                        })
-                    })
-                })
-                .collect();
-            let mut changed = 0;
-            for delegation in &mut document.delegations {
-                if delegation.status == DelegationStatus::Cancelled {
-                    if delegation.worker_recovery_required {
-                        delegation.worker_recovery_required = false;
-                        delegation.updated_at = timestamp.to_string();
-                        changed += 1;
-                    }
-                    continue;
-                }
-                if !delegation.status.is_active() && !delegation.worker_recovery_required {
-                    continue;
-                }
-                let dead = match &delegation.child {
-                    DelegationChild::TaskSession {
-                        task_id,
-                        task_session_id,
-                        ..
-                    } => {
-                        let lifecycle = local_tasks.get(task_id.as_str()).copied();
-                        if task_session_id.is_none() && lifecycle == Some(TaskLifecycle::Queued) {
-                            if delegation.worker_recovery_required {
-                                delegation.worker_recovery_required = false;
-                                delegation.updated_at = timestamp.to_string();
-                                changed += 1;
-                            }
-                            continue;
-                        }
-                        let identity = task_session_id
-                            .as_deref()
-                            .and_then(|session| identities.get(&(task_id.as_str(), session)));
-                        match identity.map(|identity| is_live(identity)) {
-                            Some(Ok(false)) => true,
-                            None if task_session_id.is_some()
-                                && lifecycle.is_some_and(|state| !state.is_active()) =>
-                            {
-                                true
-                            }
-                            evidence => {
-                                if !delegation.worker_recovery_required {
-                                    delegation.worker_recovery_required = true;
-                                    delegation.updated_at = timestamp.to_string();
-                                    changed += 1;
-                                }
-                                if let Some(Err(error)) = evidence {
-                                    eprintln!(
-                                        "[agent] worker {} recovery required: {error}",
-                                        delegation.delegation_id
-                                    );
-                                }
-                                false
-                            }
-                        }
-                    }
-                    _ => true,
-                };
-                if dead {
-                    if delegation.status.is_active() {
-                        delegation.status = DelegationStatus::Interrupted;
-                    }
-                    delegation.worker_recovery_required = false;
-                    delegation.updated_at = timestamp.to_string();
-                    changed += 1;
-                }
-            }
-            changed
-        })
-    }
-
     fn reconcile_startup(
         &mut self,
         timestamp: &str,
@@ -1451,6 +1347,9 @@ impl TaskStore {
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "commit guarded worker exit in";
         let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        if !receipt.disposition.proves_drain() {
+            return Err(error("worker receipt has no drain proof".into()));
+        }
         if self
             .get(task_id)
             .and_then(|task| {

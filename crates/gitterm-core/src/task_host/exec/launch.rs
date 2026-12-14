@@ -445,17 +445,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             }
         };
         if let Err(error) = published {
-            let cleanup = match identity {
-                Ok(Some(identity)) => {
-                    self.terminals
-                        .terminate(&id, &identity, Duration::from_secs(2))
-                        .await
-                }
-                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
-                    Ok(())
-                }
-                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
-            };
+            let cleanup = self.discard_unpublished_worker(&id, identity).await;
             return Err(match cleanup {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; {cleanup}"),
@@ -721,19 +711,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let guarding_delegation = match saved {
             Ok(id) => id,
             Err(error) => {
-                let cleanup = match identity {
-                    Ok(Some(identity)) => {
-                        self.terminals
-                            .terminate(&id, &identity, Duration::from_secs(2))
-                            .await
-                    }
-                    Ok(None)
-                        if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
-                };
+                let cleanup = self.discard_unpublished_worker(&id, identity).await;
                 return Err(match cleanup {
                     Ok(()) => error,
                     Err(cleanup) => format!("{error}; {cleanup}"),
@@ -1069,6 +1047,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             self.host.revoke_caller(&event.session_id);
             let finished = if self.terminals.uses_worker_guard() {
                 self.finish_worker_guard_exit(&task, &event.session_id)
+                    .map(|_| ())
             } else if live.is_some() {
                 self.apply_worker_session_signal(&task, Some((TaskLifecycle::Stopped, None)))
             } else {
@@ -1093,7 +1072,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         Ok(count)
     }
 
-    fn finish_worker_guard_exit(&mut self, task: &str, session: &str) -> Result<(), String> {
+    fn finish_worker_guard_exit(&mut self, task: &str, session: &str) -> Result<bool, String> {
         let recorded_exit = self
             .host
             .store()
@@ -1107,10 +1086,16 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .and_then(|session| session.worker.as_ref())
             .is_some_and(|worker| worker.exit.is_some());
         if recorded_exit {
-            return Ok(());
+            return Ok(true);
         }
         let receipt = match self.terminals.guarded_exit_receipt(session) {
-            Ok(Some(receipt)) => receipt,
+            Ok(Some(receipt)) if receipt.disposition.proves_drain() => receipt,
+            Ok(Some(_)) => {
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
+                return Ok(false);
+            }
             Ok(None) => {
                 eprintln!(
                     "[tasks] {task}: worker guard exited without a drain receipt for {session}"
@@ -1118,14 +1103,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 self.workers
                     .guard_rechecks
                     .push((task.into(), session.into()));
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => {
                 eprintln!("[tasks] {task}: unverified worker exit for {session}: {error}");
                 self.workers
                     .guard_rechecks
                     .push((task.into(), session.into()));
-                return Ok(());
+                return Ok(false);
             }
         };
         if self
@@ -1139,7 +1124,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             self.workers
                 .guard_rechecks
                 .push((task.into(), session.into()));
-            return Ok(());
+            return Ok(false);
         }
         self.host
             .store_mut()
@@ -1150,7 +1135,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if let Err(error) = self.terminals.consume_guarded_exit(session) {
             eprintln!("[tasks] {task}: committed worker exit; {error}");
         }
-        Ok(())
+        Ok(true)
     }
 
     fn check_worker_drain(&self, task: &crate::tasks::TaskRecord) -> Result<(), String> {
@@ -1162,11 +1147,19 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .worker
                 .as_ref()
                 .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+                && !task.worker_folder_releases.iter().any(|release| {
+                    release.fence.session_id.as_deref() == Some(session.task_session_id.as_str())
+                })
                 && self
                     .workers
                     .launched
                     .get(&session.task_session_id)
-                    .is_none_or(|worker| worker.exited || worker.reported_final)
+                    .is_none_or(|worker| {
+                        worker.exited
+                            || worker.reported_final
+                            || worker.closing
+                            || worker.shutdown_refused
+                    })
         });
         if draining {
             return Err(format!(
@@ -1254,21 +1247,27 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 closing.push(session.clone());
             }
         }
-        for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
-            if !self
-                .workers
-                .launched
-                .values()
-                .any(|worker| worker.task_id == task && !worker.closing && worker.live.is_some())
-            {
-                if let Err(error) = self
-                    .host
-                    .store_mut()
-                    .as_mut()
-                    .unwrap()
-                    .record_lifecycle_signal(&task, state, None, &chrono::Utc::now().to_rfc3339())
-                {
-                    errors.push(format!("finalize worker task {task}: {error}"));
+        // Guarded task outcomes are committed with drain evidence, after
+        // the last guarded session settles.
+        if !self.terminals.uses_worker_guard() {
+            for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
+                if !self.workers.launched.values().any(|worker| {
+                    worker.task_id == task && !worker.closing && worker.live.is_some()
+                }) {
+                    if let Err(error) = self
+                        .host
+                        .store_mut()
+                        .as_mut()
+                        .unwrap()
+                        .record_lifecycle_signal(
+                            &task,
+                            state,
+                            None,
+                            &chrono::Utc::now().to_rfc3339(),
+                        )
+                    {
+                        errors.push(format!("finalize worker task {task}: {error}"));
+                    }
                 }
             }
         }
@@ -1284,7 +1283,124 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
 
+    async fn discard_unpublished_worker(
+        &self,
+        id: &str,
+        identity: Result<Option<LaunchIdentity>, String>,
+    ) -> Result<(), String> {
+        match identity {
+            Ok(Some(identity)) if self.terminals.uses_worker_guard() => {
+                let stop = self.terminals.guarded_stop(id, &identity)?;
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(error) = stop.await {
+                        eprintln!("[tasks] discard unpublished guarded worker {id}: {error}");
+                    }
+                });
+                Ok(())
+            }
+            Ok(Some(identity)) => {
+                self.terminals
+                    .terminate(id, &identity, Duration::from_secs(2))
+                    .await
+            }
+            Ok(None) if matches!(self.terminals.state(id), Ok(WorkerState::Exited { .. })) => {
+                Ok(())
+            }
+            _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
+        }
+    }
+
+    pub fn request_guarded_stop(&mut self, session: &str) -> Result<super::GuardStopReply, String> {
+        if let Some(stop) = self.workers.guard_stops.get(session) {
+            return Ok(stop.reply.subscribe());
+        }
+        let worker = self
+            .workers
+            .launched
+            .get_mut(session)
+            .ok_or_else(|| format!("no owned worker session {session}"))?;
+        let wait = worker
+            .identity
+            .as_ref()
+            .ok_or_else(|| "refuse worker shutdown: no launch identity".to_string())
+            .and_then(|identity| self.terminals.guarded_stop(&worker.id, identity));
+        let wait = match wait {
+            Ok(wait) => wait,
+            Err(error) => {
+                worker.closing = false;
+                worker.shutdown_refused = true;
+                return Err(format!("keep worker {session} open: {error}"));
+            }
+        };
+        worker.closing = true;
+        let (reply, receiver) = tokio::sync::watch::channel(None);
+        self.workers.guard_stops.insert(
+            session.to_owned(),
+            super::workers_state::GuardStop {
+                job: tokio::spawn(wait),
+                reply,
+            },
+        );
+        Ok(receiver)
+    }
+
+    pub async fn finish_guarded_stops(&mut self) -> Result<(), String> {
+        let finished = self
+            .workers
+            .guard_stops
+            .iter()
+            .filter(|(_, stop)| stop.job.is_finished())
+            .map(|(session, _)| session.clone())
+            .collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        for session in finished {
+            let stop = self
+                .workers
+                .guard_stops
+                .remove(&session)
+                .expect("finished stop");
+            let result = stop
+                .job
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .and_then(|()| {
+                    let task = self.workers.launched[&session].task_id.clone();
+                    if !self.finish_worker_guard_exit(&task, &session)? {
+                        return Err("worker exited without proof its session drained".into());
+                    }
+                    self.workers.launched.remove(&session);
+                    self.host.revoke_caller(&session);
+                    Ok(())
+                })
+                .map_err(|error| {
+                    let worker = self
+                        .workers
+                        .launched
+                        .get_mut(&session)
+                        .expect("owned worker");
+                    worker.closing = false;
+                    worker.shutdown_refused = true;
+                    format!("keep worker {session} open: {error}")
+                });
+            if let Err(error) = &result {
+                errors.push(error.clone());
+            }
+            stop.reply.send_replace(Some(result));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     pub async fn stop_worker(&mut self, session: &str) -> Result<(), String> {
+        if self.terminals.uses_worker_guard() {
+            self.request_guarded_stop(session)?;
+            return Ok(());
+        }
         let worker = self
             .workers
             .launched
@@ -1304,19 +1420,6 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             worker.closing = false;
             worker.shutdown_refused = true;
             return Err(format!("keep worker {session} open: {error}"));
-        }
-        if self.terminals.uses_worker_guard() {
-            let task = self
-                .workers
-                .launched
-                .get(session)
-                .expect("owned stopped worker")
-                .task_id
-                .clone();
-            self.finish_worker_guard_exit(&task, session)?;
-            self.workers.launched.remove(session);
-            self.host.revoke_caller(session);
-            return Ok(());
         }
         let worker = self.workers.launched.remove(session).unwrap();
         self.host.revoke_caller(session);

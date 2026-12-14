@@ -470,10 +470,16 @@ pub(super) fn resolve_worker(
     disposition: Option<WorkerExitDisposition>,
     timestamp: &str,
 ) {
-    let disposition = if disposition.is_some()
-        && delegation
-            .as_ref()
-            .is_some_and(|row| row.time_limit_reached_at.is_some())
+    let disposition = if matches!(
+        disposition,
+        Some(
+            WorkerExitDisposition::Exited
+                | WorkerExitDisposition::Stopped
+                | WorkerExitDisposition::Interrupted
+        )
+    ) && delegation
+        .as_ref()
+        .is_some_and(|row| row.time_limit_reached_at.is_some())
     {
         Some(WorkerExitDisposition::TimedOut)
     } else {
@@ -484,8 +490,23 @@ pub(super) fn resolve_worker(
         Some(WorkerExitDisposition::Stopped) => "Worker stopped before reporting",
         Some(WorkerExitDisposition::TimedOut) => "Worker stopped at its time limit",
         Some(WorkerExitDisposition::Interrupted) => RESTARTED,
+        Some(WorkerExitDisposition::LaunchFailed) => "Worker provider failed to launch",
+        Some(WorkerExitDisposition::GuardFailed) => {
+            "Worker guard failed before the worker reported"
+        }
+        Some(WorkerExitDisposition::DrainFailed) => {
+            "Worker guard could not drain the worker session"
+        }
         None => "Folder released by local owner attestation",
     };
+    let failed = matches!(
+        disposition,
+        Some(
+            WorkerExitDisposition::LaunchFailed
+                | WorkerExitDisposition::GuardFailed
+                | WorkerExitDisposition::DrainFailed
+        )
+    );
     let interrupted = matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None);
     let mut final_status = task
         .handoff
@@ -547,23 +568,61 @@ pub(super) fn resolve_worker(
         Some(WorkerReportStatus::Done) => TaskLifecycle::Completed,
         Some(WorkerReportStatus::Blocked) => TaskLifecycle::WaitingForInput,
         None if interrupted => TaskLifecycle::Interrupted,
+        None if failed => TaskLifecycle::Failed,
         None => TaskLifecycle::Stopped,
     };
+    let guarded = |session: &TaskSessionRecord| {
+        session
+            .worker
+            .as_ref()
+            .filter(|worker| worker.guarded)
+            .map(|worker| worker.exit)
+    };
+    let released = |session: &TaskSessionRecord| {
+        task.worker_folder_releases.iter().any(|release| {
+            release.fence.session_id.as_deref() == Some(session.task_session_id.as_str())
+        })
+    };
+    let resolving_guard = session_id.is_some_and(|id| {
+        task.sessions
+            .iter()
+            .any(|session| session.task_session_id == id && guarded(session).is_some())
+    });
+    let another_guard_live = task.sessions.iter().any(|session| {
+        Some(session.task_session_id.as_str()) != session_id
+            && guarded(session) == Some(None)
+            && !released(session)
+    });
     let active_matches = task.attempts.iter().any(|attempt| {
         Some(attempt.attempt_id.as_str()) == task.active_attempt_id.as_deref()
-            && attempt
-                .session_ref
-                .as_deref()
-                .is_none_or(|id| Some(id) == session_id)
+            && attempt.session_ref.as_deref().is_none_or(|id| {
+                Some(id) == session_id
+                    || (resolving_guard
+                        && task.sessions.iter().any(|session| {
+                            session.task_session_id == id
+                                && guarded(session).is_some()
+                                && (guarded(session).flatten().is_some() || released(session))
+                        }))
+            })
     });
-    // Terminal records may describe a later or independent historical
-    // outcome. Retain them, including any accepted worker report.
-    if task.lifecycle.is_active() && (active_matches || task.active_attempt_id.is_none()) {
+    // The final live guarded session closes the task even if an earlier
+    // session owns the attempt. Each session and delegation keeps its own outcome.
+    if task.lifecycle.is_active()
+        && !another_guard_live
+        && (active_matches || task.active_attempt_id.is_none())
+    {
         task.lifecycle = lifecycle;
-        task.last_error = (lifecycle == TaskLifecycle::Interrupted).then(|| reason.to_string());
-        if lifecycle == TaskLifecycle::Interrupted {
-            task.attention =
-                TaskAttention::raised(TaskAttentionReason::Interrupted, &task.attention, timestamp);
+        task.last_error = matches!(
+            lifecycle,
+            TaskLifecycle::Failed | TaskLifecycle::Interrupted
+        )
+        .then(|| reason.to_string());
+        if let Some(attention) = match lifecycle {
+            TaskLifecycle::Interrupted => Some(TaskAttentionReason::Interrupted),
+            TaskLifecycle::Failed => Some(TaskAttentionReason::ExecutionFailed),
+            _ => None,
+        } {
+            task.attention = TaskAttention::raised(attention, &task.attention, timestamp);
         }
         if let Some(index) = task.active_attempt_id.as_ref().and_then(|id| {
             task.attempts

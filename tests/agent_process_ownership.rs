@@ -3,8 +3,8 @@
 use gitterm_core::{
     remote::{
         client::{
-            HostAction, LaunchFromUiAction, RemoteAgentBackend, RemoteAgentClientConfig,
-            RemoteAgentClientError, StopTaskAction, TaskControlRequest,
+            CloseWorkerAction, HostAction, LaunchFromUiAction, RemoteAgentBackend,
+            RemoteAgentClientConfig, RemoteAgentClientError, StopTaskAction, TaskControlRequest,
         },
         phone::phones::{PhoneRegistry, PhoneScope},
     },
@@ -987,17 +987,50 @@ async fn verify_scratch_owner_release(
 
 #[tokio::test]
 async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
-    run_worker_restart_fixture(false).await;
+    run_worker_restart_fixture(false, false).await;
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "manual scratch LaunchAgent rehearsal"]
 async fn guarded_worker_recovers_and_resumes_after_launchd_kickstart() {
-    run_worker_restart_fixture(true).await;
+    run_worker_restart_fixture(true, false).await;
 }
 
-async fn run_worker_restart_fixture(use_launchd: bool) {
+#[tokio::test]
+async fn guarded_worker_drains_at_a_real_deadline() {
+    run_worker_restart_fixture(false, true).await;
+}
+
+fn recovery_backup_count(root: &Path) -> usize {
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".task-store-before-worker-recovery-v1-")
+        })
+        .count()
+}
+
+fn receipt_count(root: &Path) -> usize {
+    std::fs::read_dir(root.join("worker-exit-receipts"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        })
+        .count()
+}
+
+async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     let scratch = if use_launchd {
         tempfile::Builder::new()
             .prefix("launchd-binary-")
@@ -1145,7 +1178,10 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
             brief: "Recover a worker".into(),
             target: None,
             previous: None,
-            options: Default::default(),
+            options: gitterm_core::tasks::DelegationRunOptions {
+                time_limit_minutes: deadline.then_some(1),
+                ..Default::default()
+            },
         },
         now,
     );
@@ -1178,6 +1214,7 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
     if let DelegationChild::TaskSession { task_id, .. } = &mut report_delegation.child {
         *task_id = reported.task_id.clone();
     }
+    report_delegation.options.time_limit_minutes = None;
     let report_round = report_delegation.delegation_id.clone();
     let mut store = TaskStore::load(desktop.join("tasks.json")).unwrap();
     store.insert(task).unwrap();
@@ -1383,20 +1420,121 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
     assert_ne!(guard, first_pid);
     assert_eq!(unsafe { libc::getsid(descendant) }, guard as i32);
     assert_eq!(unsafe { libc::getpgid(descendant) }, descendant);
-    tokio::join!(
+    if deadline {
+        let end = tokio::time::Instant::now() + Duration::from_secs(75);
+        tokio::time::timeout_at(end, async {
+            loop {
+                let store = read().unwrap();
+                let task = store.get(task_id).unwrap();
+                if task.sessions[0].worker.as_ref().unwrap().exit.is_some() {
+                    assert_eq!(
+                        task.sessions[0].worker.as_ref().unwrap().exit,
+                        Some(gitterm_core::tasks::WorkerExitDisposition::TimedOut)
+                    );
+                    assert!(store
+                        .delegation(&first_round)
+                        .unwrap()
+                        .time_limit_reached_at
+                        .is_some());
+                    assert_eq!(task.lifecycle, TaskLifecycle::Stopped);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("real guarded time limit");
+        stage5_wait("deadline drained the descendant", || {
+            (unsafe { libc::getsid(descendant) } != guard as i32).then_some(())
+        })
+        .await;
+        // Let the remaining scratch guards drain before discarding the fixture.
         stage5_handoff(
             &reporter,
             "reported-worker",
-            "Done before Stage 5 crash",
-            "done"
-        ),
+            "Deadline fixture completed",
+            "done",
+        )
+        .await;
         stage5_handoff(
             &standalone,
             "standalone-worker",
-            "Blocked before Stage 5 crash",
-            "blocked"
-        ),
-    );
+            "Deadline fixture completed",
+            "done",
+        )
+        .await;
+        stage5_wait("deadline fixture workers drained", || {
+            let store = read()?;
+            ["reported-worker", "standalone-worker"]
+                .iter()
+                .all(|id| {
+                    store.get(id).unwrap().sessions[0]
+                        .worker
+                        .as_ref()
+                        .unwrap()
+                        .exit
+                        .is_some()
+                })
+                .then_some(())
+        })
+        .await;
+        serve.shutdown().await;
+        return;
+    }
+
+    let standalone_identity = read().unwrap().get("standalone-worker").unwrap().sessions[0]
+        .launch_identity
+        .clone()
+        .unwrap();
+    let standalone_id = read().unwrap().get("standalone-worker").unwrap().sessions[0]
+        .task_session_id
+        .clone();
+    let paused_stop = (!use_launchd).then(|| PausedFixtureGuard::pause(standalone_identity));
+    let reports = async {
+        // Give the Close request time to reach the executor before reporting.
+        if paused_stop.is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                stage5_handoff(
+                    &reporter,
+                    "reported-worker",
+                    "Done before Stage 5 crash",
+                    "done"
+                ),
+                stage5_handoff(
+                    &standalone,
+                    "standalone-worker",
+                    "Blocked before Stage 5 crash",
+                    "blocked"
+                ),
+            );
+            let get = TaskControlOperation::Get(gitterm_core::task_mcp::GetTaskRequest {
+                task_id: "standalone-worker".into(),
+            });
+            rpc.task_control(TaskControlRequest {
+                caller: Some(standalone_id.clone()),
+                operation_json: serde_json::to_string(&get).unwrap(),
+            })
+            .await
+            .unwrap();
+        })
+        .await
+        .expect("reports and task control must complete while a guard is paused");
+    };
+    if paused_stop.is_some() {
+        let close = rpc.host_action(HostAction::CloseWorker(CloseWorkerAction {
+            task_id: "standalone-worker".into(),
+            task_session_id: standalone_id.clone(),
+        }));
+        let (result, ()) = tokio::join!(close, reports);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("did not shut down"), "{error}");
+    } else {
+        reports.await;
+    }
+    drop(paused_stop);
     let durable = read().unwrap();
     assert_eq!(
         durable.delegation(&report_round).unwrap().status,
@@ -1421,7 +1559,42 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
     // elapsed. Hold the recorded guard so this run must exercise a late receipt.
     let paused = use_launchd.then(|| PausedFixtureGuard::pause(guard_identity));
     let restarted_at = std::time::Instant::now();
-    serve.restart(&mut command, false).await;
+    if let Stage5Serve::Child(child) = &mut serve {
+        child.kill().await.unwrap();
+        stage5_wait("guard published while serve was down", || {
+            std::fs::read_dir(agent.join("worker-exit-receipts"))
+                .ok()?
+                .filter_map(Result::ok)
+                .filter_map(|item| std::fs::read(item.path()).ok())
+                .filter_map(|bytes| {
+                    serde_json::from_slice::<gitterm_core::tasks::WorkerExitReceipt>(&bytes).ok()
+                })
+                .find(|receipt| receipt.session_id == original_session)
+        })
+        .await;
+        let response = hyper::Client::new()
+            .request(
+                hyper::Request::post(original["url"].as_str().unwrap())
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", original["token"].as_str().unwrap()),
+                    )
+                    .header("content-type", "application/json")
+                    .body(hyper::Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"task_update_handoff","arguments":{
+                            "task_id":task_id,"status":"done","summary":"report while serve is down"
+                        }}})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert!(response.is_err_and(|error| error.is_connect()));
+        *child = command.spawn().unwrap();
+    } else {
+        serve.restart(&mut command, false).await;
+    }
     assert_ne!(serve.pid().await, first_pid);
     if let Some(paused) = paused {
         stage5_wait("fresh launchd agent recorded the live fence", || {
@@ -1463,12 +1636,28 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
         "scratch agent cleared the checkout after {:?}",
         restarted_at.elapsed()
     );
+    // The migration commits before the replacement binds its RPC listener.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if rpc.handshake().await.is_ok_and(|hello| hello.owns_tasks) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("replacement RPC is accepting owner actions");
     verify_scratch_owner_release(&rpc, rpc_addr, &phone.token, &store_path, &release_checkout)
         .await;
     stage5_wait("original descendant group exited", || {
         let code = unsafe { libc::killpg(descendant, 0) };
         (code == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
             .then_some(())
+    })
+    .await;
+    assert_eq!(recovery_backup_count(&agent), 1);
+    stage5_wait("restart consumed the guard receipts", || {
+        (receipt_count(&agent) == 0).then_some(())
     })
     .await;
     let recovered = read().unwrap();
@@ -1587,6 +1776,8 @@ async fn run_worker_restart_fixture(use_launchd: bool) {
         })
         .await
         .unwrap();
+        assert_eq!(recovery_backup_count(&agent), 1);
+        assert_eq!(receipt_count(&agent), 0);
         assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
         assert_eq!(
             std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap(),

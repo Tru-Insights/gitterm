@@ -2727,8 +2727,11 @@ pub async fn serve_at(
         config.claude_chat_limits,
     )
     .with_workspace_config_root(desktop_root.clone())
-    .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?
-    .with_task_host(&config.store_dir)?;
+    .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
+    let task_root = config.store_dir.clone();
+    service = tokio::task::spawn_blocking(move || service.with_task_host(&task_root))
+        .await
+        .map_err(|error| format!("start task handoff: {error}"))??;
     let task_service = service.clone();
     if let Some(phone_config) = &config.phone {
         service = service.with_phone_listener(

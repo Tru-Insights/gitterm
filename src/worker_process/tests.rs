@@ -3,9 +3,9 @@ use std::cell::RefCell;
 
 #[cfg(unix)]
 #[test]
-fn vanished_leader_ignores_foreign_and_missing_groups_but_reports_probe_errors() {
+fn vanished_leader_requires_affirmative_proof_for_a_missing_group() {
     let probe = |errno| vanished_leader_group(27, std::io::Error::from_raw_os_error(errno));
-    assert_eq!(probe(libc::EPERM), Ok(false));
+    assert!(probe(libc::EPERM).unwrap_err().contains("worker group 27"));
     assert_eq!(probe(libc::ESRCH), Ok(false));
     assert!(probe(libc::EINVAL).unwrap_err().contains("worker group 27"));
 }
@@ -13,7 +13,8 @@ fn vanished_leader_ignores_foreign_and_missing_groups_but_reports_probe_errors()
 #[test]
 fn linux_identity_uses_native_start_ticks_and_handles_process_names() {
     let stat = "10 (a name ) with (parens)) S 7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234567 0";
-    let process = parse_linux_process(10, stat).unwrap();
+    let (process, zombie) = parse_linux_process(10, stat).unwrap();
+    assert!(!zombie);
     assert_eq!(process.parent, 7);
     assert_eq!(process.birth, "1234567");
     assert!(parse_linux_process(10, "10 (truncated) S 7").is_err());

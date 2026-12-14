@@ -21,12 +21,7 @@ pub(super) fn reconcile(
         .into_iter()
         .map(|target| {
             let log_failures = startup || !store.has_worker_recovery_fence(&target);
-            let evidence = match inspect(receipts, &target, log_failures) {
-                WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Exited) => {
-                    WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
-                }
-                evidence => evidence,
-            };
+            let evidence = inspect(receipts, &target, log_failures, startup);
             (target, evidence)
         })
         .collect();
@@ -58,6 +53,7 @@ pub(super) fn inspect(
     receipts: &Path,
     target: &WorkerRecoveryTarget,
     log_failures: bool,
+    startup: bool,
 ) -> WorkerRecoveryEvidence {
     let Some(identity) = target.identity.as_ref() else {
         let reason = if target.session_id.is_some() {
@@ -67,10 +63,18 @@ pub(super) fn inspect(
         };
         return WorkerRecoveryEvidence::Fenced(reason);
     };
+    let mut disposition = if startup {
+        WorkerExitDisposition::Interrupted
+    } else {
+        WorkerExitDisposition::GuardFailed
+    };
     if target.guarded {
         match receipt_for(receipts, target) {
             Ok(Some(receipt)) if receipt.leader == *identity => {
-                return WorkerRecoveryEvidence::Drained(receipt.disposition);
+                if receipt.disposition.proves_drain() {
+                    return WorkerRecoveryEvidence::Drained(receipt.disposition);
+                }
+                disposition = receipt.disposition;
             }
             Err(error) if log_failures => eprintln!("[agent] worker {}: {error}", target.task_id),
             _ => (),
@@ -79,19 +83,13 @@ pub(super) fn inspect(
     let live = if target.guarded {
         recorded_launch_matches(identity).and_then(|leader| match leader {
             Some(matches) => Ok(matches),
-            None => recorded_launch_is_live(identity).and_then(|live| {
-                if live {
-                    Ok(true)
-                } else {
-                    guarded_session_live(identity.pid)
-                }
-            }),
+            None => guarded_session_live(identity.pid),
         })
     } else {
         recorded_launch_is_live(identity)
     };
     match live {
-        Ok(false) => WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted),
+        Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => {
             if log_failures {
@@ -147,6 +145,57 @@ pub(super) fn receipt_path(root: &Path, session_id: &str) -> std::path::PathBuf 
     }
     name.push_str(".json");
     root.join(name)
+}
+
+/// Unresolved rows still own their receipt and an in-flight guard may be
+/// writing its temporary file. A completed row has already committed proof.
+pub(super) fn sweep_orphan_receipts(store: &TaskStore, root: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {}: {error}", root.display())),
+    };
+    let protected = store
+        .tasks()
+        .iter()
+        .flat_map(|task| &task.sessions)
+        .filter(|session| {
+            session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+        })
+        .map(|session| {
+            receipt_path(root, &session.task_session_id)
+                .file_stem()
+                .expect("receipt has a hash")
+                .to_owned()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", root.display()))?;
+        let name = entry.file_name();
+        let Some((stem, suffix)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            continue;
+        };
+        let temporary = suffix.ends_with(".tmp") || suffix == "tmp";
+        if (suffix != "json" && !temporary)
+            || protected.contains(std::ffi::OsStr::new(stem))
+            || !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_file()
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != ErrorKind::NotFound {
+                eprintln!("[agent] remove orphan receipt {}: {error}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn consume_committed_receipt(store: &TaskStore, receipts: &Path, target: &WorkerRecoveryTarget) {
@@ -221,15 +270,54 @@ mod tests {
         let target = task
             .worker_recovery_target_for_session(&task_id, &id)
             .unwrap();
-        let before_exit = inspect(root.path(), &target, true);
+        let before_exit = inspect(root.path(), &target, true, true);
+        let path = receipt_path(root.path(), &id);
+        let temporary = path.with_extension("writing.tmp");
+        let orphan = receipt_path(root.path(), "orphan");
+        let stray = root.path().join("stray.tmp");
+        let receipt = WorkerExitReceipt {
+            session_id: id,
+            leader: target.identity.as_ref().unwrap().clone(),
+            disposition: WorkerExitDisposition::DrainFailed,
+            code: Some(1),
+        };
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        for file in [&temporary, &orphan, &stray] {
+            std::fs::write(file, b"fixture").unwrap();
+        }
+        sweep_orphan_receipts(&task, root.path()).unwrap();
+        assert!(path.exists() && temporary.exists());
+        assert!(!orphan.exists() && !stray.exists());
+        let with_failed_drain = inspect(root.path(), &target, true, false);
         child.kill().unwrap();
+        // Observe the owned child without reaping it. On macOS the old
+        // group can return EPERM until wait() releases the zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !super::super::worker_terminals::child_exited(child.id()).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let before_reap = inspect(root.path(), &target, true, false);
         child.wait().unwrap();
+        assert_eq!(
+            with_failed_drain,
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker)
+        );
+        assert_eq!(
+            before_reap,
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::DrainFailed)
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            inspect(root.path(), &target, true, false),
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::GuardFailed)
+        );
         assert_eq!(
             before_exit,
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker)
         );
         assert_eq!(
-            inspect(root.path(), &target, true),
+            inspect(root.path(), &target, true, true),
             WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
         );
     }

@@ -157,9 +157,16 @@ impl AgentTaskHost {
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
         let receipt_root = agent_root.join("worker-exit-receipts");
+        #[cfg(test)]
+        let terminals = AgentWorkerTerminals::new(sessions);
+        #[cfg(not(test))]
+        let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
         let targets = store.worker_recovery_targets();
         let mut recovery_pending =
             super::worker_recovery::reconcile(&mut store, targets, &receipt_root, &lock, true)?;
+        if let Err(error) = super::worker_recovery::sweep_orphan_receipts(&store, &receipt_root) {
+            eprintln!("[agent] sweep worker receipts: {error}");
+        }
         let queue = if store
             .tasks()
             .iter()
@@ -172,10 +179,6 @@ impl AgentTaskHost {
             Vec::new()
         };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
-        #[cfg(test)]
-        let terminals = AgentWorkerTerminals::new(sessions);
-        #[cfg(not(test))]
-        let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
         let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
         task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
@@ -267,7 +270,16 @@ impl AgentTaskHost {
                             Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
                             _ => {
                                 let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
-                                let _ = reply.send(result);
+                                use super::task_executor::ActionResult;
+                                match result {
+                                    Ok(result @ ActionResult::GuardStops(_)) => {
+                                        tokio::spawn(async move {
+                                            let _ = reply.send(ActionResult::reply(Ok(result)).await);
+                                        });
+                                    }
+                                    Ok(ActionResult::Ready(value)) => { let _ = reply.send(Ok(value)); }
+                                    Err(error) => { let _ = reply.send(Err(error)); }
+                                }
                             }
                         }
                     }
@@ -297,12 +309,21 @@ impl AgentTaskHost {
                         let receipt_root = receipt_root.clone();
                         let lease = lock.clone();
                         let mut exec = executor.lock().await;
-                        let mut store = exec.host.store_mut().take().ok_or("task recovery store unavailable")?;
-                        let (store, result) = tokio::task::spawn_blocking(move || {
-                            let result = super::worker_recovery::reconcile(&mut store, targets, &receipt_root, &lease, false);
-                            (store, result)
-                        }).await.map_err(|error| format!("recheck worker recovery: {error}"))?;
-                        *exec.host.store_mut() = Some(store);
+                        let Some(store) = exec.host.store_mut().take() else {
+                            eprintln!("[agent] recheck worker recovery: task store unavailable");
+                            continue;
+                        };
+                        // Keep ownership of the store if the blocking job fails.
+                        let recovery_store = Arc::new(Mutex::new(Some(store)));
+                        let blocking_store = recovery_store.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let mut slot = blocking_store.lock().unwrap();
+                            let store = slot.as_mut().expect("worker recovery store");
+                            super::worker_recovery::reconcile(store, targets, &receipt_root, &lease, false)
+                        }).await;
+                        *exec.host.store_mut() = recovery_store.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                         match result {
                             Ok(pending) => recovery_pending = pending,
                             Err(error) => eprintln!("[agent] recheck worker recovery: {error}"),

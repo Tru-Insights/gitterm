@@ -24,8 +24,17 @@ struct Fixture {
 
 impl Fixture {
     fn start(program: &str, args: &[&str]) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let session = uuid::Uuid::new_v4().to_string();
+        let (master, slave) = Self::pty();
+        Self::start_in(
+            tempfile::tempdir().unwrap(),
+            program,
+            args,
+            Some(master),
+            slave,
+        )
+    }
+
+    fn pty() -> (File, File) {
         let mut master = -1;
         let mut slave = -1;
         assert_eq!(
@@ -51,6 +60,17 @@ impl Fixture {
                 0
             );
         }
+        (master, slave)
+    }
+
+    fn start_in(
+        root: tempfile::TempDir,
+        program: &str,
+        args: &[&str],
+        master: Option<File>,
+        slave: File,
+    ) -> Self {
+        let session = uuid::Uuid::new_v4().to_string();
         let cwd = root.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"));
         command
@@ -78,7 +98,7 @@ impl Fixture {
         Self {
             root,
             session,
-            master: Some(master),
+            master,
             guard,
         }
     }
@@ -189,4 +209,109 @@ else:
         (status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
             .then_some(())
     });
+}
+
+#[test]
+fn guarded_stop_skips_the_rest_of_grace_after_the_provider_exits() {
+    let mut fixture = Fixture::start("/bin/sh", &["-c", "touch started; exec /bin/sleep 60"]);
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"g")
+        .unwrap();
+    until(|| fixture.file("started").exists().then_some(()));
+    let started = Instant::now();
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"s")
+        .unwrap();
+    let receipt = fixture.stop_and_receipt();
+    assert_eq!(receipt.disposition, WorkerExitDisposition::Stopped);
+    assert!(
+        started.elapsed() < Duration::from_millis(1250),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn provider_spawn_and_invalid_control_write_distinct_receipts() {
+    for (command, disposition) in [
+        (b"g", WorkerExitDisposition::LaunchFailed),
+        (b"?", WorkerExitDisposition::GuardFailed),
+    ] {
+        let mut fixture = Fixture::start("/nonexistent-stage5-fixture-provider", &[]);
+        fixture
+            .guard
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(command)
+            .unwrap();
+        let receipt = fixture.stop_and_receipt();
+        assert_eq!(receipt.disposition, disposition);
+        assert_eq!(receipt.code, Some(1));
+    }
+}
+
+#[test]
+fn owner_killed_before_commit_cannot_start_the_provider() {
+    let root = tempfile::tempdir().unwrap();
+    // Keep the PTY open in the outer test. Closing the master during the
+    // crash can deliver HUP before the guard has installed its handler.
+    let (_master, slave) = Fixture::pty();
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "guard_owner_waiting_to_commit"])
+        .env("GITTERM_STAGE5_UNPUBLISHED", root.path())
+        .stdin(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let guard_path = std::fs::read_to_string(root.path().join("guard-path"));
+    let guard_path = guard_path
+        .ok()
+        .unwrap_or_else(|| until(|| std::fs::read_to_string(root.path().join("guard-path")).ok()));
+    let guard_path = Path::new(&guard_path);
+    let pid = read_pid(&guard_path.join("guard-pid")).unwrap();
+    assert_eq!(unsafe { libc::getsid(pid) }, pid);
+    owner.kill().unwrap();
+    assert!(!owner.wait().unwrap().success());
+    let receipt: WorkerExitReceipt = until(|| {
+        std::fs::read_dir(guard_path)
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+            .and_then(|file| serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok())
+    });
+    assert_eq!(receipt.leader.pid, pid as u32);
+    assert_eq!(receipt.disposition, WorkerExitDisposition::Interrupted);
+    assert!(!guard_path.join("started").exists());
+}
+
+#[test]
+fn guard_owner_waiting_to_commit() {
+    let Some(root) = std::env::var_os("GITTERM_STAGE5_UNPUBLISHED") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let guard_root = tempfile::tempdir_in(&root).unwrap();
+    // The outer fixture owns the master and supplies the slave as stdin.
+    let slave = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    assert_ne!(slave, -1, "{}", io::Error::last_os_error());
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let fixture = Fixture::start_in(guard_root, "/bin/sh", &["-c", "touch started"], None, slave);
+    std::fs::write(fixture.file("guard-pid"), fixture.guard.id().to_string()).unwrap();
+    std::fs::write(
+        root.join("guard-path.tmp"),
+        fixture.root.path().to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(root.join("guard-path.tmp"), root.join("guard-path")).unwrap();
+    // Keep the guard's admission pipe open. There is no published row.
+    thread::sleep(Duration::from_secs(15));
+    drop(fixture);
 }

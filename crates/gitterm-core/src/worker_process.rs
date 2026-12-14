@@ -45,7 +45,16 @@ pub fn recorded_launch_matches(identity: &LaunchIdentity) -> Result<Option<bool>
     {
         macos::recorded_launch_matches(identity.pid, &identity.birth)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Ok(
+            linux_process_stat(identity.pid)?.and_then(|(process, zombie)| {
+                let matches = process.birth == identity.birth;
+                (!matches || !zombie).then_some(matches)
+            }),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Ok(SystemProcesses
             .current(identity.pid)?
@@ -73,8 +82,7 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
 #[cfg(unix)]
 fn vanished_leader_group(pid: u32, error: std::io::Error) -> Result<bool, String> {
     match error.raw_os_error() {
-        // A group we cannot signal after losing the leader is not ours.
-        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        Some(libc::ESRCH) => Ok(false),
         _ => Err(format!("inspect worker group {pid}: {error}")),
     }
 }
@@ -784,6 +792,11 @@ impl ProcessControl for SystemProcesses {
 
 #[cfg(target_os = "linux")]
 fn linux_process(pid: u32) -> Result<Option<Process>, String> {
+    Ok(linux_process_stat(pid)?.map(|(process, _)| process))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_stat(pid: u32) -> Result<Option<(Process, bool)>, String> {
     let path = format!("/proc/{pid}/stat");
     match std::fs::read_to_string(&path) {
         Ok(stat) => parse_linux_process(pid, &stat).map(Some),
@@ -793,7 +806,7 @@ fn linux_process(pid: u32) -> Result<Option<Process>, String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_process(pid: u32, stat: &str) -> Result<Process, String> {
+fn parse_linux_process(pid: u32, stat: &str) -> Result<(Process, bool), String> {
     // proc_pid_stat(5): comm can contain spaces and parentheses; fields 4
     // and 22 are ppid and native start ticks, never the rounded ps time.
     let fields = stat
@@ -811,7 +824,8 @@ fn parse_linux_process(pid: u32, stat: &str) -> Result<Process, String> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| format!("missing worker start ticks for PID {pid}"))?
         .to_string();
-    Ok(Process { pid, parent, birth })
+    let zombie = fields[0] == "Z";
+    Ok((Process { pid, parent, birth }, zombie))
 }
 
 /// A process as discovery sees it.

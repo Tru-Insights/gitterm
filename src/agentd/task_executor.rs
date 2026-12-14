@@ -34,6 +34,29 @@ use super::{
     task_host::AgentExecutor,
 };
 
+pub(super) enum ActionResult {
+    Ready(Value),
+    GuardStops(Vec<gitterm_core::task_host::exec::GuardStopReply>),
+}
+
+impl ActionResult {
+    pub(super) async fn reply(result: Result<Self, String>) -> Result<Value, String> {
+        match result? {
+            Self::Ready(value) => Ok(value),
+            Self::GuardStops(stops) => {
+                for mut stop in stops {
+                    stop.wait_for(Option::is_some)
+                        .await
+                        .map_err(|_| "task driver stopped before worker shutdown completed")?
+                        .clone()
+                        .expect("completed stop")?;
+                }
+                Ok(json!({"ok":true}))
+            }
+        }
+    }
+}
+
 pub(super) type ActionReply = oneshot::Sender<Result<Value, String>>;
 pub(super) type ActionRequest = (HostActionRequest, Option<TaskConversationFact>, ActionReply);
 pub(super) struct LaunchInputs {
@@ -349,6 +372,7 @@ async fn close_final(exec: &mut AgentExecutor, auto_tell: bool) {
     }
 }
 pub(super) async fn tick(exec: &mut AgentExecutor, inputs: &LaunchInputs, runs: &mut Runs) {
+    report(exec.finish_guarded_stops().await);
     // Shell order: exits, limits, identities, expiry, watchdogs, closure, queue.
     if let Err(error) = exec.drain_worker_exits() {
         report(Err(error));
@@ -387,12 +411,14 @@ pub(super) async fn action(
     conversation: Option<TaskConversationFact>,
     inputs: &LaunchInputs,
     runs: &mut Runs,
-) -> Result<Value, String> {
+) -> Result<ActionResult, String> {
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
         Action::ReleaseWorkerFolder(action) => {
-            return super::task_panel::release_worker_folder(exec, action).await
+            return super::task_panel::release_worker_folder(exec, action)
+                .await
+                .map(ActionResult::Ready)
         }
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
         Action::CleanupTaskWorktree(_) | Action::PublishTask(_) => {
@@ -408,7 +434,9 @@ pub(super) async fn action(
                     conversation.into_iter().collect(),
                 )
                 .await?;
-            return serde_json::to_value(resumed).map_err(|error| error.to_string());
+            return serde_json::to_value(resumed)
+                .map(ActionResult::Ready)
+                .map_err(|error| error.to_string());
         }
         Action::PrWatch(_) => return Err("PR actions must bypass the task executor".into()),
         Action::SendDelegation(action) => {
@@ -455,7 +483,8 @@ pub(super) async fn action(
                     &inputs.context(&settings, None, runs.jobs.len()),
                 )
                 .await
-                .map(started_value);
+                .map(started_value)
+                .map(ActionResult::Ready);
         }
         Action::CloseWorker(action) => {
             if !exec.workers.session_states().iter().any(|state| {
@@ -463,6 +492,11 @@ pub(super) async fn action(
                     && state.target.task_session_id.as_deref() == Some(&action.task_session_id)
             }) {
                 return Err("no owned worker session for this task".into());
+            }
+            if exec.terminals.uses_worker_guard() {
+                return Ok(ActionResult::GuardStops(vec![
+                    exec.request_guarded_stop(&action.task_session_id)?
+                ]));
             }
             exec.stop_worker(&action.task_session_id).await?;
         }
@@ -496,18 +530,29 @@ pub(super) async fn action(
             }) {
                 return Err("task has app-owned sessions; close them in the app before stopping its workers".into());
             }
-            let guarded_stop = !targets.is_empty() && exec.terminals.uses_worker_guard();
+            if !targets.is_empty() && exec.terminals.uses_worker_guard() {
+                let mut stops = Vec::with_capacity(targets.len());
+                let mut errors = Vec::new();
+                for target in targets {
+                    match exec.request_guarded_stop(target.task_session_id.as_deref().unwrap()) {
+                        Ok(stop) => stops.push(stop),
+                        Err(error) => errors.push(error),
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(errors.join("; "));
+                }
+                return Ok(ActionResult::GuardStops(stops));
+            }
             for target in targets {
                 exec.stop_worker(target.task_session_id.as_deref().unwrap())
                     .await?;
             }
-            if !guarded_stop {
-                exec.apply_worker_session_signal(
-                    &action.task_id,
-                    Some((TaskLifecycle::Stopped, None)),
-                )?;
-            }
+            exec.apply_worker_session_signal(
+                &action.task_id,
+                Some((TaskLifecycle::Stopped, None)),
+            )?;
         }
     }
-    Ok(json!({"ok":true}))
+    Ok(ActionResult::Ready(json!({"ok":true})))
 }

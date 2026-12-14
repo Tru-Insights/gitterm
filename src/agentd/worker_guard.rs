@@ -20,6 +20,9 @@ use gitterm_core::{
 
 const GRACE: Duration = Duration::from_secs(2);
 const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+// Include both drain phases and allow for receipt publication and PTY EOF.
+pub(super) const STOP_DEADLINE: Duration = Duration::from_secs(8);
+const POLL: Duration = Duration::from_millis(25);
 const STOP: u8 = b's';
 const GO: u8 = b'g';
 pub const ENTRY: &str = "--internal-worker-guard";
@@ -49,12 +52,79 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         .next()
         .ok_or("worker guard requires its provider program")?;
     let identity = capture_identity(std::process::id())?;
-    // SAFETY: this process is the PTY session leader. The handler only sets
-    // a lock-free flag. The provider resets these dispositions before exec.
-    unsafe {
-        if libc::getsid(0) != identity.pid as libc::pid_t {
-            return Err("worker guard is not the PTY session leader".into());
+    if unsafe { libc::getsid(0) } != identity.pid as libc::pid_t {
+        return Err("worker guard is not the PTY session leader".into());
+    }
+    let (disposition, code) = guard_provider(parent, program, args);
+    write_receipt(
+        &receipt_path,
+        &WorkerExitReceipt {
+            session_id: session,
+            leader: identity,
+            disposition,
+            code,
+        },
+    )?;
+    Ok(code.unwrap_or(1))
+}
+
+fn guard_provider(
+    parent: libc::pid_t,
+    program: String,
+    args: impl Iterator<Item = String>,
+) -> (WorkerExitDisposition, Option<i32>) {
+    use WorkerExitDisposition::{
+        DrainFailed, Exited, GuardFailed, Interrupted, LaunchFailed, Stopped,
+    };
+    let mut input = io::stdin().lock();
+    let admission = install_handlers().and_then(|()| command(&mut input, parent, -1));
+    let mut provider = match admission {
+        Ok(Control::Go) => match spawn_provider(program, args) {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!("[worker guard] start worker provider: {error}");
+                return (LaunchFailed, Some(1));
+            }
+        },
+        Ok(Control::Stop { .. }) => return (Stopped, None),
+        Ok(Control::ParentGone) => return (Interrupted, None),
+        Ok(Control::Pending) => unreachable!("blocking admission wait returned Pending"),
+        Err(error) => {
+            eprintln!("[worker guard] {error}");
+            return (GuardFailed, Some(1));
         }
+    };
+    let (disposition, commanded_stop) = match run_provider(&mut input, parent, &provider) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("[worker guard] {error}");
+            (GuardFailed, false)
+        }
+    };
+    match drain(
+        &mut provider,
+        std::process::id() as libc::pid_t,
+        disposition == Exited,
+    ) {
+        Ok(code)
+            if matches!(disposition, Exited | Stopped)
+                && !commanded_stop
+                && unsafe { libc::getppid() } != parent =>
+        {
+            (Interrupted, code)
+        }
+        Ok(code) => (disposition, code),
+        Err(error) => {
+            eprintln!("[worker guard] drain worker session: {error}");
+            (DrainFailed, Some(1))
+        }
+    }
+}
+
+fn install_handlers() -> Result<(), String> {
+    // SAFETY: the handler only sets a lock-free flag. The provider resets
+    // these dispositions before exec.
+    unsafe {
         for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
             if libc::signal(signal, stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
                 return Err(format!(
@@ -70,44 +140,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
             ));
         }
     }
-
-    let mut input = io::stdin().lock();
-    let (disposition, commanded_stop, code) = match command(&mut input, parent, -1)? {
-        Control::Go => {
-            let mut provider = spawn_provider(program, args)
-                .map_err(|error| format!("start worker provider: {error}"))?;
-            let outcome = run_provider(&mut input, parent, &provider);
-            let drained = drain(
-                &mut provider,
-                identity.pid as libc::pid_t,
-                outcome
-                    .as_ref()
-                    .is_ok_and(|(reason, _)| *reason == WorkerExitDisposition::Exited),
-            );
-            let code = drained
-                .map_err(|error| format!("drain worker session {}: {error}", identity.pid))?;
-            let (disposition, commanded_stop) = outcome?;
-            (disposition, commanded_stop, code)
-        }
-        Control::Stop { commanded } => (WorkerExitDisposition::Stopped, commanded, None),
-        Control::ParentGone => (WorkerExitDisposition::Interrupted, false, None),
-        Control::Pending => unreachable!("blocking admission wait returned Pending"),
-    };
-    let disposition = if !commanded_stop && unsafe { libc::getppid() } != parent {
-        WorkerExitDisposition::Interrupted
-    } else {
-        disposition
-    };
-    write_receipt(
-        &receipt_path,
-        &WorkerExitReceipt {
-            session_id: session,
-            leader: identity,
-            disposition,
-            code,
-        },
-    )?;
-    Ok(code.unwrap_or(1))
+    Ok(())
 }
 
 fn write_receipt(path: &Path, receipt: &WorkerExitReceipt) -> Result<(), String> {
@@ -245,7 +278,14 @@ fn drain(provider: &mut Child, sid: libc::pid_t, already_exited: bool) -> io::Re
     // Keep the owned child unreaped while sending to its process group.
     if !already_exited {
         send_group(owned_pgid, libc::SIGTERM)?;
-        std::thread::sleep(GRACE);
+        let deadline = Instant::now() + GRACE;
+        while !super::worker_terminals::child_exited(provider.id()).map_err(io::Error::other)? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(POLL.min(remaining));
+        }
     }
     send_group(owned_pgid, libc::SIGKILL)?;
     // Every other group was created inside the guard's still-owned session.
@@ -286,7 +326,7 @@ fn drain(provider: &mut Child, sid: libc::pid_t, already_exited: bool) -> io::Re
         if Instant::now() >= deadline {
             return Err(io::Error::other("worker session still has live members"));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(POLL);
     }
 }
 

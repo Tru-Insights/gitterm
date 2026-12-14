@@ -44,12 +44,18 @@ impl TaskLeases {
 
     pub(super) fn backup_worker_migration(&self) -> Result<(), String> {
         let root = self.destination.root();
-        let original = root.join(".task-store-before-worker-recovery-v1.json.bak");
+        let path = TaskStore::path_for_config_root(root);
+        let bytes = read(&path)?.ok_or_else(|| format!("Missing task store {}", path.display()))?;
+        let digest: String = digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let original = root.join(format!(
+            ".task-store-before-worker-recovery-v1-{digest}.json.bak"
+        ));
         if exists(&original)? {
             return Ok(());
         }
-        let path = TaskStore::path_for_config_root(root);
-        let bytes = read(&path)?.ok_or_else(|| format!("Missing task store {}", path.display()))?;
         write(&original, &bytes)
     }
 
@@ -598,7 +604,13 @@ mod tests {
             .insert(task.clone())
             .unwrap();
         let reappeared = fs::read(&source).unwrap();
-        let (leases, store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let (leases, store, ()) = TaskLeases::open(
+            desktop.path(),
+            agent.path(),
+            || Ok(()),
+            |_, _| panic!("an active store is reconciled after opening it"),
+        )
+        .unwrap();
         let backup = fs::read_dir(desktop.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -840,6 +852,34 @@ mod tests {
         assert!(!destination.exists());
     }
     #[test]
+    fn migration_backups_follow_source_contents() {
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let (leases, store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let before = fs::read(store.path()).unwrap();
+        leases.backup_worker_migration().unwrap();
+        leases.backup_worker_migration().unwrap();
+        let mut after = before.clone();
+        after.push(b'\n');
+        fs::write(store.path(), &after).unwrap();
+        leases.backup_worker_migration().unwrap();
+
+        let mut backups = fs::read_dir(agent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".task-store-before-worker-recovery-v1-")
+            })
+            .map(|path| fs::read(path).unwrap())
+            .collect::<Vec<_>>();
+        backups.sort();
+        assert_eq!(backups, [before, after]);
+    }
+
+    #[test]
     #[ignore = "uses the isolated December rehearsal copy"]
     fn measure_worker_recovery_on_copied_store() {
         use std::path::PathBuf;
@@ -865,7 +905,7 @@ mod tests {
             let scan_elapsed = scanned.elapsed();
             let sampled = Instant::now();
             let observations = targets.into_iter().map(|target| {
-                let evidence = super::super::worker_recovery::inspect(agent.path(), &target, true);
+                let evidence = super::super::worker_recovery::inspect(agent.path(), &target, true, true);
                 (target, evidence)
             }).collect::<Vec<_>>();
             let probe_elapsed = sampled.elapsed();
@@ -878,6 +918,18 @@ mod tests {
                 backup_elapsed = backup_started.elapsed();
                 Ok(())
             }).unwrap();
+            let december = [1156, 12785, 17107, 19140, 68605];
+            for pid in december {
+                let (target, evidence) = observations.iter().find(|(target, _)| {
+                    target.identity.as_ref().is_some_and(|identity| identity.pid == pid)
+                }).unwrap_or_else(|| panic!("December PID {pid} missing from real observations"));
+                let row = store.get(&target.task_id).unwrap();
+                eprintln!("December PID {pid}: {evidence:?}; task {:?}", row.lifecycle);
+                assert_eq!(*evidence, gitterm_core::tasks::WorkerRecoveryEvidence::Drained(
+                    gitterm_core::tasks::WorkerExitDisposition::Interrupted,
+                ));
+                assert!(row.worker_recovery_fences.iter().all(|fence| fence.session_id != target.session_id));
+            }
             let committed = started.elapsed() - backup_elapsed;
             let migrated = fs::read(store.path()).unwrap();
             let prior_revision = store.revision();

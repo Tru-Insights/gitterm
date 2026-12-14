@@ -100,15 +100,18 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     let active = TaskStore::load_read_only(&migrated).unwrap();
     assert!(!active.needs_worker_recovery_migration());
     assert!(active.tasks().is_empty());
-    assert_eq!(
-        std::fs::read(
-            agent
-                .path()
-                .join(".task-store-before-worker-recovery-v1.json.bak")
-        )
-        .unwrap(),
-        bytes
-    );
+    let backups: Vec<_> = std::fs::read_dir(agent.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".task-store-before-worker-recovery-v1-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
     let migrated_bytes = std::fs::read(&migrated).unwrap();
     let refused = service(desktop.path(), agent.path());
     assert!(refused.task_host().is_none());

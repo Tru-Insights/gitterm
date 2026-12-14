@@ -19,7 +19,7 @@ pub mod watchdogs;
 mod workers_state;
 pub use delivery_state::DeliveryState;
 pub use effects_state::EffectsState;
-pub use workers_state::WorkersState;
+pub use workers_state::{GuardStopReply, WorkersState};
 
 pub type ExecFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 /// Opaque agent PTY id, also accepted by the existing terminal attach bridge.
@@ -61,6 +61,14 @@ pub trait WorkerTerminals: Send + Sync {
     }
     fn admit_provider(&self, _id: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// Prepare an owned stop future so the driver never waits under its executor lock.
+    fn guarded_stop(
+        &self,
+        _id: &str,
+        _identity: &LaunchIdentity,
+    ) -> Result<ExecFuture<'static, ()>, String> {
+        Err("worker terminals do not support guarded stops".into())
     }
     fn guarded_exit_receipt(
         &self,

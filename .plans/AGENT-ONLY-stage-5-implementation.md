@@ -2,8 +2,7 @@
 
 **TRU-150 · Implementation plan**
 
-Start implementation from the merged Stage 1(b) round-4 head. Round 4 is
-rewriting `refuse_live_launches` and the restart reducer. Read
+Stage 5 round 2 merges Stage 1(b) round 5 (`2e1c894f`). Round 4 rewrote `refuse_live_launches` and the restart reducer. Read
 `docs/briefs/1b-round4.md` in the coordination repo and check the merged
 contract before changing either path. Keep the source import fence, the
 agent's exclusive task-store lease, and round 4's lock retry, queue
@@ -29,9 +28,12 @@ and orderly shutdown close the writer. Also check the guard's parent PID
 against the original `serve` PID. A concurrent exec can inherit the
 writer in the window before macOS applies FD_CLOEXEC. The guard handles HUP,
 TERM and INT as shutdown requests and ignores TTOU so PTY foreground
-handoff can finish. It sends TERM, waits a bounded grace period, sends KILL
-to surviving groups in its session, reaps the provider and verifies the
-session has drained. Normal worker exit drains the session too. A descendant
+handoff can finish. It sends TERM, polls for provider exit for up to two
+seconds, sends KILL to surviving groups in its session, reaps the provider
+and verifies the session has drained. Stop, deadline and close-after-report
+wait outside the task executor. The stop returns a shutdown refusal if the
+guard and PTY cannot finish within eight seconds. The executor services
+reports and other task actions during that wait. Normal worker exit drains the session too. A descendant
 that calls `setsid` can leave the session and is outside this guarantee.
 
 Put the provider in its own foreground process group within the guard's
@@ -40,10 +42,13 @@ receipt writer. The guard uses its own session membership and its owned,
 unreaped child as signal authority. After drain, atomically
 write one exit receipt under the private agent root, tied to the launch's
 attempt and process identity. It records exit and drain, plus the reason when
-known. Consume it only after committing the matching exit or recovery; a
-receipt left behind after a crash is harmless. If the guard dies before
-writing it, use the startup death proof below. Unknown drain remains fenced.
-Startup uses zero-signal probes only. The guard exits with its worker and
+known. A provider spawn or guard control failure records a typed failure.
+A drain failure receipt records the outcome and still requires independent
+process proof before checkout release. Consume receipts after committing the
+matching exit or recovery. Startup sweeps files that no unresolved guarded
+row owns and uses zero-signal probes only. If a receipt is missing, the
+fallback records interruption at startup and guard failure during live
+reconciliation. The guard exits with its worker and
 accepts no connections from a later `serve`.
 
 Fold the launch link and guard's native identity (PID and birth, with PID
@@ -64,7 +69,7 @@ Use the latest task, session and delegation associations available after 1(b).
 | --- | --- |
 | Matching durable receipt proves drain | Apply it to that attempt. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout. Release that attempt's checkout reservation. |
 | Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)` and require `ESRCH`. For a guarded launch use the recorded SID and require no surviving groups in the session. Commit **Interrupted** if there is no accepted final report, and release the reservation. |
-| Same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
+| Live same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
 | A previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the reservation and show **Recovery required** with the reason and **Release folder**. |
 | Host unavailable, unsupported probe or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
@@ -72,11 +77,19 @@ Use the latest task, session and delegation associations available after 1(b).
 Per round 4 item 1, a birth lookup's `EPERM` for a positively identified
 foreign-user PID means the PID was reused. The unresolved December-shaped
 rows for 1156, 12785, 17107, 19140 and 68605 must reach **Interrupted**.
-A bare `killpg` `EPERM` or generic inspection error provides no such proof.
+A bare `killpg` `EPERM` or generic inspection error leaves a legacy group
+fenced. On macOS an unreaped child can produce `EPERM` on its old group
+even after BSD lookup stops returning it. A guarded launch checks live
+session membership after the leader is gone and can therefore settle
+while the dead leader is still awaiting reap.
 In the 23,767,548-byte rehearsal copy, the exact sessions for 1156, 17107,
 19140 and 68605 already have delivered reports. Preserve those reports.
 The 68605 task has a separate, later running session, which needs its own
 launch proof. Exercise all five PID values with unresolved fixture rows.
+
+When two guarded sessions share a task, settle each session and delegation
+separately. The task follows the last live session while its active attempt
+retains its original session reference.
 
 Commit the interruption, matching delegation result and existing notice/delivery
 identity before releasing the checkout. Repeated startup keeps the same
@@ -165,6 +178,12 @@ caller registration.
    a second run performs no write, adds no backup or notice, and leaves IDs,
    timestamps and queue order intact. A later startup may resolve a previously
    fenced row when it has new evidence.
+
+First-start migration and later rechecks run on the blocking pool. The
+pre-migration backup includes the source digest. Repeating the same import
+keeps one backup, and a different unmarked store gets its own backup.
+The stop completion tick examines only outstanding stops, with no pane or
+transcript reads at 70 panes or 10,000 events.
 
 ## Verification
 
@@ -330,6 +349,41 @@ The GPUI shell passed 1,375 unit tests and 15 integration tests. The
 71-pane attention-pulse budget passed. The recovery panel test confirmed
 that the original interrupted conversation is selected and the checkout's
 diff remains available while launch and Resume are fenced.
+
+## Round 2 verification
+
+The macOS process fixture checks the real PID 1 birth-lookup failure
+(`EPERM`), root ownership through short BSD info, and the corresponding
+reuse decision. The short-info size and offsets follow the Darwin SDK
+layout. An owned fixture killed and observed with `WNOWAIT` verifies that
+an unreaped zombie does not keep a drained guarded session fenced.
+
+The real guard stops a TERM-responsive provider within the test's 1.25 s
+bound. In the hard-kill fixture an explicitly paused guard reaches the
+eight-second shutdown refusal while valid reports and another task command
+complete. Killing the fixture owner before admission, with the test holding the PTY
+open, leaves only an interruption receipt. The deadline test records a timeout after the real
+guard drains the provider and its descendant. The hard-kill fixture also
+asserts that the old report endpoint rejects connections while `serve` is
+down, that recovery consumes receipts, and that subsequent restarts
+preserve the single migration backup.
+
+The round 2 scratch LaunchAgent reached the live fence 12.47 s after
+`kickstart -k` and released the checkout at 16.49 s. The fixture replaced
+its scratch plist with a fresh label and removed both jobs.
+
+The real probe against the 23,767,548-byte copy confirmed all five December
+launches had drained. Four PIDs had been reused by foreign users. PID 19140
+and its old group were absent. The migration applied 55 changes across 1,186
+observations in one commit and performed zero writes on the second pass.
+
+| PID | Persisted task outcome |
+| --- | --- |
+| 1156 | Completed, with its existing report |
+| 12785 | Stopped, with the stale running delegation reconciled |
+| 17107 | Completed, with its existing report |
+| 19140 | Completed, with its existing report |
+| 68605 | Interrupted for its later active launch, with the older report preserved |
 
 ## Moved or dropped
 

@@ -149,6 +149,42 @@ impl AgentWorkerTerminals {
         }
     }
 
+    fn termination(
+        &self,
+        id: &str,
+        expected: &LaunchIdentity,
+        grace: Duration,
+    ) -> Result<ExecFuture<'static, ()>, String> {
+        let worker = self.worker(id)?;
+        let sessions = self.sessions.clone();
+        let expected = expected.clone();
+        let id = id.to_owned();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let budget = if self.receipt_dir.is_some() {
+            super::worker_guard::STOP_DEADLINE
+        } else {
+            grace + Duration::from_secs(5)
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let budget = grace + Duration::from_secs(5);
+        let deadline = Instant::now() + budget;
+        Ok(Box::pin(async move {
+            let wait = async {
+                tokio::task::spawn_blocking(move || worker.terminate(&expected, grace, deadline))
+                    .await
+                    .map_err(|error| format!("terminate worker task: {error}"))??;
+                // The reaper publishes only after the reader drains the final screen.
+                while sessions.worker_exit(&id)?.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            };
+            tokio::time::timeout_at(deadline.into(), wait)
+                .await
+                .map_err(|_| format!("worker {id} did not shut down within {budget:?}"))?
+        }))
+    }
+
     fn worker(&self, id: &str) -> Result<Arc<WorkerSession>, String> {
         if !self
             .workers
@@ -343,18 +379,18 @@ impl WorkerTerminals for AgentWorkerTerminals {
         expected: &'a LaunchIdentity,
         grace: Duration,
     ) -> ExecFuture<'a, ()> {
-        Box::pin(async move {
-            let worker = self.worker(id)?;
-            let expected = expected.clone();
-            tokio::task::spawn_blocking(move || worker.terminate(&expected, grace))
-                .await
-                .map_err(|error| format!("terminate worker task: {error}"))??;
-            // The reaper publishes only after the reader drains the final screen.
-            while self.sessions.worker_exit(id)?.is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok(())
-        })
+        match self.termination(id, expected, grace) {
+            Ok(wait) => wait,
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    fn guarded_stop(
+        &self,
+        id: &str,
+        expected: &LaunchIdentity,
+    ) -> Result<ExecFuture<'static, ()>, String> {
+        self.termination(id, expected, Duration::from_secs(2))
     }
 
     fn take_exit_events(&self) -> Result<mpsc::UnboundedReceiver<WorkerExit>, String> {
@@ -610,7 +646,12 @@ impl WorkerSession {
         self.wait_reap();
     }
 
-    fn terminate(&self, expected: &LaunchIdentity, grace: Duration) -> Result<(), String> {
+    fn terminate(
+        &self,
+        expected: &LaunchIdentity,
+        grace: Duration,
+        deadline: Instant,
+    ) -> Result<(), String> {
         {
             let mut state = self.child.lock().expect("worker child poisoned");
             if state.child.is_none() {
@@ -618,6 +659,12 @@ impl WorkerSession {
             }
             if state.identity.as_ref() != Some(expected) {
                 return Err("refuse worker termination: launch identity mismatch".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "worker PID {} stop expired before dispatch",
+                    expected.pid
+                ));
             }
             if !state.request_guard_stop() {
                 state
@@ -641,6 +688,12 @@ impl WorkerSession {
                         .map_err(|e| format!("escalate worker KILL: {e}"))?;
                     state.terminating_until = None;
                 }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "worker PID {} did not shut down before its deadline",
+                    expected.pid
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         }

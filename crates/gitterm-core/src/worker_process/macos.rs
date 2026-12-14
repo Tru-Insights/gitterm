@@ -40,11 +40,36 @@ pub fn info(pid: u32) -> Result<Option<ProcInfo>, String> {
 }
 
 fn info_or_errno(pid: u32) -> Result<Option<ProcInfo>, std::io::Error> {
+    let Some(info) = bsd_info(pid)? else {
+        return Ok(None);
+    };
+    let comm: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    Ok(Some(ProcInfo {
+        pid,
+        ppid: info.pbi_ppid,
+        comm: String::from_utf8_lossy(&comm).into_owned(),
+        start_us: birth(&info),
+    }))
+}
+
+fn birth(info: &libc::proc_bsdinfo) -> i64 {
+    info.pbi_start_tvsec as i64 * 1_000_000 + info.pbi_start_tvusec as i64
+}
+
+const SZOMB: u32 = 5; // sys/proc.h
+
+fn bsd_info(pid: u32) -> std::io::Result<Option<libc::proc_bsdinfo>> {
     // SAFETY: proc_bsdinfo is plain data; zeroed is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: `info` is `size` bytes and the flavor writes that struct.
     let n = unsafe {
+        *libc::__error() = 0;
         libc::proc_pidinfo(
             pid as libc::c_int,
             libc::PROC_PIDTBSDINFO,
@@ -60,18 +85,7 @@ fn info_or_errno(pid: u32) -> Result<Option<ProcInfo>, std::io::Error> {
             _ => Err(error),
         };
     }
-    let comm: Vec<u8> = info
-        .pbi_comm
-        .iter()
-        .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
-        .collect();
-    Ok(Some(ProcInfo {
-        pid,
-        ppid: info.pbi_ppid,
-        comm: String::from_utf8_lossy(&comm).into_owned(),
-        start_us: info.pbi_start_tvsec as i64 * 1_000_000 + info.pbi_start_tvusec as i64,
-    }))
+    Ok(Some(info))
 }
 
 /// Like [`info`], for a PID recorded by an earlier launch: a process this
@@ -86,13 +100,14 @@ pub fn recorded_launch_info(pid: u32) -> Result<Option<ProcInfo>, String> {
 
 /// A reused PID is distinct from an absent leader whose group may survive.
 pub(super) fn recorded_launch_matches(pid: u32, birth: &str) -> Result<Option<bool>, String> {
-    match info_or_errno(pid) {
+    match bsd_info(pid) {
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
             // Short BSD info is readable across UIDs even when obtaining the
             // birth stamp is denied. A bare EPERM has no reuse authority.
             let uid = unsafe { libc::geteuid() };
             match short_info(pid) {
                 Ok(Some(short)) if short.uid != uid && short.ruid != uid => return Ok(Some(false)),
+                Ok(Some(short)) if short.is_zombie() => return Ok(None),
                 Ok(None) => return Ok(None),
                 _ => {}
             }
@@ -100,9 +115,14 @@ pub(super) fn recorded_launch_matches(pid: u32, birth: &str) -> Result<Option<bo
                 "cannot verify ownership of worker PID {pid}: {error}"
             ))
         }
-        Ok(info) => Ok(info.map(|process| process.start_us.to_string() == birth)),
+        Ok(Some(info)) if birth_stamp_matches(&info, birth) && info.pbi_status == SZOMB => Ok(None),
+        Ok(info) => Ok(info.map(|info| birth_stamp_matches(&info, birth))),
         Err(error) => Err(format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}")),
     }
+}
+
+fn birth_stamp_matches(info: &libc::proc_bsdinfo, expected: &str) -> bool {
+    birth(info).to_string() == expected
 }
 
 /// The Darwin SDK's `struct proc_bsdshortinfo` in sys/proc_info.h.
@@ -127,7 +147,6 @@ pub struct ShortProcInfo {
 
 impl ShortProcInfo {
     pub fn is_zombie(&self) -> bool {
-        const SZOMB: u32 = 5; // sys/proc.h
         self.status == SZOMB
     }
 }
@@ -194,18 +213,36 @@ mod recorded_launch_tests {
     use super::*;
 
     #[test]
+    fn short_bsd_layout_matches_the_darwin_sdk() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<ShortProcInfo>(), 64);
+        assert_eq!(offset_of!(ShortProcInfo, pid), 0);
+        assert_eq!(offset_of!(ShortProcInfo, pgid), 8);
+        assert_eq!(offset_of!(ShortProcInfo, status), 12);
+        assert_eq!(offset_of!(ShortProcInfo, uid), 36);
+        assert_eq!(offset_of!(ShortProcInfo, ruid), 44);
+    }
+
+    #[test]
     fn another_users_process_is_not_a_recorded_launch() {
-        // launchd (PID 1) is root's: inspecting it is EPERM for this user.
-        let error = info(1).unwrap_err();
-        assert!(error.contains("Operation not permitted"), "{error}");
-        assert_eq!(recorded_launch_info(1).unwrap(), None);
-        assert!(
-            !super::super::recorded_launch_is_live(&super::super::LaunchIdentity {
-                pid: 1,
-                birth: "1".into(),
-            })
-            .unwrap()
+        // PID 1 is launchd. The protected lookup must fail for this unprivileged worker.
+        assert_eq!(
+            info_or_errno(1).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
         );
+        let short = short_info(1).unwrap().expect("launchd short BSD info");
+        assert_eq!((short.pid, short.uid, short.ruid), (1, 0, 0));
+        assert!(!short.is_zombie());
+        let identity = super::super::LaunchIdentity {
+            pid: 1,
+            birth: "1".into(),
+        };
+        assert_eq!(
+            super::super::recorded_launch_matches(&identity),
+            Ok(Some(false))
+        );
+        assert_eq!(super::super::recorded_launch_is_live(&identity), Ok(false));
+        assert_eq!(recorded_launch_info(1).unwrap(), None);
         let me = recorded_launch_info(std::process::id()).unwrap().unwrap();
         assert_eq!(me.pid, std::process::id());
     }

@@ -20,11 +20,19 @@ pub struct WorkersState {
     pub(super) launched: HashMap<String, Launched>,
     pub(super) exits: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>>,
     pub(super) pending_exits: VecDeque<WorkerExit>,
+    pub(super) guard_stops: HashMap<String, GuardStop>,
     pub(super) guard_rechecks: Vec<(String, String)>,
     pub(super) watchdog_poll: Option<Instant>,
     /// The same observations used by admission and periodic limit jobs.
     pub plan_limits: PlanLimitsState,
     pub(super) next_target: usize,
+}
+
+pub type GuardStopReply = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+pub(super) struct GuardStop {
+    pub(crate) job: tokio::task::JoinHandle<Result<(), String>>,
+    pub(crate) reply: tokio::sync::watch::Sender<Option<Result<(), String>>>,
 }
 
 pub(super) struct Launched {
