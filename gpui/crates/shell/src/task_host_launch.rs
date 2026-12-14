@@ -1553,6 +1553,37 @@ impl TaskHostOwner {
         })
     }
 
+    pub(crate) fn resume_live_terminal(
+        &mut self,
+        workspace: &str,
+        mut tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        replacing: Option<&Entity<TerminalView>>,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        use gitterm_core::chats::{ChatBackend, ChatBackendResume};
+
+        tab.session_uid = None;
+        if let (Some(command), Some(id)) = (&tab.startup_command, &tab.chat_session_id)
+            && preset_backend("", command) == Some(HarnessConversationBackend::Pi)
+            && terminal_conversation_id(command).as_ref() != Some(id)
+        {
+            let mut words = shell_words::split(command).map_err(|error| error.to_string())?;
+            if let Some(flag) = words.iter().position(|word| word == "--session") {
+                if words
+                    .get(flag + 1)
+                    .is_some_and(|word| !word.starts_with('-'))
+                {
+                    words.remove(flag + 1);
+                }
+                words.remove(flag);
+            }
+            words.retain(|word| !matches!(word.as_str(), "--resume" | "--continue" | "-r" | "-c"));
+            tab.startup_command =
+                Some(ChatBackend::Pi.resume_command(&shell_words::join(words), id)?);
+        }
+        self.open_live_terminal_replacing(workspace, &tab, false, replacing, cx)
+    }
+
     /// A new CLI preset or Iced saved tab. Restart creates a new recorder;
     /// saved process identities never grant authority over an old process.
     pub(crate) fn open_live_terminal(
@@ -1560,6 +1591,17 @@ impl TaskHostOwner {
         workspace: &str,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
         restore: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        self.open_live_terminal_replacing(workspace, tab, restore, None, cx)
+    }
+
+    fn open_live_terminal_replacing(
+        &mut self,
+        workspace: &str,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        restore: bool,
+        replacing: Option<&Entity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
         if !self.is_live() {
@@ -1741,7 +1783,8 @@ impl TaskHostOwner {
             && self
                 .terminal_conversations
                 .get(id)
-                .is_some_and(|view| view.upgrade().is_some())
+                .and_then(|view| view.upgrade())
+                .is_some_and(|view| Some(&view) != replacing)
         {
             return Err(format!(
                 "Conversation {id} is already open in another terminal"

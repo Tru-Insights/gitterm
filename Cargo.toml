@@ -89,6 +89,7 @@ excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tao = "0.31"
 rmcp = { version = "2.2", features = ["client", "transport-streamable-http-client-reqwest"] }
 

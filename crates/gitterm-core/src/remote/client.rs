@@ -240,6 +240,7 @@ pub enum TerminalRecv {
     Replay {
         data: prost::bytes::Bytes,
         modes: prost::bytes::Bytes,
+        agent_instance: String,
     },
     Exited(i32),
 }
@@ -1033,7 +1034,11 @@ impl RemoteAgentBackend {
             .await
             .map_err(|err| {
                 if err.code() == tonic::Code::NotFound {
-                    RemoteAgentClientError::not_found(err.message().to_owned())
+                    let mut error = RemoteAgentClientError::not_found(err.message().to_owned());
+                    error.terminal_instance = uuid::Uuid::try_parse_ascii(err.details())
+                        .ok()
+                        .map(|id| id.to_string());
+                    error
                 } else {
                     let retryable = matches!(
                         err.code(),
@@ -1062,6 +1067,7 @@ impl RemoteAgentBackend {
                     Some(terminal_output::Output::Replay(replay)) => TerminalRecv::Replay {
                         data: replay.data,
                         modes: replay.modes,
+                        agent_instance: replay.agent_instance,
                     },
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
@@ -1453,6 +1459,7 @@ pub struct RemoteAgentClientError {
     workspace_required: bool,
     transport_unavailable: bool,
     authentication: bool,
+    terminal_instance: Option<String>,
 }
 
 /// What an older agent answers a V6 desktop with: its gRPC router has no
@@ -1506,6 +1513,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             transport_unavailable: false,
             authentication: false,
+            terminal_instance: None,
         }
     }
 
@@ -1517,6 +1525,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             transport_unavailable: false,
             authentication: false,
+            terminal_instance: None,
         }
     }
 
@@ -1540,6 +1549,10 @@ impl RemoteAgentClientError {
 
     /// The agent answered, and what was asked for does not exist there
     /// (as opposed to a transport or auth failure).
+    pub fn terminal_instance(&self) -> Option<&str> {
+        self.terminal_instance.as_deref()
+    }
+
     pub fn is_not_found(&self) -> bool {
         self.not_found
     }

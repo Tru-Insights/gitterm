@@ -230,17 +230,18 @@ fn plain_bottom_terminals_cannot_spawn_desktop_children(cx: &mut TestAppContext)
     host.update(vcx, |host, cx| host.quit(cx));
 }
 
-#[gpui::test]
-fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAppContext) {
-    if child("bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+fn terminal_agent_fixture(
+    fixture: &Fixture,
+    agent_desktop: &Path,
+    cx: &mut TestAppContext,
+) -> (
+    crate::chat::agent_fixture::AgentFixture,
+    Entity<TaskHostOwner>,
+    tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
+) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let agent = crate::chat::agent_fixture::AgentFixture::start(
-        &home, &fixture.iced, fixture.iced.parent().unwrap(),
+        &home, agent_desktop, fixture.iced.parent().unwrap(),
     );
     let (config, _) = fixture.config();
     let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
@@ -267,6 +268,135 @@ fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAp
             &commands,
         ));
     });
+    (agent, host, commands)
+}
+
+#[gpui::test]
+fn resume_saved_codex_and_pi_tabs_keeps_their_conversations(cx: &mut TestAppContext) {
+    if child("resume_saved_codex_and_pi_tabs_keeps_their_conversations") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let codex_uid = "pty-00000000-0000-4000-8000-000000000011";
+    let pi_uid = "pty-00000000-0000-4000-8000-000000000012";
+    golive10_workspace(&fixture, &git.repo, json!([
+        {"dir":git.repo,"session_uid":codex_uid,
+         "startup_command":"codex -m placeholder","chat_session_id":"recorded-codex"},
+        {"dir":git.repo,"session_uid":pi_uid,
+         "startup_command":"pi --resume","chat_session_id":"recorded-pi"}
+    ]), json!([]));
+
+    // The test process holds our workspace file's lock, with a different name
+    // from the shipping GPUI app. Use a separate isolated root for Iced probes.
+    let agent_desktop = fixture.iced.with_file_name("terminal-agent-desktop");
+    std::fs::create_dir(&agent_desktop).unwrap();
+    let (_agent, host, _commands) = terminal_agent_fixture(&fixture, &agent_desktop, cx);
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let specs = captured.clone();
+    host.update(cx, |host, _| {
+        host.terminal_spec_hook = Some(Box::new(move |spec| {
+            let command = spec.env["GITTERM_STARTUP_CMD"].clone();
+            specs.borrow_mut().push(command.clone());
+            spec.program = "/bin/echo".into();
+            spec.args = vec![command];
+        }));
+    });
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let mut uids = Vec::new();
+    for (old_uid, command, conversation) in [
+        (codex_uid, "codex -m placeholder resume recorded-codex", "recorded-codex"),
+        (pi_uid, "pi --session recorded-pi", "recorded-pi"),
+    ] {
+        let (pane, terminal) = shell.read_with(vcx, |shell, cx| {
+            let pane = shell.active(cx).panes.values().find(|pane| {
+                pane.read(cx).session.as_ref().is_some_and(|target| target.session_uid == old_uid)
+            }).unwrap();
+            let crate::pane::PaneContent::Terminal(terminal) = &pane.read(cx).content else {
+                panic!("expected the restored terminal");
+            };
+            (pane.clone(), terminal.clone())
+        });
+        wait_until(vcx, |cx| terminal.read_with(cx, |terminal, _| {
+            terminal.backend().state() == gitterm_terminal::SessionState::TerminalEnded
+        }));
+        vcx.update(|window, cx| terminal.update(cx, |view, cx| view.process_events(window, cx)));
+        wait_until(vcx, |cx| shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending));
+        pane.update(vcx, |pane, cx| {
+            assert!(pane.exited);
+            cx.emit(crate::sessions::PaneAction::Resume);
+        });
+        let (uid, replacement) = pane.read_with(vcx, |pane, _| {
+            assert_eq!(pane.startup_command.as_deref(), Some(command));
+            assert_eq!(pane.chat_session_id.as_deref(), Some(conversation));
+            let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+                panic!("Resume should mount a terminal");
+            };
+            (pane.session.as_ref().unwrap().session_uid.clone(), view.clone())
+        });
+        assert_ne!(uid, old_uid);
+        assert!(captured.borrow().iter().any(|runtime| runtime.contains(conversation)));
+        wait_until(vcx, |cx| replacement.read_with(cx, |terminal, _| {
+            terminal.backend().get_all_text().is_some_and(|output| output.contains(conversation))
+        }));
+        uids.push(uid);
+    }
+    wait_until(vcx, |_| {
+        let document: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
+            &std::fs::read(fixture.iced.join("workspaces.json")).unwrap(),
+        ).unwrap();
+        document.workspaces[0].tabs.iter().zip(&uids).all(|(tab, uid)| {
+            tab.session_uid.as_ref() == Some(uid)
+                && tab.startup_command.as_ref().is_some_and(|command| {
+                    tab.chat_session_id.as_ref().is_some_and(|id| command.ends_with(id))
+                })
+        }) && document.workspaces[0].tabs.len() == 2
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn quitting_gpui_closes_agent_run_tabs(cx: &mut TestAppContext) {
+    if child("quitting_gpui_closes_agent_run_tabs") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let path = fixture.iced.join("workspaces.json");
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    document["repos"][0]["run_command"] = json!("exec /bin/sleep 30");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    let (agent, host, _commands) = terminal_agent_fixture(&fixture, &fixture.iced, cx);
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    cx.update(|cx| cx.set_global(lifetime.barrier.clone()));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let uid = shell.update_in(vcx, |shell, window, cx| {
+        shell.run_repo(gitterm_core::workspace_config::RepoKey::Local(git.repo), window, cx);
+        let id = shell.run_tabs.keys().next().unwrap();
+        let pane = shell.active(cx).panes[id].read(cx);
+        assert!(pane.transient_terminal);
+        pane.session.as_ref().unwrap().session_uid.clone()
+    });
+    let id = gitterm_core::remote::launch::managed_terminal_id(&uid).unwrap();
+    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let list = || runtime.block_on(backend.list_sessions("Placeholder".into())).unwrap();
+    wait_until(vcx, |_| list().iter().any(|session| session.session_id == id && session.running));
+    cx.quit();
+    lifetime.finish().unwrap();
+    assert!(list().iter().all(|session| session.session_id != id));
+}
+
+#[gpui::test]
+fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAppContext) {
+    if child("bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (agent, host, _commands) = terminal_agent_fixture(&fixture, &fixture.iced, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     let (pane, view, old_uid) = shell.update_in(vcx, |shell, window, cx| {
         shell.new_terminal_at(

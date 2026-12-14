@@ -575,14 +575,29 @@ fn review19_f1_legacy_close_keeps_unmounted_claude_fields(cx: &mut TestAppContex
 
 #[gpui::test]
 fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
     if child("review19_f2_parked_running_keeps_inflight_completion") {
         return;
     }
     cx.background_executor.allow_parking();
     let (fixture, _) = fixture();
+    // Hold the PTY transport at connection setup while the fake launch RPC
+    // completes. A terminal error would wake the parked workspace.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let token = fixture.iced.join("parked-terminal-token");
+    std::fs::write(&token, "fixture-parked-terminal").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let token_ref = format!("file:{}", token.display());
     let mut document = review19_document();
+    document["remote_agents"][0]["endpoint"] = json!(endpoint);
+    document["remote_agents"][0]["auth"]["token_ref"] = json!(token_ref);
     document["workspaces"][0]["workspace_uid"] = json!("fixture-parked-remote");
-    document["workspaces"][0]["tabs"] = json!([{"dir":std::env::var("HOME").unwrap(),"startup_command":"gitterm-v6-agent attach --endpoint 'http://remote.example:7777' --token-ref 'env:PLACEHOLDER_TOKEN' --session 'placeholder-existing'","session_uid":"placeholder-existing"}]);
+    document["workspaces"][0]["tabs"] = json!([{
+        "dir":std::env::var("HOME").unwrap(),
+        "startup_command":format!("gitterm-v6-agent attach --endpoint '{endpoint}' --token-ref '{token_ref}' --session 'placeholder-existing'"),
+        "session_uid":"placeholder-existing"
+    }]);
     document["workspaces"].as_array_mut().unwrap().push(json!({"name":"Other","abbrev":"O","dir":std::env::var("HOME").unwrap(),"color":"blue","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"other","root":"/srv/other"},"tabs":[]}));
     review19_write(&fixture, &document);
     let (host, _) = golive19_start(&fixture, cx);

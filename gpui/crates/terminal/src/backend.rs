@@ -251,11 +251,12 @@ impl Backend {
             backend.events.clone(),
             terminal,
             size.into(),
+            config.scrollback,
         ) {
             Ok(session) => backend.session = Some(session),
             Err(error) => backend
                 .events
-                .record_transport_error(format!("Start agent terminal client: {error}")),
+                .record_error(format!("Start agent terminal client: {error}")),
         }
         backend
     }

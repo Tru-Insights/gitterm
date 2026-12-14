@@ -61,6 +61,16 @@ enum Wake {
     Agent(tokio::sync::Notify),
 }
 impl IoControl {
+    pub(crate) fn agent() -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            wake: Wake::Agent(tokio::sync::Notify::new()),
+            stopped: AtomicBool::new(false),
+            accepting: AtomicBool::new(true),
+            close_requested: AtomicBool::new(false),
+        }
+    }
+
     pub fn input(&self, bytes: Cow<'static, [u8]>, reply: bool) -> bool {
         if !self.accepting.load(Ordering::Acquire) {
             return false;
@@ -176,21 +186,16 @@ impl Session {
         events: EventProxy,
         terminal: crate::AgentTerminal,
         size: WindowSize,
+        scrollback: usize,
     ) -> io::Result<Self> {
-        let control = Arc::new(IoControl {
-            queue: Mutex::new(Queue::default()),
-            wake: Wake::Agent(tokio::sync::Notify::new()),
-            stopped: AtomicBool::new(false),
-            accepting: AtomicBool::new(true),
-            close_requested: AtomicBool::new(false),
-        });
+        let control = Arc::new(IoControl::agent());
         events.set_control(control.clone());
         let io = control.clone();
         let (complete, completion) = std::sync::mpsc::channel();
         crate::agent::runtime()?.spawn(async move {
-            let result = terminal.run(term, &events, &io, size).await;
+            let result = terminal.run(term, &events, &io, size, scrollback).await;
             if let Err(error) = &result {
-                events.record_transport_error(error.clone());
+                events.record_error(error.clone());
             }
             io.finish();
             let _ = complete.send(result);

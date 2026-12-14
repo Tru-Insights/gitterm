@@ -130,3 +130,59 @@ mod recorded_launch_tests {
         assert_eq!(me.pid, std::process::id());
     }
 }
+
+/// Inspect an owned group while its unreaped leader pins the group ID.
+pub fn group_has_live_members(leader: u32) -> Result<bool, String> {
+    let mut capacity = 64;
+    loop {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        // Like proc_listchildpids in core, this convenience API returns a count.
+        let count = unsafe {
+            // libproc maps syscall failure to zero; clear errno so zero
+            // members cannot conceal a failed group inspection.
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(
+                leader as libc::pid_t,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        let error = errno();
+        if count == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        if count < 0 || (count == 0 && error.raw_os_error() != Some(0)) {
+            return Err(format!("inspect process group {leader}: {}", error));
+        }
+        if count as usize >= capacity {
+            capacity *= 4;
+            if capacity > 1 << 16 {
+                return Err(format!("process group {leader} has too many members"));
+            }
+            continue;
+        }
+        for pid in pids
+            .into_iter()
+            .take(count as usize)
+            .filter(|p| *p > 0 && *p as u32 != leader)
+        {
+            // A disappearing/reused PID outside the pinned group confers no
+            // signal authority. An uninspectable member must remain an error.
+            if info(pid as u32)?.is_none() {
+                continue;
+            }
+            let group = unsafe { libc::getpgid(pid) };
+            if group < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(format!("inspect process group member {pid}: {error}"));
+            }
+            if group == leader as libc::pid_t {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+}

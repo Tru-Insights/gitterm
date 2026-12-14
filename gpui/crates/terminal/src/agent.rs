@@ -3,9 +3,11 @@ use crate::events::{EventProxy, SessionState};
 use crate::session::IoControl;
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Grid},
+    index::Line,
     sync::FairMutex,
-    term::Term,
-    vte::ansi::{Handler, Processor},
+    term::{Term, TermMode, cell::Cell},
+    vte::ansi::{Handler, NamedPrivateMode, PrivateMode, Processor},
 };
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, TerminalAttachment, TerminalChannels, TerminalRecv},
@@ -63,6 +65,7 @@ impl AgentTerminal {
         events: &EventProxy,
         io: &IoControl,
         size: WindowSize,
+        scrollback: usize,
     ) -> Result<(), String> {
         let backend = tokio::task::spawn_blocking(self.backend)
             .await
@@ -105,18 +108,19 @@ impl AgentTerminal {
                 fresh_start = Some((workspace, launch, uid, reattach));
             }
 
+            let mut agent_instance = None;
             let mut attachment = if fresh_start.as_ref().is_none_or(|start| start.3) {
                 attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
                     .await?
             } else {
-                None
+                Attachment::Missing(None)
             };
 
-            owns_session |= attachment.is_some();
+            owns_session |= expected_launch.is_none() && matches!(attachment, Attachment::Live(_));
             if io.stopped() {
                 return Ok(());
             }
-            if attachment.is_none()
+            if matches!(attachment, Attachment::Missing(_))
                 && let Some((workspace, launch, uid, reattach)) = fresh_start
                 && !reattach
             {
@@ -146,11 +150,37 @@ impl AgentTerminal {
             }
 
             while !io.stopped() {
-                let Some(stream) = attachment else {
-                    events.set_state(SessionState::AgentRestarted);
-                    break;
+                let stream = match attachment {
+                    Attachment::Live(stream) => stream,
+                    Attachment::Missing(current) => {
+                        owns_session = false;
+                        let restarted = agent_instance
+                            .as_ref()
+                            .zip(current.as_ref())
+                            .is_some_and(|(previous, current)| previous != current);
+                        events.set_state(if restarted {
+                            SessionState::AgentRestarted
+                        } else {
+                            SessionState::TerminalEnded
+                        });
+                        break;
+                    }
+                    Attachment::Stopped => break,
                 };
-                if !drive(stream, &term, events, io).await? {
+                let retry = drive(
+                    stream,
+                    &term,
+                    events,
+                    io,
+                    &mut agent_instance,
+                    scrollback,
+                    expected_launch.is_some(),
+                )
+                .await;
+                if expected_launch.is_some() {
+                    owns_session = agent_instance.is_some() && matches!(retry, Ok(false));
+                }
+                if !retry? {
                     break;
                 }
                 if io.wait_or_stop(Duration::from_millis(150)).await {
@@ -164,7 +194,7 @@ impl AgentTerminal {
         }
         .await;
         if let Err(error) = &result {
-            events.record_agent_error(error.clone());
+            events.record_error(error.clone());
         }
         // An exited view remains explicitly closable until the app detaches it.
         // This lets Close delete its replay immediately instead of waiting for expiry.
@@ -186,13 +216,19 @@ pub(crate) fn terminal_channels() -> &'static TerminalChannels {
     CHANNELS.get_or_init(TerminalChannels::default)
 }
 
+enum Attachment {
+    Live(TerminalAttachment),
+    Missing(Option<String>),
+    Stopped,
+}
+
 async fn attach_with_retry(
     backend: &RemoteAgentBackend,
     session_id: &str,
     expected_launch: Option<&TerminalLaunchIdentity>,
     live_from_start: bool,
     io: &IoControl,
-) -> Result<Option<TerminalAttachment>, String> {
+) -> Result<Attachment, String> {
     let channels = terminal_channels();
     let mut missing = 0;
     let mut delay = Duration::from_millis(100);
@@ -204,22 +240,24 @@ async fn attach_with_retry(
             live_from_start,
         );
         let result = tokio::select! {
-            _ = stopped(io) => return Ok(None),
+            _ = stopped(io) => return Ok(Attachment::Stopped),
             result = tokio::time::timeout(CONNECT_TIMEOUT, connect) => result,
         };
         match result {
-            Ok(Ok(stream)) => return Ok(Some(stream)),
+            Ok(Ok(stream)) => return Ok(Attachment::Live(stream)),
             Ok(Err(error)) if error.is_not_found() => {
                 missing += 1;
                 if missing == 2 {
-                    return Ok(None);
+                    return Ok(Attachment::Missing(
+                        error.terminal_instance().map(str::to_owned),
+                    ));
                 }
             }
             Ok(Err(error)) if !error.is_transport_unavailable() => return Err(error.to_string()),
             _ => missing = 0,
         }
         if io.wait_or_stop(delay).await {
-            return Ok(None);
+            return Ok(Attachment::Stopped);
         }
         delay = (delay * 2).min(Duration::from_secs(2));
     }
@@ -263,28 +301,100 @@ async fn stopped(io: &IoControl) {
     }
 }
 
+#[derive(Default)]
+struct ReplayScreen(Option<bool>);
+
+impl Handler for ReplayScreen {
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if mode == NamedPrivateMode::SwapScreenAndSetRestoreCursor.into() {
+            self.0.get_or_insert(false);
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if mode == NamedPrivateMode::SwapScreenAndSetRestoreCursor.into() {
+            self.0.get_or_insert(true);
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.0.get_or_insert(false);
+    }
+}
+
+fn restore_history(terminal: &mut Term<EventProxy>, mut primary: Grid<Cell>) {
+    let alternate = terminal.mode().contains(TermMode::ALT_SCREEN);
+    let alternate_grid = alternate.then(|| {
+        let grid = terminal.grid_mut();
+        let blank = Grid::new(grid.screen_lines(), grid.columns(), 0);
+        let alternate_grid = std::mem::replace(grid, blank);
+        terminal.swap_alt();
+        alternate_grid
+    });
+    let recovered = terminal.grid_mut();
+    let lines = recovered.screen_lines();
+    primary.resize(true, lines, recovered.columns());
+    // Preserve the old viewport as history as well. Only rows from this
+    // bounded replay are copied. The old history keeps its allocation.
+    primary.clear_viewport();
+    let bottom = Line(lines as i32 - 1);
+    let region = Line(0)..Line(lines as i32);
+    for index in recovered.topmost_line().0..0 {
+        primary[bottom].clone_from(&recovered[Line(index)]);
+        primary.scroll_up(&region, 1);
+    }
+    for index in 0..lines as i32 {
+        let line = Line(index);
+        primary[line].clone_from(&recovered[line]);
+    }
+    primary.cursor = recovered.cursor.clone();
+    primary.saved_cursor = recovered.saved_cursor.clone();
+    *recovered = primary;
+    if let Some(alternate_grid) = alternate_grid {
+        terminal.swap_alt();
+        *terminal.grid_mut() = alternate_grid;
+    }
+}
+
 async fn apply_replay(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
     data: &[u8],
     modes: &[u8],
+    scrollback: usize,
 ) {
+    // The first screen switch determines where the retained prefix belongs.
+    // If neither screen switch survived, the final mode identifies it.
+    let mut screen = ReplayScreen::default();
+    let mut screen_parser: Processor = Processor::new();
+    screen_parser.advance(&mut screen, data);
+    screen_parser.stop_sync(&mut screen);
+    let starts_alternate = screen
+        .0
+        .unwrap_or_else(|| modes.starts_with(b"\x1b[?1049h"));
     // Keep this parser separate from live output. A partial query or OSC 52
     // at the end of history must never complete against the live client.
     let mut parser: Processor = Processor::new();
     let mut reports = crate::reports::Reports::default();
-    {
+    let history = {
         let mut terminal = term.lock();
+        events.set_replaying(true);
+        let history = (events.output_revision() != 0).then(|| {
+            if terminal.mode().contains(TermMode::ALT_SCREEN) {
+                terminal.swap_alt();
+            }
+            let grid = terminal.grid_mut();
+            let scratch = Grid::new(grid.screen_lines(), grid.columns(), scrollback);
+            std::mem::replace(grid, scratch)
+        });
         terminal.reset_state();
-        terminal.grid_mut().clear_history();
-        // The ring can begin partway through an alternate-screen program,
-        // after the switch itself aged out. Paint its retained cells there.
-        if modes.starts_with(b"\x1b[?1049h") {
-            use alacritty_terminal::vte::ansi::NamedPrivateMode;
+        if starts_alternate {
             terminal.set_private_mode(NamedPrivateMode::SwapScreenAndSetRestoreCursor.into());
         }
-    }
+        events.set_replaying(false);
+        history
+    };
     for chunk in data.chunks(PARSE_CHUNK) {
         if io.stopped() {
             return;
@@ -319,6 +429,9 @@ async fn apply_replay(
         {
             terminal.grid_mut().cursor = cursor;
         }
+        if let Some(history) = history {
+            restore_history(&mut terminal, history);
+        }
         events.set_replaying(false);
         if !data.is_empty() {
             events.record_output();
@@ -334,6 +447,9 @@ async fn drive(
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
+    instance: &mut Option<String>,
+    scrollback: usize,
+    require_launch_proof: bool,
 ) -> Result<bool, String> {
     let mut parser: Processor = Processor::new();
     let mut reports = crate::reports::Reports::default();
@@ -342,8 +458,17 @@ async fn drive(
         first = tokio::time::timeout(CONNECT_TIMEOUT, output.next()) => first,
     };
     match first {
-        Ok(Some(Ok(TerminalRecv::Replay { data, modes }))) => {
-            apply_replay(term, events, io, &data, &modes).await;
+        Ok(Some(Ok(TerminalRecv::Replay {
+            data,
+            modes,
+            agent_instance,
+        }))) => {
+            if require_launch_proof && agent_instance.is_empty() {
+                *instance = None;
+                return Err("Update the GitTerm agent to verify the saved terminal launch".into());
+            }
+            *instance = (!agent_instance.is_empty()).then_some(agent_instance);
+            apply_replay(term, events, io, &data, &modes, scrollback).await;
             io.resend_size();
         }
         Ok(Some(Ok(_))) => return Err("Update the GitTerm agent for safe terminal replay".into()),
@@ -384,8 +509,8 @@ async fn drive(
                     events.set_state(SessionState::Exited(Some(code)));
                     return Ok(false);
                 }
-                Some(Ok(TerminalRecv::Replay { data, modes })) => {
-                    apply_replay(term, events, io, &data, &modes).await;
+                Some(Ok(TerminalRecv::Replay { data, modes, .. })) => {
+                    apply_replay(term, events, io, &data, &modes, scrollback).await;
                     parser = Processor::new();
                     reports = crate::reports::Reports::default();
                 }
@@ -405,4 +530,50 @@ async fn drive(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::{
+        index::Column,
+        term::{Config, test::TermSize},
+    };
+
+    #[test]
+    fn replay_reset_keeps_primary_history_when_the_retained_ring_starts_in_alt_screen() {
+        let events = EventProxy::default();
+        let scrollback = 32;
+        let mut initial = Term::new(
+            Config {
+                scrolling_history: scrollback,
+                ..Config::default()
+            },
+            &TermSize::new(40, 4),
+            events.clone(),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut initial, b"earliest\r\n2\r\n3\r\n4\r\n5\r\n\x1b[?1049h");
+        events.record_output();
+        let term = FairMutex::new(initial);
+        runtime().unwrap().block_on(apply_replay(
+            &term,
+            &events,
+            &IoControl::agent(),
+            b"alternate\r\n\x1b[?1049l\x1b[3Jafter",
+            b"\x1b[?1049l",
+            scrollback,
+        ));
+        let terminal = term.lock();
+        assert!(!terminal.mode().contains(TermMode::ALT_SCREEN));
+        let grid = terminal.grid();
+        let scrollback: String = (grid.topmost_line().0..grid.screen_lines() as i32)
+            .flat_map(|line| {
+                (0..grid.columns()).map(move |column| grid[Line(line)][Column(column)].c)
+            })
+            .collect();
+        assert!(scrollback.contains("earliest"));
+        assert!(scrollback.contains("after"));
+        assert!(!scrollback.contains("alternate"));
+    }
 }

@@ -108,8 +108,8 @@ fn try_iced_lifetime_lease_with(
     root: &Path,
     system: &impl Inventory,
 ) -> Result<Option<IcedLifetimeLease>, String> {
-    let Some(lock) =
-        StateLock::try_acquire(root, ICED_LIFETIME_LOCK).map_err(|error| error.to_string())?
+    let Some(lock) = StateLock::try_acquire_shared_in_existing_root(root, ICED_LIFETIME_LOCK)
+        .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
@@ -130,9 +130,8 @@ fn probe_iced_with(
     system: &impl Inventory,
     require_lease: bool,
 ) -> Result<Option<IcedLifetimeLease>, String> {
-    let lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
-        Ok(lock) => Some(lock),
-        Err(state_lock::LockError::Busy { .. }) => None,
+    let lock = match StateLock::try_acquire_shared_in_existing_root(root, state_lock::LOCK_FILE) {
+        Ok(lock) => lock,
         Err(state_lock::LockError::Io { source, .. })
             if !require_lease
                 && source.kind() == io::ErrorKind::NotFound
@@ -979,6 +978,7 @@ mod tests {
         listeners: Vec<Listener>,
         chrome_pid: Option<u32>,
         argv: Vec<String>,
+        gpui_pid: Option<u32>,
     }
 
     impl Fixture {
@@ -1045,16 +1045,21 @@ mod tests {
 
     impl Inventory for Fixture {
         fn processes(&self) -> Result<Vec<Process>, String> {
+            let process = |pid, executable: &str| Process {
+                // SAFETY: getuid only reads the current process's UID.
+                uid: unsafe { libc::getuid() },
+                pid,
+                parent: std::process::id(),
+                executable: executable.into(),
+            };
             let pid = self.child.borrow().as_ref().map(Child::id);
             Ok(pid
-                .map(|pid| Process {
-                    // SAFETY: getuid only reads the current process's UID.
-                    uid: unsafe { libc::getuid() },
-                    pid,
-                    parent: std::process::id(),
-                    executable: "/isolated/gitterm-v6-bin".into(),
-                })
+                .map(|pid| process(pid, "/isolated/gitterm-v6-bin"))
                 .into_iter()
+                .chain(
+                    self.gpui_pid
+                        .map(|pid| process(pid, "/isolated/gitterm-gpui")),
+                )
                 .collect())
         }
 
@@ -1067,7 +1072,12 @@ mod tests {
         }
 
         fn holders(&self, _: &Path) -> Result<Vec<u32>, String> {
-            Ok(self.owner.map(|owner| owner.pid).into_iter().collect())
+            Ok(self
+                .owner
+                .map(|owner| owner.pid)
+                .or(self.gpui_pid)
+                .into_iter()
+                .collect())
         }
 
         fn request_quit(&self, _: &Process, owner: Owner) -> Result<(), String> {
@@ -1094,6 +1104,29 @@ mod tests {
         assert!(try_iced_lifetime_lease_with(root.path(), &fixture)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn overlapping_adoptions_share_the_fence_even_with_gpui_live() {
+        for gpui in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let desktop = gpui.then(|| StateLock::acquire(root.path()).unwrap());
+            let mut fixture = Fixture::default();
+            fixture.gpui_pid = gpui.then(std::process::id);
+            let first = try_iced_lifetime_lease_with(root.path(), &fixture)
+                .unwrap()
+                .unwrap();
+            let second = try_iced_lifetime_lease_with(root.path(), &fixture)
+                .unwrap()
+                .unwrap();
+            drop(first);
+            assert!(lock_iced_lifetime(root.path()).is_err());
+            assert!(StateLock::acquire(root.path()).is_err());
+            drop(second);
+            drop(desktop);
+            assert!(lock_iced_lifetime(root.path()).is_ok());
+            assert!(StateLock::acquire(root.path()).is_ok());
+        }
     }
 
     #[test]

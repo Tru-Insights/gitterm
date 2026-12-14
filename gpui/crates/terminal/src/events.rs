@@ -34,6 +34,7 @@ pub enum SessionState {
     Running,
     Exited(Option<i32>),
     AgentRestarted,
+    TerminalEnded,
     Error(String),
     ReadOnly(String),
     Cancelled,
@@ -44,6 +45,7 @@ impl SessionState {
             Self::Running => None,
             Self::Exited(Some(code)) => Some(format!("Shell exited (status {code})")),
             Self::Exited(None) => Some("Shell exited (signal / status unavailable)".into()),
+            Self::TerminalEnded => Some("Terminal ended".into()),
             Self::AgentRestarted => Some("Terminal exited: agent restarted".into()),
             Self::Error(error) => {
                 Some(format!("Terminal error: {error} (exit status unavailable)"))
@@ -168,18 +170,6 @@ impl EventProxy {
     pub fn record_error(&self, error: String) {
         self.set_state(SessionState::Error(error.clone()));
         self.record_failure(error);
-    }
-    pub(crate) fn record_transport_error(&self, error: String) {
-        // Losing the attachment does not tell us that the agent PTY exited.
-        self.transition_state(SessionState::Error(error.clone()));
-        self.record_failure(error);
-    }
-    pub(crate) fn record_agent_error(&self, error: String) {
-        // A transport or admission failure cannot establish that a
-        // previously attached child has exited.
-        self.transition_state(SessionState::Error(error.clone()));
-        self.queue_effect(|pending| pending.error = Some(error));
-        self.mark_dirty();
     }
     pub(crate) fn set_replaying(&self, replaying: bool) {
         self.0.replaying.store(replaying, Ordering::Relaxed);

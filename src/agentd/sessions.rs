@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Condvar, Mutex, Weak,
 };
 use std::time::Duration;
 
@@ -33,8 +33,8 @@ use super::worker_terminals::{spawn_worker_child, WorkerLaunch, WorkerSession};
 
 /// Bytes of recent output kept per session for reattach replay.
 const REPLAY_BYTES: usize = 256 * 1024;
-/// Live readers have independent cursors and can fall behind by this much
-/// before they must reconnect. This bound is independent of PTY read sizes.
+/// A sole live reader back-pressures the PTY at this bound. With competing
+/// readers, only lagging attachments lose bytes.
 const LIVE_BYTES: usize = 1024 * 1024;
 const OUTPUT_FRAME_BYTES: usize = 64 * 1024;
 const BULK_FRAME_BYTES: u64 = 16 * 1024;
@@ -49,6 +49,8 @@ pub enum SessionOutput {
 struct OutputBuffer {
     history: Mutex<OutputHistory>,
     changed: Notify,
+    space: Notify,
+    blocking_space: Condvar,
 }
 
 #[derive(Default)]
@@ -56,12 +58,15 @@ struct OutputHistory {
     bytes: VecDeque<u8>,
     end: u64,
     exit: Option<i32>,
-    attachments: usize,
+    attachments: Vec<Arc<AtomicU64>>,
+    writer_blocked: bool,
+    stopped: bool,
     attached_once: bool,
     // When only one attachment exists, it can ask for a particular offset
     // before the next wake. During HTTP/2 backpressure it leaves this empty.
     wake_after: Option<u64>,
     emulator: Option<(Processor, TerminalModes)>,
+    exited_modes: Vec<u8>,
 }
 
 /// The replay ring carries the screen text. Keep only the emulator's mode
@@ -125,14 +130,14 @@ impl OutputHistory {
     fn replay(&mut self) -> (Vec<u8>, Vec<u8>) {
         let len = self.bytes.len().min(REPLAY_BYTES);
         let data = self.copy(self.bytes.len() - len, len);
-        let modes = self
-            .emulator
-            .as_mut()
-            .map_or_else(Vec::new, |(parser, terminal)| {
+        let modes = self.emulator.as_mut().map_or_else(
+            || self.exited_modes.clone(),
+            |(parser, terminal)| {
                 // Synchronized output may contain mode changes.
                 parser.stop_sync(terminal);
                 mode_preamble(*terminal.0.mode())
-            });
+            },
+        );
         (data, modes)
     }
 }
@@ -154,13 +159,69 @@ impl OutputBuffer {
                 ..Default::default()
             }),
             changed: Notify::new(),
+            space: Notify::new(),
+            blocking_space: Condvar::new(),
         }
     }
 
-    fn push(&self, bytes: &[u8]) {
+    fn has_space(history: &mut OutputHistory, len: usize) -> bool {
+        let full = !history.stopped
+            && matches!(history.attachments.as_slice(), [cursor]
+                if history.end - cursor.load(Ordering::Relaxed) + len as u64 > LIVE_BYTES as u64);
+        history.writer_blocked = full;
+        !full
+    }
+
+    fn wake_writer(&self) {
+        self.space.notify_one();
+        self.blocking_space.notify_one();
+    }
+
+    fn stop_waiting(&self) {
         let mut history = self.history.lock().expect("terminal output poisoned");
-        let attached = history.attachments != 0;
-        let capacity = if attached { LIVE_BYTES } else { REPLAY_BYTES };
+        history.stopped = true;
+        if history.writer_blocked {
+            self.wake_writer();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn push_async(&self, bytes: &[u8]) {
+        loop {
+            let space = self.space.notified();
+            {
+                let mut history = self.history.lock().expect("terminal output poisoned");
+                if Self::has_space(&mut history, bytes.len()) {
+                    self.append(history, bytes);
+                    return;
+                }
+            }
+            space.await;
+        }
+    }
+
+    fn push_blocking(&self, bytes: &[u8], lossless: bool) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        if lossless {
+            history = self
+                .blocking_space
+                .wait_while(history, |history| !Self::has_space(history, bytes.len()))
+                .expect("terminal output poisoned");
+        }
+        self.append(history, bytes);
+    }
+
+    #[cfg(test)]
+    fn push(&self, bytes: &[u8]) {
+        self.push_blocking(bytes, false);
+    }
+
+    fn append(&self, mut history: std::sync::MutexGuard<'_, OutputHistory>, bytes: &[u8]) {
+        let capacity = if history.attachments.is_empty() {
+            REPLAY_BYTES
+        } else {
+            LIVE_BYTES
+        };
         debug_assert!(bytes.len() <= capacity);
         let excess = (history.bytes.len() + bytes.len()).saturating_sub(capacity);
         history.bytes.drain(..excess);
@@ -169,7 +230,7 @@ impl OutputBuffer {
             parser.advance(terminal, bytes);
         }
         history.end += bytes.len() as u64;
-        let wake = history.attachments > 1
+        let wake = history.attachments.len() > 1
             || history
                 .wake_after
                 .is_some_and(|offset| offset <= history.end);
@@ -185,7 +246,10 @@ impl OutputBuffer {
     fn finish(&self, code: i32) {
         let mut history = self.history.lock().expect("terminal output poisoned");
         history.exit = Some(code);
-        history.emulator = None;
+        if let Some((mut parser, mut terminal)) = history.emulator.take() {
+            parser.stop_sync(&mut terminal);
+            history.exited_modes = mode_preamble(*terminal.0.mode());
+        }
         drop(history);
         self.changed.notify_waiters();
     }
@@ -201,14 +265,18 @@ impl OutputBuffer {
             && history.exit.is_none()
             && history.end == history.bytes.len() as u64;
         history.attached_once = true;
-        history.attachments += 1;
+        let cursor = Arc::new(AtomicU64::new(if first_live { 0 } else { history.end }));
+        history.attachments.push(cursor.clone());
+        if history.writer_blocked {
+            self.wake_writer();
+        }
         if first_live {
             return AttachHandles {
                 replay: Vec::new(),
                 modes: Vec::new(),
                 output_rx: OutputReceiver {
                     output: self.clone(),
-                    cursor: 0,
+                    cursor,
                     finished: false,
                 },
                 already_exited: None,
@@ -220,7 +288,7 @@ impl OutputBuffer {
             modes,
             output_rx: OutputReceiver {
                 output: self.clone(),
-                cursor: history.end,
+                cursor,
                 finished: false,
             },
             already_exited: history.exit,
@@ -278,7 +346,7 @@ fn mode_preamble(mode: TermMode) -> Vec<u8> {
 
 pub struct OutputReceiver {
     output: Arc<OutputBuffer>,
-    cursor: u64,
+    cursor: Arc<AtomicU64>,
     finished: bool,
 }
 
@@ -298,13 +366,16 @@ impl OutputReceiver {
             .history
             .lock()
             .expect("terminal output poisoned");
-        self.cursor = history.end;
+        self.cursor.store(history.end, Ordering::Relaxed);
+        if history.writer_blocked {
+            self.output.wake_writer();
+        }
         history.replay()
     }
 
     #[cfg(test)]
     pub fn try_recv(&mut self) -> Result<Option<SessionOutput>, OutputLagged> {
-        match Self::read(&self.output, &mut self.cursor, &mut self.finished, false)? {
+        match Self::read(&self.output, &self.cursor, &mut self.finished, false)? {
             OutputRead::Ready(output) => Ok(Some(output)),
             OutputRead::Empty | OutputRead::Batch => Ok(None),
         }
@@ -312,12 +383,13 @@ impl OutputReceiver {
 
     fn read(
         output: &OutputBuffer,
-        cursor: &mut u64,
+        cursor: &AtomicU64,
         finished: &mut bool,
         can_batch: bool,
     ) -> Result<OutputRead, OutputLagged> {
         let mut history = output.history.lock().expect("terminal output poisoned");
-        let pending = history.end - *cursor;
+        let position = cursor.load(Ordering::Relaxed);
+        let pending = history.end - position;
         history.wake_after = None;
         if pending > history.bytes.len() as u64 {
             return Err(OutputLagged);
@@ -327,23 +399,26 @@ impl OutputReceiver {
             // short opportunity to collect more bytes into the gRPC frame
             // while the PTY reader continues draining into the buffer.
             if can_batch
-                && history.attachments == 1
+                && history.attachments.len() == 1
                 && history.exit.is_none()
                 && (1024..BULK_FRAME_BYTES).contains(&pending)
             {
-                history.wake_after = Some(*cursor + BULK_FRAME_BYTES);
+                history.wake_after = Some(position + BULK_FRAME_BYTES);
                 return Ok(OutputRead::Batch);
             }
             let offset = history.bytes.len() - pending as usize;
             let len = (pending as usize).min(OUTPUT_FRAME_BYTES);
-            *cursor += len as u64;
+            cursor.store(position + len as u64, Ordering::Relaxed);
+            if history.writer_blocked {
+                output.wake_writer();
+            }
             return Ok(OutputRead::Ready(SessionOutput::Data(
                 history.copy(offset, len).into(),
             )));
         }
         let exit = history.exit.filter(|_| !*finished);
         *finished |= exit.is_some();
-        if history.attachments == 1 && history.exit.is_none() {
+        if history.attachments.len() == 1 && history.exit.is_none() {
             history.wake_after = Some(history.end + 1);
         }
         Ok(exit.map_or(OutputRead::Empty, |code| {
@@ -357,12 +432,7 @@ impl OutputReceiver {
             // Register before reading so a writer racing an empty read wakes
             // this future even if it publishes before the await.
             let changed = self.output.changed.notified();
-            match Self::read(
-                &self.output,
-                &mut self.cursor,
-                &mut self.finished,
-                can_batch,
-            )? {
+            match Self::read(&self.output, &self.cursor, &mut self.finished, can_batch)? {
                 OutputRead::Ready(output) => return Ok(output),
                 OutputRead::Empty => changed.await,
                 OutputRead::Batch => {
@@ -384,13 +454,18 @@ impl Drop for OutputReceiver {
             .history
             .lock()
             .expect("terminal output poisoned");
-        history.attachments -= 1;
-        if history.attachments == 0 {
+        history
+            .attachments
+            .retain(|cursor| !Arc::ptr_eq(cursor, &self.cursor));
+        if history.writer_blocked {
+            self.output.wake_writer();
+        }
+        if history.attachments.is_empty() {
             history.wake_after = None;
             let excess = history.bytes.len().saturating_sub(REPLAY_BYTES);
             history.bytes.drain(..excess);
             history.bytes.shrink_to(REPLAY_BYTES);
-        } else if history.attachments == 1 {
+        } else if history.attachments.len() == 1 {
             // The remaining reader might have parked when there were two.
             history.wake_after = Some(history.end + 1);
         }
@@ -737,22 +812,18 @@ impl SessionManager {
                     let wait_handle = read_handle.clone();
                     let mut exited =
                         tokio::task::spawn_blocking(move || wait_handle.reap_ordinary(&mut *child));
-                    let code = tokio::select! {
-                        code = &mut exited => {
-                            // A descendant can hold the slave open after the child exits.
-                            // Drain the immediately available tail before publishing exit.
-                            if let Err(error) = drain_ready_pty_tail(&reader, &output) {
-                                eprintln!("[agent] drain PTY output for {}: {error}", read_handle.info.session_id);
-                            }
-                            code
-                        }
-                        read = read_ready_pty(&reader, &output) => {
+                    let code = match read_ready_pty(&reader, &output, &mut exited).await {
+                        Ok(Some(code)) => code,
+                        read => {
                             if let Err(error) = read {
-                                eprintln!("[agent] read PTY output for {}: {error}", read_handle.info.session_id);
+                                eprintln!(
+                                    "[agent] read PTY output for {}: {error}",
+                                    read_handle.info.session_id
+                                );
                             }
-                            exited.await
+                            exited.await.unwrap_or(-1)
                         }
-                    }.unwrap_or(-1);
+                    };
                     drop(reader);
                     read_handle.finish(code);
                 });
@@ -806,7 +877,7 @@ impl SessionManager {
                                             chunk,
                                         );
                                     }
-                                    output.push(chunk);
+                                    output.push_blocking(chunk, read_worker.is_none());
                                 }
                             }
                         }
@@ -996,12 +1067,23 @@ impl SessionHandle {
             }
         }
         #[cfg(unix)]
-        let mut killer = self.killer.lock().expect("killer poisoned");
-        let result = child.wait();
+        let status = if self.group.is_some() {
+            let mut killer = self.killer.lock().expect("killer poisoned");
+            let status = child.wait();
+            killer.take();
+            status
+        } else {
+            let status = child.wait();
+            self.killer.lock().expect("killer poisoned").take();
+            status
+        };
         #[cfg(not(unix))]
-        let mut killer = self.killer.lock().expect("killer poisoned");
-        killer.take();
-        result
+        let status = {
+            let status = child.wait();
+            self.killer.lock().expect("killer poisoned").take();
+            status
+        };
+        status
             .map(|status| status.exit_code() as i32)
             .unwrap_or_else(|error| {
                 eprintln!(
@@ -1015,6 +1097,7 @@ impl SessionHandle {
     fn stop(&self) -> Result<bool, String> {
         let mut killer = self.killer.lock().expect("killer poisoned");
         let Some(killer) = killer.as_mut() else {
+            self.output.stop_waiting();
             return Ok(false);
         };
         let result = self.signal_group(killer);
@@ -1024,6 +1107,7 @@ impl SessionHandle {
             Err(error) => return Err(format!("could not stop {}: {error}", self.info.session_id)),
         };
         self.closing.store(true, Ordering::Release);
+        self.output.stop_waiting();
         Ok(signalled)
     }
 
@@ -1039,13 +1123,16 @@ impl SessionHandle {
             if error.raw_os_error() != Some(libc::EPERM) {
                 return Err(error);
             }
-            // macOS sandboxing can deny the group signal. Still stop the
-            // unreaped leader while its PID is reserved.
-            eprintln!("[agent] stop PTY process group {group}: {error}");
-            if unsafe { libc::kill(group, libc::SIGKILL) } == 0 {
-                return Ok(());
+            #[cfg(target_os = "macos")]
+            if super::worker_terminals::child_exited(group as u32).unwrap_or(false)
+                && matches!(
+                    gitterm_core::worker_process::macos::group_has_live_members(group as u32),
+                    Ok(false)
+                )
+            {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
-            return Err(std::io::Error::last_os_error());
+            return Err(error);
         }
         killer.kill()
     }
@@ -1055,13 +1142,13 @@ impl SessionHandle {
         drop(self.killer.lock().expect("killer poisoned").take());
         drop(self.writer.lock().expect("writer poisoned").take());
         drop(self.master.lock().expect("master poisoned").take());
-        self.output.finish(code);
         if let (None, Some(runtime)) = (&self.worker, &self.runtime) {
             let registry = self.registry.clone();
             let id = self.info.session_id.clone();
             let output = Arc::downgrade(&self.output);
+            let deadline = tokio::time::Instant::now() + EXIT_REPLAY_TTL;
             runtime.spawn(async move {
-                tokio::time::sleep(EXIT_REPLAY_TTL).await;
+                tokio::time::sleep_until(deadline).await;
                 if let (Some(registry), Some(output)) = (registry.upgrade(), output.upgrade()) {
                     let mut sessions = registry.lock().expect("session registry poisoned");
                     if sessions
@@ -1073,6 +1160,7 @@ impl SessionHandle {
                 }
             });
         }
+        self.output.finish(code);
     }
 
     pub(crate) fn matches_launch(
@@ -1196,10 +1284,21 @@ fn register_pty_reader(fd: i32) -> io::Result<PtyReader> {
 async fn read_ready_pty(
     reader: &tokio::io::unix::AsyncFd<File>,
     output: &OutputBuffer,
-) -> io::Result<()> {
+    exited: &mut tokio::task::JoinHandle<i32>,
+) -> io::Result<Option<i32>> {
     let mut buffer = vec![0; OUTPUT_FRAME_BYTES];
     loop {
-        let mut ready = reader.readable().await?;
+        let mut ready = tokio::select! {
+            code = &mut *exited => {
+                // The child has exited, but descendants can keep the slave
+                // open. Drain available output without waiting for EOF.
+                if let Err(error) = drain_ready_pty_tail(reader, output, &mut buffer).await {
+                    eprintln!("[agent] drain PTY output: {error}");
+                }
+                return Ok(Some(code.unwrap_or(-1)));
+            }
+            ready = reader.readable() => ready?,
+        };
         let mut len = 0;
         let end = loop {
             match ready.try_io(|descriptor| {
@@ -1207,7 +1306,7 @@ async fn read_ready_pty(
                 file.read(&mut buffer[len..])
             }) {
                 Err(_) => break None,
-                Ok(Ok(0)) => break Some(Ok(())),
+                Ok(Ok(0)) => break Some(Ok(None)),
                 Ok(Ok(count)) => {
                     len += count;
                     if len == buffer.len() {
@@ -1215,12 +1314,12 @@ async fn read_ready_pty(
                     }
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break Some(Ok(())),
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break Some(Ok(None)),
                 Ok(Err(error)) => break Some(Err(error)),
             }
         };
         if len != 0 {
-            output.push(&buffer[..len]);
+            output.push_async(&buffer[..len]).await;
         }
         if let Some(end) = end {
             return end;
@@ -1232,26 +1331,26 @@ async fn read_ready_pty(
 }
 
 #[cfg(unix)]
-fn drain_ready_pty_tail(
+async fn drain_ready_pty_tail(
     reader: &tokio::io::unix::AsyncFd<File>,
     output: &OutputBuffer,
+    buffer: &mut [u8],
 ) -> io::Result<()> {
-    let mut buffer = vec![0; OUTPUT_FRAME_BYTES];
     let mut file = reader.get_ref();
     let mut drained = 0;
     while drained < LIVE_BYTES {
-        match file.read(&mut buffer) {
+        match file.read(buffer) {
             Ok(0) => break,
             Ok(len) => {
                 drained += len;
-                output.push(&buffer[..len]);
+                output.push_async(&buffer[..len]).await;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.raw_os_error() == Some(libc::EIO) =>
             {
-                break
+                break;
             }
             Err(error) => return Err(error),
         }
@@ -1452,8 +1551,31 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "macos")]
-    #[ignore = "counts process-wide resources; run alone"]
     async fn sixty_six_terminal_descriptors_return_to_baseline() {
+        const CHILD: &str = "GITTERM_TEST_PTY_DESCRIPTOR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agentd::sessions::tests::sixty_six_terminal_descriptors_return_to_baseline",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", root.path())
+                .env("TMPDIR", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            eprint!("{stderr}");
+            return;
+        }
         fn usage() -> (usize, usize) {
             let fds: Vec<_> = std::fs::read_dir("/dev/fd")
                 .unwrap()
@@ -1516,6 +1638,101 @@ mod tests {
         let after = usage();
         eprintln!("66-terminal lifecycle: descriptors and PTYs {before:?} → {open:?} → {after:?}");
         assert_eq!(after, before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(unix)]
+    async fn exited_terminal_evicts_after_five_minutes_of_replay() {
+        let manager = SessionManager::default();
+        let session = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec!["/bin/sh".into(), "-c".into(), "printf ended".into()],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let id = &session.session_id;
+        let wall_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.session(id).unwrap().output.exit_code().is_none() {
+            assert!(Instant::now() < wall_deadline, "child did not exit");
+            tokio::task::yield_now().await;
+        }
+        let replay = manager.attach(id, 0, 0).unwrap();
+        assert_eq!(replay.replay, b"ended");
+        assert_eq!(replay.already_exited, Some(0));
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(manager.session(id).is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Tokio's timer wheel rounds sub-millisecond deadlines up.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        while manager.session(id).is_ok() {
+            assert!(Instant::now() < wall_deadline, "exit replay did not expire");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn stop_kills_a_hup_ignoring_descendant_in_the_pty_group() {
+        let manager = SessionManager::default();
+        let root = tempfile::tempdir().unwrap();
+        let session = manager
+            .start_session(
+                "ws".into(),
+                root.path().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#"trap '' HUP; /bin/sleep 10 & printf '%s\n' "$!"; wait"#.into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let handle = manager.session(&session.session_id).unwrap();
+        let mut attached = manager.attach(&session.session_id, 0, 0).unwrap();
+        let mut line = std::mem::take(&mut attached.replay);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !line.ends_with(b"\n") {
+                let SessionOutput::Data(bytes) = attached.output_rx.recv().await.unwrap() else {
+                    panic!("group leader exited before the test could stop it");
+                };
+                line.extend(bytes);
+            }
+        })
+        .await
+        .unwrap();
+        let descendant: i32 = std::str::from_utf8(&line).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::getpgid(descendant) }, handle.group.unwrap());
+        assert!(manager.stop_session(&session.session_id).unwrap());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                #[cfg(target_os = "macos")]
+                let alive = gitterm_core::worker_process::macos::info(descendant as u32)
+                    .unwrap()
+                    .is_some();
+                #[cfg(target_os = "linux")]
+                let alive = std::fs::read_to_string(format!("/proc/{descendant}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(") ")
+                            .map(|(_, tail)| !tail.starts_with('Z'))
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Stop must terminate the same-group descendant");
     }
 
     fn wait_for_exit(manager: &SessionManager, id: &str) -> i32 {
@@ -1773,7 +1990,7 @@ mod tests {
         let attach = std::thread::scope(|scope| {
             let attach = scope.spawn(|| manager.attach(&info.session_id, 100, 30));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while handle.output.history.lock().unwrap().attachments == 0 {
+            while handle.output.history.lock().unwrap().attachments.is_empty() {
                 assert!(Instant::now() < deadline, "attach did not subscribe");
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -1185,7 +1185,7 @@ impl GitTermAgent for GitTermAgentService {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    gitterm_core::state_lock::StateLock::try_acquire(
+                    gitterm_core::state_lock::StateLock::try_acquire_shared_in_existing_root(
                         root,
                         gitterm_core::state_lock::LOCK_FILE,
                     )
@@ -1232,11 +1232,20 @@ impl GitTermAgent for GitTermAgentService {
             ));
         };
 
-        let session = self
-            .sessions
-            .session(&attach.session_id)
-            .map_err(Status::not_found)?;
+        static INSTANCE: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+        let instance = INSTANCE.get_or_init(uuid::Uuid::new_v4);
         let safe_replay = attach.safe_replay;
+        let session = self.sessions.session(&attach.session_id).map_err(|error| {
+            if safe_replay {
+                Status::with_details(
+                    tonic::Code::NotFound,
+                    error,
+                    instance.to_string().into_bytes().into(),
+                )
+            } else {
+                Status::not_found(error)
+            }
+        })?;
         let handle = session.clone();
         let handles = tokio::task::spawn_blocking(move || {
             if let Some(expected) = &attach.expected_launch {
@@ -1258,6 +1267,7 @@ impl GitTermAgent for GitTermAgentService {
                     gitterm_core::remote::protocol::v6::TerminalReplay {
                         data: handles.replay.into(),
                         modes: handles.modes.into(),
+                        agent_instance: instance.to_string(),
                     },
                 )),
             }))
@@ -1279,8 +1289,8 @@ impl GitTermAgent for GitTermAgentService {
             ))));
         }
 
-        // Poll each attachment's cursor directly. If its client stops reading,
-        // the PTY and other clients continue draining independently.
+        // Poll the cursor at transport speed. A lone attachment can pause
+        // its PTY, while competing readers recover independently.
         let output =
             futures_util::stream::unfold(Some(handles.output_rx), move |state| async move {
                 let mut receiver = state?;
@@ -1299,6 +1309,7 @@ impl GitTermAgent for GitTermAgentService {
                                 gitterm_core::remote::protocol::v6::TerminalReplay {
                                     data: data.into(),
                                     modes: modes.into(),
+                                    agent_instance: String::new(),
                                 },
                             ),
                             Some(receiver),
@@ -2225,13 +2236,8 @@ fn start_terminal_request<Lease>(
 ) -> Result<Session, String> {
     use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
 
-    // Serialize the short exclusive probe/launch section. Multiple
-    // adopted terminals must not mistake each other's probe for Iced.
-    static ADOPTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let mut adoption = None;
     let mut iced_lease = None;
     if let Some(conversation) = &request.adopt_codex_session_id {
-        adoption = Some(ADOPTION.lock().expect("Codex adoption probe poisoned"));
         let notice = match probe() {
             Ok(Some(lease)) => {
                 iced_lease = Some(lease);
@@ -2244,7 +2250,6 @@ fn start_terminal_request<Lease>(
             }
         };
         if let Some(notice) = notice {
-            drop(adoption);
             return Ok(codex_read_only(notice, conversation, home));
         }
     }
@@ -2281,7 +2286,6 @@ fn start_terminal_request<Lease>(
         )
     };
     drop(iced_lease);
-    drop(adoption);
     info.map(proto_session)
 }
 

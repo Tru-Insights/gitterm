@@ -1,4 +1,4 @@
-//! Ignored scale gate. Run with GITTERM_PTY_BENCH_AGENT pointing to the matched agent.
+//! Agent PTY correctness tests and the opt-in paired throughput gate.
 use crate::{AgentTerminal, AgentTerminalSource, Backend, BackendSettings, TerminalConfig};
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, RemoteAgentClientConfig, TerminalRecv, TerminalSend},
@@ -6,8 +6,8 @@ use gitterm_core::remote::{
     token::resolve_token_ref,
 };
 use std::{
-    net::TcpListener,
-    path::Path,
+    net::{SocketAddr, TcpListener},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -43,7 +43,7 @@ while key := os.read(0, 1):
         os.write(1, b'\x1b[H' + key)
 "#;
 
-struct TestAgent(Child);
+struct TestAgent(Child, SocketAddr);
 
 impl Drop for TestAgent {
     fn drop(&mut self) {
@@ -54,6 +54,44 @@ impl Drop for TestAgent {
 
 fn start_agent(root: &Path) -> (TestAgent, RemoteAgentBackend) {
     let executable = std::env::var_os("GITTERM_PTY_BENCH_AGENT").expect("matched agent executable");
+    launch_agent(Path::new(&executable), root, free_address())
+}
+
+fn fixture_agent(root: &Path, address: SocketAddr) -> (TestAgent, RemoteAgentBackend) {
+    let executable = std::env::var_os("GITTERM_V6_FIXTURE_AGENT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .ancestors()
+                        .nth(3)
+                        .unwrap()
+                        .join("target")
+                })
+                .join("debug/gitterm-v6-agent")
+        });
+    assert!(
+        executable.is_absolute() && executable.is_file(),
+        "Build the matching root gitterm-v6-agent for the GPUI fixture tests: {}",
+        executable.display()
+    );
+    launch_agent(&executable, root, address)
+}
+
+fn free_address() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn launch_agent(
+    executable: &Path,
+    root: &Path,
+    address: SocketAddr,
+) -> (TestAgent, RemoteAgentBackend) {
     let desktop = root.join("desktop");
     let config = root.join("agent");
     std::fs::create_dir(&desktop).unwrap();
@@ -61,9 +99,6 @@ fn start_agent(root: &Path) -> (TestAgent, RemoteAgentBackend) {
     let token = config.join("token");
     std::fs::write(&token, "disposable-pty-benchmark-token").unwrap();
     std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
     let child = Command::new(executable)
         .args([
             "serve",
@@ -91,7 +126,7 @@ fn start_agent(root: &Path) -> (TestAgent, RemoteAgentBackend) {
         resolve_token_ref,
         "pty-benchmark",
     );
-    let mut agent = TestAgent(child);
+    let mut agent = TestAgent(child, address);
     eprintln!(
         "isolated PTY benchmark agent PID {}, client PID {}",
         agent.0.id(),
@@ -360,6 +395,15 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
         .recv_timeout(Duration::from_secs(10))
         .expect("agent acknowledged terminal close before shutdown")
         .unwrap();
+    // The timing above has only a paused client and the independent pane.
+    // Now add a competing attachment to exercise lossy lag recovery.
+    runtime.block_on(async {
+        let fast = drain_competing_attachment(client, paused_id.clone()).await;
+        tokio::time::timeout(Duration::from_secs(30), fast)
+            .await
+            .expect("competing attachment did not drain")
+            .unwrap();
+    });
     await_model(|| {
         runtime
             .block_on(client.list_sessions("pty-benchmark".into()))
@@ -419,6 +463,30 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
     paused_p95
 }
 
+async fn drain_competing_attachment(
+    client: &RemoteAgentBackend,
+    id: String,
+) -> tokio::task::JoinHandle<()> {
+    let (input, mut output) = client
+        .attach_terminal_replay(crate::agent::terminal_channels(), id, None, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        output.next().await,
+        Some(Ok(TerminalRecv::Replay { .. }))
+    ));
+    tokio::spawn(async move {
+        let _input = input;
+        while let Some(frame) = output.next().await {
+            if let TerminalRecv::Exited(code) = frame.unwrap() {
+                assert_eq!(code, 0);
+                return;
+            }
+        }
+        panic!("competing attachment missed exit");
+    })
+}
+
 fn slow_reader_is_byte_exact(root: &Path, client: &RemoteAgentBackend, expected: &str) {
     crate::agent::runtime().unwrap().block_on(async {
         let mut launch = launch_spec(root, true);
@@ -458,10 +526,9 @@ fn slow_reader_is_byte_exact(root: &Path, client: &RemoteAgentBackend, expected:
 }
 
 #[test]
-#[ignore = "requires the matching disposable agent binary"]
 fn terminal_replay_ignores_stale_effects_and_restores_a_mode_outside_the_ring() {
     let root = tempfile::tempdir().unwrap();
-    let (_agent, client) = start_agent(root.path());
+    let (_agent, client) = fixture_agent(root.path(), free_address());
     let script = r#"
 import os, sys, tty
 tty.setraw(0)
@@ -493,15 +560,25 @@ os.write(1,b'LIVE' if first == b'k' else b'STALE')
         ))
         .unwrap();
     await_model(|| ready.is_file());
-    // Wait for STATUS in the agent's ring before mounting the emulator. The
-    // first RPC is a raw probe, so it can never answer the query.
-    await_model(|| {
-        runtime.block_on(async {
-        let Ok((_input, mut output)) = client.attach_terminal(info.session_id.clone(), 0, 0).await else {
-            return false;
-        };
-        matches!(output.next().await, Some(Ok(TerminalRecv::Data(data))) if data.ends_with(b"STATUS"))
-    })
+    runtime.block_on(async {
+        let (_input, mut output) = client
+            .attach_terminal(info.session_id.clone(), 0, 0)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut data = Vec::new();
+            while let Some(frame) = output.next().await {
+                if let TerminalRecv::Data(bytes) = frame.unwrap() {
+                    data.extend(bytes);
+                    if data.ends_with(b"STATUS") {
+                        return;
+                    }
+                }
+            }
+            panic!("fixture did not publish STATUS");
+        })
+        .await
+        .unwrap();
     });
     let session_id = info.session_id;
     let live_client = client.clone();
@@ -552,7 +629,241 @@ os.write(1,b'LIVE' if first == b'k' else b'STALE')
         },
         &TerminalConfig::default(),
     );
-    await_model(|| lost.state() == crate::SessionState::AgentRestarted);
+    await_model(|| lost.state() == crate::SessionState::TerminalEnded);
+}
+
+const BURST_LINES: usize = 49_152;
+const EARLY: &[u8] = b"EARLY_SCROLLBACK\r\n";
+const BURST_LINE: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n";
+const FINAL: &[u8] = b"FINAL";
+
+fn burst_launch(root: &Path) -> AgentSessionLaunch {
+    AgentSessionLaunch {
+        command: vec![
+            "/usr/bin/python3".into(),
+            "-c".into(),
+            r#"
+import os, sys, tty
+tty.setraw(0)
+os.write(1, b'EARLY_SCROLLBACK\r\n')
+os.read(0, 1)
+for _ in range(int(sys.argv[1]) // 128):
+    data = memoryview(b'0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n' * 128)
+    while data:
+        data = data[os.write(1, data):]
+os.write(1, b'FINAL')
+"#
+            .into(),
+            BURST_LINES.to_string(),
+        ],
+        ..launch_spec(root, false)
+    }
+}
+
+async fn attach_burst(
+    root: &Path,
+    client: &RemoteAgentBackend,
+) -> (String, gitterm_core::remote::client::TerminalAttachment) {
+    let id = client
+        .start_managed_terminal(
+            "pty-benchmark".into(),
+            burst_launch(root),
+            "test-burst".into(),
+        )
+        .await
+        .unwrap()
+        .session_id;
+    let (input, mut output) = client
+        .attach_terminal_replay(crate::agent::terminal_channels(), id.clone(), None, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        output.next().await,
+        Some(Ok(TerminalRecv::Replay { .. }))
+    ));
+    let mut first = Vec::new();
+    while first.len() < EARLY.len() {
+        let Some(Ok(TerminalRecv::Data(bytes))) = output.next().await else {
+            panic!("burst fixture did not produce its initial line");
+        };
+        first.extend(bytes);
+    }
+    assert_eq!(first, EARLY);
+    (id, (input, output))
+}
+
+#[test]
+fn slow_sole_reader_retains_scrollback_and_every_byte() {
+    use alacritty_terminal::{
+        event::VoidListener,
+        grid::Dimensions,
+        index::Column,
+        term::{Config, Term, test::TermSize},
+        vte::ansi::Processor,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = fixture_agent(root.path(), free_address());
+    crate::agent::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (id, (input, mut output)) = attach_burst(root.path(), &client).await;
+            input.send(TerminalSend::Data(vec![b'!'])).await.unwrap();
+            // Let the receiver's flow-control window fill before reading.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                client
+                    .list_sessions("pty-benchmark".into())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|session| session.session_id == id && session.running)
+            );
+            let mut actual = Vec::new();
+            let mut term = Term::new(
+                Config {
+                    scrolling_history: BURST_LINES + 32,
+                    ..Config::default()
+                },
+                &TermSize::new(80, 24),
+                VoidListener,
+            );
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut term, EARLY);
+            loop {
+                match output.next().await.expect("terminal exit").unwrap() {
+                    TerminalRecv::Data(bytes) => {
+                        parser.advance(&mut term, &bytes);
+                        actual.extend(bytes);
+                    }
+                    TerminalRecv::Exited(code) => {
+                        assert_eq!(code, 0);
+                        break;
+                    }
+                    TerminalRecv::Replay { .. } => panic!("sole reader lost its live cursor"),
+                }
+            }
+            let mut expected = BURST_LINE.repeat(BURST_LINES);
+            expected.extend(FINAL);
+            assert!(
+                actual == expected,
+                "received {} bytes, expected {}",
+                actual.len(),
+                expected.len()
+            );
+            let first = term.grid().topmost_line();
+            assert!(first.0 < 0, "initial line moved to scrollback");
+            let line: String = (0..16)
+                .map(|index| term.grid()[first][Column(index)].c)
+                .collect();
+            assert_eq!(line, "EARLY_SCROLLBACK");
+        })
+        .await
+        .expect("slow sole reader completed");
+    });
+}
+
+#[test]
+fn competing_reader_recovers_lag_with_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = fixture_agent(root.path(), free_address());
+    crate::agent::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (id, (input, mut output)) = attach_burst(root.path(), &client).await;
+            let fast = drain_competing_attachment(&client, id).await;
+            input.send(TerminalSend::Data(vec![b'!'])).await.unwrap();
+            fast.await.unwrap();
+            let mut reset = false;
+            let mut tail = Vec::new();
+            loop {
+                match output.next().await.expect("lagged terminal exit").unwrap() {
+                    TerminalRecv::Data(bytes) => tail.extend(bytes),
+                    TerminalRecv::Replay { data, .. } => {
+                        reset = true;
+                        tail = data.to_vec();
+                    }
+                    TerminalRecv::Exited(code) => {
+                        assert_eq!(code, 0);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                reset && tail.ends_with(FINAL),
+                "lag recovery missed final output"
+            );
+        })
+        .await
+        .expect("competing readers completed");
+    });
+}
+
+#[test]
+fn positional_reattach_checks_the_launch_and_preserves_the_unrelated_pty() {
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = fixture_agent(root.path(), free_address());
+    let launch = launch_spec(root.path(), true);
+    let runtime = crate::agent::runtime().unwrap();
+    let uid = "bottom-positional";
+    let info = runtime
+        .block_on(client.start_managed_terminal("pty-benchmark".into(), launch.clone(), uid.into()))
+        .unwrap();
+    let mount = |launch| {
+        let client = client.clone();
+        Backend::agent_terminal(
+            AgentTerminal {
+                backend: Box::new(move || Ok(client)),
+                source: AgentTerminalSource::Start {
+                    workspace: "pty-benchmark".into(),
+                    launch,
+                    terminal_uid: uid.into(),
+                    reattach: true,
+                },
+            },
+            &TerminalConfig::default(),
+        )
+    };
+    let mut wrong = launch.clone();
+    wrong.kind = "command".into();
+    let mut refused = mount(wrong);
+    await_model(|| {
+        matches!(refused.state(), crate::SessionState::Error(error)
+        if error.contains("launch") || error.contains("identity"))
+    });
+    assert!(refused.take_events().exited);
+    assert!(
+        refused
+            .close_for_shutdown()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err()
+    );
+
+    let mut matched = mount(launch);
+    wait_cell(&mut matched, 'R');
+    assert!(
+        runtime
+            .block_on(client.stop_session(info.session_id))
+            .unwrap()
+    );
+}
+
+#[test]
+fn broken_stream_retries_then_reports_replacement_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, client) = fixture_agent(root.path(), free_address());
+    let address = agent.1;
+    let mut backend = mount(root.path(), Some(&client), "test-restart".into(), true);
+    wait_cell(&mut backend, 'R');
+    drop(agent);
+    // Leave the endpoint down beyond the first retry, then serve an agent
+    // with an empty registry and a distinct instance on the same address.
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(backend.state(), crate::SessionState::Running);
+    let replacement = tempfile::tempdir().unwrap();
+    let (_agent, _) = fixture_agent(replacement.path(), address);
+    await_model(|| backend.state() == crate::SessionState::AgentRestarted);
+    assert!(backend.take_events().exited);
 }
 
 #[test]

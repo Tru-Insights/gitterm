@@ -555,7 +555,7 @@ impl ChildState {
         #[cfg(target_os = "macos")]
         if error.raw_os_error() == Some(libc::EPERM)
             && child_exited(self.pid)?
-            && !macos_group_has_live_members(self.pid)?
+            && !gitterm_core::worker_process::macos::group_has_live_members(self.pid)?
         {
             // Darwin can report EPERM for an unreaped, zombie-only group.
             // The child still reserves its PGID. Prove no live member remains;
@@ -586,61 +586,6 @@ impl ChildState {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_group_has_live_members(leader: u32) -> Result<bool, String> {
-    let mut capacity = 64;
-    loop {
-        let mut pids = vec![0 as libc::pid_t; capacity];
-        // Like proc_listchildpids in core, this convenience API returns a count.
-        let count = unsafe {
-            // libproc maps syscall failure to zero; clear errno so zero
-            // members cannot conceal a failed group inspection.
-            *libc::__error() = 0;
-            libc::proc_listpgrppids(
-                leader as libc::pid_t,
-                pids.as_mut_ptr().cast(),
-                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-            )
-        };
-        if count < 0 || (count == 0 && std::io::Error::last_os_error().raw_os_error() != Some(0)) {
-            return Err(format!(
-                "inspect worker group {leader}: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if count as usize >= capacity {
-            capacity *= 4;
-            if capacity > 1 << 16 {
-                return Err(format!("worker group {leader} has too many members"));
-            }
-            continue;
-        }
-        for pid in pids
-            .into_iter()
-            .take(count as usize)
-            .filter(|p| *p > 0 && *p as u32 != leader)
-        {
-            // A disappearing/reused PID outside the pinned group confers no
-            // signal authority. An uninspectable member must remain an error.
-            if gitterm_core::worker_process::macos::info(pid as u32)?.is_none() {
-                continue;
-            }
-            let group = unsafe { libc::getpgid(pid) };
-            if group < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    continue;
-                }
-                return Err(format!("inspect worker group member {pid}: {error}"));
-            }
-            if group == leader as libc::pid_t {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-}
-
 impl Drop for ChildState {
     fn drop(&mut self) {
         if self.child.is_some() {
@@ -663,7 +608,7 @@ impl Drop for ChildState {
 }
 
 #[cfg(unix)]
-fn child_exited(pid: u32) -> Result<bool, String> {
+pub(super) fn child_exited(pid: u32) -> Result<bool, String> {
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     loop {
         let result = unsafe {
@@ -875,7 +820,7 @@ mod tests {
         assert_eq!(pids.len(), 2, "{text:?}");
         let identity = workers.child_identity(&id).unwrap().unwrap();
         #[cfg(target_os = "macos")]
-        assert!(macos_group_has_live_members(identity.pid).unwrap());
+        assert!(gitterm_core::worker_process::macos::group_has_live_members(identity.pid).unwrap());
         for pid in &pids {
             assert_eq!(unsafe { libc::getpgid(*pid as i32) }, identity.pid as i32);
         }

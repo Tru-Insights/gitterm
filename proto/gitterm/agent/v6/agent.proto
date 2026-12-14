@@ -276,6 +276,8 @@ message TerminalOutput {
 message TerminalReplay {
   bytes data = 1;
   bytes modes = 2;
+  // Changes only when the agent restarts. Sent on the initial replay.
+  string agent_instance = 3;
 }
 
 message SessionExited {
