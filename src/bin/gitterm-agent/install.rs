@@ -38,6 +38,8 @@ pub(super) fn run(launchctl: &dyn Launchctl) -> Result<()> {
     }
     let home = std::env::var_os("HOME").ok_or("HOME is required for agent install")?;
     let home = Path::new(&home);
+    #[cfg(target_os = "macos")]
+    quit_iced(home)?;
     // SAFETY: getuid has no preconditions and does not modify process state.
     let uid = unsafe { libc::getuid() };
     install(home, &std::env::current_exe()?, uid, launchctl)?;
@@ -45,6 +47,18 @@ pub(super) fn run(launchctl: &dyn Launchctl) -> Result<()> {
         "Installed {}",
         home.join(".local/bin/gitterm-v6-agent").display()
     );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn quit_iced(home: &Path) -> Result<()> {
+    use gitterm_core::config_paths::{iced_config_dir, CONFIG_DIR_ENV};
+
+    if !home.is_absolute() {
+        return Err("install requires an absolute HOME".into());
+    }
+    let source = iced_config_dir(std::env::var_os(CONFIG_DIR_ENV), home);
+    gitterm::iced_retirement::quit_for_install(&source)?;
     Ok(())
 }
 

@@ -126,7 +126,7 @@ The rendered HTML is a complete standalone document with theme-aware CSS.
 ### macOS
 - Native menu bar via `muda` (initialized after NSApp exists via `init_for_nsapp`)
 - Shell integration via zsh/bash hooks
-- App bundle creation via `scripts/bundle.sh`
+- GitTerm GPUI and agent app bundle via `scripts/bundle.sh`
 
 ### Windows
 - App icon embedded via `winres` in `build.rs`

@@ -2,12 +2,13 @@
 # No GPUI app is built/launched, and no real Applications dir is used.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")/../scripts" && pwd)"
-TEST_ROOT=$(mktemp -d -t gitterm-gpui-package-test.XXXXXX)
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/gitterm-gpui-package-test.XXXXXX")
 TEST_ROOT=$(cd "$TEST_ROOT" && pwd -P)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GITTERM_GPUI_INSTALL_DIR="$TEST_ROOT/Applications with spaces"
 export GPUI_TEST_ROOT=$TEST_ROOT
-mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/fixtures"
+export HOME="$TEST_ROOT/home"
+mkdir -p "$HOME" "$TEST_ROOT/bin" "$TEST_ROOT/fixtures"
 # Mock external checks via PATH, never via a production skip/bypass flag.
 cat > "$TEST_ROOT/bin/mock" <<'MOCK'
 #!/bin/bash
@@ -29,12 +30,12 @@ case "$(basename "$0")" in
         if [ -f "$GPUI_TEST_ROOT/final-sign-fail" ] && [ "$app" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]; then exit 1; fi
         ;;
     lipo)
-        [ -f "$(dirname "$1")/arm64" ]
+        [ -f "$(dirname "$1")/arm64" ] || grep -Fxq release-gpui-fixture "$1"
         ;;
     nm)
         for binary; do :; done
         if [ -f "$(dirname "$binary")/stripped" ]; then exit 1; fi
-        if [ -f "$(dirname "$binary")/stt" ]; then
+        if [ -f "$(dirname "$binary")/stt" ] || grep -Fxq release-gpui-fixture "$binary"; then
             echo '0000000100000000 T _whisper_init_from_file_with_params'
         else
             echo '0000000100000000 T _main'
@@ -69,7 +70,27 @@ make_app() {
 PLIST
     echo 'fixture, never executed' > "$app/Contents/MacOS/gitterm-gpui"
     chmod +x "$app/Contents/MacOS/gitterm-gpui"
-    echo 'fixture, never executed' > "$app/Contents/MacOS/gitterm-v6-agent"
+    cat > "$app/Contents/MacOS/gitterm-v6-agent" <<'AGENT'
+#!/bin/bash
+set -eu
+[ "$HOME" = "$GPUI_TEST_ROOT/home" ]
+case "$1" in
+    quit-iced-for-install)
+        [ "$#" -eq 1 ]
+        printf '%s\n' quit >> "$GPUI_TEST_ROOT/retirement.log"
+        if [ -f "$GPUI_TEST_ROOT/stalled-iced" ]; then
+            echo "Iced PID 602 has not exited. Quit normally and retry the installer." >&2
+            exit 1
+        fi
+        ;;
+    retire-iced-launches)
+        [ "$#" -eq 2 ] && [ "$2" = "$GITTERM_GPUI_INSTALL_DIR" ]
+        [ "${0%/*/*/*}" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]
+        printf '%s\n' unregister >> "$GPUI_TEST_ROOT/retirement.log"
+        ;;
+    *) exit 1 ;;
+esac
+AGENT
     chmod +x "$app/Contents/MacOS/gitterm-v6-agent"
     echo icon > "$app/Contents/Resources/AppIcon.icns"
     touch "$app/signed" "$app/Contents/MacOS/arm64" "$app/Contents/MacOS/stt"
@@ -134,9 +155,18 @@ expect_failure "$INSTALL" --rollback
 assert_version five
 [ "$(backup_count)" -eq "$before" ] || fail 'Failed rollback lost backup'
 rm "$TEST_ROOT/final-sign-fail"
-echo '/tmp/gitterm-v6' > "$TEST_ROOT/processes"
+: > "$TEST_ROOT/retirement.log"
+touch "$TEST_ROOT/stalled-iced"
+expect_failure "$INSTALL" "$TEST_ROOT/fixtures/six.app"
+grep -F 'Iced PID 602' "$TEST_ROOT/failure.log" > /dev/null
+grep -F 'retry the installer' "$TEST_ROOT/failure.log" > /dev/null
+[ "$(cat "$TEST_ROOT/retirement.log")" = quit ] || fail 'Retired a launch path while Iced was running'
+assert_version five
+rm "$TEST_ROOT/stalled-iced"
+: > "$TEST_ROOT/retirement.log"
 "$INSTALL" "$TEST_ROOT/fixtures/six.app" > /dev/null
 assert_version six
+[ "$(cat "$TEST_ROOT/retirement.log")" = "$(printf 'quit\nunregister')" ] || fail 'Missing Iced retirement checks'
 
 GOOD="$TEST_ROOT/fixtures/six.app"
 for key in CFBundleName CFBundleIdentifier CFBundlePackageType CFBundleVersion CFBundleShortVersionString CFBundleExecutable CFBundleIconFile LSMinimumSystemVersion NSMicrophoneUsageDescription; do
@@ -159,6 +189,16 @@ for missing in signed Contents/MacOS/gitterm-gpui Contents/MacOS/gitterm-v6-agen
     assert_version six
     rm -rf "$TEST_ROOT/bad.app"
 done
+for legacy in gitterm-v6 gitterm-v6-bin 'GitTerm V6' gitterm-v6.exe; do
+    /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
+    touch "$TEST_ROOT/bad.app/Contents/MacOS/$legacy"
+    chmod +x "$TEST_ROOT/bad.app/Contents/MacOS/$legacy"
+    expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
+    expect_failure "$VERIFY" --rollback "$TEST_ROOT/bad.app"
+    expect_failure "$INSTALL" "$TEST_ROOT/bad.app"
+    assert_version six
+    rm -rf "$TEST_ROOT/bad.app"
+done
 touch "$GOOD/Contents/MacOS/stripped"
 "$VERIFY" "$GOOD" > /dev/null 2> "$TEST_ROOT/stt.log"
 grep -F 'feature not checked' "$TEST_ROOT/stt.log" > /dev/null
@@ -167,7 +207,7 @@ grep -F 'feature not checked' "$TEST_ROOT/stt.log" > /dev/null
 # with only Cargo and platform checks mocked (no release compilation).
 REPO="$TEST_ROOT/repo"
 mkdir -p "$REPO/scripts" "$REPO/gpui" "$REPO/assets"
-cp "$SCRIPT_DIR/bundle-gpui.sh" "$SCRIPT_DIR/verify-gpui-bundle.sh" "$REPO/scripts/"
+cp "$SCRIPT_DIR/bundle.sh" "$SCRIPT_DIR/bundle-gpui.sh" "$SCRIPT_DIR/verify-gpui-bundle.sh" "$REPO/scripts/"
 printf '[package]\nversion = "0.1.0"\n' > "$REPO/gpui/Cargo.toml"
 printf '[package]\nversion = "6.0.0"\n' > "$REPO/Cargo.toml"
 echo icon > "$REPO/assets/icon.icns"
@@ -181,26 +221,37 @@ if [[ " $* " = *' --bin gitterm-v6-agent '* ]]; then
     echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
     chmod +x "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
 else
-    echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-gpui"
+    [[ " $* " = *" --manifest-path $PWD/gpui/Cargo.toml "* ]]
+    echo release-gpui-fixture > "$CARGO_TARGET_DIR/release/gitterm-gpui"
     chmod +x "$CARGO_TARGET_DIR/release/gitterm-gpui"
 fi
-mkdir -p "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS"
-touch "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS/arm64" "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS/stt"
 CARGO
 chmod +x "$REPO/scripts/cargo.sh"
 git -C "$REPO" init -q
 git -C "$REPO" add .
 git -C "$REPO" -c user.name='Package Test' -c user.email='noreply@example.com' -c core.hooksPath=/dev/null commit -qm 'Fixture'
 export CARGO_TARGET_DIR="$TEST_ROOT/target"
-"$REPO/scripts/bundle-gpui.sh" > /dev/null
+"$REPO/scripts/bundle.sh" > /dev/null
 PLIST="$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/Info.plist"
 STAMP=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
 SHA=$(git -C "$REPO" rev-parse --short HEAD)
 [[ "$STAMP" =~ ^$SHA\+[0-9]{8}T[0-9]{6}Z$ ]] || fail "Bad clean build stamp: $STAMP"
 echo dirty >> "$REPO/assets/icon.icns"
-"$REPO/scripts/bundle-gpui.sh" > /dev/null
+touch "$CARGO_TARGET_DIR/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-bin"
+"$REPO/scripts/bundle.sh" > /dev/null
 STAMP=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
 [[ "$STAMP" =~ ^$SHA-dirty\+[0-9]{8}T[0-9]{6}Z$ ]] || fail "Bad dirty build stamp: $STAMP"
+
+# Archive the same bundle and layout published by the macOS release job.
+ARCHIVE="$TEST_ROOT/GitTerm-GPUI-aarch64-apple-darwin.app.zip"
+BUNDLE="$CARGO_TARGET_DIR/GitTerm GPUI.app"
+/usr/bin/ditto -c -k --keepParent "$BUNDLE" "$ARCHIVE"
+/usr/bin/ditto -x -k "$ARCHIVE" "$TEST_ROOT/unpacked"
+RELEASE="$TEST_ROOT/unpacked/GitTerm GPUI.app"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RELEASE/Contents/Info.plist")" = gitterm-gpui ]
+[ "$(ls -1 "$RELEASE/Contents/MacOS")" = "$(printf 'gitterm-gpui\ngitterm-v6-agent')" ]
+[ ! -e "$CARGO_TARGET_DIR/GitTerm V6.app" ]
+"$VERIFY" "$RELEASE" > /dev/null
 
 # Smoke-test the actual macOS lipo/nm/codesign commands with a tiny arm64 Mach-O
 # fixture, ad-hoc signed without a signing identity/keychain. Never execute it.
@@ -223,6 +274,7 @@ rm "$TEST_ROOT/final-sign-fail"
 # The first versioned deployment must be able to restore the old 0.0.0 app.
 export GITTERM_GPUI_INSTALL_DIR="$TEST_ROOT/legacy-install"
 make_app "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" 0.0.0
+rm "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent"
 "$INSTALL" "$TEST_ROOT/fixtures/one.app" > /dev/null
 "$INSTALL" --rollback > /dev/null
 assert_version 0.0.0

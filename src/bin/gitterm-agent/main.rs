@@ -9,6 +9,8 @@ mod acp_worker;
 
 #[cfg(unix)]
 mod attach;
+#[cfg(target_os = "macos")]
+mod desktop_install;
 #[cfg(unix)]
 mod install;
 
@@ -42,6 +44,28 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 return Err("install takes no arguments".into());
             }
             install::run(&install::SystemLaunchctl)
+        }
+        #[cfg(target_os = "macos")]
+        Some("quit-iced-for-install") => {
+            if args.next().is_some() {
+                return Err("quit-iced-for-install takes no arguments".into());
+            }
+            let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
+            install::quit_iced(std::path::Path::new(&home))
+        }
+        #[cfg(target_os = "macos")]
+        Some("retire-iced-launches") => {
+            let dir = args
+                .next()
+                .ok_or("retire-iced-launches requires the install directory")?;
+            if args.next().is_some() {
+                return Err("retire-iced-launches takes one argument".into());
+            }
+            let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
+            let home = std::path::Path::new(&home);
+            install::quit_iced(home)?;
+            desktop_install::retire_launches(home, std::path::Path::new(&dir))?;
+            Ok(())
         }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
@@ -252,6 +276,19 @@ Config:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_default_target_is_the_agent() {
+        let manifest: toml::Value = include_str!("../../../Cargo.toml").parse().unwrap();
+        assert_eq!(
+            manifest["package"]["default-run"].as_str(),
+            Some("gitterm-v6-agent")
+        );
+        assert!(manifest["package"]
+            .get("metadata")
+            .and_then(|metadata| metadata.get("bundle"))
+            .is_none());
+    }
 
     #[tokio::test]
     async fn tru150_serve_invalid_mcp_config_child() {

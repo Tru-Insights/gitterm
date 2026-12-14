@@ -21,7 +21,7 @@ fn main() {
         let plist_path = std::path::Path::new(&manifest_dir).join("Info.plist");
         if plist_path.exists() {
             println!(
-                "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+                "cargo:rustc-link-arg-bin=gitterm-v6=-Wl,-sectcreate,__TEXT,__info_plist,{}",
                 plist_path.display()
             );
         }

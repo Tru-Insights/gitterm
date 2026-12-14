@@ -144,7 +144,7 @@ Omit `nice -n 10` when the environment does not permit priority changes.
 
 The separate, ad-hoc-signed bundle is
 `$CARGO_TARGET_DIR/GitTerm GPUI.app` (default: `gpui/target/GitTerm GPUI.app`),
-with identifier `com.cree8.gitterm.gpui`. It does not replace GitTerm V6.
+with identifier `com.cree8.gitterm.gpui`. This is the macOS release bundle.
 The pinned stack is gpui-component/gpui-kit 0.11.0 and gpui-pre 0.3.14.
 Cargo tree may print repeated `(*)` references; compare distinct package versions,
 as the dependency check does.
@@ -154,7 +154,7 @@ as the dependency check does.
 Build, verify, and install from the repository root (macOS):
 
 ```sh
-CARGO_BUILD_JOBS=4 nice -n 19 scripts/bundle-gpui.sh
+scripts/bundle.sh
 scripts/verify-gpui-bundle.sh 'gpui/target/GitTerm GPUI.app'
 scripts/install-gpui.sh 'gpui/target/GitTerm GPUI.app'
 ```
@@ -173,9 +173,18 @@ so the displayed version identifies the installed bundle without a separate
 compiled version string. The packaging test covers clean and dirty stamps.
 
 The installer refuses if any `gitterm-gpui` executable or GitTerm GPUI bundle
-executable is running; quit it yourself before installation or rollback. It
-copies with `ditto` into a staging directory and verifies before moving the
-current bundle. It installs to `~/Applications/GitTerm GPUI.app`, prints old
+executable is running. Quit GPUI before installation or rollback. Before
+replacing the bundle, the installer verifies the staged app and asks a running
+Iced GitTerm V6 to quit normally. If Iced stays open, the installer names the
+blocking PID and exits. Finish quitting Iced and retry the same command.
+
+After the GPUI bundle is verified in place, the installer unregisters legacy
+GitTerm V6 app bundles from Launch Services and retires registered copies and
+legacy apps at the standard Applications paths. The old app files are preserved in a sibling
+`GitTerm V6.retired` folder (or the corresponding name for a renamed app).
+Its archived `RetiredContents` prevents open-at-login and resume from launching
+the old bundle. The installer leaves desktop data at its current location.
+Remove any manually configured jobs that launch a standalone Iced executable. It installs to `~/Applications/GitTerm GPUI.app`, prints old
 and new build versions, and keeps the last three archived bundles named
 `GitTerm GPUI.prev-<version>.app`. Duplicate versions gain a UTC/PID suffix.
 Only those GPUI backups are pruned. Final signature failure restores the old
@@ -193,7 +202,8 @@ Rollback also accepts the original signed `0.0.0` bundle archived during the
 first versioned installation; it checks the GPUI identity and signature without
 applying the new-package verifier's placeholder-version rejection.
 An absolute `GITTERM_GPUI_INSTALL_DIR` overrides the destination for either
-operation; for example, use a directory under `mktemp -d` for trials.
+operation. Use a scratch `HOME` and install prefix for trials. A custom
+prefix or alternate home limits app retirement to that prefix.
 `nice -n 19 bash tests/gpui-bundle-scripts.sh` exercises installation, a second
 installation, retention, rollback, running refusal, failure recovery, package
 validation and version stamping entirely in temporary directories with fake

@@ -10,7 +10,12 @@ To install from a packaged app in Terminal:
 '/Applications/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent' install
 ```
 
-Installation uses `HOME`, requires no sudo, and writes:
+The installer first asks any verified Iced GitTerm V6 process to quit normally.
+If it reports a blocking PID, finish quitting Iced and retry `install`.
+Installing the macOS desktop bundle retires the old desktop launch paths.
+See [desktop installation](../gpui/README.md#versioned-package-install-and-rollback).
+
+Installation uses `HOME`, requires no sudo, and writes to these paths:
 
 - `~/.local/bin/gitterm-v6-agent` (the previous binary is `.prev`)
 - `~/Library/LaunchAgents/com.cree8.gitterm.v6.agent.plist`
