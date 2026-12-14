@@ -845,6 +845,8 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     assert_eq!(closed.workspace_uid.as_deref(), Some(closed_uid));
     gitterm::shutdown::activate_desktop();
     drop(app);
+    // Match the process's final barrier, which also waits for instance cleanup.
+    operations.wait();
     assert!(operations.unfinished().is_empty());
 }
 
