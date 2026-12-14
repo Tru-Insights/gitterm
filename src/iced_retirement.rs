@@ -707,15 +707,21 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
 
 fn parse_process(line: &str) -> Option<Process> {
     let mut rest = line.trim_start();
-    let mut number = || {
+    let mut field = || {
         let (value, tail) = rest.split_once(char::is_whitespace)?;
         rest = tail.trim_start();
-        value.parse().ok()
+        Some(value)
     };
+    // macOS ps can print uid_t as signed decimal, such as -2 for nobody.
+    let uid = field()?;
+    let uid = uid
+        .parse()
+        .or_else(|_| uid.parse::<i32>().map(|uid| uid as libc::uid_t))
+        .ok()?;
     Some(Process {
-        uid: number()?,
-        pid: number()?,
-        parent: number()?,
+        uid,
+        pid: field()?.parse().ok()?,
+        parent: field()?.parse().ok()?,
         executable: PathBuf::from(rest),
     })
 }
@@ -1196,6 +1202,15 @@ mod tests {
             "{error}"
         );
         assert!(root.path().join(REQUEST).is_file());
+    }
+
+    #[test]
+    fn process_inventory_preserves_signed_macos_uids() {
+        let process = parse_process("   -2   222     1 /usr/libexec/unrelated-service").unwrap();
+        assert_eq!(process.uid, libc::uid_t::MAX - 1);
+        assert_eq!(process.pid, 222);
+        assert_eq!(process.parent, 1);
+        assert!(!process.is_iced());
     }
 
     #[test]
