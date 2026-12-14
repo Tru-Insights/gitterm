@@ -960,15 +960,14 @@ impl Stage4Live {
                         .sent
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if outcome == SendOutcome::Aborted && !patch.replay {
-                        self.refresh_revisions().await;
+                        self.refresh_revision(&patch.shard).await;
                     }
-                    retry |= matches!(outcome, SendOutcome::Retry(_));
-                    let note = self
-                        .0
-                        .outbox
-                        .lock()
-                        .expect("stage 4 outbox poisoned")
-                        .answer(&patch.shard, outcome);
+                    let note = {
+                        let mut outbox = self.0.outbox.lock().expect("stage 4 outbox poisoned");
+                        let outcome = outbox.escalate(&patch.shard, outcome);
+                        retry |= matches!(outcome, SendOutcome::Retry(_));
+                        outbox.answer(&patch.shard, outcome)
+                    };
                     if let Some(note) = note {
                         eprintln!("[stage4] {note}");
                     }
@@ -993,12 +992,21 @@ impl Stage4Live {
         }
     }
 
-    async fn refresh_revisions(&self) {
+    /// After an `Aborted`: the agent's revision of `shard`, exactly (a
+    /// shard it no longer has is at 0). A failed read leaves it; the
+    /// repeated abort then backs off.
+    async fn refresh_revision(&self, shard: &str) {
         if let Ok(snapshot) = self.0.transport.presentation().await {
-            let mut outbox = self.0.outbox.lock().expect("stage 4 outbox poisoned");
-            for shard in snapshot.shards {
-                outbox.observe(&shard.key, shard.revision);
-            }
+            let revision = snapshot
+                .shards
+                .iter()
+                .find(|known| known.key == shard)
+                .map_or(0, |known| known.revision);
+            self.0
+                .outbox
+                .lock()
+                .expect("stage 4 outbox poisoned")
+                .set_revision(shard, revision);
         }
     }
 
@@ -1504,6 +1512,35 @@ mod tests {
         assert_eq!(
             agent.shards.lock().unwrap()[GLOBAL_SHARD],
             (5, fields(json!({"theme": "dark"})))
+        );
+    }
+
+    /// Review fix 4: the agent's shard revision is below the one this
+    /// device knows (its copy was restored). The patch lands after one
+    /// refresh, with no hot loop of aborted sends.
+    #[test]
+    fn an_aborted_patch_lands_after_one_refresh() {
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let agent = Arc::new(FakeAgent::default());
+        agent
+            .shards
+            .lock()
+            .unwrap()
+            .insert("ws-a".into(), (5, fields(json!({"dock": 0}))));
+        let live = live(agent.clone(), dirs.0.path(), dirs.1.path(), json!({}));
+        agent
+            .shards
+            .lock()
+            .unwrap()
+            .insert("ws-a".into(), (2, fields(json!({"dock": 0}))));
+        live.start();
+        live.stage_presentation("ws-a", fields(json!({"dock": 1})));
+        wait_until("applied", || agent.applied.lock().unwrap().len() == 1);
+        std::thread::sleep(COALESCE * 4);
+        assert_eq!(live.patches_sent(), 2, "one abort, one refresh, one send");
+        assert_eq!(
+            agent.shards.lock().unwrap()["ws-a"],
+            (3, fields(json!({"dock": 1})))
         );
     }
 

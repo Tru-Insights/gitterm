@@ -10,7 +10,7 @@
 //! with `Aborted` (its shard moved on) is dropped and the agent's shard
 //! kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -68,6 +68,9 @@ pub struct Outbox {
     in_flight: BTreeMap<String, PendingPatch>,
     /// The last revision seen for each shard (snapshot, receipt or delta).
     revisions: BTreeMap<String, u64>,
+    /// Shards whose last live patch was answered `Aborted`: a second abort
+    /// waits with backoff instead of resending at once.
+    aborted: BTreeSet<String>,
     clock: u64,
 }
 
@@ -102,6 +105,27 @@ impl Outbox {
     pub fn observe(&mut self, shard: &str, revision: u64) {
         let known = self.revisions.entry(shard.to_owned()).or_default();
         *known = (*known).max(revision);
+    }
+
+    /// The agent's current revision of `shard`, read after an `Aborted`:
+    /// taken as it is, even when lower than the one known (the agent's
+    /// copy was restored or reset), so the next send can land.
+    pub fn set_revision(&mut self, shard: &str, revision: u64) {
+        self.revisions.insert(shard.to_owned(), revision);
+    }
+
+    /// What to do with `outcome` for the in-flight patch of `shard`: a live
+    /// patch aborted twice in a row is retried with backoff (`Retry`)
+    /// rather than resent at once, so a revision that never matches cannot
+    /// loop.
+    pub fn escalate(&mut self, shard: &str, outcome: SendOutcome) -> SendOutcome {
+        let replay = self.in_flight.get(shard).is_some_and(|patch| patch.replay);
+        match outcome {
+            SendOutcome::Aborted if !replay && !self.aborted.insert(shard.to_owned()) => {
+                SendOutcome::Retry("the agent refused it again".into())
+            }
+            other => other,
+        }
     }
 
     /// Queue `fields` for `shard`, merged over anything already queued for
@@ -161,6 +185,7 @@ impl Outbox {
         let patch = self.in_flight.remove(shard)?;
         match outcome {
             SendOutcome::Applied(revision) => {
+                self.aborted.remove(shard);
                 self.observe(shard, revision);
                 None
             }
@@ -177,6 +202,7 @@ impl Outbox {
             SendOutcome::Revoked => {
                 self.queued.clear();
                 self.in_flight.clear();
+                self.aborted.clear();
                 Some("presentation: this Mac's device was revoked; unsaved layout changes were discarded".into())
             }
             SendOutcome::Retry(reason) => {
@@ -413,6 +439,37 @@ mod tests {
         outbox.answer("ws-a", SendOutcome::Aborted);
         outbox.observe("ws-a", 7);
         assert_eq!(outbox.take_next().unwrap().expected_revision, 7);
+    }
+
+    /// Review fix 4: after an abort the agent's revision is taken exactly,
+    /// even below the known one; a second abort in a row backs off.
+    #[test]
+    fn a_repeated_abort_backs_off() {
+        let mut outbox = Outbox::new([("ws-a".to_owned(), 5)]);
+        outbox.stage("ws-a", fields(json!({"dock": 1})));
+        outbox.take_next().unwrap();
+        assert_eq!(
+            outbox.escalate("ws-a", SendOutcome::Aborted),
+            SendOutcome::Aborted
+        );
+        outbox.answer("ws-a", SendOutcome::Aborted);
+        outbox.set_revision("ws-a", 2);
+        let resent = outbox.take_next().unwrap();
+        assert_eq!(resent.expected_revision, 2);
+        assert!(matches!(
+            outbox.escalate("ws-a", SendOutcome::Aborted),
+            SendOutcome::Retry(_)
+        ));
+        outbox.answer("ws-a", SendOutcome::Retry("again".into()));
+        assert_eq!(outbox.take_next().unwrap().request_id, resent.request_id);
+        outbox.answer("ws-a", SendOutcome::Applied(3));
+        // Applied clears it: the next abort is resent at once again.
+        outbox.stage("ws-a", fields(json!({"dock": 2})));
+        outbox.take_next().unwrap();
+        assert_eq!(
+            outbox.escalate("ws-a", SendOutcome::Aborted),
+            SendOutcome::Aborted
+        );
     }
 
     #[test]
