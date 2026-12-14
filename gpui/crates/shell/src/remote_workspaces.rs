@@ -2489,11 +2489,15 @@ mod tests {
         assert!(!suppression_ids(w).is_empty());
     }
     #[test]
-    fn mirrors_keep_machine_and_workspace_name_identity_and_reject_duplicates() {
+    fn mirrors_keep_host_and_workspace_uid_across_renames_and_reject_duplicates() {
         let mut file = WorkspacesFile::default();
         let i = open_mirror(&mut file, &remote(), &host()).unwrap();
+        let mut renamed = host();
+        renamed.name = "Renamed".into();
+        assert_eq!(i, open_mirror(&mut file, &remote(), &renamed).unwrap());
         let mut other = host();
         other.name = "other".into();
+        other.workspace_uid = Some("39000000-0000-4000-8000-000000000002".into());
         let j = open_mirror(&mut file, &remote(), &other).unwrap();
         assert_ne!(i, j);
         let mut machine = remote();
@@ -3710,9 +3714,11 @@ mod tests {
         let mut chores = host();
         chores.name = "Chores".into();
         chores.dir = "/host/chores".into();
+        chores.workspace_uid = Some("39000000-0000-4000-8000-000000000002".into());
         let mut orchard = host();
         orchard.name = "Orchard".into();
         orchard.dir = "/host/orchard".into();
+        orchard.workspace_uid = Some("39000000-0000-4000-8000-000000000003".into());
         let mut study = host();
         study.name = "Local study".into();
         study.dir = "/host/study".into();
@@ -4261,6 +4267,7 @@ mod tests {
     fn remote_find_uses_the_most_specific_admitted_workspace() {
         let mut outer = host();
         outer.dir = "/host".into();
+        outer.repos.clear();
         outer.workspace_uid = Some("outer".into());
         let mut inner = host();
         inner.dir = "/host/repo".into();
