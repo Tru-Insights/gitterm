@@ -15,6 +15,7 @@ fn fixture_phones() -> Vec<PairedPhoneInfo> {
         id: "p1".into(),
         name: "Fixture phone".into(),
         scope: "view".into(),
+        chat_start_grant: false,
         created_unix_secs: 1,
         last_seen_unix_secs: 0,
     }]

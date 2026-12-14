@@ -4,8 +4,10 @@ mod apple_tls;
 mod blocks;
 mod pairing;
 mod projection;
+mod settings;
 pub use blocks::*;
 pub use pairing::*;
+pub use settings::*;
 mod transport;
 mod voice;
 pub use voice::*;
@@ -173,6 +175,7 @@ pub enum Decision {
 #[uniffi::export(callback_interface)]
 pub trait ChatListener: Send + Sync {
     fn on_update(&self, snapshot: ChatSnapshot);
+    fn on_settings(&self, settings: Option<LiveClaudeSettings>);
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -299,8 +302,12 @@ impl Client {
                 task: std::sync::Mutex::new(None),
             }));
         }
-        let (socket, opened) = self.transport.connect(&id, None).await?;
+        let capabilities = catalog.capabilities;
+        let (socket, opened) = self.transport.connect(&id, None, capabilities).await?;
         projection.opened(&opened, true)?;
+        if capabilities.chat_settings {
+            listener.on_settings(projection.settings.clone());
+        }
         let handle = Arc::new(ChatHandle {
             transport: self.transport.clone(),
             id: id.clone(),
@@ -312,7 +319,7 @@ impl Client {
         let state = handle.projection.clone();
         let transport = self.transport.clone();
         let task = tokio::spawn(async move {
-            receive(transport, id, state, listener, socket).await;
+            receive(transport, id, state, listener, socket, capabilities).await;
         });
         *handle.task.lock().expect("task lock") = Some(task.abort_handle());
         Ok(handle)
@@ -568,6 +575,7 @@ async fn receive(
     state: Arc<Mutex<Projection>>,
     listener: Arc<dyn ChatListener>,
     mut socket: Socket,
+    capabilities: PhoneCapabilities,
 ) {
     let mut fresh = true;
     let mut delay = 250;
@@ -600,6 +608,16 @@ async fn receive(
                         .map_err(|_| protocol("invalid socket text"))?,
                 )
                 .map_err(|_| protocol("invalid socket JSON"))?;
+                if value["type"] == "settings" && capabilities.chat_settings {
+                    let mut model = state.lock().await;
+                    let changed = model.update_settings(&value, "seq")?;
+                    let settings = changed.then(|| model.settings.clone());
+                    drop(model);
+                    if let Some(settings) = settings {
+                        listener.on_settings(settings);
+                    }
+                    continue;
+                }
                 let (snapshot, terminal) = {
                     let mut model = state.lock().await;
                     match value["type"].as_str() {
@@ -653,7 +671,7 @@ async fn receive(
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             delay = (delay * 2).min(5000);
             let cursor = state.lock().await.cursor;
-            match transport.connect(&id, Some(cursor)).await {
+            match transport.connect(&id, Some(cursor), capabilities).await {
                 Ok((next, opened)) => {
                     let mut model = state.lock().await;
                     fresh = opened["gap"].as_bool().unwrap_or(false);
@@ -664,6 +682,11 @@ async fn receive(
                         drop(model);
                         listener.on_update(snapshot);
                         return;
+                    }
+                    let settings = model.settings.clone();
+                    drop(model);
+                    if capabilities.chat_settings {
+                        listener.on_settings(settings);
                     }
                     socket = next;
                     delay = 250;

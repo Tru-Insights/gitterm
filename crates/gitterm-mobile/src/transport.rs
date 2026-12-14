@@ -31,10 +31,12 @@ pub(crate) struct Transport {
     base: Url,
     token: String,
     download_lock: Mutex<()>,
+    capabilities: Mutex<Option<PhoneCapabilities>>,
 }
 pub(crate) struct Catalog {
     pub entries: Vec<CatalogEntry>,
     pub workspaces: Vec<WorkspaceDescriptor>,
+    pub capabilities: PhoneCapabilities,
 }
 pub(crate) struct WorkspaceDescriptor {
     pub id: String,
@@ -74,6 +76,7 @@ impl Transport {
             base,
             token,
             download_lock: Mutex::new(()),
+            capabilities: Mutex::new(None),
         })
     }
     pub fn url(&self, path: &str) -> Result<Url> {
@@ -129,6 +132,17 @@ impl Transport {
         self.request_url(method, self.url(path)?, body).await
     }
     pub async fn request_url(&self, method: &str, url: Url, body: Option<Value>) -> Result<Value> {
+        self.request_with_capabilities(method, url, body, PhoneCapabilities::default())
+            .await
+    }
+
+    pub async fn request_with_capabilities(
+        &self,
+        method: &str,
+        url: Url,
+        body: Option<Value>,
+        capabilities: PhoneCapabilities,
+    ) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let (mut sender, connection_task) =
                 hyper::client::conn::handshake(self.stream().await?)
@@ -147,6 +161,10 @@ impl Transport {
                         &url[url::Position::BeforeHost..url::Position::AfterPort],
                     )
                     .header("content-type", "application/json");
+                let offered = capabilities.ids();
+                if !offered.is_empty() {
+                    request = request.header("x-gitterm-phone-capabilities", offered.join(", "));
+                }
                 if !self.token.is_empty() {
                     let mut auth =
                         hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.token))
@@ -165,7 +183,12 @@ impl Transport {
                 if !status.is_success() {
                     return Err(MobileError::Server {
                         status: status.as_u16(),
-                        message: status.canonical_reason().unwrap_or("request failed").into(),
+                        message: serde_json::from_slice::<Value>(&bytes)
+                            .ok()
+                            .and_then(|body| body["error"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                status.canonical_reason().unwrap_or("request failed").into()
+                            }),
                     });
                 }
                 serde_json::from_slice(&bytes).map_err(|_| protocol("invalid HTTP response JSON"))
@@ -281,8 +304,39 @@ impl Transport {
         .map_err(|_| connection("recording download timed out"))?
     }
     pub async fn catalog(&self) -> Result<Catalog> {
-        let value = self.request("GET", "api/chats", None).await?;
+        let catalog = self.fetch_catalog().await?;
+        *self.capabilities.lock().await = Some(catalog.capabilities);
+        Ok(catalog)
+    }
+
+    pub async fn capabilities(&self) -> Result<PhoneCapabilities> {
+        let mut cached = self.capabilities.lock().await;
+        if let Some(capabilities) = *cached {
+            return Ok(capabilities);
+        }
+        let capabilities = self.fetch_catalog().await?.capabilities;
+        *cached = Some(capabilities);
+        Ok(capabilities)
+    }
+
+    async fn fetch_catalog(&self) -> Result<Catalog> {
+        let value = self
+            .request_with_capabilities(
+                "GET",
+                self.url("api/chats")?,
+                None,
+                PhoneCapabilities::all(),
+            )
+            .await?;
         parse_catalog(&value)
+    }
+
+    pub fn endpoint(&self, segments: &[&str]) -> Result<Url> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| protocol("invalid server origin"))?
+            .extend(segments);
+        Ok(url)
     }
 }
 
@@ -360,6 +414,7 @@ fn parse_catalog(value: &Value) -> Result<Catalog> {
     Ok(Catalog {
         entries,
         workspaces,
+        capabilities: PhoneCapabilities::from_json(&value["capabilities"]),
     })
 }
 
@@ -393,22 +448,57 @@ impl Transport {
         }
         Ok(())
     }
-    pub async fn connect(&self, id: &str, after_seq: Option<u64>) -> Result<(Socket, Value)> {
+    pub async fn connect(
+        &self,
+        id: &str,
+        after_seq: Option<u64>,
+        capabilities: PhoneCapabilities,
+    ) -> Result<(Socket, Value)> {
         tokio::time::timeout(Duration::from_secs(20), async {
             let mut url = self.url("api/ws")?;
-            url.set_scheme(if self.base.scheme() == "https" { "wss" } else { "ws" }).map_err(|_| protocol("invalid WebSocket URL"))?;
-            let (mut socket, _) = tokio_tungstenite::client_async(url.as_str(), self.stream().await?).await.map_err(connection)?;
-            socket.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"hello", "token":self.token, "chat_id":id, "after_seq":after_seq}).to_string())).await.map_err(connection)?;
-            let frame = socket.next().await.ok_or_else(|| connection("missing opened frame"))?.map_err(connection)?;
-            let value: Value = serde_json::from_str(frame.to_text().map_err(connection)?).map_err(|_| protocol("invalid opened JSON"))?;
-            if value["type"] != "opened" { return Err(protocol("server refused this chat attachment")); }
+            url.set_scheme(if self.base.scheme() == "https" {
+                "wss"
+            } else {
+                "ws"
+            })
+            .map_err(|_| protocol("invalid WebSocket URL"))?;
+            let (mut socket, _) =
+                tokio_tungstenite::client_async(url.as_str(), self.stream().await?)
+                    .await
+                    .map_err(connection)?;
+            let mut hello =
+                json!({"type":"hello", "token":self.token, "chat_id":id, "after_seq":after_seq});
+            let offered = capabilities.ids();
+            if !offered.is_empty() {
+                hello["capabilities"] = json!(offered);
+            }
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    hello.to_string(),
+                ))
+                .await
+                .map_err(connection)?;
+            let frame = socket
+                .next()
+                .await
+                .ok_or_else(|| connection("missing opened frame"))?
+                .map_err(connection)?;
+            let value: Value = serde_json::from_str(frame.to_text().map_err(connection)?)
+                .map_err(|_| protocol("invalid opened JSON"))?;
+            if value["type"] != "opened" {
+                return Err(protocol("server refused this chat attachment"));
+            }
             check_protocol(&value)?;
             if value["gap"].as_bool().is_none() || value["head_seq"].as_u64().is_none() {
                 return Err(protocol("opened frame is missing its resume position"));
             }
-            if value["chat_id"] != id { return Err(protocol("server opened a different chat")); }
+            if value["chat_id"] != id {
+                return Err(protocol("server opened a different chat"));
+            }
             Ok((socket, value))
-        }).await.map_err(|_| connection("socket timed out"))?
+        })
+        .await
+        .map_err(|_| connection("socket timed out"))?
     }
 }
 

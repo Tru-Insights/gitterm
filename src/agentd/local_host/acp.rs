@@ -1,5 +1,7 @@
 use super::*;
 use crate::agentd::protocol::v6::AcpAttention;
+#[cfg(target_os = "macos")]
+use crate::iced_retirement::try_iced_lifetime_lease as iced_quiescent;
 use gitterm_core::attention::{harness_event_attention_reason, AttentionReason};
 use gitterm_core::worker_process::{self, LaunchIdentity};
 use gitterm_core::{
@@ -118,31 +120,20 @@ pub(in crate::agentd) enum OpenAcp {
 pub(in crate::agentd) const ICED_RUNNING_NOTE: &str =
     "Close the old GitTerm (Iced) to continue this chat here";
 
+#[cfg(not(target_os = "macos"))]
 struct IcedQuiescence {
-    _lease: Option<gitterm_core::state_lock::StateLock>,
+    _lease: gitterm_core::state_lock::StateLock,
 }
 
-// Replace this Iced-only check with iced_retirement when PR #491 lands.
-// Never acquire its full cutover lease: the agent can own the task lock.
+#[cfg(not(target_os = "macos"))]
 fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
     use gitterm_core::state_lock::{StateLock, LOCK_FILE};
-    let lease = StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())?;
+    let Some(lease) = StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     #[cfg(unix)]
     {
-        // GPUI Live can hold the same lifetime lock. Recognize its exclusive
-        // use of the file and still check for an older, lockless Iced process.
-        #[cfg(target_os = "macos")]
-        let gpui_owner = if lease.is_none() {
-            sole_iced_lock_opener(&root.join(LOCK_FILE))?
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "macos"))]
-        let gpui_owner: Option<u32> = None;
-        if lease.is_none() && gpui_owner.is_none() {
-            return Ok(None);
-        }
-
         let output = std::process::Command::new("/bin/ps")
             .args(["-ww", "-axo", "pid=,comm="])
             .output()
@@ -150,9 +141,8 @@ fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
         if !output.status.success() || output.stdout.is_empty() {
             return Err(format!("list Iced processes: {}", output.status));
         }
-        let mut gpui_holds_lock = false;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let (pid, executable) = line
+            let (_, executable) = line
                 .trim()
                 .split_once(char::is_whitespace)
                 .ok_or("unrecognized process inventory row")?;
@@ -162,14 +152,11 @@ fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
             if matches!(name, Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")) {
                 return Ok(None);
             }
-            gpui_holds_lock |= gpui_owner.is_some_and(|owner| pid.parse() == Ok(owner))
-                && name == Some("gitterm-gpui");
         }
-        Ok((lease.is_some() || gpui_holds_lock).then_some(IcedQuiescence { _lease: lease }))
+        Ok(Some(IcedQuiescence { _lease: lease }))
     }
     #[cfg(windows)]
     {
-        let Some(lease) = lease else { return Ok(None) };
         let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;
         let output = std::process::Command::new(PathBuf::from(root).join("System32/tasklist.exe"))
             .args(["/FO", "CSV", "/NH"])
@@ -190,32 +177,12 @@ fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
                 return Ok(None);
             }
         }
-        Ok(Some(IcedQuiescence {
-            _lease: Some(lease),
-        }))
+        Ok(Some(IcedQuiescence { _lease: lease }))
     }
     #[cfg(not(any(unix, windows)))]
     {
         drop(lease);
         Err("Iced process inventory is unavailable on this platform".into())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sole_iced_lock_opener(path: &Path) -> Result<Option<u32>, String> {
-    let output = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-Fp", "--"])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("inventory Iced lifetime lock: {error}"))?;
-    if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
-        return Err(format!("inventory Iced lifetime lock: {}", output.status));
-    }
-    let output = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
-    let mut pids = output.lines().filter_map(|line| line.strip_prefix('p'));
-    match (pids.next(), pids.next()) {
-        (Some(pid), None) => Ok(Some(pid.parse::<u32>().map_err(|error| error.to_string())?)),
-        _ => Ok(None),
     }
 }
 
@@ -853,6 +820,7 @@ fn record_from_start(
         }),
         confirmed: false,
         allowed_tools_set: true,
+        phone_start: None,
     }
 }
 

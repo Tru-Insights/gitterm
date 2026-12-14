@@ -1008,7 +1008,7 @@ impl Session {
                         self.stdin = None;
                         continue;
                     };
-                    let RuntimeCommand { command, correlation } = cmd.into();
+                    let RuntimeCommand { command, correlation, .. } = cmd.into();
                     let prompt = matches!(command, HarnessCommand::SendUserMessage(_));
                     if correlation.is_some() && prompt && (self.phase != Phase::Ready || self.in_turn) {
                         self.events.outcome(correlation, DeliveryOutcome::Rejected("ACP chat is busy".into()));

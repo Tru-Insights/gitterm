@@ -232,6 +232,9 @@ async fn read(
                     seq,
                     json: json.into(),
                     exited: false,
+                    phone_json: None,
+                    settings: None,
+                    plan_exit: false,
                 }))
                 .await
                 .is_err()
@@ -262,6 +265,9 @@ mod tests {
                         seq,
                         json,
                         exited: false,
+                        phone_json: None,
+                        settings: None,
+                        plan_exit: false,
                     },
                     permit,
                 ))

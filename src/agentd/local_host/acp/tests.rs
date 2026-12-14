@@ -115,7 +115,7 @@ async fn startup_continues_when_acp_replay_storage_cannot_be_swept() {
 #[cfg(unix)]
 #[tokio::test]
 async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
-    use crate::agentd::task_host::AgentDeliverySink;
+    use crate::agentd::task_host::{AgentDeliverySink, WorkerResultSink};
     use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
     use std::os::unix::fs::PermissionsExt;
 
@@ -191,7 +191,7 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
     .await
     .unwrap();
     drop(attachment);
-    assert_eq!(chats.reap_idle(), [id.clone()]);
+    assert_eq!(chats.reap_idle(), std::slice::from_ref(&id));
     tokio::time::timeout(Duration::from_secs(10), async {
         while chats.get(&id).is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -200,7 +200,7 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
     .await
     .unwrap();
 
-    let sink = AgentDeliverySink(Arc::downgrade(&host));
+    let sink = WorkerResultSink(AgentDeliverySink(Arc::downgrade(&host)));
     assert!(!sink.chat_state(SESSION).unwrap().unwrap().busy);
     let request = DeliveryRequest {
         id: uuid::Uuid::new_v4().to_string(),
@@ -228,7 +228,7 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
     );
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if chats.reap_idle() == [id.clone()] {
+            if chats.reap_idle() == std::slice::from_ref(&id) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

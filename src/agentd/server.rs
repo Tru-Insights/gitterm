@@ -1134,12 +1134,17 @@ impl GitTermAgent for GitTermAgentService {
                 "agent pairing supports view or act",
             ));
         }
+        if request.chat_start_grant && (self.phone_host.is_none() || !local) {
+            return Err(Status::permission_denied(
+                "new chat grants require the local owner",
+            ));
+        }
         if phone.base_url.is_empty() {
             return Err(Status::failed_precondition("phone listener is not ready"));
         }
         let pairing = phone
             .phones
-            .create_pairing(&request.device_name, requested)
+            .create_pairing_with_grant(&request.device_name, requested, request.chat_start_grant)
             .map_err(|err| {
                 eprintln!("[phone] could not create a pairing: {err}");
                 Status::invalid_argument(err)
@@ -1176,6 +1181,7 @@ impl GitTermAgent for GitTermAgentService {
                 id: phone.id,
                 name: phone.name,
                 scope: phone.scope.label().to_string(),
+                chat_start_grant: phone.chat_start_grant,
                 created_unix_secs: phone.created_unix_secs,
                 last_seen_unix_secs: phone.last_seen_unix_secs,
             })
@@ -1865,12 +1871,25 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             Some(root) => root.clone(),
             None => gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
         };
-        let host = Arc::new(super::phone_http::AgentPhoneHost::new(
-            (*service.claude_chats()).clone(),
-            recordings,
-            root.clone(),
-            dirs::home_dir().ok_or("resolve transcript home directory")?,
-        ));
+        let local = service
+            .local
+            .as_ref()
+            .expect("agent local host installed")
+            .0
+            .clone();
+        let policy_path = config.store_dir.join("config.json");
+        let host = Arc::new(
+            super::phone_http::AgentPhoneHost::new(
+                (*service.claude_chats()).clone(),
+                recordings,
+                root.clone(),
+                dirs::home_dir().ok_or("resolve transcript home directory")?,
+            )
+            .with_phone_settings(
+                move |request| local.start_phone(request),
+                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
+            ),
+        );
         let controller = super::phone_http::AgentPhoneController::new(
             phone_config,
             root.clone(),
@@ -3565,6 +3584,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "view".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -3623,11 +3643,24 @@ mod tests {
             .await
             .iter()
             .any(|c| c == super::super::phone_http::PHONE_HOST_CAPABILITY));
+        let denied = service
+            .create_phone_pairing(local_request(
+                CreatePhonePairingRequest {
+                    device_name: "fixture".into(),
+                    scope: "act".into(),
+                    chat_start_grant: true,
+                },
+                "remote-token",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         let pairing = service
             .create_phone_pairing(local_request(
                 CreatePhonePairingRequest {
                     device_name: "fixture".into(),
                     scope: "full".into(),
+                    chat_start_grant: true,
                 },
                 "own-token",
             ))
@@ -3635,7 +3668,17 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(pairing.pairing_url.starts_with("http://127.0.0.1:"));
-        let paired = controller.phones.redeem(&pairing.code).unwrap();
+        let paired = controller.phones.redeem(&pairing.short_code).unwrap();
+        assert!(paired.phone.chat_start_grant);
+        assert!(
+            service
+                .list_phones(Request::new(ListPhonesRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .phones[0]
+                .chat_start_grant
+        );
         let request = local_request(
             PhoneHostRequest {
                 enabled: Some(false),
@@ -3689,7 +3732,8 @@ mod tests {
             service
                 .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                     device_name: "fixture".into(),
-                    scope: "view".into()
+                    scope: "view".into(),
+                    chat_start_grant: false,
                 }))
                 .await
                 .unwrap_err()
@@ -3729,6 +3773,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "admin".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -3738,6 +3783,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "phone".into(),
                 scope: "full".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap_err();
@@ -3748,6 +3794,7 @@ mod tests {
             .create_phone_pairing(Request::new(CreatePhonePairingRequest {
                 device_name: "Fixture phone".into(),
                 scope: "act".into(),
+                chat_start_grant: false,
             }))
             .await
             .unwrap()

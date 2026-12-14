@@ -30,6 +30,8 @@ fn authenticate<T>(body: T, token: &str) -> Request<T> {
     request
 }
 
+// Mirrors the gRPC API's error type.
+#[allow(clippy::result_large_err)]
 async fn connect(
     channel: Channel,
     token: &str,
@@ -700,8 +702,7 @@ async fn a_new_uid_can_reopen_an_agent_owned_closed_provider_session() {
             .to_string(),
     )
     .await
-    .err()
-    .unwrap();
+    .expect_err("the replaced session UID must stay closed");
     assert_eq!(old.code(), tonic::Code::NotFound);
     send_command(&commands, HarnessCommand::Shutdown);
     wait_for_event(&mut stream, |event| {
@@ -755,8 +756,7 @@ async fn a_crash_after_spawn_but_before_identity_confirmation_cannot_start_a_new
         start.to_string(),
     )
     .await
-    .err()
-    .expect("an unconfirmed session must require resolution");
+    .expect_err("an unconfirmed session must require resolution");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert_eq!(fixture.records()[0]["acp"]["unresolved"], true);
     assert_agent_launcher(&fixture.checkout.join("launches"), original_pid).unwrap();

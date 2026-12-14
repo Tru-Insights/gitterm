@@ -12,6 +12,8 @@ pub mod gh_identity;
 pub mod guidelines;
 pub mod harness;
 pub mod html_render;
+#[cfg(target_os = "macos")]
+pub mod iced_retirement;
 pub mod issue_titles;
 pub mod jev;
 pub mod merge_plan;
