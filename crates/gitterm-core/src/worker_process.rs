@@ -75,9 +75,12 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
             return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
         }
         // Linux can also report success for a group containing only zombies.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // macOS reports EPERM for that case (handled above), so success there
+        // already proves a live member; re-listing would only add a race where
+        // a member forks a successor and exits between the two reads.
+        #[cfg(target_os = "linux")]
         return recorded_group_has_live_members(identity.pid);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         return Ok(true);
     }
     Ok(false)
