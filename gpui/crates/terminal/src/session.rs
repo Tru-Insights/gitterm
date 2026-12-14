@@ -120,10 +120,6 @@ impl IoControl {
             Wake::Poll(_) => unreachable!("agent I/O wake"),
         }
     }
-    pub(crate) fn has_send(&self) -> bool {
-        let queue = self.queue.lock();
-        queue.resize.is_some() || !queue.input.is_empty()
-    }
     pub(crate) fn next_send(&self) -> Option<TerminalSend> {
         let mut queue = self.queue.lock();
         if let Some(size) = queue.resize.take() {

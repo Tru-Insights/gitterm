@@ -1,0 +1,458 @@
+//! Ignored scale gate. Run with GITTERM_PTY_BENCH_AGENT pointing to the matched agent.
+use crate::{AgentTerminal, AgentTerminalSource, Backend, BackendSettings, TerminalConfig};
+use gitterm_core::remote::{
+    client::{RemoteAgentBackend, RemoteAgentClientConfig, TerminalRecv, TerminalSend},
+    launch::AgentSessionLaunch,
+    token::resolve_token_ref,
+};
+use std::{
+    net::TcpListener,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tokio_stream::StreamExt;
+
+const COLS: usize = 80;
+const ROWS: usize = 24;
+const LINES: usize = 8192;
+const SCROLLBACK: usize = LINES + 128;
+const BULK_ROUNDS: usize = 8;
+const SCRIPT: &str = r#"
+import hashlib, os, sys, time, tty
+payload = bytearray()
+for number in range(int(sys.argv[1])):
+    stamp = ("%08x" % number).encode()
+    payload.extend(stamp + b" " + hashlib.sha256(stamp).hexdigest()[:55].encode() + b"\r\n")
+payload = memoryview(payload)
+tty.setraw(0)
+os.write(1, b'R')
+while key := os.read(0, 1):
+    if key in (b'!', b'~'):
+        os.write(1, b'\x1b[2J\x1b[3J\x1b[HR')
+        for offset in range(0, len(payload), 128 * 66):
+            chunk = payload[offset:offset + 128 * 66]
+            while chunk:
+                chunk = chunk[os.write(1, chunk):]
+            if key == b'~':
+                time.sleep(0.02)
+        os.write(1, b'\x1b]2;DONE\x07')
+        if len(sys.argv) > 2:
+            break
+    else:
+        os.write(1, b'\x1b[H' + key)
+"#;
+
+struct TestAgent(Child);
+
+impl Drop for TestAgent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_agent(root: &Path) -> (TestAgent, RemoteAgentBackend) {
+    let executable = std::env::var_os("GITTERM_PTY_BENCH_AGENT").expect("matched agent executable");
+    let desktop = root.join("desktop");
+    let config = root.join("agent");
+    std::fs::create_dir(&desktop).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    let token = config.join("token");
+    std::fs::write(&token, "disposable-pty-benchmark-token").unwrap();
+    std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let child = Command::new(executable)
+        .args([
+            "serve",
+            "--addr",
+            &address.to_string(),
+            "--phone-addr",
+            "off",
+        ])
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITTERM_V6_CONFIG_DIR", desktop)
+        .env("GITTERM_V6_AGENT_CONFIG_DIR", config)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "pty-benchmark".into(),
+            name: "pty-benchmark".into(),
+            endpoint: format!("http://{address}"),
+            token_ref: format!("file:{}", token.display()),
+        },
+        resolve_token_ref,
+        "pty-benchmark",
+    );
+    let mut agent = TestAgent(child);
+    let runtime = crate::agent::runtime().unwrap();
+    await_model(|| {
+        assert!(
+            agent.0.try_wait().unwrap().is_none(),
+            "isolated agent exited"
+        );
+        runtime.block_on(backend.handshake()).is_ok()
+    });
+    (agent, backend)
+}
+
+#[track_caller]
+fn await_model(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "terminal deadline");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn launch_spec(root: &Path, active: bool) -> AgentSessionLaunch {
+    let command = if active {
+        vec![
+            "/usr/bin/python3".into(),
+            "-u".into(),
+            "-c".into(),
+            SCRIPT.into(),
+            LINES.to_string(),
+        ]
+    } else {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf R; exec /bin/cat".into(),
+        ]
+    };
+    AgentSessionLaunch {
+        kind: "shell".into(),
+        cwd: root.to_str().unwrap().into(),
+        command,
+        env: vec![("HOME".into(), root.to_str().unwrap().into())],
+        cols: COLS as u16,
+        rows: ROWS as u16,
+        adopt_codex_session_id: None,
+    }
+}
+
+fn mount(root: &Path, client: Option<&RemoteAgentBackend>, id: String, active: bool) -> Backend {
+    let launch = launch_spec(root, active);
+    if let Some(client) = client {
+        let client = client.clone();
+        return Backend::agent_terminal(
+            AgentTerminal {
+                backend: Box::new(move || Ok(client)),
+                source: AgentTerminalSource::Start {
+                    workspace: "pty-benchmark".into(),
+                    launch,
+                    terminal_uid: id,
+                    reattach: false,
+                },
+            },
+            &TerminalConfig {
+                cols: COLS,
+                rows: ROWS,
+                scrollback: SCROLLBACK,
+                ..Default::default()
+            },
+        );
+    }
+    Backend::new_sized(
+        BackendSettings {
+            program: launch.command[0].clone(),
+            args: launch.command[1..].to_vec(),
+            working_directory: Some(root.into()),
+            env: launch.env.into_iter().collect(),
+            scrollback_lines: SCROLLBACK,
+        },
+        COLS,
+        ROWS,
+        1,
+        1,
+    )
+    .unwrap()
+}
+
+#[track_caller]
+fn wait_cell(terminal: &mut Backend, expected: char) {
+    await_model(|| {
+        assert!(
+            !matches!(terminal.state(), crate::SessionState::Error(_)),
+            "{:?}",
+            terminal.state()
+        );
+        if terminal.needs_sync() {
+            terminal.sync();
+        }
+        terminal.renderable_content().cells[0].cell.c == expected
+    });
+}
+
+fn echo(terminal: &mut Backend, count: usize) -> Duration {
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        let key = b'a' + (i % 26) as u8;
+        let start = Instant::now();
+        assert!(terminal.input(vec![key]));
+        wait_cell(terminal, char::from(key));
+        samples.push(start.elapsed());
+    }
+    samples.sort_unstable();
+    samples[(samples.len() * 95).div_ceil(100) - 1]
+}
+
+fn wait_bulk(peers: &mut [Backend]) {
+    let mut done = [false; 4];
+    await_model(|| {
+        for (index, (done, peer)) in done.iter_mut().zip(&mut *peers).enumerate() {
+            assert!(
+                !matches!(peer.state(), crate::SessionState::Error(_)),
+                "bulk peer {index}: {:?}",
+                peer.state()
+            );
+            *done |= peer.take_events().title.as_deref() == Some("DONE");
+        }
+        done.iter().all(|done| *done)
+    });
+}
+
+fn verify_bulk(terminal: &Backend, expected: &str) {
+    let mut received = None;
+    await_model(|| {
+        received = terminal.get_all_text();
+        received.is_some()
+    });
+    let received = received.unwrap();
+    let received = received.trim_end();
+    let expected = expected.trim_end();
+    assert!(
+        received == expected,
+        "ordered stream mismatch at byte {}, expected {} bytes and got {}",
+        received
+            .bytes()
+            .zip(expected.bytes())
+            .position(|(actual, expected)| actual != expected)
+            .unwrap_or(received.len().min(expected.len())),
+        expected.len(),
+        received.len()
+    );
+}
+
+#[derive(Debug)]
+struct Sample {
+    idle: Duration,
+    busy: Duration,
+    bulk_bytes_per_sec: f64,
+}
+
+fn measure(
+    root: &Path,
+    client: Option<&RemoteAgentBackend>,
+    pair: usize,
+    expected: &str,
+) -> Sample {
+    let mut panes = (0..70)
+        .map(|index| {
+            // PTY allocation is outside the measurements. Wait for each pane
+            // before starting the next so simultaneous opens cannot abort a pair.
+            let mut pane = mount(root, client, format!("bench-{pair}-{index}"), index < 5);
+            wait_cell(&mut pane, 'R');
+            pane
+        })
+        .collect::<Vec<_>>();
+    let (visible, peers) = panes.split_first_mut().unwrap();
+    let idle_p95 = echo(visible, 130);
+    for peer in &peers[..4] {
+        assert!(peer.input(vec![b'~']));
+    }
+    let busy_p95 = echo(visible, 104);
+    wait_bulk(&mut peers[..4]);
+    for peer in &peers[..4] {
+        verify_bulk(peer, expected);
+    }
+    let mut elapsed = Duration::ZERO;
+    for _ in 0..BULK_ROUNDS {
+        let start = Instant::now();
+        for peer in &peers[..4] {
+            assert!(peer.input(vec![b'!']));
+        }
+        wait_bulk(&mut peers[..4]);
+        elapsed += start.elapsed();
+        for peer in &peers[..4] {
+            verify_bulk(peer, expected);
+        }
+    }
+    let closing = panes
+        .iter_mut()
+        .filter_map(Backend::close_for_shutdown)
+        .collect::<Vec<_>>();
+    for acknowledgement in closing {
+        acknowledgement
+            .recv_timeout(Duration::from_secs(10))
+            .expect("terminal shutdown acknowledgement")
+            .expect("agent terminal shutdown");
+    }
+    if let Some(client) = client {
+        let runtime = crate::agent::runtime().unwrap();
+        await_model(|| {
+            runtime
+                .block_on(client.list_sessions("pty-benchmark".into()))
+                .expect("isolated agent session inventory")
+                .iter()
+                .all(|session| !session.running)
+        });
+    }
+    Sample {
+        idle: idle_p95,
+        busy: busy_p95,
+        bulk_bytes_per_sec: (BULK_ROUNDS * 4 * LINES * 66) as f64 / elapsed.as_secs_f64(),
+    }
+}
+
+fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
+    let runtime = crate::agent::runtime().unwrap();
+    let paused = runtime.block_on(async {
+        let mut launch = launch_spec(root, true);
+        *launch.command.last_mut().unwrap() = "524288".into();
+        launch.command.push("once".into());
+        let info = client
+            .start_managed_terminal("pty-benchmark".into(), launch, "bench-paused".into())
+            .await
+            .unwrap();
+        let (input, mut output) = client
+            .attach_terminal(info.session_id.clone(), COLS as u16, ROWS as u16)
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), output.next())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Ok(TerminalRecv::Data(bytes))) if bytes.ends_with(b"R")));
+        (info.session_id, (input, output))
+    });
+    let (paused_id, paused) = paused;
+    let mut independent = mount(root, Some(client), "bench-independent".into(), true);
+    wait_cell(&mut independent, 'R');
+    runtime
+        .block_on(paused.0.send(TerminalSend::Data(vec![b'!'])))
+        .unwrap();
+    let paused_p95 = echo(&mut independent, 130);
+    independent
+        .close_for_shutdown()
+        .expect("agent terminal shutdown acknowledgement")
+        .recv_timeout(Duration::from_secs(10))
+        .expect("agent acknowledged terminal close before shutdown")
+        .unwrap();
+    await_model(|| {
+        runtime
+            .block_on(client.list_sessions("pty-benchmark".into()))
+            .expect("isolated agent session inventory")
+            .iter()
+            .any(|session| session.session_id == paused_id && !session.running)
+    });
+    runtime.block_on(async {
+        let (_input, mut output) = client
+            .attach_terminal(paused_id, COLS as u16, ROWS as u16)
+            .await
+            .unwrap();
+        let final_ready = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut tail = Vec::new();
+            while let Some(frame) = output.next().await {
+                match frame.unwrap() {
+                    TerminalRecv::Data(bytes) => {
+                        tail.extend(bytes);
+                        if tail.ends_with(b"\x1b]2;DONE\x07") {
+                            return true;
+                        }
+                        if tail.len() > 256 * 1024 {
+                            tail.drain(..tail.len() - 64);
+                        }
+                    }
+                    TerminalRecv::Exited(_) => break,
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(
+            final_ready,
+            "paused reader was unable to recover the final marker"
+        );
+        let (_input, mut original) = paused;
+        let gap = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = original.next().await {
+                if let Err(error) = frame {
+                    return error.to_string().contains("Terminal output fell behind");
+                }
+            }
+            false
+        })
+        .await
+        .expect("lagged attachment never reported its output gap");
+        assert!(gap, "lagged attachment silently skipped terminal output");
+    });
+    paused_p95
+}
+
+#[test]
+#[ignore = "five paired 70-pane PTY benchmark runs"]
+fn paired_agent_pty_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = start_agent(root.path());
+    let paused_p95 = paused_reader(root.path(), &client);
+    eprintln!("paused subscriber, unrelated echo p95 {paused_p95:?}");
+    let output = Command::new("/usr/bin/python3")
+        .args(["-c", "import hashlib; print(''.join('%08x %s\\n' % (n, hashlib.sha256(('%08x' % n).encode()).hexdigest()[:55]) for n in range(8192)), end='')"])
+        .output().unwrap();
+    assert!(output.status.success());
+    let expected = format!("R{}", String::from_utf8(output.stdout).unwrap());
+    let mut results = Vec::new();
+    for pair in 0..5 {
+        let (baseline, agent) = if pair % 2 == 0 {
+            (
+                measure(root.path(), None, pair, &expected),
+                measure(root.path(), Some(&client), pair, &expected),
+            )
+        } else {
+            let agent = measure(root.path(), Some(&client), pair, &expected);
+            (measure(root.path(), None, pair, &expected), agent)
+        };
+        let ratio = agent.bulk_bytes_per_sec / baseline.bulk_bytes_per_sec;
+        eprintln!(
+            "pair {} direct {baseline:?} agent {agent:?} ({:.1}%)",
+            pair + 1,
+            ratio * 100.
+        );
+        results.push((baseline, agent));
+    }
+    let direct_idle = results.iter().map(|(direct, _)| direct.idle).min().unwrap();
+    assert!(
+        paused_p95 <= direct_idle + Duration::from_millis(10),
+        "paused reader raised unrelated echo p95 to {paused_p95:?} against {direct_idle:?}"
+    );
+
+    for (pair, (baseline, agent)) in results.into_iter().enumerate() {
+        let pair = pair + 1;
+        assert!(
+            agent.idle <= baseline.idle + Duration::from_millis(5),
+            "pair {pair} idle echo p95 {:?} against {:?}",
+            agent.idle,
+            baseline.idle
+        );
+        assert!(
+            agent.busy <= baseline.busy + Duration::from_millis(10),
+            "pair {pair} busy echo p95 {:?} against {:?}",
+            agent.busy,
+            baseline.busy
+        );
+        assert!(
+            agent.bulk_bytes_per_sec >= baseline.bulk_bytes_per_sec * 0.9,
+            "pair {pair} agent bulk throughput was {:.1}% of direct PTY throughput",
+            100. * agent.bulk_bytes_per_sec / baseline.bulk_bytes_per_sec
+        );
+    }
+}

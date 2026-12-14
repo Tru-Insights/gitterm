@@ -1212,12 +1212,14 @@ impl GitTermAgent for GitTermAgentService {
     }
 
     type AttachTerminalStream =
-        tokio_stream::wrappers::ReceiverStream<Result<TerminalOutput, Status>>;
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<TerminalOutput, Status>> + Send>>;
 
     async fn attach_terminal(
         &self,
         request: Request<tonic::Streaming<TerminalInput>>,
     ) -> Result<Response<Self::AttachTerminalStream>, Status> {
+        use tokio_stream::StreamExt;
+
         let mut input = request.into_inner();
 
         let first = input
@@ -1230,104 +1232,106 @@ impl GitTermAgent for GitTermAgentService {
             ));
         };
 
-        let handles = self
+        let session = self
             .sessions
-            .attach(
-                &attach.session_id,
+            .session(&attach.session_id)
+            .map_err(Status::not_found)?;
+        let handle = session.clone();
+        let handles = tokio::task::spawn_blocking(move || {
+            handle.attach(
                 attach.cols.min(u16::MAX as u32) as u16,
                 attach.rows.min(u16::MAX as u32) as u16,
             )
-            .map_err(Status::not_found)?;
+        })
+        .await
+        .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
+        .map_err(Status::failed_precondition)?;
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TerminalOutput, Status>>(64);
-
-        // Replay recent scrollback, then either report the exit (session
-        // already finished) or stream live output.
-        if !handles.replay.is_empty() {
-            let _ = tx
-                .send(Ok(TerminalOutput {
-                    output: Some(terminal_output::Output::Data(handles.replay.clone())),
-                }))
-                .await;
-        }
+        let replay = if handles.replay.is_empty() {
+            None
+        } else {
+            Some(Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Data(handles.replay.into())),
+            }))
+        };
         if let Some(code) = handles.already_exited {
-            let _ = tx
-                .send(Ok(TerminalOutput {
-                    output: Some(terminal_output::Output::Exited(SessionExited {
-                        exit_code: code,
-                    })),
-                }))
-                .await;
-            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-                rx,
-            )));
+            let exit = Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Exited(SessionExited {
+                    exit_code: code,
+                })),
+            });
+            return Ok(Response::new(Box::pin(tokio_stream::iter(
+                replay.into_iter().chain([exit]),
+            ))));
         }
 
-        let mut output_rx = handles.output_rx;
-        let output_tx = tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match output_rx.recv().await {
-                    Ok(SessionOutput::Data(chunk)) => {
-                        if output_tx
-                            .send(Ok(TerminalOutput {
-                                output: Some(terminal_output::Output::Data(chunk)),
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            break; // client detached
-                        }
-                    }
-                    Ok(SessionOutput::Exited(code)) => {
-                        let _ = output_tx
-                            .send(Ok(TerminalOutput {
-                                output: Some(terminal_output::Output::Exited(SessionExited {
-                                    exit_code: code,
-                                })),
-                            }))
-                            .await;
-                        break;
-                    }
-                    // Slow consumer: chunks were dropped; keep streaming.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        // Poll each attachment's cursor directly. If its client stops reading,
+        // the PTY and other clients continue draining independently.
+        let output = futures_util::stream::unfold(Some(handles.output_rx), |state| async move {
+            let mut receiver = state?;
+            let (output, next) = match receiver.recv().await {
+                Ok(SessionOutput::Data(data)) => {
+                    (terminal_output::Output::Data(data), Some(receiver))
                 }
-            }
+                Ok(SessionOutput::Exited(code)) => (
+                    terminal_output::Output::Exited(SessionExited { exit_code: code }),
+                    None,
+                ),
+                Err(_) => {
+                    return Some((
+                        Err(Status::resource_exhausted(
+                            "Terminal output fell behind; reattach to recover recent output",
+                        )),
+                        None,
+                    ));
+                }
+            };
+            Some((
+                Ok(TerminalOutput {
+                    output: Some(output),
+                }),
+                next,
+            ))
         });
 
-        let sessions = self.sessions.clone();
-        let session_id = attach.session_id.clone();
         tokio::spawn(async move {
             while let Ok(Some(message)) = input.message().await {
                 match message.input {
                     Some(terminal_input::Input::Data(data)) => {
-                        let sessions = sessions.clone();
-                        let session_id = session_id.clone();
+                        #[cfg(unix)]
+                        if let [key] = data.as_slice() {
+                            match session.try_write_key(*key) {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let session = session.clone();
                         // PTY writes can block when the child stops reading;
                         // keep them off the async runtime.
-                        let result = tokio::task::spawn_blocking(move || {
-                            sessions.write_input(&session_id, &data)
-                        })
-                        .await;
+                        let result =
+                            tokio::task::spawn_blocking(move || session.write_input(&data)).await;
                         if !matches!(result, Ok(Ok(()))) {
                             break;
                         }
                     }
                     Some(terminal_input::Input::Resize(resize)) => {
-                        let _ = sessions.resize(
-                            &session_id,
-                            resize.cols.min(u16::MAX as u32) as u16,
-                            resize.rows.min(u16::MAX as u32) as u16,
-                        );
+                        let session = session.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            session.resize(
+                                resize.cols.min(u16::MAX as u32) as u16,
+                                resize.rows.min(u16::MAX as u32) as u16,
+                            )
+                        })
+                        .await;
                     }
                     Some(terminal_input::Input::Attach(_)) | None => {}
                 }
             }
         });
 
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::iter(replay).chain(output),
         )))
     }
 

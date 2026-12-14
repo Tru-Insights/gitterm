@@ -19,7 +19,7 @@ use std::{
 use tokio_stream::StreamExt;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const PARSE_CHUNK: usize = 8192;
+const PARSE_CHUNK: usize = 64 * 1024;
 
 pub enum AgentTerminalSource {
     Start {
@@ -44,7 +44,8 @@ pub(crate) fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                // Leave reactor capacity while several streams parse concurrently.
+                .worker_threads(6)
                 .thread_name("GitTerm terminal stream")
                 .enable_all()
                 .build()
@@ -193,13 +194,18 @@ async fn drive(
 ) -> Result<(), String> {
     let mut parser: Processor = Processor::new();
     let mut reports = crate::reports::Reports::default();
+    // Drain input already queued during attach. Once empty, only the input
+    // notification re-arms it, so output frames never probe the input mutex.
+    let mut pending_input = true;
     while !io.stopped() {
         let sync_until = parser.sync_timeout().sync_timeout();
         tokio::select! {
-            _ = io.changed() => {},
-            permit = input.reserve(), if io.has_send() => {
+            _ = io.changed() => pending_input = true,
+            permit = input.reserve(), if pending_input => {
                 if let Some(message) = io.next_send() {
                     permit.map_err(|_| "Agent terminal input stream closed".to_string())?.send(message);
+                } else {
+                    pending_input = false;
                 }
             }
             frame = output.next() => match frame {
@@ -207,7 +213,7 @@ async fn drive(
                     for chunk in bytes.chunks(PARSE_CHUNK) {
                         if io.stopped() { return Ok(()); }
                         {
-                            let mut terminal = term.lock();
+                            let mut terminal = term.try_lock_unfair().unwrap_or_else(|| term.lock());
                             parser.advance(&mut *terminal, chunk);
                             reports.advance(chunk, events);
                             events.record_output();

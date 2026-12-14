@@ -236,7 +236,7 @@ pub enum TerminalSend {
 /// Output events received from an attached session.
 #[derive(Debug, Clone)]
 pub enum TerminalRecv {
-    Data(Vec<u8>),
+    Data(prost::bytes::Bytes),
     Exited(i32),
 }
 
@@ -927,7 +927,9 @@ impl RemoteAgentBackend {
         use tokio_stream::StreamExt;
 
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        // Each PTY has its own connection. Leave room for replay and a burst
+        // of live output before the stream needs another window update.
+        let channel = connect_long_lived_channel(&self.config.endpoint, Some(1024 * 1024)).await?;
 
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<TerminalSend>(64);
         let attach = TerminalInput {
@@ -977,7 +979,7 @@ impl RemoteAgentBackend {
                     Some(terminal_output::Output::Exited(exited)) => {
                         TerminalRecv::Exited(exited.exit_code)
                     }
-                    None => TerminalRecv::Data(Vec::new()),
+                    None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
 
@@ -990,7 +992,7 @@ impl RemoteAgentBackend {
         &self,
         messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
     ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
             messages,
         ));
@@ -1016,7 +1018,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatEventStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let start = ClaudeChatClientMessage {
             message: Some(claude_chat_client_message::Message::StartJson(start_json)),
         };
@@ -1088,7 +1090,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let attach = match open {
             ClaudeChatOpen::Chat { chat_id, after_seq } => ClaudeChatAttach {
                 chat_id,
@@ -1326,13 +1328,18 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
 /// connect timeout but no per-request timeout. HTTP/2 pings, even while
 /// idle, notice a connection that died silently (the Mac slept, the
 /// network changed) so a chat can reconnect.
-async fn connect_long_lived_channel(endpoint: &str) -> Result<Channel, RemoteAgentClientError> {
+async fn connect_long_lived_channel(
+    endpoint: &str,
+    receive_window: Option<u32>,
+) -> Result<Channel, RemoteAgentClientError> {
     let builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| RemoteAgentClientError::new(format!("invalid endpoint {endpoint}: {err}")))?
         .connect_timeout(Duration::from_secs(5))
         .http2_keep_alive_interval(Duration::from_secs(20))
         .keep_alive_timeout(Duration::from_secs(20))
-        .keep_alive_while_idle(true);
+        .keep_alive_while_idle(true)
+        .initial_stream_window_size(receive_window)
+        .initial_connection_window_size(receive_window);
     let builder = if endpoint.starts_with("https://") {
         builder
             .tls_config(ClientTlsConfig::new().with_enabled_roots())

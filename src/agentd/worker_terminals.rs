@@ -823,7 +823,7 @@ mod tests {
             .contains("received:<literal $value; tail>"));
         assert!(workers.paste(&id, "late").await.is_err());
         let mut live = Vec::new();
-        while let Ok(output) = attach.output_rx.try_recv() {
+        while let Ok(Some(output)) = attach.output_rx.try_recv() {
             if let SessionOutput::Data(data) = output {
                 live.extend(data);
             }

@@ -1,4 +1,6 @@
 mod agent;
+#[cfg(all(test, unix))]
+mod agent_pty_benchmark;
 mod backend;
 mod clipboard;
 mod colors;
