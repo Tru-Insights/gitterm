@@ -513,6 +513,70 @@ mod tests {
         assert!(tracked.groups.is_empty());
     }
 
+    /// Claude Code runs the setuid `/bin/ps` for its own process checks, and a
+    /// worker's descendants exit between scans. Neither is a tracking failure.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_descendant_that_execs_setuid_or_exits_is_still_tracked() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        fn libproc_denies(pid: Pid) -> bool {
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info) as libc::c_int;
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                )
+            };
+            read != size && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+
+        let mut tracked = TrackedGroups::new(unsafe { libc::getpid() });
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r go; exec /usr/bin/top -l 30 -s 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as Pid;
+        let owned = |snapshot: &Snapshot| {
+            snapshot
+                .owned
+                .iter()
+                .find(|process| process.pid == pid)
+                .map(|process| process.birth)
+        };
+        let birth = owned(&tracked.scan(pid, None).unwrap()).expect("child is owned");
+        assert!(birth.is_some());
+        writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !libproc_denies(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "/usr/bin/top did not exec setuid"
+            );
+            std::thread::sleep(super::super::EXIT_POLL);
+        }
+        let after_exec = tracked.scan(pid, None);
+        // Exit, then a zombie that nobody has reaped yet.
+        child.kill().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let zombie = tracked.scan(pid, None);
+        child.wait().unwrap();
+        let reaped = tracked.scan(pid, None);
+        assert!(!tracked.tracking_failed, "tracking failed");
+        assert_eq!(owned(&after_exec.unwrap()), Some(birth));
+        assert_eq!(owned(&zombie.unwrap()), None);
+        assert_eq!(owned(&reaped.unwrap()), None);
+    }
+
     #[test]
     fn native_scan_uses_the_same_birth_as_launch_identity() {
         let pid = std::process::id();

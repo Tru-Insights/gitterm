@@ -79,18 +79,77 @@ pub fn guard_process_info(pid: u32) -> std::io::Result<Option<GuardProcessInfo>>
             birth: Some(birth(&info) as u64),
             live: info.pbi_status != SZOMB,
         })),
-        // A setuid process can retain our real UID while libproc denies its
-        // birth stamp. Preserve its parent and group for ownership detection.
+        // A setuid process (a worker's `/bin/ps`) keeps our real UID while
+        // libproc denies its BSD info. Short info keeps its parent and group;
+        // kern.proc still serves its birth stamp.
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-            Ok(short_info(pid)?.map(|info| GuardProcessInfo {
+            let Some(info) = short_info(pid)? else {
+                return Ok(None);
+            };
+            let Some(birth) = sysctl_birth(pid)? else {
+                // It exited between the two reads.
+                return Ok(None);
+            };
+            Ok(Some(GuardProcessInfo {
                 parent: info.ppid,
                 group: info.pgid,
-                birth: None,
+                birth,
                 live: !info.is_zombie(),
             }))
         }
         Err(error) => Err(error),
     }
+}
+
+/// The start time kern.proc.pid reports, in [`birth`]'s units. `Ok(None)`
+/// means the process is gone; `Ok(Some(None))` that the answer was not a
+/// readable `kinfo_proc` for this PID, so its birth stays unknown.
+fn sysctl_birth(pid: u32) -> std::io::Result<Option<Option<u64>>> {
+    // struct kinfo_proc (sys/sysctl.h) on 64-bit Darwin: 648 bytes, opening
+    // with extern_proc, whose p_starttime timeval is at offset 0 and p_pid at 40.
+    const SIZE: usize = 648;
+    const PID_OFFSET: usize = 40;
+    #[repr(C, align(8))]
+    struct KinfoProc([u8; SIZE]);
+    let mut buffer = KinfoProc([0; SIZE]);
+    let mut size = SIZE;
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
+    // SAFETY: size is the writable buffer length. No data is sent to sysctl.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            buffer.0.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == -1
+    {
+        let error = errno();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    // XNU answers an absent PID with success and no data.
+    if size == 0 {
+        return Ok(None);
+    }
+    let reported = i32::from_ne_bytes(buffer.0[PID_OFFSET..PID_OFFSET + 4].try_into().unwrap());
+    if size != SIZE || reported != pid as i32 {
+        return Ok(Some(None));
+    }
+    // SAFETY: the buffer is 8-byte aligned and starts with a timeval.
+    let start = unsafe { std::ptr::read(buffer.0.as_ptr().cast::<libc::timeval>()) };
+    Ok(Some(Some(
+        (start.tv_sec as i64 * 1_000_000 + start.tv_usec as i64) as u64,
+    )))
 }
 
 fn bsd_info(pid: u32) -> std::io::Result<Option<libc::proc_bsdinfo>> {

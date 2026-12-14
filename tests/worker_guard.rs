@@ -191,6 +191,82 @@ fn normal_exit_proves_drain_with_an_unrelated_checkout_occupant() {
     assert!(!receipt.tracking_failed && !receipt.checkout_busy);
 }
 
+fn bsd_info_errno(pid: i32) -> Option<i32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (read != size).then(|| io::Error::last_os_error().raw_os_error().unwrap_or(0))
+}
+
+/// Rehearsal #5 case C: Claude Code runs the setuid `/bin/ps` while it works,
+/// then finishes and is stopped, with an unrelated process in the checkout.
+#[test]
+fn stop_after_a_setuid_descendant_proves_drain_with_an_unrelated_checkout_occupant() {
+    let mut fixture = Fixture::start(
+        "/bin/sh",
+        &[
+            "-c",
+            "/usr/bin/top -l 30 -s 1 >/dev/null & printf '%s' \"$!\" > descendant; wait",
+        ],
+    );
+    let mut occupant = Command::new("/bin/sleep");
+    occupant
+        .arg("30")
+        .current_dir(fixture.root.path())
+        .env_remove("GITTERM_V6_WORKER_ATTEMPT");
+    unsafe {
+        occupant.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut occupant = occupant.spawn().unwrap();
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"g")
+        .unwrap();
+    let descendant = until(|| read_pid(&fixture.file("descendant")));
+    // libproc refuses the setuid descendant's BSD info.
+    until(|| (bsd_info_errno(descendant) == Some(libc::EPERM)).then_some(()));
+    // Let the guard's once-a-second scan see it at least twice.
+    thread::sleep(Duration::from_millis(2500));
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"s")
+        .unwrap();
+    let receipt = fixture.stop_and_receipt();
+    let occupant_alive = occupant.try_wait().unwrap().is_none();
+    occupant.kill().unwrap();
+    occupant.wait().unwrap();
+    // libproc answers ESRCH for a zombie as for a reaped PID.
+    let descendant_gone = bsd_info_errno(descendant) == Some(libc::ESRCH);
+    if !descendant_gone {
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(occupant_alive);
+    assert!(descendant_gone, "the guard left its setuid descendant");
+    assert!(!receipt.tracking_failed, "{receipt:?}");
+    assert_eq!(receipt.disposition, WorkerExitDisposition::Stopped);
+    assert!(receipt.disposition.proves_drain() && !receipt.checkout_busy);
+    assert!(receipt.tracking.unwrap().groups.is_empty());
+}
+
 #[test]
 fn killed_guard_leaves_the_marker_and_group_birth() {
     use gitterm_core::worker_process::{capture_identity, recorded_launch_matches};
