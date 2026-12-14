@@ -210,6 +210,8 @@ fn reopen(
     let object = row.as_object_mut().ok_or(CatalogError::Target)?;
     object.insert("active".into(), Value::Bool(true));
     object.remove("parked");
+    object.remove("running_park_id");
+    object.remove("park_wake_reason");
     if object
         .remove("done_at")
         .is_some_and(|value| !value.is_null())

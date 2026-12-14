@@ -173,8 +173,15 @@ impl CatalogService {
             .as_bool()
     }
 
-    pub fn is_active(&self) -> bool {
-        self.writer.snapshot().is_ok()
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn require_workspace_client(&self, supported: bool) -> Result<(), Status> {
+        self.writer.snapshot().map_err(status)?;
+        if !supported {
+            return Err(Status::failed_precondition(
+                "Update GitTerm to open workspaces from this host.",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn source_notices(&self) -> Vec<String> {

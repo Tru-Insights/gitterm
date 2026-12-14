@@ -119,6 +119,125 @@ async fn publishes_only_committed_rows_and_replays_same_intent() {
 }
 
 #[tokio::test]
+async fn tab_move_commits_both_rows_and_preserves_the_saved_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    let rows = document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    rows[0]["tabs"][0]["dir"] = json!(root.path());
+    rows[3]["dir"] = json!(root.path());
+    let first = initialize(root.path(), activation(root.path()), document).unwrap();
+    let tab = first.document["workspaces"][0]["tabs"][0].clone();
+    let destination_tab = &first.document["workspaces"][3]["tabs"][0];
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let mut events = writer.subscribe();
+    let wrong_destination = Mutation::MoveTab {
+        workspace_uid: "row-0".into(),
+        destination_uid: "row-5".into(),
+        catalog_tab_id: tab["catalog_tab_id"].as_str().unwrap().into(),
+        before_tab_id: None,
+    };
+    assert!(writer
+        .mutate(
+            None,
+            "owner".into(),
+            "bad-move".into(),
+            1,
+            wrong_destination
+        )
+        .await
+        .is_err());
+    assert_eq!(writer.snapshot().unwrap().revision, 1);
+    assert!(events.try_recv().is_err());
+    let move_tab = Mutation::MoveTab {
+        workspace_uid: "row-0".into(),
+        destination_uid: "row-3".into(),
+        catalog_tab_id: tab["catalog_tab_id"].as_str().unwrap().into(),
+        before_tab_id: destination_tab["catalog_tab_id"]
+            .as_str()
+            .map(str::to_owned),
+    };
+    let receipt = writer
+        .mutate(None, "owner".into(), "move".into(), 1, move_tab.clone())
+        .await
+        .unwrap();
+    let delta = events.try_recv().unwrap();
+    assert_eq!(delta.revision, receipt.revision);
+    assert_eq!(delta.rows.len(), 2);
+    assert_eq!(delta.rows[0].row["tabs"], json!([]));
+    assert_eq!(delta.rows[1].row["tabs"][0], tab);
+    assert_eq!(delta.rows[1].row["active_tab"], 1);
+    assert_eq!(
+        writer
+            .mutate(None, "owner".into(), "move".into(), 1, move_tab)
+            .await,
+        Ok(receipt)
+    );
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_running_park_wakes_only_for_its_retained_session_and_current_park() {
+    use gitterm_core::{park::WakeReason, workspace_config::ParkedInfo};
+
+    let root = tempfile::tempdir().unwrap();
+    initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    writer
+        .mutate(
+            None,
+            "owner".into(),
+            "park".into(),
+            1,
+            Mutation::ParkWorkspace {
+                workspace_uid: "row-0".into(),
+                parked: ParkedInfo {
+                    note: "wait".into(),
+                    parked_at: "2026-12-01T00:00:00Z".into(),
+                },
+                keep_running: true,
+            },
+        )
+        .await
+        .unwrap();
+    let parked = writer.snapshot().unwrap();
+    let row = &parked.document["workspaces"][0];
+    let park_id = row["running_park_id"].as_str().unwrap();
+    let mut events = writer.subscribe();
+    for (id, park, session) in [
+        ("old", "old-park-id", "tab-0"),
+        ("phone", park_id, "new-phone-chat"),
+        ("retained", park_id, "tab-0"),
+    ] {
+        writer
+            .mutate(
+                None,
+                "agent".into(),
+                id.into(),
+                0,
+                Mutation::WakePark {
+                    workspace_uid: "row-0".into(),
+                    park_id: park.into(),
+                    session_uid: session.into(),
+                    reason: WakeReason::NeedsYou,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let delta = events.try_recv().unwrap();
+    assert_eq!(delta.rows.len(), 1);
+    assert_eq!(delta.rows[0].row["active"], true);
+    assert_eq!(delta.rows[0].row["park_wake_reason"], "needs_you");
+    assert!(delta.rows[0].row.get("parked").is_none());
+    assert_eq!(delta.rows[0].row["tabs"], row["tabs"]);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn single_writer_and_exact_identity() {
     let root = tempfile::tempdir().unwrap();
     let mut document = fixture();

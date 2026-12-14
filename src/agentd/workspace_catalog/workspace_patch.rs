@@ -8,6 +8,21 @@ use serde_json::{Map, Value};
 
 use super::{CatalogError, Result};
 
+pub(super) fn running_park<'a>(row: &'a Map<String, Value>, session_uid: &str) -> Option<&'a str> {
+    let id = row.get("running_park_id")?.as_str()?;
+    if row.get("active").and_then(Value::as_bool) != Some(false)
+        || row.get("parked").is_none_or(Value::is_null)
+        || row.get("done_at").is_some_and(|value| !value.is_null())
+    {
+        return None;
+    }
+    row.get("tabs")?
+        .as_array()?
+        .iter()
+        .any(|tab| tab["session_uid"].as_str() == Some(session_uid))
+        .then_some(id)
+}
+
 pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Result<bool> {
     match operation {
         Mutation::SetOpen(open) => {
@@ -23,7 +38,48 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
             if !same {
                 row.insert("active".into(), Value::Bool(open.active));
             }
-            Ok(!same || parked || open.active && done)
+            let cleared_running = row.remove("running_park_id").is_some();
+            let cleared_wake = row.remove("park_wake_reason").is_some();
+            Ok(!same || parked || open.active && done || cleared_running || cleared_wake)
+        }
+        Mutation::ParkWorkspace {
+            parked,
+            keep_running,
+            ..
+        } => {
+            if row.get("active").and_then(Value::as_bool) == Some(false) {
+                return Err(CatalogError::Target);
+            }
+            chrono::DateTime::parse_from_rfc3339(&parked.parked_at)
+                .map_err(|_| CatalogError::Invalid("invalid parked timestamp".into()))?;
+            row.insert("active".into(), false.into());
+            row.insert("parked".into(), serde_json::json!(parked));
+            row.remove("done_at");
+            row.remove("park_wake_reason");
+            if *keep_running {
+                row.insert(
+                    "running_park_id".into(),
+                    uuid::Uuid::new_v4().to_string().into(),
+                );
+            } else {
+                row.remove("running_park_id");
+            }
+            Ok(true)
+        }
+        Mutation::WakePark {
+            park_id,
+            session_uid,
+            reason,
+            ..
+        } => {
+            if running_park(row, session_uid) != Some(park_id) {
+                return Ok(false);
+            }
+            row.insert("active".into(), true.into());
+            row.remove("parked");
+            row.remove("running_park_id");
+            row.insert("park_wake_reason".into(), serde_json::json!(reason));
+            Ok(true)
         }
         Mutation::PatchWorkspace { fields, .. } => {
             let mut next = row.clone();
@@ -75,6 +131,13 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
             validate_checkout_edits(&workspace, fields)?;
             if fields.contains_key("tabs") || fields.contains_key("bottom_terminals") {
                 super::tabs::assign_ids(&mut next);
+            }
+            if fields.contains_key("active")
+                || fields.contains_key("parked")
+                || fields.contains_key("done_at")
+            {
+                next.remove("running_park_id");
+                next.remove("park_wake_reason");
             }
             *row = next;
             Ok(true)
@@ -151,6 +214,7 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
         }
         Mutation::OpenFolder { .. }
         | Mutation::CreateWorkspace { .. }
+        | Mutation::MoveTab { .. }
         | Mutation::SelectWorkspace { .. }
         | Mutation::Reorder { .. }
         | Mutation::SetPhoneAutoMode { .. } => Err(CatalogError::Invalid(

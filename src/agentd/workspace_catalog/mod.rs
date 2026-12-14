@@ -299,6 +299,16 @@ impl Catalog {
         Ok(())
     }
 
+    fn check_row_revision(&self, uid: &str, expected: u64) -> Result<()> {
+        let last = self.row_revisions.get(uid).copied().unwrap_or(1);
+        if expected < last || expected > self.snapshot.revision {
+            return Err(CatalogError::Conflict {
+                revision: self.snapshot.revision,
+            });
+        }
+        Ok(())
+    }
+
     fn receipt(&self) -> Receipt {
         Receipt {
             catalog_id: self.snapshot.catalog_id.clone(),
@@ -389,7 +399,7 @@ impl Catalog {
         let mut active_workspace = None;
         let mut phone_allow_auto_mode = None;
         let mut repo = None;
-        let mut repo_rows = BTreeSet::new();
+        let mut additional_rows = BTreeSet::new();
         let (changed, workspace_uid, initial_session_uid) = match &operation {
             Mutation::SetPhoneAutoMode { enabled } => {
                 self.check_revision(expected)?;
@@ -410,18 +420,45 @@ impl Catalog {
                     "selection requires a replaceable patch".into(),
                 ));
             }
+            Mutation::MoveTab {
+                workspace_uid,
+                destination_uid,
+                catalog_tab_id,
+                before_tab_id,
+            } => {
+                self.check_row_revision(workspace_uid, expected)?;
+                self.check_row_revision(destination_uid, expected)?;
+                let rows = self.rows()?;
+                let source = unique_index(rows, "workspace_uid", workspace_uid)?;
+                let destination = unique_index(rows, "workspace_uid", destination_uid)?;
+                let changed = tabs::move_tab(
+                    rows,
+                    source,
+                    destination,
+                    catalog_tab_id,
+                    before_tab_id.as_deref(),
+                )?;
+                if changed && source != destination {
+                    additional_rows.insert(destination);
+                }
+                (
+                    changed.then_some(source),
+                    Some(destination_uid.clone()),
+                    None,
+                )
+            }
             _ if operation.workspace_uid().is_some() => {
                 let uid = operation.workspace_uid().expect("workspace mutation");
-                let last_revision = self.row_revisions.get(uid).copied().unwrap_or(1);
-                if expected < last_revision || expected > self.snapshot.revision {
-                    return Err(CatalogError::Conflict {
-                        revision: self.snapshot.revision,
-                    });
+                if !matches!(operation, Mutation::WakePark { .. }) {
+                    self.check_row_revision(uid, expected)?;
                 }
                 let rows = self.rows()?;
                 let index = unique_index(rows, "workspace_uid", uid)?;
                 let row = rows[index].as_object_mut().ok_or(CatalogError::Target)?;
                 let changed = workspace_patch::apply(row, &operation)?;
+                if !changed && matches!(operation, Mutation::WakePark { .. }) {
+                    return Ok((self.receipt(), None, false));
+                }
                 let edits_command = match &operation {
                     Mutation::PatchWorkspace { fields, .. } => fields.contains_key("run_command"),
                     Mutation::ImportLegacyTabs { settings, .. } => {
@@ -430,7 +467,8 @@ impl Catalog {
                     _ => false,
                 };
                 if edits_command {
-                    (repo, repo_rows) = repo_command::update(&mut self.snapshot.document, index)?;
+                    (repo, additional_rows) =
+                        repo_command::update(&mut self.snapshot.document, index)?;
                 }
                 (changed.then_some(index), Some(uid.to_owned()), None)
             }
@@ -445,7 +483,7 @@ impl Catalog {
                 )
             }
         };
-        let changed: BTreeSet<_> = changed.into_iter().chain(repo_rows).collect();
+        let changed: BTreeSet<_> = changed.into_iter().chain(additional_rows).collect();
         if let Some((selected_row, previous_ordinal)) =
             selection.filter(|_| order.is_none() && !changed.is_empty())
         {
@@ -602,6 +640,7 @@ struct MetadataRequest {
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
+#[derive(Clone)]
 struct MutationRequest {
     catalog_id: Option<String>,
     principal: String,
@@ -757,6 +796,60 @@ impl CatalogWriter {
     pub async fn patch_tab(&self, patch: TabMetadata) -> Result<Receipt> {
         self.request(|reply| Command::TabMetadata(MetadataRequest { patch, reply }))
             .await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn wake_parked_session(
+        &self,
+        workspace_uid: &str,
+        session_uid: &str,
+        reason: gitterm_core::park::WakeReason,
+    ) {
+        let Ok(snapshot) = self.snapshot() else {
+            return;
+        };
+        let Some(park_id) = snapshot
+            .workspace_row(workspace_uid)
+            .and_then(Value::as_object)
+            .and_then(|row| workspace_patch::running_park(row, session_uid))
+        else {
+            return;
+        };
+        let request = MutationRequest {
+            catalog_id: Some(snapshot.catalog_id.clone()),
+            principal: "agent-running-park".into(),
+            intent: uuid::Uuid::new_v4().to_string(),
+            expected: snapshot.revision,
+            operation: Mutation::WakePark {
+                workspace_uid: workspace_uid.into(),
+                park_id: park_id.into(),
+                session_uid: session_uid.into(),
+                reason,
+            },
+        };
+        let queue = self.queue.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            eprintln!("[workspace catalog] cannot wake {workspace_uid}: agent runtime unavailable");
+            return;
+        };
+        runtime.spawn(async move {
+            let queue = &queue;
+            let wake = |request| async move {
+                let (reply, result) = oneshot::channel();
+                queue
+                    .send(Command::Mutate { request, reply })
+                    .await
+                    .map_err(|_| CatalogError::Offline)?;
+                result.await.map_err(|_| CatalogError::Offline)?
+            };
+            let result = match wake(request.clone()).await {
+                Err(CatalogError::Busy | CatalogError::Uncertain(_)) => wake(request).await,
+                result => result,
+            };
+            if let Err(error) = result {
+                eprintln!("[workspace catalog] cannot wake running park: {error:?}");
+            }
+        });
     }
 
     async fn request<T>(
@@ -1176,7 +1269,7 @@ fn apply_metadata(
 }
 
 #[cfg(test)]
-fn initialize(
+pub(super) fn initialize(
     root: &std::path::Path,
     activation: Activation,
     document: Map<String, Value>,

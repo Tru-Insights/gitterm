@@ -1549,11 +1549,7 @@ impl LocalHost {
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) fn start_delivery(
-        self: &Arc<Self>,
-        request: TaskHostDeliver,
-        admission: DeliveryAdmission,
-    ) -> Result<(), Status> {
+    pub(super) fn validate_deliver_request(request: &TaskHostDeliver) -> Result<(), Status> {
         if uuid::Uuid::parse_str(&request.id).is_err()
             || !valid_task_host_uid(&request.session_uid)
             || request.prompt.is_empty()
@@ -1562,6 +1558,16 @@ impl LocalHost {
                 "Deliver requires a UUID id, a valid session_uid and a prompt",
             ));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn start_delivery(
+        self: &Arc<Self>,
+        request: TaskHostDeliver,
+        admission: DeliveryAdmission,
+    ) -> Result<(), Status> {
+        Self::validate_deliver_request(&request)?;
         let mut link = self.link.lock().expect("task link poisoned");
         if let Some(previous) = link.deliveries.get(&request.id) {
             if previous.session_uid != request.session_uid || previous.prompt != request.prompt {
@@ -1769,10 +1775,23 @@ impl ChatEventWatcher for LocalHost {
                 | HarnessEvent::TurnCompleted { .. }
                 | HarnessEvent::RuntimeRequest { .. }
                 | HarnessEvent::RuntimeRequestResolved { .. }
+                | HarnessEvent::Error(_)
                 | HarnessEvent::ProcessExited { .. }
         ) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let wake_reason = {
+            use gitterm_core::{attention::harness_event_attention_reason, park::WakeReason};
+            match event {
+                HarnessEvent::ProcessExited { code } => Some(if *code == Some(0) {
+                    WakeReason::Finished
+                } else {
+                    WakeReason::Failed
+                }),
+                _ => harness_event_attention_reason(event).and_then(WakeReason::for_attention),
+            }
+        };
         let mut rows = self.records.lock().expect("registry poisoned");
         let Some(record) = rows.get_mut(chat_id) else {
             return;
@@ -1819,6 +1838,11 @@ impl ChatEventWatcher for LocalHost {
             _ => {}
         }
         let uid = record.start.session_uid.clone();
+        #[cfg(target_os = "macos")]
+        let wake = wake_reason
+            .filter(|_| record.phone_start.is_none())
+            .zip(record.start.workspace_uid.as_deref())
+            .map(|(reason, workspace_uid)| (reason, workspace_uid.to_owned()));
         let tools = record.start.gitterm_tools;
         let persistable = record.is_persistable();
         let phone_start = record.phone_start.is_some();
@@ -1837,6 +1861,10 @@ impl ChatEventWatcher for LocalHost {
             rows.insert(chat_id.into(), record);
         }
         drop(rows);
+        #[cfg(target_os = "macos")]
+        if let Some((catalog, (reason, workspace_uid))) = self.workspace_catalog().zip(wake) {
+            catalog.wake_parked_session(&workspace_uid, &uid, reason);
+        }
         if let Some(error) = write_error {
             eprintln!("[agent] {error}");
             if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(chat_id)) {

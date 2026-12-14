@@ -227,6 +227,23 @@ pub enum Mutation {
         workspace_uid: String,
         fields: serde_json::Map<String, serde_json::Value>,
     },
+    MoveTab {
+        workspace_uid: String,
+        destination_uid: String,
+        catalog_tab_id: String,
+        before_tab_id: Option<String>,
+    },
+    ParkWorkspace {
+        workspace_uid: String,
+        parked: crate::workspace_config::ParkedInfo,
+        keep_running: bool,
+    },
+    WakePark {
+        workspace_uid: String,
+        park_id: String,
+        session_uid: String,
+        reason: crate::park::WakeReason,
+    },
     OpenFolder {
         directory: String,
         name: Option<String>,
@@ -247,6 +264,9 @@ impl Mutation {
         match self {
             Self::SetOpen(open) => Some(&open.workspace_uid),
             Self::PatchWorkspace { workspace_uid, .. }
+            | Self::MoveTab { workspace_uid, .. }
+            | Self::ParkWorkspace { workspace_uid, .. }
+            | Self::WakePark { workspace_uid, .. }
             | Self::SelectWorkspace { workspace_uid, .. }
             | Self::ImportLegacyTabs { workspace_uid, .. } => Some(workspace_uid),
             Self::OpenFolder { .. }

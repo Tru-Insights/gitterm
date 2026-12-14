@@ -728,10 +728,6 @@ impl RemoteAgentBackend {
     pub async fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::ListWorkspacesRequest {});
         self.authorize(&mut request)?;
-        request.metadata_mut().insert(
-            super::catalog::REQUEST_CAPABILITY,
-            tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
-        );
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = GitTermAgentClient::new(channel)
             .list_workspaces(request)
@@ -1124,6 +1120,10 @@ impl RemoteAgentBackend {
             .parse()
             .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
         request.metadata_mut().insert("authorization", auth_value);
+        request.metadata_mut().insert(
+            super::catalog::REQUEST_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
+        );
         Ok(())
     }
 }
@@ -1221,6 +1221,7 @@ pub struct RemoteAgentClientError {
     not_found: bool,
     failed_precondition: Option<String>,
     workspace_required: bool,
+    catalog_inactive: bool,
     transport_unavailable: bool,
     authentication: bool,
 }
@@ -1246,6 +1247,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         (status.code() == tonic::Code::FailedPrecondition).then(|| status.message().to_owned());
     error.workspace_required = error.failed_precondition.is_some()
         && status.details() == super::protocol::WORKSPACE_REQUIRED;
+    error.catalog_inactive = error.failed_precondition.is_some()
+        && status.details() == super::catalog::INACTIVE_STATUS.as_bytes();
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
     error
@@ -1268,12 +1271,17 @@ impl RemoteAgentClientError {
         self.workspace_required
     }
 
+    pub fn is_catalog_inactive(&self) -> bool {
+        self.catalog_inactive
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             not_found: false,
             failed_precondition: None,
             workspace_required: false,
+            catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
         }
@@ -1285,6 +1293,7 @@ impl RemoteAgentClientError {
             not_found: true,
             failed_precondition: None,
             workspace_required: false,
+            catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
         }
