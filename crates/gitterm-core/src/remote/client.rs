@@ -154,6 +154,7 @@ pub struct ResumedTaskWorker {
 
 pub const TASK_HOST_CAPABILITY: &str = "task_host";
 pub const AGENT_TASK_STORE_CAPABILITY: &str = "agent_task_store_v1";
+pub const TASK_HANDOFF_WAITING_FOR_DESKTOP: &str = "Quit GitTerm so tasks can move to the agent";
 
 pub use super::state::RemoteAgentHandshake;
 

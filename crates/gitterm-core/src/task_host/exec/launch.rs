@@ -155,6 +155,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         context: &LaunchContext<'_>,
         queued_preset: Option<Option<usize>>,
     ) -> Result<Started, String> {
+        self.check_worktree_cleanup(&launch.task_id)?;
         self.initialize_workers()?;
         self.drain_worker_exits()?;
         let caller = context
@@ -487,7 +488,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         task_id: &str,
         conversation_id: String,
         context: &LaunchContext<'_>,
+        conversations: Vec<crate::task_commands::TaskConversationFact>,
     ) -> Result<crate::remote::client::ResumedTaskWorker, String> {
+        self.check_worktree_cleanup(task_id)?;
         self.drain_worker_exits()?;
         let store = self
             .host
@@ -518,6 +521,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .filter(|path| path.is_dir())
                 .cloned()
                 .collect(),
+            conversations,
             ..Default::default()
         };
         if task.sessions.iter().any(|session| {

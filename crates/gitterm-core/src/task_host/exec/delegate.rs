@@ -332,6 +332,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             });
             match owner {
                 Some(mut task) => {
+                    self.check_worktree_cleanup(&task_id)?;
                     // An imported task stays as Iced wrote it.
                     if self.host.services().is_preview()
                         && !self.effects.own_tasks.contains(&task_id)

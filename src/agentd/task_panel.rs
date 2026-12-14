@@ -6,11 +6,14 @@ use super::{
 };
 use gitterm_core::{
     task_commands::{TaskMutation, TaskMutationAction, TaskMutationFacts, TaskPublish},
-    task_worktree::{self, CleanupContext, DeliveryDiscovery},
+    task_worktree::{self, CleanupContext, CleanupInspection, DeliveryDiscovery},
     tasks::{state::TaskAuthority, TaskLifecycle, TaskStore},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tokio::task::{Id, JoinSet};
 
 pub(super) fn plan(
@@ -83,106 +86,223 @@ pub(super) fn cancel_queue(exec: &mut AgentExecutor, task_id: String) -> Result<
     Ok(())
 }
 
-pub(super) async fn cleanup(
-    exec: &mut AgentExecutor,
-    request: CleanupTaskWorktreeAction,
-) -> Result<(), String> {
-    let task_id = request.task_id;
+fn inspect_cleanup(exec: &AgentExecutor, task_id: &str) -> Result<TaskMutationAction, String> {
     let store = exec
         .host
         .store()
         .as_ref()
         .ok_or("GitTerm's task store is unavailable")?;
-    if store.worker_requiring_recovery(&task_id).is_some() {
+    if store.worker_requiring_recovery(task_id).is_some() {
         return Err("Worker recovery is required before deleting this worktree".into());
     }
-    let mut facts = TaskMutationFacts {
+    let facts = TaskMutationFacts {
         sessions: exec
             .callers
             .chat_sessions()
             .into_iter()
             .chain(exec.workers.session_states())
+            .filter(|session| session.target.task_id.as_deref() == Some(task_id))
             .collect(),
         ..Default::default()
     };
-    facts
-        .sessions
-        .retain(|session| session.target.task_id.as_deref() == Some(&task_id));
     let action = plan(
         exec,
         TaskMutation::InspectDelete {
-            task_id: task_id.clone(),
+            task_id: task_id.into(),
         },
         &facts,
     )?;
     authorize(exec, &action, None)?;
-    let TaskMutationAction::InspectCleanup {
-        repository,
-        path,
-        branch,
-        base_commit,
-        process_running,
-        pull_request_url,
-        ..
-    } = action
-    else {
-        return Err("Cleanup did not resolve a task worktree".into());
-    };
-    if path != Path::new(&request.expected_worktree) {
-        return Err("The task worktree changed; inspect it again".into());
-    }
-    let inspection = task_worktree::inspect_task_cleanup(
-        repository,
-        path.clone(),
-        branch,
-        base_commit,
-        CleanupContext {
-            process_running,
-            pull_request_url,
-        },
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let action = plan(
-        exec,
-        TaskMutation::DeleteWorktree {
-            task_id: task_id.clone(),
-            path,
-            inspection,
-        },
-        &facts,
-    )?;
-    let removed = match &action {
-        TaskMutationAction::ClearWorktree { .. } => {
-            authorize(exec, &action, None)?;
-            false
+    if matches!(
+        action,
+        TaskMutationAction::InspectCleanup {
+            process_running: true,
+            ..
         }
-        TaskMutationAction::RemoveWorktree {
-            repository, path, ..
-        } => {
-            if !request.remove_checkout {
-                return Err(
-                    "The worktree is now registered; inspect it again before deleting it".into(),
+    ) {
+        return Err("The task still has active work".into());
+    }
+    Ok(action)
+}
+
+pub(super) enum CleanupStep {
+    Inspected(CleanupInspection),
+    Removed,
+}
+
+type CleanupResult = Result<CleanupStep, String>;
+pub(super) type CleanupEvent = Result<(Id, CleanupResult), tokio::task::JoinError>;
+
+struct PendingCleanup {
+    request: CleanupTaskWorktreeAction,
+    path: PathBuf,
+    reply: ActionReply,
+}
+
+#[derive(Default)]
+pub(super) struct Cleanups {
+    jobs: JoinSet<CleanupResult>,
+    pending: HashMap<Id, PendingCleanup>,
+}
+
+impl Cleanups {
+    pub(super) fn start(
+        &mut self,
+        exec: &mut AgentExecutor,
+        request: CleanupTaskWorktreeAction,
+        reply: ActionReply,
+    ) {
+        let result = self.inspect(exec, &request);
+        match result {
+            Ok((id, path)) => {
+                exec.effects
+                    .worktree_cleanups
+                    .insert(request.task_id.clone());
+                self.pending.insert(
+                    id,
+                    PendingCleanup {
+                        request,
+                        path,
+                        reply,
+                    },
                 );
             }
-            authorize(exec, &action, Some(path))?;
-            let (repository, path) = (repository.clone(), path.clone());
-            tokio::task::spawn_blocking(move || {
-                task_worktree::remove_task_worktree_blocking(&repository, &path, false)
-            })
-            .await
-            .map_err(|error| format!("Join task worktree cleanup: {error}"))?
-            .map_err(|error| error.to_string())?;
-            true
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
         }
-        _ => {
-            return Err(
-                "The task worktree now has active work, local changes, or unpushed commits".into(),
+    }
+
+    fn inspect(
+        &mut self,
+        exec: &AgentExecutor,
+        request: &CleanupTaskWorktreeAction,
+    ) -> Result<(Id, PathBuf), String> {
+        exec.check_worktree_cleanup(&request.task_id)?;
+        let TaskMutationAction::InspectCleanup {
+            repository,
+            path,
+            branch,
+            base_commit,
+            process_running,
+            pull_request_url,
+            ..
+        } = inspect_cleanup(exec, &request.task_id)?
+        else {
+            return Err("Cleanup did not resolve a task worktree".into());
+        };
+        if path != Path::new(&request.expected_worktree) {
+            return Err("The task worktree changed; inspect it again".into());
+        }
+        let checkout = path.clone();
+        let job = self.jobs.spawn(async move {
+            task_worktree::inspect_task_cleanup(
+                repository,
+                checkout,
+                branch,
+                base_commit,
+                CleanupContext {
+                    process_running,
+                    pull_request_url,
+                },
             )
+            .await
+            .map(CleanupStep::Inspected)
+            .map_err(|error| error.to_string())
+        });
+        Ok((job.id(), path))
+    }
+
+    pub(super) async fn next(&mut self) -> Option<CleanupEvent> {
+        self.jobs.join_next_with_id().await
+    }
+
+    pub(super) fn finish(&mut self, exec: &mut AgentExecutor, event: CleanupEvent, stopping: bool) {
+        let (id, result) = match event {
+            Ok((id, result)) => (id, result),
+            Err(error) => (
+                error.id(),
+                Err(format!("Join task worktree cleanup: {error}")),
+            ),
+        };
+        let Some(pending) = self.pending.remove(&id) else {
+            return;
+        };
+        let task_id = &pending.request.task_id;
+        let result = match result {
+            Ok(CleanupStep::Inspected(_)) if stopping => {
+                Err("Agent stopped before worktree cleanup".into())
+            }
+            Ok(CleanupStep::Inspected(inspection)) => {
+                match self.commit_inspection(exec, &pending, inspection) {
+                    Ok(Some(id)) => {
+                        self.pending.insert(id, pending);
+                        return;
+                    }
+                    Ok(None) => clear_worktree(exec, task_id, false),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(CleanupStep::Removed) => clear_worktree(exec, task_id, true),
+            Err(error) => Err(error),
+        };
+        exec.effects.worktree_cleanups.remove(task_id);
+        if let Err(Err(error)) = pending.reply.send(result.map(|()| json!({"ok": true}))) {
+            eprintln!("[agent] task cleanup {task_id}: {error}");
         }
-    };
+    }
+
+    fn commit_inspection(
+        &mut self,
+        exec: &AgentExecutor,
+        pending: &PendingCleanup,
+        inspection: CleanupInspection,
+    ) -> Result<Option<Id>, String> {
+        let request = &pending.request;
+        inspect_cleanup(exec, &request.task_id)?;
+        let action = plan(
+            exec,
+            TaskMutation::DeleteWorktree {
+                task_id: request.task_id.clone(),
+                path: pending.path.clone(),
+                inspection,
+            },
+            &Default::default(),
+        )?;
+        match &action {
+            TaskMutationAction::ClearWorktree { .. } => {
+                authorize(exec, &action, None)?;
+                Ok(None)
+            }
+            TaskMutationAction::RemoveWorktree {
+                repository, path, ..
+            } => {
+                if !request.remove_checkout {
+                    return Err(
+                        "The worktree is now registered; inspect it again before deleting it"
+                            .into(),
+                    );
+                }
+                authorize(exec, &action, Some(path))?;
+                let (repository, path) = (repository.clone(), path.clone());
+                let job = self.jobs.spawn(async move {
+                    task_worktree::remove_task_worktree(repository, path, false)
+                        .await
+                        .map(|()| CleanupStep::Removed)
+                        .map_err(|error| error.to_string())
+                });
+                Ok(Some(job.id()))
+            }
+            _ => Err(
+                "The task worktree now has active work, local changes, or unpushed commits".into(),
+            ),
+        }
+    }
+}
+
+fn clear_worktree(exec: &mut AgentExecutor, task_id: &str, removed: bool) -> Result<(), String> {
     store_mut(exec)?
-        .clear_worktree(&task_id, &chrono::Utc::now().to_rfc3339())
+        .clear_worktree(task_id, &chrono::Utc::now().to_rfc3339())
         .map_err(|error| {
             if removed {
                 format!("Worktree deleted, but the task record could not be updated: {error}")
@@ -234,6 +354,7 @@ impl Publishes {
         request: PublishTaskAction,
     ) -> Result<(Id, String), String> {
         let task_id = request.task_id;
+        exec.check_worktree_cleanup(&task_id)?;
         let publish = match Kind::try_from(request.kind) {
             Ok(Kind::PushBranch) => TaskPublish::PushBranch,
             Ok(Kind::OpenDraftPr) => TaskPublish::OpenDraftPr,
@@ -280,19 +401,44 @@ impl Publishes {
             title.clone(),
             body.clone(),
         );
+        // Tokio waits for spawn_blocking work when the agent runtime exits.
+        // The publish thread holds only git inputs and cannot persist task data.
+        let (send, result) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("task-publish".into())
+            .spawn(move || {
+                let published = match publish {
+                    TaskPublish::PushBranch => {
+                        task_worktree::push_task_branch_blocking(&path, &branch, account.as_deref())
+                    }
+                    TaskPublish::OpenDraftPr => task_worktree::open_task_draft_pr_blocking(
+                        &path,
+                        &branch,
+                        &base,
+                        &title,
+                        &body,
+                        account.as_deref(),
+                    ),
+                }
+                .map_err(|error| error.to_string());
+                let _ = send.send(published);
+            })
+            .map_err(|error| format!("Start task publish: {error}"))?;
         let job = self.jobs.spawn(async move {
-            match publish {
-                TaskPublish::PushBranch => {
-                    task_worktree::push_task_branch(path, branch, account).await
-                }
-                TaskPublish::OpenDraftPr => {
-                    task_worktree::open_task_draft_pr(path, branch, base, title, body, account)
-                        .await
-                }
-            }
-            .map_err(|error| error.to_string())
+            result
+                .await
+                .map_err(|_| "Task publish worker stopped".to_string())?
         });
         Ok((job.id(), task_id))
+    }
+
+    pub(super) fn stop_waiting(&mut self) {
+        self.jobs.abort_all();
+        for (task_id, reply) in self.pending.drain().map(|(_, pending)| pending) {
+            let error = format!("Agent stopped waiting for task {task_id} to publish; check its remote branch before retrying");
+            eprintln!("[agent] {error}");
+            let _ = reply.send(Err(error));
+        }
     }
 
     pub(super) async fn next(&mut self) -> Option<PublishEvent> {

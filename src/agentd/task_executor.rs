@@ -11,7 +11,8 @@ use gitterm_core::{
     preview::service::classify_operation,
     settings::DesktopSettings,
     task_commands::{
-        SessionLaunch, TaskLaunchOrigin, TaskMutation, TaskMutationAction, TaskMutationCommand,
+        SessionLaunch, TaskConversationFact, TaskLaunchOrigin, TaskMutation, TaskMutationAction,
+        TaskMutationCommand,
     },
     task_host::{
         exec::{
@@ -33,7 +34,7 @@ use super::{
 };
 
 pub(super) type ActionReply = oneshot::Sender<Result<Value, String>>;
-pub(super) type ActionRequest = (HostActionRequest, ActionReply);
+pub(super) type ActionRequest = (HostActionRequest, Option<TaskConversationFact>, ActionReply);
 pub(super) struct LaunchInputs {
     root: PathBuf,
     home: PathBuf,
@@ -382,6 +383,7 @@ pub(super) async fn tick(exec: &mut AgentExecutor, inputs: &LaunchInputs, runs: 
 pub(super) async fn action(
     exec: &mut AgentExecutor,
     request: HostActionRequest,
+    conversation: Option<TaskConversationFact>,
     inputs: &LaunchInputs,
     runs: &mut Runs,
 ) -> Result<Value, String> {
@@ -389,9 +391,8 @@ pub(super) async fn action(
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
-        Action::CleanupTaskWorktree(action) => super::task_panel::cleanup(exec, action).await?,
-        Action::PublishTask(_) => {
-            return Err("Publish actions require the background publisher".into())
+        Action::CleanupTaskWorktree(_) | Action::PublishTask(_) => {
+            return Err("Worktree actions require the background runner".into())
         }
         Action::ResumeTaskWorker(action) => {
             let settings = inputs.settings()?;
@@ -400,6 +401,7 @@ pub(super) async fn action(
                     &action.task_id,
                     action.conversation_id,
                     &inputs.context(&settings, None, runs.jobs.len()),
+                    conversation.into_iter().collect(),
                 )
                 .await?;
             return serde_json::to_value(resumed).map_err(|error| error.to_string());

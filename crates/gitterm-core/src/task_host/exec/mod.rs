@@ -179,6 +179,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         self.task_store_root = lock.root().into();
         self
     }
+
+    pub fn check_worktree_cleanup(&self, task_id: &str) -> Result<(), String> {
+        if self.effects.worktree_cleanups.contains(task_id) {
+            return Err("Wait for this task's worktree cleanup to finish".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
