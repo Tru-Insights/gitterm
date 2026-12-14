@@ -67,6 +67,19 @@ struct QuitRequest {
     gpui: Option<Owner>,
 }
 
+/// Whether this agent process fences `root` (Stage 4 handoff D).
+fn agent_fences(root: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::agentd::state_handoff::agent_fences(root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        false
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "keep the source locks held through the cutover"]
 pub struct IcedQuiescence {
@@ -121,6 +134,14 @@ pub fn acquire_for_catalog(
     source: &Path,
     options: &CatalogDrain,
 ) -> Result<IcedQuiescence, String> {
+    // A root this agent fences for Stage 4 already moved its settings into
+    // the agent; re-importing its catalog would contend with our own lock.
+    if agent_fences(source) {
+        return Err(format!(
+            "Workspace catalog activation is blocked. This agent already holds {} for its Stage 4 settings.",
+            source.display()
+        ));
+    }
     acquire_with(source, &System, WAIT_FOR_EXIT, Some(options))
         .map_err(|reason| format!("Workspace catalog activation is blocked. {reason}."))
 }
@@ -184,6 +205,19 @@ fn probe_iced_with(
     system: &impl Inventory,
     require_lease: bool,
 ) -> Result<Option<IcedLifetimeLease>, String> {
+    // From Stage 4 handoff D this agent holds the desktop lock exclusively
+    // as its fence, so the shared probe below would always see it busy. That
+    // fence is itself the proof that no Iced or older GPUI holds the root;
+    // only a running Iced process is still excluded.
+    if require_lease && agent_fences(root) {
+        if system.processes()?.iter().any(Process::is_iced) {
+            return Ok(None);
+        }
+        return Ok(Some(IcedLifetimeLease {
+            _lock: None,
+            _iced_lock: None,
+        }));
+    }
     let lock = match StateLock::try_acquire_shared_in_existing_root(root, state_lock::LOCK_FILE) {
         Ok(lock) => lock,
         Err(state_lock::LockError::Io { source, .. })
@@ -1455,6 +1489,38 @@ mod tests {
             assert!(lock_iced_lifetime(root.path()).is_ok());
             assert!(StateLock::acquire(root.path()).is_ok());
         }
+    }
+
+    /// Review fix 1: with the agent's Stage 4 fence on the desktop lock,
+    /// legacy ACP resume and Codex adoption still get their lease, and a
+    /// running Iced still refuses it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agent_fence_is_the_lease_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let fixture = Fixture::default();
+        let fence =
+            crate::agentd::state_handoff::Fence::new(StateLock::acquire(&root_path).unwrap());
+        // The shared probe alone would see our own exclusive lock as busy.
+        assert!(
+            StateLock::try_acquire_shared_in_existing_root(&root_path, state_lock::LOCK_FILE)
+                .unwrap()
+                .is_none()
+        );
+        assert!(try_iced_lifetime_lease_with(&root_path, &fixture)
+            .unwrap()
+            .is_some());
+        assert!(acquire_for_catalog(&root_path, &CatalogDrain::default())
+            .unwrap_err()
+            .contains("Stage 4"));
+        drop(fence);
+        // Without the fence, a desktop lock held elsewhere is busy again.
+        let other = StateLock::acquire(&root_path).unwrap();
+        assert!(try_iced_lifetime_lease_with(&root_path, &fixture)
+            .unwrap()
+            .is_none());
+        drop(other);
     }
 
     #[test]

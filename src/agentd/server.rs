@@ -3223,23 +3223,31 @@ pub async fn serve_at(
                 // With a handoff active the agent must serve its stores, or
                 // its readers would see the historical files.
                 if floor.active().map_or(true, |active| !active.is_empty()) {
-                    Err(format!("start the Stage 4 stores: {error}"))
+                    Err(format!(
+                        "start the Stage 4 stores: {error}; {}",
+                        super::stage4::host::REPAIR_HINT
+                    ))
                 } else {
                     eprintln!("[stage4] stores are off: {error}");
                     Ok(None)
                 }
             })?;
         if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
-            if let Ok(snapshot) = catalog.writer().snapshot() {
-                let source = super::stage4::host::DesktopSource {
-                    root: snapshot.activation.source.clone(),
-                    identity: snapshot.activation.source_identity,
-                };
+            let snapshot = catalog
+                .writer()
+                .snapshot()
+                .map_err(|error| format!("{error:?}"));
+            if let Some(source) = super::stage4::host::resume_source(&floor, snapshot)? {
                 let host = host.clone();
                 tokio::task::spawn_blocking(move || host.resume(&source))
                     .await
                     .map_err(|error| format!("resume the Stage 4 stores: {error}"))?
-                    .map_err(|error| format!("resume the Stage 4 stores: {error}"))?;
+                    .map_err(|error| {
+                        format!(
+                            "resume the Stage 4 stores: {error}; {}",
+                            super::stage4::host::REPAIR_HINT
+                        )
+                    })?;
             }
         }
     }

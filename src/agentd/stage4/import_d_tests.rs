@@ -546,3 +546,113 @@ fn only_a_fenced_root_exempts_the_agent_from_the_legacy_writer_scan() {
     drop(host);
     assert!(!crate::agentd::state_handoff::agent_fences(&fixture.source));
 }
+
+/// Review fix 7: a crash between raising the floor and saving the active
+/// receipt is finished on the next start, never left on historical files.
+#[test]
+fn staged_d_with_a_raised_floor_finishes_on_resume() {
+    let fixture = fixture();
+    full_settings(&fixture);
+    let first = host(&fixture);
+    let receipt = first
+        .activate_d(&source(&fixture), &catalog(&fixture))
+        .unwrap();
+    drop(first);
+    let lock = StateLock::acquire_named_in_existing_root(&fixture.agent, ".probe.lock").unwrap();
+    let mut staged = receipt.clone();
+    staged.state = ReceiptState::Staged;
+    receipt::save(&lock, &staged).unwrap();
+    let restarted = host(&fixture);
+    assert!(restarted.floor().is_active("d"));
+    restarted.resume(&source(&fixture)).unwrap();
+    assert!(restarted.host_settings().is_some());
+    assert_eq!(
+        receipt::load(&lock, "d").unwrap().unwrap().state,
+        ReceiptState::Active
+    );
+}
+
+/// Review fix 6: an unreadable host settings file falls back to the last
+/// one that opened; without one the error names the recovery command.
+#[test]
+fn unreadable_host_settings_fall_back_to_the_last_good_copy() {
+    let fixture = fixture();
+    full_settings(&fixture);
+    let first = host(&fixture);
+    first
+        .activate_d(&source(&fixture), &catalog(&fixture))
+        .unwrap();
+    drop(first);
+    let store = fixture.agent.join(STORE_DIR);
+    assert!(store.join(super::host::LAST_GOOD_FILE).exists());
+    std::fs::write(store.join(HOST_SETTINGS_FILE), b"{").unwrap();
+    let restarted = host(&fixture);
+    restarted.resume(&source(&fixture)).unwrap();
+    assert_eq!(
+        restarted
+            .host_settings()
+            .unwrap()
+            .snapshot()
+            .settings
+            .editor,
+        "zed"
+    );
+    assert!(std::fs::read_dir(&store)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("host-settings.unreadable-")));
+    drop(restarted);
+    std::fs::remove_file(store.join(super::host::LAST_GOOD_FILE)).unwrap();
+    std::fs::write(store.join(HOST_SETTINGS_FILE), b"{").unwrap();
+    let error = host(&fixture).resume(&source(&fixture)).unwrap_err();
+    assert!(error.to_string().contains("--repair"), "{error}");
+}
+
+/// Review fix 6: `state-activate --repair` rebuilds a missing D store from
+/// the desktop root, setting the broken state aside.
+#[test]
+fn repair_rebuilds_a_missing_d_store() {
+    let fixture = fixture();
+    full_settings(&fixture);
+    let first = host(&fixture);
+    first
+        .activate_d(&source(&fixture), &catalog(&fixture))
+        .unwrap();
+    drop(first);
+    std::fs::remove_dir_all(fixture.agent.join(STORE_DIR)).unwrap();
+    assert!(host(&fixture).resume(&source(&fixture)).is_err());
+    let message = super::cli::repair(&fixture.agent, None).unwrap();
+    assert!(message.contains("active"), "{message}");
+    let restarted = host(&fixture);
+    restarted.resume(&source(&fixture)).unwrap();
+    assert!(restarted.host_settings().is_some());
+    drop(restarted);
+    // A lost receipt needs the desktop root named.
+    std::fs::remove_file(super::receipt::receipt_path(&fixture.agent, "d")).unwrap();
+    std::fs::remove_dir_all(fixture.agent.join(STORE_DIR)).unwrap();
+    let error = super::cli::repair(&fixture.agent, None).unwrap_err();
+    assert!(error.contains("--desktop-root"), "{error}");
+    super::cli::repair(&fixture.agent, Some(&fixture.source)).unwrap();
+    // A running agent (holding the writer lock) is not repaired under it.
+    let running = host(&fixture);
+    assert!(super::cli::repair(&fixture.agent, None)
+        .unwrap_err()
+        .contains("stop the agent"));
+    drop(running);
+}
+
+/// Review fix 7: without a catalog snapshot, starting is fatal once any
+/// handoff is active, and harmless before.
+#[test]
+fn resume_source_needs_the_catalog_once_a_handoff_is_active() {
+    let missing = || Err("inactive".to_owned());
+    assert!(
+        super::host::resume_source(&Stage4Floor::with_active(&[]), missing())
+            .unwrap()
+            .is_none()
+    );
+    assert!(super::host::resume_source(&Stage4Floor::with_active(&["d"]), missing()).is_err());
+}

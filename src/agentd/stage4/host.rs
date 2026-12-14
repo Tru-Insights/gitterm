@@ -60,7 +60,7 @@ fn has_layouts(root: &Path) -> bool {
 
 /// Adds P's local catalog tabs: `(handoff id, tabs)` to the catalog
 /// receipt, idempotent by the handoff ID.
-pub type ApplyTabs<'a> = dyn Fn(&str, &[import_p::LocalTabs]) -> Result<Option<String>> + 'a;
+pub type ApplyTabs<'a> = dyn Fn(&str, &[import_p::LocalTabs]) -> Result<import_p::AppliedTabs> + 'a;
 
 pub struct Stage4Host {
     writer: StateLock,
@@ -73,6 +73,12 @@ pub struct Stage4Host {
 }
 
 /// Refused while another desktop holds the desktop root.
+/// The one-command recovery named whenever the Stage 4 stores cannot start.
+pub const REPAIR_HINT: &str =
+    "to recover, quit GitTerm, stop the agent and run `gitterm-v6-agent state-activate --repair`";
+/// The last host settings file that opened, kept beside it.
+pub const LAST_GOOD_FILE: &str = "host-settings.last-good.json";
+
 pub const DESKTOP_BUSY: &str =
     "An older GitTerm still holds the desktop settings; quit it and retry";
 
@@ -154,15 +160,23 @@ impl Stage4Host {
         let Some(receipt) = receipt::load(&self.writer, import_d::HANDOFF)? else {
             return Ok(());
         };
-        if receipt.state != ReceiptState::Active {
-            return Ok(());
-        }
         if receipt.source != source.root {
             return Err(HandoffError::Invalid(format!(
-                "handoff D is active for {}, not {}",
+                "handoff D is recorded for {}, not {}",
                 receipt.source.display(),
                 source.root.display()
             )));
+        }
+        match receipt.state {
+            ReceiptState::Active => {}
+            // A crash between raising the floor and the active receipt: the
+            // floor already refuses older desktops, so finish the move now
+            // rather than leave readers on the historical files.
+            ReceiptState::Staged if self.floor.is_active(import_d::HANDOFF) => {
+                eprintln!("[stage4] finishing handoff D, staged before the last stop");
+                self.finish_d(receipt.clone(), source)?;
+            }
+            _ => return Ok(()),
         }
         for path in diverged(&receipt) {
             eprintln!(
@@ -345,7 +359,22 @@ impl Stage4Host {
         let staging = self.root().join(STAGING_DIR);
         private_dir(&staging)?;
         let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let dir = staging.join(format!("{handoff}-{id}"));
+        // Only called when no staged receipt names this handoff, so any of
+        // its staging directories (this ID's after a partial stage, or
+        // another from a crashed run) holds nothing anyone resumes from.
+        let prefix = format!("{handoff}-");
+        let entries = std::fs::read_dir(&staging)
+            .map_err(|error| state_handoff::context(&staging, "list", error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| state_handoff::context(&staging, "list", error))?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let stale = entry.path();
+                std::fs::remove_dir_all(&stale).map_err(|error| {
+                    state_handoff::context(&stale, "remove stale staging", error)
+                })?;
+            }
+        }
+        let dir = staging.join(format!("{prefix}{id}"));
         private_dir(&dir)?;
         Ok((id, dir))
     }
@@ -452,17 +481,25 @@ impl Stage4Host {
             self.root()
                 .join(STAGING_DIR)
                 .join(format!("{}-{}", import_p::HANDOFF, receipt.id));
-        let tabs_path = if exists(&staging)? {
-            staging.join(import_p::CATALOG_TABS)
+        let store = if exists(&staging)? {
+            staging
         } else {
-            self.root()
-                .join(import_p::STORE_DIR)
-                .join(import_p::CATALOG_TABS)
+            self.root().join(import_p::STORE_DIR)
         };
         let tabs: Vec<import_p::LocalTabs> =
-            state_handoff::read_optional(&tabs_path)?.unwrap_or_default();
+            state_handoff::read_optional(&store.join(import_p::CATALOG_TABS))?.unwrap_or_default();
         if !tabs.is_empty() {
-            receipt.catalog_receipt = apply_tabs(&receipt.id, &tabs)?;
+            let applied = apply_tabs(&receipt.id, &tabs)?;
+            receipt.catalog_receipt = applied.catalog_receipt;
+            // A workspace the catalog refuses (for example one removed since
+            // staging) is kept in recovery; it never holds P in `staged`.
+            import_p::write_rejected(&store.join(import_p::SEED_DIR), &applied.rejected)?;
+            for (tabs, reason) in &applied.rejected {
+                receipt.notes.push(format!(
+                    "recovery: tabs of {} ({reason})",
+                    tabs.workspace_uid
+                ));
+            }
         }
         self.commit_staging(import_p::HANDOFF, &receipt.id, import_p::STORE_DIR)?;
         self.floor.raise(&self.writer, import_p::HANDOFF)?;
@@ -490,13 +527,119 @@ impl Stage4Host {
         if served.is_some() {
             return Ok(());
         }
-        let dir = self.root().join(STORE_DIR);
-        let lock = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
-            .map_err(|error| HandoffError::Io(error.to_string()))?;
-        let store = HostSettingsStore::open(lock)?;
+        let store = self.open_host_settings()?;
         publish(&store, &source.root);
         *served = Some((store, source.root.clone()));
         Ok(())
+    }
+
+    /// Open the host settings store. A file that no longer opens (after an
+    /// upgrade or downgrade, or damage) is set aside and the last file that
+    /// opened is restored, loudly. Each successful open refreshes that copy.
+    fn open_host_settings(&self) -> Result<Arc<HostSettingsStore>> {
+        let dir = self.root().join(STORE_DIR);
+        let hint = |error: HandoffError| HandoffError::Invalid(format!("{error}; {REPAIR_HINT}"));
+        let lock = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
+            .map_err(|error| hint(HandoffError::Io(error.to_string())))?;
+        let current = dir.join(super::host_settings::HOST_SETTINGS_FILE);
+        let last_good = dir.join(LAST_GOOD_FILE);
+        let store = match HostSettingsStore::open(lock) {
+            Ok(store) => store,
+            Err(error) => {
+                let Some(good) = std::fs::read(&last_good).ok() else {
+                    return Err(hint(error));
+                };
+                let aside = dir.join(format!(
+                    "host-settings.unreadable-{}.json",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%S")
+                ));
+                eprintln!(
+                    "[stage4] WARNING: {error}. Restoring the last host settings that opened; the unreadable file is kept as {}",
+                    aside.display()
+                );
+                let lock = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
+                    .map_err(|error| hint(HandoffError::Io(error.to_string())))?;
+                if current.exists() {
+                    std::fs::rename(&current, &aside).map_err(|error| {
+                        hint(state_handoff::context(&current, "set aside", error))
+                    })?;
+                }
+                state_handoff::persist_bytes(&lock, &current, &good).map_err(hint)?;
+                drop(lock);
+                let lock = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
+                    .map_err(|error| hint(HandoffError::Io(error.to_string())))?;
+                HostSettingsStore::open(lock).map_err(hint)?
+            }
+        };
+        store.keep_copy(LAST_GOOD_FILE)?;
+        Ok(store)
+    }
+
+    /// `state-activate --repair`, with the agent stopped: make handoff D
+    /// usable again. A host settings file that does not open falls back to
+    /// its last good copy. A missing or unreadable D store or receipt is set
+    /// aside (never deleted) and D runs again from the desktop root, which
+    /// loses settings changed since the first move. Blocking.
+    pub fn repair(&self, desktop_root: Option<&Path>) -> Result<String> {
+        let recorded = receipt::load(&self.writer, import_d::HANDOFF);
+        let source_root = match &recorded {
+            Ok(Some(receipt)) if receipt.state == ReceiptState::Active => {
+                if self.open_host_settings().is_ok() {
+                    return Ok("Handoff D is usable; nothing else to repair.".into());
+                }
+                receipt.source.clone()
+            }
+            Ok(Some(receipt)) => receipt.source.clone(),
+            Ok(None) if !self.floor.is_active(import_d::HANDOFF) => {
+                return Ok("Handoff D is not active; nothing to repair.".into());
+            }
+            _ => desktop_root
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    HandoffError::Invalid(
+                        "the settings move receipt is missing or unreadable; pass --desktop-root PATH (normally ~/.config/gitterm-v6)".into(),
+                    )
+                })?,
+        };
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
+        let mut set_aside = vec![];
+        let store = self.root().join(STORE_DIR);
+        let receipt_file = receipt::receipt_path(self.root(), import_d::HANDOFF);
+        let staged =
+            matches!(&recorded, Ok(Some(receipt)) if receipt.state == ReceiptState::Staged);
+        if !staged {
+            for path in [store, receipt_file] {
+                if path.exists() {
+                    let aside = PathBuf::from(format!("{}.broken-{stamp}", path.display()));
+                    std::fs::rename(&path, &aside)
+                        .map_err(|error| state_handoff::context(&path, "set aside", error))?;
+                    set_aside.push(aside.display().to_string());
+                }
+            }
+        }
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&source_root)
+                .map_err(|error| state_handoff::context(&source_root, "inspect", error))?;
+            Some((meta.dev(), meta.ino()))
+        };
+        let receipt = self.activate_d(
+            &DesktopSource {
+                root: source_root,
+                identity,
+            },
+            &[],
+        )?;
+        Ok(format!(
+            "Handoff D {} ({}){}",
+            receipt.state.label(),
+            receipt.id,
+            if set_aside.is_empty() {
+                String::new()
+            } else {
+                format!("; set aside: {}", set_aside.join(", "))
+            }
+        ))
     }
 
     /// Patch host settings and republish the in-process view. Blocking.
@@ -529,6 +672,28 @@ impl Stage4Host {
             .expect("stage 4 host poisoned")
             .clone()
             .ok_or_else(|| PatchError::Invalid("host settings are not active".into()))
+    }
+}
+
+/// The desktop source to resume Stage 4 from. Without a catalog snapshot
+/// the source is unknown: harmless before any handoff, but with the floor
+/// raised the agent would serve no settings while its readers fell back to
+/// the historical files, so that is an error.
+pub fn resume_source(
+    floor: &Stage4Floor,
+    snapshot: std::result::Result<Arc<crate::agentd::workspace_catalog::Snapshot>, String>,
+) -> std::result::Result<Option<DesktopSource>, String> {
+    match snapshot {
+        Ok(snapshot) => Ok(Some(DesktopSource {
+            root: snapshot.activation.source.clone(),
+            identity: snapshot.activation.source_identity,
+        })),
+        Err(error) => match floor.active() {
+            Ok(active) if active.is_empty() => Ok(None),
+            _ => Err(format!(
+                "the Stage 4 stores are active but the workspace catalog cannot say which desktop root they belong to: {error}"
+            )),
+        },
     }
 }
 

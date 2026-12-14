@@ -99,6 +99,20 @@ impl HostSettingsStore {
         }))
     }
 
+    /// Copy the current file to `name` beside it, under the store's lock,
+    /// unless that copy is already identical.
+    pub fn keep_copy(&self, name: &str) -> Result<(), HandoffError> {
+        let dir = self.lock.root();
+        let current = dir.join(HOST_SETTINGS_FILE);
+        let copy = dir.join(name);
+        let bytes = std::fs::read(&current)
+            .map_err(|error| crate::agentd::state_handoff::context(&current, "read", error))?;
+        if std::fs::read(&copy).ok().as_deref() != Some(bytes.as_slice()) {
+            crate::agentd::state_handoff::persist_bytes(&self.lock, &copy, &bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn dir(&self) -> &Path {
         self.lock.root()
     }

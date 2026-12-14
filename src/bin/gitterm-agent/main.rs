@@ -91,6 +91,13 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("state-activate") => {
             use gitterm::agentd::stage4::cli;
             let options = cli::parse(args)?;
+            if options.repair {
+                println!(
+                    "{}",
+                    cli::repair(&agent_config_dir()?, options.desktop_root.as_deref())?
+                );
+                return Ok(());
+            }
             for receipt in cli::run(&agent_config_dir()?, options).await? {
                 println!(
                     "Handoff {} {} ({}){}",

@@ -122,10 +122,14 @@ type Applied = RefCell<Vec<(String, Vec<LocalTabs>)>>;
 
 fn recorder(
     applied: &Applied,
-) -> impl Fn(&str, &[LocalTabs]) -> super::super::state_handoff::Result<Option<String>> + '_ {
+) -> impl Fn(&str, &[LocalTabs]) -> super::super::state_handoff::Result<import_p::AppliedTabs> + '_
+{
     move |id, tabs| {
         applied.borrow_mut().push((id.to_owned(), tabs.to_vec()));
-        Ok(Some("catalog-revision-7".into()))
+        Ok(import_p::AppliedTabs {
+            catalog_receipt: Some("catalog-revision-7".into()),
+            rejected: vec![],
+        })
     }
 }
 
@@ -464,12 +468,13 @@ fn import_p_interrupted() {
         let host = host(&fixture);
         host.activate_d(&source(&fixture), &[]).unwrap();
         // The catalog write fails once: the receipt stays staged.
-        let failing =
-            |_: &str, _: &[LocalTabs]| -> super::super::state_handoff::Result<Option<String>> {
-                Err(super::super::state_handoff::HandoffError::Io(
-                    "agent stopped".into(),
-                ))
-            };
+        let failing = |_: &str,
+                       _: &[LocalTabs]|
+         -> super::super::state_handoff::Result<import_p::AppliedTabs> {
+            Err(super::super::state_handoff::HandoffError::Io(
+                "agent stopped".into(),
+            ))
+        };
         host.activate_p(
             &source(&fixture),
             Some(&gpui(&fixture)),
@@ -613,4 +618,122 @@ fn presentation_patch_conflicts_and_retries() {
         store.patch(&device, "b", "ws-1", 0, fields),
         Err(super::store::PatchError::Conflict(_))
     ));
+}
+
+/// Review fix 2: a layout matched by key whose terminal lies outside the
+/// workspace's roots goes to recovery at staging (the catalog would refuse
+/// the whole intent and leave P staged for good).
+#[test]
+fn key_match_outside_roots_goes_to_recovery() {
+    let fixture = fixture();
+    let repo_key = key("Repo", fixture.repo.to_str().unwrap(), None);
+    let name = format!("layout-{repo_key}.json");
+    write(
+        &fixture.gpui.join(&name),
+        &layout(json!([{"id": 1, "cwd": fixture.other}]), &[], 300.0),
+    );
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    let applied = Applied::default();
+    let receipt = host
+        .activate_p(
+            &source(&fixture),
+            Some(&gpui(&fixture)),
+            &catalog(&fixture),
+            &recorder(&applied),
+        )
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Active);
+    assert!(applied.borrow().is_empty(), "no catalog intent is sent");
+    assert!(fixture
+        .agent
+        .join(import_p::STORE_DIR)
+        .join(SEED_DIR)
+        .join(RECOVERY_DIR)
+        .join(&name)
+        .exists());
+}
+
+/// Review fix 2: a workspace the catalog refuses at finish (removed since
+/// staging) goes to recovery and P still activates.
+#[test]
+fn refused_workspace_at_finish_goes_to_recovery() {
+    let fixture = fixture();
+    let repo_key = key("Repo", fixture.repo.to_str().unwrap(), None);
+    write(
+        &fixture.gpui.join(format!("layout-{repo_key}.json")),
+        &layout(json!([{"id": 2, "cwd": fixture.repo}]), &[], 300.0),
+    );
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    let refusing = |_: &str,
+                    tabs: &[LocalTabs]|
+     -> super::super::state_handoff::Result<import_p::AppliedTabs> {
+        Ok(import_p::AppliedTabs {
+            catalog_receipt: None,
+            rejected: tabs
+                .iter()
+                .map(|tabs| (tabs.clone(), "Target".into()))
+                .collect(),
+        })
+    };
+    let receipt = host
+        .activate_p(
+            &source(&fixture),
+            Some(&gpui(&fixture)),
+            &catalog(&fixture),
+            &refusing,
+        )
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Active);
+    assert!(host.floor().is_active("p"));
+    let kept = read(
+        &fixture
+            .agent
+            .join(import_p::STORE_DIR)
+            .join(SEED_DIR)
+            .join(RECOVERY_DIR)
+            .join("catalog-tabs-ws-repo.json"),
+    );
+    assert_eq!(kept["reason"], "Target");
+    assert_eq!(kept["tabs"][0]["dir"], json!(fixture.repo));
+}
+
+/// Review fix 5: a stage that stopped part way (its staging directory left
+/// behind, the receipt still pending) and a crashed run's directory do not
+/// stop the retry with "File exists".
+#[test]
+fn p_retry_after_partial_stage() {
+    let fixture = fixture();
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    let applied = Applied::default();
+    let pending = host
+        .activate_p(
+            &source(&fixture),
+            None,
+            &catalog(&fixture),
+            &recorder(&applied),
+        )
+        .unwrap();
+    let staging = fixture.agent.join(super::import_d::STAGING_DIR);
+    let partial = staging.join(format!("p-{}", pending.id));
+    std::fs::create_dir_all(partial.join(SEED_DIR)).unwrap();
+    let crashed = staging.join("p-crashed-run");
+    std::fs::create_dir_all(&crashed).unwrap();
+    let repo_key = key("Repo", fixture.repo.to_str().unwrap(), None);
+    write(
+        &fixture.gpui.join(format!("layout-{repo_key}.json")),
+        &layout(json!([]), &[], 300.0),
+    );
+    let active = host
+        .activate_p(
+            &source(&fixture),
+            Some(&gpui(&fixture)),
+            &catalog(&fixture),
+            &recorder(&applied),
+        )
+        .unwrap();
+    assert_eq!(active.state, ReceiptState::Active);
+    assert!(!crashed.exists(), "a crashed run's staging is cleaned up");
 }

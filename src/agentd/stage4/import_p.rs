@@ -48,6 +48,45 @@ pub struct LocalTabs {
     pub bottom_terminals: Vec<Value>,
 }
 
+/// What the catalog did with P's tab additions at finish.
+#[derive(Debug, Default)]
+pub struct AppliedTabs {
+    pub catalog_receipt: Option<String>,
+    /// Workspaces the catalog refused (removed since staging, or a tab it
+    /// no longer accepts), with the reason. They go to recovery.
+    pub rejected: Vec<(LocalTabs, String)>,
+}
+
+/// Keep refused tab additions in `<seed>/recovery/catalog-tabs-<uid>.json`.
+pub fn write_rejected(seed: &Path, rejected: &[(LocalTabs, String)]) -> Result<()> {
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let recovery = seed.join(RECOVERY_DIR);
+    match std::fs::create_dir(&recovery) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(state_handoff::context(&recovery, "create", error)),
+    }
+    let lock = StateLock::acquire_named_in_existing_root(&recovery, super::STORE_LOCK)
+        .map_err(|error| HandoffError::Io(error.to_string()))?;
+    for (tabs, reason) in rejected {
+        let bytes = serde_json::to_vec_pretty(&json!({
+            "workspace_uid": tabs.workspace_uid,
+            "reason": reason,
+            "tabs": tabs.tabs,
+            "bottom_terminals": tabs.bottom_terminals,
+        }))
+        .map_err(|error| HandoffError::Invalid(error.to_string()))?;
+        state_handoff::persist_bytes(
+            &lock,
+            &recovery.join(format!("catalog-tabs-{}.json", tabs.workspace_uid)),
+            &bytes,
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub struct ImportedP {
     pub seed: Seed,
@@ -261,7 +300,17 @@ fn tab_value(session: &Map<String, Value>) -> Option<Value> {
 /// The terminals a layout saved that the catalog does not already hold:
 /// `(tabs, bottom terminals)` in saved order, or `None` when one cannot
 /// be expressed as a tab.
-fn orphan_terminals(layout: &Value, known: &BTreeSet<String>) -> Option<(Vec<Value>, Vec<Value>)> {
+///
+/// For a local workspace (`roots` given), every terminal's cwd must be an
+/// existing directory inside one of its roots, the rule the catalog's
+/// `ImportLegacyTabs` applies; otherwise the whole file goes to recovery
+/// rather than leaving the handoff staged with an intent the catalog
+/// refuses.
+fn orphan_terminals(
+    layout: &Value,
+    known: &BTreeSet<String>,
+    roots: Option<&[PathBuf]>,
+) -> Option<(Vec<Value>, Vec<Value>)> {
     let bottom = bottom_ids(layout);
     let mut tabs = vec![];
     let mut bottoms = vec![];
@@ -280,6 +329,12 @@ fn orphan_terminals(layout: &Value, known: &BTreeSet<String>) -> Option<(Vec<Val
             continue;
         }
         let value = tab_value(session)?;
+        if let Some(roots) = roots {
+            let cwd = Path::new(value.get("dir")?.as_str()?).canonicalize().ok()?;
+            if !cwd.is_dir() || !roots.iter().any(|root| cwd.starts_with(root)) {
+                return None;
+            }
+        }
         if bottom.contains(&id) {
             bottoms.push(value);
         } else {
@@ -469,8 +524,10 @@ pub fn read_sources(
             }
         }
         let terminals = match &target {
-            Target::Local(workspace) => orphan_terminals(&layout, &workspace.sessions),
-            Target::Remote(_) => orphan_terminals(&layout, &BTreeSet::new()),
+            Target::Local(workspace) => {
+                orphan_terminals(&layout, &workspace.sessions, Some(&workspace.roots))
+            }
+            Target::Remote(_) => orphan_terminals(&layout, &BTreeSet::new(), None),
         };
         let Some((tabs, bottoms)) = terminals else {
             imported.notes.push(format!("recovery: {name}"));

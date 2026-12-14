@@ -14,7 +14,7 @@ use tonic::{Request, Response, Status};
 use super::host::{DesktopSource, GpuiRoot, Stage4Host};
 use super::host_settings::{ChatPick, HostSnapshot, Receipt};
 use super::import_d::CatalogFolder;
-use super::import_p::LocalTabs;
+use super::import_p::{AppliedTabs, LocalTabs};
 use super::presentation::{DeviceSnapshot, PresentationStore, Shard, ShardReceipt};
 use super::principal::LocalPrincipal;
 use super::receipt::HandoffReceipt;
@@ -253,8 +253,8 @@ async fn apply_catalog_tabs(
     catalog: &CatalogWriter,
     id: &str,
     tabs: &[LocalTabs],
-) -> Result<Option<String>, HandoffError> {
-    let mut last = None;
+) -> Result<AppliedTabs, HandoffError> {
+    let mut applied = AppliedTabs::default();
     for workspace in tabs {
         let mut attempts = 0;
         loop {
@@ -278,10 +278,18 @@ async fn apply_catalog_tabs(
                 .await;
             match result {
                 Ok(receipt) => {
-                    last = Some(format!("{}@{}", receipt.catalog_id, receipt.revision));
+                    applied.catalog_receipt =
+                        Some(format!("{}@{}", receipt.catalog_id, receipt.revision));
                     break;
                 }
                 Err(CatalogError::Conflict { .. }) if attempts < 3 => attempts += 1,
+                // The workspace is gone or refuses these tabs: recovery.
+                Err(error @ (CatalogError::Target | CatalogError::Invalid(_))) => {
+                    applied
+                        .rejected
+                        .push((workspace.clone(), format!("{error:?}")));
+                    break;
+                }
                 Err(error) => {
                     return Err(HandoffError::Invalid(format!(
                         "add the saved terminals of workspace {}: {error:?}",
@@ -291,7 +299,7 @@ async fn apply_catalog_tabs(
             }
         }
     }
-    Ok(last)
+    Ok(applied)
 }
 
 pub struct HostSettingsRpc(pub Arc<Stage4Services>);
@@ -303,8 +311,10 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
 
     async fn get(
         &self,
-        _request: Request<pb::HostSettingsGetRequest>,
+        request: Request<pb::HostSettingsGetRequest>,
     ) -> Result<Response<pb::HostSettingsSnapshot>, Status> {
+        // Plan §3.2: reads need the local owner plus a verified device too.
+        self.0.principal(&request).await?.device()?;
         let store = self.0.host.host_settings().ok_or_else(inactive)?;
         Ok(Response::new(snapshot_message(&store.snapshot())))
     }
@@ -369,6 +379,7 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
         &self,
         request: Request<pb::HostSettingsWatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.0.principal(&request).await?.device()?;
         let store = self.0.host.host_settings().ok_or_else(inactive)?;
         let wanted = request.into_inner().groups;
         let filter =
@@ -435,6 +446,23 @@ pub struct DevicePresentationRpc(pub Arc<Stage4Services>);
 
 #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
 impl DevicePresentationRpc {
+    /// Every presentation call waits for P: a device record opened before
+    /// P is active would start from defaults and never claim the seed.
+    fn require_active(&self) -> Result<(), Status> {
+        if self
+            .0
+            .host
+            .floor()
+            .is_active(gitterm_core::stage4::HANDOFF_PRESENTATION)
+        {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition(
+                "device presentation is not active on this agent",
+            ))
+        }
+    }
+
     async fn device_snapshot(&self, device_id: String) -> Result<DeviceSnapshot, Status> {
         let host = self.0.host.clone();
         let store = self.0.presentation.clone();
@@ -460,16 +488,7 @@ impl pb::device_presentation_server::DevicePresentation for DevicePresentationRp
         &self,
         request: Request<pb::PresentationGetRequest>,
     ) -> Result<Response<pb::PresentationSnapshot>, Status> {
-        if !self
-            .0
-            .host
-            .floor()
-            .is_active(gitterm_core::stage4::HANDOFF_PRESENTATION)
-        {
-            return Err(Status::failed_precondition(
-                "device presentation is not active on this agent",
-            ));
-        }
+        self.require_active()?;
         let principal = self.0.principal(&request).await?;
         let device = principal.device()?.device_id.clone();
         Ok(Response::new(device_message(
@@ -481,6 +500,7 @@ impl pb::device_presentation_server::DevicePresentation for DevicePresentationRp
         &self,
         request: Request<pb::PresentationPatchRequest>,
     ) -> Result<Response<pb::PresentationReceipt>, Status> {
+        self.require_active()?;
         let principal = self.0.principal(&request).await?;
         let device = principal.device()?.device_id.clone();
         let request = request.into_inner();
@@ -513,6 +533,7 @@ impl pb::device_presentation_server::DevicePresentation for DevicePresentationRp
         &self,
         request: Request<pb::PresentationWatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.require_active()?;
         let principal = self.0.principal(&request).await?;
         let device = principal.device()?.device_id.clone();
         let mut events = self.0.presentation.subscribe();

@@ -1,6 +1,10 @@
 //! `gitterm-v6-agent state-activate [--gpui-root PATH [--yes]]` (plan
 //! §2.4): activate the Stage 4 stores on a host without a GPUI, over the
 //! local-owner listener like a desktop would.
+//!
+//! `state-activate --repair [--desktop-root PATH]` runs with the agent
+//! stopped and makes handoff D usable again when the agent refuses to start
+//! (`Stage4Host::repair`).
 
 use std::path::{Path, PathBuf};
 
@@ -9,12 +13,16 @@ use crate::agentd::protocol::v6 as pb;
 pub struct Options {
     pub gpui_root: Option<PathBuf>,
     pub confirmed: bool,
+    pub repair: bool,
+    pub desktop_root: Option<PathBuf>,
 }
 
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
         gpui_root: None,
         confirmed: false,
+        repair: false,
+        desktop_root: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -26,13 +34,37 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
                 options.gpui_root = Some(path);
             }
             "--yes" => options.confirmed = true,
+            "--repair" => options.repair = true,
+            "--desktop-root" => {
+                let path = PathBuf::from(args.next().ok_or("--desktop-root requires a path")?);
+                if !path.is_absolute() {
+                    return Err("--desktop-root must be an absolute path".into());
+                }
+                options.desktop_root = Some(path);
+            }
             _ => return Err(format!("unknown state-activate option: {arg}")),
         }
     }
     if options.confirmed && options.gpui_root.is_none() {
         return Err("--yes confirms a --gpui-root".into());
     }
+    if options.repair && options.gpui_root.is_some() {
+        return Err("--repair does not take --gpui-root".into());
+    }
+    if options.desktop_root.is_some() && !options.repair {
+        return Err("--desktop-root is a --repair option".into());
+    }
     Ok(options)
+}
+
+/// `--repair`, in this process: the agent must be stopped, since it holds
+/// the Stage 4 writer lock while it runs.
+pub fn repair(agent_root: &Path, desktop_root: Option<&Path>) -> Result<String, String> {
+    use std::sync::Arc;
+    let floor = Arc::new(super::floor::Stage4Floor::load(agent_root));
+    let host = super::host::Stage4Host::open(agent_root, floor)
+        .map_err(|error| format!("stop the agent first ({error})"))?;
+    host.repair(desktop_root).map_err(|error| error.to_string())
 }
 
 /// What an unconfirmed `--gpui-root` prints; nothing is sent.
@@ -94,6 +126,10 @@ mod tests {
         assert!(parse(args(&["--gpui-root", "rel"]).into_iter()).is_err());
         assert!(parse(args(&["--yes"]).into_iter()).is_err());
         assert!(parse(args(&["--other"]).into_iter()).is_err());
+        let repair = parse(args(&["--repair", "--desktop-root", "/d"]).into_iter()).unwrap();
+        assert!(repair.repair);
+        assert!(parse(args(&["--desktop-root", "/d"]).into_iter()).is_err());
+        assert!(parse(args(&["--repair", "--gpui-root", "/x"]).into_iter()).is_err());
     }
 
     #[tokio::test]
@@ -104,6 +140,8 @@ mod tests {
             Options {
                 gpui_root: Some("/somewhere".into()),
                 confirmed: false,
+                repair: false,
+                desktop_root: None,
             },
         )
         .await

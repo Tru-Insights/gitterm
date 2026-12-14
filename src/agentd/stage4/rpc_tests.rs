@@ -128,8 +128,34 @@ async fn settings_principals() {
         .patch(request(editor_patch("p-1", "vim"), true, Some(&forged)))
         .await
         .is_err());
+    // Reads need a verified device too (plan §3.2): owner-only is denied.
+    for (owner, proof) in [(true, None), (false, Some(fixture.proofs[0].as_str()))] {
+        assert_eq!(
+            rpc.get(request(pb::HostSettingsGetRequest {}, owner, proof))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            rpc.watch(request(
+                pb::HostSettingsWatchRequest::default(),
+                owner,
+                proof
+            ))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+            Code::PermissionDenied
+        );
+    }
     let snapshot = rpc
-        .get(request(pb::HostSettingsGetRequest {}, true, None))
+        .get(request(
+            pb::HostSettingsGetRequest {},
+            true,
+            Some(&fixture.proofs[0]),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -194,6 +220,40 @@ async fn presentation_needs_p_and_a_device() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::FailedPrecondition);
+    // Review fix 3: Patch and Watch wait for P as well, and open no device
+    // record (one opened now would never claim the seed).
+    let patch = rpc
+        .patch(request(
+            pb::PresentationPatchRequest {
+                request_id: "early".into(),
+                shard: "global".into(),
+                expected_revision: 0,
+                fields_json: json!({"sidebar_width": 250.0}).to_string(),
+            },
+            true,
+            Some(&fixture.proofs[0]),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(patch.code(), Code::FailedPrecondition);
+    let watch = rpc
+        .watch(request(
+            pb::PresentationWatchRequest {},
+            true,
+            Some(&fixture.proofs[0]),
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(watch.code(), Code::FailedPrecondition);
+    let devices = fixture
+        .services
+        .host
+        .root()
+        .join(super::presentation::DEVICES_DIR);
+    assert!(std::fs::read_dir(&devices)
+        .map(|entries| entries.flatten().all(|entry| !entry.path().is_dir()))
+        .unwrap_or(true));
     let capabilities = fixture.services.capabilities();
     assert!(capabilities.contains(&gitterm_core::stage4::HOST_SETTINGS_CAPABILITY.to_owned()));
     assert!(capabilities.contains(&gitterm_core::stage4::ACTIVATION_CAPABILITY.to_owned()));
