@@ -97,6 +97,7 @@ fn fixture(
                 state: AttemptState::WaitingForInput,
                 started_at: task.created_at.clone(),
                 ended_at: None,
+                extra: Default::default(),
                 session_ref: None,
                 failure: None,
             });
@@ -114,6 +115,8 @@ fn fixture(
             harness: None,
             conversation: None,
             objective_delivery: ObjectiveDeliveryState::Unknown,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: open.created_at.clone(),
             updated_at: open.updated_at.clone(),

@@ -102,10 +102,34 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     let started = service(desktop.path(), agent.path());
     let owner = started.task_host().unwrap();
     assert!(!source.exists());
-    assert_eq!(
-        std::fs::read(agent.path().join("tasks.json")).unwrap(),
-        bytes
-    );
+    let migrated = agent.path().join("tasks.json");
+    let active = TaskStore::load_read_only(&migrated).unwrap();
+    assert!(!active.needs_worker_recovery_migration());
+    assert!(active.tasks().is_empty());
+    let backups: Vec<_> = std::fs::read_dir(agent.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".task-store-before-worker-recovery-v1-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
+    let migrated_bytes = std::fs::read(&migrated).unwrap();
+    // The live first agent holds the workspace catalog, so a second agent on
+    // this store cannot take it (in production it fails startup there). Build
+    // this one without the catalog to check that the task host also refuses.
+    let refused = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(desktop.path().into())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap()
+        .with_task_host(agent.path())
+        .unwrap();
+    assert!(refused.task_host().is_none());
+    assert_eq!(std::fs::read(&migrated).unwrap(), migrated_bytes);
     for root in [desktop.path(), agent.path()] {
         assert!(StateLock::try_acquire(root, TASK_LOCK_FILE)
             .unwrap()
@@ -258,6 +282,8 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
         harness: None,
         conversation: None,
         objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
         launch_identity: Some(
             gitterm_core::worker_process::capture_identity(std::process::id()).unwrap(),
         ),
@@ -406,6 +432,8 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
                     harness: None,
                     conversation: None,
                     objective_delivery: Default::default(),
+                    worker: None,
+                    extra: Default::default(),
                     launch_identity: identity,
                     created_at: time.into(),
                     updated_at: time.into(),
@@ -462,10 +490,15 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
                 store.delegation(finished).unwrap().status,
                 DelegationStatus::Completed
             );
-            match &unknown.child {
+            let task_id = match &unknown.child {
                 DelegationChild::TaskSession { task_id, .. } => task_id.clone(),
                 _ => unreachable!(),
-            }
+            };
+            assert_eq!(
+                store.get(&task_id).unwrap().worker_recovery_fences[0].reason,
+                WorkerRecoveryReason::InspectionUnavailable
+            );
+            task_id
         };
         let blocked = service
             .host_action(request(HostActionRequest {

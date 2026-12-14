@@ -343,21 +343,35 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         else {
             return Err("task_update_handoff: the reducer did not persist a handoff".into());
         };
+        let guarded = self.terminals.uses_worker_guard()
+            && hosted_session
+                .as_ref()
+                .is_some_and(|session| self.workers.launched.contains_key(session));
+        let worker_report = match status {
+            HandoffStatus::Done => Some(crate::tasks::WorkerReportStatus::Done),
+            HandoffStatus::Blocked => Some(crate::tasks::WorkerReportStatus::Blocked),
+            HandoffStatus::Progress => None,
+        };
         let store = self.writable_store()?;
-        let report_to = crate::delegations::record_handoff(
-            store,
-            &task_id,
-            handoff,
-            status,
-            hosted_session.as_deref(),
-            &timestamp,
-        )?;
+        let report_to = match (guarded, worker_report, hosted_session.as_deref()) {
+            (true, Some(report), Some(session)) => crate::delegations::record_agent_worker_report(
+                store, &task_id, handoff, report, session, &timestamp,
+            )?,
+            _ => crate::delegations::record_handoff(
+                store,
+                &task_id,
+                handoff,
+                status,
+                hosted_session.as_deref(),
+                &timestamp,
+            )?,
+        };
         let delegation_status = report_to.as_deref().and_then(|delegation_id| {
             store
                 .delegation(delegation_id)
                 .map(|delegation| delegation.status.label())
         });
-        if let Some(delegation_id) = &report_to {
+        if let Some(delegation_id) = report_to.as_ref().filter(|_| !guarded) {
             // Iced's worker_reported: the task mirrors the worker's report.
             let lifecycle = if status == HandoffStatus::Done {
                 TaskLifecycle::Completed

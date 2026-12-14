@@ -19,7 +19,7 @@ pub mod watchdogs;
 mod workers_state;
 pub use delivery_state::DeliveryState;
 pub use effects_state::EffectsState;
-pub use workers_state::WorkersState;
+pub use workers_state::{GuardStopReply, WorkersState};
 
 pub type ExecFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 /// Opaque agent PTY id, also accepted by the existing terminal attach bridge.
@@ -53,6 +53,32 @@ pub trait WorkerTerminals: Send + Sync {
     fn screen_text(&self, id: &str) -> Result<String, String>;
     /// Current child lifecycle; an unknown id is an error, never "exited".
     fn state(&self, id: &str) -> Result<WorkerState, String>;
+
+    /// Guarded terminals keep their provider behind this gate until the launch
+    /// and the caller registration are published.
+    fn uses_worker_guard(&self) -> bool {
+        false
+    }
+    fn admit_provider(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Prepare an owned stop future so the driver never waits under its executor lock.
+    fn guarded_stop(
+        &self,
+        _id: &str,
+        _identity: &LaunchIdentity,
+    ) -> Result<ExecFuture<'static, ()>, String> {
+        Err("worker terminals do not support guarded stops".into())
+    }
+    fn guarded_exit_receipt(
+        &self,
+        _session: &str,
+    ) -> Result<Option<crate::tasks::WorkerExitReceipt>, String> {
+        Ok(None)
+    }
+    fn consume_guarded_exit(&self, _session: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// PID + birth captured at spawn, before reaping. None means no live child;
     /// a PID alone (or read from a stale file) never grants signal authority.
     fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String>;

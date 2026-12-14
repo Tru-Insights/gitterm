@@ -2535,6 +2535,8 @@ mod tests {
                                         conversation: None,
                                         objective_delivery:
                                             crate::tasks::ObjectiveDeliveryState::Delivered,
+                                        worker: None,
+                                        extra: Default::default(),
                                         launch_identity: None,
                                         created_at: now.clone(),
                                         updated_at: now.clone(),

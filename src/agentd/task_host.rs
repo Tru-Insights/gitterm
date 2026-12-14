@@ -1,6 +1,6 @@
 //! Agent task owner. The kernel leases outlive ingress and the worker barrier.
 use std::{
-    collections::{hash_map::DefaultHasher, HashSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -15,10 +15,13 @@ use gitterm_core::{
     task_commands::runtime::command_channel,
     task_host::{exec::*, TaskHost},
     task_mcp::{TaskControlOperation, TaskControlSender, TaskMcpConnection},
-    tasks::TaskStore,
+    tasks::{TaskStore, WorkerRecoveryEvidence, WorkerRecoveryTarget},
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use tonic::Status;
 
 use super::{
@@ -27,11 +30,215 @@ use super::{
     protocol::v6::{HostActionRequest, TaskWorkerRow, WatchTasksEvent},
     sessions::SessionManager,
     task_store_handoff::TaskLeases,
+    worker_recovery::{self, RecoveryCheck},
     worker_terminals::AgentWorkerTerminals,
 };
 
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
+
+type RecoveryKey = (String, Option<String>, Option<String>);
+type SweptRecovery = (
+    Vec<(RecoveryCheck, Duration)>,
+    Vec<(WorkerRecoveryTarget, WorkerRecoveryEvidence)>,
+);
+
+#[derive(Default)]
+struct RecoverySchedule {
+    deadlines: BTreeMap<(Instant, RecoveryKey), (RecoveryCheck, Duration)>,
+    scheduled: HashMap<RecoveryKey, Instant>,
+}
+
+impl RecoverySchedule {
+    fn key(target: &WorkerRecoveryTarget) -> RecoveryKey {
+        (
+            target.task_id.clone(),
+            target.session_id.clone(),
+            target.delegation_id.clone(),
+        )
+    }
+
+    fn schedule(&mut self, at: Instant, check: RecoveryCheck, delay: Duration) {
+        let key = Self::key(&check.target);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.scheduled.entry(key.clone()) {
+            slot.insert(at);
+            self.deadlines.insert((at, key), (check, delay));
+        }
+    }
+
+    fn retry(&mut self, now: Instant, check: RecoveryCheck, delay: Duration) {
+        let next = (delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
+        self.schedule(now + next, check, next);
+    }
+
+    async fn wait(&self) {
+        match self.deadlines.first_key_value() {
+            Some(((at, _), _)) => tokio::time::sleep_until(*at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<(RecoveryCheck, Duration)> {
+        let mut due = Vec::new();
+        while self
+            .deadlines
+            .first_key_value()
+            .is_some_and(|((at, _), _)| *at <= now)
+        {
+            let ((_, key), check) = self.deadlines.pop_first().expect("due recovery");
+            self.scheduled.remove(&key);
+            due.push(check);
+        }
+        due
+    }
+
+    fn take(&mut self, target: &WorkerRecoveryTarget) -> Option<(RecoveryCheck, Duration)> {
+        let key = Self::key(target);
+        let at = self.scheduled.remove(&key)?;
+        self.deadlines.remove(&(at, key))
+    }
+
+    async fn sweep(
+        executor: &tokio::sync::Mutex<AgentExecutor>,
+        receipt_root: &Path,
+        checks: Vec<(RecoveryCheck, Duration)>,
+        allow_stop: bool,
+    ) -> Result<SweptRecovery, String> {
+        let prepared = {
+            let exec = executor.lock().await;
+            let store = exec
+                .host
+                .store()
+                .as_ref()
+                .ok_or("Task store is unavailable")?;
+            checks
+                .into_iter()
+                .filter_map(|(check, delay)| {
+                    let (log_failures, owns_guard) = check.prepare(store, false)?;
+                    Some((check, delay, (log_failures, owns_guard && allow_stop)))
+                })
+                .collect::<Vec<_>>()
+        };
+        if prepared.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let receipts = receipt_root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut checks = Vec::with_capacity(prepared.len());
+            let mut observed = Vec::with_capacity(prepared.len());
+            for (mut check, delay, options) in prepared {
+                let evidence = check.sweep(&receipts, options);
+                observed.push((check.target.clone(), evidence));
+                checks.push((check, delay));
+            }
+            (checks, observed)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    async fn finish_sweep(
+        &mut self,
+        executor: &tokio::sync::Mutex<AgentExecutor>,
+        receipt_root: &Path,
+        leases: &TaskLeases,
+        (checks, observed): SweptRecovery,
+    ) -> Result<bool, String> {
+        if observed.is_empty() {
+            return Ok(false);
+        }
+        let mut exec = executor.lock().await;
+        let store = exec
+            .host
+            .store_mut()
+            .as_mut()
+            .ok_or("Task store is unavailable")?;
+        let result =
+            worker_recovery::commit_observations(store, &observed, receipt_root, leases, false);
+        let now = Instant::now();
+        let mut drained = false;
+        for ((check, delay), (target, evidence)) in checks.into_iter().zip(&observed) {
+            // A guard exit may have requested the same recheck during the sweep.
+            // Carry the completed check's grace and backoff state forward.
+            self.take(target);
+            if result.is_err() || worker_recovery::needs_recheck(store, target, evidence) {
+                self.retry(now, check, delay);
+            }
+            if matches!(evidence, WorkerRecoveryEvidence::Drained(_))
+                && store.worker_recovery_exit_recorded(target)
+            {
+                drained = true;
+            }
+        }
+        for (target, _) in &observed {
+            if let Some(session) = target.session_id.as_deref() {
+                exec.forget_refused_guard_with_recorded_exit(&target.task_id, session);
+            }
+        }
+        result.map(|()| drained)
+    }
+
+    async fn finish_background(
+        &mut self,
+        executor: &tokio::sync::Mutex<AgentExecutor>,
+        receipts: &Path,
+        leases: &TaskLeases,
+        result: Result<Result<SweptRecovery, String>, tokio::task::JoinError>,
+    ) {
+        let result = match result {
+            Ok(Ok(swept)) => self
+                .finish_sweep(executor, receipts, leases, swept)
+                .await
+                .map(|_| ()),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            eprintln!("[agent] recheck worker recovery: {error}");
+        }
+    }
+
+    async fn release_folder(
+        &mut self,
+        executor: &tokio::sync::Mutex<AgentExecutor>,
+        receipts: &Path,
+        leases: &TaskLeases,
+        request: super::protocol::v6::ReleaseWorkerFolderAction,
+    ) -> Result<Value, String> {
+        use gitterm_core::tasks::WorkerRecoveryFence;
+        if !request.attested_safe {
+            return Err("Release folder requires the local owner's safety attestation".into());
+        }
+        let fence: WorkerRecoveryFence = serde_json::from_str(&request.recovery_fence_json)
+            .map_err(|error| format!("Decode worker recovery fence: {error}"))?;
+        let target = {
+            let exec = executor.lock().await;
+            let store = exec
+                .host
+                .store()
+                .as_ref()
+                .ok_or("Task store is unavailable")?;
+            store
+                .get(&request.task_id)
+                .filter(|task| {
+                    task.updated_at == request.expected_task_updated_at
+                        && task.worktree.path.as_deref()
+                            == Some(Path::new(&request.expected_worktree))
+                })
+                .and_then(|_| store.worker_recovery_target_for_fence(&request.task_id, &fence))
+        };
+        if let Some(target) = target {
+            let due = self
+                .take(&target)
+                .unwrap_or_else(|| (RecoveryCheck::new(target, true), Duration::ZERO));
+            let swept = Self::sweep(executor, receipts, vec![due], false).await?;
+            if self.finish_sweep(executor, receipts, leases, swept).await? {
+                return Ok(serde_json::json!({"changed":true,"disposition":"drained"}));
+            }
+        }
+        super::task_panel::release_worker_folder(executor, request, fence).await
+    }
+}
 
 #[derive(Debug)]
 pub enum TaskHostStartError {
@@ -154,15 +361,27 @@ impl AgentTaskHost {
                 "[agent] prior task host stopped uncleanly; reconciling without PID adoption"
             );
         }
-        lock.backup()?;
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
-        store
-            .reconcile_agent_after_restart(
-                &chrono::Utc::now().to_rfc3339(),
-                gitterm_core::worker_process::recorded_launch_is_live,
-            )
-            .map_err(|error| error.to_string())?;
+        let receipt_root = agent_root.join("worker-exit-receipts");
+        #[cfg(test)]
+        let terminals = AgentWorkerTerminals::new(sessions);
+        #[cfg(not(test))]
+        let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
+        let checks = store
+            .worker_recovery_targets()
+            .into_iter()
+            .map(|target| RecoveryCheck::new(target, true))
+            .collect();
+        let mut recovery = RecoverySchedule::default();
+        let pending = worker_recovery::reconcile(&mut store, checks, &receipt_root, &lock, true)?;
+        let now = Instant::now();
+        for check in pending {
+            recovery.retry(now, check, Duration::ZERO);
+        }
+        if let Err(error) = super::worker_recovery::sweep_orphan_receipts(&store, &receipt_root) {
+            eprintln!("[agent] sweep worker receipts: {error}");
+        }
         let queue = if store
             .tasks()
             .iter()
@@ -175,7 +394,6 @@ impl AgentTaskHost {
             Vec::new()
         };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local)));
-        let terminals = AgentWorkerTerminals::new(sessions);
         let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
         task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
@@ -252,6 +470,7 @@ impl AgentTaskHost {
         let driver_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
+            let mut recovery_job: Option<tokio::task::JoinHandle<_>> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
             let mut runs = super::task_executor::Runs::default();
@@ -265,8 +484,20 @@ impl AgentTaskHost {
                         super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
                     }
                     Some((action, conversation, reply)) = action_rx.recv() => {
-                        let mut exec = executor.lock().await;
                         use super::protocol::v6::host_action_request::Action;
+                        if let Some(Action::ReleaseWorkerFolder(request)) = action.action {
+                            if let Some(job) = recovery_job.take() {
+                                recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
+                            }
+                            let result = recovery.release_folder(&executor, &receipt_root, &lock, request).await;
+                            let _ = reply.send(result);
+                            let exec = executor.lock().await;
+                            if let Some(owner) = weak.upgrade() {
+                                owner.publish(&exec);
+                            }
+                            continue;
+                        }
+                        let mut exec = executor.lock().await;
                         match action.action {
                             Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply),
                             Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
@@ -275,7 +506,16 @@ impl AgentTaskHost {
                             Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
                             _ => {
                                 let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
-                                let _ = reply.send(result);
+                                use super::task_executor::ActionResult;
+                                match result {
+                                    Ok(result @ ActionResult::GuardStops(_)) => {
+                                        tokio::spawn(async move {
+                                            let _ = reply.send(ActionResult::reply(Ok(result)).await);
+                                        });
+                                    }
+                                    Ok(ActionResult::Ready(value)) => { let _ = reply.send(Ok(value)); }
+                                    Err(error) => { let _ = reply.send(Err(error)); }
+                                }
                             }
                         }
                     }
@@ -298,6 +538,22 @@ impl AgentTaskHost {
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
                         super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
+                        for target in exec.take_worker_guard_rechecks() {
+                            recovery.schedule(Instant::now(), RecoveryCheck::new(target, false), Duration::ZERO);
+                        }
+                    }
+                    _ = recovery.wait(), if recovery_job.is_none() => {
+                        let due = recovery.take_due(Instant::now());
+                        let receipts = receipt_root.clone();
+                        let executor = executor.clone();
+                        recovery_job = Some(tokio::spawn(async move {
+                            RecoverySchedule::sweep(&executor, &receipts, due, true).await
+                        }));
+                        continue;
+                    }
+                    result = async { recovery_job.as_mut().expect("active recovery sweep").await }, if recovery_job.is_some() => {
+                        recovery_job = None;
+                        recovery.finish_background(&executor, &receipt_root, &lock, result).await;
                     }
                     _ = delivery.tick() => {
                         let mut exec = executor.lock().await;
@@ -310,6 +566,11 @@ impl AgentTaskHost {
                 } else {
                     break;
                 }
+            }
+            if let Some(job) = recovery_job {
+                recovery
+                    .finish_background(&executor, &receipt_root, &lock, job.await)
+                    .await;
             }
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
@@ -333,12 +594,13 @@ impl AgentTaskHost {
                 }
             };
             tokio::join!(runs.shutdown(), drain_publishes, drain_cleanups);
-            if let Err(error) = executor.lock().await.terminals.shutdown().await {
+            let mut exec = executor.lock().await;
+            if let Err(error) = exec.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
                 return Err(error);
             }
-            Ok(())
+            exec.drain_worker_exits().map(|_| ())
         });
         let mcp = tokio::spawn(async move {
             if let Err(error) = mcp.run().await {
@@ -694,14 +956,15 @@ pub(super) fn refuse_live_launches(
             if recovering.contains(&(task.task_id.as_str(), session.task_session_id.as_str())) {
                 continue;
             }
-            if let Some(identity) = &session.launch_identity {
-                let live = gitterm_core::worker_process::recorded_launch_is_live(identity)?;
-                if live {
-                    return Err(format!(
-                        "task ownership refused: live launch in task {}, session {}",
-                        task.task_id, session.task_session_id
-                    ));
-                }
+            // Startup recovery fences inspection failures on the affected
+            // checkout. Confirmed live legacy launches still bar cutover.
+            if session.launch_identity.as_ref().is_some_and(|identity| {
+                gitterm_core::worker_process::recorded_launch_is_live(identity) == Ok(true)
+            }) {
+                return Err(format!(
+                    "task ownership refused: live launch in task {}, session {}",
+                    task.task_id, session.task_session_id
+                ));
             }
         }
     }
@@ -1038,6 +1301,300 @@ fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_recovery_backs_off_per_row_and_can_take_one_early() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+        let fixture: gitterm_core::tasks::TaskStoreDocument = serde_json::from_str(include_str!(
+            "../../tests/fixtures/stage45/tasks/old.tasks.json"
+        ))
+        .unwrap();
+        let mut row = fixture.tasks.into_iter().next().unwrap();
+        let mut schedule = RecoverySchedule::default();
+        let start = Instant::now();
+        for (id, delay) in [
+            ("old-fence", Duration::from_secs(32)),
+            ("new-fence", Duration::ZERO),
+        ] {
+            row.task_id = id.into();
+            row.sessions = vec![serde_json::from_value(serde_json::json!({
+                "task_session_id":id,"label":"fixture",
+                "created_at":"fixture","updated_at":"fixture","worker":{"guarded":true}
+            }))
+            .unwrap()];
+            store.insert(row.clone()).unwrap();
+            let target = store.worker_recovery_target_for_session(id, id).unwrap();
+            schedule.retry(start, RecoveryCheck::new(target, true), delay);
+        }
+        assert!(schedule.take_due(start + Duration::from_secs(1)).is_empty());
+        let mut due = schedule.take_due(start + Duration::from_secs(2));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due.pop().unwrap().0.target.task_id, "new-fence");
+        let target = store
+            .worker_recovery_target_for_session("old-fence", "old-fence")
+            .unwrap();
+        let (check, delay) = schedule.take(&target).expect("take only the requested row");
+        assert_eq!(delay, Duration::from_secs(60));
+        schedule.retry(start, check, delay);
+        assert!(schedule
+            .take_due(start + Duration::from_secs(59))
+            .is_empty());
+        assert_eq!(schedule.take_due(start + Duration::from_secs(60)).len(), 1);
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restart_fences_orphaned_bash_with_missing_or_interrupted_receipts() {
+        use gitterm_core::tasks::{
+            TaskLifecycle, TaskWorktreeState, WorkerExitDisposition, WorkerExitReceipt,
+            WorkerProcessTracking, WorkerRecoveryReason,
+        };
+        use gitterm_core::worker_process::{capture_identity, macos};
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::timeout;
+
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let receipts = agent.path().join("worker-exit-receipts");
+        std::fs::create_dir(&receipts).unwrap();
+        let mut fixture: gitterm_core::tasks::TaskStoreDocument = serde_json::from_str(
+            include_str!("../../tests/fixtures/stage45/tasks/old.tasks.json"),
+        )
+        .unwrap();
+        let mut seed = fixture.tasks.remove(0);
+        seed.lifecycle = TaskLifecycle::Ready;
+        seed.worktree.state = TaskWorktreeState::Ready;
+        let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+        let mut writers = Vec::new();
+        for (id, guarded, publish_receipt) in [
+            ("legacy-no-receipt", false, false),
+            ("guarded-no-receipt", true, false),
+            ("no-receipt-attest", true, false),
+            ("interrupted-receipt", true, true),
+        ] {
+            let checkout = root.path().join(id);
+            std::fs::create_dir(&checkout).unwrap();
+            let mut launch = tokio::process::Command::new("/bin/bash");
+            launch
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#"
+                    exec 3<&0
+                    ( exec /bin/bash --noprofile --norc -c '
+                        while IFS= read -r line; do
+                            printf "%s\n" "$line" >> writes
+                            printf "wrote\n"
+                        done
+                    ' <&3 3<&- ) &
+                    printf '%s\n' "$!"
+                    "#,
+                ])
+                .current_dir(&checkout)
+                .env_remove("GITTERM_V6_WORKER_ATTEMPT")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            unsafe {
+                launch.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut launcher = launch.spawn().unwrap();
+            let mut input = launcher.stdin.take().unwrap();
+            let mut output = BufReader::new(launcher.stdout.take().unwrap()).lines();
+            let deadline = Duration::from_secs(5);
+            assert!(timeout(deadline, launcher.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success());
+            let pid = timeout(deadline, output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .parse()
+                .unwrap();
+            input.write_all(b"before recovery\n").await.unwrap();
+            assert_eq!(
+                timeout(deadline, output.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_deref(),
+                Some("wrote")
+            );
+            assert_eq!(macos::info(pid).unwrap().unwrap().ppid, 1);
+            let writer = capture_identity(pid).unwrap();
+            let expected = WorkerRecoveryReason::CheckoutInUse {
+                pid,
+                command: "bash".into(),
+                birth: Some(writer.birth.parse().unwrap()),
+            };
+
+            // Represent the recorded guard before it can publish a receipt.
+            let mut guard = std::process::Command::new("/bin/sleep");
+            guard.arg("30");
+            // SAFETY: setsid is async-signal-safe and runs before exec.
+            unsafe {
+                guard.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut guard = guard.spawn().unwrap();
+            let leader = capture_identity(guard.id()).unwrap();
+            guard.kill().unwrap();
+            guard.wait().unwrap();
+            let path = worker_recovery::receipt_path(&receipts, id);
+            assert!(!path.exists());
+            if publish_receipt {
+                let receipt = WorkerExitReceipt {
+                    session_id: id.into(),
+                    leader: leader.clone(),
+                    disposition: WorkerExitDisposition::Interrupted,
+                    code: Some(137),
+                    tracking_failed: false,
+                    tracking: Some(WorkerProcessTracking {
+                        marker: uuid::Uuid::new_v4().to_string(),
+                        groups: Default::default(),
+                    }),
+                    groups: None,
+                    checkout_busy: false,
+                };
+                std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            }
+            let mut row = seed.clone();
+            row.task_id = id.into();
+            row.worktree.path = Some(checkout);
+            row.sessions.push(
+                serde_json::from_value(serde_json::json!({
+                    "task_session_id":id,"label":"isolated guard",
+                    "created_at":"fixture","updated_at":"fixture","launch_identity":leader,
+                    "worker":{"guarded":guarded,"tracks_groups":guarded}
+                }))
+                .unwrap(),
+            );
+            store.insert(row).unwrap();
+            store
+                .record_lifecycle_signal(id, TaskLifecycle::Running, None, "fixture")
+                .unwrap();
+            writers.push((id, expected, input, output));
+        }
+        let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+        let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
+        let owner = AgentTaskHost::start(
+            root.path(),
+            agent.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        let read = || TaskStore::load_read_only(agent.path().join("tasks.json")).unwrap();
+        let state = read();
+        let unfenced = writers
+            .iter()
+            .filter_map(|(id, expected, _, _)| {
+                let task = state.get(id).unwrap();
+                let reason = task
+                    .worker_recovery_fences
+                    .first()
+                    .map(|fence| &fence.reason);
+                (reason != Some(expected)).then_some((id, reason, expected))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unfenced.is_empty(),
+            "live bash writers must be fenced: {unfenced:?}"
+        );
+        // Keep writing across the first scheduled recovery retry.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let deadline = Duration::from_secs(5);
+        for (id, expected, mut input, mut output) in writers {
+            let state = read();
+            let task = state.get(id).unwrap();
+            let fence = &task.worker_recovery_fences[0];
+            assert_eq!(&fence.reason, &expected);
+            if id == "no-receipt-attest" {
+                use super::super::protocol::v6::{
+                    host_action_request::Action, ReleaseWorkerFolderAction,
+                };
+                let result = owner
+                    .action(HostActionRequest {
+                        action: Some(Action::ReleaseWorkerFolder(ReleaseWorkerFolderAction {
+                            task_id: id.into(),
+                            expected_worktree: task
+                                .worktree
+                                .path
+                                .as_ref()
+                                .unwrap()
+                                .display()
+                                .to_string(),
+                            expected_task_updated_at: task.updated_at.clone(),
+                            recovery_fence_json: serde_json::to_string(fence).unwrap(),
+                            attested_safe: true,
+                        })),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result,
+                    serde_json::json!({"changed":true,"disposition":"owner-attested"})
+                );
+                let state = read();
+                let released = state.get(id).unwrap();
+                assert!(released.worker_recovery_fences.is_empty());
+                assert_eq!(released.worker_folder_releases[0].fence, *fence);
+            }
+            input.write_all(b"still writing\n").await.unwrap();
+            assert_eq!(
+                timeout(deadline, output.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_deref(),
+                Some("wrote")
+            );
+            drop(input);
+            assert!(timeout(deadline, output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none());
+        }
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let state = read();
+                if [
+                    "legacy-no-receipt",
+                    "guarded-no-receipt",
+                    "interrupted-receipt",
+                ]
+                .into_iter()
+                .all(|id| {
+                    let task = state.get(id).unwrap();
+                    task.worker_recovery_fences.is_empty()
+                        && task.lifecycle == TaskLifecycle::Interrupted
+                        && task.last_error.as_deref()
+                            == Some("Agent restarted while this worker was active")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("recovery released the checkouts after their writers exited");
+        owner.shutdown().await.unwrap();
+    }
+
     #[test]
     fn activity_counts_live_fake_workers_runs_and_non_terminal_delegations() {
         use gitterm_core::tasks::DelegationStatus::*;

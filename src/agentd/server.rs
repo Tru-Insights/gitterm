@@ -3178,7 +3178,10 @@ pub async fn serve_at(
         local.install_workspace_catalog(catalog.writer());
         service.sessions.install_workspace_catalog(catalog.writer());
     }
-    service = service.with_task_host(&config.store_dir)?;
+    let task_root = config.store_dir.clone();
+    service = tokio::task::spawn_blocking(move || service.with_task_host(&task_root))
+        .await
+        .map_err(|error| format!("start task handoff: {error}"))??;
     #[cfg(target_os = "macos")]
     if let Some(catalog) = service.catalog.take() {
         let status = service.task_status.clone();

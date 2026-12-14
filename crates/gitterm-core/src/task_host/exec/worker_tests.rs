@@ -29,10 +29,28 @@ struct FakeState {
     exit_on_spawn: bool,
     publication_block: Option<PathBuf>,
     revoke_on_spawn: Option<Arc<AtomicBool>>,
+    guarded: bool,
+    receipt: Option<crate::tasks::WorkerExitReceipt>,
 }
 #[derive(Default)]
 struct FakeTerminals(Mutex<FakeState>);
 impl WorkerTerminals for FakeTerminals {
+    fn uses_worker_guard(&self) -> bool {
+        self.0.lock().unwrap().guarded
+    }
+    fn guarded_exit_receipt(
+        &self,
+        session: &str,
+    ) -> Result<Option<crate::tasks::WorkerExitReceipt>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .receipt
+            .as_ref()
+            .filter(|receipt| receipt.session_id == session)
+            .cloned())
+    }
     fn take_exit_events(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>, String> {
         let mut state = self.0.lock().unwrap();
         if state.sender.is_some() {
@@ -523,6 +541,113 @@ async fn terminate_uses_original_identity_and_refuses_replacement() {
     );
     assert!(executor.workers.launched[&session].shutdown_refused);
     assert!(!executor.workers.launched[&session].closing);
+}
+
+#[tokio::test]
+async fn ordinary_guarded_resume_uses_the_conversation_command() {
+    use crate::task_host::launch::WORKER_LAUNCH_COMMAND;
+
+    for saved in [None, Some("pi --model old && run-extra-step")] {
+        let (root, mut executor, settings) = fixture();
+        executor.terminals.0.lock().unwrap().guarded = true;
+        let store = executor.host.store_mut().as_mut().unwrap();
+        store
+            .record_lifecycle_signal(
+                "first",
+                TaskLifecycle::Stopped,
+                None,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let mut task = store.get("first").unwrap().clone();
+        let mut session: crate::tasks::TaskSessionRecord =
+            serde_json::from_value(serde_json::json!({
+                "task_session_id": "ordinary",
+                "label": "Renamed preset",
+                "harness": {"kind": {"kind": "terminal_preset", "preset_name": "Renamed preset"}},
+                "conversation": {"backend": "pi", "session_id": "conversation"},
+                "created_at": task.created_at,
+                "updated_at": task.updated_at,
+                "worker": {"guarded": true, "exit": "stopped"},
+            }))
+            .unwrap();
+        if let Some(command) = saved {
+            session
+                .extra
+                .insert(WORKER_LAUNCH_COMMAND.into(), command.into());
+        }
+        task.sessions.push(session);
+        store.replace(task).unwrap();
+
+        executor
+            .resume_worker(
+                "first",
+                "conversation".into(),
+                &context(root.path(), &settings, &[]),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let terminals = executor.terminals.0.lock().unwrap();
+        let command = &terminals.commands[0].0.env["GITTERM_STARTUP_CMD"];
+        let argv = shell_words::split(command).unwrap();
+        assert_eq!(argv[0], "pi");
+        assert_eq!(argv[argv.len() - 2..], ["--session", "conversation"]);
+        assert!(!argv.iter().any(|arg| arg == "--model"));
+        let store = executor.host.store().as_ref().unwrap();
+        let saved = store.get("first").unwrap().sessions.last().unwrap();
+        assert_eq!(
+            saved.extra[WORKER_LAUNCH_COMMAND],
+            "pi --session conversation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refused_guard_stop_is_forgotten_after_its_exit_is_committed() {
+    use crate::tasks::{WorkerExitDisposition, WorkerExitReceipt};
+
+    let (root, mut executor, settings) = fixture();
+    executor.terminals.0.lock().unwrap().guarded = true;
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    assert!(executor.request_guarded_stop(&session).is_err());
+    let worker = &executor.workers.launched[&session];
+    assert!(worker.shutdown_refused);
+    let mut state = executor.terminals.0.lock().unwrap();
+    state.receipt = Some(WorkerExitReceipt {
+        session_id: session.clone(),
+        leader: worker.identity.clone().unwrap(),
+        disposition: WorkerExitDisposition::Stopped,
+        code: Some(0),
+        groups: Some(Vec::new()),
+        tracking_failed: false,
+        tracking: None,
+        checkout_busy: false,
+    });
+    state
+        .sender
+        .as_ref()
+        .unwrap()
+        .send(WorkerExit {
+            id: worker.id.clone(),
+            session_id: session.clone(),
+            code: Some(0),
+        })
+        .unwrap();
+    drop(state);
+    assert_eq!(executor.drain_worker_exits().unwrap(), 1);
+    assert!(!executor.workers.launched.contains_key(&session));
+    let row = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap();
+    assert_eq!(
+        row.sessions[0].worker.as_ref().unwrap().exit,
+        Some(WorkerExitDisposition::Stopped)
+    );
 }
 
 #[tokio::test]
@@ -1080,6 +1205,8 @@ async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
         host.publish_launch(
             ticket,
             LaunchedSession {
+                guarded_identity: None,
+                worker_launch_command: None,
                 label: if agent { "Worker" } else { "Terminal" }.into(),
                 harness,
                 conversation: None,

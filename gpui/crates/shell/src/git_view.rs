@@ -1593,6 +1593,8 @@ impl crate::Shell {
                             harness: None,
                             conversation: None,
                             objective_delivery: ObjectiveDeliveryState::NotDelivered,
+                            worker: None,
+                            extra: Default::default(),
                             launch_identity: None,
                             created_at: timestamp.clone(),
                             updated_at: timestamp.clone(),

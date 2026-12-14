@@ -15,6 +15,8 @@ pub mod sessions;
 pub mod local_host;
 pub mod local_owner_server;
 pub mod mcp_proxy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod worker_guard;
 pub mod worker_terminals;
 
 mod browser_host;
@@ -27,6 +29,7 @@ mod task_executor;
 
 mod task_panel;
 mod task_store_handoff;
+mod worker_recovery;
 pub mod workspace_catalog;
 
 pub use task_store_handoff::recover_task_store;

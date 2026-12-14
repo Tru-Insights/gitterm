@@ -630,6 +630,12 @@ impl Render for TaskSwitcher {
 /// Durable delivery is used only for sessions the host actually has open.
 pub(crate) fn state_copy(task: &TaskRecord, open: &[&str], streaming: bool) -> String {
     use gitterm_core::tasks::{ObjectiveDeliveryState, TaskAttentionReason};
+    if !task.worker_recovery_fences.is_empty() {
+        return "Recovery required".into();
+    }
+    if task.interrupted_worker_session().is_some() {
+        return "Interrupted · agent restarted".into();
+    }
     let failed = || {
         let line = task
             .last_error

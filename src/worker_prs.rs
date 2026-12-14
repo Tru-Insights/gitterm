@@ -521,6 +521,8 @@ mod tests {
                 session_id: conversation.into(),
             }),
             objective_delivery: Default::default(),
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: task.created_at.clone(),
             updated_at: task.updated_at.clone(),
