@@ -261,8 +261,73 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
         if self.task_read_only {
-            use gitterm_core::remote::client::{CloseWorkerAction, HostAction, StopTaskAction};
+            use gitterm_core::remote::client::{
+                ArchiveTaskAction, CancelTaskQueueAction, CleanupTaskWorktreeAction,
+                CloseWorkerAction, HostAction, PublishTaskAction, ResumeTaskWorkerAction,
+                StopTaskAction, publish_task_action::Kind,
+            };
+            self.panel_authorize(&action)?;
+            let worktree = |path: &Path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or("Task worktree path must be UTF-8")
+            };
             let action = match action {
+                TaskMutationAction::None => return Ok(Task::ready(Ok(()))),
+                TaskMutationAction::ArchiveTask { task_id } => {
+                    HostAction::ArchiveTask(ArchiveTaskAction { task_id })
+                }
+                TaskMutationAction::CancelQueue { task_id } => {
+                    HostAction::CancelTaskQueue(CancelTaskQueueAction { task_id })
+                }
+                TaskMutationAction::Publish {
+                    task_id,
+                    action,
+                    path,
+                    branch,
+                    ..
+                } => {
+                    let kind = match action {
+                        TaskPublish::PushBranch => Kind::PushBranch,
+                        TaskPublish::OpenDraftPr => Kind::OpenDraftPr,
+                    };
+                    HostAction::PublishTask(PublishTaskAction {
+                        task_id,
+                        kind: kind.into(),
+                        expected_worktree: worktree(&path)?,
+                        expected_branch: branch,
+                    })
+                }
+                TaskMutationAction::ClearWorktree { task_id } => {
+                    let path = self
+                        .host
+                        .store()
+                        .as_ref()
+                        .and_then(|store| store.get(&task_id))
+                        .and_then(|task| task.worktree.path.as_deref())
+                        .ok_or("The task has no worktree")?;
+                    HostAction::CleanupTaskWorktree(CleanupTaskWorktreeAction {
+                        expected_worktree: worktree(path)?,
+                        task_id,
+                        remove_checkout: false,
+                    })
+                }
+                TaskMutationAction::RemoveWorktree { task_id, path, .. } => {
+                    HostAction::CleanupTaskWorktree(CleanupTaskWorktreeAction {
+                        expected_worktree: worktree(&path)?,
+                        task_id,
+                        remove_checkout: true,
+                    })
+                }
+                TaskMutationAction::ResumeConversation { task_id, session } => {
+                    let conversation = session
+                        .conversation
+                        .ok_or("The task has no recorded conversation")?;
+                    HostAction::ResumeTaskWorker(ResumeTaskWorkerAction {
+                        task_id,
+                        conversation_id: conversation.session_id,
+                    })
+                }
                 TaskMutationAction::StopTask { task_id, .. } => {
                     HostAction::StopTask(StopTaskAction { task_id })
                 }
@@ -274,9 +339,7 @@ impl TaskHostOwner {
                             .ok_or("Task session identity is missing")?,
                     })
                 }
-                _ => {
-                    return Err("This task action is unavailable while the agent owns tasks".into());
-                }
+                _ => return Err("Unsupported task panel effect".into()),
             };
             return self.mirror_action(action, cx);
         }
@@ -528,65 +591,11 @@ impl TaskHostOwner {
     }
 
     fn panel_gh_account(&self, task_id: &str) -> Result<Option<String>, String> {
-        let task = self
+        let store = self
             .host
             .store()
             .as_ref()
-            .and_then(|s| s.get(task_id))
-            .ok_or("Task is no longer in the task store")?;
-        let path = self.process_root().join("workspaces.json");
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(format!(
-                    "read task workspace environment {}: {e}",
-                    path.display()
-                ));
-            }
-        };
-        let mut file: gitterm_core::workspace_config::WorkspacesFile =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        file.normalize_repos();
-        let main = (task
-            .repository
-            .common_dir
-            .file_name()
-            .is_some_and(|n| n == ".git"))
-        .then(|| task.repository.common_dir.parent().map(Path::to_path_buf))
-        .flatten();
-        let workspace = file.workspaces.iter().find(|workspace| {
-            let gitterm_core::tasks::WorkspaceLocationIdentity::Local { directory } =
-                &task.workspace.location
-            else {
-                return false;
-            };
-            let directory = gitterm_core::task_host::canonical_task_workspace_directory(
-                self.host.store().as_ref(),
-                directory,
-            );
-            let root = match &workspace.location {
-                Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
-                    Path::new(root)
-                }
-                Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
-                    ..
-                }) => return false,
-                None if workspace.is_legacy_remote() => return false,
-                None => Path::new(workspace.home_dir()),
-            };
-            let same = |path: &Path| {
-                directory == std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-            };
-            same(root) || same(Path::new(&workspace.dir))
-        });
-        let Some(workspace) = workspace else {
-            return Ok(None);
-        };
-        Ok(file
-            .workspace_env(&workspace.name, main.as_deref())
-            .remove(gitterm_core::gh_identity::GH_ACCOUNT_ENV_KEY)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()))
+            .ok_or("GitTerm's task store is unavailable")?;
+        gitterm_core::task_host::task_workspace_gh_account(self.process_root(), store, task_id)
     }
 }

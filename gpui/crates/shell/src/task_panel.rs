@@ -1054,6 +1054,12 @@ pub(crate) struct TaskPanel {
 impl EventEmitter<TaskPanelOutcome> for TaskPanel {}
 
 /// UI writes remain read-only even on a fixture-capable Preview host.
+fn preview_task_note(cx: &App) -> Option<&'static str> {
+    cx.try_global::<GpuiTaskHost>()
+        .filter(|host| host.0.read(cx).host().services().is_preview())
+        .map(|_| "Tasks are read-only in Preview")
+}
+
 fn refuse(_services: &ServiceContext, action: &TaskMutationAction) -> String {
     gitterm_core::preview::service::preview_notice(classify_task_action(action).label)
 }
@@ -1302,17 +1308,13 @@ impl TaskPanel {
                     task_live: true,
                     last_tab: false,
                 }));
-            o.host_mut()
-                .reduce_mutation(
-                    TaskMutationCommand {
-                        reply: None,
-                        mutation: TaskMutation::InspectDelete {
-                            task_id: task_id.into(),
-                        },
-                    },
-                    &facts,
-                )
-                .action
+            gitterm_core::tasks::state::TaskAuthority::plan_panel_mutation(
+                o.host().store().as_ref(),
+                TaskMutation::InspectDelete {
+                    task_id: task_id.into(),
+                },
+                &facts,
+            )
         });
         let inspect = match decided {
             Ok(action) => action,
@@ -1782,18 +1784,18 @@ impl TaskPanel {
             };
             let action = owner.update(cx, |o, cx| {
                 if o.tasks_read_only() {
-                    return match mutation {
-                        TaskMutation::Stop { task_id } => Ok(TaskMutationAction::StopTask {
-                            task_id,
-                            targets: vec![],
-                        }),
+                    match mutation {
+                        TaskMutation::Stop { task_id } => {
+                            return Ok(TaskMutationAction::StopTask {
+                                task_id,
+                                targets: vec![],
+                            });
+                        }
                         TaskMutation::CloseSession { target, .. } => {
-                            Ok(TaskMutationAction::Session(session::Effect::Close(target)))
+                            return Ok(TaskMutationAction::Session(session::Effect::Close(target)));
                         }
-                        _ => {
-                            Err("This task action is unavailable while the agent owns tasks".into())
-                        }
-                    };
+                        _ => {}
+                    }
                 }
                 let mut facts = o.panel_facts(cx);
                 facts
@@ -1805,16 +1807,14 @@ impl TaskPanel {
                         last_tab: false,
                     }));
                 facts.conversations = inputs.conversations.clone();
-                o.panel_resume_facts(&mutation, &mut facts);
-                o.host_mut()
-                    .reduce_mutation(
-                        TaskMutationCommand {
-                            reply: None,
-                            mutation,
-                        },
-                        &facts,
-                    )
-                    .action
+                if !o.tasks_read_only() {
+                    o.panel_resume_facts(&mutation, &mut facts);
+                }
+                gitterm_core::tasks::state::TaskAuthority::plan_panel_mutation(
+                    o.host().store().as_ref(),
+                    mutation,
+                    &facts,
+                )
             });
             let action = match action {
                 Ok(a) => a,
@@ -1859,9 +1859,6 @@ impl TaskPanel {
             match owner.update(cx, |o, cx| o.execute_panel_action(action, cx)) {
                 Ok(job) => {
                     self.in_flight.insert(key.clone());
-                    if archived_selected {
-                        cx.emit(TaskPanelOutcome::Back);
-                    }
                     cx.notify();
                     cx.spawn(async move |panel, cx| {
                         let result = job.await;
@@ -1869,9 +1866,14 @@ impl TaskPanel {
                             panel.in_flight.remove(&key);
                             if let Err(error) = result {
                                 panel.show_notice(error, cx);
-                            } else if panel.modal_operation().as_ref() == Some(&key) {
-                                panel.modal = None;
-                                panel.notice = None;
+                            } else {
+                                if archived_selected {
+                                    cx.emit(TaskPanelOutcome::Back);
+                                }
+                                if panel.modal_operation().as_ref() == Some(&key) {
+                                    panel.modal = None;
+                                    panel.notice = None;
+                                }
                             }
                             cx.notify();
                         });
@@ -2165,6 +2167,16 @@ pub(crate) fn rail_view(
                         Write::ArchiveFinished,
                     ))
                 }),
+        );
+    }
+    if let Some(note) = preview_task_note(cx) {
+        content = content.child(
+            div()
+                .id("task-preview-read-only")
+                .debug_selector(|| "task-preview-read-only".into())
+                .text_size(px(11.))
+                .text_color(rgb(p.subtext0))
+                .child(note),
         );
     }
     let agent_failure = cx
@@ -2641,6 +2653,14 @@ pub(crate) fn overview_view(
         .child(sessions)
         .child(section("CONVERSATION HISTORY"))
         .child(conversations);
+    if let Some(note) = preview_task_note(cx) {
+        page = page.child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.subtext0))
+                .child(note),
+        );
+    }
     if let Some(notice) = &panel.read(cx).notice {
         page = page.child(
             div()

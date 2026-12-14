@@ -89,22 +89,20 @@ impl McpProxy {
 #[allow(clippy::result_large_err)]
 pub fn validate_hello(hello: &TaskHostHello, tasks_ready: bool) -> Result<(), tonic::Status> {
     let mirror = hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty();
-    if mirror && !tasks_ready {
-        return Err(tonic::Status::failed_precondition(
-            "Agent tasks are unavailable; check the task lease and retry",
-        ));
-    }
     let browser_mirror = hello.browser_mcp_url.is_empty() && hello.browser_mcp_token.is_empty();
     #[cfg(not(test))]
-    if !mirror || !browser_mirror {
-        return Err(tonic::Status::failed_precondition(
-            "Update GitTerm GPUI to use the agent-owned task and browser services",
-        ));
+    {
+        let _ = tasks_ready;
+        if !mirror || !browser_mirror {
+            return Err(tonic::Status::failed_precondition(
+                "Update GitTerm GPUI to use the agent-owned task and browser services",
+            ));
+        }
     }
     #[cfg(test)]
     let task = (!mirror).then_some((&hello.task_mcp_url, &hello.task_mcp_token));
     #[cfg(test)]
-    let browser = (!(tasks_ready && browser_mirror))
+    let browser = (!(browser_mirror && (mirror || tasks_ready)))
         .then_some((&hello.browser_mcp_url, &hello.browser_mcp_token));
     #[cfg(test)]
     for (url, token) in task.into_iter().chain(browser) {
@@ -414,18 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn mirror_hello_without_task_backend_needs_an_owning_agent() {
+    fn mirror_hello_accepts_a_pending_owner_and_rejects_partial_endpoints() {
         let mut mirror = hello("http://127.0.0.1:123/mcp");
         mirror.task_mcp_url.clear();
         mirror.task_mcp_token.clear();
-        assert_eq!(
-            validate_hello(&mirror, false).unwrap_err().code(),
-            tonic::Code::FailedPrecondition
-        );
         assert!(validate_hello(&mirror, true).is_ok());
         mirror.browser_mcp_token.clear();
         assert!(validate_hello(&mirror, true).is_err());
         mirror.browser_mcp_url.clear();
+        assert!(validate_hello(&mirror, false).is_ok());
         assert!(validate_hello(&mirror, true).is_ok());
         let mut browserless = hello("http://127.0.0.1:123/mcp");
         browserless.browser_mcp_url.clear();

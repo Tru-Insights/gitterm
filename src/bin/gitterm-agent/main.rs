@@ -44,6 +44,22 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             install::run()
         }
+        Some("recover-task-store") => {
+            if args.next().as_deref() != Some("--rebind-copied-roots") || args.next().is_some() {
+                return Err(
+                    "Usage: gitterm-v6-agent recover-task-store --rebind-copied-roots".into(),
+                );
+            }
+            let desktop = gitterm_core::config_paths::desktop_config_dir()?;
+            let agent = agent_config_dir()?;
+            gitterm::agentd::recover_task_store(desktop, &agent)?;
+            println!(
+                "Rebound the active task handoff to {} and {}",
+                desktop.display(),
+                agent.display()
+            );
+            Ok(())
+        }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
             let config = parse_serve_config(args)?;

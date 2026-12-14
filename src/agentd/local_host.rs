@@ -3183,8 +3183,6 @@ mod tests {
         mirror.task_mcp_token.clear();
         mirror.browser_mcp_url.clear();
         mirror.browser_mcp_token.clear();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(host.register(mirror.clone(), tx).is_err());
         host.install_tasks(Some(super::super::mcp_proxy::OwnedTasks {
             url: "http://127.0.0.1:9/mcp".into(),
             token: "agent-tasks".into(),
@@ -3230,7 +3228,7 @@ mod tests {
             let chats = registry(&state);
             let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let _guard = host.register(hello(), tx).unwrap();
+            let _guard = host.register(TaskHostHello::default(), tx).unwrap();
             host.snapshot();
             assert!(matches!(
                 rx.recv().await.unwrap().unwrap().message,

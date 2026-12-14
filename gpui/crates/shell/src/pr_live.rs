@@ -558,7 +558,7 @@ impl LivePrs {
     ) -> Result<Discovery, String> {
         let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces()
@@ -776,7 +776,7 @@ impl LivePrs {
         }
         let catalog =
             crate::workspace_config::IcedCatalog::read(&self.root).map_err(|e| e.to_string())?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
             .all()
@@ -2567,7 +2567,7 @@ impl LivePrs {
         drop(crate::lock(&self.snapshot, "Read PR snapshot")?);
         let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces()

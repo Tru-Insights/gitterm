@@ -29,5 +29,13 @@ reject_host_apis gitterm_compile_host_imports \
 # Rust stops before checking inherent methods when another import fails.
 reject_host_apis gitterm_compile_pr_host_import \
     'error[E0599]' 'named `new` found for struct `LivePrs`'
+reject_host_apis gitterm_compile_task_constructor \
+    'error[E0599]' 'named `new` found for struct `TaskHost`'
+reject_host_apis gitterm_compile_worker_constructor \
+    'error[E0599]' 'named `new` found for struct `WorkerProcess`'
+reject_host_apis gitterm_compile_writable_store \
+    'error[E0599]' 'named `load` found for struct `TaskStore`'
 scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host -- \
-    --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import
+    --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import \
+    --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
+    --cfg gitterm_compile_writable_store

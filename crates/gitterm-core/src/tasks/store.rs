@@ -71,14 +71,18 @@ impl TaskStore {
         config_root.join(TASKS_FILE_NAME)
     }
 
+    #[cfg(any(feature = "agent-host", test))]
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, TaskStoreError> {
-        let path = path.into();
+        Self::load_snapshot(path.into())
+    }
+
+    fn load_snapshot(path: PathBuf) -> Result<Self, TaskStoreError> {
         let document = crate::file_read_cache::read(&path, || Self::read_document(&path))?;
         Ok(Self::from_document(path, document))
     }
     /// A desktop projection of the agent's durable task state.
     pub fn load_read_only(path: impl Into<PathBuf>) -> Result<Self, TaskStoreError> {
-        let mut store = Self::load(path)?;
+        let mut store = Self::load_snapshot(path.into())?;
         store.read_only = true;
         Ok(store)
     }
@@ -118,8 +122,11 @@ impl TaskStore {
     pub fn load_shared(path: impl Into<PathBuf>) -> Result<std::sync::Arc<Self>, TaskStoreError> {
         let path = path.into();
         crate::file_read_cache::read(&path, || {
-            Self::read_document(&path)
-                .map(|document| std::sync::Arc::new(Self::from_document(path.clone(), document)))
+            Self::read_document(&path).map(|document| {
+                let mut store = Self::from_document(path.clone(), document);
+                store.read_only = true;
+                std::sync::Arc::new(store)
+            })
         })
     }
 
@@ -917,14 +924,14 @@ impl TaskStore {
     }
 
     /// Reconcile using launch evidence from this store's owning host.
-    /// Missing or unreadable evidence keeps the checkout fenced.
+    /// Missing or unreadable evidence for a potentially live launch fences the checkout.
     pub fn reconcile_agent_after_restart(
         &mut self,
         timestamp: &str,
         is_live: impl Fn(&LaunchIdentity) -> Result<bool, String>,
     ) -> Result<usize, TaskStoreError> {
         self.reconcile_startup(timestamp, |document, timestamp| {
-            let identities: HashMap<_, _> = document
+            let local_tasks: HashMap<_, _> = document
                 .tasks
                 .iter()
                 .filter(|task| {
@@ -934,6 +941,12 @@ impl TaskStore {
                             WorkspaceLocationIdentity::Local { .. }
                         )
                 })
+                .map(|task| (task.task_id.as_str(), task.lifecycle))
+                .collect();
+            let identities: HashMap<_, _> = document
+                .tasks
+                .iter()
+                .filter(|task| local_tasks.contains_key(task.task_id.as_str()))
                 .flat_map(|task| {
                     task.sessions.iter().filter_map(|session| {
                         session.launch_identity.as_ref().map(|identity| {
@@ -947,6 +960,14 @@ impl TaskStore {
                 .collect();
             let mut changed = 0;
             for delegation in &mut document.delegations {
+                if delegation.status == DelegationStatus::Cancelled {
+                    if delegation.worker_recovery_required {
+                        delegation.worker_recovery_required = false;
+                        delegation.updated_at = timestamp.to_string();
+                        changed += 1;
+                    }
+                    continue;
+                }
                 if !delegation.status.is_active() && !delegation.worker_recovery_required {
                     continue;
                 }
@@ -956,13 +977,25 @@ impl TaskStore {
                         task_session_id,
                         ..
                     } => {
-                        // A queued request can survive a crash between spawn and
-                        // session publication. Queue state alone cannot prove exit.
+                        let lifecycle = local_tasks.get(task_id.as_str()).copied();
+                        if task_session_id.is_none() && lifecycle == Some(TaskLifecycle::Queued) {
+                            if delegation.worker_recovery_required {
+                                delegation.worker_recovery_required = false;
+                                delegation.updated_at = timestamp.to_string();
+                                changed += 1;
+                            }
+                            continue;
+                        }
                         let identity = task_session_id
                             .as_deref()
                             .and_then(|session| identities.get(&(task_id.as_str(), session)));
                         match identity.map(|identity| is_live(identity)) {
                             Some(Ok(false)) => true,
+                            None if task_session_id.is_some()
+                                && lifecycle.is_some_and(|state| !state.is_active()) =>
+                            {
+                                true
+                            }
                             evidence => {
                                 if !delegation.worker_recovery_required {
                                     delegation.worker_recovery_required = true;
@@ -1189,6 +1222,9 @@ impl TaskStore {
                     status.label()
                 ),
             ));
+        }
+        if status == DelegationStatus::Cancelled {
+            delegation.worker_recovery_required = false;
         }
         delegation.status = status;
         delegation.record_worker_failure(timestamp);

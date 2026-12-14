@@ -23,3 +23,18 @@ fn main() {
     #[cfg(gitterm_compile_pr_host_import)]
     let _pr_watch = gitterm_core::work::pr_watch::LivePrs::new;
 }
+
+#[cfg(gitterm_compile_task_constructor)]
+pub fn task_constructor() {
+    let _ = gitterm_core::task_host::TaskHost::new;
+}
+
+#[cfg(gitterm_compile_worker_constructor)]
+pub fn worker_constructor() {
+    let _ = gitterm_core::worker_process::WorkerProcess::new;
+}
+
+#[cfg(gitterm_compile_writable_store)]
+pub fn writable_store(path: &std::path::Path) {
+    let _ = gitterm_core::tasks::TaskStore::load(path);
+}

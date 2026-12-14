@@ -211,21 +211,56 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
         let link = self.mirror_link()?;
+        let resume = matches!(action, HostAction::ResumeTaskWorker(_));
         let (send, result) = std::sync::mpsc::channel();
         cx.background_spawn(async move {
-            let _ = send.send(link.host_action(action).map(|_| ()));
+            let _ = send.send(link.host_action(action));
         })
         .detach();
         Ok(cx.spawn(async move |owner, cx| {
             let result = receive(result, cx.background_executor().clone())
                 .await
                 .and_then(|result| result);
+            let result = result.and_then(|value| {
+                if !resume {
+                    return Ok(());
+                }
+                let resumed: gitterm_core::remote::client::ResumedTaskWorker =
+                    serde_json::from_value(value)
+                        .map_err(|error| format!("Decode resumed worker: {error}"))?;
+                owner
+                    .update(cx, |owner, cx| owner.attach_resumed_worker(resumed, cx))
+                    .map_err(|error| error.to_string())?
+            });
             if let Err(error) = &result {
                 let _ = owner.update(cx, |owner, cx| owner.raise(error.clone(), cx));
             }
             result
         }))
     }
+
+    fn attach_resumed_worker(
+        &mut self,
+        worker: gitterm_core::remote::client::ResumedTaskWorker,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let tab = serde_json::from_value(serde_json::json!({
+            "dir": worker.worktree,
+            "task_id": worker.task_id,
+            "task_session_id": worker.task_session_id,
+            "chat_session_id": worker.conversation_id,
+        }))
+        .map_err(|error| error.to_string())?;
+        let launched = self.attach_mirror_worker_terminal(
+            &tab,
+            &worker.workspace,
+            &worker.agent_session_id,
+            cx,
+        )?;
+        cx.emit(launched);
+        Ok(())
+    }
+
     pub(super) fn mirror_control(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
         let link = match self.mirror_link() {
             Ok(link) => link,
@@ -303,17 +338,8 @@ impl TaskHostOwner {
                 else {
                     break;
                 };
-                let transport = link.clone();
-                let mut watch = match cx
-                    .background_spawn(async move { transport.watch_tasks() })
-                    .await
-                {
-                    Ok(watch) => Some(watch),
-                    Err(error) => {
-                        let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
-                        None
-                    }
-                };
+                let mut watch: Option<crate::local_agent::WorkerEvents> = None;
+                let mut watch_error = None;
                 let mut watch_retry = std::time::Instant::now();
                 let mut poll = IngressPoll::default();
                 let mut store_revision = None;
@@ -361,6 +387,7 @@ impl TaskHostOwner {
                     if let Some(events) = watch.as_ref() {
                         match events.receiver.try_recv() {
                             Ok(Ok(snapshot)) => {
+                                let recovered = watch_error.take();
                                 activity = true;
                                 let store = if !snapshot.store_path.is_empty()
                                     && store_revision != Some(snapshot.store_revision)
@@ -387,6 +414,12 @@ impl TaskHostOwner {
                                     None
                                 };
                                 let _ = owner.update(cx, |owner, cx| {
+                                    if recovered
+                                        .as_ref()
+                                        .is_some_and(|error| owner.notice.as_ref() == Some(error))
+                                    {
+                                        owner.notice = None;
+                                    }
                                     if let Some(store) = store {
                                         owner.host.replace_store(Some(store));
                                     }
@@ -418,7 +451,11 @@ impl TaskHostOwner {
                         {
                             Ok(watch) => Some(watch),
                             Err(error) => {
-                                let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
+                                if watch_error.as_ref() != Some(&error) {
+                                    let _ = owner
+                                        .update(cx, |owner, cx| owner.raise(error.clone(), cx));
+                                    watch_error = Some(error);
+                                }
                                 None
                             }
                         };
@@ -666,7 +703,17 @@ impl TaskHostOwner {
             .and_then(|session| self.mirror_worker(session))
             .filter(|worker| Some(&worker.task_id) == tab.task_id.as_ref())
             .ok_or("Agent worker session is unavailable")?;
-        if worker.agent_session_id.is_empty() {
+        self.attach_mirror_worker_terminal(tab, &worker.workspace, &worker.agent_session_id, cx)
+    }
+
+    fn attach_mirror_worker_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        workspace: &str,
+        agent_session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        if agent_session_id.is_empty() {
             return Err("Agent worker has no attachable terminal".into());
         }
         let config = self.agent.config()?;
@@ -677,12 +724,12 @@ impl TaskHostOwner {
         let command = gitterm_core::remote::launch::remote_session_attach_command(
             &binary.to_string_lossy(),
             config,
-            &worker.agent_session_id,
+            agent_session_id,
         );
         let cwd = PathBuf::from(&tab.dir);
         let mut bridge = tab.clone();
         bridge.startup_command = Some(command);
-        let mut launched = self.open_remote_terminal(&worker.workspace, &bridge, cwd, cx)?;
+        let mut launched = self.open_remote_terminal(workspace, &bridge, cwd, cx)?;
         launched.target.task_id = tab.task_id.clone();
         launched.target.task_session_id = tab.task_session_id.clone();
         launched.worker_attach = true;
@@ -690,7 +737,7 @@ impl TaskHostOwner {
             .host
             .store()
             .as_ref()
-            .and_then(|store| store.get(&worker.task_id))
+            .and_then(|store| store.get(tab.task_id.as_deref()?))
             .map_or_else(|| "Worker".into(), |task| task.title.clone());
         Ok(launched)
     }

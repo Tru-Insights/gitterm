@@ -49,6 +49,7 @@ echo ""
 if [ "$(uname -s)" = Darwin ]; then
     echo "Checking the separate GPUI workspace..."
     scripts/check-gpui-deps.sh
+    scripts/check-agent-only-host-apis.sh
     scripts/cargo.sh fmt --manifest-path gpui/Cargo.toml -- --check
 fi
 

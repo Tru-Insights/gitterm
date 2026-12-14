@@ -4,7 +4,14 @@ set -euo pipefail
 shopt -s nullglob
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 die() { echo "install-gpui: $*" >&2; exit 1; }
-[ "$#" -eq 1 ] || die "Usage: $0 <built .app> | --rollback"
+LAUNCH=false
+if [ "${1:-}" = --launch ]; then
+    LAUNCH=true
+    shift
+fi
+[ "$#" -eq 1 ] || die "Usage: $0 [--launch] <built .app> | --rollback"
+DESKTOP_ROOT=${GITTERM_V6_CONFIG_DIR:-"$HOME/.config/gitterm-v6"}
+AGENT_ROOT=${GITTERM_V6_AGENT_CONFIG_DIR:-"$HOME/.config/gitterm-v6-agent"}
 INSTALL_DIR=${GITTERM_GPUI_INSTALL_DIR:-"$HOME/Applications"}
 [[ "$INSTALL_DIR" = /* ]] || die "Install directory must be absolute: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
@@ -74,7 +81,7 @@ else
 fi
 verify_candidate() {
     local plist="$1/Contents/Info.plist"
-    local fence="${GITTERM_V6_CONFIG_DIR:-$HOME/.config/gitterm-v6}/.agent-task-cutover"
+    local fence="$DESKTOP_ROOT/.agent-task-cutover"
     if [ -e "$fence" ] || [ -L "$fence" ]; then
         local task_store_version
         task_store_version=$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentTaskStoreVersion' "$plist" 2>/dev/null) || task_store_version=
@@ -130,3 +137,19 @@ while [ "${#BACKUPS[@]}" -gt 3 ]; do
 done
 echo "GitTerm GPUI: $OLD_VERSION -> $NEW_VERSION"
 echo "Installed at: $CURRENT"
+
+if [ "$LAUNCH" = true ]; then
+    task_store_version=$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentTaskStoreVersion' "$CURRENT/Contents/Info.plist" 2>/dev/null) || task_store_version=
+    if [ "$task_store_version" = 1 ]; then
+        receipt="$AGENT_ROOT/.task-store-handoff.json"
+        deadline=$((SECONDS + 60))
+        until [ -f "$DESKTOP_ROOT/.agent-task-cutover" ] &&
+            [ "$(/usr/bin/plutil -extract version raw -expect integer "$receipt" 2>/dev/null)" = 1 ] &&
+            [ "$(/usr/bin/plutil -extract active raw -expect bool "$receipt" 2>/dev/null)" = true ]; do
+            [ "$SECONDS" -lt "$deadline" ] ||
+                die "Installed GPUI, but the agent task receipt is inactive. Check the running agent and any legacy workers before launching GPUI."
+            sleep 1
+        done
+    fi
+    open "$CURRENT"
+fi

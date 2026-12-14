@@ -32,7 +32,8 @@ use super::{
     task_host::AgentExecutor,
 };
 
-pub(super) type ActionRequest = (HostActionRequest, oneshot::Sender<Result<Value, String>>);
+pub(super) type ActionReply = oneshot::Sender<Result<Value, String>>;
+pub(super) type ActionRequest = (HostActionRequest, ActionReply);
 pub(super) struct LaunchInputs {
     root: PathBuf,
     home: PathBuf,
@@ -386,6 +387,23 @@ pub(super) async fn action(
 ) -> Result<Value, String> {
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
+        Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
+        Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
+        Action::CleanupTaskWorktree(action) => super::task_panel::cleanup(exec, action).await?,
+        Action::PublishTask(_) => {
+            return Err("Publish actions require the background publisher".into())
+        }
+        Action::ResumeTaskWorker(action) => {
+            let settings = inputs.settings()?;
+            let resumed = exec
+                .resume_worker(
+                    &action.task_id,
+                    action.conversation_id,
+                    &inputs.context(&settings, None, runs.jobs.len()),
+                )
+                .await?;
+            return serde_json::to_value(resumed).map_err(|error| error.to_string());
+        }
         Action::PrWatch(_) => return Err("PR actions must bypass the task executor".into()),
         Action::SendDelegation(action) => {
             exec.callers.caller(&action.session_uid)?;

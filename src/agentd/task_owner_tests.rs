@@ -85,7 +85,7 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
         let held = StateLock::acquire_named(root, name).unwrap();
         let refused = service(desktop.path(), agent.path());
         assert!(
-            refused.tasks.is_none(),
+            refused.task_host().is_none(),
             "started while {root:?}/{name} was held"
         );
         assert_eq!(std::fs::read(&source).unwrap(), bytes);
@@ -94,7 +94,7 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     }
 
     let started = service(desktop.path(), agent.path());
-    let owner = started.tasks.as_ref().unwrap();
+    let owner = started.task_host().unwrap();
     assert!(!source.exists());
     assert_eq!(
         std::fs::read(agent.path().join("tasks.json")).unwrap(),
@@ -117,16 +117,16 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
     // A marker from a killed prior owner is detected and retained until clean shutdown.
     std::fs::write(agent.path().join(".task-host-running"), "prior").unwrap();
     let service = service(root.path(), agent.path());
-    let owner = service.tasks.as_ref().unwrap();
+    let owner = service.task_host().unwrap();
     assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
         .unwrap()
         .is_none());
     let second_agent = tempfile::tempdir().unwrap();
     let second = self::service(root.path(), second_agent.path());
-    assert!(second.tasks.is_none());
+    assert!(second.task_host().is_none());
     assert!(!second_agent.path().join(".task-host-running").exists());
     assert!(!second_agent.path().join("mcp-tokens.json").exists());
-    assert!(second.task_host_error.contains("busy"));
+    assert!(second.task_status.read().unwrap().error.contains("busy"));
     assert!(!root.path().join("tasks.json").exists());
     assert_eq!(
         std::fs::read(root.path().join("tasks.pre-agent.json")).unwrap(),
@@ -270,7 +270,7 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
             drop(lock.take());
         }
         let service = service(root.path(), agent.path());
-        assert!(service.tasks.is_none());
+        assert!(service.task_host().is_none());
         let response = service
             .handshake(Request::new(HandshakeRequest::default()))
             .await
@@ -432,7 +432,7 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
     let (mut transitioned_at, mut delivery_id): (Option<String>, Option<String>) = (None, None);
     for _ in 0..2 {
         let service = service(root, agent.path());
-        let owner = service.tasks.as_ref().unwrap();
+        let owner = service.task_host().unwrap();
         let local = &service.local.as_ref().unwrap().0;
         let unknown_task = {
             let store = TaskStore::load(&path).unwrap();
@@ -613,7 +613,7 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
         }))
         .await
         .is_err());
-    service.tasks.as_ref().unwrap().shutdown().await.unwrap();
+    service.task_host().unwrap().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -695,7 +695,7 @@ async fn pane_delivery_held_without_app_retries_same_id_and_persists_receipt() {
             .unwrap();
     assert_eq!(log[0]["id"], delivery.id);
     assert_eq!(log[0]["status"], "delivered");
-    service.tasks.as_ref().unwrap().shutdown().await.unwrap();
+    service.task_host().unwrap().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -812,7 +812,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
     .await;
     release.send(()).unwrap();
     holder.join().unwrap();
-    service.tasks.as_ref().unwrap().shutdown().await.unwrap();
+    service.task_host().unwrap().shutdown().await.unwrap();
     assert!(was_slow, "fixture did not hold the first action");
     fast.expect("unrelated calls waited behind the slow HostAction");
 }
@@ -837,7 +837,7 @@ async fn tru150_startup_failure_is_in_handshake_and_replay_while_agent_stays_up(
         .unwrap()
         .with_task_host(agent.path())
         .unwrap();
-    assert!(service.tasks.is_none());
+    assert!(service.task_host().is_none());
     let response = service
         .handshake(Request::new(HandshakeRequest::default()))
         .await
@@ -906,4 +906,140 @@ async fn tru150_invalid_mcp_config_and_bad_credentials_do_not_stop_agent_or_reco
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_handoff_keeps_chat_link_and_retries_live_workers_without_mistaking_reused_pids() {
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let root = desktop.path();
+    let desktop_lock = StateLock::acquire(root).unwrap();
+    let start_group = || {
+        tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut live = start_group();
+    let mut unrelated = start_group();
+    let live_identity = gitterm_core::worker_process::capture_identity(live.id().unwrap()).unwrap();
+    let current = gitterm_core::worker_process::capture_identity(unrelated.id().unwrap()).unwrap();
+    let previous_birth = (current.birth.parse::<u64>().unwrap() - 1).to_string();
+    let time = "2026-01-01T00:00:00Z";
+    let task = TaskRecord::new_draft(
+        NewTaskRecord {
+            task_id: TaskRecord::fresh_id(),
+            title: "restored workspace worker".into(),
+            objective: "fixture".into(),
+            workspace: WorkspaceIdentity {
+                name: "fixture".into(),
+                location: WorkspaceLocationIdentity::Local {
+                    directory: root.into(),
+                },
+            },
+            repository: RepositoryIdentity {
+                common_dir: root.join(".git"),
+                remote_url: None,
+            },
+            issue: None,
+            base: GitBase {
+                reference: "main".into(),
+                commit: "a".repeat(40),
+            },
+            branch: "task/reused-pids".into(),
+            executor: ExecutorTarget::Local,
+            harness: None,
+            stopping_boundary: StoppingBoundary::PlanOnly,
+        },
+        time,
+    );
+    let path = root.join("tasks.json");
+    let mut store = TaskStore::load(&path).unwrap();
+    store.insert(task.clone()).unwrap();
+    // Legacy tasks.json stores identities as numeric pid and string birth.
+    for (id, identity) in [
+        (
+            "still-running",
+            serde_json::json!({"pid":live_identity.pid,"birth":live_identity.birth}),
+        ),
+        (
+            "old-pid",
+            serde_json::json!({"pid":current.pid,"birth":previous_birth}),
+        ),
+    ] {
+        let record = serde_json::from_value(serde_json::json!({
+            "task_session_id": id, "label": id, "launch_identity": identity,
+            "created_at": time, "updated_at": time,
+        }))
+        .unwrap();
+        store.upsert_session(&task.task_id, record, time).unwrap();
+    }
+    let original = std::fs::read(path).unwrap();
+    let service = service(root, agent.path());
+    let local = &service.local.as_ref().unwrap().0;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _link = local.register(TaskHostHello::default(), tx).unwrap();
+    local.snapshot();
+    assert!(matches!(
+        rx.recv().await.unwrap().unwrap().message,
+        Some(task_host_event::Message::ReplayDone(_))
+    ));
+    local.ready().unwrap();
+    assert!(service.task_host().is_none());
+    let Err(status) = service.watch_tasks(request(WatchTasksRequest {})).await else {
+        panic!("pending task ownership unexpectedly opened the task stream");
+    };
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(status.message().contains("is busy"));
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let retry = tokio::spawn(
+        service
+            .clone()
+            .retry_task_host(agent.path().into(), stopping.clone()),
+    );
+    drop(desktop_lock);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !service
+            .task_status
+            .read()
+            .unwrap()
+            .error
+            .contains("live launch")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!agent.path().join(".task-store-handoff.json").exists());
+    live.kill().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), retry)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await.unwrap().unwrap().message,
+        Some(task_host_event::Message::TaskMcp(_))
+    ));
+    let owner = service.task_host().unwrap();
+    assert!(owner.owns_tasks());
+    assert!(unrelated.try_wait().unwrap().is_none());
+    assert_eq!(
+        std::fs::read(root.join("tasks.pre-agent.json")).unwrap(),
+        original
+    );
+    assert!(std::fs::read_dir(agent.path()).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".json.bak")
+            && std::fs::read(path).unwrap() == original
+    }));
+    owner.shutdown().await.unwrap();
+    unrelated.kill().await.unwrap();
 }

@@ -135,11 +135,22 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 /// P3 task API DTOs. JSON responses retain the task MCP result shape.
 /// These contracts are available before the agent advertises `task_host`.
 pub use super::protocol::v6::{
-    host_action_request::Action as HostAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, LaunchFromUiAction, PrWatchAction, SendDelegationAction,
-    StopTaskAction, TaskControlRequest, TaskControlResponse, TaskWorkerRow, WatchTasksEvent,
-    WatchTasksRequest,
+    host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
+    CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
+    HostActionRequest, HostActionResponse, LaunchFromUiAction, PrWatchAction, PublishTaskAction,
+    ResumeTaskWorkerAction, SendDelegationAction, StopTaskAction, TaskControlRequest,
+    TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
 };
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct ResumedTaskWorker {
+    pub task_id: String,
+    pub task_session_id: String,
+    pub conversation_id: String,
+    pub agent_session_id: String,
+    pub workspace: String,
+    pub worktree: std::path::PathBuf,
+}
 
 pub const TASK_HOST_CAPABILITY: &str = "task_host";
 pub const AGENT_TASK_STORE_CAPABILITY: &str = "agent_task_store_v1";

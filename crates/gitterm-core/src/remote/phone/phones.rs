@@ -333,6 +333,24 @@ impl PhoneRegistry {
         self.lock().file.cutover_version == PHONE_CUTOVER_VERSION
     }
 
+    pub fn legacy_desktop_imported(&self) -> bool {
+        self.lock().file.desktop_imported
+    }
+
+    /// The previous agent already consumed the desktop registry. Its copy
+    /// includes later pairings and revocations that the desktop never saw.
+    pub fn finish_legacy_agent_import(&self) -> Result<(), String> {
+        let mut inner = self.lock();
+        if inner.file.cutover_version == PHONE_CUTOVER_VERSION {
+            return Ok(());
+        }
+        if !inner.file.desktop_imported {
+            return Err("Legacy agent has not imported the desktop phone registry".into());
+        }
+        let reconciled = reconcile_pairings(&inner.file, None);
+        self.commit_phone_import(&mut inner, reconciled)
+    }
+
     /// Called after the previous desktop listener has drained. Keep the
     /// reconciled records, revocations and receipt in one atomic document.
     pub fn import_desktop(&self, root: &Path) -> Result<(), String> {
@@ -341,7 +359,11 @@ impl PhoneRegistry {
             return Ok(());
         }
         let desktop = read_phones(&root.join(PHONES_FILE_NAME))?;
-        let reconciled = reconcile_pairings(&inner.file, desktop);
+        let reconciled = reconcile_pairings(&inner.file, Some(desktop));
+        self.commit_phone_import(&mut inner, reconciled)
+    }
+
+    fn commit_phone_import(&self, inner: &mut Inner, reconciled: PhonesFile) -> Result<(), String> {
         write_phones(&self.path, &reconciled)?;
         let revoked: Vec<_> = inner
             .file
@@ -729,17 +751,17 @@ fn same_credential(left: &PhoneRecord, right: &PhoneRecord) -> bool {
 
 /// Remember refusals by id and digest. A stale credential cannot win by
 /// changing the phone id or appearing in the other registry on retry.
-fn reconcile_pairings(current: &PhonesFile, desktop: PhonesFile) -> PhonesFile {
+fn reconcile_pairings(current: &PhonesFile, desktop: Option<PhonesFile>) -> PhonesFile {
     use std::collections::HashSet;
     let mut retired: HashSet<_> = current
         .revoked
         .iter()
-        .chain(&desktop.revoked)
+        .chain(desktop.iter().flat_map(|file| &file.revoked))
         .cloned()
         .collect();
     let mut by_id = HashMap::<&str, &PhoneRecord>::new();
     let mut by_token = HashMap::<[u8; 32], &PhoneRecord>::new();
-    for phones in [&current.phones, &desktop.phones] {
+    for phones in std::iter::once(&current.phones).chain(desktop.iter().map(|file| &file.phones)) {
         let mut ids = HashSet::new();
         let mut tokens = HashSet::new();
         for record in phones {
@@ -765,29 +787,17 @@ fn reconcile_pairings(current: &PhonesFile, desktop: PhonesFile) -> PhonesFile {
             }
         }
     }
-    let current_ids: HashSet<_> = current
-        .phones
-        .iter()
-        .map(|record| record.id.as_str())
-        .collect();
-    let desktop_ids: HashSet<_> = desktop
-        .phones
-        .iter()
-        .map(|record| record.id.as_str())
-        .collect();
-    retired.extend(
-        current
+    if let Some(desktop) = &desktop {
+        let desktop_ids: HashSet<_> = desktop
             .phones
             .iter()
-            .filter(|record| !record.issued_here && !desktop_ids.contains(record.id.as_str()))
-            .map(RevokedPhone::from),
-    );
-    if current.desktop_imported {
+            .map(|record| record.id.as_str())
+            .collect();
         retired.extend(
-            desktop
+            current
                 .phones
                 .iter()
-                .filter(|record| !current_ids.contains(record.id.as_str()))
+                .filter(|record| !desktop_ids.contains(record.id.as_str()))
                 .map(RevokedPhone::from),
         );
     }
@@ -800,19 +810,14 @@ fn reconcile_pairings(current: &PhonesFile, desktop: PhonesFile) -> PhonesFile {
         !retired_ids.contains(record.id.as_str())
             && unhex32(&record.token_sha256).is_some_and(|token| !retired_tokens.contains(&token))
     };
-    let mut phones: Vec<_> = current.phones.iter().filter(allowed).cloned().collect();
-    phones.extend(
-        desktop
-            .phones
-            .iter()
-            .filter(|record| !current_ids.contains(record.id.as_str()))
-            .filter(allowed)
-            .cloned()
-            .map(|mut record| {
-                record.issued_here = false;
-                record
-            }),
-    );
+    let phones = desktop
+        .as_ref()
+        .unwrap_or(current)
+        .phones
+        .iter()
+        .filter(allowed)
+        .cloned()
+        .collect();
     let mut revoked: Vec<_> = retired.into_iter().collect();
     revoked.sort();
     PhonesFile {
@@ -996,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_import_merges_once_preserves_tokens_and_leaves_source_untouched() {
+    fn desktop_import_preserves_authoritative_tokens_and_leaves_source_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let desktop = PhoneRegistry::load(&dir.path().join("desktop")).unwrap();
         let code = desktop
@@ -1011,7 +1016,7 @@ mod tests {
         let mut source: PhonesFile =
             serde_json::from_slice(&std::fs::read(desktop.path()).unwrap()).unwrap();
         let mut collision = agent.lock().file.phones[0].clone();
-        collision.name = "must not replace".into();
+        collision.name = "desktop name".into();
         source.phones.push(collision);
         std::fs::write(desktop.path(), serde_json::to_vec(&source).unwrap()).unwrap();
         #[cfg(unix)]
@@ -1023,7 +1028,10 @@ mod tests {
         let before = std::fs::read(desktop.path()).unwrap();
         agent.import_desktop(&dir.path().join("desktop")).unwrap();
         assert_eq!(agent.list().len(), 2);
-        assert_eq!(agent.authenticate(&existing.token).unwrap().name, "agent");
+        assert_eq!(
+            agent.authenticate(&existing.token).unwrap().name,
+            "desktop name"
+        );
         assert!(
             !agent
                 .authenticate(&existing.token)
@@ -1063,6 +1071,50 @@ mod tests {
                 0o640
             );
         }
+    }
+
+    #[test]
+    fn legacy_owner_decides_which_registry_supplies_active_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let desktop_root = root.path().join("desktop");
+        let desktop = PhoneRegistry::load(&desktop_root).unwrap();
+        let first_agent = root.path().join("first-agent");
+        let agent = PhoneRegistry::load(&first_agent).unwrap();
+        let old = agent
+            .redeem(
+                &agent
+                    .create_pairing("agent phone", PhoneScope::View)
+                    .unwrap()
+                    .code,
+            )
+            .unwrap();
+        let mut legacy = agent.lock().file.clone();
+        legacy.desktop_imported = true;
+        legacy.phones[0].issued_here = false;
+        write_phones(agent.path(), &legacy).unwrap();
+        let desktop_phone = desktop
+            .redeem(
+                &desktop
+                    .create_pairing("desktop phone", PhoneScope::Act)
+                    .unwrap()
+                    .code,
+            )
+            .unwrap();
+        drop(agent);
+
+        let second_agent = root.path().join("second-agent");
+        let agent_owner = PhoneRegistry::load(&first_agent).unwrap();
+        let desktop_owner = PhoneRegistry::load(&second_agent).unwrap();
+        write_phones(desktop_owner.path(), &legacy).unwrap();
+        drop(desktop_owner);
+
+        agent_owner.finish_legacy_agent_import().unwrap();
+        assert!(agent_owner.authenticate(&old.token).is_some());
+        assert!(agent_owner.authenticate(&desktop_phone.token).is_none());
+        let desktop_owner = PhoneRegistry::load(&second_agent).unwrap();
+        desktop_owner.import_desktop(&desktop_root).unwrap();
+        assert!(desktop_owner.authenticate(&old.token).is_none());
+        assert!(desktop_owner.authenticate(&desktop_phone.token).is_some());
     }
 
     #[test]

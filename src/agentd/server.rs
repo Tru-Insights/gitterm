@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tonic::metadata::MetadataMap;
 use tonic::transport::Server;
@@ -86,10 +86,15 @@ pub struct GitTermAgentService {
     phone_host: Option<Arc<super::phone_http::AgentPhoneController>>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
-    tasks: Option<Arc<super::task_host::AgentTaskHost>>,
-    task_host_error: String,
+    task_status: Arc<RwLock<TaskHostStatus>>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
+}
+
+#[derive(Default)]
+struct TaskHostStatus {
+    owner: Option<Arc<super::task_host::AgentTaskHost>>,
+    error: String,
 }
 
 impl GitTermAgentService {
@@ -106,8 +111,7 @@ impl GitTermAgentService {
             phone_host: None,
             local: None,
             workspace_config_root: None,
-            tasks: None,
-            task_host_error: String::new(),
+            task_status: Arc::default(),
             #[cfg(test)]
             summary_reads: Arc::default(),
         }
@@ -217,34 +221,71 @@ impl GitTermAgentService {
         Ok(self)
     }
 
-    pub fn with_task_host(mut self, agent_root: &Path) -> Result<Self, String> {
-        let root = match &self.workspace_config_root {
-            Some(root) => root.clone(),
-            None => gitterm_core::config_paths::desktop_config_dir()
-                .map_err(|e| e.to_string())?
-                .to_path_buf(),
-        };
+    pub fn with_task_host(self, agent_root: &Path) -> Result<Self, String> {
+        self.try_task_host(agent_root)?;
+        Ok(self)
+    }
+
+    fn task_host(&self) -> Option<Arc<super::task_host::AgentTaskHost>> {
+        self.task_status.read().unwrap().owner.clone()
+    }
+
+    fn try_task_host(&self, agent_root: &Path) -> Result<(), String> {
+        let root = self
+            .workspace_config_root()
+            .map_err(|error| error.to_string())?;
         let local = &self
             .local
             .as_ref()
             .ok_or("task ownership requires local host")?
             .0;
-        match super::task_host::AgentTaskHost::start(
-            &root,
-            agent_root,
-            self.sessions.clone(),
-            local,
-        ) {
-            Ok(owner) => self.tasks = Some(owner),
+        match super::task_host::AgentTaskHost::start(root, agent_root, self.sessions.clone(), local)
+        {
+            Ok(owner) => {
+                local.set_task_host_error(String::new());
+                *self.task_status.write().unwrap() = TaskHostStatus {
+                    owner: Some(owner),
+                    error: String::new(),
+                };
+            }
             Err(error) => {
-                eprintln!("[agent] task ownership refused: {error}");
-                self.task_host_error = error.to_string();
-                if let super::task_host::TaskHostStartError::McpStartup(cause) = error {
-                    local.set_task_host_error(cause.clone());
+                let mut state = self.task_status.write().unwrap();
+                let message = error.to_string();
+                if state.error != message {
+                    eprintln!("[agent] task ownership unavailable: {message}");
+                    state.error = message;
                 }
+                let cause = match error {
+                    super::task_host::TaskHostStartError::McpStartup(cause) => cause,
+                    super::task_host::TaskHostStartError::Ownership(_) => String::new(),
+                };
+                local.set_task_host_error(cause);
             }
         }
-        Ok(self)
+        Ok(())
+    }
+
+    async fn retry_task_host(
+        self,
+        agent_root: PathBuf,
+        stopping: tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        let mut backoff = std::time::Duration::from_secs(1);
+        while self.task_host().is_none() {
+            tokio::select! {
+                biased;
+                () = stopping.cancelled() => break,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            let service = self.clone();
+            let root = agent_root.clone();
+            // Finish an in-flight handoff before shutdown can release its owner.
+            tokio::task::spawn_blocking(move || service.try_task_host(&root))
+                .await
+                .map_err(|error| format!("retry task handoff: {error}"))??;
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(15));
+        }
+        Ok(())
     }
 
     fn is_local<T>(&self, request: &Request<T>) -> bool {
@@ -297,8 +338,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<super::protocol::v6::TaskControlRequest>,
     ) -> Result<Response<super::protocol::v6::TaskControlResponse>, Status> {
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
         if !self.is_local(&request) {
@@ -323,8 +363,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<super::protocol::v6::HostActionRequest>,
     ) -> Result<Response<super::protocol::v6::HostActionResponse>, Status> {
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
         if !self.is_local(&request) {
@@ -351,8 +390,7 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("browser host is not installed"))?;
         let request = serde_json::from_str(&request.into_inner().request_json)
@@ -374,12 +412,19 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::WatchTasksRequest>,
     ) -> Result<Response<Self::WatchTasksStream>, Status> {
+        let local = self.is_local(&request);
         let host = self
-            .tasks
-            .as_ref()
-            .filter(|h| h.owns_tasks())
-            .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
-        if !self.is_local(&request) {
+            .task_host()
+            .filter(|host| host.owns_tasks())
+            .ok_or_else(|| {
+                let status = self.task_status.read().unwrap();
+                if local && !status.error.is_empty() {
+                    Status::unavailable(status.error.clone())
+                } else {
+                    Status::unimplemented("task host is not installed")
+                }
+            })?;
+        if !local {
             return Err(Status::permission_denied(
                 "WatchTasks requires local owner token",
             ));
@@ -484,7 +529,11 @@ impl GitTermAgent for GitTermAgentService {
             capabilities.push("remote_tools_start".into());
             capabilities.push(gitterm_core::remote::client::AGENT_TASK_STORE_CAPABILITY.into());
         }
-        let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
+        let (task_host, task_host_error) = {
+            let status = self.task_status.read().unwrap();
+            (status.owner.clone(), status.error.clone())
+        };
+        let owns_tasks = task_host.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
@@ -502,8 +551,8 @@ impl GitTermAgent for GitTermAgentService {
             capabilities,
             home_dir,
             owns_tasks,
-            task_host_error: self.task_host_error.clone(),
-            task_activity: match &self.tasks {
+            task_host_error,
+            task_activity: match task_host {
                 Some(tasks) if owns_tasks => tasks.task_activity().await,
                 _ => 0,
             },
@@ -1662,12 +1711,12 @@ pub async fn serve_at(
     .with_workspace_config_root(desktop_root.clone())
     .with_local_host(&config.store_dir, own_token.clone())?
     .with_task_host(&config.store_dir)?;
+    let task_service = service.clone();
     if let Some(phone_config) = &config.phone {
-        let recordings = service
-            .tasks
-            .as_ref()
-            .map(|host| host.recordings_dir())
-            .unwrap_or_else(|| phone_config.store_dir.join("recordings"));
+        let recordings = service.task_host().map_or_else(
+            || desktop_root.join("recordings"),
+            |host| host.recordings_dir(),
+        );
         let root = match &phone_config.app_config_root {
             Some(root) => root.clone(),
             None => desktop_root,
@@ -1718,7 +1767,9 @@ pub async fn serve_at(
             claude_chats.reap_idle();
         }
     });
-    let tasks = service.tasks.clone();
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let task_retry =
+        tokio::spawn(task_service.retry_task_host(config.store_dir.clone(), stopping.clone()));
     let awake_chats = service.claude_chats.clone();
     let phone_serving = service.phone_host.as_ref().map(|host| host.serving.clone());
     let phone_host = service.phone_host.clone();
@@ -1729,8 +1780,13 @@ pub async fn serve_at(
         }
     };
     tokio::pin!(phone_server);
-    let awake_tasks = tasks.clone();
-    let keep_awake = super::keep_awake::maintain(awake_chats, awake_tasks, phone_serving);
+    let awake_service_for_shutdown = service.clone();
+    let awake_service = service.clone();
+    let keep_awake = super::keep_awake::maintain(
+        awake_chats,
+        move || awake_service.task_host(),
+        phone_serving,
+    );
     tokio::pin!(keep_awake);
     let remote = serve_address(
         service.clone(),
@@ -1756,9 +1812,12 @@ pub async fn serve_at(
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
-    if let Some(tasks) = tasks {
+    stopping.cancel();
+    let retry = task_retry.await;
+    if let Some(tasks) = awake_service_for_shutdown.task_host() {
         tasks.shutdown().await?;
     }
+    retry??;
     served?;
 
     Ok(())
@@ -2526,8 +2585,7 @@ mod tests {
             phone_host: None,
             local: None,
             workspace_config_root: None,
-            tasks: None,
-            task_host_error: String::new(),
+            task_status: Arc::default(),
             summary_reads: Arc::default(),
         };
         if let Some(root) = local_root {

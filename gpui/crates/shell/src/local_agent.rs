@@ -330,14 +330,6 @@ impl LocalAgentLink for TransportLink {
                 "Update the GitTerm agent to use tasks".into(),
             ));
         }
-        if !handshake.owns_tasks {
-            let cause = if handshake.task_host_error.is_empty() {
-                "The agent task lease is unavailable; retry the agent".into()
-            } else {
-                handshake.task_host_error
-            };
-            return Err(LinkError::Other(cause));
-        }
         connect_system(system_agent().map_err(LinkError::Other)?, hello)
     }
     fn host_action(

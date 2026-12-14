@@ -176,7 +176,7 @@ fn admit_with_progress(
     let store = crate::workspace_config::live_desktop_store(checked.lock.clone())?;
     let snapshot = validated(&store)?;
     // Validate tasks before backup or services; load has no migration/write step.
-    gitterm_core::tasks::TaskStore::load(root.join("tasks.json"))?;
+    gitterm_core::tasks::TaskStore::load_read_only(root.join("tasks.json"))?;
     let old = read_activation(&prefs)?;
     let old = old.filter(|a| a.root == root);
     eprintln!("[live-startup] validate state: {:?}", started.elapsed());

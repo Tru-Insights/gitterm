@@ -64,6 +64,218 @@ impl TaskAuthority {
             .ok_or_else(|| format!("Task {id} is not available"))
     }
 
+    /// Plan panel effects from a snapshot. Only the owner can apply them.
+    pub fn plan_panel_mutation(
+        store: Option<&TaskStore>,
+        mutation: TaskMutation,
+        facts: &TaskMutationFacts,
+    ) -> Result<TaskMutationAction, String> {
+        use TaskMutationAction as Effect;
+        let task_for = |id: &str| {
+            store
+                .and_then(|store| store.get(id))
+                .ok_or_else(|| format!("Task {id} is not available"))
+        };
+        match mutation {
+            TaskMutation::Close { task_id } => {
+                let task = task_for(&task_id)?;
+                let mut archived = task.clone();
+                archived.lifecycle = TaskLifecycle::Archived;
+                validate_task_transition(task, &archived)?;
+                Ok(Effect::ArchiveTask { task_id })
+            }
+            TaskMutation::Stop { task_id } => {
+                task_for(&task_id)?;
+                let mut targets = Vec::new();
+                for state in &facts.sessions {
+                    if state.target.task_id.as_deref() == Some(&task_id)
+                        && !targets.contains(&state.target)
+                    {
+                        targets.push(state.target.clone());
+                    }
+                }
+                Ok(Effect::StopTask { task_id, targets })
+            }
+            TaskMutation::CancelQueue { task_id } => {
+                task_for(&task_id)?;
+                Ok(Effect::CancelQueue { task_id })
+            }
+            TaskMutation::ResumeConversation {
+                task_id,
+                chat_id,
+                timestamp,
+            } => {
+                let task = task_for(&task_id)?;
+                let mut session = task
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.conversation
+                            .as_ref()
+                            .is_some_and(|c| c.session_id == chat_id)
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("Task {} no longer links conversation {chat_id}", task.title)
+                    })?;
+                if facts.sessions.iter().any(|s| {
+                    s.target.task_id.as_deref() == Some(&task_id)
+                        && store.is_some_and(|store| {
+                            store.worker_session_is_final(
+                                &task_id,
+                                s.target.task_session_id.as_deref(),
+                            )
+                        })
+                        && s.target.task_session_id.as_deref() == Some(&session.task_session_id)
+                }) {
+                    return Err("This finished worker is closing. Reopen its conversation after its tab closes.".into());
+                }
+                // Iced unlinks a preassigned Claude ID that never got a message.
+                if facts.phantom_conversations.contains(&chat_id) {
+                    session.conversation = None;
+                } else {
+                    let path =
+                        task.worktree.path.as_ref().ok_or_else(|| {
+                            format!("Task {} has no prepared worktree", task.title)
+                        })?;
+                    if !facts.directories.contains(path) {
+                        return Err(format!(
+                            "Task {} worktree is gone at {}",
+                            task.title,
+                            path.display()
+                        ));
+                    }
+                    if let Some(entry) = facts.conversations.iter().find(|c| c.chat_id == chat_id) {
+                        if entry.remote {
+                            return Err("Remote task conversation resume requires the remote-executor slice".into());
+                        }
+                        if entry.cwd != *path {
+                            return Err(format!("Refusing to resume conversation {chat_id}: its recorded directory {} does not match task worktree {}", entry.cwd.display(), path.display()));
+                        }
+                    }
+                    if !matches!(
+                        task.workspace.location,
+                        WorkspaceLocationIdentity::Local { .. }
+                    ) {
+                        return Err(
+                            "Remote task conversation resume requires the remote-executor slice"
+                                .into(),
+                        );
+                    }
+                    if store.is_some_and(|store| {
+                        store.worker_session_is_final(&task_id, Some(&session.task_session_id))
+                    }) {
+                        session.task_session_id = uuid::Uuid::new_v4().to_string();
+                        session.launch_identity = None;
+                        session.created_at = timestamp.clone();
+                    }
+                }
+                session.updated_at = timestamp;
+                Ok(Effect::ResumeConversation {
+                    task_id,
+                    session: Box::new(session),
+                })
+            }
+            TaskMutation::CloseSession { target, confirmed } => Ok(facts
+                .sessions
+                .iter()
+                .find(|state| state.target == target)
+                .map(|state| {
+                    Effect::Session(state.reduce(session::Intent::Close { target, confirmed }))
+                })
+                .unwrap_or(Effect::None)),
+            TaskMutation::InspectDelete { task_id } => {
+                let task = store
+                    .and_then(|store| store.get(&task_id))
+                    .ok_or("Task is no longer in the task store")?;
+                let path = task
+                    .worktree
+                    .path
+                    .clone()
+                    .ok_or("This task has no prepared worktree to delete")?;
+                let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
+                else {
+                    return Err("Remote task worktrees are managed on their remote Mac".into());
+                };
+                Ok(Effect::InspectCleanup {
+                    task_id: task_id.clone(),
+                    repository: directory.clone(),
+                    path,
+                    branch: task.branch.clone(),
+                    base_commit: task.base.commit.clone(),
+                    process_running: task.lifecycle.is_active()
+                        || facts
+                            .sessions
+                            .iter()
+                            .any(|state| state.target.task_id.as_deref() == Some(&task_id)),
+                    pull_request_url: task.delivery.pr_url.clone(),
+                })
+            }
+            TaskMutation::DeleteWorktree {
+                task_id,
+                path,
+                inspection,
+            } => {
+                let task = task_for(&task_id)?;
+                if task.worktree.path.as_ref() != Some(&path) {
+                    return Err("The task worktree changed; inspect it again".into());
+                }
+                if inspection.risks.iter().any(|risk| {
+                    matches!(
+                        risk,
+                        CleanupRisk::ActiveProcess
+                            | CleanupRisk::UncommittedChanges
+                            | CleanupRisk::UnpushedCommits { .. }
+                    )
+                }) {
+                    return Ok(Effect::None);
+                }
+                if !inspection.path_exists || !inspection.registered {
+                    return Ok(Effect::ClearWorktree { task_id });
+                }
+                let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
+                else {
+                    return Err("Could not resolve the task's repository directory".into());
+                };
+                Ok(Effect::RemoveWorktree {
+                    task_id,
+                    repository: directory.clone(),
+                    path,
+                })
+            }
+            TaskMutation::Publish {
+                task_id,
+                action,
+                confirmed,
+            } => {
+                let Some(task) = store.and_then(|store| store.get(&task_id)) else {
+                    return Ok(Effect::None);
+                };
+                if task.issue.is_none() && !confirmed {
+                    return Ok(Effect::ConfirmPublish { task_id, action });
+                }
+                let Some(path) = task.worktree.path.clone() else {
+                    return Ok(Effect::None);
+                };
+                if facts.publish_busy.contains(&task_id) {
+                    return Ok(Effect::None);
+                }
+                let (title, body) = task.draft_pr_copy();
+                Ok(Effect::Publish {
+                    task_id,
+                    action,
+                    path,
+                    branch: task.branch.clone(),
+                    base: pr_base_branch(&task.base.reference).to_string(),
+                    title,
+                    body,
+                })
+            }
+            _ => Err("Unsupported task panel mutation".into()),
+        }
+    }
+
     fn mutate(
         &mut self,
         mutation: TaskMutation,
@@ -169,199 +381,15 @@ impl TaskAuthority {
                 })
             }
             TaskMutation::UpdateHandoff(input) => self.handoff(input, facts),
-            TaskMutation::Close { task_id } => {
-                let task = self.task(&task_id)?;
-                let mut archived = task.clone();
-                archived.lifecycle = TaskLifecycle::Archived;
-                validate_task_transition(task, &archived)?;
-                Ok(Effect::ArchiveTask { task_id })
-            }
-            TaskMutation::Stop { task_id } => {
-                self.task(&task_id)?;
-                let mut targets = Vec::new();
-                for state in &facts.sessions {
-                    if state.target.task_id.as_deref() == Some(&task_id)
-                        && !targets.contains(&state.target)
-                    {
-                        targets.push(state.target.clone());
-                    }
-                }
-                Ok(Effect::StopTask { task_id, targets })
-            }
-            TaskMutation::CancelQueue { task_id } => {
-                self.task(&task_id)?;
-                Ok(Effect::CancelQueue { task_id })
-            }
-            TaskMutation::ResumeConversation {
-                task_id,
-                chat_id,
-                timestamp,
-            } => {
-                let task = self.task(&task_id)?;
-                let mut session = task
-                    .sessions
-                    .iter()
-                    .rev()
-                    .find(|s| {
-                        s.conversation
-                            .as_ref()
-                            .is_some_and(|c| c.session_id == chat_id)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("Task {} no longer links conversation {chat_id}", task.title)
-                    })?;
-                if facts.sessions.iter().any(|s| {
-                    s.target.task_id.as_deref() == Some(&task_id)
-                        && self.store.as_ref().is_some_and(|store| {
-                            store.worker_session_is_final(
-                                &task_id,
-                                s.target.task_session_id.as_deref(),
-                            )
-                        })
-                        && s.target.task_session_id.as_deref() == Some(&session.task_session_id)
-                }) {
-                    return Err("This finished worker is closing. Reopen its conversation after its tab closes.".into());
-                }
-                // Iced unlinks a preassigned Claude ID that never got a message.
-                if facts.phantom_conversations.contains(&chat_id) {
-                    session.conversation = None;
-                } else {
-                    let path =
-                        task.worktree.path.as_ref().ok_or_else(|| {
-                            format!("Task {} has no prepared worktree", task.title)
-                        })?;
-                    if !facts.directories.contains(path) {
-                        return Err(format!(
-                            "Task {} worktree is gone at {}",
-                            task.title,
-                            path.display()
-                        ));
-                    }
-                    if let Some(entry) = facts.conversations.iter().find(|c| c.chat_id == chat_id) {
-                        if entry.remote {
-                            return Err("Remote task conversation resume requires the remote-executor slice".into());
-                        }
-                        if entry.cwd != *path {
-                            return Err(format!("Refusing to resume conversation {chat_id}: its recorded directory {} does not match task worktree {}", entry.cwd.display(), path.display()));
-                        }
-                    }
-                    if !matches!(
-                        task.workspace.location,
-                        WorkspaceLocationIdentity::Local { .. }
-                    ) {
-                        return Err(
-                            "Remote task conversation resume requires the remote-executor slice"
-                                .into(),
-                        );
-                    }
-                    if self.store.as_ref().is_some_and(|store| {
-                        store.worker_session_is_final(&task_id, Some(&session.task_session_id))
-                    }) {
-                        session.task_session_id = uuid::Uuid::new_v4().to_string();
-                        session.launch_identity = None;
-                        session.created_at = timestamp.clone();
-                    }
-                }
-                session.updated_at = timestamp;
-                Ok(Effect::ResumeConversation {
-                    task_id,
-                    session: Box::new(session),
-                })
-            }
-            TaskMutation::CloseSession { target, confirmed } => Ok(facts
-                .sessions
-                .iter()
-                .find(|state| state.target == target)
-                .map(|state| {
-                    Effect::Session(state.reduce(session::Intent::Close { target, confirmed }))
-                })
-                .unwrap_or(Effect::None)),
-            TaskMutation::InspectDelete { task_id } => {
-                let task = self
-                    .store
-                    .as_ref()
-                    .and_then(|store| store.get(&task_id))
-                    .ok_or("Task is no longer in the task store")?;
-                let path = task
-                    .worktree
-                    .path
-                    .clone()
-                    .ok_or("This task has no prepared worktree to delete")?;
-                let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
-                else {
-                    return Err("Remote task worktrees are managed on their remote Mac".into());
-                };
-                Ok(Effect::InspectCleanup {
-                    task_id: task_id.clone(),
-                    repository: directory.clone(),
-                    path,
-                    branch: task.branch.clone(),
-                    base_commit: task.base.commit.clone(),
-                    process_running: task.lifecycle.is_active()
-                        || facts
-                            .sessions
-                            .iter()
-                            .any(|state| state.target.task_id.as_deref() == Some(&task_id)),
-                    pull_request_url: task.delivery.pr_url.clone(),
-                })
-            }
-            TaskMutation::DeleteWorktree {
-                task_id,
-                path,
-                inspection,
-            } => {
-                let task = self.task(&task_id)?;
-                if inspection.risks.iter().any(|risk| {
-                    matches!(
-                        risk,
-                        CleanupRisk::ActiveProcess
-                            | CleanupRisk::UncommittedChanges
-                            | CleanupRisk::UnpushedCommits { .. }
-                    )
-                }) {
-                    return Ok(Effect::None);
-                }
-                if !inspection.path_exists || !inspection.registered {
-                    return Ok(Effect::ClearWorktree { task_id });
-                }
-                let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
-                else {
-                    return Err("Could not resolve the task's repository directory".into());
-                };
-                Ok(Effect::RemoveWorktree {
-                    task_id,
-                    repository: directory.clone(),
-                    path,
-                })
-            }
-            TaskMutation::Publish {
-                task_id,
-                action,
-                confirmed,
-            } => {
-                let Some(task) = self.store.as_ref().and_then(|store| store.get(&task_id)) else {
-                    return Ok(Effect::None);
-                };
-                if task.issue.is_none() && !confirmed {
-                    return Ok(Effect::ConfirmPublish { task_id, action });
-                }
-                let Some(path) = task.worktree.path.clone() else {
-                    return Ok(Effect::None);
-                };
-                if facts.publish_busy.contains(&task_id) {
-                    return Ok(Effect::None);
-                }
-                let (title, body) = task.draft_pr_copy();
-                Ok(Effect::Publish {
-                    task_id,
-                    action,
-                    path,
-                    branch: task.branch.clone(),
-                    base: pr_base_branch(&task.base.reference).to_string(),
-                    title,
-                    body,
-                })
+            mutation @ (TaskMutation::Close { .. }
+            | TaskMutation::Stop { .. }
+            | TaskMutation::CancelQueue { .. }
+            | TaskMutation::ResumeConversation { .. }
+            | TaskMutation::CloseSession { .. }
+            | TaskMutation::InspectDelete { .. }
+            | TaskMutation::DeleteWorktree { .. }
+            | TaskMutation::Publish { .. }) => {
+                Self::plan_panel_mutation(self.store.as_ref(), mutation, facts)
             }
             TaskMutation::LaunchSession(request) => self.launch(request, facts),
             TaskMutation::CheckWorkerDestination { expected } => {

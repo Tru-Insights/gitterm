@@ -174,7 +174,7 @@ impl TaskSource {
             Self::Mirror(Some(path)) => gitterm_core::tasks::TaskStore::load_read_only(path),
             Self::Mirror(None) => Ok(gitterm_core::tasks::TaskStore::empty_read_only()),
             Self::Live(path) | Self::Host(path) | Self::Iced(path) => {
-                gitterm_core::tasks::TaskStore::load(path)
+                gitterm_core::tasks::TaskStore::load_read_only(path)
             }
         }
     }

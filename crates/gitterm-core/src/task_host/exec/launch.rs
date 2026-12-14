@@ -44,6 +44,11 @@ pub enum Started {
     Queued(usize),
 }
 
+enum WorkerObjective<'a> {
+    New(Option<&'a str>),
+    Resume,
+}
+
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// Must run before any worker is spawned. Repeated initialization preserves
     /// the one lossless receiver; the constructor itself remains side-effect free.
@@ -305,7 +310,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             command,
             backend,
             &session_id,
-            ticket.worker(),
+            WorkerObjective::New(ticket.worker()),
             &task,
             context,
         );
@@ -476,12 +481,216 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         ))
     }
 
+    /// Reopen a recorded conversation under the same PTY owner as new workers.
+    pub async fn resume_worker(
+        &mut self,
+        task_id: &str,
+        conversation_id: String,
+        context: &LaunchContext<'_>,
+    ) -> Result<crate::remote::client::ResumedTaskWorker, String> {
+        self.drain_worker_exits()?;
+        let store = self
+            .host
+            .store()
+            .as_ref()
+            .ok_or("GitTerm's task store is unavailable")?;
+        let task = store
+            .get(task_id)
+            .cloned()
+            .ok_or("Task is no longer in the task store")?;
+        if let Some(delegation) = store.worker_requiring_recovery(task_id) {
+            return Err(format!(
+                "Worker recovery required for delegation {} before resuming a worker",
+                delegation.delegation_id
+            ));
+        }
+        let mut facts = TaskMutationFacts {
+            sessions: self
+                .callers
+                .chat_sessions()
+                .into_iter()
+                .chain(self.workers.session_states())
+                .collect(),
+            directories: task
+                .worktree
+                .path
+                .iter()
+                .filter(|path| path.is_dir())
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        if task.sessions.iter().any(|session| {
+            session.conversation.as_ref().is_some_and(|conversation| {
+                conversation.session_id == conversation_id
+                    && conversation.backend == HarnessConversationBackend::Claude
+            })
+        }) && !crate::task_host::claude_transcript_exists(
+            &context.home.join(".claude/projects"),
+            &conversation_id,
+        ) {
+            facts.phantom_conversations.push(conversation_id.clone());
+        }
+        if task.sessions.iter().any(|session| {
+            session
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.session_id == conversation_id)
+                && self
+                    .workers
+                    .launched
+                    .get(&session.task_session_id)
+                    .is_some_and(|worker| !worker.exited)
+        }) {
+            return Err(format!(
+                "Conversation {conversation_id} is already open in another terminal"
+            ));
+        }
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let decision = crate::tasks::state::TaskAuthority::plan_panel_mutation(
+            Some(store),
+            crate::task_commands::TaskMutation::ResumeConversation {
+                task_id: task_id.into(),
+                chat_id: conversation_id.clone(),
+                timestamp: timestamp.clone(),
+            },
+            &facts,
+        )?;
+        let crate::task_commands::TaskMutationAction::ResumeConversation { session, .. } = decision
+        else {
+            return Err("Task resume did not resolve a session".into());
+        };
+        let mut session = *session;
+        let Some(conversation) = &session.conversation else {
+            self.host
+                .store_mut()
+                .as_mut()
+                .unwrap()
+                .upsert_session(task_id, session, &timestamp)
+                .map_err(|error| error.to_string())?;
+            return Err("This Claude session has no recorded history — it never received a message. Launch a new session instead.".into());
+        };
+        let worktree = task
+            .worktree
+            .path
+            .as_ref()
+            .ok_or("This task has no prepared worktree")?
+            .clone();
+        let session_id = session.task_session_id.clone();
+        let command = crate::task_host::conversation_resume_command(conversation);
+        let backend = Some(conversation.backend);
+        let provider = crate::task_host::launch_provider(&command);
+        let authorized = self
+            .host
+            .services()
+            .authorize_targets(
+                Class {
+                    label: "Resume task worker",
+                    access: Access::Process,
+                },
+                std::slice::from_ref(&worktree),
+            )
+            .map_err(|error| error.notice().to_owned())?;
+        let (terminal, _) = self.prepare_worker_command(
+            Some(command),
+            backend,
+            &session_id,
+            WorkerObjective::Resume,
+            &task,
+            context,
+        )?;
+        let env = terminal
+            .env
+            .iter()
+            .map(|(key, val)| (key.into(), val.into()))
+            .collect::<Vec<_>>();
+        self.host
+            .services()
+            .recheck(&authorized)
+            .and_then(|()| {
+                self.host
+                    .services()
+                    .recheck_git_work_trees(&authorized, &env)
+            })
+            .map_err(|error| error.notice().to_owned())?;
+        let id = self.terminals.spawn(terminal, session_id.clone()).await?;
+        let identity = self.terminals.child_identity(&id);
+        let saved = identity.clone().and_then(|identity| {
+            session.launch_identity = identity;
+            self.host
+                .store_mut()
+                .as_mut()
+                .unwrap()
+                .upsert_session(task_id, session, &timestamp)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = saved {
+            let cleanup = match identity {
+                Ok(Some(identity)) => {
+                    self.terminals
+                        .terminate(&id, &identity, Duration::from_secs(2))
+                        .await
+                }
+                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
+                    Ok(())
+                }
+                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
+            };
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
+        }
+        self.workers.next_target += 1;
+        let target = session::Target {
+            tab_id: self.workers.next_target,
+            session_uid: session_id.clone(),
+            task_id: Some(task_id.into()),
+            task_session_id: Some(session_id.clone()),
+        };
+        self.workers.launched.insert(
+            session_id.clone(),
+            Launched {
+                task_id: task_id.into(),
+                cwd: worktree.clone(),
+                id: id.clone(),
+                target,
+                provider,
+                backend,
+                live: Some(TaskSessionLiveState::Working),
+                needs_input: false,
+                closing: false,
+                shutdown_refused: false,
+                exited: false,
+                identity: identity?,
+                identity_persisted: true,
+                watchdog_reported: false,
+                prompt: Default::default(),
+            },
+        );
+        self.host.issue_caller(&session_id);
+        if let Err(error) = self.apply_worker_session_signal(task_id, None) {
+            eprintln!("[tasks] {task_id}: lifecycle not updated after resume: {error}");
+        }
+        if let Err(error) = self.drain_worker_exits() {
+            eprintln!("[tasks] record worker exit after resume: {error}");
+        }
+        Ok(crate::remote::client::ResumedTaskWorker {
+            task_id: task_id.into(),
+            task_session_id: session_id,
+            conversation_id,
+            agent_session_id: id,
+            workspace: task.workspace.name,
+            worktree,
+        })
+    }
+
     fn prepare_worker_command(
         &self,
         command: Option<String>,
         backend: Option<HarnessConversationBackend>,
         session: &str,
-        worker: Option<&str>,
+        objective: WorkerObjective<'_>,
         task: &crate::tasks::TaskRecord,
         context: &LaunchContext<'_>,
     ) -> Result<(TerminalCommand, ObjectiveDeliveryState), String> {
@@ -534,8 +743,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 command
             }
         });
-        let (command, delivery) = match command {
-            Some(command)
+        let (command, delivery) = match (command, objective) {
+            (Some(command), WorkerObjective::New(worker))
                 if backend.is_some()
                     || provider_for_command(&command) == WorkerProvider::Antigravity =>
             {
@@ -568,7 +777,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     }
                 }
             }
-            other => (other, ObjectiveDeliveryState::NotDelivered),
+            (other, _) => (other, ObjectiveDeliveryState::NotDelivered),
         };
         let roots: Vec<_> = file
             .workspaces

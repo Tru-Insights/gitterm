@@ -200,6 +200,30 @@ validation and version stamping entirely in temporary directories with fake
 apps/platform checks, plus a tiny ad-hoc-signed arm64 fixture for the real
 macOS verification tools. No app is launched and no GPUI release is compiled.
 
+With the updated agent started and the previous GPUI closed, pass `--launch`
+before the app path to open the installed bundle. The installer waits up to
+60 seconds for the active task handoff receipt before opening a bundle that
+uses agent-owned tasks. Legacy workers can delay the receipt until they exit.
+
+### Recover agent tasks after restoring a copied state root
+
+Stop both GPUI and the agent, and keep a copy of both state directories.
+Restore the matching cutover fence and receipt alongside the task store. If
+the receipt names a legacy task archive, restore that archive from the same
+handoff. Keep `tasks.json` in the agent root. The agent saves the five most
+recent pre-start snapshots there as `tasks-*.json.bak`.
+
+Use the same desktop and agent config roots as the next launch. Set
+`GITTERM_V6_CONFIG_DIR` and `GITTERM_V6_AGENT_CONFIG_DIR` for nondefault roots.
+
+```sh
+gitterm-v6-agent recover-task-store --rebind-copied-roots
+```
+
+The command verifies the active handoff, checks for live workers, and backs
+up the selected agent task store before updating the recorded root identities.
+Restart the agent, then open GPUI once the agent reports ownership.
+
 ## Stage 2 shell (TRU-280 / TRU-283)
 
 `gitterm-gpui-shell::data::ShellData` is the read-only port for workspace,

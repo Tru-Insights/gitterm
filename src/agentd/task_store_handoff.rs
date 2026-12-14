@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 const VERSION: u32 = 1;
 const RECEIPT: &str = ".task-store-handoff.json";
 const ARCHIVE: &str = "tasks.pre-agent.json";
+const BACKUPS_TO_KEEP: usize = 5;
 
 // Keep both leases until the executor has stopped its last writer.
 pub(super) struct TaskLeases {
@@ -46,6 +47,22 @@ impl TaskLeases {
             destination,
             source,
         })
+    }
+
+    pub(super) fn backup(&self) -> Result<(), String> {
+        let root = self.destination.root();
+        let path = TaskStore::path_for_config_root(root);
+        let bytes = read(&path)?.ok_or_else(|| format!("Missing task store {}", path.display()))?;
+        let backup = root.join(format!(
+            "tasks-{}-{}.json.bak",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ"),
+            uuid::Uuid::new_v4(),
+        ));
+        write(&backup, &bytes)?;
+        if let Err(error) = prune_backups(root, &backup) {
+            eprintln!("[agent] prune task store backups: {error}");
+        }
+        Ok(())
     }
 
     pub(super) fn open(
@@ -206,12 +223,93 @@ impl TaskLeases {
     }
 }
 
+/// Rebind a previously active handoff after an explicitly selected root copy.
+pub fn recover_task_store(desktop: &Path, agent: &Path) -> Result<(), String> {
+    let leases = TaskLeases::acquire(desktop, agent)?;
+    let desktop = leases.source.root();
+    let agent = leases.destination.root();
+    let _desktop_lifetime = acquire(desktop, LOCK_FILE)?;
+    for name in ["tasks.json", ".gpui-shutdown-pending"] {
+        let path = desktop.join(name);
+        if exists(&path)? {
+            return Err(format!(
+                "Resolve {} before recovering the task handoff",
+                path.display()
+            ));
+        }
+    }
+    let receipt_path = agent.join(RECEIPT);
+    let fence_path = desktop.join(TASK_CUTOVER_FILE);
+    let mut receipt: Receipt = read_json(&receipt_path)?
+        .ok_or_else(|| format!("Missing active receipt {}", receipt_path.display()))?;
+    let mut fence: SourceFence = read_json(&fence_path)?
+        .ok_or_else(|| format!("Missing cutover fence {}", fence_path.display()))?;
+    if !receipt.active || receipt.version != VERSION || fence.version != VERSION {
+        return Err("Recovery requires a supported, previously active task handoff".into());
+    }
+    let archive = desktop.join(ARCHIVE);
+    match (receipt.archive.as_deref(), read(&archive)?) {
+        (Some(ARCHIVE), Some(bytes)) if digest(&bytes) == receipt.import_digest => {}
+        (None, None)
+            if receipt.source == leases.source.identity()
+                || fence.destination == leases.destination.identity() => {}
+        _ => {
+            return Err(format!(
+                "Task archive {} does not match the receipt",
+                archive.display()
+            ))
+        }
+    }
+    let store = load_existing(&TaskStore::path_for_config_root(agent))?;
+    super::task_host::refuse_live_launches(&store, false)?;
+    leases.backup()?;
+    // An interrupted rebind stays fenced and can be retried with the same roots.
+    fence.destination = leases.destination.identity();
+    receipt.source = leases.source.identity();
+    write_json(&fence_path, &fence)?;
+    write_json(&receipt_path, &receipt)?;
+    Ok(())
+}
+
+fn prune_backups(root: &Path, just_saved: &Path) -> Result<(), String> {
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(root).map_err(|error| format!("Read {}: {error}", root.display()))? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(stamp_and_id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("tasks-"))
+            .and_then(|name| name.strip_suffix(".json.bak"))
+        else {
+            continue;
+        };
+        let Some((stamp, id)) = stamp_and_id.split_once('-') else {
+            continue;
+        };
+        if chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.fZ").is_ok()
+            && uuid::Uuid::parse_str(id).is_ok()
+            && entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_file()
+            && entry.path() != just_saved
+        {
+            backups.push(entry.path());
+        }
+    }
+    backups.sort_unstable_by(|left, right| right.cmp(left));
+    for path in backups.into_iter().skip(BACKUPS_TO_KEEP - 1) {
+        fs::remove_file(&path).map_err(|error| format!("Remove {}: {error}", path.display()))?;
+    }
+    sync_dir(root)
+}
+
 fn acquire(root: &Path, name: &str) -> Result<StateLock, String> {
     StateLock::try_acquire(root, name)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
             format!(
-                "{} is busy; quit the other task owner and retry the agent",
+                "{} is busy; waiting for the other task owner to quit",
                 root.join(name).display()
             )
         })
@@ -296,6 +394,64 @@ fn sync_dir(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_a_copied_handoff_and_rotates_agent_start_backups() {
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let copied_agent = tempfile::tempdir().unwrap();
+        let legacy = br#"{"schema_version":1,"tasks":[],"unknown":"legacy bytes"}"#;
+        fs::write(desktop.path().join("tasks.json"), legacy).unwrap();
+        {
+            let leases = TaskLeases::acquire(desktop.path(), agent.path()).unwrap();
+            leases.open(|_| Ok(())).unwrap();
+            for _ in 0..8 {
+                leases.backup().unwrap();
+            }
+        }
+        let backups: Vec<_> = fs::read_dir(agent.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".json.bak")
+                    .then_some(path)
+            })
+            .collect();
+        assert_eq!(backups.len(), BACKUPS_TO_KEEP);
+        assert!(backups.iter().all(|path| fs::read(path).unwrap() == legacy));
+
+        let later = br#"{"schema_version":1,"tasks":[],"unknown":"current agent bytes"}"#;
+        fs::write(copied_agent.path().join("tasks.json"), later).unwrap();
+        fs::copy(
+            agent.path().join(RECEIPT),
+            copied_agent.path().join(RECEIPT),
+        )
+        .unwrap();
+        {
+            let leases = TaskLeases::acquire(desktop.path(), copied_agent.path()).unwrap();
+            assert!(leases
+                .open(|_| Ok(()))
+                .unwrap_err()
+                .contains("original agent root"));
+        }
+        fs::write(desktop.path().join(ARCHIVE), b"wrong archive").unwrap();
+        assert!(recover_task_store(desktop.path(), copied_agent.path()).is_err());
+        fs::write(desktop.path().join(ARCHIVE), legacy).unwrap();
+        recover_task_store(desktop.path(), copied_agent.path()).unwrap();
+        recover_task_store(desktop.path(), copied_agent.path()).unwrap();
+        let leases = TaskLeases::acquire(desktop.path(), copied_agent.path()).unwrap();
+        assert!(leases
+            .open(|_| panic!("must not re-import the archived source"))
+            .is_ok());
+        assert_eq!(
+            fs::read(copied_agent.path().join("tasks.json")).unwrap(),
+            later
+        );
+        assert_eq!(fs::read(desktop.path().join(ARCHIVE)).unwrap(), legacy);
+    }
 
     #[test]
     fn resumes_archived_source_only_while_the_receipt_is_pending() {

@@ -250,6 +250,7 @@ impl HostConfig {
 
 pub(crate) use gitterm_core::state_lock::StateLock as HostLock;
 
+#[cfg(test)]
 fn direct_store(lock: &HostLock) -> Result<TaskStore> {
     gitterm_core::task_host::load_task_store_for_startup(
         TaskStore::path_for_config_root(lock.root()),
@@ -316,7 +317,7 @@ pub(crate) fn seed_copy(roots: &Preview, source: &Path) -> Result<(TaskStore, St
             let staged = roots.scoped(&roots.root().join(SEED_STAGING))?;
             let validated = gitterm_core::atomic_file::write_atomically(&staged, &bytes)
                 .map_err(anyhow::Error::msg)
-                .and_then(|()| TaskStore::load(&staged).map_err(anyhow::Error::from))
+                .and_then(|()| TaskStore::load_read_only(&staged).map_err(anyhow::Error::from))
                 .and_then(|_| {
                     std::fs::rename(&staged, &target)
                         .with_context(|| format!("install {}", target.display()))
@@ -327,7 +328,11 @@ pub(crate) fn seed_copy(roots: &Preview, source: &Path) -> Result<(TaskStore, St
             }
         }
     }
-    Ok((TaskStore::load(&target)?, stamp))
+    #[cfg(test)]
+    let store = TaskStore::load(&target)?;
+    #[cfg(not(test))]
+    let store = TaskStore::load_read_only(&target)?;
+    Ok((store, stamp))
 }
 
 /// Anything `replace_store` would carry across a new store or drop with the
@@ -621,9 +626,10 @@ impl TaskHostOwner {
                 lock.root() == services.state_root(),
                 "Live task host root differs from locked root"
             );
-            let store = if !cfg!(test) {
-                TaskStore::empty_read_only()
-            } else if task_read_only || crate::safe_mode::active(cx) {
+            #[cfg(not(test))]
+            let store = TaskStore::empty_read_only();
+            #[cfg(test)]
+            let store = if task_read_only || crate::safe_mode::active(cx) {
                 TaskStore::load(TaskStore::path_for_config_root(lock.root()))?
             } else {
                 direct_store(&lock)?
@@ -642,7 +648,7 @@ impl TaskHostOwner {
                 }
                 None => Arc::new(HostLock::acquire(roots.root())?),
             };
-            let (store, stamp) = if task_read_only {
+            let (store, stamp) = if cfg!(test) && task_read_only {
                 (TaskStore::empty_read_only(), None)
             } else {
                 seed_copy(&roots, &iced_tasks)?
@@ -842,7 +848,10 @@ impl TaskHostOwner {
         } else {
             Default::default()
         };
+        #[cfg(test)]
         let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
+        #[cfg(not(test))]
+        let mut host = TaskHost::read_only(Some(store), (*services).clone(), sender);
         if live && !task_read_only && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
@@ -2184,7 +2193,7 @@ impl TaskHostOwner {
             return Reseed::Deferred;
         }
         let refreshed = if self.task_read_only {
-            TaskStore::load(&self.source)
+            TaskStore::load_read_only(&self.source)
                 .map(|store| (store, stamp))
                 .map_err(anyhow::Error::from)
         } else {

@@ -93,10 +93,10 @@ impl GitTermAgentService {
                 workers: vec![],
             });
         }
-        let task_path = match &self.tasks {
+        let task_path = match self.task_host() {
             Some(tasks) => tasks.task_store_path(),
             #[cfg(test)]
-            None if self.task_host_error.is_empty() => {
+            None if self.task_status.read().unwrap().error.is_empty() => {
                 TaskStore::path_for_config_root(self.workspace_config_root()?)
             }
             None => return Err(Status::unavailable("Agent task store is unavailable")),

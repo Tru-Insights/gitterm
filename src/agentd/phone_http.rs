@@ -23,6 +23,7 @@ pub use gitterm_core::remote::client::PHONE_HOST_CAPABILITY;
 
 const POLICY_FILE: &str = "phone-host.json";
 const PHONE_LEASE_FILE: &str = ".phone-host.lock";
+const IMPORT_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Policy {
@@ -55,43 +56,7 @@ impl Policy {
         Ok(())
     }
 
-    fn import(
-        desktop: &std::path::Path,
-        agent: &std::path::Path,
-        fixture_address: Option<SocketAddr>,
-    ) -> Result<Self, String> {
-        let address =
-            match fixture_address {
-                Some(address) => Some(address),
-                None => {
-                    let path = agent.join("config.json");
-                    let file = match std::fs::read(&path) {
-                        Ok(bytes) => serde_json::from_slice::<LegacyPhoneConfig>(&bytes).map_err(
-                            |error| format!("Read legacy phone policy {}: {error}", path.display()),
-                        )?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            LegacyPhoneConfig::default()
-                        }
-                        Err(error) => {
-                            return Err(format!(
-                                "Read legacy phone policy {}: {error}",
-                                path.display()
-                            ))
-                        }
-                    };
-                    // The legacy address is read only during migration. An old
-                    // off value left the desktop's Tailscale policy in charge.
-                    let legacy = std::env::var("GITTERM_V6_AGENT_PHONE_ADDR")
-                        .ok()
-                        .or(file.phone_addr);
-                    match legacy.as_deref().map(str::trim) {
-                        None | Some("off" | "app") => None,
-                        Some(address) => Some(address.parse::<SocketAddr>().map_err(|error| {
-                            format!("Invalid legacy phone bind address: {error}")
-                        })?),
-                    }
-                }
-            };
+    fn import(desktop: &std::path::Path, address: Option<SocketAddr>) -> Result<Self, String> {
         let settings = match address {
             Some(address) => Config {
                 enabled: true,
@@ -100,6 +65,38 @@ impl Policy {
             None => Config::load(desktop)?,
         };
         Ok(Self { settings, address })
+    }
+}
+
+fn legacy_listener(
+    agent: &std::path::Path,
+    fixture_address: Option<SocketAddr>,
+) -> Result<(bool, Option<SocketAddr>), String> {
+    if let Some(address) = fixture_address {
+        return Ok((true, Some(address)));
+    }
+    let path = agent.join("config.json");
+    let file = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<LegacyPhoneConfig>(&bytes)
+            .map_err(|error| format!("Read legacy phone policy {}: {error}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LegacyPhoneConfig::default(),
+        Err(error) => {
+            return Err(format!(
+                "Read legacy phone policy {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    let legacy = std::env::var("GITTERM_V6_AGENT_PHONE_ADDR")
+        .ok()
+        .or(file.phone_addr);
+    match legacy.as_deref().map(str::trim) {
+        None | Some("off") => Ok((false, None)),
+        Some("app") => Ok((true, None)),
+        Some(address) => address
+            .parse::<SocketAddr>()
+            .map(|address| (true, Some(address)))
+            .map_err(|error| format!("Invalid legacy phone bind address: {error}")),
     }
 }
 
@@ -141,10 +138,6 @@ impl AgentPhoneController {
         let lease = gitterm_core::state_lock::StateLock::acquire_named(&agent, PHONE_LEASE_FILE)
             .map_err(|e| format!("Acquire agent phone listener: {e}"))?;
         let phones = PhoneRegistry::load(lease.root())?;
-        let policy = phones
-            .migration_complete()
-            .then(|| Policy::read(lease.root()))
-            .transpose()?;
         Ok(Arc::new(Self {
             phones,
             serving: Arc::new(AtomicBool::new(false)),
@@ -154,7 +147,7 @@ impl AgentPhoneController {
             agent_name,
             host,
             state: Mutex::new(State {
-                policy,
+                policy: None,
                 server: None,
                 status: "Phone access is off".into(),
                 next_attempt: Instant::now(),
@@ -202,17 +195,7 @@ impl AgentPhoneController {
         }
         let result = (|| {
             if state.policy.is_none() {
-                let source = gitterm_core::state_lock::StateLock::acquire(&self.desktop).map_err(
-                    |error| {
-                        format!("Quit the previous GPUI before importing phone access: {error}")
-                    },
-                )?;
-                let policy =
-                    Policy::import(source.root(), self.lease.root(), self.fixture_address)?;
-                // Policy is durable before the registry receipt activates it.
-                policy.save(self.lease.root())?;
-                self.phones.import_desktop(source.root())?;
-                state.policy = Some(policy);
+                state.policy = Some(self.load_policy()?);
             }
             let policy = state.policy.as_ref().expect("imported phone policy");
             if !policy.settings.enabled {
@@ -247,18 +230,45 @@ impl AgentPhoneController {
             }
             Err(error) => {
                 if !state.logged {
-                    eprintln!("[phone] {error}; retrying with backoff");
+                    eprintln!("[phone] {error}; retrying");
                     state.logged = true;
                 }
                 state.status = format!("Waiting for phone access: {error}");
-                state.next_attempt = Instant::now() + state.backoff;
-                state.backoff = (state.backoff * 2).min(Duration::from_secs(30));
+                if state.policy.is_none() {
+                    state.next_attempt = Instant::now() + IMPORT_RETRY;
+                } else {
+                    state.next_attempt = Instant::now() + state.backoff;
+                    state.backoff = (state.backoff * 2).min(Duration::from_secs(30));
+                }
             }
         }
     }
 
+    fn load_policy(&self) -> Result<Policy, String> {
+        let agent = self.lease.root();
+        if self.phones.migration_complete() {
+            return Policy::read(agent);
+        }
+        let (agent_was_serving, address) = legacy_listener(agent, self.fixture_address)?;
+        if agent_was_serving && self.phones.legacy_desktop_imported() {
+            let policy = Policy::import(&self.desktop, address)?;
+            policy.save(agent)?;
+            self.phones.finish_legacy_agent_import()?;
+            return Ok(policy);
+        }
+        let source =
+            gitterm_core::state_lock::StateLock::acquire(&self.desktop).map_err(|error| {
+                format!("Quit the previous GPUI before importing phone access: {error}")
+            })?;
+        let policy = Policy::import(source.root(), address)?;
+        // Policy is durable before the registry receipt activates it.
+        policy.save(agent)?;
+        self.phones.import_desktop(source.root())?;
+        Ok(policy)
+    }
+
     pub async fn run(&self) {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(IMPORT_RETRY);
         loop {
             tick.tick().await;
             let mut state = self.state.lock().expect("phone controller poisoned");
@@ -273,13 +283,20 @@ mod tests {
     use gitterm_core::remote::phone::{claude_chats::ClaudeChatRegistry, phones::PhoneScope};
 
     fn controller(root: &std::path::Path, addr: SocketAddr) -> Arc<AgentPhoneController> {
+        controller_at(root, Some(addr))
+    }
+
+    fn controller_at(
+        root: &std::path::Path,
+        addr: Option<SocketAddr>,
+    ) -> Arc<AgentPhoneController> {
         let desktop = root.join("desktop");
         let config = PhoneServerConfig {
-            bind_addr: addr,
+            bind_addr: addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()),
             store_dir: root.join("agent"),
             required: true,
             apns: None,
-            app_config_root: None,
+            app_config_root: addr.is_none().then(|| desktop.clone()),
         };
         let host = Arc::new(AgentPhoneHost::new(
             ClaudeChatRegistry::with_parts(
@@ -292,6 +309,66 @@ mod tests {
             root.join("home"),
         ));
         AgentPhoneController::new(&config, desktop, "fixture".into(), host).unwrap()
+    }
+
+    #[tokio::test]
+    async fn active_legacy_agent_policy_finishes_cutover_while_desktop_is_locked() {
+        for mode in ["app", "127.0.0.1:0"] {
+            let root = tempfile::tempdir().unwrap();
+            let desktop = root.path().join("desktop");
+            let agent = root.path().join("agent");
+            let phones = PhoneRegistry::load(&agent).unwrap();
+            let paired = phones
+                .redeem(
+                    &phones
+                        .create_pairing("legacy agent", PhoneScope::View)
+                        .unwrap()
+                        .code,
+                )
+                .unwrap();
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(phones.path()).unwrap()).unwrap();
+            document["desktop_imported"] = true.into();
+            document["phones"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("issued_here");
+            std::fs::write(phones.path(), serde_json::to_vec(&document).unwrap()).unwrap();
+            std::fs::write(
+                agent.join("config.json"),
+                serde_json::json!({"phone_addr": mode}).to_string(),
+            )
+            .unwrap();
+            let _desktop_lock = gitterm_core::state_lock::StateLock::acquire(&desktop).unwrap();
+            let controller = controller_at(root.path(), None);
+            let status = controller.status(None).unwrap();
+            assert!(controller.phones.migration_complete(), "{}", status.status);
+            assert!(controller.phones.authenticate(&paired.token).is_some());
+            if mode != "app" {
+                assert!(!status.address.is_empty(), "{}", status.status);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_agent_phone_policy_is_a_recoverable_status_error() {
+        let root = tempfile::tempdir().unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let first = controller(root.path(), addr);
+        assert!(!first.status(None).unwrap().address.is_empty());
+        drop(first);
+        let policy = root.path().join("agent").join(POLICY_FILE);
+        let original = std::fs::read(&policy).unwrap();
+        std::fs::write(&policy, b"malformed").unwrap();
+
+        let controller = controller(root.path(), addr);
+        let status = controller.status(None).unwrap();
+        assert!(status.status.contains("Read agent phone policy"));
+        assert!(status.address.is_empty());
+        assert_eq!(std::fs::read(&policy).unwrap(), b"malformed");
+        std::fs::write(&policy, original).unwrap();
+        tokio::time::sleep(IMPORT_RETRY + Duration::from_millis(20)).await;
+        assert!(!controller.status(None).unwrap().address.is_empty());
     }
 
     #[tokio::test]
@@ -337,7 +414,7 @@ mod tests {
         let late = phones.redeem(&pairing.code).unwrap();
         let before = std::fs::read(phones.path()).unwrap();
         drop(desktop_owner);
-        controller.state.lock().unwrap().next_attempt = Instant::now();
+        tokio::time::sleep(IMPORT_RETRY + Duration::from_millis(20)).await;
         assert!(!controller.status(None).unwrap().address.is_empty());
         assert!(controller.phones.authenticate(&revoked.token).is_none());
         assert!(controller.phones.authenticate(&late.token).is_some());

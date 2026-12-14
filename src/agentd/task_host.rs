@@ -148,6 +148,7 @@ impl AgentTaskHost {
                 "[agent] prior task host stopped uncleanly; reconciling without PID adoption"
             );
         }
+        lock.backup()?;
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
         store
@@ -156,10 +157,23 @@ impl AgentTaskHost {
                 gitterm_core::worker_process::recorded_launch_is_live,
             )
             .map_err(|error| error.to_string())?;
+        let queue = if store
+            .tasks()
+            .iter()
+            .any(|task| task.lifecycle == gitterm_core::tasks::TaskLifecycle::Queued)
+        {
+            let settings = super::task_executor::read_settings(root)?;
+            gitterm_core::task_host::restore_task_launch_queue(&mut store, &settings.agent_presets)
+                .map_err(|error| format!("Restore queued workers: {error}"))?
+        } else {
+            Vec::new()
+        };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
+        let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
+        task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
-            TaskHost::new(Some(store), services.as_ref().clone(), commands.clone()),
+            task_host,
             terminals,
             AgentDeliverySink(Arc::downgrade(local)),
             callers.clone(),
@@ -223,6 +237,7 @@ impl AgentTaskHost {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
             let mut runs = super::task_executor::Runs::default();
+            let mut publishes = super::task_panel::Publishes::default();
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
@@ -232,8 +247,17 @@ impl AgentTaskHost {
                     }
                     Some((action, reply)) = action_rx.recv() => {
                         let mut exec = executor.lock().await;
-                        let result = super::task_executor::action(&mut exec, action, &inputs, &mut runs).await;
-                        let _ = reply.send(result);
+                        use super::protocol::v6::host_action_request::Action;
+                        match action.action {
+                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply),
+                            Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
+                                let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
+                            }
+                            _ => {
+                                let result = super::task_executor::action(&mut exec, action, &inputs, &mut runs).await;
+                                let _ = reply.send(result);
+                            }
+                        }
                     }
                     Some(state) = event_rx.recv() => {
                         let mut exec = executor.lock().await;
@@ -242,6 +266,10 @@ impl AgentTaskHost {
                     Some(event) = runs.events.recv() => {
                         let mut exec = executor.lock().await;
                         runs.event(&mut exec, event, &inputs).await;
+                    }
+                    Some(event) = publishes.next() => {
+                        let mut exec = executor.lock().await;
+                        publishes.finish(&mut exec, event);
                     }
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
@@ -263,6 +291,10 @@ impl AgentTaskHost {
             // detached runtime drains accepted IO and reaps before unlocking.
             executor.lock().await.stop_effects();
             runs.shutdown().await;
+            while let Some(event) = publishes.next().await {
+                let mut exec = executor.lock().await;
+                publishes.finish(&mut exec, event);
+            }
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
@@ -519,7 +551,10 @@ impl Drop for AgentTaskHost {
     }
 }
 
-fn refuse_live_launches(store: &TaskStore, permit_delegate_recovery: bool) -> Result<(), String> {
+pub(super) fn refuse_live_launches(
+    store: &TaskStore,
+    permit_delegate_recovery: bool,
+) -> Result<(), String> {
     use gitterm_core::tasks::DelegationChild;
     // A delegated session has a durable checkout fence during recovery.
     // Other saved launches have no such fence and must already be drained.

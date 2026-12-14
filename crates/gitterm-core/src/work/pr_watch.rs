@@ -129,13 +129,14 @@ struct DiscoveryInputs {
 impl DiscoveryInputs {
     fn read(
         root: &std::path::Path,
+        task_store_path: &std::path::Path,
         generation: u64,
         transcripts: &[PathBuf],
     ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut fallback = false;
         for path in [
-            root.join("tasks.json"),
+            task_store_path.to_path_buf(),
             root.join("workspaces.json"),
             root.join("github-accounts.json"),
         ] {
@@ -383,7 +384,7 @@ impl LivePrs {
         }
         if let Some(home) = &self.home {
             let owner = crate::find::shared_local_index(home);
-            owner.register_background(&self.root)?;
+            owner.register_task_store(&self.root, &self.task_store_path)?;
             if self.stopped.load(Ordering::SeqCst) {
                 owner.release_background()?;
                 return Err("PR watch owner stopped".into());
@@ -612,15 +613,20 @@ impl LivePrs {
                 .iter()
                 .flat_map(|inputs| inputs.transcripts.keys().cloned())
                 .collect();
-            let mut inputs = DiscoveryInputs::read(&self.root, index.generation, &transcripts)
-                .inspect_err(|_| {
-                    if owner.is_none() {
-                        self.discovery_dirty.store(true, Ordering::SeqCst);
-                    }
-                    if explicit_refresh && owner.is_none() {
-                        self.refresh_requested.store(true, Ordering::SeqCst);
-                    }
-                })?;
+            let mut inputs = DiscoveryInputs::read(
+                &self.root,
+                &self.task_store_path,
+                index.generation,
+                &transcripts,
+            )
+            .inspect_err(|_| {
+                if owner.is_none() {
+                    self.discovery_dirty.store(true, Ordering::SeqCst);
+                }
+                if explicit_refresh && owner.is_none() {
+                    self.refresh_requested.store(true, Ordering::SeqCst);
+                }
+            })?;
             if let Some(owner) = &owner {
                 owner
                     .inputs
@@ -1233,9 +1239,11 @@ impl LivePrs {
         gates.workers.begin(token, at, wall);
         drop(gates);
         let mut files = [None, None];
-        for (i, name) in ["tasks.json", "workspaces.json"].iter().enumerate() {
-            let path = self.root.join(name);
-            files[i] = crate::file_read_cache::stamp(&path)
+        for (i, path) in [&self.task_store_path, &self.root.join("workspaces.json")]
+            .into_iter()
+            .enumerate()
+        {
+            files[i] = crate::file_read_cache::stamp(path)
                 .map_err(|e| format!("Stat worker PR input {}: {e}", path.display()))?;
         }
         let mut gates = lock(&self.input_gates, "Validate worker inputs")?;

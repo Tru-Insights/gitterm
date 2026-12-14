@@ -651,6 +651,63 @@ mod tests {
     }
 
     #[test]
+    fn agent_restart_keeps_queued_workers_launchable_and_interrupts_inactive_legacy_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(TASKS_FILE_NAME);
+        let mut store = TaskStore::load(&path).unwrap();
+        for id in ["queued", "inactive", "uncertain", "previously-cancelled"] {
+            let mut task = sample_task(id);
+            task.lifecycle = TaskLifecycle::Ready;
+            store.insert(task).unwrap();
+            let mut delegation = worker_delegation(id, id);
+            delegation.worker_recovery_required = matches!(id, "queued" | "previously-cancelled");
+            store.insert_delegation(delegation).unwrap();
+        }
+        store
+            .record_lifecycle_signal("queued", TaskLifecycle::Queued, None, "t2")
+            .unwrap();
+        for id in ["inactive", "uncertain"] {
+            add_session(&mut store, id, id);
+            store.attach_worker_session(id, id, None, "t2").unwrap();
+        }
+        store
+            .record_lifecycle_signal("uncertain", TaskLifecycle::Running, None, "t2")
+            .unwrap();
+        // Old builds wrote Cancelled without clearing the recovery flag.
+        let mut document: TaskStoreDocument =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document.delegations.last_mut().unwrap().status = DelegationStatus::Cancelled;
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let mut store = TaskStore::load(&path).unwrap();
+        store
+            .reconcile_agent_after_restart("t3", |_| panic!("there are no launch identities"))
+            .unwrap();
+
+        let queued = store.delegation("queued").unwrap();
+        assert_eq!(queued.status, DelegationStatus::Requested);
+        assert!(!queued.worker_recovery_required);
+        assert_eq!(
+            store.get("queued").unwrap().lifecycle,
+            TaskLifecycle::Queued
+        );
+        let inactive = store.delegation("inactive").unwrap();
+        assert_eq!(inactive.status, DelegationStatus::Interrupted);
+        assert!(!inactive.worker_recovery_required);
+        assert!(store
+            .worker_requiring_recovery("previously-cancelled")
+            .is_none());
+        assert!(
+            store
+                .delegation("uncertain")
+                .unwrap()
+                .worker_recovery_required
+        );
+        store.cancel_delegation("uncertain", "t4").unwrap();
+        let persisted = TaskStore::load(path).unwrap();
+        assert!(persisted.worker_requiring_recovery("uncertain").is_none());
+    }
+
+    #[test]
     fn agent_restart_retries_an_interrupted_reconcile_commit() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(TASKS_FILE_NAME);

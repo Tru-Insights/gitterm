@@ -40,11 +40,8 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
             identity.pid
         ));
     }
-    if SystemProcesses
-        .current(identity.pid)?
-        .is_some_and(|process| process.birth == identity.birth)
-    {
-        return Ok(true);
+    if let Some(process) = SystemProcesses.current(identity.pid)? {
+        return Ok(process.birth == identity.birth);
     }
     #[cfg(unix)]
     {
@@ -332,6 +329,7 @@ pub struct WorkerProcess {
 }
 
 impl WorkerProcess {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn new() -> Result<Self, String> {
         let dir = std::env::temp_dir().join(format!("gitterm-v6-worker-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)

@@ -7,6 +7,7 @@ TEST_ROOT=$(cd "$TEST_ROOT" && pwd -P)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 export GITTERM_GPUI_INSTALL_DIR="$TEST_ROOT/Applications with spaces"
 export GITTERM_V6_CONFIG_DIR="$TEST_ROOT/desktop"
+export GITTERM_V6_AGENT_CONFIG_DIR="$TEST_ROOT/agent"
 export GPUI_TEST_ROOT=$TEST_ROOT
 mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/fixtures"
 # Mock external checks via PATH, never via a production skip/bypass flag.
@@ -14,6 +15,14 @@ cat > "$TEST_ROOT/bin/mock" <<'MOCK'
 #!/bin/bash
 set -eu
 case "$(basename "$0")" in
+    sleep)
+        printf '{"version":1,"active":true}\n' > "$GITTERM_V6_AGENT_CONFIG_DIR/.task-store-handoff.json"
+        ;;
+    open)
+        /usr/bin/plutil -extract active raw -expect bool "$GITTERM_V6_AGENT_CONFIG_DIR/.task-store-handoff.json" > "$GPUI_TEST_ROOT/opened"
+        [ "$(cat "$GPUI_TEST_ROOT/opened")" = true ]
+        ;;
+
     ps)
         [ ! -f "$GPUI_TEST_ROOT/ps-fail" ] || exit 1
         cat "$GPUI_TEST_ROOT/processes"
@@ -44,7 +53,7 @@ case "$(basename "$0")" in
 esac
 MOCK
 chmod +x "$TEST_ROOT/bin/mock"
-for tool in ps ditto codesign lipo nm; do ln -s mock "$TEST_ROOT/bin/$tool"; done
+for tool in ps ditto codesign lipo nm open sleep; do ln -s mock "$TEST_ROOT/bin/$tool"; done
 export PATH="$TEST_ROOT/bin:$PATH"
 : > "$TEST_ROOT/processes"
 fail() { echo "FAIL: $*" >&2; cat "$TEST_ROOT/failure.log" >&2; exit 1; }
@@ -153,6 +162,11 @@ make_app "$COMPATIBLE" compatible
 /usr/libexec/PlistBuddy -c 'Add :GitTermAgentTaskStoreVersion integer 1' "$COMPATIBLE/Contents/Info.plist"
 "$INSTALL" "$COMPATIBLE" > /dev/null
 assert_version compatible
+[ ! -e "$TEST_ROOT/opened" ] || fail 'Install without --launch opened GPUI'
+mkdir "$GITTERM_V6_AGENT_CONFIG_DIR"
+printf '{"version":1,"active":false}\n' > "$GITTERM_V6_AGENT_CONFIG_DIR/.task-store-handoff.json"
+"$INSTALL" --launch "$COMPATIBLE" > /dev/null
+[ "$(cat "$TEST_ROOT/opened")" = true ] || fail 'GPUI did not wait for the active receipt'
 rm "$GITTERM_V6_CONFIG_DIR/.agent-task-cutover"
 "$INSTALL" "$TEST_ROOT/fixtures/six.app" > /dev/null
 assert_version six

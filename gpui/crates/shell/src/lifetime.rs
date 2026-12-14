@@ -95,7 +95,7 @@ impl Lifetime {
             } else {
                 tasks
             };
-            let prior = gitterm_core::tasks::TaskStore::load(tasks)
+            let prior = gitterm_core::tasks::TaskStore::load_read_only(tasks)
                 .with_context(|| format!("refuse GPUI startup: unresolved prior shutdown {}; inspect prior launch identities", marker.display()))?;
             for task in prior.tasks() {
                 for session in &task.sessions {

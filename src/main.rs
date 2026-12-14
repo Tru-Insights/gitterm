@@ -19,11 +19,13 @@ use gitterm_core::task_commands::{
     TaskPublish, WorkerCaller, WorkerCheckout, WorkerPreparationId,
 };
 #[cfg(test)]
-use gitterm_core::task_host::{cancel_queued_worker_launch, update_queued_task_request};
 use gitterm_core::task_host::{
-    launch_provider, waiting_delegation_log_lines, DeliveryChat, DeliveryCompletion,
-    DeliveryEffect, DeliveryReceipt, HostEffect, LaunchAdmission, LaunchPolicy, LaunchRequest,
-    LaunchedSession, Promotion, QueuedTaskLaunch, RunnerCapacity, Submission, TaskHost,
+    cancel_queued_worker_launch, update_queued_task_request, QueuedTaskLaunch,
+};
+use gitterm_core::task_host::{
+    launch_provider, restore_task_launch_queue, waiting_delegation_log_lines, DeliveryChat,
+    DeliveryCompletion, DeliveryEffect, DeliveryReceipt, HostEffect, LaunchAdmission, LaunchPolicy,
+    LaunchRequest, LaunchedSession, Promotion, RunnerCapacity, Submission, TaskHost,
     TaskSessionLiveState, TaskSessionOutcome,
 };
 use iced::advanced::graphics::core::Element;
@@ -372,6 +374,7 @@ fn task_control_stream() -> impl iced::futures::Stream<Item = Event> + Send + 's
 
 /// Held outside App through executor shutdown, just like the desktop lock.
 struct IcedTaskAccess {
+    moved_to_agent: bool,
     lock: Option<gitterm_core::state_lock::StateLock>,
 }
 
@@ -379,9 +382,9 @@ impl IcedTaskAccess {
     fn acquire(root: &Path) -> Result<Self, gitterm_core::state_lock::LockError> {
         use gitterm_core::state_lock::{LockError, StateLock, TASK_CUTOVER_FILE, TASK_LOCK_FILE};
         let lock = StateLock::try_acquire(root, TASK_LOCK_FILE)?;
-        let lock = match std::fs::symlink_metadata(root.join(TASK_CUTOVER_FILE)) {
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => lock,
+        let moved_to_agent = match std::fs::symlink_metadata(root.join(TASK_CUTOVER_FILE)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(source) => {
                 return Err(LockError::Io {
                     root: root.into(),
@@ -389,7 +392,10 @@ impl IcedTaskAccess {
                 })
             }
         };
-        Ok(Self { lock })
+        Ok(Self {
+            lock: lock.filter(|_| !moved_to_agent),
+            moved_to_agent,
+        })
     }
 
     fn read_only(&self) -> bool {
@@ -399,6 +405,10 @@ impl IcedTaskAccess {
     fn start_host<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
         (!self.read_only()).then(start)
     }
+}
+
+fn iced_tasks_moved_notice(moved_to_agent: bool) -> Option<&'static str> {
+    moved_to_agent.then_some("Tasks moved to the GitTerm agent")
 }
 
 fn iced_task_notice(read_only: bool) -> Option<&'static str> {
@@ -4534,68 +4544,6 @@ struct TaskTabClosePrompt {
     target: session::Target,
 }
 
-fn restored_task_preset_index(
-    harness: Option<&HarnessSelection>,
-    presets: &[AgentPreset],
-) -> Result<usize, String> {
-    let Some(HarnessSelection {
-        kind: HarnessKind::TerminalPreset { preset_name },
-        ..
-    }) = harness
-    else {
-        return Err(
-            "Queued task has no supported terminal preset; select an agent to restart it".into(),
-        );
-    };
-    presets
-        .iter()
-        .position(|preset| &preset.name == preset_name)
-        .ok_or_else(|| format!("Queued task agent preset {preset_name:?} is unavailable; select an agent to restart it"))
-}
-
-fn restore_task_launch_queue(
-    store: &mut TaskStore,
-    presets: &[AgentPreset],
-) -> Result<Vec<QueuedTaskLaunch>, TaskStoreError> {
-    // A customized Gemini preset may have survived the exact-command migration.
-    if !presets.iter().any(|preset| preset.name == "Gemini") {
-        store.migrate_queued_gemini_presets()?;
-    }
-    let mut queued: Vec<_> = store
-        .tasks()
-        .iter()
-        .filter(|task| task.lifecycle == TaskLifecycle::Queued)
-        .map(|task| {
-            (
-                task.task_id.clone(),
-                task.updated_at.clone(),
-                task.harness.clone(),
-            )
-        })
-        .collect();
-    queued.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut launches = Vec::new();
-    for (task_id, _, harness) in queued {
-        match restored_task_preset_index(harness.as_ref(), presets) {
-            Ok(index) => launches.push(QueuedTaskLaunch {
-                task_id,
-                preset_idx: Some(index),
-                origin: TaskLaunchOrigin::Agent,
-                user_model_choice: false,
-            }),
-            Err(error) => {
-                store.record_lifecycle_signal(
-                    &task_id,
-                    TaskLifecycle::Failed,
-                    Some(error),
-                    &chrono::Utc::now().to_rfc3339(),
-                )?;
-            }
-        }
-    }
-    Ok(launches)
-}
-
 /// Outcome of asking for a task child session: it started, or the local
 /// concurrency limit queued it (1-based position).
 enum TaskChildLaunch {
@@ -7217,6 +7165,7 @@ struct App {
     next_tab_id: usize,
     // Durable task registry and cross-workspace Tasks UI state.
     task_host: TaskHost,
+    tasks_moved_to_agent: bool,
     task_snapshot_loading: bool,
     missing_task_worktrees_logged: HashSet<String>,
     /// Review… button defaults (config `review`, TRU-142).
@@ -21302,6 +21251,7 @@ impl App {
             bottom_repo_picker_open: false,
             selection: SelectionState::default(),
             next_tab_id: 0,
+            tasks_moved_to_agent: task_access.moved_to_agent,
             task_host: {
                 // The queue's durable truth is the store's Queued lifecycle;
                 // the host carries order and preset within a run.
@@ -41079,13 +41029,18 @@ impl App {
             .spacing(8)
             .padding([10, 8])
             .push(header)
-            .push(general)
-            .push(
-                text(format!("TASKS · {active_count}"))
-                    .size(10)
-                    .color(text_muted)
-                    .font(mono),
-            );
+            .push(general);
+        if let Some(notice) = iced_tasks_moved_notice(self.tasks_moved_to_agent) {
+            return content
+                .push(text(notice).size(11).color(theme.warning()).font(mono))
+                .into();
+        }
+        content = content.push(
+            text(format!("TASKS · {active_count}"))
+                .size(10)
+                .color(text_muted)
+                .font(mono),
+        );
         if let Some(notice) = iced_task_notice(self.task_host.is_read_only()) {
             content = content.push(text(notice).size(11).color(theme.warning()).font(mono));
         }
@@ -50703,6 +50658,26 @@ mod tests {
         assert_eq!(shrank.gist.asked.as_deref(), Some("Publish the crate"));
         assert_eq!(shrank.pending, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn iced_task_access_tells_users_when_the_store_moved_to_the_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let access = IcedTaskAccess::acquire(temp.path()).unwrap();
+        assert_eq!(iced_tasks_moved_notice(access.moved_to_agent), None);
+        drop(access);
+        std::fs::write(
+            temp.path()
+                .join(gitterm_core::state_lock::TASK_CUTOVER_FILE),
+            "{}",
+        )
+        .unwrap();
+        let access = IcedTaskAccess::acquire(temp.path()).unwrap();
+        assert!(access.read_only());
+        assert_eq!(
+            iced_tasks_moved_notice(access.moved_to_agent),
+            Some("Tasks moved to the GitTerm agent")
+        );
     }
 
     #[test]
