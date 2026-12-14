@@ -158,6 +158,10 @@ fn rejects_aliases_before_copying_or_activating() {
     let original = sandbox.path().join("shared-file.json");
     fs::write(&original, serde_json::to_vec(&fixture()).unwrap()).unwrap();
     fs::hard_link(&original, paths.source.join("workspaces.json")).unwrap();
-    assert!(matches!(import(&paths), Err(CatalogError::Io(error)) if error.contains("unverified")));
+    // The source lease inspects the file before the importer opens it.
+    assert!(
+        matches!(import(&paths), Err(CatalogError::Invalid(error)) if error.contains("one link"))
+    );
+    assert_eq!(fs::metadata(original).unwrap().nlink(), 2);
     assert!(!paths.agent.join("workspace-catalog.json").exists());
 }

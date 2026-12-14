@@ -58,13 +58,39 @@ fn activate_with(
     let agent = separate(&paths.agent, &source)?;
     let owner =
         StateLock::acquire_named_in_existing_root(&agent, WRITER_LOCK).map_err(disk::lock_error)?;
+    activate_on_writer_with(paths, &owner, drain, progress)
+}
+
+pub(super) fn activate_on_writer(
+    paths: &ImportPaths,
+    owner: &StateLock,
+    options: &CatalogDrain,
+    progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
+) -> Result<Snapshot> {
+    activate_on_writer_with(
+        paths,
+        owner,
+        |source| iced_retirement::acquire_for_catalog(source, options),
+        progress,
+    )
+}
+
+fn activate_on_writer_with(
+    paths: &ImportPaths,
+    owner: &StateLock,
+    drain: impl FnOnce(&Path) -> std::result::Result<IcedQuiescence, String>,
+    progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
+) -> Result<Snapshot> {
+    let source = state_lock::resolve_root(&paths.source)
+        .map_err(|error| context(&paths.source, "resolve legacy catalog root", error))?;
+    let agent = separate(&paths.agent, &source)?;
     if owner.root() != agent {
         return Err(CatalogError::Invalid("agent catalog root changed".into()));
     }
-    disk::with_document_lock(&owner, || {
-        match disk::load(&owner) {
+    disk::with_document_lock(owner, || {
+        match disk::load(owner) {
             Ok(catalog) if catalog.snapshot.activation.source == source => {
-                disk::sync_root(&owner)?;
+                disk::sync_root(owner)?;
                 return Ok(catalog.snapshot);
             }
             Ok(_) => {
@@ -97,11 +123,11 @@ fn activate_with(
         // Validate before starting an expensive backup.
         let mut catalog = Catalog::imported(activation.clone(), document)?;
         if activation.source_identity.is_some() {
-            activation.backup = Some(verified_backup(paths, &owner, &activation, progress)?);
+            activation.backup = Some(verified_backup(paths, owner, &activation, progress)?);
         }
         verify_source_identity(&activation)?;
         catalog.snapshot.activation = activation;
-        disk::save(&owner, &catalog)?;
+        disk::save(owner, &catalog)?;
         drop(lease);
         Ok(catalog.snapshot)
     })

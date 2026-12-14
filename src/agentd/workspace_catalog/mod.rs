@@ -1,15 +1,25 @@
 //! Agent-owned workspace persistence. Clients exchange snapshots and intents
 //! with the service and never open the active catalog file.
+#[cfg(target_os = "macos")]
+mod admission;
+mod creation;
 mod disk;
 #[cfg(target_os = "macos")]
 pub mod import;
+#[cfg(target_os = "macos")]
+mod managed_folder;
+#[cfg(target_os = "macos")]
+pub mod rpc;
+mod workspace_patch;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
 
-use gitterm_core::state_lock::StateLock;
+use gitterm_core::remote::catalog::ChangedRow;
+pub use gitterm_core::remote::catalog::{CatalogDelta as Delta, SetOpen};
+use gitterm_core::{remote::catalog::Mutation, state_lock::StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -35,23 +45,12 @@ pub struct Snapshot {
     pub document: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ChangedRow {
-    pub index: usize,
-    pub row: Value,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Delta {
-    pub from_revision: u64,
-    pub revision: u64,
-    pub rows: Vec<ChangedRow>,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Receipt {
     pub catalog_id: String,
     pub revision: u64,
+    pub workspace_uid: Option<String>,
+    pub initial_session_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,12 +66,6 @@ pub enum CatalogError {
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
-pub struct SetOpen {
-    pub workspace_uid: String,
-    pub active: bool,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,7 +85,7 @@ pub struct TabMetadata {
 
 #[derive(Deserialize, Serialize)]
 struct CommittedIntent {
-    operation: SetOpen,
+    operation: Mutation,
     receipt: Receipt,
 }
 
@@ -169,6 +162,8 @@ impl Catalog {
         Receipt {
             catalog_id: self.snapshot.catalog_id.clone(),
             revision: self.snapshot.revision,
+            workspace_uid: None,
+            initial_session_uid: None,
         }
     }
 
@@ -190,19 +185,25 @@ impl Catalog {
             .collect();
         self.snapshot.revision = revision;
         Ok(Some(Delta {
+            catalog_id: self.snapshot.catalog_id.clone(),
             from_revision,
             revision,
             rows: changed_rows,
         }))
     }
 
-    fn set_open(
+    fn mutate(
         &mut self,
+        owner: &StateLock,
+        catalog_id: Option<String>,
         principal: String,
         intent: String,
         expected: u64,
-        operation: SetOpen,
+        operation: Mutation,
     ) -> Result<(Receipt, Option<Delta>, bool)> {
+        if catalog_id.is_some_and(|id| id != self.snapshot.catalog_id) {
+            return Err(CatalogError::Target);
+        }
         if let Some(previous) = self
             .intents
             .get(&principal)
@@ -218,15 +219,27 @@ impl Catalog {
         }
         self.check_revision(expected)?;
         let rows = self.rows()?;
-        let index = unique_index(rows, "workspace_uid", &operation.workspace_uid)?;
-        let row = rows[index].as_object_mut().ok_or(CatalogError::Target)?;
-        let mut changed = BTreeSet::new();
-        if row.get("active").and_then(Value::as_bool).unwrap_or(true) != operation.active {
-            row.insert("active".into(), Value::Bool(operation.active));
-            changed.insert(index);
-        }
-        let delta = self.delta(changed)?;
-        let receipt = self.receipt();
+        let (index, changed, workspace_uid, initial_session_uid) =
+            if let Some(workspace_uid) = operation.workspace_uid() {
+                let index = unique_index(rows, "workspace_uid", workspace_uid)?;
+                let row = rows[index].as_object_mut().ok_or(CatalogError::Target)?;
+                let changed = workspace_patch::apply(row, &operation)?;
+                (index, changed, workspace_uid.to_owned(), None)
+            } else {
+                let created = creation::apply(owner, rows, &intent, &operation)?;
+                (
+                    created.row_index,
+                    created.changed,
+                    created.workspace_uid,
+                    created.initial_session_uid,
+                )
+            };
+        let delta = self.delta(changed.then_some(index).into_iter().collect())?;
+        let receipt = Receipt {
+            workspace_uid: Some(workspace_uid),
+            initial_session_uid,
+            ..self.receipt()
+        };
         self.intents.entry(principal).or_default().insert(
             intent,
             CommittedIntent {
@@ -261,12 +274,19 @@ struct MetadataRequest {
 
 enum Command {
     Snapshot(oneshot::Sender<Result<Snapshot>>),
-    SetOpen {
+    Mutate {
+        catalog_id: Option<String>,
         principal: String,
         intent: String,
         expected: u64,
-        operation: SetOpen,
+        operation: Mutation,
         reply: oneshot::Sender<Result<Receipt>>,
+    },
+    #[cfg(target_os = "macos")]
+    Activate {
+        paths: std::sync::Arc<import::ImportPaths>,
+        options: crate::iced_retirement::CatalogDrain,
+        reply: oneshot::Sender<Result<Snapshot>>,
     },
     TabMetadata(MetadataRequest),
 }
@@ -314,23 +334,57 @@ impl CatalogWriter {
         self.request(Command::Snapshot).await
     }
 
-    pub async fn set_open(
+    #[cfg(test)]
+    async fn set_open(
         &self,
         principal: String,
         intent: String,
         expected: u64,
         operation: SetOpen,
     ) -> Result<Receipt> {
+        self.mutate(
+            None,
+            principal,
+            intent,
+            expected,
+            Mutation::SetOpen(operation),
+        )
+        .await
+    }
+
+    pub async fn mutate(
+        &self,
+        catalog_id: Option<String>,
+        principal: String,
+        intent: String,
+        expected: u64,
+        operation: Mutation,
+    ) -> Result<Receipt> {
         if principal.is_empty() || intent.is_empty() {
             return Err(CatalogError::Invalid(
                 "catalog intent requires principal and ID".into(),
             ));
         }
-        self.request(|reply| Command::SetOpen {
+        self.request(|reply| Command::Mutate {
+            catalog_id,
             principal,
             intent,
             expected,
             operation,
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn activate(
+        &self,
+        paths: std::sync::Arc<import::ImportPaths>,
+        options: crate::iced_retirement::CatalogDrain,
+    ) -> Result<Snapshot> {
+        self.request(|reply| Command::Activate {
+            paths,
+            options,
             reply,
         })
         .await
@@ -372,7 +426,8 @@ fn run(lock: &StateLock, mut receiver: mpsc::Receiver<Command>, deltas: broadcas
                 });
                 let _ = reply.send(result);
             }
-            Command::SetOpen {
+            Command::Mutate {
+                catalog_id,
                 principal,
                 intent,
                 expected,
@@ -382,7 +437,7 @@ fn run(lock: &StateLock, mut receiver: mpsc::Receiver<Command>, deltas: broadcas
                 let result = disk::with_document_lock(lock, || {
                     let mut catalog = disk::load(lock)?;
                     let (receipt, delta, write) =
-                        catalog.set_open(principal, intent, expected, operation)?;
+                        catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
                     if write {
                         disk::save(lock, &catalog)?;
                     }
@@ -390,6 +445,24 @@ fn run(lock: &StateLock, mut receiver: mpsc::Receiver<Command>, deltas: broadcas
                     Ok(receipt)
                 });
                 let _ = reply.send(result);
+            }
+            #[cfg(target_os = "macos")]
+            Command::Activate {
+                paths,
+                options,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result =
+                        import::activate_on_writer(&paths, lock, &options, |_, _, _, _| {
+                            if reply.is_closed() {
+                                std::ops::ControlFlow::Break(())
+                            } else {
+                                std::ops::ControlFlow::Continue(())
+                            }
+                        });
+                    let _ = reply.send(result);
+                }
             }
             Command::TabMetadata(request) => {
                 let mut batch = vec![request];

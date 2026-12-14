@@ -1182,7 +1182,9 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
 /// connect timeout but no per-request timeout. HTTP/2 pings, even while
 /// idle, notice a connection that died silently (the Mac slept, the
 /// network changed) so a chat can reconnect.
-async fn connect_long_lived_channel(endpoint: &str) -> Result<Channel, RemoteAgentClientError> {
+pub(super) async fn connect_long_lived_channel(
+    endpoint: &str,
+) -> Result<Channel, RemoteAgentClientError> {
     let builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| RemoteAgentClientError::new(format!("invalid endpoint {endpoint}: {err}")))?
         .connect_timeout(Duration::from_secs(5))

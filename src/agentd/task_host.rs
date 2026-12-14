@@ -360,6 +360,28 @@ impl AgentTaskHost {
         self.lock.lock().unwrap().is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) async fn catalog_worker_identities(
+        &self,
+    ) -> std::collections::HashSet<crate::iced_retirement::OwnedWorker> {
+        let executor = self.executor.lock().await;
+        if !self.owns_tasks() {
+            return Default::default();
+        }
+        executor
+            .workers
+            .launch_identities()
+            .map(
+                |(task_id, session_id, identity)| crate::iced_retirement::OwnedWorker {
+                    task_id: task_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    pid: identity.pid,
+                    birth: identity.birth.clone(),
+                },
+            )
+            .collect()
+    }
+
     /// Read under the same lock as launches and completions, never a stale UI snapshot.
     pub async fn task_activity(&self) -> u64 {
         let exec = self.executor.lock().await;

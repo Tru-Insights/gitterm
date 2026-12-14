@@ -77,6 +77,11 @@ provider-session adoption and retain history while continuation is blocked.
 
 ## C. Admission, operations and receipts
 
+- Production registration requires a local-owner credential isolated from
+  shared-bearer file and terminal access. The starting base exposes
+  `ReadFile` and `StartSession` to the existing shared bearer.
+  Keep the catalog service available to isolated fixtures until the host can
+  enforce this principal boundary without removing supported remote actions.
 - Add the versioned catalog capability and snapshot/delta/mutation
   endpoints to `proto/` and the core client. Bind handshake and receipts
   to the installation and owning host. Use the proven local-owner credential

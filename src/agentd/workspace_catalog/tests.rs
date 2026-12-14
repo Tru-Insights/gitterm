@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::*;
 
-fn activation(root: &Path) -> Activation {
+pub(super) fn activation(root: &Path) -> Activation {
     Activation {
         source: root.join("historical-source"),
         source_identity: Some((41, 42)),
@@ -168,11 +168,12 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
     let second = enqueue(1, patch("0", "second"));
     let (reply, closed) = oneshot::channel();
     assert!(queue
-        .try_send(Command::SetOpen {
+        .try_send(Command::Mutate {
+            catalog_id: None,
             principal: "owner".into(),
             intent: "close".into(),
             expected: 2,
-            operation: open("row-0", false),
+            operation: Mutation::SetOpen(open("row-0", false)),
             reply,
         })
         .is_ok());
@@ -194,4 +195,82 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
     assert_eq!(closed.rows.len(), 1);
     assert_eq!(closed.rows[0].row["active"], false);
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn busy_document_lock_rejects_edit_without_publication_and_allows_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let lock =
+        StateLock::acquire_named(root.path(), gitterm_core::workspace_document::LOCK_FILE).unwrap();
+    let mut events = writer.subscribe();
+    let operation = Mutation::SetOpen(open("row-0", false));
+    let result = writer
+        .mutate(
+            Some(catalog.catalog_id.clone()),
+            "owner".into(),
+            "close".into(),
+            1,
+            operation.clone(),
+        )
+        .await;
+    assert_eq!(result, Err(CatalogError::Busy));
+    assert!(events.try_recv().is_err());
+    drop(lock);
+    let receipt = writer
+        .mutate(
+            Some(catalog.catalog_id),
+            "owner".into(),
+            "close".into(),
+            1,
+            operation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.revision, 2);
+    assert_eq!(events.try_recv().unwrap().rows.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
+    use gitterm_core::settings::WorkspaceColor;
+
+    let root = tempfile::tempdir().unwrap();
+    let first = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let work = root.path().join("work");
+    let operation = Mutation::CreateWorkspace {
+        parent: work.display().to_string(),
+        name: "A test workspace".into(),
+        color: WorkspaceColor::Lavender,
+        repos: Vec::new(),
+        decisions_repo: None,
+        initial_tab: Some(json!({"dir": "", "startup_command": "claude"})),
+    };
+    let intent = uuid::Uuid::new_v4().to_string();
+    let mut notices = writer.subscribe();
+    let create = || {
+        writer.mutate(
+            Some(first.catalog_id.clone()),
+            "owner".into(),
+            intent.clone(),
+            1,
+            operation.clone(),
+        )
+    };
+    let receipt = create().await.unwrap();
+    assert_eq!(create().await.unwrap(), receipt);
+    let delta = notices.try_recv().unwrap();
+    assert_eq!(delta.rows.len(), 1);
+    let row = &delta.rows[0].row;
+    assert_eq!(row["workspace_uid"], receipt.workspace_uid.unwrap());
+    assert_eq!(
+        row["tabs"][0]["session_uid"],
+        receipt.initial_session_uid.unwrap()
+    );
+    assert_eq!(row["tabs"][0]["startup_command"], "claude");
+    assert!(notices.try_recv().is_err());
+    assert_eq!(std::fs::read_dir(work).unwrap().count(), 1);
 }
