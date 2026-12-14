@@ -242,6 +242,7 @@ pub struct LaunchedSession {
     pub conversation: Option<HarnessConversationRef>,
     pub objective_delivery: ObjectiveDeliveryState,
     pub timestamp: String,
+    pub guarded_identity: Option<crate::tasks::LaunchIdentity>,
 }
 
 /// One step of queue promotion.
@@ -421,6 +422,30 @@ impl TaskHost {
         } = ticket;
         let saved = (|| {
             let store = self.store_mut().as_mut().ok_or(STORE_GONE)?;
+            if let Some(guard) = session.guarded_identity {
+                return store
+                    .publish_guarded_worker(
+                        &task_id,
+                        TaskSessionRecord {
+                            task_session_id: session_id.clone(),
+                            label: session.label,
+                            harness: session.harness,
+                            conversation: session.conversation,
+                            objective_delivery: session.objective_delivery,
+                            launch_identity: Some(guard),
+                            worker: Some(Box::new(crate::tasks::WorkerSessionFacts {
+                                guarded: true,
+                                ..Default::default()
+                            })),
+                            extra: Default::default(),
+                            created_at: session.timestamp.clone(),
+                            updated_at: session.timestamp.clone(),
+                        },
+                        worker.as_deref(),
+                        &session.timestamp,
+                    )
+                    .map_err(|error| error.to_string());
+            }
             let conversation = session.conversation.clone();
             let before = store.get(&task_id).cloned();
             store

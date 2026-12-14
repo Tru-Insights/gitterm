@@ -1049,6 +1049,7 @@ async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
         host.publish_launch(
             ticket,
             LaunchedSession {
+                guarded_identity: None,
                 label: if agent { "Worker" } else { "Terminal" }.into(),
                 harness,
                 conversation: None,

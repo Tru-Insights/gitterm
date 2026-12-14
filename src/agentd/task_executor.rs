@@ -177,7 +177,7 @@ impl Runs {
                 ExecutorEffect::WorkerHandoff { session_id, status } => {
                     if status != HandoffStatus::Progress {
                         exec.workers
-                            .worker_reported_live(&session_id, status == HandoffStatus::Done);
+                            .accept_worker_report(&session_id, status == HandoffStatus::Done);
                     }
                 }
                 ExecutorEffect::Run {

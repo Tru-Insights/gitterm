@@ -14216,6 +14216,7 @@ impl App {
             self.task_host.publish_launch(
                 ticket,
                 LaunchedSession {
+                    guarded_identity: None,
                     label: child_label.clone(),
                     harness: harness.clone(),
                     conversation,

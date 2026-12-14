@@ -433,7 +433,7 @@ impl TaskStore {
     pub fn upsert_session(
         &mut self,
         task_id: &str,
-        mut session: TaskSessionRecord,
+        session: TaskSessionRecord,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
         let mut task = self.get(task_id).cloned().ok_or_else(|| {
@@ -443,35 +443,7 @@ impl TaskStore {
                 format!("task {task_id} does not exist"),
             )
         })?;
-        if session.harness.is_some() {
-            task.harness = session.harness.clone();
-        }
-        if let Some(existing) = task
-            .sessions
-            .iter_mut()
-            .find(|existing| existing.task_session_id == session.task_session_id)
-        {
-            if session.worker.is_none() {
-                session.worker = existing.worker.take();
-            }
-            let mut extra = std::mem::take(&mut existing.extra);
-            extra.append(&mut session.extra);
-            session.extra = extra;
-            *existing = session;
-        } else {
-            task.sessions.push(session);
-        }
-        let starts: Vec<String> = task
-            .sessions
-            .iter()
-            .map(|session| session.created_at.clone())
-            .collect();
-        let progress = task.progress.get_or_insert_with(TaskProgress::default);
-        progress.last_activity_at = clamp_activity_to_session_start(
-            progress.last_activity_at.as_deref(),
-            starts.iter().map(String::as_str),
-        );
-        task.updated_at = timestamp.to_string();
+        update_task_session(&mut task, session, timestamp);
         self.replace(task)
     }
 
@@ -586,6 +558,12 @@ impl TaskStore {
                 status,
                 handoff: handoff.clone(),
             });
+            let lifecycle = match status {
+                WorkerReportStatus::Done => TaskLifecycle::Completed,
+                WorkerReportStatus::Blocked => TaskLifecycle::WaitingForInput,
+            };
+            update_task_lifecycle(task, lifecycle, None, timestamp)
+                .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
         }
         if let Some((id, status)) = report {
             let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
@@ -703,119 +681,11 @@ impl TaskStore {
         if current == target && last_error.is_none() {
             return Ok(false);
         }
-        let direct = current.can_transition_to(target);
-        let current_is_outcome = matches!(
-            current,
-            TaskLifecycle::Completed
-                | TaskLifecycle::Failed
-                | TaskLifecycle::Stopped
-                | TaskLifecycle::Interrupted
-        );
-        let via_running = (target.is_active() || !current_is_outcome)
-            && current.can_transition_to(TaskLifecycle::Running)
-            && TaskLifecycle::Running.can_transition_to(target);
-        if !(direct || via_running) {
-            return Err(TaskStoreError::new(
-                "record lifecycle signal in",
-                &self.path,
-                format!(
-                    "task {task_id} session signal cannot transition {current:?} to {target:?}"
-                ),
-            ));
-        }
         let mut candidate = self.document.clone();
         let task = &mut candidate.tasks[index];
-        task.lifecycle = target;
-        if let Some(state) = AttemptState::for_lifecycle(target) {
-            let active_index = task.attempts.iter().position(|item| item.state.is_active());
-            match (state.is_active(), active_index) {
-                (true, Some(existing)) => {
-                    task.attempts[existing].state = state;
-                }
-                (true, None) => {
-                    let attempt_id = uuid::Uuid::new_v4().simple().to_string();
-                    task.attempts.push(TaskExecutionAttempt {
-                        attempt_id: attempt_id.clone(),
-                        executor: task.executor.clone(),
-                        harness: task.harness.clone(),
-                        state,
-                        started_at: timestamp.to_string(),
-                        ended_at: None,
-                        extra: Default::default(),
-                        session_ref: None,
-                        failure: None,
-                    });
-                    task.active_attempt_id = Some(attempt_id);
-                }
-                (false, Some(existing)) => {
-                    let attempt = &mut task.attempts[existing];
-                    attempt.state = state;
-                    attempt.ended_at = Some(timestamp.to_string());
-                    if state == AttemptState::Failed {
-                        attempt.failure = last_error.clone();
-                    }
-                    task.active_attempt_id = None;
-                }
-                (false, None) if current != target => {
-                    // The hop case: the run happened unobserved and is already
-                    // over. Record it as an attempt that started and ended at
-                    // the moment we learned about it.
-                    task.attempts.push(TaskExecutionAttempt {
-                        attempt_id: uuid::Uuid::new_v4().simple().to_string(),
-                        executor: task.executor.clone(),
-                        harness: task.harness.clone(),
-                        state,
-                        started_at: timestamp.to_string(),
-                        ended_at: Some(timestamp.to_string()),
-                        extra: Default::default(),
-                        session_ref: None,
-                        failure: (state == AttemptState::Failed)
-                            .then(|| last_error.clone())
-                            .flatten(),
-                    });
-                }
-                (false, None) => {}
-            }
-        } else if let Some(existing) = task.attempts.iter().position(|item| item.state.is_active())
-        {
-            // A between-runs target (Ready via queue cancel) closes the
-            // attempt that never got to run.
-            let attempt = &mut task.attempts[existing];
-            attempt.state = AttemptState::Stopped;
-            attempt.ended_at = Some(timestamp.to_string());
-            task.active_attempt_id = None;
-        }
-        let has_new_detail = last_error.is_some();
-        if let Some(detail) = last_error {
-            task.last_error = Some(detail);
-        }
-        if target == TaskLifecycle::Failed {
-            task.attention = TaskAttention::raised(
-                TaskAttentionReason::ExecutionFailed,
-                &task.attention,
-                timestamp,
-            );
-        } else if target == TaskLifecycle::Completed && current != target {
-            // Completion is attention until the task is visited — the visit
-            // (not a glance at the rail) acknowledges it. The current==target
-            // guard keeps a repeated completion signal from re-marking a task
-            // the user already read.
-            task.attention = TaskAttention::raised(
-                TaskAttentionReason::CompletedUnread,
-                &task.attention,
-                timestamp,
-            );
-        } else if target.is_active() {
-            // The task is observably running again, so any failure/outcome
-            // attention from a previous attempt is superseded — otherwise the
-            // rail keeps shouting "Failed" over a healthy resumed session.
-            // The old detail stays recorded on the closed attempt's `failure`.
-            task.attention = TaskAttention::default();
-            if !has_new_detail {
-                task.last_error = None;
-            }
-        }
-        task.updated_at = timestamp.to_string();
+        update_task_lifecycle(task, target, last_error, timestamp).map_err(|error| {
+            TaskStoreError::new("record lifecycle signal in", &self.path, error)
+        })?;
         if current == TaskLifecycle::Queued && target == TaskLifecycle::Ready {
             for delegation in &mut candidate.delegations {
                 if delegation
@@ -1434,6 +1304,152 @@ impl TaskStore {
         self.commit_delegation(index, delegation)
     }
 
+    /// The guard cannot execute its provider until this publication succeeds.
+    pub(crate) fn publish_guarded_worker(
+        &mut self,
+        task_id: &str,
+        session: TaskSessionRecord,
+        delegation_id: Option<&str>,
+        timestamp: &str,
+    ) -> Result<(), TaskStoreError> {
+        const OPERATION: &str = "publish guarded worker in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        let launches_agent = session.harness.is_some() || session.conversation.is_some();
+        let session_id = session.task_session_id.clone();
+        if task
+            .sessions
+            .iter()
+            .any(|session| session.task_session_id == session_id && session.worker.is_some())
+        {
+            return Err(error(format!(
+                "task {task_id} already has worker session {session_id}"
+            )));
+        }
+        if let Some(id) = delegation_id {
+            let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
+            let DelegationChild::TaskSession {
+                task_id: child,
+                task_session_id,
+                conversation,
+                ..
+            } = &mut delegation.child
+            else {
+                return Err(error(format!("delegation {id} has no task-session worker")));
+            };
+            let previous_live = task_session_id.as_deref().is_some_and(|id| {
+                task.sessions.iter().any(|session| {
+                    session.task_session_id == id
+                        && session
+                            .worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.exit.is_none())
+                })
+            });
+            if child != task_id
+                || previous_live
+                || delegation.result.is_some()
+                || !delegation.status.accepts_completion()
+            {
+                return Err(error(format!(
+                    "delegation {id} is no longer waiting to start task {task_id}"
+                )));
+            }
+            *task_session_id = Some(session_id.clone());
+            *conversation = session.conversation.clone();
+            delegation.status = DelegationStatus::Running;
+            delegation.time_limit_deadline_unix_ms = delegation
+                .options
+                .time_limit_minutes
+                .map(|minutes| worker_deadline(timestamp, minutes))
+                .transpose()
+                .map_err(error)?;
+            delegation.updated_at = timestamp.to_string();
+            candidate.delegations[index] = delegation;
+        }
+        update_task_session(task, session, timestamp);
+        if launches_agent {
+            if task.worktree.state == TaskWorktreeState::Ready
+                && matches!(
+                    task.lifecycle,
+                    TaskLifecycle::Draft | TaskLifecycle::Preparing
+                )
+            {
+                task.lifecycle = TaskLifecycle::Ready;
+            }
+            update_task_lifecycle(task, TaskLifecycle::Running, None, timestamp).map_err(error)?;
+            if let Some(active) = task.attempts.iter_mut().find(|attempt| {
+                Some(attempt.attempt_id.as_str()) == task.active_attempt_id.as_deref()
+            }) {
+                active.session_ref.get_or_insert(session_id);
+            }
+        }
+        self.commit_candidate(candidate)
+    }
+
+    /// The guard's proof and the task outcome publish together. The caller
+    /// keeps the receipt until this succeeds, so a failed write is retryable.
+    pub(crate) fn record_guarded_exit(
+        &mut self,
+        task_id: &str,
+        receipt: &WorkerExitReceipt,
+        timestamp: &str,
+    ) -> Result<(), TaskStoreError> {
+        const OPERATION: &str = "commit guarded worker exit in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        if self
+            .get(task_id)
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|session| receipt.matches(session))
+            })
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| worker.exit.is_some())
+        {
+            return Ok(());
+        }
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        let session = task
+            .sessions
+            .iter_mut()
+            .find(|session| receipt.matches(session))
+            .ok_or_else(|| {
+                error(format!(
+                    "worker receipt does not match task {task_id} session {}",
+                    receipt.session_id
+                ))
+            })?;
+        let worker = session
+            .worker
+            .as_mut()
+            .expect("matched worker receipt has guard facts");
+        worker.exit = Some(receipt.disposition);
+        session.updated_at = timestamp.into();
+        let active_for_session = task.attempts.iter().any(|attempt| {
+            attempt.state.is_active() && attempt.session_ref.as_deref() == Some(&receipt.session_id)
+        });
+        if active_for_session && worker.report.is_none() {
+            let target = if receipt.disposition == WorkerExitDisposition::Interrupted {
+                TaskLifecycle::Interrupted
+            } else {
+                TaskLifecycle::Stopped
+            };
+            update_task_lifecycle(task, target, None, timestamp).map_err(error)?;
+        }
+        self.commit_candidate(candidate)
+    }
+
     /// Implementation delegations still open on `task_id` (a worker may
     /// still report: requested, running, interrupted or blocked), newest
     /// first.
@@ -1807,6 +1823,155 @@ impl TaskStore {
         }
         Ok(())
     }
+}
+
+fn update_task_session(task: &mut TaskRecord, mut session: TaskSessionRecord, timestamp: &str) {
+    if session.harness.is_some() {
+        task.harness = session.harness.clone();
+    }
+    if let Some(existing) = task
+        .sessions
+        .iter_mut()
+        .find(|existing| existing.task_session_id == session.task_session_id)
+    {
+        if session.worker.is_none() {
+            session.worker = existing.worker.take();
+        }
+        let mut extra = std::mem::take(&mut existing.extra);
+        extra.append(&mut session.extra);
+        session.extra = extra;
+        *existing = session;
+    } else {
+        task.sessions.push(session);
+    }
+    let starts = task
+        .sessions
+        .iter()
+        .map(|session| session.created_at.as_str());
+    let progress = task.progress.get_or_insert_with(TaskProgress::default);
+    progress.last_activity_at =
+        clamp_activity_to_session_start(progress.last_activity_at.as_deref(), starts);
+    task.updated_at = timestamp.to_string();
+}
+
+fn update_task_lifecycle(
+    task: &mut TaskRecord,
+    target: TaskLifecycle,
+    last_error: Option<String>,
+    timestamp: &str,
+) -> Result<(), String> {
+    let current = task.lifecycle;
+    if current == target && last_error.is_none() {
+        return Ok(());
+    }
+    let direct = current.can_transition_to(target);
+    let current_is_outcome = matches!(
+        current,
+        TaskLifecycle::Completed
+            | TaskLifecycle::Failed
+            | TaskLifecycle::Stopped
+            | TaskLifecycle::Interrupted
+    );
+    let via_running = (target.is_active() || !current_is_outcome)
+        && current.can_transition_to(TaskLifecycle::Running)
+        && TaskLifecycle::Running.can_transition_to(target);
+    if !(direct || via_running) {
+        return Err(format!(
+            "task {} session signal cannot transition {current:?} to {target:?}",
+            task.task_id
+        ));
+    }
+    task.lifecycle = target;
+    if let Some(state) = AttemptState::for_lifecycle(target) {
+        let active_index = task.attempts.iter().position(|item| item.state.is_active());
+        match (state.is_active(), active_index) {
+            (true, Some(existing)) => {
+                task.attempts[existing].state = state;
+            }
+            (true, None) => {
+                let attempt_id = uuid::Uuid::new_v4().simple().to_string();
+                task.attempts.push(TaskExecutionAttempt {
+                    attempt_id: attempt_id.clone(),
+                    executor: task.executor.clone(),
+                    harness: task.harness.clone(),
+                    state,
+                    started_at: timestamp.to_string(),
+                    ended_at: None,
+                    extra: Default::default(),
+                    session_ref: None,
+                    failure: None,
+                });
+                task.active_attempt_id = Some(attempt_id);
+            }
+            (false, Some(existing)) => {
+                let attempt = &mut task.attempts[existing];
+                attempt.state = state;
+                attempt.ended_at = Some(timestamp.to_string());
+                if state == AttemptState::Failed {
+                    attempt.failure = last_error.clone();
+                }
+                task.active_attempt_id = None;
+            }
+            (false, None) if current != target => {
+                // The hop case: the run happened unobserved and is already
+                // over. Record it as an attempt that started and ended at
+                // the moment we learned about it.
+                task.attempts.push(TaskExecutionAttempt {
+                    attempt_id: uuid::Uuid::new_v4().simple().to_string(),
+                    executor: task.executor.clone(),
+                    harness: task.harness.clone(),
+                    state,
+                    started_at: timestamp.to_string(),
+                    ended_at: Some(timestamp.to_string()),
+                    extra: Default::default(),
+                    session_ref: None,
+                    failure: (state == AttemptState::Failed)
+                        .then(|| last_error.clone())
+                        .flatten(),
+                });
+            }
+            (false, None) => {}
+        }
+    } else if let Some(existing) = task.attempts.iter().position(|item| item.state.is_active()) {
+        // A between-runs target (Ready via queue cancel) closes the
+        // attempt that never got to run.
+        let attempt = &mut task.attempts[existing];
+        attempt.state = AttemptState::Stopped;
+        attempt.ended_at = Some(timestamp.to_string());
+        task.active_attempt_id = None;
+    }
+    let has_new_detail = last_error.is_some();
+    if let Some(detail) = last_error {
+        task.last_error = Some(detail);
+    }
+    if target == TaskLifecycle::Failed {
+        task.attention = TaskAttention::raised(
+            TaskAttentionReason::ExecutionFailed,
+            &task.attention,
+            timestamp,
+        );
+    } else if target == TaskLifecycle::Completed && current != target {
+        // Completion is attention until the task is visited — the visit
+        // (not a glance at the rail) acknowledges it. The current==target
+        // guard keeps a repeated completion signal from re-marking a task
+        // the user already read.
+        task.attention = TaskAttention::raised(
+            TaskAttentionReason::CompletedUnread,
+            &task.attention,
+            timestamp,
+        );
+    } else if target.is_active() {
+        // The task is observably running again, so any failure/outcome
+        // attention from a previous attempt is superseded — otherwise the
+        // rail keeps shouting "Failed" over a healthy resumed session.
+        // The old detail stays recorded on the closed attempt's `failure`.
+        task.attention = TaskAttention::default();
+        if !has_new_detail {
+            task.last_error = None;
+        }
+    }
+    task.updated_at = timestamp.to_string();
+    Ok(())
 }
 
 pub use crate::atomic_file::replace_file_atomically;

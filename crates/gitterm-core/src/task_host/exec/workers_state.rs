@@ -40,6 +40,9 @@ pub(super) struct Launched {
     pub exited: bool,
     pub identity: Option<LaunchIdentity>,
     pub identity_persisted: bool,
+    pub guarded: bool,
+    pub guarding_delegation: Option<String>,
+    pub reported_final: bool,
     pub watchdog_reported: bool,
     pub prompt: PromptWatch,
 }
@@ -83,8 +86,25 @@ impl WorkersState {
             .get(session)
             .is_some_and(|worker| worker.needs_input)
     }
+    pub fn accept_worker_report(&mut self, session: &str, done: bool) {
+        if let Some(worker) = self
+            .launched
+            .get_mut(session)
+            .filter(|worker| worker.guarded)
+        {
+            worker.reported_final = true;
+            worker.live = None;
+            worker.needs_input = false;
+        } else {
+            self.worker_reported_live(session, done);
+        }
+    }
+
     pub fn worker_reported_live(&mut self, session: &str, done: bool) {
         if let Some(worker) = self.launched.get_mut(session) {
+            if worker.reported_final {
+                return;
+            }
             worker.live = (!done).then_some(TaskSessionLiveState::AwaitingInput);
             if !done {
                 worker.needs_input = true;
@@ -95,7 +115,7 @@ impl WorkersState {
         if let Some(worker) = self
             .launched
             .get_mut(session)
-            .filter(|worker| worker.task_id == task && !worker.exited)
+            .filter(|worker| worker.task_id == task && !worker.exited && !worker.reported_final)
         {
             worker.live = Some(TaskSessionLiveState::AwaitingInput);
             worker.needs_input = true;

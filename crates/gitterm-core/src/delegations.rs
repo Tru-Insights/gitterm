@@ -3048,8 +3048,17 @@ mod tests {
                 let path = root.path().join("tasks.json");
                 let mut store = TaskStore::load(&path).unwrap();
                 let mut task = crate::delegation_test_support::test_task("task-1", root.path());
+                task.lifecycle = crate::tasks::TaskLifecycle::Ready;
                 task.sessions.push(session("session-1"));
                 store.insert(task).unwrap();
+                store
+                    .record_lifecycle_signal(
+                        "task-1",
+                        crate::tasks::TaskLifecycle::Running,
+                        None,
+                        "t0",
+                    )
+                    .unwrap();
                 let delegation_id = delegated.then(|| {
                     let delegation = Delegation::new_requested(
                         worker_delegation(

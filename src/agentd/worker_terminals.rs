@@ -1,6 +1,8 @@
 //! Headless task workers hosted by the agent's ordinary attachable PTY sessions.
 use std::{
     collections::HashSet,
+    io::Write,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -35,6 +37,7 @@ pub struct AgentWorkerTerminals {
     workers: Arc<Mutex<WorkerRegistry>>,
     exit_tx: mpsc::UnboundedSender<WorkerExit>,
     exit_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkerExit>>>,
+    receipt_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -51,7 +54,57 @@ impl AgentWorkerTerminals {
             workers: Arc::new(Mutex::new(WorkerRegistry::default())),
             exit_tx,
             exit_rx: Mutex::new(Some(exit_rx)),
+            receipt_dir: None,
         }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn with_guard(
+        sessions: Arc<SessionManager>,
+        agent_root: &std::path::Path,
+    ) -> Result<Self, String> {
+        let mut terminals = Self::new(sessions);
+        let path = agent_root.join("worker-exit-receipts");
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        match directory.create(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => {
+                return Err(format!(
+                    "create worker receipt directory {}: {error}",
+                    path.display()
+                ))
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "inspect worker receipt directory {}: {error}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "worker receipt directory is not a directory: {}",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "worker receipt directory must belong to the agent with mode 0700: {}",
+                    path.display()
+                ));
+            }
+        }
+        terminals.receipt_dir = Some(path);
+        Ok(terminals)
     }
 
     pub(super) fn ids(&self) -> Vec<WorkerId> {
@@ -68,7 +121,16 @@ impl AgentWorkerTerminals {
     pub(super) async fn shutdown(&self) -> Result<(), String> {
         self.workers.lock().expect("workers poisoned").stopped = true;
         let mut errors = Vec::new();
-        for id in self.ids() {
+        let ids = self.ids();
+        if self.receipt_dir.is_some() {
+            // Signal all guards before joining. Their grace periods overlap.
+            for id in &ids {
+                if let Ok(worker) = self.worker(id) {
+                    worker.stop_now();
+                }
+            }
+        }
+        for id in ids {
             match self.child_identity(&id) {
                 Ok(Some(identity)) => {
                     if let Err(error) = self.terminate(&id, &identity, Duration::from_secs(2)).await
@@ -120,6 +182,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
             let launch = WorkerLaunch {
                 session_id,
                 exit_tx: self.exit_tx.clone(),
+                receipt_dir: self.receipt_dir.clone(),
             };
             let workers = self.workers.clone();
             tokio::task::spawn_blocking(move || {
@@ -178,6 +241,69 @@ impl WorkerTerminals for AgentWorkerTerminals {
             },
             None => WorkerState::Running,
         })
+    }
+
+    fn uses_worker_guard(&self) -> bool {
+        self.receipt_dir.is_some()
+    }
+
+    fn admit_provider(&self, id: &str) -> Result<(), String> {
+        let worker = self.worker(id)?;
+        let mut state = worker.child.lock().expect("worker child poisoned");
+        if let Some(guard) = &mut state.guard {
+            if guard.started {
+                return Ok(());
+            }
+            guard
+                .pipe
+                .as_mut()
+                .ok_or("worker guard already stopped")?
+                .write_all(b"g")
+                .map_err(|error| format!("admit provider for {id}: {error}"))?;
+            guard.started = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn guarded_exit_receipt(
+        &self,
+        session: &str,
+    ) -> Result<Option<gitterm_core::tasks::WorkerExitReceipt>, String> {
+        let Some(root) = &self.receipt_dir else {
+            return Ok(None);
+        };
+        let path = super::worker_guard::receipt_path(root, session);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let receipt: gitterm_core::tasks::WorkerExitReceipt =
+                    serde_json::from_slice(&bytes).map_err(|error| {
+                        format!("decode worker receipt {}: {error}", path.display())
+                    })?;
+                if receipt.session_id != session {
+                    return Err(format!(
+                        "worker receipt names another session: {}",
+                        path.display()
+                    ));
+                }
+                Ok(Some(receipt))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("read worker receipt {}: {error}", path.display())),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn consume_guarded_exit(&self, session: &str) -> Result<(), String> {
+        let Some(root) = &self.receipt_dir else {
+            return Ok(());
+        };
+        let path = super::worker_guard::receipt_path(root, session);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("remove worker receipt {}: {error}", path.display())),
+        }
     }
 
     fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String> {
@@ -261,10 +387,11 @@ pub(crate) fn spawn_worker_child(
     argv: &[String],
     env: &[(String, String)],
     cwd: &std::path::Path,
+    launch: &WorkerLaunch,
 ) -> Result<std::process::Child, String> {
     use std::{
         ffi::CStr,
-        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd, process::CommandExt},
     };
     let fd = master
         .as_raw_fd()
@@ -290,17 +417,33 @@ pub(crate) fn spawn_worker_child(
         .write(true)
         .open(std::ffi::OsStr::from_bytes(path.to_bytes()))
         .map_err(|error| format!("open worker PTY slave: {error}"))?;
-    let mut command = std::process::Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env.iter().cloned())
-        .stdin(
+    use std::process::{Command, Stdio};
+    let guarded = launch.receipt_dir.is_some();
+    let mut command = if let Some(receipts) = &launch.receipt_dir {
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("locate agent worker guard: {error}"))?;
+        let mut guard = Command::new(executable);
+        guard
+            .arg(super::worker_guard::ENTRY)
+            .arg(std::process::id().to_string())
+            .arg(receipts)
+            .arg(&launch.session_id)
+            .args(argv)
+            .stdin(Stdio::piped());
+        guard
+    } else {
+        let mut provider = Command::new(&argv[0]);
+        provider.args(&argv[1..]).stdin(
             slave
                 .try_clone()
                 .map_err(|error| format!("clone worker stdin: {error}"))?,
-        )
+        );
+        provider
+    };
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().cloned())
         .stdout(
             slave
                 .try_clone()
@@ -310,7 +453,7 @@ pub(crate) fn spawn_worker_child(
     // Match portable-pty's launch provenance. All descriptors are CLOEXEC;
     // only async-signal-safe operations run between fork and exec.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             for signal in [
                 libc::SIGCHLD,
                 libc::SIGHUP,
@@ -321,17 +464,33 @@ pub(crate) fn spawn_worker_child(
             ] {
                 libc::signal(signal, libc::SIG_DFL);
             }
-            if libc::setsid() == -1
-                || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
-            {
+            let terminal = if guarded {
+                libc::STDOUT_FILENO
+            } else {
+                libc::STDIN_FILENO
+            };
+            if libc::setsid() == -1 || libc::ioctl(terminal, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    command
+    let mut child = command
         .spawn()
-        .map_err(|error| format!("spawn worker {}: {error}", argv[0]))
+        .map_err(|error| format!("spawn worker {}: {error}", argv[0]))?;
+    if let Some(input) = &child.stdin {
+        let fd = input.as_raw_fd();
+        // libstd prepares the pipe before exec. Keep this invariant explicit
+        // for the serving process's writer as well.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let error = std::io::Error::last_os_error();
+            drop(child.stdin.take());
+            // This is before admission, so the guard cannot have started a provider.
+            let _ = child.wait();
+            return Err(format!("make worker guard pipe close-on-exec: {error}"));
+        }
+    }
+    Ok(child)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -340,6 +499,7 @@ pub(crate) fn spawn_worker_child(
     _argv: &[String],
     _env: &[(String, String)],
     _cwd: &std::path::Path,
+    _launch: &WorkerLaunch,
 ) -> Result<std::process::Child, String> {
     Err("worker PTY launch is supported on macOS and Linux".into())
 }
@@ -347,6 +507,7 @@ pub(crate) fn spawn_worker_child(
 pub(crate) struct WorkerLaunch {
     pub session_id: String,
     pub exit_tx: mpsc::UnboundedSender<WorkerExit>,
+    pub receipt_dir: Option<PathBuf>,
 }
 
 pub(crate) struct WorkerSession {
@@ -360,6 +521,12 @@ struct ChildState {
     pid: u32,
     identity: Option<LaunchIdentity>,
     terminating_until: Option<Instant>,
+    guard: Option<GuardControl>,
+}
+
+struct GuardControl {
+    pipe: Option<std::process::ChildStdin>,
+    started: bool,
 }
 
 impl WorkerSession {
@@ -371,14 +538,19 @@ impl WorkerSession {
             .is_none()
     }
 
-    pub fn new(child: std::process::Child, cols: u16, rows: u16) -> Self {
+    pub fn new(mut child: std::process::Child, cols: u16, rows: u16) -> Self {
         let pid = child.id();
+        let guard = child.stdin.take().map(|pipe| GuardControl {
+            pipe: Some(pipe),
+            started: false,
+        });
         let state = ChildState {
             child: Some(child),
             code: None,
             pid,
             identity: None,
             terminating_until: None,
+            guard,
         };
         Self {
             screen: Arc::new(Mutex::new(Term::new(
@@ -417,11 +589,12 @@ impl WorkerSession {
     pub(crate) fn discard_unpublished(&self) {
         #[cfg(unix)]
         {
-            let state = self.child.lock().expect("worker child poisoned");
+            let mut state = self.child.lock().expect("worker child poisoned");
             // Only startup uses this, before an id escapes. Our fresh unreaped
             // child and setsid provenance reserve this group even if birth
             // capture failed. Published termination still requires its birth.
-            if state.child.is_some()
+            if !state.request_guard_stop()
+                && state.child.is_some()
                 && unsafe { libc::killpg(state.pid as i32, libc::SIGKILL) } != 0
             {
                 let error = std::io::Error::last_os_error();
@@ -442,10 +615,12 @@ impl WorkerSession {
             if state.identity.as_ref() != Some(expected) {
                 return Err("refuse worker termination: launch identity mismatch".into());
             }
-            state
-                .signal(libc_signal_term())
-                .map_err(|e| format!("send worker TERM: {e}"))?;
-            state.terminating_until = Some(Instant::now() + grace);
+            if !state.request_guard_stop() {
+                state
+                    .signal(libc_signal_term())
+                    .map_err(|e| format!("send worker TERM: {e}"))?;
+                state.terminating_until = Some(Instant::now() + grace);
+            }
         }
         loop {
             {
@@ -472,7 +647,9 @@ impl WorkerSession {
         if state.child.is_none() {
             return Ok(());
         }
-        state.signal(libc_signal_kill())?;
+        if !state.request_guard_stop() {
+            state.signal(libc_signal_kill())?;
+        }
         state.terminating_until = None;
         Ok(())
     }
@@ -495,8 +672,10 @@ impl WorkerSession {
                     {
                         // End descendants before releasing the PGID reservation,
                         // even if they kept the PTY open after the leader exited.
-                        if let Err(error) = state.signal(libc_signal_kill()) {
-                            eprintln!("[worker] clean up group {}: {error}", state.pid);
+                        if state.guard.is_none() {
+                            if let Err(error) = state.signal(libc_signal_kill()) {
+                                eprintln!("[worker] clean up group {}: {error}", state.pid);
+                            }
                         }
                         let code = state
                             .child
@@ -525,6 +704,17 @@ impl WorkerSession {
 }
 
 impl ChildState {
+    fn request_guard_stop(&mut self) -> bool {
+        let Some(guard) = &mut self.guard else {
+            return false;
+        };
+        if let Some(mut pipe) = guard.pipe.take() {
+            // Close the writer even when the guard already exited.
+            let _ = pipe.write_all(b"s");
+        }
+        true
+    }
+
     #[cfg(unix)]
     fn signal(&self, signal: i32) -> Result<(), String> {
         if self.child.is_none() {
@@ -644,13 +834,15 @@ fn macos_group_has_live_members(leader: u32) -> Result<bool, String> {
 impl Drop for ChildState {
     fn drop(&mut self) {
         if self.child.is_some() {
-            if let Err(error) = self.signal(libc_signal_kill()) {
-                eprintln!("[worker] clean up partial launch {}: {error}", self.pid);
-                // Spawn provenance and this unreaped child reserve the group
-                // even when identity capture itself failed during setup.
-                #[cfg(unix)]
-                unsafe {
-                    libc::killpg(self.pid as i32, libc::SIGKILL);
+            if !self.request_guard_stop() {
+                if let Err(error) = self.signal(libc_signal_kill()) {
+                    eprintln!("[worker] clean up partial launch {}: {error}", self.pid);
+                    // Spawn provenance and this unreaped child reserve the group
+                    // even when identity capture itself failed during setup.
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::killpg(self.pid as i32, libc::SIGKILL);
+                    }
                 }
             }
             if let Some(child) = &mut self.child {
@@ -663,7 +855,7 @@ impl Drop for ChildState {
 }
 
 #[cfg(unix)]
-fn child_exited(pid: u32) -> Result<bool, String> {
+pub(super) fn child_exited(pid: u32) -> Result<bool, String> {
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     loop {
         let result = unsafe {

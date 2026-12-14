@@ -53,6 +53,24 @@ pub trait WorkerTerminals: Send + Sync {
     fn screen_text(&self, id: &str) -> Result<String, String>;
     /// Current child lifecycle; an unknown id is an error, never "exited".
     fn state(&self, id: &str) -> Result<WorkerState, String>;
+
+    /// Guarded terminals keep their provider behind this gate until the launch
+    /// and the caller registration are published.
+    fn uses_worker_guard(&self) -> bool {
+        false
+    }
+    fn admit_provider(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn guarded_exit_receipt(
+        &self,
+        _session: &str,
+    ) -> Result<Option<crate::tasks::WorkerExitReceipt>, String> {
+        Ok(None)
+    }
+    fn consume_guarded_exit(&self, _session: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// PID + birth captured at spawn, before reaping. None means no live child;
     /// a PID alone (or read from a stale file) never grants signal authority.
     fn child_identity(&self, id: &str) -> Result<Option<LaunchIdentity>, String>;

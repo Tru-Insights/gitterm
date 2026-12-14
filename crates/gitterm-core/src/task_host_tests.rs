@@ -258,6 +258,7 @@ impl Drop for Child {
 
 fn session() -> LaunchedSession {
     LaunchedSession {
+        guarded_identity: None,
         label: "Fake".into(),
         harness: None,
         conversation: None,

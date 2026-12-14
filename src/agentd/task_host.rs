@@ -174,7 +174,10 @@ impl AgentTaskHost {
             Vec::new()
         };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
+        #[cfg(test)]
         let terminals = AgentWorkerTerminals::new(sessions);
+        #[cfg(not(test))]
+        let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
         let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
         task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
@@ -320,12 +323,13 @@ impl AgentTaskHost {
                 }
             };
             tokio::join!(runs.shutdown(), drain_publishes, drain_cleanups);
-            if let Err(error) = executor.lock().await.terminals.shutdown().await {
+            let mut exec = executor.lock().await;
+            if let Err(error) = exec.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
                 return Err(error);
             }
-            Ok(())
+            exec.drain_worker_exits().map(|_| ())
         });
         let mcp = tokio::spawn(async move {
             if let Err(error) = mcp.run().await {

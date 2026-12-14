@@ -11,6 +11,8 @@ pub mod sessions;
 
 pub mod local_host;
 pub mod mcp_proxy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod worker_guard;
 pub mod worker_terminals;
 
 mod browser_host;
