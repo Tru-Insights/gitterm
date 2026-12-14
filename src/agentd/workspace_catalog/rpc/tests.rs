@@ -385,3 +385,112 @@ async fn desktop_tabs_keep_private_fields_on_the_host_and_reject_phone_access() 
     assert_eq!(tab["startup_command"], "show private-startup-argument");
     assert_eq!(tab["opaque_tab"]["history"], serde_json::json!([1, 2, 3]));
 }
+
+#[tokio::test]
+async fn legacy_tabs_import_only_on_the_owner_and_keep_the_host_inventory_on_retry() {
+    use serde_json::json;
+
+    let mut fixture = Fixture::start().await;
+    let root = fixture._temp.path().canonicalize().unwrap();
+    let home = root.join("mini-home");
+    let laptop_path = root.join("legacy-home-alias");
+    std::fs::create_dir(&home).unwrap();
+    std::os::unix::fs::symlink(&home, &laptop_path).unwrap();
+    let create = fixture.mutation(Mutation::OpenFolder {
+        directory: home.to_string_lossy().into_owned(),
+        name: Some("Mini scratch".into()),
+        initial_tab: None,
+    });
+    let workspace = fixture
+        .client
+        .mutate(authenticated("fixture-owner", create))
+        .await
+        .unwrap()
+        .into_inner();
+    let import = |id: String, startup: &str, bottom_terminals: Vec<serde_json::Value>| {
+        Mutation::ImportLegacyTabs {
+            workspace_uid: workspace.workspace_uid.clone(),
+            import_id: id,
+            settings: json!({"run_command":"cargo run"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            tabs: vec![json!({
+                "dir": laptop_path,
+                "session_uid": "older-conversation",
+                "startup_command": startup
+            })],
+            bottom_terminals,
+        }
+    };
+    let initial = import(
+        uuid::Uuid::new_v4().to_string(),
+        "codex resume fixture",
+        vec![],
+    );
+    let mut initial = fixture.mutation(initial);
+    initial.revision = workspace.revision;
+    assert_eq!(
+        fixture
+            .client
+            .mutate(authenticated("fixture-shared", initial.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    let first = fixture
+        .client
+        .mutate(authenticated("fixture-owner", initial))
+        .await
+        .unwrap()
+        .into_inner();
+    let legacy = import(
+        uuid::Uuid::new_v4().to_string(),
+        "duplicate must not replace the host tab",
+        vec![json!({"dir": laptop_path, "opaque_bottom": true})],
+    );
+    let mut update = fixture.mutation(legacy.clone());
+    update.revision = first.revision;
+    let saved = fixture
+        .client
+        .mutate(authenticated("fixture-owner", update))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut retry = fixture.mutation(legacy);
+    retry.revision = saved.revision;
+    let repeated = fixture
+        .client
+        .mutate(authenticated("fixture-owner", retry))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(repeated.revision, saved.revision);
+
+    let full = fixture
+        .client
+        .snapshot(authenticated("fixture-owner", CatalogSnapshotRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let document: serde_json::Value = serde_json::from_slice(&full.document_json).unwrap();
+    let row = document["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["workspace_uid"] == workspace.workspace_uid)
+        .unwrap();
+    assert_eq!(row["run_command"], "cargo run");
+    assert_eq!(row["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(row["tabs"][0]["startup_command"], "codex resume fixture");
+    assert_eq!(row["bottom_terminals"].as_array().unwrap().len(), 1);
+    assert_eq!(row["bottom_terminals"][0]["opaque_bottom"], true);
+    assert!(row["bottom_terminals"][0].get("session_uid").is_none());
+    assert!(uuid::Uuid::parse_str(
+        row["bottom_terminals"][0]["catalog_tab_id"]
+            .as_str()
+            .unwrap()
+    )
+    .is_ok());
+}
