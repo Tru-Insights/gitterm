@@ -160,40 +160,41 @@ Implementation starts only after these are on `v6`:
   that same step. Item 5 cannot land before item 3: skipping `hold_source`
   while the desktop store still writes `settings.json` would leave an
   unfenced writer.
-- **Still to build, in this order** (each commit gate-green with
-  `CLIENT_STORES` empty; `["d","p"]` only in the last):
-  1. GPUI Keychain vault (`security-framework`, already in both lockfiles)
-     and the Live connect step: `stage4_client::open`, then
-     `ActivateDesktopState{gpui_root}` while P is not active, with the
-     "Moving settings" window and the new-installation trust prompt.
-  2. Shared settings view in core (move `settings_split::desktop_settings`
-     and `PRESENTATION_KEYS` there), a GPUI snapshot held in memory and
-     updated from both `Watch` streams, published to `host_view` so the
-     65 `load_iced_settings` reads and `desktop_store::read_settings` see
-     it (S1, S6, S7, S17 reads).
-  3. Writes: `save_view_preferences` and `save_global_geometry` become one
-     settings edit that splits changed keys into presentation and group
-     patches; chat picks → `RememberChatPick`; guidelines → `Patch`; the
-     `console_expanded` side write → presentation. Delete those GPUI uses
-     of `edit_settings`, and stop the desktop store loading or saving
-     settings in Live.
-  4. Presentation outbox (one coalesced patch per shard, 1–30 s backoff,
-     request-ID replay, `Aborted` dropped, 64 KB cap with the drop order,
-     quit barrier write) and `LayoutStore::save_async` for Live → shard
-     patch on settle; layout and selection reads from shards (I1–I4), the
-     collapsed groups (I5, I6), and the `DeviceViews` writer (I7).
-  5. `hold_source` skipped once D is active (item 5); `remember_live_source`
-     and the `live-activation.json` writer removed; `launch_mode` reads the
-     floor (I9, I13).
-  6. Preview: layout and presentation in memory only.
-  7. `tests/stage4_state_guard.rs`, `presentation_no_write_on_resize`,
-     `presentation_outbox`, `settled_selection_skips_catalog`, the GPUI half
-     of `old_writers_fenced`, and the idle budget with the Stage 4
-     assertion.
-  8. Agent: park → presentation. Review findings 9–11 and the first half
-     of 12. S14 profile apply still reads `profiles.json` in the desktop
-     store (nothing writes it); moving it to an agent-side catalog patch by
-     profile name is open.
+- Review findings 9–11 and the first half of 12 (`62fa2570`): sessions
+  below a raised floor end; `ActivateDesktopState` checks the GPUI file
+  digests; the fence registers before locking; saved terminals without a
+  UID are matched by cwd and command; corrupt P records go to recovery.
+  Core `stage4_settings` and `stage4_outbox`.
+- 2C items 1–3, most of 4, and 5 (the commit after `62fa2570`), all
+  gated on `stage4_live::enabled()`: the GPUI vault and connect step
+  with "Moving settings"; the settings snapshot published to `host_view`;
+  settings, chat picks, guidelines and the `console_expanded` write
+  through the agent; `DesktopStore` in agent-held mode (no settings
+  load, save or guidelines write); the outbox (debounced: one patch per
+  shard once changes settle); workspace layouts as shards (I1, I2);
+  `hold_source` and `remember_live_source` skipped; `launch_mode` reads
+  the floor (I9, I13).
+- **Still to build, in this order:**
+  1. **Selection and collapsed groups (I4–I6) need a design decision.**
+     Selection is not one write: catalog edits that create, open or move
+     a workspace also set `active_workspace`, and `data.rs` projects
+     `collapsed_issue_groups` from catalog rows. Moving them to the
+     global shard means overlaying the shard on the catalog document
+     wherever it reaches the app (startup and every catalog update) and
+     deciding whether those catalog edits still select in the catalog.
+     Options: (a) overlay at `DesktopStore` publish, catalog edits keep
+     selecting and the GPUI mirrors into the shard; (b) the agent stops
+     storing selection in the catalog (catalog contract change).
+  2. Remote views (I7): `DeviceViews` writes `remote-workspace-views.json`
+     on every catalog commit; it becomes the global shard's `remote_views`.
+  3. Preview: layout and presentation in memory only.
+  4. `tests/stage4_state_guard.rs`, `settled_selection_skips_catalog`,
+     the GPUI half of `old_writers_fenced`, and the idle budget with the
+     Stage 4 assertion.
+  5. Agent: park → presentation. S14 profile apply still reads
+     `profiles.json` in the desktop store (nothing writes it).
+  6. `CLIENT_STORES = ["d", "p"]`, deleting the pre-cutover write paths
+     that are now only gated.
   The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 
 ## 1. Inventory (done is measured against this list)

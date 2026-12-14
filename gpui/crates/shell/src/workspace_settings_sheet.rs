@@ -934,9 +934,17 @@ impl crate::Shell {
         });
         self.sync_settings_sheet_pending(cx);
         let root = store.0.root().to_path_buf();
-        let result = cx
-            .background_executor()
-            .spawn(async move { store.0.edit_workspace_settings(target, edit).wait_ordered() });
+        // Stage 4: the guidelines switches are the agent's `guidelines` group.
+        let guidelines = crate::stage4_live::save_guidelines_edit(cx, &edit);
+        let result = cx.background_executor().spawn(async move {
+            match guidelines {
+                Some(save) => {
+                    save()?;
+                    store.0.committed_workspaces().wait_ordered()
+                }
+                None => store.0.edit_workspace_settings(target, edit).wait_ordered(),
+            }
+        });
         cx.spawn_in(window, async move |shell, cx| {
             let result = result.await;
             _ = shell.update_in(cx, |shell, window, cx| {

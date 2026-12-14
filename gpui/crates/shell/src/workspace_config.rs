@@ -1207,6 +1207,16 @@ pub(crate) fn load_iced_settings() -> IcedSettings {
 
 /// Read authority only: no migration, directory creation, lease or write-back.
 pub(crate) fn load_iced_settings_from(config: &Path) -> IcedSettings {
+    // Stage 4: once the agent holds this root's settings (handoff D), the
+    // file is historical and Live reads the agent's snapshot in memory.
+    if let Some(view) = gitterm_core::host_view::current(config) {
+        return serde_json::to_value(&*view.settings)
+            .and_then(serde_json::from_value)
+            .unwrap_or_else(|error| {
+                eprintln!("Read the agent's host settings: {error}; using Iced defaults");
+                IcedSettings::default()
+            });
+    }
     let path = config.join("settings.json");
     let result = (|| -> Result<IcedSettings> {
         let bytes = std::fs::read(&path)

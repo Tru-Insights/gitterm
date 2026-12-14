@@ -122,6 +122,7 @@ pub mod settings;
 #[cfg(test)]
 mod small_parity_tests;
 pub mod spine;
+mod stage4_live;
 mod task_host;
 #[cfg(test)]
 mod task_host_tests;
@@ -2087,14 +2088,15 @@ impl Shell {
         });
         // Iced add_bottom_terminal also saves the expanded console setting.
         let settings = expand_console
-            .then(|| store.edit_settings(|settings| settings.console_expanded = true));
+            .then(|| stage4_live::save_settings(cx, |settings| settings.console_expanded = true))
+            .flatten();
         if !selection {
             self.owner
                 .update(cx, |owner, _| owner.workspace_save_pending = true);
         }
         let saved = cx.background_executor().spawn(async move {
             let file = receipt.wait_ordered();
-            let settings = settings.map(|receipt| receipt.wait()).transpose();
+            let settings = settings.map(|receipt| receipt()).transpose();
             (file, settings)
         });
         cx.spawn(async move |shell, cx| {
@@ -2897,9 +2899,19 @@ fn build_workspace(
     cx: &mut Context<Shell>,
 ) -> Result<WorkspaceDock> {
     let path = layout::workspace_layout_path(config_dir, &workspace.layout_key);
-    let mut store = match preview {
-        Some(guard) => LayoutStore::guarded(path, guard),
-        None => {
+    // Stage 4 Live: a workspace's layout is its device presentation shard,
+    // keyed as handoff P imported it; never the layout file.
+    let shard = cx.try_global::<stage4_live::Stage4Live>().map(|live| {
+        let key = data
+            .local_owner()
+            .and_then(|owner| owner.read(cx).iced_workspace(workspace.id).cloned())
+            .and_then(|saved| stage4_live::workspace_shard(&saved));
+        (live.clone(), key)
+    });
+    let mut store = match (shard, preview) {
+        (Some((live, shard)), _) => LayoutStore::presented(path, live, shard),
+        (None, Some(guard)) => LayoutStore::guarded(path, guard),
+        (None, None) => {
             #[cfg(test)]
             {
                 LayoutStore::new(path)
@@ -6583,27 +6595,57 @@ struct LiveStartup {
     desktop: gitterm_core::desktop_store::DesktopStore,
     workspaces: gitterm_core::workspace_config::WorkspacesFile,
     notice: Option<String>,
+    /// Stage 4: the agent's settings and this device's presentation.
+    stage4: Option<stage4_live::Stage4Live>,
+}
+
+/// Why Live startup is waiting for the owner.
+enum StartupWait {
+    Catalog(live_catalog_startup::Waiting),
+    Settings(stage4_live::ConnectError),
 }
 
 impl LiveStartup {
-    fn prepare(source: &std::path::Path, prepared: live_catalog_startup::Prepared) -> Result<Self> {
+    fn prepare(
+        source: &std::path::Path,
+        prepared: live_catalog_startup::Prepared,
+    ) -> Result<Result<Self, stage4_live::ConnectError>> {
         use gitterm_core::desktop_store::{DesktopStore, LoadState};
 
         let roots = preview::roots_from_environment(false)?;
         let mut lifetime = lifetime::Lifetime::check_startup(&roots)?;
-        lifetime.hold_source(source)?;
+        // Stage 4 (review finding 4): connect, and move the settings on first
+        // use, holding only this app's GPUI root lease with nothing mounted.
+        // From then on the agent holds the desktop `.task-host.lock` as its
+        // fence and this app never takes it: its settings and presentation
+        // writes all go through the agent.
+        let stage4 = if stage4_live::enabled() {
+            let agent_root = live_catalog_startup::live_agent_root()
+                .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
+            match stage4_live::connect(&agent_root, source, roots.root(), false) {
+                Ok(live) => Some(live),
+                Err(error) => return Ok(Err(error)),
+            }
+        } else {
+            lifetime.hold_source(source)?;
+            None
+        };
         let desktop = DesktopStore::with_workspace_catalog(
             lifetime.lock.clone(),
             source,
             prepared.backend,
             prepared.document,
+            stage4.is_some(),
         )
         .map_err(anyhow::Error::msg)?;
         let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;
-        let settings = match &snapshot.settings.loaded {
-            LoadState::Valid(settings) => serde_json::from_value(serde_json::to_value(settings)?)?,
-            LoadState::Missing => workspace_config::IcedSettings::default(),
-            LoadState::Refused(error) => {
+        let settings = match (&stage4, &snapshot.settings.loaded) {
+            (Some(live), _) => serde_json::from_value(serde_json::to_value(&*live.settings())?)?,
+            (None, LoadState::Valid(settings)) => {
+                serde_json::from_value(serde_json::to_value(settings)?)?
+            }
+            (None, LoadState::Missing) => workspace_config::IcedSettings::default(),
+            (None, LoadState::Refused(error)) => {
                 eprintln!("Live settings refused (saves disabled): {error}");
                 workspace_config::IcedSettings::default()
             }
@@ -6616,9 +6658,12 @@ impl LiveStartup {
             .for_gpui_live(),
         );
         let workspaces = live::startup_workspaces(&desktop)?;
-        live::remember_live_source(source)?;
-        let settings_refused = matches!(snapshot.settings.loaded, LoadState::Refused(_));
-        Ok(Self {
+        if stage4.is_none() {
+            live::remember_live_source(source)?;
+        }
+        let settings_refused =
+            stage4.is_none() && matches!(snapshot.settings.loaded, LoadState::Refused(_));
+        Ok(Ok(Self {
             settings,
             roots,
             lifetime,
@@ -6627,7 +6672,8 @@ impl LiveStartup {
             desktop,
             workspaces,
             notice: prepared.notice,
-        })
+            stage4,
+        }))
     }
 }
 
@@ -6690,15 +6736,24 @@ pub fn run(
             {
                 let source = source.clone();
                 move || match live_catalog_startup::open(&source) {
-                    Ok(prepared) => LiveStartup::prepare(&source, prepared).map(Ok),
-                    Err(waiting) => Ok(Err(waiting)),
+                    Ok(prepared) => LiveStartup::prepare(&source, prepared)
+                        .map(|prepared| prepared.map_err(StartupWait::Settings)),
+                    Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
                 }
             },
             move |prepared, cx| match prepared {
                 Ok(Ok(ready)) => open(Some(ready), cx),
                 Ok(Err(_)) if !live_requested => open(None, cx),
-                Ok(Err(waiting)) => {
+                Ok(Err(StartupWait::Catalog(waiting))) => {
                     if let Err(error) = live_catalog_startup::show_window(source, waiting, cx) {
+                        startup_failure::show(cx, &format!("{error:#}"));
+                    }
+                }
+                Ok(Err(StartupWait::Settings(stage4_live::ConnectError::UpdateApp(message)))) => {
+                    startup_failure::show(cx, &message)
+                }
+                Ok(Err(StartupWait::Settings(error))) => {
+                    if let Err(error) = stage4_live::show_window(source, error, cx) {
                         startup_failure::show(cx, &format!("{error:#}"));
                     }
                 }
@@ -6733,6 +6788,17 @@ fn open_shell(
         if let Some(ready) = live {
             // The connecting window can close while background preparation runs.
             let lifetime = ready.lifetime.publish()?;
+            if let Some(stage4) = ready.stage4 {
+                stage4.start();
+                let flushing = stage4.clone();
+                // The quit barrier: unsent presentation goes to the outbox
+                // file (bounded; an error is logged and quit goes on).
+                lifetime.barrier.register("stage4-presentation", move || {
+                    flushing.flush_outbox();
+                    Ok(())
+                });
+                cx.set_global(stage4);
+            }
             let draining = ready.desktop.clone();
             lifetime.barrier.register("desktop-store", move || {
                 if ready.settings_refused {

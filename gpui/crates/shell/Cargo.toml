@@ -38,6 +38,8 @@ objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKSnapshotConfiguration", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKFrameInfo", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "WKUserScript"] }
 raw-window-handle = "0.6"
+# Stage 4 desktop device secret in the login Keychain (also in the agent).
+security-framework = "3"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gitterm-core = { path = "../../../crates/gitterm-core", features = ["agent-host"] }

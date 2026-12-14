@@ -219,10 +219,13 @@ impl ChatPane {
         {
             return;
         }
-        let Some(store) = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .map(|store| store.0.clone())
-        else {
+        use gitterm_core::remote::protocol::v6::remember_chat_pick_request::Pick;
+        let pick = match change {
+            SettingChange::Model(model) => Pick::Model(model),
+            SettingChange::Effort(effort) => Pick::Effort(effort.unwrap_or_default()),
+            SettingChange::Mode(_) => return,
+        };
+        let Some(receipt) = crate::stage4_live::save_chat_pick(cx, pick) else {
             let view = self.view.clone();
             cx.defer(move |cx| {
                 view.update(cx, |view, cx| {
@@ -234,15 +237,10 @@ impl ChatPane {
             });
             return;
         };
-        let receipt = store.edit_settings(move |settings| match change {
-            SettingChange::Model(model) => settings.chat.remember_model(&model),
-            SettingChange::Effort(effort) => settings.chat.remember_effort(effort.as_deref()),
-            SettingChange::Mode(_) => {}
-        });
         cx.spawn(async move |pane, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { receipt.wait() })
+                .spawn(async move { receipt() })
                 .await;
             if let Err(error) = result {
                 let _ = pane.update(cx, |pane, cx| {

@@ -13,6 +13,10 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+/// A settings or guidelines edit reached the desktop store after handoff D.
+pub const SETTINGS_HELD_BY_AGENT: &str =
+    "This Mac's settings are held by its agent; the desktop settings file is historical";
+
 #[derive(Debug, Clone)]
 pub enum LoadState<T> {
     Missing,
@@ -50,6 +54,9 @@ use device_views::{host_only, DeviceViews};
 
 struct StoreState {
     snapshot: Snapshot,
+    /// Stage 4 (handoff D active): the agent holds the settings and the
+    /// guidelines switches. This store neither loads nor saves them.
+    settings_held_by_agent: bool,
     catalog: Option<CatalogOwner>,
     catalog_revision: u64,
     catalog_events: mpsc::Receiver<Result<CatalogWatchEvent, String>>,
@@ -323,23 +330,39 @@ impl DesktopStore {
             workspaces: load(&root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE)),
             settings: load(&root.join("settings.json")),
         };
-        Self::start(lock, root, snapshot, None)
+        Self::start(lock, root, snapshot, None, false)
     }
 
     /// The app's presentation lease serializes its settings writer. The agent
     /// owns workspace persistence under its separate catalog lease.
+    ///
+    /// With `settings_held_by_agent` (Stage 4, handoff D active) the
+    /// desktop `settings.json` and `agent-guidelines.json` are historical:
+    /// they are not read, and settings and guidelines edits are refused
+    /// with `SETTINGS_HELD_BY_AGENT` (the app sends them to the agent).
     pub fn with_workspace_catalog(
         presentation: Arc<StateLock>,
         source: &Path,
         backend: RemoteAgentBackend,
         initial: CatalogDocument,
+        settings_held_by_agent: bool,
     ) -> Result<Self, String> {
         let root = crate::state_lock::resolve_root(source).map_err(|error| error.to_string())?;
         let views = DeviceViews::open(presentation.root())?;
         let host =
             crate::remote::catalog::decode_document(&initial).map_err(|error| error.to_string())?;
         let workspaces = acknowledged(views.project(host, None));
-        let settings = load(&root.join("settings.json"));
+        let settings = if settings_held_by_agent {
+            FileState {
+                loaded: LoadState::Missing,
+                dirty: false,
+                error: None,
+                unknown: serde_json::Map::new(),
+                baseline: None,
+            }
+        } else {
+            load(&root.join("settings.json"))
+        };
         let catalog = CatalogOwner::new(backend.clone(), initial)?;
         Self::start(
             presentation,
@@ -349,6 +372,7 @@ impl DesktopStore {
                 settings,
             },
             Some((catalog, views, backend)),
+            settings_held_by_agent,
         )
     }
 
@@ -357,6 +381,7 @@ impl DesktopStore {
         root: PathBuf,
         snapshot: Snapshot,
         catalog_state: Option<(CatalogOwner, DeviceViews, RemoteAgentBackend)>,
+        settings_held_by_agent: bool,
     ) -> Result<Self, String> {
         let claim = Claim::new(lock.identity())?;
         let catalog = catalog_state.is_some();
@@ -392,6 +417,7 @@ impl DesktopStore {
                 let (_lock, _claim) = (lock, claim);
                 let mut state = StoreState {
                     snapshot,
+                    settings_held_by_agent,
                     catalog: owner,
                     catalog_revision,
                     catalog_events,
@@ -496,7 +522,18 @@ impl DesktopStore {
     }
 
     pub fn snapshot(&self) -> Receipt<Snapshot> {
-        self.submit(|state, _, _, _| Ok(state.snapshot.clone()))
+        self.submit(|state, root, _, _| {
+            let mut snapshot = state.snapshot.clone();
+            // Agent-held settings: the agent's view as published in this
+            // process (`host_view`), never the historical file.
+            if state.settings_held_by_agent {
+                snapshot.settings.loaded = match crate::host_view::current(root) {
+                    Some(view) => LoadState::Valid((*view.settings).clone()),
+                    None => LoadState::Missing,
+                };
+            }
+            Ok(snapshot)
+        })
     }
 
     /// Install the recovery notice listener before submitting workspace edits.
@@ -709,6 +746,9 @@ impl DesktopStore {
             Edit::GuidelinesEnabled(_) | Edit::GuidelinesRepo { .. }
         ) {
             return self.submit(move |state, root, _, _| {
+                if state.settings_held_by_agent {
+                    return Err(SETTINGS_HELD_BY_AGENT.into());
+                }
                 let file = match &state.workspaces.loaded {
                     LoadState::Valid(file) => file,
                     LoadState::Refused(error) => return Err(error.clone()),
@@ -794,6 +834,9 @@ impl DesktopStore {
         edit: impl FnOnce(&mut DesktopSettings) + Send + 'static,
     ) -> Receipt<()> {
         self.submit(move |state, root, _, _| {
+            if state.settings_held_by_agent {
+                return Err(SETTINGS_HELD_BY_AGENT.into());
+            }
             mutate(&mut state.settings, edit)?;
             // Iced omits the current root's default, even when explicitly set.
             if let LoadState::Valid(settings) = &mut state.settings.loaded {
@@ -820,6 +863,9 @@ impl DesktopStore {
 
     pub fn save_settings(&self) -> Receipt<()> {
         self.submit(|state, root, _, _| {
+            if state.settings_held_by_agent {
+                return Err(SETTINGS_HELD_BY_AGENT.into());
+            }
             save_settings(&mut state.settings, &root.join("settings.json"))
         })
     }
@@ -838,7 +884,11 @@ impl DesktopStore {
                 )
                 .map_err(|error| error.to_string())
             };
-            let settings = save_settings(&mut state.settings, &root.join("settings.json"));
+            let settings = if state.settings_held_by_agent {
+                Ok(())
+            } else {
+                save_settings(&mut state.settings, &root.join("settings.json"))
+            };
             let errors: Vec<_> = [workspaces, settings]
                 .into_iter()
                 .filter_map(Result::err)
@@ -1347,6 +1397,83 @@ mod tests {
         join.join().unwrap();
         let disk: WorkspacesFile = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(disk.active_workspace, 6);
+    }
+
+    /// Stage 4 (handoff D active): the desktop store never reads or writes
+    /// the settings or guidelines files; edits are refused, drain skips them.
+    #[test]
+    fn settings_held_by_the_agent_are_never_read_or_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = br#"{"theme":"light"}"#;
+        let guidelines = br#"{"enabled":true,"off_repos":[]}"#;
+        std::fs::write(root.join("settings.json"), settings).unwrap();
+        std::fs::write(root.join(crate::guidelines::SETTINGS_FILE), guidelines).unwrap();
+        let file = r#"{"active_workspace":0,"workspaces":[{"name":"W","abbrev":"W","dir":"/w","color":"blue","tabs":[]}]}"#;
+        let workspaces: WorkspacesFile = serde_json::from_str(file).unwrap();
+        let target = crate::workspace_config::WorkspaceTarget::of(&workspaces.workspaces[0]);
+        let lock = Arc::new(StateLock::acquire(&root).unwrap());
+        let store = DesktopStore::start(
+            lock,
+            root.clone(),
+            Snapshot {
+                workspaces: FileState {
+                    loaded: LoadState::Valid(workspaces.clone()),
+                    dirty: false,
+                    error: None,
+                    unknown: serde_json::Map::new(),
+                    baseline: Some(workspaces),
+                },
+                settings: FileState {
+                    loaded: LoadState::Missing,
+                    dirty: false,
+                    error: None,
+                    unknown: serde_json::Map::new(),
+                    baseline: None,
+                },
+            },
+            None,
+            true,
+        )
+        .unwrap();
+        let refused = store
+            .edit_settings(|settings| settings.theme = "dark".into())
+            .wait()
+            .unwrap_err();
+        assert_eq!(refused, SETTINGS_HELD_BY_AGENT);
+        assert!(store.save_settings().wait().is_err());
+        let refused = store
+            .edit_workspace_settings(
+                target,
+                crate::workspace_settings::Edit::GuidelinesEnabled(false),
+            )
+            .wait()
+            .unwrap_err();
+        assert_eq!(refused, SETTINGS_HELD_BY_AGENT);
+        // Reads see the agent's view once published, never the file.
+        assert!(matches!(
+            store.snapshot().wait().unwrap().settings.loaded,
+            LoadState::Missing
+        ));
+        let mut agent = DesktopSettings::default();
+        agent.theme = "agent".into();
+        crate::host_view::publish(
+            &root,
+            crate::host_view::HostView {
+                settings: Arc::new(agent),
+                guidelines: Default::default(),
+            },
+        );
+        match store.snapshot().wait().unwrap().settings.loaded {
+            LoadState::Valid(settings) => assert_eq!(settings.theme, "agent"),
+            other => panic!("expected the agent's settings, got {other:?}"),
+        }
+        store.drain().wait().unwrap();
+        assert_eq!(std::fs::read(root.join("settings.json")).unwrap(), settings);
+        assert_eq!(
+            std::fs::read(root.join(crate::guidelines::SETTINGS_FILE)).unwrap(),
+            guidelines
+        );
     }
 
     #[test]

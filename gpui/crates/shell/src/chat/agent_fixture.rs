@@ -54,7 +54,7 @@ impl AgentFixture {
             gitterm_core::state_lock::StateLock::acquire(presentation).unwrap(),
         );
         gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
-            lock, source, backend, snapshot,
+            lock, source, backend, snapshot, false,
         )
         .unwrap()
     }
@@ -270,6 +270,7 @@ fn live_workspace_actions_survive_reconnect_with_historical_bytes_unchanged() {
             &desktop,
             backend.clone(),
             initial,
+            false,
         )
         .unwrap()
     };
@@ -404,6 +405,7 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
             &laptop_state,
             agent.clone(),
             snapshot,
+            false,
         )
         .unwrap()
     };

@@ -119,10 +119,14 @@ impl MovingWorkspaces {
         let source = self.source.clone();
         let task = cx.background_executor().spawn(async move {
             let prepared = connect(&source, true, last_saved)?;
-            crate::live::remember_live_source(&source).map_err(|error| Waiting {
-                inactive: false,
-                message: format!("Save Live launch preference: {error:#}"),
-            })?;
+            // Stage 4: the launch choice is the agent's (the floor), never a
+            // file in the GPUI root.
+            if !crate::stage4_live::enabled() {
+                crate::live::remember_live_source(&source).map_err(|error| Waiting {
+                    inactive: false,
+                    message: format!("Save Live launch preference: {error:#}"),
+                })?;
+            }
             Ok::<_, Waiting>(prepared)
         });
         cx.spawn(async move |view, cx| {

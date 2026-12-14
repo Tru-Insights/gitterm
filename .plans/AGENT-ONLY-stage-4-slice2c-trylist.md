@@ -4,11 +4,16 @@ This is the per-path check for the GPUI cutover onto the agent's settings and
 presentation (handoffs D and P). The coordinator runs it in the real app,
 because the build sessions have no computer use.
 
-**Status (2026-12-14).** The cutover is **not built yet**. This list says
-what each path must do once `CLIENT_STORES = ["d", "p"]` ships. On the
-branch now: the enrollment client (`gitterm_core::remote::stage4_client`),
-the launcher floor check, and the agent-side fixes from the slices 0–2B
-review. Run the list only on the build whose commit sets `CLIENT_STORES`.
+**Status (2026-12-14).** The cutover is **partly built and still off**
+(`CLIENT_STORES` is empty, so every Stage 4 path below is dormant). Built
+and gated on `stage4_live::enabled()`: the connect step with "Moving
+settings" (paths 1–3, 15, 19), settings, theme, fonts, chat picks,
+guidelines and the `console_expanded` write through the agent (5–8, 11),
+the outbox with quit write and replay (12–14), workspace layouts as
+shards (9, dock half of 10), no desktop lock and no Live launch file.
+Not built: selection in `global.json` (path 10's tab-switch half),
+collapsed groups, remote views, and Preview in memory (path 18). Run the
+list only on the build whose commit sets `CLIENT_STORES`.
 
 ## Setup
 
@@ -38,8 +43,8 @@ review. Run the list only on the build whose commit sets `CLIENT_STORES`.
 | 11 | Bottom terminal | Add a bottom terminal | `D/settings.json` unchanged (no `console_expanded` side write) | `global.json` `console_expanded: true` |
 | 12 | Quit with the agent down | Make a resize, stop the agent, quit | `G/presentation-outbox.json` mode 0600, at most 64 KB. Quit finishes promptly | — |
 | 13 | Replay on next launch | Start the agent, open the app | `G/presentation-outbox.json` deleted after replay | The resize from path 12 is in the shard, applied once (request ID) |
-| 14 | Agent down while open | Stop the agent with the app open | Nothing written to D | Resizing and pane switching still work. Settings edits are disabled with a status line. Patches are queued and retried |
-| 15 | Agent down at launch | Stop the agent, open the app | Nothing written to D or G | The launcher shows the agent-down state; nothing mounts Live |
+| 14 | Agent down while open | Stop the agent with the app open | Nothing written to D | Resizing and pane switching still work. A settings edit fails with "Settings changes need this Mac's agent, which is not available. Start it and try again." Presentation patches are queued and retried (1–30 s) |
+| 15 | Agent down at launch | Stop the agent, open the app | Nothing written to D or G | "Moving settings" with the agent-down text and Retry; nothing mounts Live until Retry succeeds (it restarts the app) |
 | 16 | Older app after activation | Open the installer's `.prev` app | Nothing written | "Update app" (launcher floor check), also with the agent down |
 | 17 | Iced against D | Launch Iced (legacy) | Nothing written to D | Its existing busy-lock error (the agent holds `D/.task-host.lock`) |
 | 18 | Preview | Launch Preview (`--preview`) | No `layout-*.json`, `local-workspaces.json` or `review-viewed.json` written to Preview's root | Preview's presentation stays in memory |
@@ -51,7 +56,15 @@ review. Run the list only on the build whose commit sets `CLIENT_STORES`.
 - On the branch: `desktop_enrollment_client` (paths 1, 4, 19, agent down),
   `launcher_floor_refuses_before_mounting` (paths 15, 16), and the
   slices 0–2B fix tests (path 20 and the agent side of paths 1–3).
-- Still to write with the cutover: `presentation_no_write_on_resize`
-  (path 9), `presentation_outbox` (paths 12–13), `settled_selection_skips_catalog`
-  (path 10), the GPUI half of `old_writers_fenced`, the idle budget with
-  the Stage 4 assertion, and `tests/stage4_state_guard.rs`.
+- GPUI (fake agent): `presentation_no_write_on_resize` (path 9),
+  `presentation_outbox_survives_quit_with_the_agent_down` and
+  `an_aborted_replay_keeps_the_agents_shard` (paths 12–13),
+  `owner_edits_fail_loudly_with_the_agent_down` (path 14),
+  `settings_edits_split_into_presentation_and_owner_groups` (paths 5–7),
+  `presented_layout_uses_the_shard_and_never_the_file` (paths 9–10, dock).
+  Core: `settings_held_by_the_agent_are_never_read_or_written` (paths 5,
+  8, 11: no write to `D`).
+- Still to write: `settled_selection_skips_catalog` (path 10), the GPUI
+  half of `old_writers_fenced`, the idle budget with the Stage 4
+  assertion, and `tests/stage4_state_guard.rs` (with the cutover commit,
+  once the old writers are deleted).

@@ -538,6 +538,7 @@ fn a_receipt_uses_a_queued_watch_delta_before_requesting_a_snapshot() {
             workspaces: acknowledged(catalog.projection.document.clone()),
             settings: load(&temp.path().join("settings.json")),
         },
+        settings_held_by_agent: false,
         catalog: Some(catalog),
         catalog_revision: 1,
         catalog_events,
