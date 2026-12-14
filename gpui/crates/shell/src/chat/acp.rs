@@ -273,8 +273,11 @@ pub(super) fn start_live_acp(
     Ok((
         OwnedRuntime {
             session,
+            #[cfg(test)]
             _lease: None,
             _conversation: Some(claim),
+            #[cfg(unix)]
+            _preview_agent: None,
         },
         events,
     ))

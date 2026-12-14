@@ -42,7 +42,7 @@ fn busy_queue_case(name: &str, variant: &str, cx: &mut TestAppContext) {
         &fixture,
         &git.repo,
         json!([{
-            "dir":git.repo, "tab_kind":"agent", "session_uid":"placeholder-queue-chat",
+            "dir":git.repo, "tab_kind":"agent", "session_uid":"gpui-274-1",
             "agent_config":{"backend":"claude","model":"default"}
         }]),
         json!([]),
@@ -141,6 +141,7 @@ fn busy_queue_case(name: &str, variant: &str, cx: &mut TestAppContext) {
             }
             "worker" => {
                 let caller = chat.read_with(cx, |pane, _| pane.target().session_uid);
+                let _agent = register_fixture_claude(&host, &fixture, &caller, &git.repo, cx);
                 let servers = host.read_with(cx, |host, _| host.claude_mcp_servers(&caller));
                 let task = dispatch_as(
                     cx,

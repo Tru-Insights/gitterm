@@ -15,7 +15,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
     let tabs: Vec<_> = (0..3)
         .map(|index| {
             serde_json::json!({
-                "dir":project, "session_uid":format!("saved-caller-{index}"),
+                "dir":project, "session_uid":format!("gpui-102-{}", index + 1),
                 "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"default"},
                 "chat_session_id":uuid::Uuid::new_v4().to_string(), "agent_local":true
             })
@@ -23,6 +23,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
         .collect();
     let workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({
         "name":"Startup", "abbrev":"S", "color":"blue", "dir":project,
+        "workspace_uid":"40000000-0000-4000-8000-000000000002",
         "guidelines_off":true, "run_chats_in_agent":true, "active_tab":0, "tabs":tabs
     }))
     .unwrap();
@@ -135,7 +136,27 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
         shutdown,
         store,
     };
-    let mut streams: Vec<_> = (0..3).map(|_| call(&f, cx)).collect();
+    let mut streams = vec![call(&f, cx)];
+    assert!(
+        f.calls.try_recv().is_err(),
+        "background tabs do not open runtimes"
+    );
+    let background = shell.read_with(cx, |shell, cx| {
+        shell
+            .active(cx)
+            .sessions
+            .iter()
+            .skip(1)
+            .map(|session| session.id)
+            .collect::<Vec<_>>()
+    });
+    for id in background {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.select_session_id(id, window, cx);
+        });
+        streams.push(call(&f, cx));
+    }
+
     let mut starts: Vec<_> = streams
         .iter()
         .map(|stream| {
@@ -223,12 +244,12 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
 }
 
 #[gpui::test]
-fn tru150_startup_ready_before_shell_starts_once_per_tab(cx: &mut TestAppContext) {
+fn tru150_startup_ready_before_shell_starts_once_per_selected_tab(cx: &mut TestAppContext) {
     startup(cx, true);
 }
 
 #[gpui::test]
-fn tru150_startup_ready_after_shell_starts_once_per_tab(cx: &mut TestAppContext) {
+fn tru150_startup_ready_after_shell_starts_once_per_selected_tab(cx: &mut TestAppContext) {
     startup(cx, false);
 }
 
@@ -265,7 +286,7 @@ fn tru150_startup_history_and_selection_keep_one_receiver(cx: &mut TestAppContex
     );
     wait(cx, |cx| {
         pane.read_with(cx, |p, _| {
-            p.saved.records.iter().any(|r| matches!(
+            p.project_records().iter().any(|r| matches!(
         &r.entry, Entry::Harness(HarnessEvent::TextDelta(text)) if text == "original receiver"
     ))
         })

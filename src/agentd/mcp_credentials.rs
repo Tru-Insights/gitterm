@@ -152,7 +152,7 @@ mod tests {
         ] {
             fs::write(&path, bytes).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            let error = Tokens::load_or_create(root.path()).err().unwrap();
+            let error = Tokens::load_or_create(root.path()).map(drop).unwrap_err();
             assert!(error.contains(path.to_str().unwrap()));
             assert!(!error.contains("private-sentinel"));
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -162,7 +162,7 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         for mode in [0o644, 0o640, 0o000] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            let error = Tokens::load_or_create(root.path()).err().unwrap();
+            let error = Tokens::load_or_create(root.path()).map(drop).unwrap_err();
             assert!(error.contains(path.to_str().unwrap()));
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -170,15 +170,15 @@ mod tests {
         fs::rename(&path, root.path().join("original")).unwrap();
         symlink(root.path().join("original"), &path).unwrap();
         assert!(Tokens::load_or_create(root.path())
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains(path.to_str().unwrap()));
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(Tokens::load_or_create(root.path())
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains(path.to_str().unwrap()));
     }
 

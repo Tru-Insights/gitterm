@@ -2381,8 +2381,8 @@ fn poisoned_pr_snapshot_reports_error_and_stops_refresh() {
     assert!(live.read(|snapshot| snapshot.error.is_some()));
     assert!(
         live.try_snapshot()
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains("Read PR snapshot")
     );
     assert!(live.refresh().unwrap_err().contains("Read PR snapshot"));

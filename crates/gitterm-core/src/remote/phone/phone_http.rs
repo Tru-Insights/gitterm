@@ -2085,14 +2085,18 @@ mod tests {
         }
     }
 
-    fn agent_workspace(fx: &Fixture, enabled: bool) {
+    fn agent_workspace(fx: &Fixture, present: bool) {
+        let workspaces = if present {
+            json!([{
+                "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
+                "run_chats_in_agent":false, "tabs":[]
+            }])
+        } else {
+            json!([])
+        };
         std::fs::write(
             fx._dir.path().join("workspaces.json"),
-            json!({"active_workspace":0, "workspaces":[{
-                "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
-                "run_chats_in_agent":enabled, "tabs":[]
-            }]})
-            .to_string(),
+            json!({"active_workspace":0, "workspaces":workspaces}).to_string(),
         )
         .unwrap();
     }

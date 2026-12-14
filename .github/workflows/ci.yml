@@ -57,10 +57,14 @@ jobs:
       run: |
         tests/check-gpui-deps.sh
         scripts/check-gpui-deps.sh
+        scripts/check-claude-host-boundary.sh
         scripts/cargo.sh fmt --manifest-path gpui/Cargo.toml --all -- --check
         scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml --workspace --locked --all-targets -- -D warnings
         bash tests/gpui-bundle-scripts.sh
         scripts/bundle-gpui.sh
 
     - name: GPUI tests (macOS only)
-      run: scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked
+      run: |
+        scripts/cargo.sh build --locked --bin gitterm-v6-agent
+        GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
+          scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked

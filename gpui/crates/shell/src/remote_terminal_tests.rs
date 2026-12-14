@@ -126,8 +126,8 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
     }
     assert_eq!(
         specs.borrow().len(),
-        3,
-        "reopen selects an existing command"
+        2,
+        "Claude requires an agent and reopening Shell reuses its tab"
     );
     let definition = launch::RemoteSessionDefinition::from(
         &serde_json::from_value::<gitterm_core::workspace_config::RemoteSessionConfig>(remote)
@@ -137,7 +137,7 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         specs
             .borrow()
             .iter()
-            .zip([SessionKind::Shell, SessionKind::Codex, SessionKind::Claude])
+            .zip([SessionKind::Shell, SessionKind::Codex])
     {
         let (name, command, _) = launch::session_command(&definition, kind).unwrap();
         assert_eq!(
@@ -146,10 +146,10 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         );
         assert_eq!(spec.cwd, PathBuf::from(std::env::var_os("HOME").unwrap()));
     }
-    let saved = shell.read_with(vcx, |shell, cx| {
-        shell.live_workspace_tabs(shell.active(cx).runtime_uid, cx)
+    shell.read_with(vcx, |shell, cx| {
+        assert!(shell.owner.read(cx).error.as_deref().unwrap().contains("no configured agent"));
+        assert_eq!(shell.active(cx).sessions.len(), 2);
     });
-    assert_eq!(saved.len(), 3);
     let closed = shell.read_with(vcx, |shell, cx| {
         shell
             .active(cx)
@@ -167,19 +167,33 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
     });
     shell.read_with(vcx, |shell, cx| {
-        assert_eq!(shell.active(cx).sessions.len(), 2)
+        assert_eq!(shell.active(cx).sessions.len(), 1)
     });
-    let saved = golive19_disk_tabs(&fixture);
-    assert_eq!(saved.len(), 2, "close removes the saved remote tab");
+    let mut saved = golive19_disk_tabs(&fixture);
+    assert_eq!(saved.len(), 1, "close removes the saved remote tab");
+    let (name, command, _) = launch::session_command(&definition, SessionKind::Claude).unwrap();
+    let mut legacy_claude = saved[0].clone();
+    legacy_claude.session_uid = None;
+    legacy_claude.startup_command = Some(launch::remote_attach_command(&definition, &name, &command));
+    saved.push(legacy_claude);
     golive19_stop(&shell, vcx);
     host.update(vcx, |host, cx| host.quit(cx));
+    let path = fixture.iced.join("workspaces.json");
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    document["workspaces"][0]["tabs"] = serde_json::to_value(&saved).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     vcx.update(|_, cx| {
         cx.remove_global::<crate::workspace_config::LiveWorkspaces>();
     });
     let (restored_host, _) = golive19_start(&fixture, vcx);
     let restored_specs = golive19_capture(&restored_host, vcx);
     let (restored_shell, vcx) = golive19_shell(&fixture, &restored_host, vcx);
-    assert_eq!(restored_specs.borrow().len(), 2);
+    assert_eq!(restored_specs.borrow().len(), 1);
+    assert!(restored_shell.read_with(vcx, |shell, cx| {
+        shell.active(cx).panes.values().any(|pane| {
+            matches!(&pane.read(cx).content, crate::pane::PaneContent::Error(message) if message.contains("SSH tab is read-only"))
+        })
+    }));
     for (tab, spec) in saved.iter().zip(restored_specs.borrow().iter()) {
         assert_eq!(
             tab.startup_command.as_deref(),
@@ -190,7 +204,7 @@ fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestApp
         let id = shell.active(cx).workspace.id;
         shell.restore_live_workspace(id, false, window, cx);
     });
-    assert_eq!(restored_specs.borrow().len(), 2, "mount only once");
+    assert_eq!(restored_specs.borrow().len(), 1, "mount only once");
     golive19_stop(&restored_shell, vcx);
     restored_host.update(vcx, |host, cx| host.quit(cx));
 }

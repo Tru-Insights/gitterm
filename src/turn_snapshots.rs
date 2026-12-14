@@ -94,6 +94,12 @@ impl Recorder {
         self.inner = self.inner.map(|recorder| recorder.with_close_token(token));
         self
     }
+    pub fn with_checkout_grants(mut self, grants: Option<BTreeSet<PathBuf>>) -> Self {
+        self.inner = self
+            .inner
+            .map(|recorder| recorder.with_checkout_grants(grants));
+        self
+    }
     pub fn observe(&mut self, event: &crate::harness::HarnessEvent) {
         if let Some(recorder) = &mut self.inner {
             recorder.observe(event);

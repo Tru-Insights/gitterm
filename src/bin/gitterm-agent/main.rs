@@ -84,6 +84,30 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
+            let args: Vec<_> = args.collect();
+            #[cfg(unix)]
+            if let [mode, root, cwd, uid] = args.as_slice() {
+                if mode == "--preview-claude" {
+                    let result = server::serve_claude_preview(
+                        std::path::Path::new(root),
+                        std::path::Path::new(cwd),
+                        uid,
+                    )
+                    .await;
+                    if let Err(error) = &result {
+                        use gitterm_core::remote::preview_chat::PreviewStartup;
+                        use std::io::Write as _;
+                        let response = PreviewStartup::Failed {
+                            error: error.to_string(),
+                        };
+                        let mut stdout = std::io::stdout().lock();
+                        if serde_json::to_writer(&mut stdout, &response).is_ok() {
+                            let _ = stdout.write_all(b"\n");
+                        }
+                    }
+                    return result;
+                }
+            }
             let config = parse_serve_config(args)?;
             eprintln!(
                 "gitterm-v6-agent serving {} as {}",
