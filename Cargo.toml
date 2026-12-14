@@ -81,6 +81,9 @@ schemars = "1.0"
 # The version wry 0.48 itself uses, so it adds no crates.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
+# The agent installation's Keychain binding (src/agentd/device_identity.rs).
+# Already in the tree through gitterm-mobile, so it adds no crates.
+security-framework = "3"
 
 [features]
 default = ["stt"]

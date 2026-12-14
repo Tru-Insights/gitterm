@@ -9,6 +9,8 @@ pub mod connect;
 pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;
+#[cfg(feature = "runtime")]
+pub mod local_owner;
 pub mod phone_panel;
 #[cfg(all(feature = "runtime", unix))]
 pub mod preview_chat;

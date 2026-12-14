@@ -2587,6 +2587,7 @@ dependencies = [
  "futures-util",
  "git2",
  "hyper 0.14.32",
+ "hyper-util",
  "libc",
  "markdown",
  "notify",
