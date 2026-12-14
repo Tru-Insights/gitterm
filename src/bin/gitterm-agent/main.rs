@@ -42,7 +42,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());
             }
-            install::run()
+            install::run(&install::SystemLaunchctl)
         }
         Some("recover-task-store") => {
             if args.next().as_deref() != Some("--rebind-copied-roots") || args.next().is_some() {

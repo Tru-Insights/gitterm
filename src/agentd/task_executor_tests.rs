@@ -1,14 +1,24 @@
 //! Closed-app rehearsal: only scripted harnesses, isolated config and provider homes.
 use super::*;
+use crate::harness::{HarnessCommand, RuntimeDecision};
 use gitterm_core::{plan_limits::*, tasks::*};
 use serde_json::{json, Value};
 use std::{os::unix::fs::PermissionsExt, time::Instant};
 
-const TEST: &str =
-    "agentd::task_host::runtime_tests::closed_app_delegation_and_consult_deliver_once";
+const QUESTION: &str = "Continue the fixture?";
+const QUESTION_ID: &str = "fixture-question";
 
 #[test]
 fn closed_app_delegation_and_consult_deliver_once() {
+    run_fixture("closed_app_delegation_and_consult_deliver_once", false);
+}
+
+#[test]
+fn closed_app_results_wait_for_claude_question_answer() {
+    run_fixture("closed_app_results_wait_for_claude_question_answer", true);
+}
+
+fn run_fixture(test: &str, question: bool) {
     if let Some(root) = std::env::var_os("GITTERM_EXECUTOR_FIXTURE") {
         unsafe {
             libc::alarm(60);
@@ -18,7 +28,7 @@ fn closed_app_delegation_and_consult_deliver_once() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(rehearse(Path::new(&root)));
+            .block_on(rehearse(Path::new(&root), question));
         return;
     }
     // Environment changes stay in the child, never racing the parallel suite.
@@ -32,7 +42,9 @@ fn closed_app_delegation_and_consult_deliver_once() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST, "--nocapture"])
+        .arg("--exact")
+        .arg(format!("agentd::task_host::runtime_tests::{test}"))
+        .arg("--nocapture")
         .env("GITTERM_EXECUTOR_FIXTURE", temp.path())
         .env("HOME", &home)
         .env("CODEX_HOME", home.join(".codex"))
@@ -70,7 +82,9 @@ async fn wait(mut ready: impl FnMut() -> bool) {
 fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
-async fn rehearse(root: &Path) {
+async fn rehearse(root: &Path, question: bool) {
+    use super::super::claude_chats::ChatActivity;
+
     let desktop = root.join("desktop");
     let agent = root.join("agent");
     let repo = root.join("repo");
@@ -93,7 +107,9 @@ async fn rehearse(root: &Path) {
     );
     let workspace = json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":repo,"repos":[repo],"color":"blue","tabs":[]}],"active_workspace":0});
     std::fs::write(desktop.join("workspaces.json"), workspace.to_string()).unwrap();
-    std::fs::write(desktop.join("settings.json"), json!({"agent_presets":[{"name":"Codex","command":"codex"},{"name":"Claude","command":"claude"}],"delegations":{"auto_tell":true}}).to_string()).unwrap();
+    // Drive delivery explicitly after both results finish, independent of the
+    // background tick's phase relative to the worker and consult exits.
+    std::fs::write(desktop.join("settings.json"), json!({"agent_presets":[{"name":"Codex","command":"codex"},{"name":"Claude","command":"claude"}],"delegations":{"auto_tell":false}}).to_string()).unwrap();
     // One Codex is allowed, but its busy burst window holds another parallel run.
     let now = chrono::Utc::now().timestamp();
     let mut limits = PlanLimitsFile::default();
@@ -187,16 +203,23 @@ async fn rehearse(root: &Path) {
         3,
         "live worker plus two open delegations"
     );
-    chat.send(crate::harness::HarnessCommand::SendUserMessage(
-        "hold".into(),
-    ))
-    .unwrap();
-    wait(|| root.join("parent-held").exists()).await;
+    let prompt = if question { "question" } else { "hold" };
+    chat.send(HarnessCommand::SendUserMessage(prompt.into()))
+        .unwrap();
+    let expected_activity = if question {
+        ChatActivity::AwaitingInput
+    } else {
+        ChatActivity::TurnRunning
+    };
+    wait(|| {
+        root.join("parent-held").exists() && chat.info().unwrap().activity == expected_activity
+    })
+    .await;
     let expected_path = root.join("shell-tasks.json");
     std::fs::copy(agent.join("tasks.json"), &expected_path).unwrap();
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
-    wait(|| root.join("worker-reported").exists() && root.join("consult-ran").exists()).await;
+    wait(|| root.join("consult-ran").exists()).await;
     assert_eq!(owner.executor.lock().await.active_run_count(), 1);
     assert!(
         owner.task_activity().await >= 2,
@@ -212,25 +235,53 @@ async fn rehearse(root: &Path) {
                 .all(|delegation| delegation.status == DelegationStatus::Completed)
     })
     .await;
-    assert_eq!(
-        read(agent.join("deliveries.json")),
-        json!([]),
-        "busy requester must hold results"
-    );
-    std::fs::write(root.join("release-parent"), "release").unwrap();
-    // The in-process turn-end event flushes before the five-second delivery poll.
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        wait(|| {
-            let store = TaskStore::load(agent.join("tasks.json")).unwrap();
-            store
-                .delegations()
+    assert_eq!(read(agent.join("deliveries.json")), json!([]));
+    let delivery_tick = || async {
+        owner
+            .executor
+            .lock()
+            .await
+            .deliver_results(true)
+            .await
+            .unwrap();
+    };
+    delivery_tick().await;
+    if question {
+        assert_eq!(read(agent.join("deliveries.json")), json!([]));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("submissions.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        chat.send(HarnessCommand::Answer {
+            request_id: QUESTION_ID.into(),
+            decision: RuntimeDecision::AnswerQuestion {
+                answers: [(QUESTION.into(), "Yes".into())].into(),
+            },
+        })
+        .unwrap();
+        wait(|| root.join("question-answer").exists() && !chat.awaits_answer(QUESTION_ID)).await;
+        let answer = read(root.join("question-answer"));
+        assert_eq!(
+            answer["response"]["response"]["updatedInput"]["answers"][QUESTION],
+            "Yes"
+        );
+        delivery_tick().await;
+    }
+    wait(|| {
+        let log = read(agent.join("deliveries.json"));
+        root.join("batch-received").exists()
+            && log
+                .as_array()
+                .unwrap()
                 .iter()
-                .all(|delegation| delegation.is_delivered())
-        }),
-    )
-    .await
-    .unwrap();
+                .any(|receipt| receipt["status"] == "delivered")
+    })
+    .await;
+    delivery_tick().await;
+    assert_eq!(chat.info().unwrap().activity, ChatActivity::TurnRunning);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let exec = owner.executor.lock().await;
@@ -250,31 +301,23 @@ async fn rehearse(root: &Path) {
             exec.terminals.state(&worker_id).unwrap(),
             WorkerState::Exited { .. }
         ));
-        // Repeated polls and turn-end flushes must retain the P2 delivery ids.
+        // Repeat delivery ticks while the fake still withholds TurnCompleted.
         for _ in 0..3 {
             exec.deliver_results(true).await.unwrap();
-            exec.chat_turn_ended("10000000-0000-4000-8000-000000000001", true)
-                .await
-                .unwrap();
         }
     }
     assert_eq!(owner.task_activity().await, 0);
     let log = read(agent.join("deliveries.json"));
     let receipts = log.as_array().unwrap();
-    assert!(!receipts.is_empty());
-    assert!(receipts
-        .iter()
-        .all(|receipt| receipt["status"] == "delivered"));
+    assert_eq!(receipts.len(), 1, "both results share one durable delivery");
+    assert_eq!(receipts[0]["status"], "delivered");
     let submissions = std::fs::read_to_string(repo.join("submissions.jsonl")).unwrap();
     let rows: Vec<Value> = submissions
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(
-        rows.len(),
-        3 + receipts.len(),
-        "requests plus one submission per durable delivery id"
-    );
+    assert_eq!(rows.len(), 4, "three requests and one result batch");
+    assert_eq!(rows[3]["uuid"], receipts[0]["id"]);
     assert_eq!(
         rows.iter()
             .filter(|row| row.to_string().contains("worker finished fixture"))
@@ -523,29 +566,51 @@ if os.path.basename(sys.argv[0])=='codex':
         save('worker-started',True)
         while not os.path.exists(os.path.join(root,'allow-done')): time.sleep(.01)
         mcp(url,os.environ['GITTERM_V6_TASK_MCP_TOKEN'],'task_update_handoff',{'task_id':task,'session_id':uid,'status':'done','summary':'worker finished fixture','decisions':[],'next_steps':[],'blockers':[]})
-        save('worker-reported',True)
         while True: time.sleep(1)
 else:
     servers=[json.loads(arg.split('=',1)[1])['mcpServers'] for arg in sys.argv if arg.startswith('--mcp-config=')]
     server=next(server['gitterm_tasks'] for server in servers if 'gitterm_tasks' in server)
     url=server['url'];token=os.environ['GITTERM_V6_AGENT_MCP_TOKEN']
+    holding=False
+    asking=False
     for line in sys.stdin:
         frame=json.loads(line)
         if frame.get('type')=='control_request':
             print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{'current_permission_mode':'default','models':[],'commands':[]}}}),flush=True)
             if frame['request']['subtype']=='initialize': print(json.dumps({'type':'system','subtype':'init','session_id':'fixture-parent','model':'fixture'}),flush=True)
+        elif frame.get('type')=='control_response':
+            if frame['response']['request_id']=='fixture-question':
+                asking=False
+                save('question-answer',frame)
         elif frame.get('type')=='user':
+            assert not asking, 'user message written with a question open'
             with open('submissions.jsonl','a') as out: out.write(json.dumps(frame)+'\n')
             text=frame['message']['content']
             if isinstance(text,list): text=''.join(item.get('text','') for item in text)
             if text=='delegate':
                 value=mcp(url,token,'delegate_task',{'title':'fixture worker','objective':'finish fixture','preset_name':'Codex','model':'fixture','issue_key':'TRU-150','workspace_name':'fixture'})
-                with open('delegated.json','w') as out: json.dump(value,out)
-            elif text=='hold':
+                save(os.path.abspath('delegated.json'),value)
+            elif text in ('hold','question'):
+                holding=True
+                print(json.dumps({'type':'system','subtype':'init','session_id':'fixture-parent','model':'fixture'}),flush=True)
+                if text=='question':
+                    asking=True
+                    question = {
+                        'question': 'Continue the fixture?', 'header': 'Continue',
+                        'options': [{'label': 'Yes', 'description': 'Continue'},
+                                    {'label': 'No', 'description': 'Stop'}],
+                        'multiSelect': False,
+                    }
+                    print(json.dumps({
+                        'type': 'control_request', 'request_id': 'fixture-question',
+                        'request': {'subtype': 'can_use_tool', 'tool_name': 'AskUserQuestion',
+                                    'tool_use_id': 'fixture-tool', 'input': {'questions': [question]}},
+                    }), flush=True)
                 save('parent-held',True)
-                while not os.path.exists(os.path.join(root,'release-parent')): time.sleep(.01)
             elif text=='consult':
                 value=mcp(url,token,'consult_request',{'brief':'fixture question','model':'fixture'})
-                with open('consulted.json','w') as out: json.dump(value,out)
-            print(json.dumps({'type':'result','subtype':'success','is_error':False,'usage':{}}),flush=True)
+                save(os.path.abspath('consulted.json'),value)
+            elif holding:
+                save('batch-received',True)
+            if not holding: print(json.dumps({'type':'result','subtype':'success','is_error':False,'usage':{}}),flush=True)
 "##;

@@ -140,7 +140,7 @@ pub struct SettingReceipt {
 #[uniffi::export(async_runtime = "tokio")]
 impl Client {
     pub async fn capabilities(&self) -> Result<PhoneCapabilities> {
-        Ok(self.transport.catalog().await?.capabilities)
+        self.transport.capabilities().await
     }
 
     pub async fn claude_start_options(&self, workspace: String) -> Result<ClaudeStartOptions> {

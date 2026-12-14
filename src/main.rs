@@ -2132,6 +2132,10 @@ fn main() -> iced::Result {
     }
     // First launch imports into the held directory without replacing it.
     config_import::import_v5_config_on_first_launch();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = gitterm::iced_retirement::record_iced_shutdown(_state_lock.root(), false) {
+        eprintln!("[shutdown] could not record Iced startup: {error}");
+    }
     let (saved_workspaces, workspace_warning) =
         WorkspacesFile::load_for_startup(&WorkspacesFile::file_path());
     if let Some(warning) = workspace_warning {
@@ -2177,8 +2181,22 @@ fn main() -> iced::Result {
     .run();
     // App and Iced's executor have dropped. Keep ownership through their
     // registered blocking writers and chat/child joins, even on runtime error.
-    gitterm::shutdown::operations().wait();
+    let operations = gitterm::shutdown::operations();
+    #[cfg(target_os = "macos")]
+    let shutdown_started = operations.started();
+    operations.wait();
     gitterm::shutdown::log_children();
+    #[cfg(target_os = "macos")]
+    if result.is_ok()
+        && shutdown_started
+        && !operations.expired()
+        && operations.unfinished().is_empty()
+    {
+        if let Err(error) = gitterm::iced_retirement::record_iced_shutdown(_state_lock.root(), true)
+        {
+            eprintln!("[shutdown] {error}");
+        }
+    }
     drop(task_access);
     result
 }

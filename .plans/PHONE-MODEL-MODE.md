@@ -1,6 +1,6 @@
 # TRU-150 — Claude defaults and iPhone pickers
 
-New phone chats inherit the agent host's desktop model, effort and permission mode. iPhone offers Model and Mode in New Chat and beneath the reply box, with Effort where Claude exposes it. ACP and Codex belong to a later stage.
+New phone chats inherit the agent host's desktop model and effort, and start in Claude's `default` permission mode as new desktop chats do (desktop settings have no saved mode). iPhone offers Model and Mode in New Chat and beneath the reply box, with Effort where Claude exposes it. ACP and Codex belong to a later stage.
 
 **Owner decision PHONE-DEFAULTS-HOST.** Defaults come from the Mac running the agent, through one daemon settings loader.
 

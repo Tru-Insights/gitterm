@@ -31,6 +31,7 @@ pub(crate) struct Transport {
     base: Url,
     token: String,
     download_lock: Mutex<()>,
+    capabilities: Mutex<Option<PhoneCapabilities>>,
 }
 pub(crate) struct Catalog {
     pub entries: Vec<CatalogEntry>,
@@ -75,6 +76,7 @@ impl Transport {
             base,
             token,
             download_lock: Mutex::new(()),
+            capabilities: Mutex::new(None),
         })
     }
     pub fn url(&self, path: &str) -> Result<Url> {
@@ -302,6 +304,22 @@ impl Transport {
         .map_err(|_| connection("recording download timed out"))?
     }
     pub async fn catalog(&self) -> Result<Catalog> {
+        let catalog = self.fetch_catalog().await?;
+        *self.capabilities.lock().await = Some(catalog.capabilities);
+        Ok(catalog)
+    }
+
+    pub async fn capabilities(&self) -> Result<PhoneCapabilities> {
+        let mut cached = self.capabilities.lock().await;
+        if let Some(capabilities) = *cached {
+            return Ok(capabilities);
+        }
+        let capabilities = self.fetch_catalog().await?.capabilities;
+        *cached = Some(capabilities);
+        Ok(capabilities)
+    }
+
+    async fn fetch_catalog(&self) -> Result<Catalog> {
         let value = self
             .request_with_capabilities(
                 "GET",

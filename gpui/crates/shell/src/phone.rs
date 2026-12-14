@@ -129,6 +129,10 @@ impl PhonePanel {
         self.panel.allow_act
     }
 
+    fn offers_chat_start_grant(&self) -> bool {
+        self.local && self.panel.allow_act && self.host_status.is_some()
+    }
+
     pub fn notice(&self) -> Option<&str> {
         self.panel.error.as_deref()
     }
@@ -301,16 +305,21 @@ impl Render for PhonePanel {
                 .gap(px(6.))
                 .child(text("Access for this phone".into(), 11., p.subtext0))
                 .child(scopes);
-            if self.panel.allow_act && self.host_status.is_some() {
+            if self.offers_chat_start_grant() {
                 allow = allow.child(
-                    Checkbox::new("phone-allow-new-chats")
-                        .label("Allow new chats")
-                        .checked(self.chat_start_grant)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.chat_start_grant = *checked;
-                            cx.notify();
-                        })),
+                    div()
+                        .self_start()
+                        .debug_selector(|| "phone-allow-new-chats".into())
+                        .child(
+                            Checkbox::new("phone-allow-new-chats-box")
+                                .label("Allow new chats")
+                                .checked(self.chat_start_grant)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.chat_start_grant = *checked;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
         }
@@ -587,7 +596,7 @@ impl crate::Shell {
             panel.panel.set_device_name(panel.device_name(cx));
             let call = match outcome {
                 Some(PhonePanelOutcome::Create) => {
-                    let grant = scope != "view" && panel.chat_start_grant;
+                    let grant = panel.chat_start_grant && panel.offers_chat_start_grant();
                     panel.panel.create_with_scope(scope, grant, resolve)
                 }
                 Some(PhonePanelOutcome::Revoke(id)) => panel.panel.revoke(id, resolve),

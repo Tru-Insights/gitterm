@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 use tonic::Status;
 
 use super::{
+    claude_chats::DeliveryAdmission,
     local_host::LocalHost,
     protocol::v6::{HostActionRequest, TaskWorkerRow, WatchTasksEvent},
     sessions::SessionManager,
@@ -29,7 +30,7 @@ use super::{
     worker_terminals::AgentWorkerTerminals,
 };
 
-pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, AgentDeliverySink>;
+pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
 #[derive(Debug)]
@@ -175,7 +176,7 @@ impl AgentTaskHost {
         let mut executor = Executor::new(
             task_host,
             terminals,
-            AgentDeliverySink(Arc::downgrade(local)),
+            WorkerResultSink(AgentDeliverySink(Arc::downgrade(local))),
             callers.clone(),
         )
         .with_task_store_lock(lock.destination());
@@ -603,19 +604,22 @@ fn status(result: super::protocol::v6::DeliveryResult) -> DeliveryStatus {
         _ => DeliveryStatus::Held,
     }
 }
-impl DeliverySink for AgentDeliverySink {
-    fn chat_state(&self, uid: &str) -> Result<Option<DeliveryChatState>, String> {
+
+impl AgentDeliverySink {
+    fn chat_state_with(
+        &self,
+        uid: &str,
+        admission: DeliveryAdmission,
+    ) -> Result<Option<DeliveryChatState>, String> {
         let Some(local) = self.0.upgrade() else {
             return Ok(None);
         };
-        if let Some(chat) = local
-            .agent_chats()
-            .into_iter()
-            .find(|c| c.session_uid == uid)
-        {
-            return Ok(Some(DeliveryChatState {
-                busy: chat.activity != super::claude_chats::ChatActivity::Idle,
-            }));
+        if let Some(chat) = local.delivery_chat(uid) {
+            return Ok(chat
+                .delivery_activity(uid)
+                .map(|activity| DeliveryChatState {
+                    busy: !admission.allows(activity),
+                }));
         }
         Ok(local
             .pane_chats()
@@ -623,15 +627,11 @@ impl DeliverySink for AgentDeliverySink {
             .find(|p| p.session_uid == uid)
             .map(|p| DeliveryChatState { busy: p.busy }))
     }
-    fn receipt(&self, id: &str) -> Result<Option<DeliveryStatus>, String> {
-        Ok(self
-            .0
-            .upgrade()
-            .and_then(|l| l.delivery_receipt(id))
-            .filter(|r| r.status != "held")
-            .map(status))
-    }
-    fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+    fn deliver_with(
+        &self,
+        request: DeliveryRequest,
+        admission: DeliveryAdmission,
+    ) -> ExecFuture<'_, DeliveryStatus> {
         Box::pin(async move {
             if uuid::Uuid::parse_str(&request.id).is_err()
                 || !session::valid_task_host_uid(&request.session_uid)
@@ -646,17 +646,20 @@ impl DeliverySink for AgentDeliverySink {
             if let Some(receipt) = self.receipt(&request.id)? {
                 return Ok(receipt);
             }
-            if local
-                .agent_chats()
-                .iter()
-                .any(|c| c.session_uid == request.session_uid)
-            {
+            if let Some(chat) = local.delivery_chat(&request.session_uid) {
+                if chat.delivery_activity(&request.session_uid).is_none() {
+                    return Ok(DeliveryStatus::Held);
+                }
                 local
-                    .deliver(super::protocol::v6::TaskHostDeliver {
-                        id: request.id.clone(),
-                        session_uid: request.session_uid,
-                        prompt: request.prompt,
-                    })
+                    .start_delivery(
+                        super::protocol::v6::TaskHostDeliver {
+                            id: request.id.clone(),
+                            session_uid: request.session_uid,
+                            prompt: request.prompt,
+                        },
+                        Some(chat),
+                        admission,
+                    )
                     .map_err(|e| format!("deliver to agent chat: {}", e.message()))?;
             } else {
                 local.deliver_to_pane(&request)?;
@@ -666,6 +669,41 @@ impl DeliverySink for AgentDeliverySink {
                 .map(status)
                 .unwrap_or(DeliveryStatus::Held))
         })
+    }
+}
+
+impl DeliverySink for AgentDeliverySink {
+    fn chat_state(&self, uid: &str) -> Result<Option<DeliveryChatState>, String> {
+        self.chat_state_with(uid, DeliveryAdmission::IdleOnly)
+    }
+
+    fn receipt(&self, id: &str) -> Result<Option<DeliveryStatus>, String> {
+        Ok(self
+            .0
+            .upgrade()
+            .and_then(|l| l.delivery_receipt(id))
+            .filter(|r| r.status != "held")
+            .map(status))
+    }
+
+    fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+        self.deliver_with(request, DeliveryAdmission::IdleOnly)
+    }
+}
+
+pub(super) struct WorkerResultSink(AgentDeliverySink);
+
+impl DeliverySink for WorkerResultSink {
+    fn chat_state(&self, uid: &str) -> Result<Option<DeliveryChatState>, String> {
+        self.0.chat_state_with(uid, DeliveryAdmission::DuringTurn)
+    }
+
+    fn receipt(&self, id: &str) -> Result<Option<DeliveryStatus>, String> {
+        self.0.receipt(id)
+    }
+
+    fn deliver(&self, request: DeliveryRequest) -> ExecFuture<'_, DeliveryStatus> {
+        self.0.deliver_with(request, DeliveryAdmission::DuringTurn)
     }
 }
 

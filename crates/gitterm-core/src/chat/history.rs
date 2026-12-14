@@ -149,8 +149,20 @@ pub fn parse_claude_transcript_timed(text: &str) -> Vec<TimedEntry> {
             // A notice that arrived mid-turn is recorded as a queued
             // command attachment rather than a user message.
             Some("attachment") if v["attachment"]["type"] == "queued_command" => {
-                if let Some(end) = notice_end(&mut background, &v["attachment"]["prompt"]) {
-                    out.push(timed(end));
+                let prompt = &v["attachment"]["prompt"];
+                if task_notification(prompt).is_some() {
+                    if let Some(end) = notice_end(&mut background, prompt) {
+                        out.push(timed(end));
+                    }
+                } else if v["attachment"]["commandMode"] == "prompt" {
+                    // A prompt written mid-turn (typed, or a GitTerm delivery)
+                    // is absorbed by the running turn, so it does not end it.
+                    out.extend(
+                        user_entries(prompt)
+                            .into_iter()
+                            .filter(|entry| matches!(entry, TranscriptEntry::UserPrompt(_)))
+                            .map(timed),
+                    );
                 }
             }
             Some("user") => {
@@ -1219,6 +1231,42 @@ mod tests {
         assert!(!entries.iter().any(
             |e| matches!(e, TranscriptEntry::UserPrompt(t) if t.contains("task-notification"))
         ));
+    }
+
+    #[test]
+    fn a_prompt_absorbed_mid_turn_is_kept_without_ending_the_turn() {
+        // Shape recorded by Claude Code 2.1.346 for a stdin prompt written
+        // while a turn was running.
+        let delivery = "GitTerm delivery (not typed by the user):\nWorker done.";
+        let text = [
+            user_text("start"),
+            assistant(json!([{"type":"text","text":"working"}])),
+            line(
+                json!({"type":"attachment","isSidechain":false,"attachment":{
+                "type":"queued_command","commandMode":"prompt",
+                "prompt":[{"type":"text","text":delivery}],
+                "source_uuid":"6f1c0a52-0000-4000-8000-000000000001"}}),
+            ),
+            assistant(json!([{"type":"text","text":"noted"}])),
+        ]
+        .join("\n");
+        let entries = parse_claude_transcript(&text);
+        let prompt_at = entries
+            .iter()
+            .position(|e| matches!(e, TranscriptEntry::UserPrompt(t) if t == delivery))
+            .expect("mid-turn prompt is shown after reload");
+        let turn_ends = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(
+                    e,
+                    TranscriptEntry::Harness(HarnessEvent::TurnCompleted { .. })
+                )
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert!(turn_ends.iter().all(|&i| i > prompt_at), "{entries:?}");
     }
 
     #[test]

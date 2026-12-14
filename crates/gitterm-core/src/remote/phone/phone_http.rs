@@ -645,15 +645,20 @@ async fn handle_action(
         if !matches!(action.as_str(), "send" | "answer") {
             return Err(ApiError::NotFound("unknown phone action".into()));
         }
-        let attachment = state
-            .host
-            .attach(&chat_id, None)
-            .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
         let mut command: Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError::BadRequest("a command must be a JSON object".into()))?;
         let object = command
             .as_object_mut()
             .ok_or_else(|| ApiError::BadRequest("a command must be a JSON object".into()))?;
+        if object.contains_key("permission_mode") {
+            return Err(ApiError::BadRequest(
+                "permission_mode is unavailable when opening an existing chat".into(),
+            ));
+        }
+        let attachment = state
+            .host
+            .attach(&chat_id, None)
+            .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
         object.insert("type".into(), json!(action));
         if action == "send" {
             object.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
@@ -1954,10 +1959,10 @@ mod tests {
 
     /// A phone app over a registry running one fake chat.
     fn fixture() -> Fixture {
-        fixture_with_workspace(None)
+        fixture_with_workspace(None, "default")
     }
 
-    fn fixture_with_workspace(workspace: Option<&str>) -> Fixture {
+    fn fixture_with_workspace(workspace: Option<&str>, mode: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let phones = PhoneRegistry::load(dir.path()).unwrap();
         let fakes: Arc<Mutex<Vec<FakeChannels>>> = Arc::default();
@@ -1990,7 +1995,7 @@ mod tests {
             snapshot_facts_dir: None,
             cwd: dir.path().to_path_buf(),
             model: None,
-            permission_mode: "default".into(),
+            permission_mode: mode.into(),
             effort: None,
             resume: None,
             wire_log_dir: None,
@@ -2038,6 +2043,13 @@ mod tests {
         let pairing = phones.create_pairing("phone", scope).unwrap();
         let paired = phones.redeem(&pairing.code).unwrap();
         (paired.token, paired.phone.id)
+    }
+
+    fn granted_token(phones: &PhoneRegistry) -> String {
+        let pairing = phones
+            .create_pairing_with_grant("Granted phone", PhoneScope::Act, true)
+            .unwrap();
+        phones.redeem(&pairing.code).unwrap().token
     }
 
     /// A socket that said hello to the fixture's chat with a phone of
@@ -2113,7 +2125,11 @@ mod tests {
     }
 
     fn agent_fixture() -> Fixture {
-        let mut fx = fixture_with_workspace(Some("fixture"));
+        agent_fixture_in_mode("default")
+    }
+
+    fn agent_fixture_in_mode(mode: &str) -> Fixture {
+        let mut fx = fixture_with_workspace(Some("fixture"), mode);
         agent_workspace(&fx, true);
         let project = fx._dir.path().join(".claude/projects/fixture");
         std::fs::create_dir_all(&project).unwrap();
@@ -2137,6 +2153,46 @@ mod tests {
             fx._dir.path().into(),
         ));
         fx
+    }
+
+    #[tokio::test]
+    async fn device_token_cannot_override_the_mode_when_opening_an_existing_chat() {
+        let fx = agent_fixture();
+        let token = granted_token(&fx.phones);
+        let filters = routes(fx.state.clone());
+        let mut phone = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters.clone())
+            .await
+            .unwrap();
+        phone
+            .send_text(json!({"type":"hello","token":token,"chat_id":fx.chat_id,"permission_mode":"acceptEdits"}).to_string())
+            .await;
+        assert_eq!(recv_json(&mut phone).await["type"], "not_running");
+
+        for (action, body) in [
+            (
+                "send",
+                json!({"text":"hello", "permission_mode":"acceptEdits"}),
+            ),
+            (
+                "answer",
+                json!({"request_id":"wake", "decision":{"kind":"allow"}, "permission_mode":"acceptEdits"}),
+            ),
+        ] {
+            if action == "answer" {
+                fx._desktop.chat.ingest(&request("wake"));
+            }
+            let response = warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{}/{action}", fx.chat_id))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&body)
+                .reply(&filters)
+                .await;
+            assert_eq!(response.status(), 400, "{action}: {:?}", response.body());
+        }
+        assert!(fx.commands.is_empty());
     }
 
     #[tokio::test]
@@ -2324,8 +2380,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn negotiated_settings_wait_for_approval_and_refuse_modes_above_the_pairing() {
+    // The fixture closure returns tonic::Status, as the production API does.
+    #[allow(clippy::result_large_err)]
+    fn agent_fixture_with_settings() -> Fixture {
         let mut fx = agent_fixture();
         fx.state.host = Arc::new(
             super::super::agent_host::AgentPhoneHost::new(
@@ -2339,6 +2396,12 @@ mod tests {
                 || false,
             ),
         );
+        fx
+    }
+
+    #[tokio::test]
+    async fn negotiated_settings_wait_for_approval_and_refuse_modes_above_the_pairing() {
+        let mut fx = agent_fixture_with_settings();
         let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
         let filters = routes(fx.state.clone());
         let id = fx.chat_id.clone();
@@ -2434,48 +2497,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phone_plan_exit_returns_to_confirmed_pre_plan_mode_before_publishing() {
-        use crate::chat::types::RuntimeRequestKind;
-        for (before, result, correction) in [
-            ("default", "auto", Some("default")),
-            ("default", "default", None),
-            ("auto", "auto", None),
-        ] {
+    async fn granted_phone_can_apply_accept_edits_but_auto_requires_host_opt_in() {
+        let mut fx = agent_fixture_with_settings();
+        let token = granted_token(&fx.phones);
+        let filters = routes(fx.state.clone());
+        let path = format!("/api/chats/{}/change_setting", fx.chat_id);
+        let post = |mode: &str| {
+            warp::test::request()
+                .method("POST")
+                .path(&path)
+                .header("authorization", format!("Bearer {token}"))
+                .header(CAPABILITIES_HEADER, SETTINGS_CAPABILITY)
+                .json(&json!({"request_id":uuid::Uuid::new_v4().to_string(),"field":"permission_mode","value":mode}))
+        };
+        let response = post("auto").reply(&filters).await;
+        let receipt: Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(receipt["status"], "refused");
+        assert!(receipt["reason"].as_str().unwrap().contains("disabled"));
+        assert!(fx.commands.try_recv().is_err());
+        let (response, ()) = tokio::join!(post("acceptEdits").reply(&filters), async {
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetPermissionMode("acceptEdits".into())
+            );
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged("acceptEdits".into()))
+                .unwrap();
+            let correlation = *fx.correlations.lock().unwrap().last().unwrap();
+            fx.events
+                .outcome(correlation, crate::chat::runtime::DeliveryOutcome::Written);
+        });
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap()["status"],
+            "applied"
+        );
+    }
+
+    fn plan_exit_request() -> HarnessEvent {
+        HarnessEvent::RuntimeRequest {
+            request_id: "leave-plan".into(),
+            tool_use_id: "tool".into(),
+            kind: crate::chat::types::RuntimeRequestKind::Permission {
+                tool_name: "ExitPlanMode".into(),
+                input: json!({}),
+                suggestions: vec![],
+                decision_reason: None,
+            },
+        }
+    }
+
+    async fn allow_plan_exit(fx: &mut Fixture, phone: &mut warp::test::WsClient) {
+        fx.events.send(plan_exit_request()).unwrap();
+        assert_eq!(next_event(phone).await["type"], "runtime_request");
+        phone
+            .send_text(
+                json!({"type":"answer","request_id":"leave-plan","decision":{"kind":"allow"}})
+                    .to_string(),
+            )
+            .await;
+        assert!(matches!(
+            next_command(fx).await,
+            HarnessCommand::Answer {
+                decision: RuntimeDecision::Allow { remember: None, .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn phone_plan_exit_without_mode_confirmation_releases_the_gate() {
+        use crate::chat::{runtime::DeliveryOutcome, types::TurnStatus};
+        for uncertain_answer in [false, true] {
             let mut fx = agent_fixture();
             let mut phone = open_socket(&fx, PhoneScope::Act).await;
             assert_eq!(next_event(&mut phone).await["type"], "ready");
-            for mode in [before, "plan"] {
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged("plan".into()))
+                .unwrap();
+            assert_eq!(next_event(&mut phone).await["data"], "plan");
+            allow_plan_exit(&mut fx, &mut phone).await;
+            let correlation = fx.correlations.lock().unwrap()[0];
+            if uncertain_answer {
+                fx.events.outcome(
+                    correlation,
+                    DeliveryOutcome::Uncertain("partial write".into()),
+                );
+                fx.events
+                    .send(HarnessEvent::Error("partial write".into()))
+                    .unwrap();
+                assert_eq!(next_event(&mut phone).await["type"], "error");
+            } else {
+                fx.events.outcome(correlation, DeliveryOutcome::Written);
+                fx.events
+                    .send(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Completed,
+                        usage: Value::Null,
+                        cost_usd: None,
+                        rate_limit: None,
+                    })
+                    .unwrap();
+                assert_eq!(next_event(&mut phone).await["type"], "turn_completed");
+            }
+            fx._desktop
+                .chat
+                .send(HarnessCommand::SetModel("sonnet".into()))
+                .unwrap();
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetModel("sonnet".into())
+            );
+            phone
+                .send_text(json!({"type":"interrupt"}).to_string())
+                .await;
+            assert_eq!(next_command(&mut fx).await, HarnessCommand::Interrupt);
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_plan_exit_returns_to_confirmed_pre_plan_mode_before_publishing() {
+        for (before, result, correction) in [
+            (Some("default"), "auto", Some("default")),
+            (Some("default"), "default", None),
+            (Some("auto"), "auto", None),
+            (None, "auto", None),
+            (None, "bypassPermissions", Some("auto")),
+        ] {
+            let mut fx = agent_fixture_in_mode(if before.is_none() { "auto" } else { "default" });
+            let mut phone = open_socket(&fx, PhoneScope::Act).await;
+            assert_eq!(next_event(&mut phone).await["type"], "ready");
+            for mode in before.into_iter().chain(["plan"]) {
                 fx.events
                     .send(HarnessEvent::PermissionModeChanged(mode.into()))
                     .unwrap();
                 assert_eq!(next_event(&mut phone).await["data"], mode);
             }
-            fx.events
-                .send(HarnessEvent::RuntimeRequest {
-                    request_id: "leave-plan".into(),
-                    tool_use_id: "tool".into(),
-                    kind: RuntimeRequestKind::Permission {
-                        tool_name: "ExitPlanMode".into(),
-                        input: json!({}),
-                        suggestions: vec![],
-                        decision_reason: None,
-                    },
-                })
-                .unwrap();
-            assert_eq!(next_event(&mut phone).await["type"], "runtime_request");
-            phone
-                .send_text(
-                    json!({"type":"answer","request_id":"leave-plan","decision":{"kind":"allow"}})
-                        .to_string(),
-                )
-                .await;
-            assert!(matches!(
-                next_command(&mut fx).await,
-                HarnessCommand::Answer {
-                    decision: RuntimeDecision::Allow { remember: None, .. },
-                    ..
-                }
-            ));
+            allow_plan_exit(&mut fx, &mut phone).await;
             fx.events
                 .send(HarnessEvent::RuntimeRequestResolved {
                     request_id: "leave-plan".into(),
@@ -2509,7 +2665,7 @@ mod tests {
                 let buffered = fx._desktop.chat.events_after(prior).unwrap();
                 assert!(!buffered
                     .iter()
-                    .any(|event| event.json.contains(r#""data":"auto""#)));
+                    .any(|event| event.json.contains(&format!(r#""data":"{result}""#))));
             }
             assert!(fx.commands.try_recv().is_err());
         }

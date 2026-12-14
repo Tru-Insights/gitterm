@@ -265,28 +265,33 @@ pub struct PhoneStart<'a> {
 
 #[allow(clippy::result_large_err)]
 impl PhoneStart<'_> {
-    pub fn admit(&self) -> Result<(PhoneInfo, WorkspaceConfig<String>), Status> {
+    pub fn admit(&self) -> Result<WorkspaceConfig<String>, Status> {
+        self.admit_phone()?;
+        enabled_workspace(self.root, self.workspace)
+    }
+
+    pub fn admit_phone(&self) -> Result<PhoneInfo, Status> {
         let phone = self
             .phones
             .get(self.pairing)
             .ok_or_else(|| Status::unauthenticated("this phone was revoked"))?;
         settings::require_start(&phone).map_err(Status::permission_denied)?;
-        let workspace = enabled_workspace(self.root, self.workspace)?;
-        Ok((phone, workspace))
+        Ok(phone)
     }
 
-    pub fn admit_mode(&self, phone: &PhoneInfo, mode: &str) -> Result<(), Status> {
-        settings::admit_start_mode(phone, mode, (self.auto_mode)())
+    pub fn allows_auto(&self) -> bool {
+        (self.auto_mode)()
     }
 
     pub fn resolve(
         &self,
         phone: &PhoneInfo,
         workspace: &WorkspaceConfig<String>,
+        allow_auto: bool,
     ) -> Result<RemoteClaudeChatStart, Status> {
         let resolved = settings::resolve_start(&host_chat_defaults(self.root), &self.selection)
             .map_err(Status::invalid_argument)?;
-        self.admit_mode(phone, &resolved.permission_mode)?;
+        settings::admit_start_mode(phone, &resolved.permission_mode, allow_auto)?;
         let cwd = workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
         let guidelines = crate::guidelines::for_launch(
             self.root,

@@ -845,12 +845,8 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     assert_eq!(closed.workspace_uid.as_deref(), Some(closed_uid));
     gitterm::shutdown::activate_desktop();
     drop(app);
-    // FinalSave starts instance cleanup asynchronously just before exit.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !operations.unfinished().is_empty() {
-        assert!(Instant::now() < deadline, "desktop shutdown did not drain");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Match the process's final barrier, which also waits for instance cleanup.
+    operations.wait();
     assert!(operations.unfinished().is_empty());
 }
 
