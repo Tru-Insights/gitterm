@@ -51,13 +51,15 @@ probes only. A newer guarded row with no receipt requires independent proof
 before checkout reuse.
 
 On macOS, a drain or recovery sweep checks same-user processes with
-`KERN_PROCARGS2` for the attempt marker. The checkout sweep uses
-`PROC_PIDVNODEPATHINFO` to keep the row fenced when a live process has its
-working directory in the checkout. The owner sees that process's PID and
-command with **Release folder**. Its cwd supplies fence evidence only. A
-process whose environment is unavailable or cleared can still escape if it
-changes directory out of the checkout. Jobs started through `launchctl` or
-`open` can also escape attribution. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c)
+`KERN_PROCARGS2` for the attempt marker. After a lost guard, a failed drain,
+or an inspection failure, the checkout sweep uses `PROC_PIDVNODEPATHINFO`
+to keep the row fenced when a live process has its working directory in the
+checkout. The owner sees that process's PID and command with **Release folder**.
+A process whose environment is unavailable or cleared, or whose argv or
+environment area has been overwritten, can escape attribution. Jobs started
+through `launchctl` or `open` can also escape attribution. Shared daemons a
+worker starts first, such as a tmux server, an ssh ControlMaster or sccache,
+inherit the worker marker and are stopped during drain. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c)
 
 Fold the launch link and guard's native identity (PID and birth, with PID
 equal to SID) into the existing launch commit before acknowledging or
@@ -75,7 +77,7 @@ Use the latest task, session and delegation associations available after 1(b).
 
 | Evidence | Action |
 | --- | --- |
-| Matching durable receipt proves drain | Apply it after checking for surviving tracked groups, the marker and checkout occupants. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout and release the reservation. |
+| Matching durable receipt proves drain | Apply it after checking for surviving tracked groups and, during recovery, the marker. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout and release the reservation. |
 | Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. Check the recorded SID for surviving session members and use any persisted group and marker data for a guarded launch. Commit **Interrupted** if there is no accepted final report, and release the reservation when the checkout is clear. |
 | Live same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
@@ -107,8 +109,10 @@ delivery reservations. Keep other attempts and checkout owners intact.
 Age, a desktop exit and a remote timeout are diagnostic context only.
 After startup, check the fenced rows for late receipts or new zero-signal
 proof. Bound the work to those rows, off-thread under the lease, and apply
-it before admitting a launch that would reuse the checkout. A late receipt
-must be enough to release the checkout in the first restarted agent.
+it before admitting a launch that would reuse the checkout. Retry unresolved
+rows at intervals that double from two seconds up to one minute. Check newly
+exited guards promptly without resetting the retry interval for older rows.
+A late receipt must be enough to release the checkout in the first restarted agent.
 
 **Release folder** implements **RELEASE-UNPROVABLE**. Use the local-owner
 `HostAction` boundary in `src/agentd/server.rs` and the task panel. Show the
@@ -119,9 +123,8 @@ actor, time and reason. Close any unresolved matching delegation as
 Interrupted and clear only that reservation in the same commit. Preserve
 accepted reports, directory, branch, diff, transcript and history. Repeats
 after success have no further effect. Reject stale targets, known live
-workers, verified queued launches, remote callers and paired phones. On macOS
-the release also rejects a live checkout occupant and identifies it by PID
-and command.
+workers, verified queued launches, remote callers and paired phones. The
+owner can confirm release while the named non-worker occupant is still live.
 Attestation confers no process signal authority.
 
 ## Final reports and Resume
@@ -243,7 +246,7 @@ transcript reads at 70 panes or 10,000 events.
   for the marker, and 10.62 ms for the checkout sweep. The periodic scan runs
   in the guard once per second per live worker, with writes only when tracking
   changes. The marker sweep runs during drain and recovery. The cwd sweep
-  runs at release and on pending recovery checks, outside the UI.
+  runs during uncertain recovery and owner confirmation, outside the UI.
   At 70 panes and a 10,000-event chat, recovery adds no per-event transcript
   scan, all-pane notify or hidden-view work. Check the affected task row,
   worker view and parent card, and the standing

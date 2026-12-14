@@ -1150,9 +1150,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Ok(true);
         }
         let receipt = match self.terminals.guarded_exit_receipt(session) {
-            Ok(Some(receipt)) if receipt.disposition.proves_drain() && !receipt.checkout_busy => {
-                receipt
-            }
+            Ok(Some(receipt)) if receipt.disposition.proves_drain() => receipt,
             Ok(Some(_)) => {
                 self.workers
                     .guard_rechecks

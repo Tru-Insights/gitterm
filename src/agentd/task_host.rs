@@ -245,10 +245,10 @@ impl AgentTaskHost {
             let lock = driver_lock;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
-            let period = Duration::from_secs(2);
-            let mut recovery =
-                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let first_retry = Duration::from_secs(2);
+            let mut recovery_delay = first_retry;
+            let mut recovery_at = tokio::time::Instant::now() + recovery_delay;
+            let mut recovery_new = Vec::new();
             let mut runs = super::task_executor::Runs::default();
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
@@ -302,38 +302,59 @@ impl AgentTaskHost {
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
                         super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
-                        recovery_pending.extend(exec.take_worker_guard_rechecks());
+                        recovery_new.extend(exec.take_worker_guard_rechecks());
                     }
-                    _ = recovery.tick(), if !recovery_pending.is_empty() => {
-                        let targets = recovery_pending.clone();
+                    _ = tokio::time::sleep_until(if recovery_new.is_empty() {
+                        recovery_at
+                    } else {
+                        tokio::time::Instant::now()
+                    }), if !recovery_new.is_empty() || !recovery_pending.is_empty() => {
+                        let mut targets = std::mem::take(&mut recovery_new);
+                        if recovery_pending.is_empty() {
+                            recovery_delay = first_retry;
+                            recovery_at = tokio::time::Instant::now() + recovery_delay;
+                        } else if tokio::time::Instant::now() >= recovery_at {
+                            targets.append(&mut recovery_pending);
+                            recovery_delay = (recovery_delay * 2).min(Duration::from_secs(60));
+                            recovery_at = tokio::time::Instant::now() + recovery_delay;
+                        }
                         let receipt_root = receipt_root.clone();
                         let lease = lock.clone();
                         let mut exec = executor.lock().await;
                         let Some(store) = exec.host.store_mut().take() else {
                             eprintln!("[agent] recheck worker recovery: task store unavailable");
+                            recovery_pending.extend(targets);
                             continue;
                         };
                         // Keep ownership of the store if the blocking job fails.
                         let recovery_store = Arc::new(Mutex::new(Some(store)));
                         let blocking_store = recovery_store.clone();
+                        let observed = targets.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             let mut slot = blocking_store.lock().unwrap();
                             let store = slot.as_mut().expect("worker recovery store");
-                            super::worker_recovery::reconcile(store, targets, &receipt_root, &lease, false)
+                            super::worker_recovery::reconcile(store, observed, &receipt_root, &lease, false)
                         }).await;
                         *exec.host.store_mut() = recovery_store.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner).take();
                         let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                         match result {
                             Ok(pending) => {
-                                for target in &recovery_pending {
+                                for target in &targets {
                                     if let Some(session) = target.session_id.as_deref() {
                                         exec.forget_refused_guard_with_recorded_exit(&target.task_id, session);
                                     }
                                 }
-                                recovery_pending = pending;
+                                recovery_pending.extend(pending);
                             }
-                            Err(error) => eprintln!("[agent] recheck worker recovery: {error}"),
+                            Err(error) => {
+                                eprintln!("[agent] recheck worker recovery: {error}");
+                                recovery_pending.extend(targets);
+                            }
+                        }
+                        if recovery_pending.is_empty() {
+                            recovery_delay = first_retry;
+                            recovery_at = tokio::time::Instant::now() + recovery_delay;
                         }
                     }
                     _ = delivery.tick() => {

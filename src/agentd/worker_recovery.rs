@@ -64,7 +64,7 @@ pub(super) fn inspect(
         } else {
             WorkerRecoveryReason::MissingSession
         };
-        return WorkerRecoveryEvidence::Fenced(reason);
+        return check_checkout(target, WorkerRecoveryEvidence::Fenced(reason), log_failures);
     };
     let disposition = if startup {
         WorkerExitDisposition::Interrupted
@@ -81,22 +81,20 @@ pub(super) fn inspect(
         }
     }
     match inspect_launch(identity, target.guarded) {
-        Ok(false) => {
-            let evidence = check_checkout(target, disposition, log_failures);
-            if target.tracks_groups && matches!(evidence, WorkerRecoveryEvidence::Drained(_)) {
-                // A dead session leader alone says nothing about detached groups.
-                WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
-            } else {
-                evidence
-            }
-        }
+        // A dead guard without its tracking receipt says nothing about detached groups.
+        Ok(false) if target.tracks_groups => check_checkout(
+            target,
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable),
+            log_failures,
+        ),
+        Ok(false) if target.guarded => check_checkout(
+            target,
+            WorkerRecoveryEvidence::Drained(disposition),
+            log_failures,
+        ),
+        Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
-        Err(error) => {
-            if log_failures {
-                eprintln!("[agent] worker {} process proof: {error}", target.task_id);
-            }
-            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
-        }
+        Err(error) => inspection_failed(target, log_failures, &error),
     }
 }
 
@@ -115,51 +113,58 @@ fn inspect_receipt(
                 WorkerRecoveryReason::LiveWorker,
             ));
         }
-        if receipt_groups_live(receipt)? || receipt_marker_live(receipt)? {
+        let groups = receipt_groups_live(receipt);
+        if matches!(groups, Ok(true)) || receipt_marker_live(receipt)? {
             return Ok(WorkerRecoveryEvidence::Fenced(
                 WorkerRecoveryReason::TrackedGroupsLive,
             ));
         }
+        groups?;
         if !receipt.disposition.proves_drain() && inspect_launch(&receipt.leader, true)? {
             return Ok(WorkerRecoveryEvidence::Fenced(
                 WorkerRecoveryReason::LiveWorker,
             ));
         }
-        // Prefer a named checkout occupant even when other evidence is missing.
-        let evidence = check_checkout(
-            target,
-            if guard_lost {
-                lost_guard
-            } else {
-                receipt.disposition
-            },
-            log_failures,
-        );
-        if matches!(evidence, WorkerRecoveryEvidence::Drained(_))
-            && (receipt.tracking_failed || (target.tracks_groups && !receipt.has_group_tracking()))
-        {
-            return Ok(WorkerRecoveryEvidence::Fenced(
-                WorkerRecoveryReason::InspectionUnavailable,
+        if receipt.tracking_failed || (target.tracks_groups && !receipt.has_group_tracking()) {
+            return Ok(check_checkout(
+                target,
+                WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable),
+                log_failures,
             ));
         }
-        Ok(evidence)
+        if receipt.disposition.proves_drain() {
+            return Ok(WorkerRecoveryEvidence::Drained(receipt.disposition));
+        }
+        let disposition = if guard_lost {
+            lost_guard
+        } else {
+            receipt.disposition
+        };
+        Ok(check_checkout(
+            target,
+            WorkerRecoveryEvidence::Drained(disposition),
+            log_failures,
+        ))
     };
     inspect().unwrap_or_else(|error| inspection_failed(target, log_failures, &error))
 }
 
 fn check_checkout(
     target: &WorkerRecoveryTarget,
-    disposition: WorkerExitDisposition,
+    fallback: WorkerRecoveryEvidence,
     log_failures: bool,
 ) -> WorkerRecoveryEvidence {
     if let Some(checkout) = target.checkout.as_deref() {
         match checkout_process(checkout) {
             Ok(Some(reason)) => return WorkerRecoveryEvidence::Fenced(reason),
             Ok(None) => (),
-            Err(error) => return inspection_failed(target, log_failures, &error),
+            Err(error) => {
+                log_inspection_failure(target, log_failures, &error);
+                return WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable);
+            }
         }
     }
-    WorkerRecoveryEvidence::Drained(disposition)
+    fallback
 }
 
 fn inspection_failed(
@@ -167,20 +172,40 @@ fn inspection_failed(
     log_failures: bool,
     error: &str,
 ) -> WorkerRecoveryEvidence {
+    log_inspection_failure(target, log_failures, error);
+    check_checkout(
+        target,
+        WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable),
+        log_failures,
+    )
+}
+
+fn log_inspection_failure(target: &WorkerRecoveryTarget, log_failures: bool, error: &str) {
     if log_failures {
         eprintln!("[agent] worker {} process proof: {error}", target.task_id);
     }
-    WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
 }
 
 pub(super) fn checkout_process(checkout: &Path) -> Result<Option<WorkerRecoveryReason>, String> {
     #[cfg(target_os = "macos")]
-    return super::worker_guard::checkout_process(checkout, None)
+    return super::worker_guard::checkout_process(checkout)
         .map_err(|error| format!("inspect processes using {}: {error}", checkout.display()));
     #[cfg(not(target_os = "macos"))]
     {
         let _ = checkout;
         Ok(None)
+    }
+}
+
+pub(super) fn target_marker_live(
+    receipts: &Path,
+    target: &WorkerRecoveryTarget,
+) -> Result<bool, String> {
+    match receipt_for(receipts, target)? {
+        Some(receipt) if target.identity.as_ref() == Some(&receipt.leader) => {
+            receipt_marker_live(&receipt)
+        }
+        _ => Ok(false),
     }
 }
 

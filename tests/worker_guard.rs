@@ -164,6 +164,34 @@ fn guard_does_not_execute_without_go() {
 }
 
 #[test]
+fn normal_exit_proves_drain_with_an_unrelated_checkout_occupant() {
+    let mut fixture = Fixture::start("/usr/bin/true", &[]);
+    let mut occupant = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(fixture.root.path())
+        .env_remove("GITTERM_V6_WORKER_ATTEMPT")
+        .spawn()
+        .unwrap();
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"g")
+        .unwrap();
+    let receipt = fixture.stop_and_receipt();
+    let occupant_alive = occupant.try_wait().unwrap().is_none();
+    if occupant_alive {
+        occupant.kill().unwrap();
+        occupant.wait().unwrap();
+    }
+    assert!(occupant_alive);
+    assert_eq!(receipt.disposition, WorkerExitDisposition::Exited);
+    assert_eq!(receipt.code, Some(0));
+    assert!(!receipt.tracking_failed && !receipt.checkout_busy);
+}
+
+#[test]
 fn killed_guard_leaves_the_marker_and_group_birth() {
     use gitterm_core::worker_process::{capture_identity, recorded_launch_matches};
 

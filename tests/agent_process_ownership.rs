@@ -3,8 +3,9 @@
 use gitterm_core::{
     remote::{
         client::{
-            CloseWorkerAction, HostAction, LaunchFromUiAction, RemoteAgentBackend,
-            RemoteAgentClientConfig, RemoteAgentClientError, StopTaskAction, TaskControlRequest,
+            CloseWorkerAction, HostAction, LaunchFromUiAction, ReleaseWorkerFolderAction,
+            RemoteAgentBackend, RemoteAgentClientConfig, RemoteAgentClientError, StopTaskAction,
+            TaskControlRequest,
         },
         phone::phones::{PhoneRegistry, PhoneScope},
     },
@@ -899,7 +900,6 @@ async fn verify_scratch_owner_release(
     store_path: &Path,
     checkout: &Path,
 ) {
-    use gitterm_core::remote::client::ReleaseWorkerFolderAction;
     let store = TaskStore::load_read_only(store_path).unwrap();
     let task = store.get("unprovable-worker").unwrap();
     let fence = task.worker_recovery_fences.first().unwrap();
@@ -950,25 +950,6 @@ async fn verify_scratch_owner_release(
         .await
         .is_err());
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut occupant = Command::new("/bin/sleep")
-            .arg("60")
-            .current_dir(checkout)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = occupant.id().unwrap();
-        let error = rpc
-            .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&format!("Process {pid} (sleep)")), "{error}");
-        assert!(occupant.try_wait().unwrap().is_none());
-        occupant.kill().await.unwrap();
-    }
-
     let released = rpc
         .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
         .await
@@ -1002,6 +983,97 @@ async fn verify_scratch_owner_release(
     );
     let reopened = TaskStore::load_read_only(store_path).unwrap();
     assert_eq!(reopened.get("unprovable-worker"), Some(row));
+}
+
+async fn verify_killed_guard_folder_release(
+    rpc: &RemoteAgentBackend,
+    store_path: &Path,
+    checkout: &Path,
+    guard: &gitterm_core::tasks::LaunchIdentity,
+    trace: &Value,
+) {
+    use gitterm_core::tasks::WorkerRecoveryReason::{CheckoutInUse, TrackedGroupsLive};
+    use gitterm_core::worker_process::{
+        capture_identity, recorded_launch_matches, verify_identity,
+    };
+
+    let mut occupant = checkout_occupant(checkout);
+    let pid = occupant.id().unwrap();
+    let workers = ["provider", "child"]
+        .map(|key| capture_identity(trace[key].as_u64().unwrap() as u32).unwrap());
+    verify_identity(guard).unwrap();
+    assert_eq!(unsafe { libc::kill(guard.pid as i32, libc::SIGKILL) }, 0);
+
+    let action_with_reason = |expected| {
+        let store = TaskStore::load_read_only(store_path).ok()?;
+        let task = store.get("standalone-worker")?;
+        let fence = task
+            .worker_recovery_fences
+            .iter()
+            .find(|fence| fence.reason == expected)?;
+        Some(ReleaseWorkerFolderAction {
+            task_id: task.task_id.clone(),
+            expected_worktree: checkout.to_str().unwrap().into(),
+            expected_task_updated_at: task.updated_at.clone(),
+            recovery_fence_json: serde_json::to_string(fence).unwrap(),
+            attested_safe: true,
+        })
+    };
+    let while_marked = stage5_wait("killed guard left live workers", || {
+        action_with_reason(TrackedGroupsLive)
+    })
+    .await;
+    let error = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(while_marked))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("worker still owns"), "{error}");
+    for worker in workers {
+        if recorded_launch_matches(&worker) == Ok(Some(true)) {
+            assert_eq!(unsafe { libc::kill(worker.pid as i32, libc::SIGKILL) }, 0);
+        }
+    }
+
+    let with_occupant = stage5_wait("killed guard fenced with named checkout occupant", || {
+        action_with_reason(CheckoutInUse {
+            pid,
+            command: "sleep".into(),
+        })
+    })
+    .await;
+    let unconfirmed = ReleaseWorkerFolderAction {
+        attested_safe: false,
+        ..with_occupant.clone()
+    };
+    assert!(rpc
+        .host_action(HostAction::ReleaseWorkerFolder(unconfirmed))
+        .await
+        .is_err());
+    let released = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(with_occupant))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&released.result_json).unwrap()["changed"],
+        true
+    );
+    let store = TaskStore::load_read_only(store_path).unwrap();
+    let task = store.get("standalone-worker").unwrap();
+    assert!(task.worker_recovery_fences.is_empty());
+    assert!(matches!(task.worker_folder_releases[0].fence.reason,
+        CheckoutInUse { pid: recorded, .. } if recorded == pid));
+    assert!(occupant.try_wait().unwrap().is_none());
+    occupant.kill().await.unwrap();
+}
+
+fn checkout_occupant(checkout: &Path) -> tokio::process::Child {
+    Command::new("/bin/sleep")
+        .arg("90")
+        .current_dir(checkout)
+        .env_remove("GITTERM_V6_WORKER_ATTEMPT")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1215,7 +1287,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     standalone.task_id = "standalone-worker".into();
     standalone.title = "Standalone".into();
     standalone.branch = "task/standalone".into();
-    standalone.worktree.path = Some(standalone_checkout);
+    standalone.worktree.path = Some(standalone_checkout.clone());
     let mut unprovable = task.clone();
     unprovable.task_id = "unprovable-worker".into();
     unprovable.title = "Unprovable legacy worker".into();
@@ -1540,7 +1612,8 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     let standalone_id = read().unwrap().get("standalone-worker").unwrap().sessions[0]
         .task_session_id
         .clone();
-    let paused_stop = (!use_launchd).then(|| PausedFixtureGuard::pause(standalone_identity));
+    let paused_stop =
+        (!use_launchd).then(|| PausedFixtureGuard::pause(standalone_identity.clone()));
     let reports = async {
         // Give the Close request time to reach the executor before reporting.
         if paused_stop.is_some() {
@@ -1584,6 +1657,16 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         assert!(error.contains("did not shut down"), "{error}");
     } else {
         reports.await;
+    }
+    if fast_orphan {
+        verify_killed_guard_folder_release(
+            &rpc,
+            &store_path,
+            &standalone_checkout,
+            &standalone_identity,
+            &standalone,
+        )
+        .await;
     }
     drop(paused_stop);
     let durable = read().unwrap();
@@ -1724,8 +1807,9 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     })
     .await;
     assert_eq!(recovery_backup_count(&agent), 1);
-    stage5_wait("restart consumed the guard receipts", || {
-        (receipt_count(&agent) == 0).then_some(())
+    let attested_receipts = usize::from(fast_orphan);
+    stage5_wait("restart consumed the drained guard receipts", || {
+        (receipt_count(&agent) == attested_receipts).then_some(())
     })
     .await;
     let recovered = read().unwrap();
@@ -1809,6 +1893,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         })
         .await
         .is_err());
+    let mut occupant = fast_orphan.then(|| checkout_occupant(&checkout));
     stage5_handoff(
         &resumed_trace,
         task_id,
@@ -1832,6 +1917,13 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         (both_delivered && drained && store.delegation(&report_round)?.is_delivered()).then_some(())
     })
     .await;
+    if let Some(occupant) = &mut occupant {
+        let store = read().unwrap();
+        let task = store.get(task_id).unwrap();
+        assert!(task.worker_recovery_fences.is_empty());
+        assert!(occupant.try_wait().unwrap().is_none());
+        occupant.kill().await.unwrap();
+    }
     let bytes = std::fs::read(&store_path).unwrap();
     let parent_input = std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap();
     assert_eq!(
@@ -1873,7 +1965,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .await
         .unwrap();
         assert_eq!(recovery_backup_count(&agent), 1);
-        assert_eq!(receipt_count(&agent), 0);
+        assert_eq!(receipt_count(&agent), attested_receipts);
         assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
         assert_eq!(
             std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap(),

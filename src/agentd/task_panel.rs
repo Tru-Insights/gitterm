@@ -542,16 +542,6 @@ pub(super) async fn release_worker_folder(
         use gitterm_core::tasks::WorkerRecoveryReason::{
             CheckoutInUse, InspectionUnavailable, LiveWorker, TrackedGroupsLive,
         };
-        if let Some(checkout) = store
-            .get(&request.task_id)
-            .and_then(|task| task.worktree.path.as_deref())
-        {
-            match super::worker_recovery::checkout_process(checkout) {
-                Ok(Some(reason)) => return (store, Err(reason.summary().into_owned())),
-                Ok(None) => (),
-                Err(error) => return (store, Err(error)),
-            }
-        }
         if matches!(
             fence.reason,
             InspectionUnavailable | TrackedGroupsLive | CheckoutInUse { .. }
@@ -561,16 +551,19 @@ pub(super) async fn release_worker_folder(
                     Some(session.task_session_id.as_str()) == fence.session_id.as_deref()
                 })
             });
-            let guarded_evidence = receipts
+            let guarded_target = receipts
                 .as_deref()
                 .zip(fence.session_id.as_deref())
                 .and_then(|(receipts, session)| {
-                    let target =
+                    let mut target =
                         store.worker_recovery_target_for_session(&request.task_id, session)?;
-                    Some(super::worker_recovery::inspect(
-                        receipts, &target, false, false,
-                    ))
+                    // Check the cwd separately against the occupant the owner reviewed.
+                    target.checkout = None;
+                    Some((receipts, target))
                 });
+            let guarded_evidence = guarded_target.as_ref().map(|(receipts, target)| {
+                super::worker_recovery::inspect(receipts, target, false, false)
+            });
             use gitterm_core::tasks::WorkerRecoveryEvidence;
             let guarded_block = matches!(
                 guarded_evidence,
@@ -593,6 +586,41 @@ pub(super) async fn release_worker_folder(
                     store,
                     Err("A worker still owns this task's checkout".into()),
                 );
+            }
+            if matches!(
+                guarded_evidence,
+                Some(WorkerRecoveryEvidence::Fenced(InspectionUnavailable))
+            ) {
+                if let Some((receipts, target)) = guarded_target {
+                    match super::worker_recovery::target_marker_live(receipts, &target) {
+                        Ok(false) => (),
+                        Ok(true) => {
+                            return (
+                                store,
+                                Err("A worker still owns this task's checkout".into()),
+                            )
+                        }
+                        Err(error) => return (store, Err(error)),
+                    }
+                }
+            }
+        }
+        if let Some(checkout) = store
+            .get(&request.task_id)
+            .and_then(|task| task.worktree.path.as_deref())
+        {
+            match super::worker_recovery::checkout_process(checkout) {
+                Ok(Some(reason)) if reason != fence.reason => {
+                    return (
+                        store,
+                        Err(format!(
+                            "{}; reopen worker recovery to confirm",
+                            reason.summary()
+                        )),
+                    );
+                }
+                Ok(_) => (),
+                Err(error) => return (store, Err(error)),
             }
         }
         let result = store

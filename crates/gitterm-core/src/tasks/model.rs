@@ -503,7 +503,7 @@ pub struct WorkerExitReceipt {
     pub tracking_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracking: Option<WorkerProcessTracking>,
-    /// A fresh cwd check must run before committing the exit.
+    /// Compatibility with receipts written when cwd was checked on every exit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkout_busy: bool,
 }

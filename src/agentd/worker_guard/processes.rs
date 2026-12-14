@@ -44,10 +44,9 @@ impl TrackedGroups {
 
     pub(super) fn scan(&mut self, provider: Pid, marker: Option<&str>) -> io::Result<Snapshot> {
         let result = (|| {
-            let processes = snapshot()?;
-            let marked = match marker {
-                Some(marker) => marked_processes(&processes, marker)?,
-                None => HashSet::new(),
+            let (processes, marked) = match marker {
+                Some(marker) => snapshot_with_marker(marker)?,
+                None => (snapshot(None)?, HashSet::new()),
             };
             let owned = self.track(&processes, &marked);
             reap_orphans(&processes, self.guard, provider);
@@ -179,13 +178,14 @@ impl Snapshot {
 }
 
 pub(in crate::agentd) fn marker_has_live_members(marker: &str) -> io::Result<bool> {
-    Ok(!marked_processes(&snapshot()?, marker)?.is_empty())
+    Ok(!snapshot_with_marker(marker)?.1.is_empty())
 }
 
-fn marked_processes(processes: &[Process], marker: &str) -> io::Result<HashSet<Pid>> {
+fn snapshot_with_marker(marker: &str) -> io::Result<(Vec<Process>, HashSet<Pid>)> {
     let mut env = Environment::new(marker)?;
+    let processes = snapshot(Some(&mut env))?;
     let mut marked = HashSet::new();
-    for process in processes {
+    for process in &processes {
         if !process.live || !env.contains_marker(process.pid)? {
             continue;
         }
@@ -201,7 +201,7 @@ fn marked_processes(processes: &[Process], marker: &str) -> io::Result<HashSet<P
             }
         }
     }
-    Ok(marked)
+    Ok((processes, marked))
 }
 
 #[cfg(target_os = "linux")]
@@ -244,7 +244,7 @@ pub(in crate::agentd) fn session_has_live_members(sid: u32) -> Result<bool, Stri
     if sid <= 1 || sid > Pid::MAX as u32 {
         return Err(format!("invalid worker session ID {sid}"));
     }
-    snapshot()
+    snapshot(None)
         .map(|processes| {
             processes
                 .iter()
@@ -253,11 +253,24 @@ pub(in crate::agentd) fn session_has_live_members(sid: u32) -> Result<bool, Stri
         .map_err(|error| format!("inspect worker session {sid}: {error}"))
 }
 
-fn snapshot() -> io::Result<Vec<Process>> {
+fn snapshot(mut environment: Option<&mut Environment>) -> io::Result<Vec<Process>> {
     let mut processes = Vec::new();
-    for pid in process_ids()? {
-        if pid > 1 {
-            processes.extend(process_info(pid)?);
+    for pid in process_ids()?.into_iter().filter(|&pid| pid > 1) {
+        match process_info(pid) {
+            Ok(process) => processes.extend(process),
+            Err(error) if cfg!(target_os = "macos") => {
+                super::log(format_args!(
+                    "[worker inspection] proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}"
+                ));
+                if let Some(env) = environment.as_deref_mut() {
+                    if env.contains_marker(pid)? {
+                        return Err(io::Error::other(format!(
+                            "cannot inspect marked worker PID {pid}: {error}"
+                        )));
+                    }
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(processes)
@@ -358,7 +371,7 @@ mod tests {
         let unmarked = HashSet::new();
         for _ in 0..32 {
             let start = Instant::now();
-            let processes = snapshot().unwrap();
+            let processes = snapshot(None).unwrap();
             tracked.track(&processes, &unmarked);
             steady += start.elapsed();
             count = processes.len();
@@ -369,8 +382,7 @@ mod tests {
             assert_eq!(current.birth.unwrap().to_string(), expected.birth);
             assert!(current.live);
             let start = Instant::now();
-            let processes = snapshot().unwrap();
-            let marked = marked_processes(&processes, &marker).unwrap();
+            let (processes, marked) = snapshot_with_marker(&marker).unwrap();
             assert!(marked.is_empty());
             tracked.track(&processes, &marked);
             drain += start.elapsed();
@@ -385,7 +397,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let start = Instant::now();
             for _ in 0..32 {
-                assert!(checkout_process(folder.path(), None).unwrap().is_none());
+                assert!(checkout_process(folder.path()).unwrap().is_none());
             }
             eprintln!(
                 "worker cwd sweep ({count} processes), 32 samples: {:?}",

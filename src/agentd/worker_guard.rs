@@ -85,20 +85,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     let (disposition, code) = guard_provider(parent, program, args, &mut guard);
     guard.receipt.disposition = disposition;
     guard.receipt.code = code;
-    #[cfg(target_os = "macos")]
-    {
-        guard.receipt.checkout_busy = match std::env::current_dir()
-            .and_then(|checkout| checkout_process(&checkout, Some(guard.receipt.leader.pid)))
-        {
-            Ok(process) => process.is_some(),
-            Err(error) => {
-                log(format_args!(
-                    "[worker guard] check worker checkout: {error}"
-                ));
-                true
-            }
-        };
-    }
     guard.receipt.tracking_failed = guard.tracked.tracking_failed;
     guard.receipt.tracking.as_mut().unwrap().groups = guard.tracked.groups;
     write_receipt(&guard.path, &guard.receipt)?;

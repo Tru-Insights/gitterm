@@ -1,3 +1,4 @@
+use super::super::log;
 use super::{process_info, snapshot, Pid, MARKER_ENV};
 use gitterm_core::tasks::WorkerRecoveryReason;
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, ptr};
@@ -90,26 +91,38 @@ fn has_marker(args: &[u8], marker: &[u8]) -> bool {
 /// the checkout can escape, as can jobs started through launchctl or open.
 pub(in crate::agentd) fn checkout_process(
     checkout: &Path,
-    exclude: Option<u32>,
 ) -> io::Result<Option<WorkerRecoveryReason>> {
     let checkout = match checkout.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    for process in snapshot()? {
-        if Some(process.pid as u32) == exclude || !process.live {
-            continue;
+    for process in snapshot(None)?.into_iter().filter(|process| process.live) {
+        let pid = process.pid;
+        match cwd_inside(pid, &checkout) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(error) => {
+                log(format_args!(
+                    "[worker inspection] proc_pidinfo({pid}, PROC_PIDVNODEPATHINFO): {error}"
+                ));
+                continue;
+            }
         }
-        if !cwd_inside(process.pid, &checkout)? {
-            continue;
-        }
-        let command = command_name(process.pid);
-        if process_info(process.pid)?.is_some_and(|now| now.live && now.birth == process.birth) {
-            return Ok(Some(WorkerRecoveryReason::CheckoutInUse {
-                pid: process.pid as u32,
-                command,
-            }));
+        let command = command_name(pid);
+        match process_info(pid) {
+            Ok(Some(now)) if now.live && now.birth == process.birth => {
+                return Ok(Some(WorkerRecoveryReason::CheckoutInUse {
+                    pid: pid as u32,
+                    command,
+                }));
+            }
+            Ok(_) => (),
+            Err(error) => {
+                log(format_args!(
+                    "[worker inspection] proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}"
+                ));
+            }
         }
     }
     Ok(None)
