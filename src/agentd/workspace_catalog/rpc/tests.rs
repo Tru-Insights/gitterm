@@ -283,6 +283,7 @@ async fn denied_credentials_get_no_catalog_and_read_projections_never_include_pr
         for forbidden in [
             "GH_TOKEN",
             "workspace-secret",
+            "private-command-argument",
             "PRIVATE_ENV_KEY",
             "opaque-secret",
             "remote_agents",
@@ -307,7 +308,9 @@ async fn denied_credentials_get_no_catalog_and_read_projections_never_include_pr
         clean(&snapshot.document_json);
         watches.push(watch);
     }
-    let change = fixture.mutation(patch(serde_json::json!({"name": "Changed"})));
+    let change = fixture.mutation(patch(
+        serde_json::json!({"name": "Changed", "run_command": "show private-command-argument"}),
+    ));
     fixture
         .client
         .mutate(authenticated("fixture-owner", change))

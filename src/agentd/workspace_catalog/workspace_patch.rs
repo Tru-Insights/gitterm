@@ -11,11 +11,19 @@ use super::{CatalogError, Result};
 pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Result<bool> {
     match operation {
         Mutation::SetOpen(open) => {
-            if row.get("active").and_then(Value::as_bool).unwrap_or(true) == open.active {
-                return Ok(false);
+            let same = row.get("active").and_then(Value::as_bool).unwrap_or(true) == open.active;
+            let parked = row.get("parked").is_some_and(|value| !value.is_null());
+            let done = row.get("done_at").is_some_and(|value| !value.is_null());
+            if parked {
+                row.remove("parked");
             }
-            row.insert("active".into(), Value::Bool(open.active));
-            Ok(true)
+            if open.active && done {
+                row.remove("done_at");
+            }
+            if !same {
+                row.insert("active".into(), Value::Bool(open.active));
+            }
+            Ok(!same || parked || open.active && done)
         }
         Mutation::PatchWorkspace { fields, .. } => {
             let mut next = row.clone();

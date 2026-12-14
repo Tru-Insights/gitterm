@@ -251,6 +251,7 @@ mod catalog_tests {
             removed: vec![],
             active_workspace: Some(0),
             phone_allow_auto_mode: None,
+            repo: None,
         };
         assert!(!catalog_change_affects_work(
             Some(&prior),

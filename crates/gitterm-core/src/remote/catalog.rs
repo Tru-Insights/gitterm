@@ -15,7 +15,7 @@ use super::{
         CatalogSnapshotRequest, CatalogWatchEvent,
     },
 };
-use crate::workspace_config::{WorkspaceConfig, WorkspacesFile};
+use crate::workspace_config::{RepoConfig, WorkspaceConfig, WorkspacesFile};
 
 pub const CAPABILITY: &str = "workspace_catalog_v1";
 pub const INACTIVE_STATUS: &str = "workspace_catalog_not_activated";
@@ -54,6 +54,8 @@ pub struct CatalogDelta {
     pub active_workspace: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone_allow_auto_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoConfig>,
 }
 
 /// Applies only the acknowledged rows from one owning catalog. A client
@@ -162,6 +164,18 @@ impl CatalogProjection {
             self.document
                 .extra
                 .insert("phone_allow_auto_mode".into(), enabled.into());
+        }
+        if let Some(repo) = delta.repo {
+            if let Some(existing) = self
+                .document
+                .repos
+                .iter_mut()
+                .find(|existing| existing.dir == repo.dir && existing.location == repo.location)
+            {
+                *existing = repo;
+            } else {
+                self.document.repos.push(repo);
+            }
         }
         self.revision = delta.revision;
         Ok(())
@@ -401,6 +415,7 @@ mod tests {
             order: None,
             active_workspace: None,
             phone_allow_auto_mode: None,
+            repo: None,
         };
         let rename = ChangedRow {
             workspace_uid: "first".into(),

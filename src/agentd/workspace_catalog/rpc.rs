@@ -567,6 +567,7 @@ fn encode_delta(mut delta: Delta, full: bool) -> super::Result<Vec<u8>> {
     if !full {
         delta.active_workspace = None;
         delta.phone_allow_auto_mode = None;
+        delta.repo = None;
         for change in &mut delta.rows {
             change.row =
                 serde_json::to_value(projection::row(&change.row)?).map_err(encoding_error)?;

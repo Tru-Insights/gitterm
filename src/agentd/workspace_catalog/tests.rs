@@ -437,3 +437,104 @@ fn coalesces_owner_selection_without_discarding_per_workspace_fields() {
     assert_eq!(delta.rows[1].workspace_uid, "row-6");
     assert!(events.try_recv().is_err());
 }
+#[tokio::test]
+async fn a_run_command_edit_updates_the_shared_repo_and_its_legacy_home_copies() {
+    use gitterm_core::remote::{catalog::CatalogProjection, protocol::v6::CatalogDocument};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    for row in document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+    {
+        row["color"] = "blue".into();
+    }
+    document.insert(
+        "repos".into(),
+        json!([{"dir":"/fixture/0", "run_command":"old", "env":{"PRIVATE_ENV_KEY":"value"}, "opaque_repo":true}]),
+    );
+    let before = initialize(root.path(), activation(root.path()), document).unwrap();
+    let mut owner = CatalogProjection::from_snapshot(CatalogDocument {
+        catalog_id: before.catalog_id,
+        revision: before.revision,
+        document_json: serde_json::to_vec(&before.document).unwrap(),
+        activation_json: vec![],
+    })
+    .unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let mut changes = writer.subscribe();
+    let receipt = writer
+        .mutate(
+            None,
+            "desktop".into(),
+            "set-run-command".into(),
+            1,
+            Mutation::PatchWorkspace {
+                workspace_uid: "row-0".into(),
+                fields: json!({"run_command":"new"}).as_object().unwrap().clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.revision, 2);
+    let delta = changes.try_recv().unwrap();
+    assert_eq!(
+        delta
+            .rows
+            .iter()
+            .map(|row| row.workspace_uid.as_str())
+            .collect::<Vec<_>>(),
+        ["row-0", "row-10", "row-20", "row-30", "row-40"]
+    );
+    owner.apply_delta(delta).unwrap();
+    let repo = &owner.document.repos[0];
+    assert_eq!(repo.run_command.as_deref(), Some("new"));
+    assert_eq!(repo.env["PRIVATE_ENV_KEY"], "value");
+    assert_eq!(repo.extra["opaque_repo"], true);
+    let saved = writer.snapshot().unwrap();
+    assert_eq!(saved.document["repos"][0]["run_command"], "new");
+    assert_eq!(saved.document["workspaces"][20]["run_command"], "new");
+    assert_eq!(
+        writer
+            .set_open(
+                "owner".into(),
+                "stale-shared-home".into(),
+                1,
+                open("row-10", true)
+            )
+            .await,
+        Err(CatalogError::Conflict { revision: 2 }),
+    );
+}
+
+#[tokio::test]
+async fn closing_a_parked_row_preserves_its_saved_sessions_and_reopening_works() {
+    let root = tempfile::tempdir().unwrap();
+    let before = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let closed = writer
+        .set_open(
+            "owner".into(),
+            "close-parked".into(),
+            1,
+            open("row-1", false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.revision, 2);
+    let saved = writer.snapshot().unwrap();
+    let row = &saved.document["workspaces"][1];
+    assert_eq!(row["active"], false);
+    assert!(row.get("parked").is_none());
+    assert_eq!(row["tabs"], before.document["workspaces"][1]["tabs"]);
+    writer
+        .set_open("owner".into(), "reopen".into(), 2, open("row-1", true))
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.snapshot().unwrap().document["workspaces"][1]["active"],
+        true
+    );
+}

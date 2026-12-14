@@ -10,6 +10,7 @@ pub mod import;
 mod managed_folder;
 #[cfg(target_os = "macos")]
 mod projection;
+mod repo_command;
 #[cfg(target_os = "macos")]
 pub mod rpc;
 mod selection;
@@ -313,11 +314,13 @@ impl Catalog {
         order: Option<Vec<String>>,
         active_workspace: Option<usize>,
         phone_allow_auto_mode: Option<bool>,
+        repo: Option<gitterm_core::workspace_config::RepoConfig>,
     ) -> Result<Option<Delta>> {
         if changed.is_empty()
             && order.is_none()
             && active_workspace.is_none()
             && phone_allow_auto_mode.is_none()
+            && repo.is_none()
         {
             return Ok(None);
         }
@@ -349,6 +352,7 @@ impl Catalog {
             removed: vec![],
             active_workspace,
             phone_allow_auto_mode,
+            repo,
         }))
     }
 
@@ -384,6 +388,8 @@ impl Catalog {
         let mut order = None;
         let mut active_workspace = None;
         let mut phone_allow_auto_mode = None;
+        let mut repo = None;
+        let mut repo_rows = BTreeSet::new();
         let (changed, workspace_uid, initial_session_uid) = match &operation {
             Mutation::SetPhoneAutoMode { enabled } => {
                 self.check_revision(expected)?;
@@ -416,6 +422,16 @@ impl Catalog {
                 let index = unique_index(rows, "workspace_uid", uid)?;
                 let row = rows[index].as_object_mut().ok_or(CatalogError::Target)?;
                 let changed = workspace_patch::apply(row, &operation)?;
+                let edits_command = match &operation {
+                    Mutation::PatchWorkspace { fields, .. } => fields.contains_key("run_command"),
+                    Mutation::ImportLegacyTabs { settings, .. } => {
+                        settings.contains_key("run_command")
+                    }
+                    _ => false,
+                };
+                if edits_command {
+                    (repo, repo_rows) = repo_command::update(&mut self.snapshot.document, index)?;
+                }
                 (changed.then_some(index), Some(uid.to_owned()), None)
             }
             _ => {
@@ -429,8 +445,9 @@ impl Catalog {
                 )
             }
         };
+        let changed: BTreeSet<_> = changed.into_iter().chain(repo_rows).collect();
         if let Some((selected_row, previous_ordinal)) =
-            selection.filter(|_| order.is_none() && changed.is_some())
+            selection.filter(|_| order.is_none() && !changed.is_empty())
         {
             let rows = self.rows()?;
             let ordinal = open_ordinal(rows, selected_row).unwrap_or_else(|| {
@@ -444,10 +461,11 @@ impl Catalog {
             active_workspace = self.select(ordinal);
         }
         let delta = self.delta(
-            changed.into_iter().collect(),
+            changed,
             order,
             active_workspace,
             phone_allow_auto_mode,
+            repo,
         )?;
         if let Some(delta) = &delta {
             self.mark_row_revisions(delta);
@@ -888,6 +906,7 @@ impl WriterState {
                     order: None,
                     active_workspace: None,
                     phone_allow_auto_mode: None,
+                    repo: None,
                 })
         });
         self.catalog = catalog;
@@ -1046,7 +1065,7 @@ fn write_metadata(
                 })
                 .collect()
         };
-        let delta = catalog.delta(changed, None, None, None);
+        let delta = catalog.delta(changed, None, None, None, None);
         let mut previous_row_revisions = Vec::new();
         let saved = delta.and_then(|delta| {
             if let Some(delta) = &delta {

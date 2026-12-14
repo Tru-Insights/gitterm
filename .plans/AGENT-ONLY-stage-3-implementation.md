@@ -108,6 +108,9 @@ resolved there.
   Desktop shared-bearer and phone projections carry workspace UID, name,
   directory, repos, colour and state. The existing bearer access to file and
   runtime RPCs continues under the host OS account.
+  A run-command edit updates its shared home repository and the affected
+  workspace rows in one transaction. Only the loopback owner receives the
+  repository settings delta.
 - Advertise the versioned catalog capability. Activation requires an explicit
   local-owner request after the new GPUI's first handshake or from the installer
   on headless hosts. Until activation, workspace-bound operations return a
