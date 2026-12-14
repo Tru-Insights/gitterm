@@ -79,6 +79,9 @@ impl TaskAuthority {
         match mutation {
             TaskMutation::Close { task_id } => {
                 let task = task_for(&task_id)?;
+                if !task.worker_recovery_fences.is_empty() {
+                    return Err("Worker recovery is required before archiving this task".into());
+                }
                 let mut archived = task.clone();
                 archived.lifecycle = TaskLifecycle::Archived;
                 validate_task_transition(task, &archived)?;

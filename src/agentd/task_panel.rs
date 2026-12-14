@@ -1,6 +1,9 @@
 //! Human task-panel effects, admitted by the local agent and its task store.
 use super::{
-    protocol::v6::{publish_task_action::Kind, CleanupTaskWorktreeAction, PublishTaskAction},
+    protocol::v6::{
+        publish_task_action::Kind, CleanupTaskWorktreeAction, PublishTaskAction,
+        ReleaseWorkerFolderAction,
+    },
     task_executor::ActionReply,
     task_host::AgentExecutor,
 };
@@ -92,7 +95,17 @@ fn inspect_cleanup(exec: &AgentExecutor, task_id: &str) -> Result<TaskMutationAc
         .store()
         .as_ref()
         .ok_or("GitTerm's task store is unavailable")?;
-    if store.worker_requiring_recovery(task_id).is_some() {
+    if store.worker_requiring_recovery(task_id).is_some()
+        || store.get(task_id).is_some_and(|task| {
+            !task.worker_recovery_fences.is_empty()
+                || task.sessions.iter().any(|session| {
+                    session
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+                })
+        })
+    {
         return Err("Worker recovery is required before deleting this worktree".into());
     }
     let facts = TaskMutationFacts {
@@ -485,4 +498,60 @@ fn persist_delivery(
             .map_err(|error| error.to_string())?;
     }
     Ok(json!({"ok": true}))
+}
+
+pub(super) async fn release_worker_folder(
+    exec: &mut AgentExecutor,
+    request: ReleaseWorkerFolderAction,
+) -> Result<Value, String> {
+    if !request.attested_safe {
+        return Err("Release folder requires the local owner's safety attestation".into());
+    }
+    exec.check_worktree_cleanup(&request.task_id)?;
+    exec.drain_worker_exits()?;
+    let fence: gitterm_core::tasks::WorkerRecoveryFence =
+        serde_json::from_str(&request.recovery_fence_json)
+            .map_err(|error| format!("Decode worker recovery fence: {error}"))?;
+    for state in exec.workers.session_states() {
+        if state.target.task_id.as_deref() != Some(request.task_id.as_str()) {
+            continue;
+        }
+        if let Some(id) = state
+            .target
+            .task_session_id
+            .as_deref()
+            .and_then(|session| exec.workers.worker_id(session))
+        {
+            use gitterm_core::task_host::exec::{WorkerState, WorkerTerminals};
+            if matches!(exec.terminals.state(id)?, WorkerState::Running) {
+                return Err("A worker still owns this task's checkout".into());
+            }
+        }
+    }
+    let mut store = exec
+        .host
+        .store_mut()
+        .take()
+        .ok_or("Task store is unavailable")?;
+    let (returned, result) = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let actor = format!("local-owner:uid:{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let actor = "local-owner".to_string();
+        let result = store
+            .attest_worker_folder(
+                &request.task_id,
+                Path::new(&request.expected_worktree),
+                &request.expected_task_updated_at,
+                &fence,
+                &actor,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .map_err(|error| error.to_string());
+        (store, result)
+    })
+    .await
+    .map_err(|error| format!("Release worker folder: {error}"))?;
+    *exec.host.store_mut() = Some(returned);
+    result.map(|changed| json!({"changed":changed,"disposition":"owner-attested"}))
 }

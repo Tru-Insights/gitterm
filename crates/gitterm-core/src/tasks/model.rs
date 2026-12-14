@@ -116,6 +116,30 @@ impl TaskRecord {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// The last worker session whose attempt was interrupted by agent restart.
+    pub fn interrupted_worker_session(&self) -> Option<&TaskSessionRecord> {
+        if self.lifecycle != TaskLifecycle::Interrupted {
+            return None;
+        }
+        let attempt = self
+            .attempts
+            .last()
+            .filter(|attempt| attempt.state == AttemptState::Interrupted)?;
+        let id = attempt.session_ref.as_deref().or_else(|| {
+            let [session] = self.sessions.as_slice() else {
+                return None;
+            };
+            Some(session.task_session_id.as_str())
+        })?;
+        self.sessions.iter().rev().find(|session| {
+            session.task_session_id == id
+                && session
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.exit == Some(WorkerExitDisposition::Interrupted))
+        })
+    }
+
     pub fn new_draft(input: NewTaskRecord, timestamp: impl Into<String>) -> Self {
         let timestamp = timestamp.into();
         Self {
@@ -429,6 +453,14 @@ pub struct WorkerFolderRelease {
     pub folder: PathBuf,
     pub actor: String,
     pub attested_at: String,
+    pub task_updated_at: String,
+    pub disposition: WorkerFolderReleaseDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerFolderReleaseDisposition {
+    OwnerAttested,
 }
 
 /// The guard creates this record only after its session has drained.

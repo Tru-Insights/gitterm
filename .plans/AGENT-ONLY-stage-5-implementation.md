@@ -155,8 +155,10 @@ caller registration.
    Match active or fenced local rows to their exact session and launch
    evidence, including reported sessions still awaiting drain and rows
    whose task 1(b) already marked interrupted.
-   Probe only those rows. Keep remote ownership and restore valid queued work
-   in order. Ambiguous legacy links retain provenance and a fence.
+   A legacy report can have a recorded launch without a drain marker. Probe
+   each such linked session once during migration, and keep settled reported
+   rows intact when death is proven. Keep remote ownership and restore valid
+   queued work in order. Ambiguous legacy links retain provenance and a fence.
 3. Apply the death-proof table and persist the minimal recovery facts and
    migration marker in the same atomic commit. Use original row IDs for
    deterministic migration and notice deduplication. With the same evidence,
@@ -267,6 +269,67 @@ deterministic migration backup. The startup scan is linear in task,
 session and delegation records and probes only the active/fenced
 subset. The checkout recheck should use the held reservations rather
 than repeat the startup scan. No pane or chat history is read.
+
+## Recovery measurements
+
+The 1(b) baseline imported a disarmed 23,766,998-byte copy with 824
+tasks in 0.71 s of test time, with 121,585,664 bytes maximum resident
+memory. The Stage 5 debug rehearsal used the 23,767,548-byte original
+scratch copy under the source and destination task leases, on a blocking
+thread.
+
+The first recovery implementation opened and cut over the scratch store
+in 715 ms, scanned it in 5.9 ms, sampled 103 candidates in 4.6 ms, and
+wrote the 23.7 MB backup in 14.9 ms. Its candidate validation, encoding
+and single commit took 2.89 s and wrote 23,780,270 bytes. The compiled
+test took 3.74 s wall clock and used 150,093,824 bytes maximum resident
+memory. Identical evidence on a second pass caused zero commits and left
+the file bytes and revision unchanged.
+
+The final version sampled 1,186 candidates, including legacy reports with
+recorded identities, and changed 55 rows in its single commit. The compiled
+test took 1.22 s wall clock and used 150,519,808 bytes maximum resident
+memory. It spent 336 ms opening and cutting over the copy, 8.0 ms scanning,
+5.3 ms probing, 15.8 ms backing up and 811 ms building and committing the
+candidate. The result was 23,778,069 bytes. The second pass again performed
+zero writes.
+
+The same copy, with one synthetic task and delegation added, gave the
+following debug timings. Each edge made one task-store write and synced
+the new file once before the atomic rename.
+
+| Edge | Elapsed | Bytes written |
+| --- | ---: | ---: |
+| Guarded launch | 0.995 s | 23,770,605 |
+| Accepted report | 1.008 s | 23,771,382 |
+| Guarded exit | 0.956 s | 23,771,413 |
+| Delivery reservation | 0.975 s | 23,771,917 |
+| Delivery acknowledgement | 1.014 s | 23,771,484 |
+
+The isolated production binary passed the `SIGKILL` fixture. The first
+replacement fenced the live group, observed drain and released the
+checkout. The preserved conversation resumed under a new task session
+and delegation round. The parent received the interruption, the accepted
+pre-crash report and the resumed report once each. A standalone Blocked
+report survived the crash. Two further restarts preserved the same task
+store bytes and delivered no new notices. The original caller was refused
+after Resume. The local owner released a missing-identity folder with its
+diff and history intact. Its repeated attestation made no further change.
+A paired phone, a stale request and an unconfirmed request were refused.
+
+The production binary also passed the scratch `kickstart -k` rehearsal on
+Mac17,7. The test paused the recorded guard until the replacement had fenced
+its live session. The fence was visible 8.09 s after invoking kickstart.
+After the guard continued and published its receipt, the checkout was
+confirmed clear at 12.08 s from kickstart. The original descendant's group
+was gone. A further kickstart and a bootout followed by bootstrapping a
+replacement scratch plist with a fresh label preserved the store and parent
+notices. Both scratch jobs were removed.
+
+The GPUI shell passed 1,375 unit tests and 15 integration tests. The
+71-pane attention-pulse budget passed. The recovery panel test confirmed
+that the original interrupted conversation is selected and the checkout's
+diff remains available while launch and Resume are fenced.
 
 ## Moved or dropped
 

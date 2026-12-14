@@ -685,9 +685,327 @@ async fn stage5_handoff(worker: &Value, task_id: &str, summary: &str, status: &s
     client.cancel().await.unwrap();
 }
 
+#[cfg(target_os = "macos")]
+struct ScratchLaunchAgent {
+    service: String,
+    plist: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl ScratchLaunchAgent {
+    fn install(root: &Path, command: &Command) -> Self {
+        use plist::{Dictionary, Value};
+        assert!(root.starts_with("/private/tmp/stage5"));
+        let command = command.as_std();
+        let label = format!("local.stage5-binary.{}", uuid::Uuid::new_v4().simple());
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let program = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|value| Value::String(value.to_str().unwrap().to_owned()))
+            .collect::<Vec<_>>();
+        let vars = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_str().unwrap().to_owned(),
+                    Value::String(value.unwrap().to_str().unwrap().to_owned()),
+                )
+            })
+            .collect::<Dictionary>();
+        let path = root.join("scratch.plist");
+        let data = [
+            ("Label", Value::String(label.clone())),
+            ("ProgramArguments", Value::Array(program)),
+            ("RunAtLoad", Value::Boolean(true)),
+            ("KeepAlive", Value::Boolean(true)),
+            ("EnvironmentVariables", Value::Dictionary(vars)),
+            (
+                "StandardOutPath",
+                Value::String(root.join("stdout.log").to_str().unwrap().into()),
+            ),
+            (
+                "StandardErrorPath",
+                Value::String(root.join("stderr.log").to_str().unwrap().into()),
+            ),
+        ]
+        .into_iter()
+        .collect::<Dictionary>();
+        plist::to_file_xml(&path, &data).unwrap();
+        let service = format!("{domain}/{label}");
+        let job = Self {
+            service,
+            plist: path,
+        };
+        eprintln!("stage 5 scratch job {}", job.service);
+        Self::bootstrap(&domain, &job.plist);
+        job
+    }
+
+    fn bootstrap(domain: &str, path: &Path) {
+        let result = Self::launchctl(&["bootstrap", domain, path.to_str().unwrap()]);
+        assert!(
+            result.status.success(),
+            "bootstrap scratch job: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    fn launchctl(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        let launch = Self::launchctl(&["print", &self.service]);
+        if !launch.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&launch.stdout)
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok())
+    }
+
+    fn restart(&self) {
+        let result = Self::launchctl(&["kickstart", "-k", &self.service]);
+        assert!(
+            result.status.success(),
+            "kickstart scratch job: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    async fn replace_plist(&mut self) {
+        let mut config: plist::Dictionary = plist::from_file(&self.plist).unwrap();
+        let label = format!("local.stage5-binary.{}", uuid::Uuid::new_v4().simple());
+        let domain = self.service.rsplit_once('/').unwrap().0.to_owned();
+        config.insert("Label".into(), plist::Value::String(label.clone()));
+        config
+            .get_mut("EnvironmentVariables")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert(
+                "GITTERM_STAGE5_REHEARSAL_GENERATION".into(),
+                plist::Value::String("replacement".into()),
+            );
+        let replacement = self.plist.with_extension("replacement.plist");
+        plist::to_file_xml(&replacement, &config).unwrap();
+        assert!(Self::launchctl(&["bootout", &self.service])
+            .status
+            .success());
+        stage5_wait("old scratch launchd job removed", || {
+            (!Self::launchctl(&["print", &self.service]).status.success()).then_some(())
+        })
+        .await;
+        self.plist = replacement;
+        self.service = format!("{domain}/{label}");
+        Self::bootstrap(&domain, &self.plist);
+        eprintln!(
+            "stage 5 replaced the scratch launchd plist with {}",
+            self.service
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ScratchLaunchAgent {
+    fn drop(&mut self) {
+        let _ = Self::launchctl(&["bootout", &self.service]);
+        if Self::launchctl(&["print", &self.service]).status.success() {
+            eprintln!("unable to remove scratch launchd job {}", self.service);
+            if !std::thread::panicking() {
+                panic!("scratch launchd job was not removed");
+            }
+        }
+    }
+}
+
+struct PausedFixtureGuard(gitterm_core::tasks::LaunchIdentity);
+
+impl PausedFixtureGuard {
+    fn pause(identity: gitterm_core::tasks::LaunchIdentity) -> Self {
+        gitterm_core::worker_process::verify_identity(&identity).unwrap();
+        assert_eq!(
+            unsafe { libc::kill(identity.pid.try_into().unwrap(), libc::SIGSTOP) },
+            0
+        );
+        Self(identity)
+    }
+}
+
+impl Drop for PausedFixtureGuard {
+    fn drop(&mut self) {
+        if gitterm_core::worker_process::verify_identity(&self.0).is_ok() {
+            let result = unsafe { libc::kill(self.0.pid.try_into().unwrap(), libc::SIGCONT) };
+            if result != 0 {
+                eprintln!("could not continue the isolated guard {}", self.0.pid);
+            }
+        }
+    }
+}
+
+enum Stage5Serve {
+    Child(tokio::process::Child),
+    #[cfg(target_os = "macos")]
+    LaunchAgent(ScratchLaunchAgent),
+}
+
+impl Stage5Serve {
+    async fn pid(&self) -> u32 {
+        match self {
+            Self::Child(child) => child.id().unwrap(),
+            #[cfg(target_os = "macos")]
+            Self::LaunchAgent(job) => stage5_wait("scratch launchd PID", || job.pid()).await,
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Child(mut child) => child.kill().await.unwrap(),
+            #[cfg(target_os = "macos")]
+            Self::LaunchAgent(job) => drop(job),
+        }
+    }
+
+    async fn restart(&mut self, command: &mut Command, _replace_plist: bool) {
+        match self {
+            Self::Child(child) => {
+                child.kill().await.unwrap();
+                *child = command.spawn().unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            Self::LaunchAgent(job) => {
+                let prior = stage5_wait("first launchd PID", || job.pid()).await;
+                if _replace_plist {
+                    job.replace_plist().await;
+                } else {
+                    job.restart();
+                }
+                stage5_wait("replacement launchd PID", || {
+                    job.pid().filter(|&pid| pid != prior)
+                })
+                .await;
+            }
+        }
+    }
+}
+
+async fn verify_scratch_owner_release(
+    rpc: &RemoteAgentBackend,
+    address: std::net::SocketAddr,
+    phone_token: &str,
+    store_path: &Path,
+    checkout: &Path,
+) {
+    use gitterm_core::remote::client::ReleaseWorkerFolderAction;
+    let store = TaskStore::load_read_only(store_path).unwrap();
+    let task = store.get("unprovable-worker").unwrap();
+    let fence = task.worker_recovery_fences.first().unwrap();
+    let action = ReleaseWorkerFolderAction {
+        task_id: task.task_id.clone(),
+        expected_worktree: checkout.to_str().unwrap().into(),
+        expected_task_updated_at: task.updated_at.clone(),
+        recovery_fence_json: serde_json::to_string(fence).unwrap(),
+        attested_safe: true,
+    };
+    let phone_peer = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "paired-scratch".into(),
+            name: "Paired scratch phone".into(),
+            endpoint: format!("http://{address}"),
+            token_ref: phone_token.into(),
+        },
+        |token| Ok(token.into()),
+        "paired-scratch",
+    );
+    let result = phone_peer
+        .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
+        .await;
+    let phone_error = result.unwrap_err().to_string();
+    assert!(
+        phone_error.contains("Unauthenticated")
+            || phone_error.contains("requires local owner token"),
+        "{phone_error}"
+    );
+    let stale = ReleaseWorkerFolderAction {
+        expected_task_updated_at: "stale".into(),
+        ..action.clone()
+    };
+    let rejected = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(stale))
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("worker recovery changed"),
+        "{rejected}"
+    );
+    let unconfirmed = ReleaseWorkerFolderAction {
+        attested_safe: false,
+        ..action.clone()
+    };
+    assert!(rpc
+        .host_action(HostAction::ReleaseWorkerFolder(unconfirmed))
+        .await
+        .is_err());
+
+    let released = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&released.result_json).unwrap(),
+        json!({"changed":true,"disposition":"owner-attested"})
+    );
+    let store = TaskStore::load_read_only(store_path).unwrap();
+    let row = store.get("unprovable-worker").unwrap();
+    assert_eq!(row.lifecycle, TaskLifecycle::Interrupted);
+    assert!(row.worker_recovery_fences.is_empty());
+    assert_eq!(row.worktree.path.as_deref(), Some(checkout));
+    assert_eq!(row.sessions[0].task_session_id, "unprovable-session");
+    assert_eq!(
+        row.sessions[0].conversation.as_ref().unwrap().session_id,
+        "unprovable-conversation"
+    );
+    assert_eq!(row.worker_folder_releases[0].fence, *fence);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("local-change")).unwrap(),
+        "keep this diff\n"
+    );
+    let released = rpc
+        .host_action(HostAction::ReleaseWorkerFolder(action))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&released.result_json).unwrap()["changed"],
+        false
+    );
+    let reopened = TaskStore::load_read_only(store_path).unwrap();
+    assert_eq!(reopened.get("unprovable-worker"), Some(row));
+}
+
 #[tokio::test]
 async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
-    let scratch = tempfile::tempdir().unwrap();
+    run_worker_restart_fixture(false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "manual scratch LaunchAgent rehearsal"]
+async fn guarded_worker_recovers_and_resumes_after_launchd_kickstart() {
+    run_worker_restart_fixture(true).await;
+}
+
+async fn run_worker_restart_fixture(use_launchd: bool) {
+    let scratch = if use_launchd {
+        tempfile::Builder::new()
+            .prefix("launchd-binary-")
+            .tempdir_in("/private/tmp/stage5")
+            .unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
     let root = scratch.path();
     let desktop = root.join("desktop");
     let home = root.join("home");
@@ -696,6 +1014,7 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
     let checkout = root.join("checkout");
     let reported_checkout = root.join("reported");
     let standalone_checkout = root.join("standalone");
+    let release_checkout = root.join("unprovable");
     for path in [&desktop, &home, &agent, &repo] {
         std::fs::create_dir(path).unwrap();
     }
@@ -749,6 +1068,19 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             "main",
         ],
     );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/unprovable",
+            release_checkout.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(release_checkout.join("local-change"), "keep this diff\n").unwrap();
     let head = std::process::Command::new("/usr/bin/git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&repo)
@@ -828,6 +1160,19 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
     standalone.title = "Standalone".into();
     standalone.branch = "task/standalone".into();
     standalone.worktree.path = Some(standalone_checkout);
+    let mut unprovable = task.clone();
+    unprovable.task_id = "unprovable-worker".into();
+    unprovable.title = "Unprovable legacy worker".into();
+    unprovable.branch = "task/unprovable".into();
+    unprovable.worktree.path = Some(release_checkout.clone());
+    unprovable.sessions.push(
+        serde_json::from_value(json!({
+            "task_session_id":"unprovable-session","label":"Legacy Claude",
+            "created_at":now,"updated_at":now,
+            "conversation":{"backend":"claude","session_id":"unprovable-conversation"}
+        }))
+        .unwrap(),
+    );
     let mut report_delegation = delegation.clone();
     report_delegation.delegation_id = uuid::Uuid::new_v4().to_string();
     if let DelegationChild::TaskSession { task_id, .. } = &mut report_delegation.child {
@@ -848,6 +1193,10 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
     store.insert(standalone).unwrap();
     store
         .record_lifecycle_signal("standalone-worker", TaskLifecycle::Queued, None, now)
+        .unwrap();
+    store.insert(unprovable).unwrap();
+    store
+        .record_lifecycle_signal("unprovable-worker", TaskLifecycle::Running, None, now)
         .unwrap();
     grant_executable(
         &root.join("claude"),
@@ -886,7 +1235,7 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
         reserve_port(),
         reserve_port(),
     ];
-    let [rpc, phone_addr, task_mcp, browser_mcp] =
+    let [rpc_addr, phone_addr, task_mcp, browser_mcp] =
         ports.each_ref().map(|port| port.local_addr().unwrap());
     std::fs::write(
         agent.join("config.json"),
@@ -903,7 +1252,7 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
         RemoteAgentClientConfig {
             remote_id: "stage5".into(),
             name: "Stage 5 scratch".into(),
-            endpoint: format!("http://{rpc}"),
+            endpoint: format!("http://{rpc_addr}"),
             token_ref: agent.join("token").to_string_lossy().into_owned(),
         },
         |path| {
@@ -940,9 +1289,8 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     };
-    let arc = hyper::Client::new();
     let open_parent = || {
-        let arc = arc.clone();
+        let client = hyper::Client::new();
         let token = phone.token.clone();
         async move {
             let address = format!("http://{phone_addr}/api/chats/stage5-parent/continue");
@@ -951,16 +1299,23 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
                     let request = hyper::Request::post(&address)
                         .header("authorization", format!("Bearer {token}"))
                         .header("x-gitterm-phone-capabilities", "chat_continue_v1")
+                        .header("connection", "close")
                         .body(hyper::Body::from(r#"{"target":"session"}"#))
                         .unwrap();
-                    match arc.request(request).await {
+                    match client.request(request).await {
                         Ok(response) if response.status().is_success() => return,
                         Ok(response)
                             if response.status() == hyper::StatusCode::SERVICE_UNAVAILABLE =>
                         {
                             ()
                         }
-                        Err(error) if error.is_connect() => (),
+                        Err(error)
+                            if error.is_connect()
+                                || error.is_closed()
+                                || error.is_incomplete_message() =>
+                        {
+                            ()
+                        }
                         other => panic!("open scratch parent: {other:?}"),
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -970,7 +1325,17 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             .unwrap();
         }
     };
-    let mut first = command.spawn().unwrap();
+    let mut serve = {
+        #[cfg(target_os = "macos")]
+        if use_launchd {
+            Stage5Serve::LaunchAgent(ScratchLaunchAgent::install(root, &command))
+        } else {
+            Stage5Serve::Child(command.spawn().unwrap())
+        }
+        #[cfg(not(target_os = "macos"))]
+        Stage5Serve::Child(command.spawn().unwrap())
+    };
+    let first_pid = serve.pid().await;
     let original = stage5_wait("worker and descendant launched", || trace("launch.json")).await;
     let reporter = stage5_wait("delegated reporter launched", || {
         trace("reported-launch.json")
@@ -1003,7 +1368,7 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
         .unwrap()
         .task_session_id
         .clone();
-    let guard = read()
+    let guard_identity = read()
         .unwrap()
         .get(task_id)
         .unwrap()
@@ -1013,8 +1378,9 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
         .launch_identity
         .as_ref()
         .unwrap()
-        .pid;
-    assert_ne!(Some(guard), first.id());
+        .clone();
+    let guard = guard_identity.pid;
+    assert_ne!(guard, first_pid);
     assert_eq!(unsafe { libc::getsid(descendant) }, guard as i32);
     assert_eq!(unsafe { libc::getpgid(descendant) }, descendant);
     tokio::join!(
@@ -1051,9 +1417,28 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             .status,
         gitterm_core::tasks::WorkerReportStatus::Blocked,
     );
-    first.kill().await.unwrap();
-
-    let mut second = command.spawn().unwrap();
+    // launchd can start the replacement after the guard's grace has already
+    // elapsed. Hold the recorded guard so this run must exercise a late receipt.
+    let paused = use_launchd.then(|| PausedFixtureGuard::pause(guard_identity));
+    let restarted_at = std::time::Instant::now();
+    serve.restart(&mut command, false).await;
+    assert_ne!(serve.pid().await, first_pid);
+    if let Some(paused) = paused {
+        stage5_wait("fresh launchd agent recorded the live fence", || {
+            read()?
+                .get(task_id)?
+                .worker_recovery_fences
+                .iter()
+                .any(|fence| fence.reason == gitterm_core::tasks::WorkerRecoveryReason::LiveWorker)
+                .then_some(())
+        })
+        .await;
+        eprintln!(
+            "scratch launchd agent fenced the guard after {:?}",
+            restarted_at.elapsed()
+        );
+        drop(paused);
+    }
     let mut last_recovery = None;
     stage5_wait("interruption persisted and checkout unfenced", || {
         let store = read()?;
@@ -1074,6 +1459,12 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             .then_some(())
     })
     .await;
+    eprintln!(
+        "scratch agent cleared the checkout after {:?}",
+        restarted_at.elapsed()
+    );
+    verify_scratch_owner_release(&rpc, rpc_addr, &phone.token, &store_path, &release_checkout)
+        .await;
     stage5_wait("original descendant group exited", || {
         let code = unsafe { libc::killpg(descendant, 0) };
         (code == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
@@ -1120,6 +1511,19 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
     })
     .await;
     assert_eq!(resumed_trace["conversation"], conversation);
+    let stale = TaskControlOperation::UpdateHandoff(
+        serde_json::from_value(json!({
+            "task_id":task_id,"summary":"stale session must not report again","status":"done"
+        }))
+        .unwrap(),
+    );
+    assert!(rpc
+        .task_control(TaskControlRequest {
+            caller: Some(original_session),
+            operation_json: serde_json::to_string(&stale).unwrap(),
+        })
+        .await
+        .is_err());
     stage5_handoff(
         &resumed_trace,
         task_id,
@@ -1156,9 +1560,10 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
         1
     );
     assert_eq!(parent_input.matches("Done before Stage 5 crash").count(), 1);
-    second.kill().await.unwrap();
-    for _ in 0..2 {
-        let mut fresh = command.spawn().unwrap();
+    for restart in 0..2 {
+        serve
+            .restart(&mut command, use_launchd && restart == 1)
+            .await;
         open_parent().await;
         let get_request = gitterm_core::task_mcp::GetTaskRequest {
             task_id: task_id.into(),
@@ -1187,6 +1592,6 @@ async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
             std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap(),
             parent_input
         );
-        fresh.kill().await.unwrap();
     }
+    serve.shutdown().await;
 }

@@ -20,7 +20,8 @@ pub(super) fn reconcile(
     let observed: Vec<_> = targets
         .into_iter()
         .map(|target| {
-            let evidence = match inspect(receipts, &target) {
+            let log_failures = startup || !store.has_worker_recovery_fence(&target);
+            let evidence = match inspect(receipts, &target, log_failures) {
                 WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Exited) => {
                     WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
                 }
@@ -53,7 +54,11 @@ pub(super) fn reconcile(
 
 /// Never sends a signal. While a current guard still owns the session it
 /// alone can establish drain by publishing its receipt.
-pub(super) fn inspect(receipts: &Path, target: &WorkerRecoveryTarget) -> WorkerRecoveryEvidence {
+pub(super) fn inspect(
+    receipts: &Path,
+    target: &WorkerRecoveryTarget,
+    log_failures: bool,
+) -> WorkerRecoveryEvidence {
     let Some(identity) = target.identity.as_ref() else {
         let reason = if target.session_id.is_some() {
             WorkerRecoveryReason::MissingIdentity
@@ -67,8 +72,8 @@ pub(super) fn inspect(receipts: &Path, target: &WorkerRecoveryTarget) -> WorkerR
             Ok(Some(receipt)) if receipt.leader == *identity => {
                 return WorkerRecoveryEvidence::Drained(receipt.disposition);
             }
-            Ok(_) => (),
-            Err(error) => eprintln!("[agent] worker {}: {error}", target.task_id),
+            Err(error) if log_failures => eprintln!("[agent] worker {}: {error}", target.task_id),
+            _ => (),
         }
     }
     let live = if target.guarded {
@@ -89,7 +94,9 @@ pub(super) fn inspect(receipts: &Path, target: &WorkerRecoveryTarget) -> WorkerR
         Ok(false) => WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => {
-            eprintln!("[agent] worker {} process proof: {error}", target.task_id);
+            if log_failures {
+                eprintln!("[agent] worker {} process proof: {error}", target.task_id);
+            }
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
         }
     }
@@ -169,5 +176,61 @@ fn consume_committed_receipt(store: &TaskStore, receipts: &Path, target: &Worker
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn missing_receipt_uses_zero_signal_evidence_after_the_guard_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("10");
+        // SAFETY: the disposable child creates its own session before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let observed = gitterm_core::worker_process::capture_identity(child.id());
+        let mut task =
+            gitterm_core::tasks::TaskStore::load(root.path().join("tasks.json")).unwrap();
+        let mut fixture: gitterm_core::tasks::TaskStoreDocument = serde_json::from_str(
+            include_str!("../../tests/fixtures/stage45/tasks/old.tasks.json"),
+        )
+        .unwrap();
+        let mut record = fixture.tasks.remove(0);
+        record.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "task_session_id":"guard-death","label":"isolated guard",
+                "created_at":"fixture","updated_at":"fixture",
+                "launch_identity":observed.unwrap(),"worker":{"guarded":true}
+            }))
+            .unwrap(),
+        );
+        let id = record.sessions[0].task_session_id.clone();
+        let task_id = record.task_id.clone();
+        task.insert(record).unwrap();
+        let target = task
+            .worker_recovery_target_for_session(&task_id, &id)
+            .unwrap();
+        let before_exit = inspect(root.path(), &target, true);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            before_exit,
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker)
+        );
+        assert_eq!(
+            inspect(root.path(), &target, true),
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
+        );
     }
 }

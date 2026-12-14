@@ -215,7 +215,10 @@ pub fn validate_task(task: &TaskRecord) -> Result<(), String> {
             let historical_worker = session
                 .worker
                 .as_ref()
-                .is_some_and(|worker| worker.exit.is_some());
+                .is_some_and(|worker| worker.exit.is_some())
+                || task.worker_folder_releases.iter().any(|release| {
+                    release.fence.session_id.as_deref() == Some(&session.task_session_id)
+                });
             if !historical_worker
                 && !conversation_ids
                     .insert((conversation.backend, conversation.session_id.as_str()))

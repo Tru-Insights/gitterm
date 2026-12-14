@@ -744,7 +744,7 @@ mod tests {
             let scan_elapsed = scanned.elapsed();
             let sampled = Instant::now();
             let observations = targets.into_iter().map(|target| {
-                let evidence = super::super::worker_recovery::inspect(agent.path(), &target);
+                let evidence = super::super::worker_recovery::inspect(agent.path(), &target, true);
                 (target, evidence)
             }).collect::<Vec<_>>();
             let probe_elapsed = sampled.elapsed();

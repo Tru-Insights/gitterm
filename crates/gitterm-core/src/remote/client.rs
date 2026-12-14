@@ -138,8 +138,8 @@ pub use super::protocol::v6::{
     host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
     CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
     HostActionRequest, HostActionResponse, LaunchFromUiAction, PrWatchAction, PublishTaskAction,
-    ResumeTaskWorkerAction, SendDelegationAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
+    ReleaseWorkerFolderAction, ResumeTaskWorkerAction, SendDelegationAction, StopTaskAction,
+    TaskControlRequest, TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]

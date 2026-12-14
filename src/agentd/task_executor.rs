@@ -19,6 +19,7 @@ use gitterm_core::{
             effects::{ExecutorEffect, WorkerLaunchResult},
             launch::{LaunchContext, Started},
             runs::Outcome,
+            WorkerTerminals,
         },
         HostEffect,
     },
@@ -390,6 +391,9 @@ pub(super) async fn action(
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
+        Action::ReleaseWorkerFolder(action) => {
+            return super::task_panel::release_worker_folder(exec, action).await
+        }
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
         Action::CleanupTaskWorktree(_) | Action::PublishTask(_) => {
             return Err("Worktree actions require the background runner".into())
@@ -492,14 +496,17 @@ pub(super) async fn action(
             }) {
                 return Err("task has app-owned sessions; close them in the app before stopping its workers".into());
             }
+            let guarded_stop = !targets.is_empty() && exec.terminals.uses_worker_guard();
             for target in targets {
                 exec.stop_worker(target.task_session_id.as_deref().unwrap())
                     .await?;
             }
-            exec.apply_worker_session_signal(
-                &action.task_id,
-                Some((TaskLifecycle::Stopped, None)),
-            )?;
+            if !guarded_stop {
+                exec.apply_worker_session_signal(
+                    &action.task_id,
+                    Some((TaskLifecycle::Stopped, None)),
+                )?;
+            }
         }
     }
     Ok(json!({"ok":true}))

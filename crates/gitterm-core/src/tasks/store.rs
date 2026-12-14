@@ -1442,6 +1442,7 @@ impl TaskStore {
 
     /// The guard's proof and the task outcome publish together. The caller
     /// keeps the receipt until this succeeds, so a failed write is retryable.
+    #[cfg(any(feature = "agent-host", test))]
     pub(crate) fn record_guarded_exit(
         &mut self,
         task_id: &str,
@@ -1468,33 +1469,24 @@ impl TaskStore {
             .iter_mut()
             .find(|task| task.task_id == task_id)
             .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
-        let session = task
-            .sessions
-            .iter_mut()
-            .find(|session| receipt.matches(session))
-            .ok_or_else(|| {
-                error(format!(
-                    "worker receipt does not match task {task_id} session {}",
-                    receipt.session_id
-                ))
-            })?;
-        let worker = session
-            .worker
-            .as_mut()
-            .expect("matched worker receipt has guard facts");
-        worker.exit = Some(receipt.disposition);
-        session.updated_at = timestamp.into();
-        let active_for_session = task.attempts.iter().any(|attempt| {
-            attempt.state.is_active() && attempt.session_ref.as_deref() == Some(&receipt.session_id)
-        });
-        if active_for_session && worker.report.is_none() {
-            let target = if receipt.disposition == WorkerExitDisposition::Interrupted {
-                TaskLifecycle::Interrupted
-            } else {
-                TaskLifecycle::Stopped
-            };
-            update_task_lifecycle(task, target, None, timestamp).map_err(error)?;
+        if !task.sessions.iter().any(|session| receipt.matches(session)) {
+            return Err(error(format!(
+                "worker receipt does not match task {task_id} session {}",
+                receipt.session_id
+            )));
         }
+        let delegation = candidate.delegations.iter_mut().rev().find(|delegation| {
+            matches!(&delegation.child, DelegationChild::TaskSession {
+                task_id: child, task_session_id: Some(id), ..
+            } if child == task_id && id == &receipt.session_id)
+        });
+        worker_recovery::resolve_worker(
+            task,
+            Some(&receipt.session_id),
+            delegation,
+            Some(receipt.disposition),
+            timestamp,
+        );
         self.commit_candidate(candidate)
     }
 

@@ -12,6 +12,9 @@ pub struct WorkerRecoveryTarget {
     pub delegation_id: Option<String>,
     pub identity: Option<LaunchIdentity>,
     pub guarded: bool,
+    // Legacy reports have no drain marker. Probe their exact launch once and
+    // keep their history untouched if it already drained.
+    legacy_report_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +87,7 @@ impl TaskStore {
             delegation_id,
             identity: session.launch_identity.clone(),
             guarded: true,
+            legacy_report_only: false,
         })
     }
 
@@ -92,8 +96,13 @@ impl TaskStore {
         let legacy = self.needs_worker_recovery_migration();
         let mut delegates = HashMap::<&str, Vec<&Delegation>>::new();
         for d in self.delegations() {
-            if let DelegationChild::TaskSession { task_id, .. } = &d.child {
-                if d.status.is_active() || d.worker_recovery_required {
+            if let DelegationChild::TaskSession {
+                task_id,
+                task_session_id,
+                ..
+            } = &d.child
+            {
+                if task_session_id.is_some() || d.status.is_active() || d.worker_recovery_required {
                     delegates.entry(task_id).or_default().push(d);
                 }
             }
@@ -110,6 +119,18 @@ impl TaskStore {
             }
             let start = targets.len();
             let mut sessions = HashMap::new();
+            let mut by_session = HashMap::<Option<&str>, usize>::new();
+            let active = task.attempts.iter().rev().find(|attempt| {
+                Some(attempt.attempt_id.as_str()) == task.active_attempt_id.as_deref()
+            });
+            let report_matches_active = |session: Option<&str>| {
+                matches!(
+                    task.lifecycle,
+                    TaskLifecycle::Running | TaskLifecycle::WaitingForInput
+                ) && active
+                    .and_then(|attempt| attempt.session_ref.as_deref())
+                    .map_or_else(|| task.sessions.len() == 1, |id| Some(id) == session)
+            };
             let target =
                 |session_id: Option<&str>, delegation_id: Option<&str>| WorkerRecoveryTarget {
                     task_id: task.task_id.clone(),
@@ -118,6 +139,7 @@ impl TaskStore {
                     delegation_id: delegation_id.map(str::to_owned),
                     identity: None,
                     guarded: false,
+                    legacy_report_only: false,
                 };
 
             for session in &task.sessions {
@@ -127,24 +149,23 @@ impl TaskStore {
                     .as_ref()
                     .is_some_and(|worker| worker.guarded && worker.exit.is_none())
                 {
+                    by_session.insert(Some(&session.task_session_id), targets.len());
                     targets.push(target(Some(&session.task_session_id), None));
                 }
             }
             for fence in &task.worker_recovery_fences {
-                if let Some(existing) = targets[start..]
-                    .iter_mut()
-                    .find(|t| t.session_id == fence.session_id)
-                {
-                    existing.delegation_id.clone_from(&fence.delegation_id);
+                let session = fence.session_id.as_deref();
+                if let Some(&index) = by_session.get(&session) {
+                    targets[index]
+                        .delegation_id
+                        .clone_from(&fence.delegation_id);
                 } else {
-                    targets.push(target(
-                        fence.session_id.as_deref(),
-                        fence.delegation_id.as_deref(),
-                    ));
+                    by_session.insert(session, targets.len());
+                    targets.push(target(session, fence.delegation_id.as_deref()));
                 }
             }
             if let Some(delegations) = delegates.get(task.task_id.as_str()) {
-                for delegation in delegations {
+                for delegation in delegations.iter().rev() {
                     let DelegationChild::TaskSession {
                         task_session_id, ..
                     } = &delegation.child
@@ -157,21 +178,35 @@ impl TaskStore {
                     {
                         continue;
                     }
-                    if let Some(existing) = targets[start..]
-                        .iter_mut()
-                        .find(|t| &t.session_id == task_session_id)
+                    let session = task_session_id.as_deref();
+                    if let Some(&index) = by_session.get(&session) {
+                        if targets[index].delegation_id.is_none() {
+                            targets[index].delegation_id = Some(delegation.delegation_id.clone());
+                        }
+                    } else if (legacy && delegation.status.is_active())
+                        || delegation.worker_recovery_required
                     {
-                        existing.delegation_id = Some(delegation.delegation_id.clone());
-                    } else if legacy || delegation.worker_recovery_required {
-                        targets.push(target(
-                            task_session_id.as_deref(),
-                            Some(&delegation.delegation_id),
-                        ));
+                        by_session.insert(session, targets.len());
+                        targets.push(target(session, Some(&delegation.delegation_id)));
+                    } else if legacy
+                        && matches!(
+                            delegation.status,
+                            DelegationStatus::Completed | DelegationStatus::Blocked
+                        )
+                        && delegation.has_result()
+                        && session
+                            .and_then(|id| sessions.get(id))
+                            .is_some_and(|session| session.launch_identity.is_some())
+                    {
+                        let mut reported = target(session, Some(&delegation.delegation_id));
+                        reported.legacy_report_only = !report_matches_active(session);
+                        by_session.insert(session, targets.len());
+                        targets.push(reported);
                     }
                 }
             }
             if legacy
-                && start == targets.len()
+                && !targets[start..].iter().any(|item| !item.legacy_report_only)
                 && !verified_unstarted_queue(task)
                 && (task.lifecycle.is_active()
                     || task.last_error.as_deref() == Some(LEGACY_RESTARTED))
@@ -189,12 +224,35 @@ impl TaskStore {
                         Some(only.task_session_id.as_str())
                     });
                 // The agent may already have committed this session's exit.
-                if !session
-                    .and_then(|id| sessions.get(id))
-                    .and_then(|session| session.worker.as_ref())
-                    .is_some_and(|worker| worker.exit.is_some())
+                if !by_session.contains_key(&session)
+                    && !session
+                        .and_then(|id| sessions.get(id))
+                        .and_then(|session| session.worker.as_ref())
+                        .is_some_and(|worker| worker.exit.is_some())
                 {
+                    by_session.insert(session, targets.len());
                     targets.push(target(session, None));
+                }
+            }
+            if legacy
+                && matches!(
+                    task.lifecycle,
+                    TaskLifecycle::Completed | TaskLifecycle::WaitingForInput
+                )
+            {
+                let reported = task
+                    .handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.updated_by_session_id.as_deref());
+                if let Some(id) = reported.filter(|id| {
+                    sessions
+                        .get(id)
+                        .is_some_and(|session| session.launch_identity.is_some())
+                        && !by_session.contains_key(&Some(*id))
+                }) {
+                    let mut reported = target(Some(id), None);
+                    reported.legacy_report_only = !report_matches_active(Some(id));
+                    targets.push(reported);
                 }
             }
             for item in &mut targets[start..] {
@@ -283,6 +341,12 @@ impl TaskStore {
                     .iter()
                     .find(|fence| same_fence(fence, target));
                 if prior.is_none()
+                    && target.legacy_report_only
+                    && matches!(evidence, WorkerRecoveryEvidence::Drained(_))
+                {
+                    return None;
+                }
+                if prior.is_none()
                     && task
                         .worker_folder_releases
                         .iter()
@@ -363,19 +427,12 @@ impl TaskStore {
                 WorkerRecoveryEvidence::Drained(disposition) => {
                     task.worker_recovery_fences
                         .retain(|fence| !same_fence(fence, target));
-                    let reason = match disposition {
-                        WorkerExitDisposition::Exited => "Worker exited before reporting",
-                        WorkerExitDisposition::Stopped => "Worker stopped before reporting",
-                        WorkerExitDisposition::TimedOut => "Worker stopped at its time limit",
-                        WorkerExitDisposition::Interrupted => RESTARTED,
-                    };
                     resolve_worker(
                         task,
                         target.session_id.as_deref(),
                         delegation,
-                        *disposition,
+                        Some(*disposition),
                         timestamp,
-                        reason,
                     );
                 }
             }
@@ -406,23 +463,55 @@ fn verified_unstarted_queue(task: &TaskRecord) -> bool {
         })
 }
 
-fn resolve_worker(
+pub(super) fn resolve_worker(
     task: &mut TaskRecord,
     session_id: Option<&str>,
     delegation: Option<&mut Delegation>,
-    disposition: WorkerExitDisposition,
+    disposition: Option<WorkerExitDisposition>,
     timestamp: &str,
-    reason: &str,
 ) {
-    let mut final_status = None;
+    let disposition = if disposition.is_some()
+        && delegation
+            .as_ref()
+            .is_some_and(|row| row.time_limit_reached_at.is_some())
+    {
+        Some(WorkerExitDisposition::TimedOut)
+    } else {
+        disposition
+    };
+    let reason = match disposition {
+        Some(WorkerExitDisposition::Exited) => "Worker exited before reporting",
+        Some(WorkerExitDisposition::Stopped) => "Worker stopped before reporting",
+        Some(WorkerExitDisposition::TimedOut) => "Worker stopped at its time limit",
+        Some(WorkerExitDisposition::Interrupted) => RESTARTED,
+        None => "Folder released by local owner attestation",
+    };
+    let interrupted = matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None);
+    let mut final_status = task
+        .handoff
+        .as_ref()
+        .filter(|handoff| {
+            session_id.is_some() && handoff.updated_by_session_id.as_deref() == session_id
+        })
+        .and(match task.lifecycle {
+            TaskLifecycle::Completed => Some(WorkerReportStatus::Done),
+            TaskLifecycle::WaitingForInput => Some(WorkerReportStatus::Blocked),
+            _ => None,
+        });
     if let Some(session) = task
         .sessions
         .iter_mut()
         .find(|session| Some(session.task_session_id.as_str()) == session_id)
     {
         let worker = session.worker.get_or_insert_with(Default::default);
-        worker.exit = Some(disposition);
-        final_status = worker.report.as_ref().map(|report| report.status);
+        if let Some(disposition) = disposition {
+            worker.exit = Some(disposition);
+        }
+        final_status = worker
+            .report
+            .as_ref()
+            .map(|report| report.status)
+            .or(final_status);
         session.updated_at = timestamp.to_string();
     }
     if let Some(delegation) = delegation {
@@ -435,7 +524,7 @@ fn resolve_worker(
         } else if delegation.status.is_active()
             || delegation.status == DelegationStatus::Interrupted
         {
-            delegation.status = if disposition == WorkerExitDisposition::Interrupted {
+            delegation.status = if interrupted {
                 DelegationStatus::Interrupted
             } else {
                 DelegationStatus::Failed {
@@ -457,7 +546,7 @@ fn resolve_worker(
     let lifecycle = match final_status {
         Some(WorkerReportStatus::Done) => TaskLifecycle::Completed,
         Some(WorkerReportStatus::Blocked) => TaskLifecycle::WaitingForInput,
-        None if disposition == WorkerExitDisposition::Interrupted => TaskLifecycle::Interrupted,
+        None if interrupted => TaskLifecycle::Interrupted,
         None => TaskLifecycle::Stopped,
     };
     let active_matches = task.attempts.iter().any(|attempt| {
@@ -482,6 +571,9 @@ fn resolve_worker(
                 .position(|attempt| &attempt.attempt_id == id)
         }) {
             let attempt = &mut task.attempts[index];
+            if attempt.session_ref.is_none() {
+                attempt.session_ref = session_id.map(str::to_owned);
+            }
             attempt.state =
                 AttemptState::for_lifecycle(lifecycle).expect("recovered worker lifecycle");
             if !attempt.state.is_active() {
@@ -491,6 +583,116 @@ fn resolve_worker(
             }
         }
         task.updated_at = timestamp.into();
+    }
+}
+
+impl TaskStore {
+    /// The host checks the local-owner boundary and live worker observations
+    /// before attesting. This commit clears exactly the reviewed reservation.
+    #[cfg(any(feature = "agent-host", test))]
+    pub fn attest_worker_folder(
+        &mut self,
+        task_id: &str,
+        folder: &Path,
+        expected_updated_at: &str,
+        expected: &WorkerRecoveryFence,
+        actor: &str,
+        timestamp: &str,
+    ) -> Result<bool, TaskStoreError> {
+        const OPERATION: &str = "attest worker checkout in";
+        let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
+        let task = self
+            .get(task_id)
+            .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
+        if task.executor != ExecutorTarget::Local
+            || !matches!(
+                task.workspace.location,
+                WorkspaceLocationIdentity::Local { .. }
+            )
+            || task.worktree.path.as_deref() != Some(folder)
+        {
+            return Err(error(format!(
+                "task {task_id} no longer has the expected local checkout"
+            )));
+        }
+        if task.worker_folder_releases.iter().any(|release| {
+            release.folder == folder
+                && release.fence == *expected
+                && release.task_updated_at == expected_updated_at
+        }) {
+            return Ok(false);
+        }
+        if task.updated_at != expected_updated_at || !task.worker_recovery_fences.contains(expected)
+        {
+            return Err(error(format!(
+                "task {task_id}'s worker recovery changed; open it again"
+            )));
+        }
+        if !expected.reason.owner_release_allowed()
+            || verified_unstarted_queue(task)
+            || task
+                .worker_recovery_fences
+                .iter()
+                .any(|fence| fence.reason == WorkerRecoveryReason::LiveWorker)
+        {
+            return Err(error(format!(
+                "task {task_id} still has an active or queued launch"
+            )));
+        }
+        if expected.session_id.as_ref().is_some_and(|id| {
+            task.sessions
+                .iter()
+                .any(|session| session.task_session_id == *id && session.launch_identity.is_some())
+        }) {
+            return Err(error(format!(
+                "task {task_id} now has a launch identity to verify"
+            )));
+        }
+
+        if let Some(id) = &expected.delegation_id {
+            if !self.delegation(id).is_some_and(|delegation| {
+                matches!(&delegation.child, DelegationChild::TaskSession {
+                    task_id: child, task_session_id: session_id, ..
+                } if child == task_id && session_id == &expected.session_id)
+            }) {
+                return Err(error(format!(
+                    "task {task_id}'s worker delegation changed; open it again"
+                )));
+            }
+        }
+
+        let mut candidate = self.document.clone();
+        let task = candidate
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_id == task_id)
+            .expect("attested task exists in candidate");
+        task.worker_recovery_fences
+            .retain(|fence| fence != expected);
+        task.worker_folder_releases.push(WorkerFolderRelease {
+            fence: expected.clone(),
+            folder: folder.to_path_buf(),
+            actor: actor.to_string(),
+            attested_at: timestamp.to_string(),
+            task_updated_at: expected_updated_at.to_string(),
+            disposition: WorkerFolderReleaseDisposition::OwnerAttested,
+        });
+        let delegation = expected.delegation_id.as_ref().and_then(|id| {
+            candidate
+                .delegations
+                .iter_mut()
+                .find(|delegation| delegation.delegation_id == *id)
+        });
+        resolve_worker(
+            task,
+            expected.session_id.as_deref(),
+            delegation,
+            None,
+            timestamp,
+        );
+        task.updated_at = timestamp.to_string();
+        self.commit_candidate(candidate)?;
+        Ok(true)
     }
 }
 
