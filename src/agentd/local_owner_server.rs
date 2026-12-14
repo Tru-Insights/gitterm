@@ -165,15 +165,40 @@ pub async fn serve(
             Err(Status::unauthenticated("local owner proof required"))
         }
     };
-    let server = Server::builder()
+    #[cfg(target_os = "macos")]
+    let stage4 = service.stage4();
+    let router = Server::builder()
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT))
         .add_service(GitTermAgentServer::with_interceptor(service, owner_only))
         .add_service(DesktopIdentityServer::with_interceptor(
             DesktopIdentityService { identity },
             owner_only,
-        ))
-        .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rx));
+        ));
+    // Stage 4 services: owner-only, like everything on this listener.
+    #[cfg(target_os = "macos")]
+    let router = {
+        use super::protocol::v6::{
+            device_presentation_server::DevicePresentationServer,
+            host_settings_server::HostSettingsServer,
+            stage4_activation_server::Stage4ActivationServer,
+        };
+        use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
+        router
+            .add_optional_service(stage4.clone().map(|services| {
+                HostSettingsServer::with_interceptor(HostSettingsRpc(services), owner_only)
+            }))
+            .add_optional_service(stage4.clone().map(|services| {
+                DevicePresentationServer::with_interceptor(
+                    DevicePresentationRpc(services),
+                    owner_only,
+                )
+            }))
+            .add_optional_service(stage4.map(|services| {
+                Stage4ActivationServer::with_interceptor(Stage4ActivationRpc(services), owner_only)
+            }))
+    };
+    let server = router.serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rx));
     tokio::select! {
         result = server => result.map_err(|e| e.to_string()),
         () = acceptor => unreachable!("the local owner acceptor loops forever"),

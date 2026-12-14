@@ -1,0 +1,115 @@
+//! `gitterm-v6-agent state-activate [--gpui-root PATH [--yes]]` (plan
+//! §2.4): activate the Stage 4 stores on a host without a GPUI, over the
+//! local-owner listener like a desktop would.
+
+use std::path::{Path, PathBuf};
+
+use crate::agentd::protocol::v6 as pb;
+
+pub struct Options {
+    pub gpui_root: Option<PathBuf>,
+    pub confirmed: bool,
+}
+
+pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options {
+        gpui_root: None,
+        confirmed: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--gpui-root" => {
+                let path = PathBuf::from(args.next().ok_or("--gpui-root requires a path")?);
+                if !path.is_absolute() {
+                    return Err("--gpui-root must be an absolute path".into());
+                }
+                options.gpui_root = Some(path);
+            }
+            "--yes" => options.confirmed = true,
+            _ => return Err(format!("unknown state-activate option: {arg}")),
+        }
+    }
+    if options.confirmed && options.gpui_root.is_none() {
+        return Err("--yes confirms a --gpui-root".into());
+    }
+    Ok(options)
+}
+
+/// What an unconfirmed `--gpui-root` prints; nothing is sent.
+pub fn confirmation_needed(root: &Path) -> String {
+    format!(
+        "This imports the layouts in {} as this host's presentation seed. \
+         Nothing was changed. Run again with --yes to confirm.",
+        root.display()
+    )
+}
+
+/// Run the activation through the agent at `agent_root`.
+pub async fn run(
+    agent_root: &Path,
+    options: Options,
+) -> Result<Vec<pb::Stage4HandoffReceipt>, String> {
+    if let (Some(root), false) = (&options.gpui_root, options.confirmed) {
+        return Err(confirmation_needed(root));
+    }
+    let read = |name: &str| {
+        std::fs::read_to_string(agent_root.join(name))
+            .map(|text| text.trim().to_owned())
+            .map_err(|error| format!("read {}: {error}", agent_root.join(name).display()))
+    };
+    let address = read(gitterm_core::remote::local_owner::ADDRESS_FILE)
+        .map_err(|error| format!("the agent's local-owner listener is not running ({error})"))?
+        .parse()
+        .map_err(|error| format!("local-owner address: {error}"))?;
+    let token = read("token")?;
+    let channel = gitterm_core::remote::local_owner::channel(address, token, None)
+        .await
+        .map_err(|error| format!("connect to the agent: {error}"))?;
+    let mut client = pb::stage4_activation_client::Stage4ActivationClient::new(channel);
+    let response = client
+        .activate_desktop_state(pb::ActivateDesktopStateRequest {
+            gpui_root: options
+                .gpui_root
+                .map(|root| root.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            files: vec![],
+            confirmed: options.confirmed,
+        })
+        .await
+        .map_err(|status| status.message().to_owned())?;
+    Ok(response.into_inner().receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_options() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(parse(args(&[]).into_iter()).unwrap().gpui_root.is_none());
+        let options = parse(args(&["--gpui-root", "/x", "--yes"]).into_iter()).unwrap();
+        assert_eq!(options.gpui_root.as_deref(), Some(Path::new("/x")));
+        assert!(options.confirmed);
+        assert!(parse(args(&["--gpui-root", "rel"]).into_iter()).is_err());
+        assert!(parse(args(&["--yes"]).into_iter()).is_err());
+        assert!(parse(args(&["--other"]).into_iter()).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_gpui_root_changes_nothing() {
+        let agent = tempfile::tempdir().unwrap();
+        let error = run(
+            agent.path(),
+            Options {
+                gpui_root: Some("/somewhere".into()),
+                confirmed: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Nothing was changed"), "{error}");
+        // No connection was attempted: no address file was even read.
+        assert_eq!(std::fs::read_dir(agent.path()).unwrap().count(), 0);
+    }
+}

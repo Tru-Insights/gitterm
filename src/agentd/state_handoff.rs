@@ -274,3 +274,41 @@ pub fn sync_root(lock: &StateLock) -> Result<()> {
     let _ = lock;
     Ok(())
 }
+
+/// Desktop roots this agent process fences with their `.task-host.lock`
+/// (Stage 4, from handoff D). The catalog's legacy-writer scan skips the
+/// agent's own PID only for these roots.
+fn fenced_roots() -> &'static std::sync::Mutex<std::collections::BTreeSet<PathBuf>> {
+    static ROOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+/// The desktop lock held as the agent's fence; unregistered on drop.
+pub struct Fence {
+    _lock: StateLock,
+    root: PathBuf,
+}
+
+impl Fence {
+    pub fn new(lock: StateLock) -> Self {
+        let root = lock.root().to_path_buf();
+        fenced_roots().lock().unwrap().insert(root.clone());
+        Self { _lock: lock, root }
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        fenced_roots().lock().unwrap().remove(&self.root);
+    }
+}
+
+/// Whether this process holds `root`'s desktop lock as its Stage 4 fence.
+pub fn agent_fences(root: &Path) -> bool {
+    let roots = fenced_roots().lock().unwrap();
+    roots.contains(root)
+        || root
+            .canonicalize()
+            .is_ok_and(|canonical| roots.contains(&canonical))
+}

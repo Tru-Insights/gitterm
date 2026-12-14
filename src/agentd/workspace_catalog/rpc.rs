@@ -95,6 +95,12 @@ impl LegacyWriters {
             .collect();
         let holders = crate::iced_retirement::legacy_writer_pids(source).map(|pids| {
             pids.into_iter()
+                // From Stage 4 handoff D the agent itself fences the desktop
+                // root with this lock; it is never a legacy writer.
+                .filter(|pid| {
+                    *pid != std::process::id()
+                        || !crate::agentd::state_handoff::agent_fences(source)
+                })
                 .filter_map(|pid| match info(pid) {
                     Ok(process) => process.map(|process| (pid, Some(process.start_us))),
                     Err(error) => {

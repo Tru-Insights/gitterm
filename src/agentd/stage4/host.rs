@@ -18,6 +18,7 @@ use gitterm_core::state_lock::{self, StateLock};
 use super::floor::Stage4Floor;
 use super::host_settings::{ChatPick, HostSettingsStore, Receipt};
 use super::import_d::{self, CatalogFolder, SOURCES_DIR, STAGING_DIR, STORE_DIR};
+use super::import_p;
 use super::receipt::{self, HandoffReceipt, ReceiptState};
 use super::store::{GroupPatch, PatchError};
 use super::writer::StoreWriter;
@@ -32,12 +33,41 @@ pub struct DesktopSource {
     pub identity: Option<(u64, u64)>,
 }
 
+/// A GPUI root offered to handoff P. It counts as supplied when it is the
+/// default root and holds layouts, or when the owner confirmed it.
+#[derive(Debug, Clone)]
+pub struct GpuiRoot {
+    pub path: PathBuf,
+    pub is_default: bool,
+    pub confirmed: bool,
+}
+
+impl GpuiRoot {
+    pub fn supplied(&self) -> bool {
+        self.confirmed || (self.is_default && has_layouts(&self.path))
+    }
+}
+
+fn has_layouts(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("layout-") && name.ends_with(".json")
+        })
+    })
+}
+
+/// Adds P's local catalog tabs: `(handoff id, tabs)` to the catalog
+/// receipt, idempotent by the handoff ID.
+pub type ApplyTabs<'a> = dyn Fn(&str, &[import_p::LocalTabs]) -> Result<Option<String>> + 'a;
+
 pub struct Stage4Host {
     writer: StateLock,
     floor: Arc<Stage4Floor>,
     /// The desktop root's `.task-host.lock`, held while any handoff is
     /// active or one is being run.
-    fence: Mutex<Option<StateLock>>,
+    fence: Mutex<Option<state_handoff::Fence>>,
     host_settings: RwLock<Option<(Arc<HostSettingsStore>, PathBuf)>>,
     jobs: StoreWriter,
 }
@@ -134,14 +164,19 @@ impl Stage4Host {
                 source.root.display()
             )));
         }
-        self.hold_fence(source)?;
         for path in diverged(&receipt) {
             eprintln!(
                 "[stage4] {} changed after the move; the agent keeps its own settings",
                 path.display()
             );
         }
-        self.serve_d(source)
+        // Publish first: agent readers must never fall back to the
+        // historical files while D is active.
+        self.serve_d(source)?;
+        if let Err(error) = self.hold_fence(source) {
+            eprintln!("[stage4] desktop root not fenced yet: {error}");
+        }
+        Ok(())
     }
 
     /// Run handoff D, or return its receipt when it is already active
@@ -190,6 +225,19 @@ impl Stage4Host {
         result
     }
 
+    /// Retry the desktop fence after a start that found it held.
+    pub fn refence(&self, source: &DesktopSource) -> Result<()> {
+        if self.any_active() {
+            self.hold_fence(source)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn fenced(&self) -> bool {
+        self.fence.lock().expect("stage 4 fence poisoned").is_some()
+    }
+
     fn any_active(&self) -> bool {
         self.floor.active().is_ok_and(|active| !active.is_empty())
     }
@@ -208,7 +256,7 @@ impl Stage4Host {
         }
         match StateLock::try_acquire(&source.root, state_lock::LOCK_FILE) {
             Ok(Some(lock)) => {
-                *fence = Some(lock);
+                *fence = Some(state_handoff::Fence::new(lock));
                 Ok(())
             }
             Ok(None) => Err(HandoffError::Invalid(DESKTOP_BUSY.into())),
@@ -218,12 +266,8 @@ impl Stage4Host {
 
     fn stage_d(&self, source: &DesktopSource, catalog: &[CatalogFolder]) -> Result<HandoffReceipt> {
         let imported = import_d::read_sources(&source.root, catalog)?;
-        self.copy_sources(&imported)?;
-        let staging = self.root().join(STAGING_DIR);
-        private_dir(&staging)?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = staging.join(format!("{}-{id}", import_d::HANDOFF));
-        private_dir(&dir)?;
+        self.copy_sources(&imported.files)?;
+        let (id, dir) = self.new_staging(import_d::HANDOFF, None)?;
         import_d::write_store(&dir, &imported)?;
         // The sources must not have moved under the read.
         state_handoff::verify_source_identity(&source.root, source.identity, "the settings move")?;
@@ -243,12 +287,12 @@ impl Stage4Host {
     }
 
     /// Exact source bytes, content-addressed, 0600 (plan §2.2, Backup).
-    fn copy_sources(&self, imported: &import_d::Imported) -> Result<()> {
+    fn copy_sources(&self, files: &[(PathBuf, Vec<u8>, state_handoff::SourceFile)]) -> Result<()> {
         let dir = self.root().join(SOURCES_DIR);
         private_dir(&dir)?;
         let lock = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
             .map_err(|error| HandoffError::Io(error.to_string()))?;
-        for (_, bytes, fingerprint) in &imported.files {
+        for (_, bytes, fingerprint) in files {
             let path = dir.join(format!("{}.json", fingerprint.sha256));
             if !path.exists() {
                 state_handoff::persist_bytes(&lock, &path, bytes)?;
@@ -262,38 +306,183 @@ impl Stage4Host {
         mut receipt: HandoffReceipt,
         source: &DesktopSource,
     ) -> Result<HandoffReceipt> {
-        let staging =
-            self.root()
-                .join(STAGING_DIR)
-                .join(format!("{}-{}", import_d::HANDOFF, receipt.id));
-        let store = self.root().join(STORE_DIR);
-        match (exists(&staging)?, exists(&store)?) {
-            (true, false) => {
-                std::fs::rename(&staging, &store)
-                    .map_err(|error| state_handoff::context(&store, "activate", error))?;
-                state_handoff::sync_root(&self.writer)?;
-            }
-            // Renamed before a crash; finish the rest.
-            (false, true) => {}
-            (true, true) => {
-                return Err(HandoffError::Invalid(format!(
-                    "{} and {} both exist; restore one and retry",
-                    staging.display(),
-                    store.display()
-                )))
-            }
-            (false, false) => {
-                return Err(HandoffError::Invalid(format!(
-                    "the staged settings move {} is missing; restore it and retry",
-                    staging.display()
-                )))
-            }
-        }
+        self.commit_staging(import_d::HANDOFF, &receipt.id, STORE_DIR)?;
         self.floor.raise(&self.writer, import_d::HANDOFF)?;
         receipt.state = ReceiptState::Active;
         receipt::save(&self.writer, &receipt)?;
         self.serve_d(source)?;
         Ok(receipt)
+    }
+
+    /// Rename a staged store into place (or find it already renamed).
+    fn commit_staging(&self, handoff: &str, id: &str, store_dir: &str) -> Result<()> {
+        let staging = self
+            .root()
+            .join(STAGING_DIR)
+            .join(format!("{handoff}-{id}"));
+        let store = self.root().join(store_dir);
+        match (exists(&staging)?, exists(&store)?) {
+            (true, false) => {
+                std::fs::rename(&staging, &store)
+                    .map_err(|error| state_handoff::context(&store, "activate", error))?;
+                state_handoff::sync_root(&self.writer)
+            }
+            // Renamed before a crash; finish the rest.
+            (false, true) => Ok(()),
+            (true, true) => Err(HandoffError::Invalid(format!(
+                "{} and {} both exist; restore one and retry",
+                staging.display(),
+                store.display()
+            ))),
+            (false, false) => Err(HandoffError::Invalid(format!(
+                "the staged move {} is missing; restore it and retry",
+                staging.display()
+            ))),
+        }
+    }
+
+    fn new_staging(&self, handoff: &str, id: Option<String>) -> Result<(String, PathBuf)> {
+        let staging = self.root().join(STAGING_DIR);
+        private_dir(&staging)?;
+        let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let dir = staging.join(format!("{handoff}-{id}"));
+        private_dir(&dir)?;
+        Ok((id, dir))
+    }
+
+    /// Run handoff P (plan §2.1, §2.3). Without a supplied GPUI root the
+    /// receipt stays `pending` and nothing is read. `apply_tabs` adds the
+    /// local catalog tabs through the Stage 3 writer; it must be idempotent
+    /// by the handoff ID, since a resumed run calls it again. Blocking.
+    pub fn activate_p(
+        &self,
+        source: &DesktopSource,
+        gpui: Option<&GpuiRoot>,
+        catalog: &serde_json::Map<String, serde_json::Value>,
+        apply_tabs: &ApplyTabs<'_>,
+    ) -> Result<HandoffReceipt> {
+        if !self.floor.is_active(import_d::HANDOFF) {
+            return Err(HandoffError::Invalid(
+                "the presentation move needs the settings move first".into(),
+            ));
+        }
+        let existing = receipt::load(&self.writer, import_p::HANDOFF)?;
+        if let Some(receipt) = &existing {
+            if receipt.source != source.root {
+                return Err(HandoffError::Invalid(format!(
+                    "handoff P is recorded for {}, not {}",
+                    receipt.source.display(),
+                    source.root.display()
+                )));
+            }
+            if receipt.state == ReceiptState::Active {
+                return Ok(receipt.clone());
+            }
+        }
+        let staged = match existing {
+            Some(receipt) if receipt.state == ReceiptState::Staged => receipt,
+            pending => {
+                let Some(gpui) = gpui.filter(|gpui| gpui.supplied()) else {
+                    if let Some(receipt) = pending {
+                        return Ok(receipt);
+                    }
+                    let receipt = HandoffReceipt {
+                        handoff: import_p::HANDOFF.into(),
+                        id: uuid::Uuid::new_v4().to_string(),
+                        source: source.root.clone(),
+                        source_identity: source.identity,
+                        files: vec![],
+                        state: ReceiptState::Pending,
+                        catalog_receipt: None,
+                        notes: vec!["waiting for a GPUI root".into()],
+                        extra: Default::default(),
+                    };
+                    receipt::save(&self.writer, &receipt)?;
+                    return Ok(receipt);
+                };
+                self.stage_p(source, gpui, catalog, pending.map(|receipt| receipt.id))?
+            }
+        };
+        self.finish_p(staged, apply_tabs)
+    }
+
+    fn stage_p(
+        &self,
+        source: &DesktopSource,
+        gpui: &GpuiRoot,
+        catalog: &serde_json::Map<String, serde_json::Value>,
+        id: Option<String>,
+    ) -> Result<HandoffReceipt> {
+        let gpui_root = state_handoff::separate(&gpui.path, self.root())?;
+        let part = self
+            .root()
+            .join(STORE_DIR)
+            .join(import_d::PRESENTATION_PART);
+        let desktop_part =
+            state_handoff::read_optional::<serde_json::Map<String, serde_json::Value>>(&part)?
+                .unwrap_or_default();
+        let (id, dir) = self.new_staging(import_p::HANDOFF, id)?;
+        let imported =
+            import_p::read_sources(&gpui_root, &source.root, &desktop_part, catalog, &id)?;
+        self.copy_sources(&imported.files)?;
+        import_p::write_store(&dir, &imported)?;
+        let mut notes = imported.notes.clone();
+        notes.push(format!("gpui root: {}", gpui_root.display()));
+        let receipt = HandoffReceipt {
+            handoff: import_p::HANDOFF.into(),
+            id,
+            source: source.root.clone(),
+            source_identity: source.identity,
+            files: import_p::source_records(&imported),
+            state: ReceiptState::Staged,
+            catalog_receipt: None,
+            notes,
+            extra: Default::default(),
+        };
+        receipt::save(&self.writer, &receipt)?;
+        Ok(receipt)
+    }
+
+    fn finish_p(
+        &self,
+        mut receipt: HandoffReceipt,
+        apply_tabs: &ApplyTabs<'_>,
+    ) -> Result<HandoffReceipt> {
+        let staging =
+            self.root()
+                .join(STAGING_DIR)
+                .join(format!("{}-{}", import_p::HANDOFF, receipt.id));
+        let tabs_path = if exists(&staging)? {
+            staging.join(import_p::CATALOG_TABS)
+        } else {
+            self.root()
+                .join(import_p::STORE_DIR)
+                .join(import_p::CATALOG_TABS)
+        };
+        let tabs: Vec<import_p::LocalTabs> =
+            state_handoff::read_optional(&tabs_path)?.unwrap_or_default();
+        if !tabs.is_empty() {
+            receipt.catalog_receipt = apply_tabs(&receipt.id, &tabs)?;
+        }
+        self.commit_staging(import_p::HANDOFF, &receipt.id, import_p::STORE_DIR)?;
+        self.floor.raise(&self.writer, import_p::HANDOFF)?;
+        receipt.state = ReceiptState::Active;
+        receipt::save(&self.writer, &receipt)?;
+        Ok(receipt)
+    }
+
+    /// The claimable seed, while P is active.
+    pub fn presentation_seed(&self) -> Result<Option<super::presentation::Seed>> {
+        if !self.floor.is_active(import_p::HANDOFF) {
+            return Ok(None);
+        }
+        super::presentation::read_seed(
+            &self
+                .root()
+                .join(import_p::STORE_DIR)
+                .join(import_p::SEED_DIR),
+        )
+        .map(Some)
     }
 
     fn serve_d(&self, source: &DesktopSource) -> Result<()> {

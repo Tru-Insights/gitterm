@@ -534,3 +534,15 @@ fn profiles_are_read_only_and_retries_return_the_receipt() {
     );
     assert!(matches!(bad, Err(super::store::PatchError::Invalid(_))));
 }
+
+#[test]
+fn only_a_fenced_root_exempts_the_agent_from_the_legacy_writer_scan() {
+    let fixture = fixture();
+    full_settings(&fixture);
+    assert!(!crate::agentd::state_handoff::agent_fences(&fixture.source));
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    assert!(crate::agentd::state_handoff::agent_fences(&fixture.source));
+    drop(host);
+    assert!(!crate::agentd::state_handoff::agent_fences(&fixture.source));
+}

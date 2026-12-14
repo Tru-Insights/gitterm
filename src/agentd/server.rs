@@ -96,6 +96,9 @@ pub struct GitTermAgentService {
     /// name on its handshake.
     #[cfg(target_os = "macos")]
     stage4_floor: Option<Arc<super::stage4::floor::Stage4Floor>>,
+    /// Stage 4 stores and services, served on the local-owner listener.
+    #[cfg(target_os = "macos")]
+    stage4: Option<Arc<super::stage4::rpc::Stage4Services>>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
@@ -150,6 +153,8 @@ impl GitTermAgentService {
             catalog: None,
             #[cfg(target_os = "macos")]
             stage4_floor: None,
+            #[cfg(target_os = "macos")]
+            stage4: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -172,6 +177,12 @@ impl GitTermAgentService {
     pub(crate) fn with_stage4_floor(mut self, floor: super::stage4::floor::Stage4Floor) -> Self {
         self.stage4_floor = Some(Arc::new(floor));
         self
+    }
+
+    /// The Stage 4 services, when this agent runs them.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stage4(&self) -> Option<Arc<super::stage4::rpc::Stage4Services>> {
+        self.stage4.clone()
     }
 
     /// Whether the local-owner listener is serving (set by whoever runs it).
@@ -1175,6 +1186,12 @@ impl GitTermAgent for GitTermAgentService {
                     capabilities.push(DESKTOP_IDENTITY_SETUP_CAPABILITY.into());
                 }
                 InstallationStatus::Unavailable => {}
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if proven {
+            if let Some(stage4) = &self.stage4 {
+                capabilities.extend(stage4.capabilities());
             }
         }
         Ok(Response::new(HandshakeResponse {
@@ -3184,6 +3201,8 @@ pub async fn serve_at(
     )
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
+    let stage4_host: Option<Arc<super::stage4::host::Stage4Host>>;
+    #[cfg(target_os = "macos")]
     {
         service.catalog = Some(
             CatalogService::for_agent(
@@ -3196,9 +3215,33 @@ pub async fn serve_at(
             .await
             .map_err(|error| format!("start workspace catalog: {error:?}"))?,
         );
-        service.stage4_floor = Some(Arc::new(super::stage4::floor::Stage4Floor::load(
-            &config.store_dir,
-        )));
+        let floor = Arc::new(super::stage4::floor::Stage4Floor::load(&config.store_dir));
+        service.stage4_floor = Some(floor.clone());
+        stage4_host = super::stage4::host::Stage4Host::open(&config.store_dir, floor.clone())
+            .map(Some)
+            .or_else(|error| {
+                // With a handoff active the agent must serve its stores, or
+                // its readers would see the historical files.
+                if floor.active().map_or(true, |active| !active.is_empty()) {
+                    Err(format!("start the Stage 4 stores: {error}"))
+                } else {
+                    eprintln!("[stage4] stores are off: {error}");
+                    Ok(None)
+                }
+            })?;
+        if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
+            if let Ok(snapshot) = catalog.writer().snapshot() {
+                let source = super::stage4::host::DesktopSource {
+                    root: snapshot.activation.source.clone(),
+                    identity: snapshot.activation.source_identity,
+                };
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || host.resume(&source))
+                    .await
+                    .map_err(|error| format!("resume the Stage 4 stores: {error}"))?
+                    .map_err(|error| format!("resume the Stage 4 stores: {error}"))?;
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
@@ -3271,6 +3314,15 @@ pub async fn serve_at(
                 let identity =
                     super::device_identity::DesktopIdentity::new(&config.store_dir, binding);
                 service = service.with_desktop_identity(identity.clone());
+                #[cfg(target_os = "macos")]
+                if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
+                    service.stage4 = start_stage4_services(
+                        host.clone(),
+                        &config.store_dir,
+                        identity.clone(),
+                        catalog.writer(),
+                    );
+                }
                 service
                     .desktop_listener()
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3338,6 +3390,36 @@ pub async fn serve_at(
     served?;
 
     Ok(())
+}
+
+/// The Stage 4 services for the local-owner listener. Their stores load
+/// lazily; a failure here leaves the services off and is logged.
+#[cfg(target_os = "macos")]
+fn start_stage4_services(
+    host: Arc<super::stage4::host::Stage4Host>,
+    store_dir: &std::path::Path,
+    identity: Arc<super::device_identity::DesktopIdentity>,
+    catalog: super::workspace_catalog::CatalogWriter,
+) -> Option<Arc<super::stage4::rpc::Stage4Services>> {
+    let presentation = match super::stage4::presentation::PresentationStore::open(store_dir) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            eprintln!("[stage4] device presentation is off: {error}");
+            return None;
+        }
+    };
+    let default_gpui_root = std::env::var_os("GITTERM_GPUI_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config/gitterm-gpui")));
+    super::stage4::rpc::Stage4Services::new(
+        host,
+        presentation,
+        Some(identity),
+        catalog,
+        default_gpui_root,
+    )
+    .inspect_err(|error| eprintln!("[stage4] services are off: {error}"))
+    .ok()
 }
 
 async fn task_shutdown_signal() -> Result<(), String> {
@@ -4439,6 +4521,8 @@ mod tests {
             catalog: None,
             #[cfg(target_os = "macos")]
             stage4_floor: None,
+            #[cfg(target_os = "macos")]
+            stage4: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,

@@ -87,6 +87,25 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("catalog-activate") => activate_workspace_catalog(args).await,
         #[cfg(target_os = "macos")]
         Some("catalog-import-legacy") => import_legacy_workspace_tabs(args).await,
+        #[cfg(target_os = "macos")]
+        Some("state-activate") => {
+            use gitterm::agentd::stage4::cli;
+            let options = cli::parse(args)?;
+            for receipt in cli::run(&agent_config_dir()?, options).await? {
+                println!(
+                    "Handoff {} {} ({}){}",
+                    receipt.handoff,
+                    receipt.state,
+                    receipt.id,
+                    if receipt.message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", receipt.message)
+                    }
+                );
+            }
+            Ok(())
+        }
         Some("recover-task-store") => {
             if args.next().as_deref() != Some("--rebind-copied-roots") || args.next().is_some() {
                 return Err(
@@ -408,6 +427,7 @@ fn print_usage() {
   gitterm-v6-agent catalog-activate [--accept-last-saved-iced] [--accept-last-saved-gpui]
                                   [--replace-catalog CURRENT_CATALOG_ID]
   gitterm-v6-agent catalog-import-legacy WORKSPACE_UID FILE
+  gitterm-v6-agent state-activate [--gpui-root PATH --yes]
   gitterm-v6-agent recover-task-store --rebind-copied-roots
   gitterm-v6-agent --version
   gitterm-v6-agent serve [--addr HOST:PORT] [--token TOKEN] [--name NAME]

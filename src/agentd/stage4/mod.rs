@@ -5,12 +5,16 @@
 //! local principal of a request. Slice 1 is dormant: nothing is advertised,
 //! no handoff runs and the floor is empty.
 
+pub mod cli;
 pub mod floor;
 pub mod host;
 pub mod host_settings;
 pub mod import_d;
+pub mod import_p;
+pub mod presentation;
 pub mod principal;
 pub mod receipt;
+pub mod rpc;
 pub mod settings_split;
 pub mod store;
 pub mod writer;
@@ -23,5 +27,9 @@ pub const STORE_LOCK: &str = ".stage4-store.lock";
 
 #[cfg(test)]
 mod import_d_tests;
+#[cfg(test)]
+mod import_p_tests;
+#[cfg(test)]
+mod rpc_tests;
 #[cfg(test)]
 mod tests;

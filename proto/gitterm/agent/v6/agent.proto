@@ -1278,6 +1278,9 @@ message Stage4SourceFile {
 message ActivateDesktopStateRequest {
   string gpui_root = 1;
   repeated Stage4SourceFile files = 2;
+  // The owner confirmed a GPUI root that is not the default one
+  // (`state-activate --gpui-root PATH`). A GPUI never sets it.
+  bool confirmed = 3;
 }
 
 message Stage4HandoffReceipt {
