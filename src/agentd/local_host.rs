@@ -197,6 +197,7 @@ pub struct LocalHost {
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     browser_generation: std::sync::atomic::AtomicU64,
     task_host_error: Mutex<String>,
+    task_recovery_notice: Mutex<Option<String>>,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -359,6 +360,7 @@ impl LocalHost {
             task_events: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
+            task_recovery_notice: Mutex::new(None),
         });
         let mut uids = HashSet::new();
         let mut ids = HashSet::new();
@@ -505,6 +507,29 @@ impl LocalHost {
             .task_host_error
             .lock()
             .expect("task host status poisoned") = error;
+    }
+
+    pub(super) fn set_task_recovery_notice(&self, notice: String) {
+        let link = self.link.lock().expect("task link poisoned");
+        *self
+            .task_recovery_notice
+            .lock()
+            .expect("task notice poisoned") = Some(notice);
+        if link.replay_done {
+            self.send_task_recovery_notice(&link);
+        }
+    }
+
+    fn send_task_recovery_notice(&self, link: &LinkState) {
+        let notice = self
+            .task_recovery_notice
+            .lock()
+            .expect("task notice poisoned");
+        if let (Some(sender), Some(notice)) = (&link.sender, notice.as_ref()) {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::TaskRecoveryNotice(notice.clone())),
+            }));
+        }
     }
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
@@ -1533,6 +1558,7 @@ impl LocalHost {
                 )),
             }));
         }
+        self.send_task_recovery_notice(&link);
     }
     #[allow(clippy::result_large_err)]
     pub fn ready(&self) -> Result<(), Status> {

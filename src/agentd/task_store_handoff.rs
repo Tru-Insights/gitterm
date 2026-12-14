@@ -19,6 +19,7 @@ const BACKUPS_TO_KEEP: usize = 5;
 pub(super) struct TaskLeases {
     destination: StateLock,
     source: StateLock,
+    pub(super) recovery_notice: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,16 +110,15 @@ impl TaskLeases {
             if installed_fence.is_none() {
                 return Err(format!("Missing task cutover fence {}", fence_path.display()).into());
             }
-            if exists(&source_path)? {
-                return Err(format!("Legacy tasks reappeared at {}; close the legacy writer and recover that file before restarting tasks", source_path.display()).into());
-            }
             let prepared = prepare()?;
             let store = load_existing(&task_path)?;
             validate(&store, true)?;
+            let recovery_notice = archive_reappeared_tasks(&source_path)?;
             return Ok((
                 Self {
                     destination,
                     source,
+                    recovery_notice,
                 },
                 store,
                 prepared,
@@ -261,6 +261,7 @@ impl TaskLeases {
             Self {
                 destination,
                 source,
+                recovery_notice: None,
             },
             store,
             prepared,
@@ -280,6 +281,7 @@ pub fn recover_task_store(desktop: &Path, agent: &Path) -> Result<(), String> {
     let leases = TaskLeases {
         destination,
         source,
+        recovery_notice: None,
     };
     let desktop = leases.source.root();
     let agent = leases.destination.root();
@@ -322,6 +324,53 @@ pub fn recover_task_store(desktop: &Path, agent: &Path) -> Result<(), String> {
     write_json(&fence_path, &fence)?;
     write_json(&receipt_path, &receipt)?;
     Ok(())
+}
+
+/// The desktop task lease excludes legacy writers during this move. Keep
+/// the original bytes in the desktop filesystem even if decoding fails.
+fn archive_reappeared_tasks(source: &Path) -> Result<Option<String>, String> {
+    let Some(bytes) = read(source)? else {
+        return Ok(None);
+    };
+    let root = source.parent().expect("legacy task store has a root");
+    let backup_dir = root.join(format!("tasks-agent-legacy-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&backup_dir).map_err(|error| {
+        format!(
+            "Create recovery directory {}: {error}",
+            backup_dir.display()
+        )
+    })?;
+    sync_dir(root)?;
+    let backup = backup_dir.join(gitterm_core::tasks::TASKS_FILE_NAME);
+    fs::rename(source, &backup).map_err(|error| {
+        format!(
+            "Move legacy tasks {} to {}: {error}",
+            source.display(),
+            backup.display()
+        )
+    })?;
+    sync_dir(&backup_dir)?;
+    sync_dir(root)?;
+
+    let tasks = match serde_json::from_slice::<TaskStoreDocument>(&bytes) {
+        Ok(document) if document.tasks.is_empty() => "The file held no tasks.".into(),
+        Ok(document) => {
+            let names = document
+                .tasks
+                .iter()
+                .map(|task| format!("{:?} ({})", task.title, task.task_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Saved legacy tasks include {names}.")
+        }
+        Err(error) => format!("Task names could not be read from the preserved file ({error})."),
+    };
+    let notice = format!(
+        "An older GitTerm wrote a legacy task file. The agent's tasks are active. The legacy file was preserved at {}. {tasks}",
+        backup.display()
+    );
+    eprintln!("[agent] {notice}");
+    Ok(Some(notice))
 }
 
 fn prune_backups(root: &Path, just_saved: &Path) -> Result<(), String> {
@@ -491,6 +540,78 @@ mod tests {
         assert!(!desktop.path().join(TASK_CUTOVER_FILE).exists());
         open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
         assert_eq!(fs::read(agent.path().join("tasks.json")).unwrap(), latest);
+    }
+
+    #[test]
+    fn active_handoff_preserves_reappeared_tasks_and_names_them_without_importing() {
+        use gitterm_core::tasks::*;
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let source = TaskStore::path_for_config_root(desktop.path());
+        let target = TaskStore::path_for_config_root(agent.path());
+        let initial = br#"{"schema_version":1,"tasks":[],"origin":"first handoff"}"#;
+        fs::write(&source, initial).unwrap();
+        open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let authoritative = fs::read(&target).unwrap();
+
+        let task = TaskRecord::new_draft(
+            NewTaskRecord {
+                task_id: TaskRecord::fresh_id(),
+                title: "Saved by legacy GPUI".into(),
+                objective: "Keep this in the legacy backup".into(),
+                workspace: WorkspaceIdentity {
+                    name: "fixture".into(),
+                    location: WorkspaceLocationIdentity::Local {
+                        directory: desktop.path().into(),
+                    },
+                },
+                repository: RepositoryIdentity {
+                    common_dir: desktop.path().join(".git"),
+                    remote_url: None,
+                },
+                issue: None,
+                base: GitBase {
+                    reference: "main".into(),
+                    commit: "a".repeat(40),
+                },
+                branch: "task/reappeared".into(),
+                executor: ExecutorTarget::Local,
+                harness: None,
+                stopping_boundary: StoppingBoundary::PlanOnly,
+            },
+            "2026-12-13T00:00:00Z",
+        );
+        TaskStore::load(&source)
+            .unwrap()
+            .insert(task.clone())
+            .unwrap();
+        let reappeared = fs::read(&source).unwrap();
+        let (leases, store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let backup = fs::read_dir(desktop.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("tasks-agent-legacy-")
+            })
+            .unwrap()
+            .join(TASKS_FILE_NAME);
+        let notice = leases.recovery_notice.as_deref().unwrap();
+        assert!(notice.contains(&task.title));
+        assert!(notice.contains(&task.task_id));
+        assert!(notice.contains(backup.to_str().unwrap()));
+        assert!(!source.exists());
+        assert!(store.tasks().is_empty());
+        assert_eq!(fs::read(&target).unwrap(), authoritative);
+        assert_eq!(fs::read(&backup).unwrap(), reappeared);
+        assert_eq!(fs::read(desktop.path().join(ARCHIVE)).unwrap(), initial);
+        drop(leases);
+
+        let (leases, _) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        assert!(leases.recovery_notice.is_none());
+        assert_eq!(fs::read(backup).unwrap(), reappeared);
     }
 
     // Also accept a private, read-only fixture copied from a real desktop.

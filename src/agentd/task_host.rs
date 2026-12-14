@@ -115,8 +115,9 @@ impl AgentTaskHost {
             };
             Ok((bind("task", binds.0)?, bind("browser", binds.1)?))
         };
-        let (lock, mut store, (task_listener, browser_listener)) =
+        let (mut lock, mut store, (task_listener, browser_listener)) =
             TaskLeases::open(root, agent_root, prepare_listeners, refuse_live_launches)?;
+        let recovery_notice = lock.recovery_notice.take();
         let task_store_path = store.path().to_path_buf();
         let wire_store_path = task_store_path
             .to_str()
@@ -367,6 +368,9 @@ impl AgentTaskHost {
             token,
             callers,
         }));
+        if let Some(notice) = recovery_notice {
+            local.set_task_recovery_notice(notice);
+        }
         Ok(owner)
     }
 

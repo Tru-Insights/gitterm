@@ -491,6 +491,7 @@ message TaskHostEvent {
     DeliverToPane deliver_to_pane = 6;
     TaskMcp task_mcp = 7;
     ChatClosed chat_closed = 8;
+    string task_recovery_notice = 9;
   }
 }
 // Agent -> app, before ReplayDone on every link while the agent owns tasks:

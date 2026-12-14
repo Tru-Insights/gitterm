@@ -55,12 +55,18 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
         if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {
             return Ok(true);
         }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(format!("inspect worker group {}: {error}", identity.pid));
-        }
+        return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
     }
     Ok(false)
+}
+
+#[cfg(unix)]
+fn vanished_leader_group(pid: u32, error: std::io::Error) -> Result<bool, String> {
+    match error.raw_os_error() {
+        // A group we cannot signal after losing the leader is not ours.
+        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        _ => Err(format!("inspect worker group {pid}: {error}")),
+    }
 }
 
 /// A process identity that can survive an agent crash and a machine reboot.

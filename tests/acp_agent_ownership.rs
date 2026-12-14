@@ -1,20 +1,23 @@
 #![cfg(unix)]
 
+use futures_util::{SinkExt, StreamExt};
 use gitterm_core::{
     chat::types::{HarnessCommand, HarnessEvent, RuntimeDecision, TurnStatus},
     harness::transcript::TranscriptEntry,
+    remote::phone::phones::{Paired, PhoneRegistry, PhoneScope},
     remote::protocol::v6::{
         claude_chat_client_message::Message, git_term_agent_client::GitTermAgentClient,
         task_host_event, task_host_request, ClaudeChatAttach, ClaudeChatClientMessage,
         ClaudeChatServerMessage, HandshakeRequest, TaskHostEvent, TaskHostHello, TaskHostRequest,
     },
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs, net::TcpListener, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
 };
 use tokio::{process::Command, sync::mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_tungstenite::{tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
 use tonic::{client::Grpc, codec::ProstCodec, transport::Channel, Request, Streaming};
 
 const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
@@ -129,6 +132,8 @@ struct Fixture {
     provider: std::path::PathBuf,
     token: String,
     address: std::net::SocketAddr,
+    phone: Paired,
+    phone_address: std::net::SocketAddr,
 }
 
 impl Fixture {
@@ -162,9 +167,30 @@ impl Fixture {
         let token_file = store.join("token");
         fs::write(&token_file, &token).unwrap();
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = loopback();
+        let task_mcp = loopback();
+        let browser_mcp = loopback();
+        let phone_listener = loopback();
         let address = listener.local_addr().unwrap();
-        drop(listener);
+        let phone_address = phone_listener.local_addr().unwrap();
+        fs::write(
+            store.join("config.json"),
+            json!({
+                "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+                "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+                "phone_addr": phone_address.to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        drop((listener, task_mcp, browser_mcp, phone_listener));
+        let phones = PhoneRegistry::load(&desktop).unwrap();
+        let code = phones
+            .create_pairing("Fixture", PhoneScope::Act)
+            .unwrap()
+            .code;
+        let phone = phones.redeem(&code).unwrap();
 
         Self {
             root,
@@ -174,6 +200,8 @@ impl Fixture {
             provider,
             token,
             address,
+            phone,
+            phone_address,
         }
     }
 
@@ -220,6 +248,15 @@ async fn run(agent: &str, program: &str, restart: bool) {
     } = &fixture;
     let address = *address;
     let launch_host = || fixture.launch();
+    // The agent normally opens its MCP listeners, so no desktop Ack is needed
+    // to start ACP. Keep ownership unavailable for the deferred-launch case.
+    let legacy_task_lock = (!restart).then(|| {
+        gitterm_core::state_lock::StateLock::acquire_named(
+            &fixture.desktop,
+            gitterm_core::state_lock::TASK_LOCK_FILE,
+        )
+        .unwrap()
+    });
     let mut host = launch_host();
     let first_pid = host.id().unwrap();
     let mut channel = wait_for_host(&mut host, address, token).await;
@@ -254,6 +291,23 @@ async fn run(agent: &str, program: &str, restart: bool) {
             .unwrap()
             .unwrap()
             .is_none());
+        drop(legacy_task_lock);
+        let mut client = GitTermAgentClient::new(channel.clone());
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let hello = client
+                    .handshake(authenticate(HandshakeRequest::default(), token))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if hello.owns_tasks {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("agent did not take task ownership after the legacy writer released the lock");
     }
 
     if restart {
@@ -546,6 +600,166 @@ async fn wait_for_host(
 #[tokio::test]
 async fn antigravity_starts_once_under_the_agent() {
     run("antigravity", "agy", false).await;
+}
+
+type PhoneSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn phone_send(socket: &mut PhoneSocket, frame: Value) {
+    socket
+        .send(WsMessage::Text(frame.to_string()))
+        .await
+        .unwrap();
+}
+
+async fn phone_frame(socket: &mut PhoneSocket, matches: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = socket.next().await {
+            if let WsMessage::Text(text) = frame.unwrap() {
+                let value = serde_json::from_str(&text).unwrap();
+                if matches(&value) {
+                    return value;
+                }
+            }
+        }
+        panic!("phone socket closed before the expected frame");
+    })
+    .await
+    .expect("phone frame timed out")
+}
+
+#[tokio::test]
+async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
+    let fixture = Fixture::new("agy");
+    let mut host = fixture.launch();
+    let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
+    let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
+    let (desktop_commands, mut desktop) = open(channel, &fixture.token, start.to_string()).await;
+    let chat_id = next(&mut desktop).await.opened.unwrap().chat_id;
+    wait_for_event(&mut desktop, |event| {
+        matches!(event, HarnessEvent::Ready { .. })
+    })
+    .await;
+    drop(desktop);
+    drop(desktop_commands);
+
+    let address = fixture.phone_address;
+    let client = hyper::Client::new();
+    let listing = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let request = hyper::Request::get(format!("http://{address}/api/chats"))
+                .header("authorization", format!("Bearer {}", fixture.phone.token))
+                .body(hyper::Body::empty())
+                .unwrap();
+            match client.request(request).await {
+                Ok(response) => {
+                    assert_eq!(response.status(), 200);
+                    break serde_json::from_slice::<Value>(
+                        &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+                    )
+                    .unwrap();
+                }
+                Err(error) if error.is_connect() => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("list phone chats: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let rows = listing["running"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| {
+            row["chat_id"] == chat_id
+                && row["backend"] == "acp"
+                && row["claude_session_id"].is_null()
+        }),
+        "{listing}"
+    );
+
+    let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{address}/api/ws"))
+        .await
+        .unwrap();
+    phone_send(
+        &mut phone,
+        json!({"type": "hello", "token": fixture.phone.token, "chat_id": chat_id}),
+    )
+    .await;
+    phone_frame(&mut phone, |frame| frame["type"] == "opened").await;
+    let history = phone_frame(&mut phone, |frame| frame["type"] == "history").await;
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["type"] == "user_prompt" && event["text"] == "saved prompt" }),
+        "{history}"
+    );
+
+    phone_send(
+        &mut phone,
+        json!({"type":"send", "id":uuid::Uuid::new_v4().to_string(), "text":"reply ok"}),
+    )
+    .await;
+    let request = phone_frame(&mut phone, |frame| {
+        matches!(
+            phone_event(frame),
+            Some(HarnessEvent::RuntimeRequest { .. })
+        )
+    })
+    .await;
+    let Some(HarnessEvent::RuntimeRequest { request_id, .. }) = phone_event(&request) else {
+        unreachable!();
+    };
+    let decision = RuntimeDecision::Allow {
+        updated_input: None,
+        remember: None,
+    };
+    phone_send(
+        &mut phone,
+        json!({"type":"answer", "request_id":request_id, "decision":decision}),
+    )
+    .await;
+    phone_frame(&mut phone, |frame| {
+        matches!(
+            phone_event(frame),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        )
+    })
+    .await;
+
+    phone_send(
+        &mut phone,
+        json!({"type":"send", "id":uuid::Uuid::new_v4().to_string(), "text":"interrupt this turn"}),
+    )
+    .await;
+    phone_frame(&mut phone, |frame| {
+        matches!(
+            phone_event(frame),
+            Some(HarnessEvent::RuntimeRequest { .. })
+        )
+    })
+    .await;
+    phone_send(&mut phone, json!({"type":"interrupt"})).await;
+    phone_frame(&mut phone, |frame| {
+        matches!(
+            phone_event(frame),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            })
+        )
+    })
+    .await;
+    assert_agent_launcher(&fixture.checkout.join("launches"), host.id().unwrap()).unwrap();
+    host.kill().await.unwrap();
+}
+
+fn phone_event(frame: &Value) -> Option<HarnessEvent> {
+    serde_json::from_value(frame["event"]["event"].clone()).ok()
 }
 
 #[tokio::test]

@@ -461,6 +461,7 @@ impl DeliveryAdmission {
 pub struct ChatInfo {
     pub chat_id: String,
     pub claude_session_id: Option<String>,
+    pub is_acp: bool,
     pub cwd: String,
     pub workspace: String,
     pub session_uid: String,
@@ -468,6 +469,16 @@ pub struct ChatInfo {
     pub created_unix_secs: u64,
     pub last_activity_unix_secs: u64,
     pub attached_clients: u32,
+}
+
+impl ChatInfo {
+    pub(super) fn phone_claude_session_id(&self) -> Option<&str> {
+        if self.is_acp {
+            None
+        } else {
+            self.claude_session_id.as_deref()
+        }
+    }
 }
 
 /// What a stream learns first about the chat it attached to.
@@ -981,8 +992,15 @@ impl Chat {
             }
         }
         if phone_request.is_some() {
-            if self.is_acp() {
-                return Err("chat is not running".into());
+            if self.acp
+                && !matches!(
+                    command,
+                    HarnessCommand::SendUserMessage(_)
+                        | HarnessCommand::Answer { .. }
+                        | HarnessCommand::Interrupt
+                )
+            {
+                return Err("A phone can send a message, answer a prompt or stop the turn".into());
             }
             let state = self.lock();
             if state.exited || state.stopping {
@@ -1416,11 +1434,7 @@ impl Chat {
             seq: state.head_seq,
             json,
             exited: matches!(event, HarnessEvent::ProcessExited { .. }),
-            phone_json: if self.acp {
-                None
-            } else {
-                super::phone_http::filtered_event(event)
-            },
+            phone_json: super::phone_http::filtered_event(event),
             settings,
             plan_exit: !self.acp
                 && matches!(event, HarnessEvent::RuntimeRequest { kind: RuntimeRequestKind::Permission { tool_name, .. }, .. } if tool_name == "ExitPlanMode"),
@@ -1481,6 +1495,7 @@ impl Chat {
         Some(ChatInfo {
             chat_id: self.chat_id.clone(),
             claude_session_id: state.claude_session_id.clone(),
+            is_acp: self.acp,
             cwd: self.cwd.to_string_lossy().into_owned(),
             workspace: metadata.map_or_else(String::new, |metadata| metadata.workspace.clone()),
             session_uid: metadata.map_or_else(String::new, |metadata| metadata.session_uid.clone()),
@@ -1507,6 +1522,16 @@ impl Chat {
     }
 
     pub fn attach_phone(self: &Arc<Self>, after_seq: Option<u64>) -> Option<ChatAttachment> {
+        if self.acp {
+            return None;
+        }
+        self.attach_with_identity(after_seq, true, None, true, true)
+    }
+
+    pub(super) fn attach_acp_phone(
+        self: &Arc<Self>,
+        after_seq: Option<u64>,
+    ) -> Option<ChatAttachment> {
         self.attach_with_identity(after_seq, true, None, true, true)
     }
 
@@ -1540,6 +1565,7 @@ impl Chat {
             || state.rebinding
             || (state.stopping && (phone_wake || self.durable.load(Ordering::Acquire)))
             || (phone_wake
+                && !self.acp
                 && !state
                     .settings
                     .as_ref()
@@ -1555,7 +1581,7 @@ impl Chat {
         }
         let live = self.live.subscribe();
         let head = state.head_seq;
-        let (gap, replay, covered) = match after_seq {
+        let (gap, mut replay, covered) = match after_seq {
             None => (false, Vec::new(), head),
             Some(after) if after > head => {
                 eprintln!(
@@ -1575,9 +1601,15 @@ impl Chat {
                 }
             },
         };
+        // A fresh phone view needs a bounded history snapshot at the same
+        // cursor as its live subscription. ACP has no Claude transcript.
+        let acp_phone = phone_wake && self.acp;
+        if acp_phone && (after_seq.is_none() || gap) {
+            replay = state.buffer.events.iter().cloned().collect();
+        }
         #[cfg(feature = "acp-host")]
         let journal_replay = after_seq
-            .filter(|after| gap && *after < state.buffer.evicted_through)
+            .filter(|after| !acp_phone && gap && *after < state.buffer.evicted_through)
             .and_then(|after| {
                 let through = state.buffer.evicted_through;
                 Some(JournalReplay {
@@ -1594,7 +1626,11 @@ impl Chat {
         let opened = ChatOpened {
             chat_id: self.chat_id.clone(),
             attached,
-            claude_session_id: state.claude_session_id.clone(),
+            claude_session_id: if acp_phone {
+                None
+            } else {
+                state.claude_session_id.clone()
+            },
             head_seq: head,
             gap,
             runtime_generation: self.runtime_generation.clone(),
@@ -1762,6 +1798,7 @@ impl ClaudeChatRegistry {
     pub fn running_by_session(&self, session: &str) -> Option<Arc<Chat>> {
         self.lock()
             .values()
+            .filter(|chat| !chat.acp)
             .find(|chat| {
                 let state = chat.lock();
                 !state.exited && state.claude_session_id.as_deref() == Some(session)
