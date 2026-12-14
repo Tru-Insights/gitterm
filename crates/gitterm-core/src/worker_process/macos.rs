@@ -116,21 +116,6 @@ pub fn descendants(pid: u32) -> Result<Vec<ProcInfo>, String> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod recorded_launch_tests {
-    use super::*;
-
-    #[test]
-    fn another_users_process_is_not_a_recorded_launch() {
-        // launchd (PID 1) is root's: inspecting it is EPERM for this user.
-        let error = info(1).unwrap_err();
-        assert!(error.contains("Operation not permitted"), "{error}");
-        assert_eq!(recorded_launch_info(1).unwrap(), None);
-        let me = recorded_launch_info(std::process::id()).unwrap().unwrap();
-        assert_eq!(me.pid, std::process::id());
-    }
-}
-
 /// Inspect an owned group while its unreaped leader pins the group ID.
 pub fn group_has_live_members(leader: u32) -> Result<bool, String> {
     let mut capacity = 64;
@@ -184,5 +169,20 @@ pub fn group_has_live_members(leader: u32) -> Result<bool, String> {
             }
         }
         return Ok(false);
+    }
+}
+
+#[cfg(test)]
+mod recorded_launch_tests {
+    use super::*;
+
+    #[test]
+    fn another_users_process_is_not_a_recorded_launch() {
+        // launchd (PID 1) is root's: inspecting it is EPERM for this user.
+        let error = info(1).unwrap_err();
+        assert!(error.contains("Operation not permitted"), "{error}");
+        assert_eq!(recorded_launch_info(1).unwrap(), None);
+        let me = recorded_launch_info(std::process::id()).unwrap().unwrap();
+        assert_eq!(me.pid, std::process::id());
     }
 }
