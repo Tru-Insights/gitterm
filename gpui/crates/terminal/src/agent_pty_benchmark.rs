@@ -92,6 +92,11 @@ fn start_agent(root: &Path) -> (TestAgent, RemoteAgentBackend) {
         "pty-benchmark",
     );
     let mut agent = TestAgent(child);
+    eprintln!(
+        "isolated PTY benchmark agent PID {}, client PID {}",
+        agent.0.id(),
+        std::process::id()
+    );
     let runtime = crate::agent::runtime().unwrap();
     await_model(|| {
         assert!(
@@ -324,9 +329,18 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
             .await
             .unwrap();
         let (input, mut output) = client
-            .attach_terminal(info.session_id.clone(), COLS as u16, ROWS as u16)
+            .attach_terminal_replay(
+                crate::agent::terminal_channels(),
+                info.session_id.clone(),
+                None,
+                true,
+            )
             .await
             .unwrap();
+        assert!(matches!(
+            output.next().await,
+            Some(Ok(TerminalRecv::Replay { .. }))
+        ));
         let first = tokio::time::timeout(Duration::from_secs(10), output.next())
             .await
             .unwrap();
@@ -371,6 +385,7 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
                             tail.drain(..tail.len() - 64);
                         }
                     }
+                    TerminalRecv::Replay { .. } => panic!("unexpected replay envelope"),
                     TerminalRecv::Exited(_) => break,
                 }
             }
@@ -383,19 +398,161 @@ fn paused_reader(root: &Path, client: &RemoteAgentBackend) -> Duration {
             "paused reader was unable to recover the final marker"
         );
         let (_input, mut original) = paused;
-        let gap = tokio::time::timeout(Duration::from_secs(10), async {
+        let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut recovered = false;
             while let Some(frame) = original.next().await {
-                if let Err(error) = frame {
-                    return error.to_string().contains("Terminal output fell behind");
+                match frame.unwrap() {
+                    TerminalRecv::Replay { data, .. } => {
+                        recovered |= data.ends_with(b"\x1b]2;DONE\x07");
+                    }
+                    TerminalRecv::Exited(0) => return recovered,
+                    TerminalRecv::Exited(code) => panic!("unexpected paused reader exit {code}"),
+                    TerminalRecv::Data(_) => {}
                 }
             }
             false
         })
         .await
-        .expect("lagged attachment never reported its output gap");
-        assert!(gap, "lagged attachment silently skipped terminal output");
+        .expect("lagged attachment never received the reset and replay");
+        assert!(recovered, "lagged attachment missed the final output");
     });
     paused_p95
+}
+
+fn slow_reader_is_byte_exact(root: &Path, client: &RemoteAgentBackend, expected: &str) {
+    crate::agent::runtime().unwrap().block_on(async {
+        let mut launch = launch_spec(root, true);
+        launch.command.push("once".into());
+        let info = client
+            .start_managed_terminal("pty-benchmark".into(), launch, "bench-slow".into())
+            .await
+            .unwrap();
+        let (input, mut output) = client
+            .attach_terminal_replay(crate::agent::terminal_channels(), info.session_id, None, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            assert!(matches!(output.next().await, Some(Ok(TerminalRecv::Replay { .. }))));
+            assert!(matches!(output.next().await, Some(Ok(TerminalRecv::Data(bytes))) if bytes.as_ref() == b"R"));
+            input.send(TerminalSend::Data(vec![b'!'])).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut actual = Vec::new();
+            while let Some(frame) = output.next().await {
+                match frame.unwrap() {
+                    TerminalRecv::Data(bytes) => actual.extend(bytes),
+                    TerminalRecv::Exited(code) => {
+                        assert_eq!(code, 0);
+                        break;
+                    }
+                    TerminalRecv::Replay { .. } => panic!("unexpected reset within live budget"),
+                }
+            }
+            let mut encoded = b"\x1b[2J\x1b[3J\x1b[H".to_vec();
+            encoded.extend(expected.replace('\n', "\r\n").bytes());
+            encoded.extend(b"\x1b]2;DONE\x07");
+            assert!(actual == encoded, "slow terminal stream differed at byte {} (got {} bytes, expected {})",
+                actual.iter().zip(&encoded).position(|(a, b)| a != b).unwrap_or(actual.len().min(encoded.len())),
+                actual.len(), encoded.len());
+        }).await.expect("slow reader completed");
+    });
+}
+
+#[test]
+#[ignore = "requires the matching disposable agent binary"]
+fn terminal_replay_ignores_stale_effects_and_restores_a_mode_outside_the_ring() {
+    let root = tempfile::tempdir().unwrap();
+    let (_agent, client) = start_agent(root.path());
+    let script = r#"
+import os, sys, tty
+tty.setraw(0)
+os.write(1,b'\x1b[?1049h\x1b[?2004h')
+for i in range(33):
+    os.write(1,b'x'*8192)
+os.write(1,b'\x1b[6n\x1b]52;c;Y2xpcGJvYXJk\x07\x07STATUS')
+open(sys.argv[1], 'w').close()
+first=os.read(0,1)
+os.write(1,b'LIVE' if first == b'k' else b'STALE')
+"#;
+    let ready = root.path().join("ready");
+    let launch = AgentSessionLaunch {
+        command: vec![
+            "/usr/bin/python3".into(),
+            "-u".into(),
+            "-c".into(),
+            script.into(),
+            ready.to_str().unwrap().into(),
+        ],
+        ..launch_spec(root.path(), false)
+    };
+    let runtime = crate::agent::runtime().unwrap();
+    let info = runtime
+        .block_on(client.start_managed_terminal(
+            "pty-benchmark".into(),
+            launch,
+            "replay-effects".into(),
+        ))
+        .unwrap();
+    await_model(|| ready.is_file());
+    // Wait for STATUS in the agent's ring before mounting the emulator. The
+    // first RPC is a raw probe, so it can never answer the query.
+    await_model(|| {
+        runtime.block_on(async {
+        let Ok((_input, mut output)) = client.attach_terminal(info.session_id.clone(), 0, 0).await else {
+            return false;
+        };
+        matches!(output.next().await, Some(Ok(TerminalRecv::Data(data))) if data.ends_with(b"STATUS"))
+    })
+    });
+    let session_id = info.session_id;
+    let live_client = client.clone();
+    let mut pane = Backend::agent_terminal(
+        AgentTerminal {
+            backend: Box::new(move || Ok(live_client)),
+            source: AgentTerminalSource::Attach {
+                session_id: session_id.clone(),
+                stop_on_close: true,
+            },
+        },
+        &TerminalConfig::default(),
+    );
+    await_model(|| {
+        assert_eq!(pane.state(), crate::SessionState::Running);
+        if pane.needs_sync() {
+            pane.sync();
+        }
+        pane.mode().contains(
+            alacritty_terminal::term::TermMode::BRACKETED_PASTE
+                | alacritty_terminal::term::TermMode::ALT_SCREEN,
+        ) && pane
+            .get_all_text()
+            .is_some_and(|text| text.contains("STATUS"))
+    });
+    let events = pane.take_events();
+    assert!(!events.bell);
+    assert!(events.clipboard_store.is_none());
+    assert!(pane.input(vec![b'k']));
+    await_model(|| pane.state() == crate::SessionState::Exited(Some(0)));
+    let text = pane.get_all_text().unwrap();
+    assert!(
+        text.contains("LIVE") && !text.contains("STALE"),
+        "query answered during replay"
+    );
+    pane.close_for_shutdown()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let lost = Backend::agent_terminal(
+        AgentTerminal {
+            backend: Box::new(move || Ok(client)),
+            source: AgentTerminalSource::Attach {
+                session_id,
+                stop_on_close: false,
+            },
+        },
+        &TerminalConfig::default(),
+    );
+    await_model(|| lost.state() == crate::SessionState::AgentRestarted);
 }
 
 #[test]
@@ -410,6 +567,7 @@ fn paired_agent_pty_budget() {
         .output().unwrap();
     assert!(output.status.success());
     let expected = format!("R{}", String::from_utf8(output.stdout).unwrap());
+    slow_reader_is_byte_exact(root.path(), &client, &expected);
     let mut results = Vec::new();
     for pair in 0..5 {
         let (baseline, agent) = if pair % 2 == 0 {
@@ -435,6 +593,7 @@ fn paired_agent_pty_budget() {
         "paused reader raised unrelated echo p95 to {paused_p95:?} against {direct_idle:?}"
     );
 
+    let report_throughput = std::env::var_os("GITTERM_PTY_BENCH_REPORT_THROUGHPUT").is_some();
     for (pair, (baseline, agent)) in results.into_iter().enumerate() {
         let pair = pair + 1;
         assert!(
@@ -449,10 +608,12 @@ fn paired_agent_pty_budget() {
             agent.busy,
             baseline.busy
         );
-        assert!(
-            agent.bulk_bytes_per_sec >= baseline.bulk_bytes_per_sec * 0.9,
-            "pair {pair} agent bulk throughput was {:.1}% of direct PTY throughput",
-            100. * agent.bulk_bytes_per_sec / baseline.bulk_bytes_per_sec
-        );
+        if !report_throughput {
+            assert!(
+                agent.bulk_bytes_per_sec >= baseline.bulk_bytes_per_sec * 0.9,
+                "pair {pair} agent bulk throughput was {:.1}% of direct PTY throughput",
+                100. * agent.bulk_bytes_per_sec / baseline.bulk_bytes_per_sec
+            );
+        }
     }
 }

@@ -34,6 +34,27 @@ pub mod tasks;
 #[cfg(feature = "runtime")]
 pub mod worker_process;
 
+/// Leave room for terminal descriptors and the ordinary desktop/agent workload.
+#[cfg(unix)]
+pub fn raise_open_file_limit() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls use a valid rlimit for the process's open-file limit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let target = limit.rlim_max.min(4096);
+    if limit.rlim_cur < target {
+        limit.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub mod content;
 pub mod file_page;
 pub mod plans;

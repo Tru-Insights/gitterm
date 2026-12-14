@@ -244,6 +244,20 @@ message AttachRequest {
   string session_id = 1;
   uint32 cols = 2;
   uint32 rows = 3;
+  // Mark replay separately so an emulator can suppress effects.
+  bool safe_replay = 4;
+  // Old desktop rows used positional UIDs. Match the launch before exposing it.
+  TerminalLaunchIdentity expected_launch = 5;
+  // A new child may issue a query before its first attachment is installed.
+  // Treat its initial bytes as live on the first attach if all are still kept.
+  bool live_from_start = 6;
+}
+
+message TerminalLaunchIdentity {
+  string workspace_id = 1;
+  string cwd = 2;
+  string kind = 3;
+  repeated string command = 4;
 }
 
 message Resize {
@@ -255,7 +269,13 @@ message TerminalOutput {
   oneof output {
     bytes data = 1;
     SessionExited exited = 2;
+    TerminalReplay replay = 3;
   }
+}
+
+message TerminalReplay {
+  bytes data = 1;
+  bytes modes = 2;
 }
 
 message SessionExited {

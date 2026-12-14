@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
 use gitterm_core::remote::{
-    client::{RemoteAgentBackend, RemoteAgentClientConfig, TerminalRecv, TerminalSend},
+    client::{
+        RemoteAgentBackend, RemoteAgentClientConfig, TerminalChannels, TerminalRecv, TerminalSend,
+    },
     launch::{managed_terminal_id, AgentSessionLaunch},
     token::resolve_token_ref,
 };
@@ -103,6 +105,7 @@ exit 7
         .unwrap();
     assert!(check_parent(&fs::read_to_string(direct).unwrap(), agent_pid).is_err());
 
+    let channels = TerminalChannels::default();
     for kind in ["codex", "pi", "shell", "wrapper"] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let trace = root.path().join(format!("{kind}-trace"));
@@ -150,7 +153,10 @@ exit 7
                 .await
                 .unwrap();
             assert_eq!(retry.session_id, derived_id);
-            let (input, mut output) = client.attach_terminal(derived_id, 80, 24).await.unwrap();
+            let (input, mut output) = client
+                .attach_terminal_replay(&channels, derived_id, None, false)
+                .await
+                .unwrap();
             input
                 .send(TerminalSend::Resize {
                     cols: 104,
@@ -165,7 +171,9 @@ exit 7
             let mut replay = Vec::new();
             loop {
                 match output.next().await.unwrap().unwrap() {
-                    TerminalRecv::Data(bytes) => replay.extend(bytes),
+                    TerminalRecv::Data(bytes) | TerminalRecv::Replay { data: bytes, .. } => {
+                        replay.extend(bytes)
+                    }
                     TerminalRecv::Exited(code) => {
                         assert_eq!(code, 7);
                         break;

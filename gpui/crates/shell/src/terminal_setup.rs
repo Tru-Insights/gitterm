@@ -68,6 +68,14 @@ fn configured_terminal_agent(
     crate::local_agent::agent_from_config_dir(&root)
 }
 
+pub(crate) fn reattach_saved_bottom(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    extra.get("agent_pty").and_then(serde_json::Value::as_bool) == Some(true)
+        || extra
+            .get("session_uid")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|uid| uid.starts_with("pty-") || uid.starts_with("bottom-"))
+}
+
 pub(crate) fn bottom_terminal_uid(
     workspace_key: &str,
     index: usize,

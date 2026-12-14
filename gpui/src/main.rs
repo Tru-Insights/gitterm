@@ -115,6 +115,10 @@ mod text_smoothing {
 #[cfg(target_os = "macos")]
 fn main() {
     stderr_log::initialize();
+    #[cfg(unix)]
+    if let Err(error) = gitterm_core::raise_open_file_limit() {
+        eprintln!("Raise terminal open-file limit: {error}");
+    }
     text_smoothing::initialize();
     if let Err(error) = run() {
         eprintln!("{error}");

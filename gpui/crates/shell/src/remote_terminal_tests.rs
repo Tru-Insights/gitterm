@@ -581,6 +581,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
     cx.background_executor.allow_parking();
     let (fixture, _) = fixture();
     let mut document = review19_document();
+    document["workspaces"][0]["workspace_uid"] = json!("fixture-parked-remote");
     document["workspaces"][0]["tabs"] = json!([{"dir":std::env::var("HOME").unwrap(),"startup_command":"gitterm-v6-agent attach --endpoint 'http://remote.example:7777' --token-ref 'env:PLACEHOLDER_TOKEN' --session 'placeholder-existing'","session_uid":"placeholder-existing"}]);
     document["workspaces"].as_array_mut().unwrap().push(json!({"name":"Other","abbrev":"O","dir":std::env::var("HOME").unwrap(),"color":"blue","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"other","root":"/srv/other"},"tabs":[]}));
     review19_write(&fixture, &document);

@@ -231,6 +231,100 @@ fn plain_bottom_terminals_cannot_spawn_desktop_children(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAppContext) {
+    if child("bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let agent = crate::chat::agent_fixture::AgentFixture::start(
+        &home, &fixture.iced, fixture.iced.parent().unwrap(),
+    );
+    let (config, _) = fixture.config();
+    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
+    let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
+    let services = Arc::new(
+        ServiceContext::production(&fixture.iced, std::process::id().to_string())
+            .unwrap()
+            .for_gpui_live(),
+    );
+    cx.update(gpui_component::init);
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
+    let (commands, _commands_rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update(|cx| {
+        cx.set_global(crate::terminal_setup::ExerciseAgentShell);
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
+        cx.set_global(crate::local_agent::Access::linked(
+            crate::chat::remote::Binding {
+                agent: agent.config.clone(),
+                agent_local: true,
+                tools_workspace: None,
+                client: std::sync::Arc::new(crate::remote_client::AgentClient),
+                running_chats: Default::default(),
+            },
+            &commands,
+        ));
+    });
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let (pane, view, old_uid) = shell.update_in(vcx, |shell, window, cx| {
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Bottom, Some(git.repo.clone()), window, cx,
+        );
+        let state = shell.active(cx);
+        let bottom = crate::bottom_pane_ids(state, cx);
+        let pane = state.panes[&bottom[0]].clone();
+        let model = pane.read(cx);
+        let crate::pane::PaneContent::Terminal(view) = &model.content else {
+            panic!("expected an agent terminal");
+        };
+        (pane.clone(), view.clone(), model.session.as_ref().unwrap().session_uid.clone())
+    });
+    assert!(view.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| view.read_with(cx, |view, _| {
+        view.backend().get_all_text().is_some_and(|text| !text.trim().is_empty())
+    }));
+    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let session = gitterm_core::remote::launch::managed_terminal_id(&old_uid).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(runtime.block_on(backend.stop_session(session)).unwrap());
+    wait_until(vcx, |cx| view.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Exited(Some(code)) if code != 0)
+    }));
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.process_events(window, cx)));
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending));
+    pane.update(vcx, |pane, cx| {
+        assert!(pane.exited);
+        let stopped = pane.session.clone().unwrap();
+        pane.stop_target(&stopped, cx);
+        assert!(pane.session.is_none());
+        cx.emit(crate::sessions::PaneAction::Resume);
+    });
+    let new_uid = pane.read_with(vcx, |pane, _| pane.session.as_ref().unwrap().session_uid.clone());
+    assert_ne!(new_uid, old_uid);
+    let new_view = pane.read_with(vcx, |pane, _| {
+        let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+            panic!("expected a new agent terminal");
+        };
+        view.clone()
+    });
+    wait_until(vcx, |cx| new_view.read_with(cx, |view, _| {
+        view.backend().get_all_text().is_some_and(|text| !text.trim().is_empty())
+    }));
+    wait_until(vcx, |_| {
+        let document: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
+            &std::fs::read(fixture.iced.join("workspaces.json")).unwrap(),
+        ).unwrap();
+        document.workspaces[0].bottom_terminals.first().is_some_and(|terminal| {
+            terminal.extra["session_uid"].as_str() == Some(new_uid.as_str())
+        })
+    });
+    pane.update(vcx, |pane, cx| pane.close_terminal(cx));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn configured_terminal_wrappers_cannot_spawn_desktop_children(cx: &mut TestAppContext) {
     if child("configured_terminal_wrappers_cannot_spawn_desktop_children") {
         return;

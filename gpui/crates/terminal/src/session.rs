@@ -44,6 +44,7 @@ struct Queue {
     input: VecDeque<Input>,
     bytes: usize,
     resize: Option<WindowSize>,
+    agent_size: Option<WindowSize>,
 }
 
 pub(crate) struct IoControl {
@@ -87,7 +88,10 @@ impl IoControl {
         true
     }
     pub fn resize(&self, size: WindowSize) {
-        self.queue.lock().resize = Some(size);
+        let mut queue = self.queue.lock();
+        queue.resize = Some(size);
+        queue.agent_size = Some(size);
+        drop(queue);
         self.notify();
     }
     pub fn is_closed(&self) -> bool {
@@ -119,6 +123,22 @@ impl IoControl {
             #[cfg(any(test, feature = "test-local-pty"))]
             Wake::Poll(_) => unreachable!("agent I/O wake"),
         }
+    }
+    pub(crate) fn resend_size(&self) {
+        let mut queue = self.queue.lock();
+        queue.resize = queue.agent_size;
+    }
+    pub(crate) async fn wait_or_stop(&self, delay: std::time::Duration) -> bool {
+        let until = tokio::time::Instant::now() + delay;
+        while !self.stopped() {
+            if tokio::time::timeout_at(until, self.changed())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
     pub(crate) fn next_send(&self) -> Option<TerminalSend> {
         let mut queue = self.queue.lock();

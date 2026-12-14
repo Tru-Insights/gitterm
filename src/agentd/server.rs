@@ -1236,23 +1236,37 @@ impl GitTermAgent for GitTermAgentService {
             .sessions
             .session(&attach.session_id)
             .map_err(Status::not_found)?;
+        let safe_replay = attach.safe_replay;
         let handle = session.clone();
         let handles = tokio::task::spawn_blocking(move || {
+            if let Some(expected) = &attach.expected_launch {
+                handle.matches_launch(expected)?;
+            }
             handle.attach(
                 attach.cols.min(u16::MAX as u32) as u16,
                 attach.rows.min(u16::MAX as u32) as u16,
+                attach.safe_replay && attach.live_from_start,
             )
         })
         .await
         .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
         .map_err(Status::failed_precondition)?;
 
-        let replay = if handles.replay.is_empty() {
-            None
-        } else {
+        let replay = if safe_replay {
+            Some(Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Replay(
+                    gitterm_core::remote::protocol::v6::TerminalReplay {
+                        data: handles.replay.into(),
+                        modes: handles.modes.into(),
+                    },
+                )),
+            }))
+        } else if !handles.replay.is_empty() {
             Some(Ok(TerminalOutput {
                 output: Some(terminal_output::Output::Data(handles.replay.into())),
             }))
+        } else {
+            None
         };
         if let Some(code) = handles.already_exited {
             let exit = Ok(TerminalOutput {
@@ -1267,32 +1281,45 @@ impl GitTermAgent for GitTermAgentService {
 
         // Poll each attachment's cursor directly. If its client stops reading,
         // the PTY and other clients continue draining independently.
-        let output = futures_util::stream::unfold(Some(handles.output_rx), |state| async move {
-            let mut receiver = state?;
-            let (output, next) = match receiver.recv().await {
-                Ok(SessionOutput::Data(data)) => {
-                    (terminal_output::Output::Data(data), Some(receiver))
-                }
-                Ok(SessionOutput::Exited(code)) => (
-                    terminal_output::Output::Exited(SessionExited { exit_code: code }),
-                    None,
-                ),
-                Err(_) => {
-                    return Some((
-                        Err(Status::resource_exhausted(
-                            "Terminal output fell behind; reattach to recover recent output",
-                        )),
+        let output =
+            futures_util::stream::unfold(Some(handles.output_rx), move |state| async move {
+                let mut receiver = state?;
+                let (output, next) = match receiver.recv().await {
+                    Ok(SessionOutput::Data(data)) => {
+                        (terminal_output::Output::Data(data), Some(receiver))
+                    }
+                    Ok(SessionOutput::Exited(code)) => (
+                        terminal_output::Output::Exited(SessionExited { exit_code: code }),
                         None,
-                    ));
-                }
-            };
-            Some((
-                Ok(TerminalOutput {
-                    output: Some(output),
-                }),
-                next,
-            ))
-        });
+                    ),
+                    Err(_) if safe_replay => {
+                        let (data, modes) = receiver.reset_to_replay();
+                        (
+                            terminal_output::Output::Replay(
+                                gitterm_core::remote::protocol::v6::TerminalReplay {
+                                    data: data.into(),
+                                    modes: modes.into(),
+                                },
+                            ),
+                            Some(receiver),
+                        )
+                    }
+                    Err(_) => {
+                        return Some((
+                            Err(Status::resource_exhausted(
+                                "Terminal output fell behind; reattach to recover recent output",
+                            )),
+                            None,
+                        ));
+                    }
+                };
+                Some((
+                    Ok(TerminalOutput {
+                        output: Some(output),
+                    }),
+                    next,
+                ))
+            });
 
         tokio::spawn(async move {
             while let Ok(Some(message)) = input.message().await {
@@ -2806,6 +2833,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         }
     });
     let tasks = service.tasks.clone();
+    let terminals = service.sessions.clone();
     let awake_chats = service.claude_chats.clone();
     let phone_serving = service.phone_host.as_ref().map(|host| host.serving.clone());
     let phone_host = service.phone_host.clone();
@@ -2843,6 +2871,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
+    terminals.shutdown_terminals();
     let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = tasks {
         tasks.shutdown().await?;

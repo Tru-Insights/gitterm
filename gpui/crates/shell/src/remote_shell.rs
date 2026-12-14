@@ -86,7 +86,9 @@ fn saved_remote_terminal_source(
         return Ok(crate::terminal_setup::remote_pty(
             AgentTerminalSource::Attach {
                 session_id: session_id.clone(),
-                stop_on_close: false,
+                stop_on_close: session_id
+                    .strip_prefix("sess-")
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
             },
             remote.clone(),
         ));
@@ -1897,7 +1899,7 @@ impl Shell {
         let terminal = crate::terminal_setup::remote_pty(
             gitterm_terminal::AgentTerminalSource::Attach {
                 session_id,
-                stop_on_close: false,
+                stop_on_close: true,
             },
             remote,
         );
@@ -2492,6 +2494,10 @@ impl Shell {
                     host.open_live_terminal(&saved.name, &tab, true, cx)
                 })
             } else {
+                let agent_uid = tab
+                    .session_uid
+                    .as_ref()
+                    .is_some_and(|uid| uid.starts_with("remote-") || uid.starts_with("pty-"));
                 let uid = tab.session_uid.get_or_insert_with(|| {
                     let workspace = &self.workspace(workspace).workspace.layout_key;
                     let key = format!("{workspace}:remote-terminal:{index}");
@@ -2517,7 +2523,12 @@ impl Shell {
                             &tab.dir,
                         )
                     });
-                terminal.and_then(|terminal| {
+                terminal.and_then(|mut terminal| {
+                    if let gitterm_terminal::AgentTerminalSource::Start { reattach, .. } =
+                        &mut terminal.source
+                    {
+                        *reattach = agent_uid;
+                    }
                     host.update(cx, |host, cx| {
                         host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
                     })

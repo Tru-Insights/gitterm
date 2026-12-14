@@ -1815,7 +1815,7 @@ impl TaskHostOwner {
                     workspace_uid,
                     session_id.clone(),
                     kind.into(),
-                    restore,
+                    reattach_terminal,
                 )?;
                 if let AgentTerminalSource::Start { launch, .. } = &mut source {
                     launch.adopt_codex_session_id = adopt_codex_session_id;

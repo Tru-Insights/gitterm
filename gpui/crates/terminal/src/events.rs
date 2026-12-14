@@ -33,6 +33,7 @@ pub enum SessionState {
     #[default]
     Running,
     Exited(Option<i32>),
+    AgentRestarted,
     Error(String),
     ReadOnly(String),
     Cancelled,
@@ -43,6 +44,7 @@ impl SessionState {
             Self::Running => None,
             Self::Exited(Some(code)) => Some(format!("Shell exited (status {code})")),
             Self::Exited(None) => Some("Shell exited (signal / status unavailable)".into()),
+            Self::AgentRestarted => Some("Terminal exited: agent restarted".into()),
             Self::Error(error) => {
                 Some(format!("Terminal error: {error} (exit status unavailable)"))
             }
@@ -60,6 +62,7 @@ struct Shared {
     dirty: AtomicBool,
     notification_pending: AtomicBool,
     effects_dirty: AtomicBool,
+    replaying: AtomicBool,
     output_ready: AtomicBool,
     revision: AtomicU64,
     output_revision: AtomicU64,
@@ -171,6 +174,16 @@ impl EventProxy {
         self.transition_state(SessionState::Error(error.clone()));
         self.record_failure(error);
     }
+    pub(crate) fn record_agent_error(&self, error: String) {
+        // A transport or admission failure cannot establish that a
+        // previously attached child has exited.
+        self.transition_state(SessionState::Error(error.clone()));
+        self.queue_effect(|pending| pending.error = Some(error));
+        self.mark_dirty();
+    }
+    pub(crate) fn set_replaying(&self, replaying: bool) {
+        self.0.replaying.store(replaying, Ordering::Relaxed);
+    }
     fn record_failure(&self, error: String) {
         if let Some(control) = self.0.control.get() {
             control.stop();
@@ -195,6 +208,11 @@ impl EventListener for EventProxy {
         // Called under the terminal lock, including on the parser thread. Replies
         // bypass UI delivery entirely, so hiding/pausing the view cannot lose them.
         match event {
+            Event::PtyWrite(_) | Event::Bell | Event::ClipboardStore(..)
+                if self.0.replaying.load(Ordering::Relaxed) =>
+            {
+                return;
+            }
             Event::PtyWrite(text) => {
                 if let Some(control) = self.0.control.get() {
                     if !control.input(text.into_bytes().into(), true)

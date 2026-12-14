@@ -2366,7 +2366,19 @@ impl TaskHostOwner {
                             .map_err(|_| anyhow::anyhow!("unpublished worker shutdown panicked"))?
                             .map_err(anyhow::Error::msg)?;
                     }
-                    drop(terminals);
+                    let closing = terminals
+                        .into_iter()
+                        .filter_map(|mut terminal| terminal.close_for_shutdown())
+                        .collect::<Vec<_>>();
+                    let deadline = std::time::Instant::now() + SERVER_DRAIN;
+                    for closed in closing {
+                        closed
+                            .recv_timeout(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            )
+                            .context("close unpublished terminal before shutdown")?
+                            .map_err(anyhow::Error::msg)?;
+                    }
                     runtime.block_on(async {
                         tokio::time::timeout(RUN_STOP, async {
                             for run in &mut runs {

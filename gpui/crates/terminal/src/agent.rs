@@ -5,11 +5,12 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     sync::FairMutex,
     term::Term,
-    vte::ansi::Processor,
+    vte::ansi::{Handler, Processor},
 };
 use gitterm_core::remote::{
-    client::{RemoteAgentBackend, TerminalAttachment, TerminalRecv},
+    client::{RemoteAgentBackend, TerminalAttachment, TerminalChannels, TerminalRecv},
     launch::{AgentSessionLaunch, managed_terminal_id},
+    protocol::v6::TerminalLaunchIdentity,
 };
 use std::{
     future, io,
@@ -66,85 +67,161 @@ impl AgentTerminal {
         let backend = tokio::task::spawn_blocking(self.backend)
             .await
             .map_err(|error| format!("Resolve terminal agent: {error}"))??;
-        let attach = |session_id| {
-            tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                backend.attach_terminal(session_id, size.num_cols, size.num_lines),
-            )
-        };
-        let (session_id, stop_on_close, attachment) = match self.source {
+        let (session_id, stop_on_close, start) = match self.source {
             AgentTerminalSource::Start {
                 workspace,
                 launch,
                 terminal_uid,
                 reattach,
-            } => {
-                if io.stopped() {
-                    return Ok(());
-                }
-                let session_id = managed_terminal_id(&terminal_uid)?;
-                let attachment = if reattach {
-                    match attach(session_id.clone()).await {
-                        Ok(Ok(attachment)) => Some(attachment),
-                        Ok(Err(error)) if error.is_not_found() => None,
-                        Ok(Err(error)) => return Err(error.to_string()),
-                        Err(_) => return Err("Timed out attaching agent terminal".into()),
-                    }
-                } else {
-                    None
-                };
-                if attachment.is_none() {
-                    if io.stopped() {
-                        return Ok(());
-                    }
-                    let launch = AgentSessionLaunch {
-                        cols: size.num_cols,
-                        rows: size.num_lines,
-                        ..launch
-                    };
-                    let info = tokio::time::timeout(
-                        CONNECT_TIMEOUT,
-                        backend.start_managed_terminal(workspace, launch, terminal_uid),
-                    )
-                    .await
-                    .map_err(|_| "Timed out starting agent terminal".to_string())?
-                    .map_err(|error| error.to_string())?;
-                    if let Some(history) = info.read_only {
-                        show_read_only(&term, events, history);
-                        return Ok(());
-                    }
-                    debug_assert_eq!(info.session_id, session_id);
-                }
-                (session_id, true, attachment)
-            }
+            } => (
+                managed_terminal_id(&terminal_uid)?,
+                true,
+                Some((workspace, launch, terminal_uid, reattach)),
+            ),
             AgentTerminalSource::Attach {
                 session_id,
                 stop_on_close,
             } => (session_id, stop_on_close, None),
         };
-        let result = async {
+        // A positional UID can belong to a different legacy row. Only a
+        // verified attachment or an accepted start authorizes its stop.
+        let mut owns_session = start.is_none();
+        let result: Result<(), String> = async {
             if io.stopped() {
                 return Ok(());
             }
-            let attachment = match attachment {
-                Some(attachment) => attachment,
-                None => tokio::select! {
-                    _ = stopped(io) => return Ok(()),
-                    result = attach(session_id.clone()) => result
-                        .map_err(|_| "Timed out attaching agent terminal".to_string())?
-                        .map_err(|error| error.to_string())?,
-                },
+            let mut fresh_start = None;
+            let mut expected_launch = None;
+            if let Some((workspace, launch, uid, reattach)) = start {
+                let positional_uid = uid.starts_with("bottom-") || uid.starts_with("remote-");
+                if reattach && positional_uid {
+                    expected_launch = Some(TerminalLaunchIdentity {
+                        workspace_id: workspace.clone(),
+                        cwd: launch.cwd.clone(),
+                        command: launch.command.clone(),
+                        kind: launch.kind.clone(),
+                    });
+                }
+                fresh_start = Some((workspace, launch, uid, reattach));
+            }
+
+            let mut attachment = if fresh_start.as_ref().is_none_or(|start| start.3) {
+                attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
+                    .await?
+            } else {
+                None
             };
-            drive(attachment, &term, events, io).await
+
+            owns_session |= attachment.is_some();
+            if io.stopped() {
+                return Ok(());
+            }
+            if attachment.is_none()
+                && let Some((workspace, launch, uid, reattach)) = fresh_start
+                && !reattach
+            {
+                let launch = AgentSessionLaunch {
+                    cols: size.num_cols,
+                    rows: size.num_lines,
+                    ..launch
+                };
+                if uid.starts_with("pty-") {
+                    owns_session = true;
+                }
+                let info = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    backend.start_managed_terminal(workspace, launch, uid),
+                )
+                .await
+                .map_err(|_| "Timed out starting agent terminal".to_string())?
+                .map_err(|error| error.to_string())?;
+                if let Some(history) = info.read_only {
+                    owns_session = false;
+                    show_read_only(&term, events, history);
+                    return Ok(());
+                }
+                debug_assert_eq!(info.session_id, session_id);
+                owns_session = true;
+                attachment = attach_with_retry(&backend, &session_id, None, true, io).await?;
+            }
+
+            while !io.stopped() {
+                let Some(stream) = attachment else {
+                    events.set_state(SessionState::AgentRestarted);
+                    break;
+                };
+                if !drive(stream, &term, events, io).await? {
+                    break;
+                }
+                if io.wait_or_stop(Duration::from_millis(150)).await {
+                    break;
+                }
+                attachment =
+                    attach_with_retry(&backend, &session_id, expected_launch.as_ref(), false, io)
+                        .await?;
+            }
+            Ok(())
         }
         .await;
-        if stop_on_close && io.close_requested() {
-            tokio::time::timeout(CONNECT_TIMEOUT, backend.stop_session(session_id))
-                .await
-                .map_err(|_| "Timed out closing agent terminal".to_string())?
-                .map_err(|error| error.to_string())?;
+        if let Err(error) = &result {
+            events.record_agent_error(error.clone());
+        }
+        // An exited view remains explicitly closable until the app detaches it.
+        // This lets Close delete its replay immediately instead of waiting for expiry.
+        stopped(io).await;
+        if stop_on_close && owns_session && io.close_requested() {
+            match tokio::time::timeout(CONNECT_TIMEOUT, backend.stop_session(session_id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.is_not_found() => {}
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err("Timed out closing agent terminal".into()),
+            }
         }
         result
+    }
+}
+
+pub(crate) fn terminal_channels() -> &'static TerminalChannels {
+    static CHANNELS: OnceLock<TerminalChannels> = OnceLock::new();
+    CHANNELS.get_or_init(TerminalChannels::default)
+}
+
+async fn attach_with_retry(
+    backend: &RemoteAgentBackend,
+    session_id: &str,
+    expected_launch: Option<&TerminalLaunchIdentity>,
+    live_from_start: bool,
+    io: &IoControl,
+) -> Result<Option<TerminalAttachment>, String> {
+    let channels = terminal_channels();
+    let mut missing = 0;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let connect = backend.attach_terminal_replay(
+            channels,
+            session_id.to_owned(),
+            expected_launch.cloned(),
+            live_from_start,
+        );
+        let result = tokio::select! {
+            _ = stopped(io) => return Ok(None),
+            result = tokio::time::timeout(CONNECT_TIMEOUT, connect) => result,
+        };
+        match result {
+            Ok(Ok(stream)) => return Ok(Some(stream)),
+            Ok(Err(error)) if error.is_not_found() => {
+                missing += 1;
+                if missing == 2 {
+                    return Ok(None);
+                }
+            }
+            Ok(Err(error)) if !error.is_transport_unavailable() => return Err(error.to_string()),
+            _ => missing = 0,
+        }
+        if io.wait_or_stop(delay).await {
+            return Ok(None);
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
 }
 
@@ -186,24 +263,102 @@ async fn stopped(io: &IoControl) {
     }
 }
 
+async fn apply_replay(
+    term: &FairMutex<Term<EventProxy>>,
+    events: &EventProxy,
+    io: &IoControl,
+    data: &[u8],
+    modes: &[u8],
+) {
+    // Keep this parser separate from live output. A partial query or OSC 52
+    // at the end of history must never complete against the live client.
+    let mut parser: Processor = Processor::new();
+    let mut reports = crate::reports::Reports::default();
+    {
+        let mut terminal = term.lock();
+        terminal.reset_state();
+        terminal.grid_mut().clear_history();
+        // The ring can begin partway through an alternate-screen program,
+        // after the switch itself aged out. Paint its retained cells there.
+        if modes.starts_with(b"\x1b[?1049h") {
+            use alacritty_terminal::vte::ansi::NamedPrivateMode;
+            terminal.set_private_mode(NamedPrivateMode::SwapScreenAndSetRestoreCursor.into());
+        }
+    }
+    for chunk in data.chunks(PARSE_CHUNK) {
+        if io.stopped() {
+            return;
+        }
+        {
+            let mut terminal = term.lock();
+            events.set_replaying(true);
+            parser.advance(&mut *terminal, chunk);
+            reports.advance(chunk, events);
+            events.set_replaying(false);
+        }
+        if data.len() > PARSE_CHUNK {
+            tokio::task::yield_now().await;
+        }
+    }
+    {
+        let mut terminal = term.lock();
+        events.set_replaying(true);
+        parser.stop_sync(&mut *terminal);
+        // A separate parser ensures the modes are applied even if
+        // the ring's last bytes are part of an unfinished control.
+        let mut mode_parser: Processor = Processor::new();
+        let cursor = terminal.grid().cursor.clone();
+        let alternate = terminal
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+        mode_parser.advance(&mut *terminal, modes);
+        if alternate
+            == terminal
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            terminal.grid_mut().cursor = cursor;
+        }
+        events.set_replaying(false);
+        if !data.is_empty() {
+            events.record_output();
+            events.invalidate();
+            events.send_event(Event::Wakeup);
+        }
+    }
+}
+
+// Returns true on a broken stream so the caller can reset from a fresh replay.
 async fn drive(
     (input, mut output): TerminalAttachment,
     term: &FairMutex<Term<EventProxy>>,
     events: &EventProxy,
     io: &IoControl,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut parser: Processor = Processor::new();
     let mut reports = crate::reports::Reports::default();
-    // Drain input already queued during attach. Once empty, only the input
-    // notification re-arms it, so output frames never probe the input mutex.
+    let first = tokio::select! {
+        _ = stopped(io) => return Ok(false),
+        first = tokio::time::timeout(CONNECT_TIMEOUT, output.next()) => first,
+    };
+    match first {
+        Ok(Some(Ok(TerminalRecv::Replay { data, modes }))) => {
+            apply_replay(term, events, io, &data, &modes).await;
+            io.resend_size();
+        }
+        Ok(Some(Ok(_))) => return Err("Update the GitTerm agent for safe terminal replay".into()),
+        _ => return Ok(true),
+    }
+    // Empty input leaves the queue untouched while bulk output arrives.
     let mut pending_input = true;
     while !io.stopped() {
         let sync_until = parser.sync_timeout().sync_timeout();
         tokio::select! {
             _ = io.changed() => pending_input = true,
             permit = input.reserve(), if pending_input => {
+                let Ok(permit) = permit else { return Ok(true) };
                 if let Some(message) = io.next_send() {
-                    permit.map_err(|_| "Agent terminal input stream closed".to_string())?.send(message);
+                    permit.send(message);
                 } else {
                     pending_input = false;
                 }
@@ -211,7 +366,7 @@ async fn drive(
             frame = output.next() => match frame {
                 Some(Ok(TerminalRecv::Data(bytes))) => {
                     for chunk in bytes.chunks(PARSE_CHUNK) {
-                        if io.stopped() { return Ok(()); }
+                        if io.stopped() { return Ok(false); }
                         {
                             let mut terminal = term.try_lock_unfair().unwrap_or_else(|| term.lock());
                             parser.advance(&mut *terminal, chunk);
@@ -227,10 +382,14 @@ async fn drive(
                 }
                 Some(Ok(TerminalRecv::Exited(code))) => {
                     events.set_state(SessionState::Exited(Some(code)));
-                    return Ok(());
+                    return Ok(false);
                 }
-                Some(Err(error)) => return Err(error.to_string()),
-                None => return Err("Agent terminal detached before reporting its exit".into()),
+                Some(Ok(TerminalRecv::Replay { data, modes })) => {
+                    apply_replay(term, events, io, &data, &modes).await;
+                    parser = Processor::new();
+                    reports = crate::reports::Reports::default();
+                }
+                Some(Err(_)) | None => return Ok(true),
             },
             _ = async {
                 match sync_until {
@@ -245,5 +404,5 @@ async fn drive(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }

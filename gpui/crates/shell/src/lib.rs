@@ -2237,9 +2237,18 @@ impl Shell {
                 ) {
                     PaneKind::StoppedTerminal(cwd.clone(), true)
                 } else if placement == DockPlacement::Bottom {
-                    PaneKind::BottomTerminal(cwd.clone(), Some(session_uid.clone()))
+                    PaneKind::BottomTerminal(
+                        cwd.clone(),
+                        Some((
+                            session_uid.clone(),
+                            matches!(
+                                launch,
+                                Some(PaneStart::RestoreBottom { reattach: true, .. })
+                            ),
+                        )),
+                    )
                 } else {
-                    PaneKind::CenterTerminal(cwd.clone(), Some(session_uid.clone()))
+                    PaneKind::CenterTerminal(cwd.clone(), Some((session_uid.clone(), false)))
                 },
                 state.workspace.id,
                 self.data.clone(),
@@ -2960,8 +2969,13 @@ fn build_workspace(
                         .clone()
                         .unwrap_or_else(terminal_setup::fresh_terminal_uid)
                 };
+                let reattach = terminal_setup::reattach_saved_bottom(&extra)
+                    || terminal
+                        .session_uid
+                        .as_deref()
+                        .is_some_and(|uid| uid.starts_with("pty-"));
                 extra.insert("session_uid".into(), uid.into());
-                extra
+                (extra, reattach)
             });
         // Live uses Iced's restore rewrite. Preview retains its restricted
         // fixture restore, and ordinary bottom shells start without a caller.
@@ -2987,11 +3001,19 @@ fn build_workspace(
         } else if let Some(saved) = &saved {
             if stopped || restore_error.is_some() {
                 PaneKind::StoppedTerminal(saved.cwd.clone(), !saved.bottom)
-            } else if let Some(extra) = &bottom_extra {
-                let uid = extra["session_uid"].as_str().map(str::to_owned);
+            } else if let Some((extra, reattach)) = &bottom_extra {
+                let uid = extra["session_uid"]
+                    .as_str()
+                    .map(|uid| (uid.to_owned(), *reattach));
                 PaneKind::BottomTerminal(saved.cwd.clone(), uid)
             } else {
-                PaneKind::CenterTerminal(saved.cwd.clone(), saved.session_uid.clone())
+                PaneKind::CenterTerminal(
+                    saved.cwd.clone(),
+                    saved.session_uid.clone().map(|uid| {
+                        let reattach = uid.starts_with("pty-");
+                        (uid, reattach)
+                    }),
+                )
             }
         } else {
             session.kind.into()
@@ -3007,7 +3029,7 @@ fn build_workspace(
                 cx,
             )
             .with_runtime_session(session.id);
-            pane.bottom_extra = bottom_extra;
+            pane.bottom_extra = bottom_extra.map(|(extra, _)| extra);
             pane
         });
         if safe_mode::active(cx)
@@ -3149,6 +3171,7 @@ fn adopt_view(
     // A new pane: its stopped placeholder holds no terminal to close.
     pane.update(cx, |pane, _| {
         pane.session = Some(target);
+        pane.exited = false;
         pane.exit_pending = false;
     });
     let subscription = cx.observe_in(&view, window, |_, view, window, cx| {
@@ -4798,6 +4821,8 @@ impl Shell {
         pane.update(cx, |pane, cx| {
             pane.close_terminal(cx);
             pane.session = Some(runtime_target);
+            pane.transient_terminal = true;
+            pane.exited = false;
             pane.exit_pending = false;
         });
         let target = pane.read(cx).session.clone();
@@ -7655,6 +7680,7 @@ enum PaneStart {
     RestoreBottom {
         session_uid: String,
         extra: serde_json::Map<String, serde_json::Value>,
+        reattach: bool,
     },
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).

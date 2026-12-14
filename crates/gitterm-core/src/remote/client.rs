@@ -237,7 +237,33 @@ pub enum TerminalSend {
 #[derive(Debug, Clone)]
 pub enum TerminalRecv {
     Data(prost::bytes::Bytes),
+    Replay {
+        data: prost::bytes::Bytes,
+        modes: prost::bytes::Bytes,
+    },
     Exited(i32),
+}
+
+/// Share one terminal connection per endpoint on the caller's I/O runtime.
+/// The last attachment dropping also releases its connection.
+#[derive(Default)]
+pub struct TerminalChannels {
+    channels: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Channel>>>,
+}
+
+impl TerminalChannels {
+    fn channel(&self, endpoint: &str) -> Result<std::sync::Arc<Channel>, RemoteAgentClientError> {
+        let mut channels = self.channels.lock().expect("terminal channels poisoned");
+        if let Some(channel) = channels.get(endpoint).and_then(std::sync::Weak::upgrade) {
+            return Ok(channel);
+        }
+        channels.retain(|_, channel| channel.strong_count() != 0);
+        let endpoint_config = long_lived_endpoint(endpoint, Some(1024 * 1024))?
+            .initial_connection_window_size(16 * 1024 * 1024);
+        let channel = std::sync::Arc::new(endpoint_config.connect_lazy());
+        channels.insert(endpoint.to_owned(), std::sync::Arc::downgrade(&channel));
+        Ok(channel)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -910,7 +936,13 @@ impl RemoteAgentBackend {
         let response = GitTermAgentClient::new(channel)
             .stop_session(request)
             .await
-            .map_err(|err| rpc_failed("stop_session", err))?
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    RemoteAgentClientError::not_found(err.message().to_owned())
+                } else {
+                    rpc_failed("stop_session", err)
+                }
+            })?
             .into_inner();
         Ok(response.stopped)
     }
@@ -924,20 +956,57 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_inner(
+            AttachRequest {
+                session_id,
+                cols: cols.into(),
+                rows: rows.into(),
+                safe_replay: false,
+                expected_launch: None,
+                live_from_start: false,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn attach_terminal_replay(
+        &self,
+        channels: &TerminalChannels,
+        session_id: String,
+        expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
+        live_from_start: bool,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_inner(
+            AttachRequest {
+                session_id,
+                cols: 0,
+                rows: 0,
+                safe_replay: true,
+                expected_launch,
+                live_from_start,
+            },
+            Some(channels.channel(&self.config.endpoint)?),
+        )
+        .await
+    }
+
+    async fn attach_terminal_inner(
+        &self,
+        attach: AttachRequest,
+        shared: Option<std::sync::Arc<Channel>>,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        // Each PTY has its own connection. Leave room for replay and a burst
-        // of live output before the stream needs another window update.
-        let channel = connect_long_lived_channel(&self.config.endpoint, Some(1024 * 1024)).await?;
+        let channel = match &shared {
+            Some(channel) => Channel::clone(channel),
+            None => connect_long_lived_channel(&self.config.endpoint, Some(1024 * 1024)).await?,
+        };
 
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<TerminalSend>(64);
         let attach = TerminalInput {
-            input: Some(terminal_input::Input::Attach(AttachRequest {
-                session_id,
-                cols: cols as u32,
-                rows: rows as u32,
-            })),
+            input: Some(terminal_input::Input::Attach(attach)),
         };
         let outbound = tokio_stream::once(attach).chain(
             tokio_stream::wrappers::ReceiverStream::new(input_rx).map(|send| match send {
@@ -966,19 +1035,34 @@ impl RemoteAgentBackend {
                 if err.code() == tonic::Code::NotFound {
                     RemoteAgentClientError::not_found(err.message().to_owned())
                 } else {
-                    rpc_failed("attach_terminal", err)
+                    let retryable = matches!(
+                        err.code(),
+                        tonic::Code::Cancelled
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::Unavailable
+                            | tonic::Code::Unknown
+                    );
+                    let mut error = rpc_failed("attach_terminal", err);
+                    error.transport_unavailable = retryable;
+                    error
                 }
             })?
             .into_inner();
 
         use super::protocol::v6::terminal_output;
-        let output = stream.map(|item| {
+        let output = stream.map(move |item| {
+            // Retain the shared channel for as long as this attachment exists.
+            let _channel = &shared;
             item.map_err(|err| RemoteAgentClientError::new(format!("attach stream: {err:?}")))
                 .map(|out| match out.output {
                     Some(terminal_output::Output::Data(data)) => TerminalRecv::Data(data),
                     Some(terminal_output::Output::Exited(exited)) => {
                         TerminalRecv::Exited(exited.exit_code)
                     }
+                    Some(terminal_output::Output::Replay(replay)) => TerminalRecv::Replay {
+                        data: replay.data,
+                        modes: replay.modes,
+                    },
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
@@ -1332,6 +1416,18 @@ async fn connect_long_lived_channel(
     endpoint: &str,
     receive_window: Option<u32>,
 ) -> Result<Channel, RemoteAgentClientError> {
+    long_lived_endpoint(endpoint, receive_window)?
+        .connect()
+        .await
+        .map_err(|err| {
+            RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
+        })
+}
+
+fn long_lived_endpoint(
+    endpoint: &str,
+    receive_window: Option<u32>,
+) -> Result<Endpoint, RemoteAgentClientError> {
     let builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| RemoteAgentClientError::new(format!("invalid endpoint {endpoint}: {err}")))?
         .connect_timeout(Duration::from_secs(5))
@@ -1340,16 +1436,13 @@ async fn connect_long_lived_channel(
         .keep_alive_while_idle(true)
         .initial_stream_window_size(receive_window)
         .initial_connection_window_size(receive_window);
-    let builder = if endpoint.starts_with("https://") {
+    if endpoint.starts_with("https://") {
         builder
             .tls_config(ClientTlsConfig::new().with_enabled_roots())
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid TLS config: {err}")))?
+            .map_err(|err| RemoteAgentClientError::new(format!("invalid TLS config: {err}")))
     } else {
-        builder
-    };
-    builder.connect().await.map_err(|err| {
-        RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
-    })
+        Ok(builder)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
