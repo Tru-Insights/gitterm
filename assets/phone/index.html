@@ -19,12 +19,13 @@
   header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; padding: calc(env(safe-area-inset-top) + 10px) calc(env(safe-area-inset-right) + 16px) 10px calc(env(safe-area-inset-left) + 16px); background: rgba(30, 30, 46, 0.94); border-bottom: 1px solid var(--border); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
   header h1 { flex: 1; min-width: 0; margin: 0; font-size: 19px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   header .who { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
-  header button { flex: none; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font: inherit; font-size: 14px; }
+  header button, .resume { flex: none; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font: inherit; font-size: 14px; }
   main { padding: 6px calc(env(safe-area-inset-right) + 12px) calc(env(safe-area-inset-bottom) + 24px) calc(env(safe-area-inset-left) + 12px); }
   h2 { margin: 18px 4px 8px; font-size: 13px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
   ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
   li a { display: block; padding: 12px 14px; border-radius: 12px; background: var(--card); border: 1px solid transparent; color: inherit; text-decoration: none; }
   li a:active { border-color: var(--accent); }
+  .resume { margin: 4px 0 0 12px; }
   .title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-weight: 500; word-break: break-word; }
   .meta { margin-top: 4px; display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--muted); min-width: 0; }
   .meta .where { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -103,9 +104,11 @@
   // A short code is 8 Crockford base32 characters, typed with or without
   // its dash.
   const SHORT_CODE_CHARS = 8;
+  const CONTINUE_CAPABILITY = 'chat_continue_v1';
   let timer = null;
   let loading = false;
   let pairing = false;
+  let continuing = false;
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -148,6 +151,41 @@
     return li;
   }
 
+  async function continueChat(sessionId, title, button) {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token || continuing) return;
+    continuing = true;
+    button.disabled = true;
+    try {
+      const response = await fetch('api/chats/' + encodeURIComponent(sessionId) + '/continue', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json',
+          'X-GitTerm-Phone-Capabilities': CONTINUE_CAPABILITY,
+        },
+        body: JSON.stringify({ target: 'session' }),
+        cache: 'no-store',
+      });
+      if (response.status === 401) {
+        localStorage.removeItem(TOKEN_KEY);
+        showPairing('This phone is no longer paired. Pair it again in GitTerm.');
+        return;
+      }
+      const continued = await response.json();
+      if (!response.ok || !continued.chat_id) {
+        notice('Could not continue the chat: ' + (continued.error || response.status), true);
+        return;
+      }
+      location.assign(chatLink({ chat: continued.chat_id, session: sessionId, title }));
+    } catch (error) {
+      notice('Could not continue the chat: ' + error, true);
+    } finally {
+      continuing = false;
+      button.disabled = false;
+    }
+  }
+
   function render(data) {
     whoEl.textContent = (data.agent || '') + ' · ' + ((data.phone && data.phone.name) || 'this phone') +
       (data.phone && data.phone.scope === 'view' ? ' · view only' : '');
@@ -174,6 +212,8 @@
 
     listsEl.appendChild(el('h2', null, 'Recent'));
     const recent = Array.isArray(data.recent) ? data.recent : [];
+    const mayContinue = (data.phone?.scope === 'act' || data.phone?.scope === 'full') &&
+      Array.isArray(data.capabilities) && data.capabilities.includes(CONTINUE_CAPABILITY);
     if (!recent.length) {
       listsEl.appendChild(el('div', 'empty', 'No conversations yet.'));
     } else {
@@ -181,13 +221,20 @@
       for (const chat of recent) {
         const title = chat.title || lastPart(chat.cwd);
         const where = [chat.repo, chat.branch].filter(Boolean).join(' · ') + ' · ' + age(chat.mtime_unix_secs);
-        ul.appendChild(row(
+        const entry = ul.appendChild(row(
           chatLink({ chat: chat.running_chat_id, session: chat.session_id, title }),
           title,
           where,
           chat.running_chat_id ? 'Live' : '',
           'live',
         ));
+        if (mayContinue && !chat.running_chat_id && chat.session_id) {
+          const button = entry.appendChild(el('button', 'resume', 'Continue'));
+          button.type = 'button';
+          button.setAttribute('aria-label', 'Continue ' + title);
+          button.disabled = continuing;
+          button.addEventListener('click', () => continueChat(chat.session_id, title, button));
+        }
       }
     }
   }
@@ -268,10 +315,10 @@
       showPairing();
       return;
     }
-    if (loading) return;
+    if (loading || continuing) return;
     loading = true;
     try {
-      const response = await fetch('api/chats', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+      const response = await fetch('api/chats', { headers: { Authorization: 'Bearer ' + token, 'X-GitTerm-Phone-Capabilities': CONTINUE_CAPABILITY }, cache: 'no-store' });
       let body = null;
       try { body = await response.json(); } catch (e) { console.error('chats: unreadable response', e); }
       if (response.status === 401) {

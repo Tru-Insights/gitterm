@@ -75,6 +75,7 @@ fn file_and_leaf_domains_stay_independent_and_project_noise_is_counted() {
     let epochs = Epochs::default();
     let mut slots = source_slots(&home);
     slots.extend(config_slots(&config, true));
+    slots.push(task_store_slot(&config.join("tasks.json")));
     let roots = read_roots(&slots, &epochs);
     handle_event(&epochs, &roots, Ok(changed(&config.join("pr-watch.json"))));
     assert_eq!(epochs.token(Domain::Index), Token::default());
@@ -628,7 +629,8 @@ fn partial_add_error_and_vanished_slot_are_degraded_and_absence_is_never_added()
     let config = root.path().join("config");
     layout(&home, &config);
     let epochs = Epochs::default();
-    let slots = config_slots(&config, true);
+    let mut slots = config_slots(&config, true);
+    slots.push(task_store_slot(&config.join("tasks.json")));
     let roots = read_roots(&slots, &epochs);
     std::fs::remove_file(config.join("github-accounts.json")).unwrap();
     let mut added = Vec::new();
@@ -863,7 +865,30 @@ fn catalog_config_watch_excludes_the_historical_workspace_file() {
     assert!(!current
         .iter()
         .any(|slot| slot.logical == root.join("workspaces.json")));
-    assert!(current
-        .iter()
-        .any(|slot| slot.logical == root.join("tasks.json")));
+}
+
+#[test]
+fn agent_task_store_changes_invalidate_pr_inputs_without_watching_legacy_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let desktop = root.path().join("desktop");
+    layout(&home, &desktop);
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    let store = agent.join("tasks.json");
+    std::fs::write(&store, b"{}").unwrap();
+    let inputs = Inputs::new(home);
+    inputs.register_task_store(&desktop, &store, false).unwrap();
+
+    let workers = inputs.token(Domain::Workers).local;
+    let discovery = inputs.token(Domain::Discovery).local;
+    let index = inputs.token(Domain::Index).local;
+    crate::atomic_file::write_atomically(&desktop.join("tasks.json"), b"{\"old\":true}").unwrap();
+    assert_eq!(inputs.token(Domain::Workers).local, workers);
+    assert_eq!(inputs.token(Domain::Discovery).local, discovery);
+    crate::atomic_file::write_atomically(&store, b"{\"agent\":true}").unwrap();
+    assert_ne!(inputs.token(Domain::Workers).local, workers);
+    assert_ne!(inputs.token(Domain::Discovery).local, discovery);
+    assert_eq!(inputs.token(Domain::Index).local, index);
+    inputs.stop().unwrap();
 }

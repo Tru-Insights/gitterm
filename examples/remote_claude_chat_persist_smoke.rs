@@ -190,15 +190,12 @@ async fn start_agent(name: &str, limits: ChatLimits, token: &str) -> SocketAddr 
     let config = AgentServerConfig {
         bind_addr: addr,
         auth_token: token.to_string(),
-        store_dir: store.path().to_path_buf(),
+        store_dir: store.path().join("agent"),
         agent_name: name.to_string(),
         claude_chat_limits: limits,
         phone: None,
     };
-    tokio::spawn(async move {
-        let _store = store;
-        server::serve(config).await
-    });
+    tokio::spawn(async move { server::serve_at(config, store.path().join("desktop")).await });
     addr
 }
 

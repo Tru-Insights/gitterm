@@ -269,16 +269,6 @@ fn tru150_add_repo_keeps_new_local_workspace_identity(cx: &mut TestAppContext) {
             .find(|row| row.task_id == "fixture-task")
             .unwrap();
         assert_eq!(task.session.workspace, "Example host:project");
-        let catalog = owner.iced_catalog().unwrap();
-        let listing = phone_host::NativeHost::listing_for_catalog(
-            catalog,
-            &catalog.visible_order(Some(workspace)),
-        );
-        assert!(listing.contains(&serde_json::json!({"name":"New local work", "id":local_token})));
-        assert!(
-            listing
-                .contains(&serde_json::json!({"name":"Example host:project", "id":remote_token}))
-        );
     });
     shell.update_in(cx, |s, _, cx| {
         s.save_live_session_edit(

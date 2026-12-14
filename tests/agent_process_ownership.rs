@@ -1,0 +1,659 @@
+#![cfg(unix)]
+
+use gitterm_core::{
+    remote::{
+        client::{
+            HostAction, LaunchFromUiAction, RemoteAgentBackend, RemoteAgentClientConfig,
+            RemoteAgentClientError, StopTaskAction, TaskControlRequest,
+        },
+        phone::phones::{PhoneRegistry, PhoneScope},
+    },
+    task_mcp::{CreateTaskRequest, TaskControlOperation},
+    tasks::{
+        Delegation, DelegationChild, DelegationKind, DelegationParent, DelegationStatus,
+        ExecutorTarget, GitBase, HarnessConversationBackend, HarnessConversationRef, HarnessKind,
+        HarnessSelection, NewDelegation, NewTaskRecord, RepositoryIdentity, StoppingBoundary,
+        TaskLifecycle, TaskRecord, TaskSessionRecord, TaskStore, TaskWorktreeState,
+        WorkspaceIdentity, WorkspaceLocationIdentity,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    net::TcpListener, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
+};
+use tokio::process::Command;
+
+fn grant_executable(path: &Path, source: &str) {
+    std::fs::write(path, source).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn reserve_port() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn check_owner(trace: &Path, owner: u32) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(trace).map_err(|e| e.to_string())?;
+    let mut kinds = Vec::new();
+    for line in text.lines() {
+        let row: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let parents = row["parents"]
+            .as_array()
+            .ok_or("missing process ancestry")?;
+        if !parents
+            .iter()
+            .any(|parent| parent.as_u64() == Some(u64::from(owner)))
+        {
+            return Err(format!(
+                "launch {} did not descend from the serve process",
+                row["launch"]
+            ));
+        }
+        kinds.push(
+            row["kind"]
+                .as_str()
+                .ok_or("missing fixture process kind")?
+                .to_owned(),
+        );
+    }
+    kinds.sort();
+    Ok(kinds)
+}
+
+#[tokio::test]
+async fn phone_and_worker_launch_only_under_serve() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let home = root.join("home");
+    let desktop = root.join("desktop");
+    let agent = root.join("agent");
+    let repo = root.join("repo");
+    let uid = uuid::Uuid::new_v4().to_string();
+    for path in [&home, &desktop, &agent, &repo] {
+        std::fs::create_dir(path).unwrap();
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    let bare = root.join("published.git");
+    std::fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.invalid/fixture/repo.git",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            bare.to_str().unwrap(),
+        ],
+    );
+    let historical = root.join("historical worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/historical",
+            historical.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let base = std::process::Command::new("/usr/bin/git")
+        .args(["rev-parse", "main"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(base.status.success());
+    let time = "2026-01-01T00:00:00Z";
+    let mut old_task = TaskRecord::new_draft(
+        NewTaskRecord {
+            task_id: "task-historical".into(),
+            title: "Historical worker".into(),
+            objective: "Previous objective".into(),
+            workspace: WorkspaceIdentity {
+                name: "Fixture".into(),
+                location: WorkspaceLocationIdentity::Local {
+                    directory: repo.clone(),
+                },
+            },
+            repository: RepositoryIdentity {
+                common_dir: repo.join(".git"),
+                remote_url: None,
+            },
+            issue: None,
+            base: GitBase {
+                reference: "main".into(),
+                commit: String::from_utf8(base.stdout).unwrap().trim().into(),
+            },
+            branch: "task/historical".into(),
+            executor: ExecutorTarget::Local,
+            harness: None,
+            stopping_boundary: StoppingBoundary::PlanOnly,
+        },
+        time,
+    );
+    old_task.lifecycle = TaskLifecycle::Stopped;
+    old_task.worktree.path = Some(historical.clone());
+    old_task.worktree.state = TaskWorktreeState::Ready;
+    old_task.sessions.push(TaskSessionRecord {
+        task_session_id: "historical-session".into(),
+        label: "Pi".into(),
+        harness: None,
+        conversation: Some(HarnessConversationRef {
+            backend: HarnessConversationBackend::Pi,
+            session_id: "pi-recorded-session".into(),
+        }),
+        objective_delivery: Default::default(),
+        launch_identity: None,
+        created_at: time.into(),
+        updated_at: time.into(),
+    });
+    let queued_path = root.join("queued worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/restored-queue",
+            queued_path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let mut queued_task = old_task.clone();
+    queued_task.task_id = "task-restored-queue".into();
+    queued_task.branch = "task/restored-queue".into();
+    queued_task.sessions.clear();
+    queued_task.lifecycle = TaskLifecycle::Ready;
+    queued_task.worktree.path = Some(queued_path);
+    queued_task.harness = Some(HarnessSelection {
+        kind: HarnessKind::TerminalPreset {
+            preset_name: "Restored worker".into(),
+        },
+        model: None,
+    });
+    let mut queued_delegation = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: uid.clone(),
+                chat_session_id: None,
+                workspace: "Fixture".into(),
+                cwd: repo.clone(),
+            },
+            child: DelegationChild::TaskSession {
+                task_id: queued_task.task_id.clone(),
+                task_session_id: None,
+                conversation: None,
+                preset_name: Some("Restored worker".into()),
+                model: None,
+                role: None,
+            },
+            brief: "Restore this queued worker".into(),
+            target: None,
+            previous: None,
+            options: Default::default(),
+        },
+        time,
+    );
+    queued_delegation.worker_recovery_required = true;
+    let queued_delegation_id = queued_delegation.delegation_id.clone();
+    let mut legacy_store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    legacy_store.insert(old_task).unwrap();
+    legacy_store.insert(queued_task).unwrap();
+    legacy_store
+        .record_lifecycle_signal("task-restored-queue", TaskLifecycle::Queued, None, time)
+        .unwrap();
+    legacy_store.insert_delegation(queued_delegation).unwrap();
+    let worker = root.join("worker");
+    let restored = root.join("restored-worker");
+    let trace = root.join("trace.jsonl");
+    let claude = root.join("claude");
+    let fake = r#"#!/usr/bin/python3
+import json, os, subprocess, sys, uuid
+parents = []
+parent = os.getppid()
+while parent > 1 and parent not in parents:
+    parents.append(parent)
+    value = subprocess.run(['/bin/ps', '-o', 'ppid=', '-p', str(parent)], capture_output=True, text=True).stdout.strip()
+    if not value.isdigit():
+        break
+    parent = int(value)
+kind = os.path.basename(sys.argv[0])
+default_trace = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'trace.jsonl')
+with open(os.environ.get('FIXTURE_LAUNCH_TRACE', default_trace), 'a') as trace:
+    trace.write(json.dumps({'launch':str(uuid.uuid4()),'kind':kind,'parents':parents,'args':sys.argv[1:]})+'\n')
+for line in sys.stdin:
+    if os.path.basename(sys.argv[0]) != 'claude':
+        continue
+    frame = json.loads(line)
+    if frame.get('type') == 'control_request':
+        print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{}}}),flush=True)
+        if frame.get('request',{}).get('subtype') == 'initialize':
+            print(json.dumps({'type':'system','subtype':'init','session_id':'fixture-session','tools':[],'mcp_servers':[],'model':'opus','permissionMode':'auto'}),flush=True)
+"#;
+    grant_executable(&claude, fake);
+    grant_executable(&worker, fake);
+    grant_executable(&restored, fake);
+    grant_executable(&root.join("pi"), fake);
+    // The worker starts in a login shell with the desktop terminal's PATH.
+    std::fs::write(
+        home.join(".bash_profile"),
+        "export PATH=\"$HOME/..:$PATH\"\n",
+    )
+    .unwrap();
+    grant_executable(
+        &root.join("gh"),
+        r#"#!/bin/sh
+marker="$(dirname "$0")/draft"
+case "$1 $2" in
+  "--version ") echo "gh version fixture" ;;
+  "auth status")
+    printf 'github.invalid\n  Logged in to github.invalid account fixture\n'
+    ;;
+  "auth token") echo fixture-token ;;
+  "pr create")
+    [ "$3" = --draft ] && [ "$5" = task/historical ] && [ "$7" = main ] || exit 1
+    touch "$marker"
+    ;;
+  "pr list")
+    if [ "$4" = task/historical ] && [ -f "$marker" ]; then
+      printf '[{"url":"https://github.invalid/fixture/repo/pull/44","number":44,"headRefOid":"%s","isDraft":true}]\n' "$(git rev-parse HEAD)"
+    else
+      echo '[]'
+    fi
+    ;;
+  api\ *) echo true ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    std::fs::write(desktop.join("workspaces.json"), json!({"active_workspace":0,"workspaces":[{
+        "name":"Fixture","abbrev":"F","dir":repo,"repos":[repo],"color":"blue","guidelines_off":true,
+        "tabs":[{"dir":repo,"tab_kind":"agent","agent_local":true,"chat_session_id":"fixture-session",
+            "session_uid":uid,"agent_config":{"backend":"claude","model":"opus","permission_mode":"auto"}}]
+    }]}).to_string()).unwrap();
+    std::fs::write(
+        desktop.join("settings.json"),
+        json!({"max_concurrent_local_tasks":1,"agent_presets":[
+            {"name":"Fixture worker","command":worker},
+            {"name":"Restored worker","command":restored}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let phone = {
+        let registry = PhoneRegistry::load(&desktop).unwrap();
+        let code = registry
+            .create_pairing("Fixture", PhoneScope::Act)
+            .unwrap()
+            .code;
+        registry.redeem(&code).unwrap()
+    };
+    let rpc = reserve_port();
+    let phone_port = reserve_port();
+    let task_mcp = reserve_port();
+    let browser_mcp = reserve_port();
+    let rpc_addr = rpc.local_addr().unwrap();
+    let phone_addr = phone_port.local_addr().unwrap();
+    std::fs::write(agent.join("config.json"), json!({"phone_addr":phone_addr.to_string(), "task_mcp_bind_addr":task_mcp.local_addr().unwrap().to_string(), "browser_mcp_bind_addr":browser_mcp.local_addr().unwrap().to_string()}).to_string()).unwrap();
+    gitterm::agentd::local_host::own_token(&agent).unwrap();
+    let remote_token = "fixture-remote-token";
+    let path = std::env::join_paths([root, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"));
+    command
+        .args([
+            "serve",
+            "--name",
+            "Fixture",
+            "--addr",
+            &rpc_addr.to_string(),
+            "--token",
+            remote_token,
+        ])
+        .env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", root)
+        .env("PATH", path)
+        .env("SHELL", "/bin/bash")
+        .env("GITTERM_V6_CONFIG_DIR", &desktop)
+        .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
+        .env("FIXTURE_LAUNCH_TRACE", &trace)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+        activate(
+            &ImportPaths {
+                source: desktop.canonicalize().unwrap(),
+                agent: agent.canonicalize().unwrap(),
+                legacy_live_record: root.join("fixture-live-record.json"),
+                backups: root.join("fixture-backups"),
+            },
+            &Default::default(),
+            |_, _, _, _| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    }
+    drop(rpc);
+    drop(phone_port);
+    drop(task_mcp);
+    drop(browser_mcp);
+    let mut serve = command.spawn().unwrap();
+    let owner = serve.id().unwrap();
+    let client = hyper::Client::new();
+    let uri = format!("http://{phone_addr}/api");
+    let post = || {
+        hyper::Request::post(format!("{uri}/chats/fixture-session/continue"))
+            .header("authorization", format!("Bearer {}", phone.token))
+            .header("x-gitterm-phone-capabilities", "chat_continue_v1")
+            .body(hyper::Body::from(r#"{"target":"session"}"#))
+            .unwrap()
+    };
+    let first = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match client.request(post()).await {
+                Ok(response) => break response,
+                Err(error) if error.is_connect() => {
+                    tokio::time::sleep(Duration::from_millis(40)).await
+                }
+                Err(error) => panic!("device ingress: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("agent never served its phone port");
+    assert_eq!(first.status(), 200);
+    let continued = hyper::body::to_bytes(first.into_body()).await.unwrap();
+    let again = client.request(post()).await.unwrap();
+    assert_eq!(
+        hyper::body::to_bytes(again.into_body()).await.unwrap(),
+        continued
+    );
+
+    let rpc = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "fixture".into(),
+            name: "Fixture".into(),
+            endpoint: format!("http://{rpc_addr}"),
+            token_ref: agent.join("token").to_string_lossy().into_owned(),
+        },
+        |path| {
+            std::fs::read_to_string(path).map_err(|error| {
+                RemoteAgentClientError::new(format!("read fixture credential: {error}"))
+            })
+        },
+        "fixture",
+    );
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let store = TaskStore::load_read_only(agent.join("tasks.json")).unwrap();
+            let promoted = store
+                .delegation(&queued_delegation_id)
+                .is_some_and(|delegation| {
+                    delegation.status == DelegationStatus::Running
+                        && !delegation.worker_recovery_required
+                });
+            let started =
+                std::fs::read_to_string(&trace).is_ok_and(|text| text.contains("restored-worker"));
+            if promoted && started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the migrated queued delegation never launched");
+    rpc.host_action(HostAction::StopTask(StopTaskAction {
+        task_id: "task-restored-queue".into(),
+    }))
+    .await
+    .unwrap();
+    let created = rpc
+        .task_control(TaskControlRequest {
+            caller: Some(uid),
+            operation_json: serde_json::to_string(&TaskControlOperation::Create(
+                CreateTaskRequest {
+                    title: "Fixture task".into(),
+                    objective: "Witness ownership of one worker".into(),
+                    repository_path: repo,
+                    workspace_name: Some("Fixture".into()),
+                    issue_key: Some("TRU-150".into()),
+                    base_reference: Some("main".into()),
+                    stopping_boundary: None,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let task: Value = serde_json::from_str(&created.result_json).unwrap();
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    rpc.host_action(HostAction::LaunchFromUi(LaunchFromUiAction {
+        task_id: task_id.clone(),
+        preset_name: Some("Fixture worker".into()),
+    }))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&trace).is_ok_and(|text| text.lines().count() >= 3) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent did not exec both fixture providers");
+    use gitterm_core::remote::client::{
+        publish_task_action::Kind, ArchiveTaskAction, CancelTaskQueueAction,
+        CleanupTaskWorktreeAction, PublishTaskAction, ResumeTaskWorkerAction,
+    };
+    let queued = rpc
+        .host_action(HostAction::LaunchFromUi(LaunchFromUiAction {
+            task_id: "task-historical".into(),
+            preset_name: Some("Fixture worker".into()),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&queued.result_json).unwrap()["queued"],
+        true
+    );
+    rpc.host_action(HostAction::CancelTaskQueue(CancelTaskQueueAction {
+        task_id: "task-historical".into(),
+    }))
+    .await
+    .unwrap();
+    let task_store = TaskStore::load_read_only(agent.join("tasks.json")).unwrap();
+    assert_eq!(
+        task_store.get("task-historical").unwrap().lifecycle,
+        TaskLifecycle::Ready
+    );
+    rpc.host_action(HostAction::StopTask(StopTaskAction {
+        task_id: task_id.clone(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        check_owner(&trace, owner).unwrap(),
+        ["claude", "restored-worker", "worker"]
+    );
+
+    let resume = ResumeTaskWorkerAction {
+        task_id: "task-historical".into(),
+        conversation_id: "pi-recorded-session".into(),
+    };
+    let resumed = rpc
+        .host_action(HostAction::ResumeTaskWorker(resume.clone()))
+        .await
+        .unwrap();
+    let resumed: gitterm_core::remote::client::ResumedTaskWorker =
+        serde_json::from_str(&resumed.result_json).unwrap();
+    assert_eq!(resumed.task_session_id, "historical-session");
+    assert!(!resumed.agent_session_id.is_empty());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&trace).is_ok_and(|text| text.lines().count() >= 4) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent did not exec the recorded Pi conversation");
+    assert_eq!(
+        check_owner(&trace, owner).unwrap(),
+        ["claude", "pi", "restored-worker", "worker"]
+    );
+    let row = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["kind"] == "pi")
+        .unwrap();
+    let args = row["args"].as_array().unwrap();
+    let session_args = if args
+        .first()
+        .is_some_and(|flag| flag == "--append-system-prompt")
+    {
+        &args[2..]
+    } else {
+        args
+    };
+    assert_eq!(
+        session_args,
+        [json!("--session"), json!("pi-recorded-session")]
+    );
+
+    for kind in [Kind::PushBranch, Kind::OpenDraftPr] {
+        rpc.host_action(HostAction::PublishTask(PublishTaskAction {
+            task_id: "task-historical".into(),
+            kind: kind.into(),
+            expected_worktree: historical.to_string_lossy().into_owned(),
+            expected_branch: "task/historical".into(),
+        }))
+        .await
+        .unwrap();
+    }
+    git(
+        &bare,
+        &["show-ref", "--verify", "refs/heads/task/historical"],
+    );
+    let published = TaskStore::load_read_only(agent.join("tasks.json")).unwrap();
+    let delivery = &published.get("task-historical").unwrap().delivery;
+    assert!(delivery.commit_sha.is_some());
+    assert_eq!(delivery.pr_number, Some(44));
+    let cleanup = CleanupTaskWorktreeAction {
+        task_id: "task-historical".into(),
+        expected_worktree: historical.to_string_lossy().into_owned(),
+        remove_checkout: true,
+    };
+    assert!(rpc
+        .host_action(HostAction::CleanupTaskWorktree(cleanup.clone()))
+        .await
+        .is_err());
+    rpc.host_action(HostAction::StopTask(StopTaskAction {
+        task_id: "task-historical".into(),
+    }))
+    .await
+    .unwrap();
+    std::fs::write(historical.join("unsaved"), b"test").unwrap();
+    assert!(rpc
+        .host_action(HostAction::CleanupTaskWorktree(cleanup.clone()))
+        .await
+        .is_err());
+    std::fs::remove_file(historical.join("unsaved")).unwrap();
+    assert!(rpc
+        .host_action(HostAction::CleanupTaskWorktree(CleanupTaskWorktreeAction {
+            remove_checkout: false,
+            ..cleanup.clone()
+        }))
+        .await
+        .is_err());
+    assert!(historical.is_dir());
+    rpc.host_action(HostAction::CleanupTaskWorktree(cleanup))
+        .await
+        .unwrap();
+    assert!(!historical.exists());
+    rpc.host_action(HostAction::ArchiveTask(ArchiveTaskAction {
+        task_id: "task-historical".into(),
+    }))
+    .await
+    .unwrap();
+    let task_store = TaskStore::load_read_only(agent.join("tasks.json")).unwrap();
+    assert_eq!(
+        task_store.get("task-historical").unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    let remote = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "remote-fixture".into(),
+            name: "Remote fixture".into(),
+            endpoint: format!("http://{rpc_addr}"),
+            token_ref: remote_token.into(),
+        },
+        |token| Ok(token.into()),
+        "remote-fixture",
+    );
+    assert!(remote.handshake().await.unwrap().owns_tasks);
+    let before = std::fs::read(&trace).unwrap();
+    for action in [
+        HostAction::LaunchFromUi(LaunchFromUiAction {
+            task_id: task_id.clone(),
+            preset_name: Some("Fixture worker".into()),
+        }),
+        HostAction::ResumeTaskWorker(resume),
+    ] {
+        let error = remote.host_action(action).await.unwrap_err();
+        assert!(
+            error.to_string().contains("requires local owner token"),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read(&trace).unwrap(), before);
+    // This is the isolated child spawned above. Let it drain the fixture stores.
+    let signalled = unsafe { libc::kill(i32::try_from(owner).unwrap(), libc::SIGTERM) };
+    assert_eq!(signalled, 0);
+    assert!(tokio::time::timeout(Duration::from_secs(15), serve.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}

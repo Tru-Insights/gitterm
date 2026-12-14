@@ -80,15 +80,21 @@ impl SharedLocalIndex {
         self.refresh_impl(true, now, wall, |index, home| index.try_refresh(home))
     }
     /// Agent service lifetime, shared across config interests for this home.
+    #[cfg(test)]
     pub fn register_background(&self, config: &Path) -> Result<(), String> {
-        self.register_background_source(config, false)
+        self.register_task_store(
+            config,
+            &crate::tasks::TaskStore::path_for_config_root(config),
+            true,
+        )
     }
 
-    pub(crate) fn register_background_catalog(&self, config: &Path) -> Result<(), String> {
-        self.register_background_source(config, true)
-    }
-
-    fn register_background_source(&self, config: &Path, from_catalog: bool) -> Result<(), String> {
+    pub(crate) fn register_task_store(
+        &self,
+        config: &Path,
+        task_store_path: &Path,
+        legacy_workspaces: bool,
+    ) -> Result<(), String> {
         {
             let mut state = self
                 .state
@@ -102,12 +108,10 @@ impl SharedLocalIndex {
             }
             state.background_consumers += 1;
         }
-        let registered = if from_catalog {
-            self.inputs.register_catalog(config)
-        } else {
-            self.inputs.register(config)
-        };
-        if let Err(error) = registered {
+        if let Err(error) =
+            self.inputs
+                .register_task_store(config, task_store_path, legacy_workspaces)
+        {
             self.release_background()?;
             return Err(error);
         }

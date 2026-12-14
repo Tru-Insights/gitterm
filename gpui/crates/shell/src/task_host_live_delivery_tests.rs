@@ -368,11 +368,12 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let bin = home.join(".local/bin/claude");
     std::fs::copy(program, bin).unwrap();
-    let mut agent = Some(crate::chat::agent_fixture::AgentFixture::start(
+    let agent = Some(crate::chat::agent_fixture::AgentFixture::start(
         &home,
         &d.fixture.iced,
         temporary,
     ));
+    let agent_config = agent.as_ref().unwrap().config.clone();
     cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(safe)));
     let (restarted, _) = start(&d.fixture, cx);
     d.owner = restarted;
@@ -412,7 +413,8 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
     let connect = |cx: &mut gpui::VisualTestContext| {
-        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(cx));
+        let config = agent_config.clone();
+        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(config, cx));
         let timeout = Instant::now() + Duration::from_secs(8);
         while !cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some()) {
             assert!(Instant::now() < timeout, "fixture task-host link failed to become ready");
@@ -569,7 +571,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     );
     pane.update(cx, |pane, cx| pane.close(cx));
     d.stop(cx);
-    agent.take();
+    drop(agent);
 }
 
 #[gpui::test]

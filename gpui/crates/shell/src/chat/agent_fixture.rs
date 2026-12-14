@@ -35,14 +35,22 @@ impl AgentFixture {
         let token_file = service.join("token");
         fs::write(&token_file, uuid::Uuid::new_v4().to_string()).unwrap();
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = loopback();
+        let task_mcp = loopback();
+        let browser_mcp = loopback();
         let address = socket.local_addr().unwrap();
-        drop(socket);
         fs::write(
             service.join("config.json"),
-            serde_json::json!({"bind_addr": address.to_string()}).to_string(),
+            serde_json::json!({
+                "bind_addr": address.to_string(),
+                "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+                "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+            })
+            .to_string(),
         )
         .unwrap();
+        drop((socket, task_mcp, browser_mcp));
         // The wrapper receives EOF even if the GPUI test process aborts.
         // It only signals the service it launched for this fixture.
         let child = Command::new("/bin/sh")
@@ -63,13 +71,7 @@ wait "$child"
             .arg("fixture-agent-parent")
             .arg(fixture_binary())
             .arg(service.join("test-server.pid"))
-            .args([
-                "serve",
-                "--addr",
-                &address.to_string(),
-                "--phone-addr",
-                "off",
-            ])
+            .arg("serve")
             .stdin(Stdio::piped())
             .env_clear()
             .env("HOME", home)

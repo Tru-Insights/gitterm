@@ -69,6 +69,7 @@ pub struct LivePrs {
     catalog_source: Option<CatalogSource>,
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
+    task_store_path: PathBuf,
     pub services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     // Refreshes serialize only with each other, never with ingress.
@@ -132,13 +133,17 @@ struct DiscoveryInputs {
 impl DiscoveryInputs {
     fn read(
         root: &std::path::Path,
+        task_store_path: &std::path::Path,
         generation: u64,
         transcripts: &[PathBuf],
         legacy_workspaces: bool,
     ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut fallback = false;
-        let inputs = [root.join("tasks.json"), root.join("github-accounts.json")];
+        let inputs = [
+            task_store_path.to_path_buf(),
+            root.join("github-accounts.json"),
+        ];
         let legacy_workspace_file = legacy_workspaces.then(|| root.join("workspaces.json"));
         for path in inputs.into_iter().chain(legacy_workspace_file) {
             let stamp = crate::file_read_cache::stamp(&path)
@@ -258,6 +263,7 @@ pub struct PullRequestGroup {
     pub prs: Vec<prs::WatchedPr>,
 }
 impl LivePrs {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn new(
         services: Arc<crate::preview::service::ServiceContext>,
         home: Option<PathBuf>,
@@ -266,6 +272,7 @@ impl LivePrs {
         Self {
             root: services.state_root().into(),
             catalog_source: None,
+            task_store_path: crate::tasks::TaskStore::path_for_config_root(services.state_root()),
             services,
             home,
             client,
@@ -321,6 +328,11 @@ impl LivePrs {
         } else {
             Catalog::read(&self.root)
         }
+    }
+
+    pub fn with_task_store_path(mut self, path: PathBuf) -> Self {
+        self.task_store_path = path;
+        self
     }
 
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
@@ -410,11 +422,11 @@ impl LivePrs {
         }
         if let Some(home) = &self.home {
             let owner = crate::find::shared_local_index(home);
-            if self.catalog_source.is_some() {
-                owner.register_background_catalog(&self.root)?;
-            } else {
-                owner.register_background(&self.root)?;
-            }
+            owner.register_task_store(
+                &self.root,
+                &self.task_store_path,
+                self.catalog_source.is_none(),
+            )?;
             if self.stopped.load(Ordering::SeqCst) {
                 owner.release_background()?;
                 return Err("PR watch owner stopped".into());
@@ -645,6 +657,7 @@ impl LivePrs {
                 .collect();
             let mut inputs = DiscoveryInputs::read(
                 &self.root,
+                &self.task_store_path,
                 index.generation,
                 &transcripts,
                 self.catalog_source.is_none(),
@@ -966,7 +979,7 @@ impl LivePrs {
         let catalog = self
             .read_catalog()
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces
@@ -1237,7 +1250,7 @@ impl LivePrs {
             self.input_gates.lock().unwrap().worker_reads += 1;
         }
         let catalog = self.read_catalog().map_err(|e| e.to_string())?;
-        let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
+        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
             .workspaces
@@ -1271,18 +1284,14 @@ impl LivePrs {
         gates.workers.begin(token, at, wall);
         drop(gates);
         let mut files = [None, None];
-        for (i, name) in [
-            "tasks.json",
-            crate::workspace_document::LEGACY_WORKSPACES_FILE,
-        ]
-        .iter()
-        .enumerate()
+        let historic = self
+            .root
+            .join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
+        for (i, path) in std::iter::once(&self.task_store_path)
+            .chain(self.catalog_source.is_none().then_some(&historic))
+            .enumerate()
         {
-            if i == 1 && self.catalog_source.is_some() {
-                break;
-            }
-            let path = self.root.join(name);
-            files[i] = crate::file_read_cache::stamp(&path)
+            files[i] = crate::file_read_cache::stamp(path)
                 .map_err(|e| format!("Stat worker PR input {}: {e}", path.display()))?;
         }
         let mut gates = lock(&self.input_gates, "Validate worker inputs")?;

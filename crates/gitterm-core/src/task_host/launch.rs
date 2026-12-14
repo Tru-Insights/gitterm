@@ -12,12 +12,13 @@
 use super::TaskHost;
 use crate::plan_limits::{PolicyEvaluation, Provider};
 use crate::preview::service::RunnerEffect;
+use crate::settings::AgentPreset;
 use crate::task_commands::{
     SessionLaunch, TaskLaunchOrigin, TaskMutation, TaskMutationAction, TaskMutationCommand,
     TaskMutationFacts,
 };
 use crate::tasks::{
-    DelegationChild, DelegationRunOptions, HarnessConversationRef, HarnessSelection,
+    DelegationChild, DelegationRunOptions, HarnessConversationRef, HarnessKind, HarnessSelection,
     ObjectiveDeliveryState, TaskLifecycle, TaskSessionRecord, TaskStore, TaskStoreError,
 };
 use crate::workers::{provider_for_command, WorkerProvider};
@@ -34,6 +35,69 @@ pub struct QueuedTaskLaunch {
     pub preset_idx: Option<usize>,
     pub origin: TaskLaunchOrigin,
     pub user_model_choice: bool,
+}
+
+fn restored_task_preset_index<C>(
+    harness: Option<&HarnessSelection>,
+    presets: &[AgentPreset<C>],
+) -> Result<usize, String> {
+    let Some(HarnessSelection {
+        kind: HarnessKind::TerminalPreset { preset_name },
+        ..
+    }) = harness
+    else {
+        return Err(
+            "Queued task has no supported terminal preset; select an agent to restart it".into(),
+        );
+    };
+    presets
+        .iter()
+        .position(|preset| &preset.name == preset_name)
+        .ok_or_else(|| format!("Queued task agent preset {preset_name:?} is unavailable; select an agent to restart it"))
+}
+
+/// Restore queued workers in saved order using each task's recorded preset.
+pub fn restore_task_launch_queue<C>(
+    store: &mut TaskStore,
+    presets: &[AgentPreset<C>],
+) -> Result<Vec<QueuedTaskLaunch>, TaskStoreError> {
+    // A customized Gemini preset may have survived the exact-command migration.
+    if !presets.iter().any(|preset| preset.name == "Gemini") {
+        store.migrate_queued_gemini_presets()?;
+    }
+    let mut queued: Vec<_> = store
+        .tasks()
+        .iter()
+        .filter(|task| task.lifecycle == TaskLifecycle::Queued)
+        .map(|task| {
+            (
+                task.task_id.clone(),
+                task.updated_at.clone(),
+                task.harness.clone(),
+            )
+        })
+        .collect();
+    queued.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut launches = Vec::new();
+    for (task_id, _, harness) in queued {
+        match restored_task_preset_index(harness.as_ref(), presets) {
+            Ok(index) => launches.push(QueuedTaskLaunch {
+                task_id,
+                preset_idx: Some(index),
+                origin: TaskLaunchOrigin::Agent,
+                user_model_choice: false,
+            }),
+            Err(error) => {
+                store.record_lifecycle_signal(
+                    &task_id,
+                    TaskLifecycle::Failed,
+                    Some(error),
+                    &chrono::Utc::now().to_rfc3339(),
+                )?;
+            }
+        }
+    }
+    Ok(launches)
 }
 
 /// A re-request for a queued task keeps its place. A user request makes the

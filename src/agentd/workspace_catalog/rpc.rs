@@ -64,13 +64,15 @@ struct ReadAccess {
     revoked: CancellationToken,
 }
 
+type TaskHost = dyn Fn() -> Option<Arc<AgentTaskHost>> + Send + Sync;
+
 #[derive(Clone)]
 pub struct CatalogService {
     writer: CatalogWriter,
     paths: Arc<ImportPaths>,
     local_token: Arc<String>,
     remote_token: Arc<String>,
-    task_host: Option<Arc<AgentTaskHost>>,
+    task_host: Option<Arc<TaskHost>>,
     phones: Option<Arc<PhoneRegistry>>,
 }
 
@@ -95,7 +97,7 @@ impl CatalogService {
             paths: Arc::new(paths),
             local_token,
             remote_token,
-            task_host,
+            task_host: task_host.map(|host| Arc::new(move || Some(host.clone())) as _),
             phones: None,
         })
     }
@@ -135,8 +137,11 @@ impl CatalogService {
         self.writer.clone()
     }
 
-    pub(crate) fn with_task_host(mut self, task_host: Option<Arc<AgentTaskHost>>) -> Self {
-        self.task_host = task_host;
+    pub(crate) fn with_task_host(
+        mut self,
+        task_host: impl Fn() -> Option<Arc<AgentTaskHost>> + Send + Sync + 'static,
+    ) -> Self {
+        self.task_host = Some(Arc::new(task_host));
         self
     }
 
@@ -283,7 +288,7 @@ impl WorkspaceCatalog for CatalogService {
                 "workspace catalog source does not match the owning host's canonical root",
             ));
         }
-        let agent_workers = match &self.task_host {
+        let agent_workers = match self.task_host.as_ref().and_then(|owner| owner()) {
             Some(task_host) => task_host.catalog_worker_identities().await,
             None => Default::default(),
         };

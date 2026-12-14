@@ -223,6 +223,7 @@ fn shell_with_chats(
     std::fs::create_dir_all(base.join("home/.local/bin")).unwrap();
     std::fs::copy(base.join("bin/claude"), base.join("home/.local/bin/claude")).unwrap();
     let agent = super::agent_fixture::AgentFixture::start(&base.join("home"), &config, &base);
+    let agent_config = agent.config.clone();
     cx.update(|cx| cx.set_global(super::agent_fixture::AgentFixtureOwner { _process: agent }));
     let preview = Arc::new(
         gitterm_core::preview::Preview::validate(
@@ -273,7 +274,9 @@ fn shell_with_chats(
         .unwrap()
     });
     shell.update(cx, |shell, _| shell.find_home = Some(base.join("home")));
-    host.update(cx, |host, cx| host.start_fixture_agent_link(cx));
+    host.update(cx, |host, cx| {
+        host.start_fixture_agent_link(agent_config, cx)
+    });
     wait(cx, |cx| {
         cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some())
     });

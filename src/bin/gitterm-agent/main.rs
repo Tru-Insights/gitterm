@@ -17,6 +17,7 @@ mod install;
 const DEFAULT_ADDR: &str = "127.0.0.1:8797";
 const AGENT_ADDR_ENV: &str = "GITTERM_V6_AGENT_ADDR";
 const AGENT_TOKEN_ENV: &str = "GITTERM_V6_AGENT_TOKEN";
+#[cfg(any(unix, test))]
 const AGENT_PHONE_ADDR_ENV: &str = "GITTERM_V6_AGENT_PHONE_ADDR";
 const AGENT_NAME_ENV: &str = "GITTERM_V6_AGENT_NAME";
 /// Overrides where the agent keeps its token, chats and paired phones (tests and smoke runs
@@ -86,6 +87,22 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("catalog-activate") => activate_workspace_catalog(args).await,
         #[cfg(target_os = "macos")]
         Some("catalog-import-legacy") => import_legacy_workspace_tabs(args).await,
+        Some("recover-task-store") => {
+            if args.next().as_deref() != Some("--rebind-copied-roots") || args.next().is_some() {
+                return Err(
+                    "Usage: gitterm-v6-agent recover-task-store --rebind-copied-roots".into(),
+                );
+            }
+            let desktop = gitterm_core::config_paths::desktop_config_dir()?;
+            let agent = agent_config_dir()?;
+            gitterm::agentd::recover_task_store(desktop, &agent)?;
+            println!(
+                "Rebound the active task handoff to {} and {}",
+                desktop.display(),
+                agent.display()
+            );
+            Ok(())
+        }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
             let args: Vec<_> = args.collect();
@@ -117,18 +134,6 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 "gitterm-v6-agent serving {} as {}",
                 config.bind_addr, config.agent_name
             );
-            match &config.phone {
-                Some(phone) => eprintln!(
-                    "gitterm-v6-agent phone app on {} (paired phones in {})",
-                    phone
-                        .app_config_root
-                        .as_ref()
-                        .map(|_| "desktop phone-host.json".to_string())
-                        .unwrap_or_else(|| phone.bind_addr.to_string()),
-                    phone.store_dir.display()
-                ),
-                None => eprintln!("gitterm-v6-agent phone app off"),
-            }
             server::serve(config).await
         }
         #[cfg(unix)]
@@ -281,9 +286,6 @@ fn parse_serve_config(
         .ok()
         .or(file_config.agent_name)
         .unwrap_or_else(hostname_fallback);
-    let mut phone_addr = std::env::var(AGENT_PHONE_ADDR_ENV)
-        .ok()
-        .or(file_config.phone_addr);
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -296,9 +298,6 @@ fn parse_serve_config(
             }
             "--name" => {
                 agent_name = next_arg(&mut args, "--name")?;
-            }
-            "--phone-addr" => {
-                phone_addr = Some(next_arg(&mut args, "--phone-addr")?);
             }
             "--help" | "-h" => {
                 print_usage();
@@ -325,19 +324,12 @@ fn parse_serve_config(
     }
 
     let bind_addr = bind_addr.parse::<SocketAddr>()?;
-    let app_config_root = if phone_addr_mode(phone_addr.as_deref()) == Some("app") {
-        Some(gitterm_core::config_paths::desktop_config_dir()?.to_path_buf())
-    } else {
-        None
-    };
-    let phone = phone_bind_addr(bind_addr, phone_addr.as_deref())?.map(|(phone_addr, required)| {
-        PhoneServerConfig {
-            bind_addr: phone_addr,
-            store_dir: storage.clone(),
-            required,
-            apns: file_config.apns,
-            app_config_root,
-        }
+    let phone = Some(PhoneServerConfig {
+        bind_addr,
+        store_dir: storage.clone(),
+        required: true,
+        apns: file_config.apns,
+        app_config_root: Some(gitterm_core::config_paths::desktop_config_dir()?.to_path_buf()),
     });
 
     Ok(AgentServerConfig {
@@ -350,19 +342,21 @@ fn parse_serve_config(
     })
 }
 
+#[cfg(any(unix, test))]
 fn phone_addr_mode(flag: Option<&str>) -> Option<&str> {
     flag.map(str::trim)
 }
 
-/// Unset/off is disabled. `app` reuses phone-host.json and the assigned
-/// Tailscale interface; explicit addresses remain available for isolated hosts.
+/// Decode legacy install arguments before the installer records their policy
+/// for the agent's one-time phone migration.
+#[cfg(any(unix, test))]
 fn phone_bind_addr(
     agent_addr: SocketAddr,
     flag: Option<&str>,
 ) -> Result<Option<(SocketAddr, bool)>, Box<dyn Error + Send + Sync>> {
     match phone_addr_mode(flag) {
         None | Some("off") => Ok(None),
-        // Placeholder only: app_config_root selects the real address at bind time.
+        // The installer recognizes the legacy desktop-policy selector.
         Some("app") => Ok(Some((agent_addr, true))),
         Some(addr) => Ok(Some((
             addr.parse::<SocketAddr>()
@@ -410,9 +404,9 @@ fn print_usage() {
   gitterm-v6-agent catalog-activate [--accept-last-saved-iced] [--accept-last-saved-gpui]
                                   [--replace-catalog CURRENT_CATALOG_ID]
   gitterm-v6-agent catalog-import-legacy WORKSPACE_UID FILE
+  gitterm-v6-agent recover-task-store --rebind-copied-roots
   gitterm-v6-agent --version
   gitterm-v6-agent serve [--addr HOST:PORT] [--token TOKEN] [--name NAME]
-                         [--phone-addr app|HOST:PORT|off]
   gitterm-v6-agent attach --endpoint URL --token-ref REF --session ID
   gitterm-v6-agent sessions --endpoint URL --token-ref REF [--workspace ID]
   gitterm-v6-agent start --endpoint URL --token-ref REF --workspace ID --cwd DIR [--kind K] --cmd CMD
@@ -421,18 +415,15 @@ fn print_usage() {
 Environment:
   {AGENT_ADDR_ENV}    default: {DEFAULT_ADDR}
   {AGENT_TOKEN_ENV}   overrides the private token file
-  {AGENT_PHONE_ADDR_ENV}  overrides config phone_addr
   {AGENT_NAME_ENV}    default: HOSTNAME/COMPUTERNAME/gitterm-v6-agent
   {AGENT_CONFIG_DIR_ENV}  default: ~/.config/gitterm-v6-agent (token, chats and paired phones)
 
 Phone app:
-  Off by default. Set phone_addr to \"app\" to own the desktop phone listener
-  (phone-host.json enabled flag and port, assigned Tailscale IPv4 address).
-  --phone-addr HOST:PORT selects an explicit address; off restores app ownership
-  after agent restart. Desktop pairings are copied once; rollback state is untouched.
+  The agent serves paired phones. Use Phone access in the desktop pairing panel
+  to enable or disable its listener.
 
 Config:
-  ~/.config/gitterm-v6-agent/config.json may set bind_addr, agent_name and phone_addr.
+  ~/.config/gitterm-v6-agent/config.json may set bind_addr and agent_name.
   Tokens are read from the token file unless supplied by env/CLI. Local app access uses the private
   token file in the agent config dir and loopback on the same agent port."
     );
@@ -468,13 +459,9 @@ mod tests {
         assert_eq!(config.bind_addr.to_string(), "127.0.0.1:9001");
         assert_eq!(config.agent_name, "fixture");
         assert_eq!(config.auth_token, "file-secret");
-        assert!(config.phone.is_none());
+        assert!(config.phone.is_some());
         let path = config.store_dir.join("config.json");
         let before = std::fs::read(&path).unwrap();
-        let enabled = AgentConfigFile::load_from_path(&path)
-            .unwrap()
-            .unwrap()
-            .agent_owns_tasks;
         let desktop = gitterm_core::config_paths::desktop_config_dir().unwrap();
         let service = GitTermAgentService::new(config.agent_name)
             .with_workspace_config_root(desktop.to_path_buf())
@@ -489,18 +476,11 @@ mod tests {
             .into_inner();
         assert!(!hello.owns_tasks);
         assert!(hello.capabilities.iter().any(|c| c == "local_host"));
-        if enabled {
-            assert!(
-                hello.task_host_error.contains(&key),
-                "{}",
-                hello.task_host_error
-            );
-        } else {
-            assert!(hello.task_host_error.is_empty());
-            assert!(!desktop
-                .join(gitterm_core::state_lock::TASK_LOCK_FILE)
-                .exists());
-        }
+        assert!(
+            hello.task_host_error.contains(&key),
+            "{}",
+            hello.task_host_error
+        );
         assert_eq!(before, std::fs::read(path).unwrap());
         assert!(!desktop.join("tasks.json").exists());
         assert!(!config.store_dir.join(".task-host-running").exists());
@@ -554,13 +534,7 @@ mod tests {
             }
         }
         // The rest of the config keeps its existing strict deserialization.
-        for key in [
-            "agent_owns_tasks",
-            "bind_addr",
-            "agent_name",
-            "phone_addr",
-            "apns",
-        ] {
+        for key in ["bind_addr", "agent_name", "phone_addr", "apns"] {
             std::fs::write(
                 root.join("config.json"),
                 serde_json::json!({key:8798}).to_string(),
@@ -584,30 +558,17 @@ mod tests {
             std::env::var("GITTERM_EXPECT_TOKEN").unwrap()
         );
         assert_eq!(config.bind_addr.to_string(), "127.0.0.1:9001");
-        let expected = std::env::var("GITTERM_EXPECT_PHONE").unwrap();
-        if expected == "127.0.0.1:9001" {
-            assert_eq!(
-                config.phone.as_ref().unwrap().app_config_root.as_deref(),
-                Some(gitterm_core::config_paths::desktop_config_dir().unwrap())
-            );
-        }
         assert_eq!(
-            config.phone.map(|phone| phone.bind_addr.to_string()),
-            (expected != "off").then_some(expected)
+            config.phone.as_ref().unwrap().app_config_root.as_deref(),
+            Some(gitterm_core::config_paths::desktop_config_dir().unwrap())
         );
-        let config = parse_serve_config(
-            ["--phone-addr", "127.0.0.1:9002", "--token", "flag-token"].map(String::from),
-        )
-        .unwrap();
+        let config = parse_serve_config(["--token", "flag-token"].map(String::from)).unwrap();
         assert_eq!(config.auth_token, "flag-token");
-        assert_eq!(
-            config.phone.unwrap().bind_addr.to_string(),
-            "127.0.0.1:9002"
-        );
+        assert!(config.phone.is_some());
     }
 
     #[test]
-    fn serve_reads_phone_off_and_token_file_without_launch_flags() {
+    fn serve_always_configures_the_agent_phone_service() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("agent");
         std::fs::create_dir_all(&root).unwrap();
@@ -617,11 +578,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("token"), "file-secret\n").unwrap();
-        for (phone, override_env, expected) in [
-            ("off", false, "off"),
-            ("app", false, "127.0.0.1:9001"),
-            ("127.0.0.1:9003", false, "127.0.0.1:9003"),
-            ("127.0.0.1:9003", true, "off"),
+        for (phone, override_env) in [
+            ("off", false),
+            ("app", false),
+            ("127.0.0.1:9003", false),
+            ("127.0.0.1:9003", true),
         ] {
             std::fs::write(
                 root.join("config.json"),
@@ -632,7 +593,6 @@ mod tests {
             command
                 .args(["--exact", "tests::serve_config_file_child", "--nocapture"])
                 .env("GITTERM_SERVE_FILE_TEST", "1")
-                .env("GITTERM_EXPECT_PHONE", expected)
                 .env(
                     "GITTERM_EXPECT_TOKEN",
                     if override_env {
@@ -669,8 +629,7 @@ mod tests {
         let Ok(expect) = std::env::var("GITTERM_AGENT_STORAGE_TEST") else {
             return;
         };
-        let result =
-            parse_serve_config(["--phone-addr", "off", "--token", "fixture"].map(String::from));
+        let result = parse_serve_config(["--token", "fixture"].map(String::from));
         if expect == "refuse" {
             let error = result.expect_err("overlapping storage must be refused");
             assert!(error.to_string().contains("overlaps desktop state root"));
@@ -750,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn the_phone_app_defaults_off_and_accepts_cutover() {
+    fn legacy_installer_phone_policy_accepts_supported_values() {
         let agent: SocketAddr = "127.0.0.1:8797".parse().unwrap();
         assert_eq!(phone_bind_addr(agent, None).unwrap(), None);
         assert_eq!(phone_bind_addr(agent, Some("off")).unwrap(), None);

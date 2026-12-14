@@ -1021,10 +1021,6 @@ impl IcedCatalog {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_order_for_test(&mut self, order: Vec<WorkspaceId>) {
-        self.order = order;
-    }
-    #[cfg(test)]
     pub(crate) fn set_rows_for_test(&mut self, rows: Vec<WorkspaceConfig>, active: usize) {
         // Tests replace fixture rows in place, including intentional mock
         // machine or directory transitions.
@@ -3541,16 +3537,9 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
     let owner = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()
         .map(|source| source.owner.clone());
-    if let Some(phone) = cx.try_global::<crate::phone_host::PhoneAccess>() {
-        let native_ids = owner
-            .as_ref()
-            .and_then(|owner| owner.upgrade())
-            .and_then(|owner| {
-                let catalog = owner.read(cx).iced_catalog()?;
-                Some(crate::phone_host::native_session_ids(catalog.workspaces()))
-            })
-            .unwrap_or_default();
-        phone.0.read(cx).host.indexed(index, &native_ids);
+    let tasks = crate::data::TaskSource::resolve(desktop.0.root(), cx);
+    if matches!(tasks, crate::data::TaskSource::Mirror(None)) {
+        return;
     }
     let claims = owner
         .as_ref()
@@ -3571,7 +3560,7 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
     cx.spawn(async move |cx| {
         let read = cx
             .background_executor()
-            .spawn(async move { sync_index_repos(&desktop.0, &index, &claims) })
+            .spawn(async move { sync_index_repos(&desktop.0, &tasks, &index, &claims) })
             .await;
         match read {
             Ok(Some((root, file))) => {
@@ -3590,6 +3579,7 @@ pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], c
 
 pub(crate) fn sync_index_repos(
     desktop: &gitterm_core::desktop_store::DesktopStore,
+    tasks: &crate::data::TaskSource,
     index: &[gitterm_core::chats::ChatIndexEntry],
     claims: &[SavedWorkspaceTarget],
 ) -> Result<Option<(PathBuf, WorkspaceAcknowledgement)>, String> {
@@ -3599,8 +3589,7 @@ pub(crate) fn sync_index_repos(
     let LoadState::Valid(file) = snapshot.workspaces.loaded else {
         return Err("Workspaces unavailable for repo discovery".into());
     };
-    let tasks = gitterm_core::tasks::TaskStore::load(root.join("tasks.json"))
-        .map_err(|error| error.to_string())?;
+    let tasks = tasks.load().map_err(|error| error.to_string())?;
     let task_worktrees = tasks
         .tasks()
         .iter()
@@ -3720,7 +3709,10 @@ mod w6b_tests {
                 ..Default::default()
             }),
         }];
-        let (_, (_, saved)) = sync_index_repos(&desktop, &index, &[]).unwrap().unwrap();
+        let tasks = crate::data::TaskSource::iced(desktop.root());
+        let (_, (_, saved)) = sync_index_repos(&desktop, &tasks, &index, &[])
+            .unwrap()
+            .unwrap();
         assert!(
             saved.workspaces[0]
                 .repos

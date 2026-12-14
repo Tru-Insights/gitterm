@@ -1311,6 +1311,8 @@ fn worktree_inspection_runs_in_preview_and_delete_refused(cx: &mut TestAppContex
         .count();
     let open = inputs(&[]);
     let (panel, _, cx, _) = surfaces(cx, open.clone());
+    draw(cx);
+    assert!(cx.debug_bounds("task-preview-read-only").is_some());
     let inspected = |panel: &Entity<TaskPanel>, cx: &mut VisualTestContext| {
         panel.read_with(cx, |panel, _| match &panel.modal {
             Some(Modal::Delete {

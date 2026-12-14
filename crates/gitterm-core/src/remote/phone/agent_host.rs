@@ -1,4 +1,4 @@
-//! Workspace-owned Claude phone discovery for the headless agent.
+//! Workspace-owned chat discovery for the headless agent's phone listener.
 use super::{
     claude_chats::{Chat, ChatAttachment, ChatInfo, ClaudeChatRegistry},
     phone_http,
@@ -137,8 +137,17 @@ pub fn saved_claude_start(
     root: &Path,
     session: &str,
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
+    resolve_saved_claude_start(root, session, false)
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_saved_claude_start(
+    root: &Path,
+    session: &str,
+    phone: bool,
+) -> Result<Option<RemoteClaudeChatStart>, Status> {
     let workspaces = local_workspaces(root).map_err(Status::internal)?;
-    resolve_saved_claude(root, session, &workspaces, false)
+    resolve_saved_claude(root, session, &workspaces, false, phone)
 }
 
 #[allow(clippy::result_large_err)]
@@ -147,7 +156,7 @@ pub fn saved_catalog_claude_start(
     session: &str,
     workspaces: &[WorkspaceConfig<String>],
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
-    resolve_saved_claude(root, session, workspaces, true)
+    resolve_saved_claude(root, session, workspaces, true, false)
 }
 
 #[allow(clippy::result_large_err)]
@@ -156,6 +165,7 @@ fn resolve_saved_claude(
     session: &str,
     workspaces: &[WorkspaceConfig<String>],
     all_local: bool,
+    phone: bool,
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
     let mut matches = agent_workspaces(workspaces, all_local).flat_map(|workspace| {
         workspace.tabs.iter().filter_map(move |tab| {
@@ -208,7 +218,13 @@ fn resolve_saved_claude(
         persist: true,
         allowed_tools: Vec::new(),
         model: (!model.is_empty() && model != "default").then(|| model.to_owned()),
-        permission_mode: permission_mode.clone().unwrap_or_else(|| "default".into()),
+        permission_mode: permission_mode.clone().unwrap_or_else(|| {
+            if phone {
+                String::new()
+            } else {
+                "default".into()
+            }
+        }),
         effort: effort.clone(),
         resume: Some(session.into()),
         chrome: workspace.claude_in_chrome,
@@ -223,6 +239,7 @@ pub struct AgentPhoneHost {
     transcript_home: PathBuf,
     settings: Option<AgentPhoneSettings>,
     catalog_source: Option<CatalogSource>,
+    wake: Option<Arc<Continue>>,
 }
 
 type ReadCatalogRows = dyn Fn() -> Result<Arc<[WorkspaceConfig<String>]>, Status> + Send + Sync;
@@ -234,6 +251,77 @@ struct CatalogSource {
 }
 
 type PhoneStartHandler = dyn Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync;
+
+pub const CONTINUE_CAPABILITY: &str = "chat_continue_v1";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueTarget {
+    Chat,
+    Session,
+}
+
+pub struct PhoneWake<'a> {
+    pub id: &'a str,
+    pub target: ContinueTarget,
+    pairing: &'a str,
+    root: &'a Path,
+    catalog_source: Option<&'a CatalogSource>,
+    phones: &'a PhoneRegistry,
+}
+
+pub(super) fn has_wake_mode(mode: &str) -> bool {
+    !mode.trim().is_empty()
+}
+
+#[allow(clippy::result_large_err)]
+impl PhoneWake<'_> {
+    pub fn workspace_root(&self) -> &Path {
+        self.root
+    }
+
+    pub fn admit_checkout(&self, workspace: &str, cwd: &str) -> Result<(), Status> {
+        let phone = self
+            .phones
+            .get(self.pairing)
+            .ok_or_else(|| Status::unauthenticated("this phone was revoked"))?;
+        phone
+            .scope
+            .may_send_commands()
+            .map_err(Status::permission_denied)?;
+        let workspace = enabled_workspace(self.root, self.catalog_source, workspace)?;
+        workspace_cwd(cwd, &workspace.dir, &workspace.repos)?;
+        Ok(())
+    }
+
+    pub fn admit_start(&self, start: &RemoteClaudeChatStart) -> Result<(), Status> {
+        let workspace = if self.catalog_source.is_some() {
+            start.workspace_uid.as_deref().unwrap_or(&start.workspace)
+        } else {
+            &start.workspace
+        };
+        self.admit_checkout(workspace, &start.cwd)?;
+        if !has_wake_mode(&start.permission_mode) {
+            return Err(Status::failed_precondition(
+                "chat has no host-owned permission mode",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn saved_start(&self) -> Result<Option<RemoteClaudeChatStart>, Status> {
+        let rows = workspace_rows(self.root, self.catalog_source)?;
+        resolve_saved_claude(
+            self.root,
+            self.id,
+            &rows,
+            self.catalog_source.is_some(),
+            true,
+        )
+    }
+}
+
+type Continue = dyn Fn(PhoneWake<'_>) -> Result<String, Status> + Send + Sync;
 
 struct AgentPhoneSettings {
     start: Arc<PhoneStartHandler>,
@@ -407,6 +495,7 @@ impl AgentPhoneHost {
             transcript_home,
             settings: None,
             catalog_source: None,
+            wake: None,
         }
     }
 
@@ -432,6 +521,14 @@ impl AgentPhoneHost {
             read: Arc::new(read),
             chat_workspace_uid: Arc::new(chat_workspace_uid),
         });
+        self
+    }
+
+    pub fn with_phone_wake(
+        mut self,
+        wake: impl Fn(PhoneWake<'_>) -> Result<String, Status> + Send + Sync + 'static,
+    ) -> Self {
+        self.wake = Some(Arc::new(wake));
         self
     }
 
@@ -479,7 +576,7 @@ impl AgentPhoneHost {
         let mut by_chat = HashMap::new();
         let running: Vec<_> = self
             .chats
-            .list()
+            .list_with_acp()
             .into_iter()
             .filter(|chat| {
                 let known_uid = self
@@ -497,9 +594,9 @@ impl AgentPhoneHost {
                     return false;
                 };
                 by_chat.insert(chat.chat_id.clone(), row.clone());
-                if let Some(id) = &chat.claude_session_id {
+                if let Some(id) = chat.phone_claude_session_id() {
                     // Runtime ownership wins over an older saved tab identity.
-                    by_session.insert(id.clone(), row.clone());
+                    by_session.insert(id.to_owned(), row.clone());
                 }
                 true
             })
@@ -616,12 +713,11 @@ impl PhoneHost for AgentPhoneHost {
 
     fn history(&self, id: &str) -> Result<Option<Vec<Value>>, String> {
         let catalog = self.catalog()?;
-        let runtime = catalog
-            .running
-            .iter()
-            .find(|chat| chat.chat_id == id || chat.claude_session_id.as_deref() == Some(id));
+        let runtime = catalog.running.iter().find(|chat| {
+            !chat.is_acp && (chat.chat_id == id || chat.phone_claude_session_id() == Some(id))
+        });
         let session = runtime
-            .and_then(|chat| chat.claude_session_id.as_deref())
+            .and_then(ChatInfo::phone_claude_session_id)
             .unwrap_or(id);
         if runtime.is_some() {
             let owner = crate::find::shared_local_index(&self.transcript_home);
@@ -658,11 +754,34 @@ impl PhoneHost for AgentPhoneHost {
         if !self.chat_available(&chat) {
             return None;
         }
-        chat.attach_phone(after)
+        if chat.is_acp() {
+            chat.attach_acp_phone(after)
+        } else {
+            chat.attach_phone(after)
+        }
+    }
+
+    fn attach_for_command(&self, id: &str) -> Option<ChatAttachment> {
+        let chat = self.chats.get(id)?;
+        if !self.chat_available(&chat) {
+            return None;
+        }
+        if chat.is_acp() {
+            chat.attach(None, true)
+        } else {
+            chat.attach_phone(None)
+        }
     }
 
     fn capabilities(&self) -> &[&str] {
-        if self.settings.is_some() {
+        if self.wake.is_some() && self.settings.is_some() {
+            const FULL: &[&str] = &[
+                settings::START_CAPABILITY,
+                settings::SETTINGS_CAPABILITY,
+                CONTINUE_CAPABILITY,
+            ];
+            FULL
+        } else if self.settings.is_some() {
             settings::CAPABILITIES
         } else {
             &[]
@@ -707,9 +826,30 @@ impl PhoneHost for AgentPhoneHost {
         })
     }
 
+    fn continue_chat(
+        &self,
+        phones: &PhoneRegistry,
+        pairing: &str,
+        id: &str,
+        target: ContinueTarget,
+    ) -> Result<String, Status> {
+        let wake = self
+            .wake
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("chat continuation is unavailable"))?;
+        wake(PhoneWake {
+            id,
+            target,
+            pairing,
+            root: &self.workspace_root,
+            catalog_source: self.catalog_source.as_ref(),
+            phones,
+        })
+    }
+
     fn running_chat(&self, id: &str) -> Option<Arc<Chat>> {
         let chat = self.chats.get(id)?;
-        self.chat_available(&chat).then_some(chat)
+        (!chat.is_acp() && self.chat_available(&chat)).then_some(chat)
     }
 
     fn allow_auto_mode(&self) -> bool {
@@ -756,9 +896,6 @@ impl PhoneHost for AgentPhoneHost {
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
-        if chat.is_acp() {
-            return false;
-        }
         let id = self
             .catalog_source
             .as_ref()
@@ -937,8 +1074,8 @@ mod tests {
                     Some(root.path().into()),
                 )
                 .unwrap();
-            assert!(host.attach("acp-fixture", Some(0)).is_none());
-            assert!(!host.chat_available(&acp));
+            assert!(host.attach("acp-fixture", Some(0)).is_some());
+            assert!(host.chat_available(&acp));
             assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
         }
         let listing = host.listing().unwrap();
@@ -947,7 +1084,21 @@ mod tests {
             json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
         );
         let running = listing["running"].as_array().unwrap();
-        assert_eq!(running.len(), 3);
+        assert_eq!(
+            running
+                .iter()
+                .filter(|row| row["backend"] == "claude")
+                .count(),
+            3
+        );
+        assert_eq!(running.len(), 3 + usize::from(cfg!(feature = "acp-host")));
+        #[cfg(feature = "acp-host")]
+        assert!(running.iter().any(|row| {
+            row["chat_id"] == "acp-fixture"
+                && row["backend"] == "acp"
+                && row["workspace"]["id"] == "Second"
+                && row["claude_session_id"].is_null()
+        }));
         assert!(host.attach("owner-outside", None).is_some());
         for (chat, workspace) in [
             ("running", "Second"),
@@ -956,13 +1107,12 @@ mod tests {
         ] {
             assert!(running
                 .iter()
-                .any(|row| { row["chat_id"] == chat && row["workspace"]["id"] == workspace }));
+                .any(|row| row["chat_id"] == chat && row["workspace"]["id"] == workspace));
         }
         let recent = listing["recent"].as_array().unwrap();
         assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
         assert!(recent.iter().all(|r| r["session_id"] != "outside-root"));
         assert_eq!(recent.len(), 3);
-        assert!(host.history("disabled").unwrap().is_some());
         assert!(recent
             .iter()
             .any(|r| r["session_id"] == "saved" && r["workspace"]["id"] == "First"));
@@ -970,6 +1120,7 @@ mod tests {
             .iter()
             .any(|r| r["session_id"] == "running" && r["workspace"]["id"] == "Second"));
         assert!(host.history("saved").unwrap().is_some());
+        assert!(host.history("disabled").unwrap().is_some());
         let owner = crate::find::shared_local_index(root.path());
         let before = owner.refresh().unwrap().generation;
         let full = host.history("running").unwrap().unwrap();

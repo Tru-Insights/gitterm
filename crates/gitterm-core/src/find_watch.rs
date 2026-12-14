@@ -152,11 +152,6 @@ fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
     let mut slots: Vec<_> = [
         ("chat-meta", true, bit(Domain::Discovery)),
         ("merge-plans", true, bit(Domain::Discovery)),
-        (
-            "tasks.json",
-            false,
-            bit(Domain::Discovery) | bit(Domain::Workers),
-        ),
         ("github-accounts.json", false, bit(Domain::Discovery)),
         ("pr-watch.json", false, bit(Domain::WatchFile)),
     ]
@@ -175,6 +170,13 @@ fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
         });
     }
     slots
+}
+fn task_store_slot(path: &Path) -> Slot {
+    Slot {
+        logical: path.into(),
+        recursive: false,
+        domains: bit(Domain::Discovery) | bit(Domain::Workers),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,29 +335,41 @@ impl Inputs {
             Ok(())
         }
     }
-    /// Blocking-worker API, called solely by an agent background loop.
-    pub(crate) fn register(&self, root: &Path) -> Result<(), String> {
-        self.register_source(root, true)
-    }
-
-    pub(crate) fn register_catalog(&self, root: &Path) -> Result<(), String> {
-        self.register_source(root, false)
-    }
-
     pub(crate) fn catalog_changed(&self) {
         self.epochs
             .dirty(bit(Domain::Discovery) | bit(Domain::Workers), true);
     }
 
-    fn register_source(&self, root: &Path, legacy_workspaces: bool) -> Result<(), String> {
+    /// Blocking-worker API, called solely by an agent background loop.
+    #[cfg(test)]
+    pub(crate) fn register(&self, root: &Path) -> Result<(), String> {
+        self.register_task_store(
+            root,
+            &crate::tasks::TaskStore::path_for_config_root(root),
+            true,
+        )
+    }
+
+    pub(crate) fn register_task_store(
+        &self,
+        root: &Path,
+        task_store_path: &Path,
+        legacy_workspaces: bool,
+    ) -> Result<(), String> {
         self.check_running()?;
         let mut controller = self.controller.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
-        let added = !slots.iter().any(|s| s.logical == root.join("tasks.json"));
-        if added {
+        let config_added = !slots
+            .iter()
+            .any(|s| s.logical == root.join("pr-watch.json"));
+        if config_added {
             slots.extend(config_slots(root, legacy_workspaces));
         }
-        if controller.is_some() && !added {
+        let task_added = !slots.iter().any(|s| s.logical == task_store_path);
+        if task_added {
+            slots.push(task_store_slot(task_store_path));
+        }
+        if controller.is_some() && !config_added && !task_added {
             return Ok(());
         }
         // Registration precedes the initial read, including synchronous writes.
@@ -367,6 +381,15 @@ impl Inputs {
                 if physical != root {
                     routing.extend(config_slots(&physical, legacy_workspaces));
                 }
+            }
+            let writer_path = task_store_path
+                .parent()
+                .zip(task_store_path.file_name())
+                .and_then(|(parent, name)| {
+                    std::fs::canonicalize(parent).ok().map(|dir| dir.join(name))
+                });
+            if let Some(path) = writer_path.filter(|path| path != task_store_path) {
+                routing.push(task_store_slot(&path));
             }
             let mut routes = ROUTES.lock().unwrap();
             routes.retain(|r| {

@@ -3,7 +3,13 @@
     "focus_after_latest": {},
     "format": "old",
     "phone_after_revoke": {
-      "phones": []
+      "phones": [],
+      "revoked": [
+        {
+          "id": "fixture-phone",
+          "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
     },
     "phone_last_seen": 0,
     "settings_saved": true,
@@ -13,7 +19,13 @@
     "focus_after_latest": {},
     "format": "current",
     "phone_after_revoke": {
-      "phones": []
+      "phones": [],
+      "revoked": [
+        {
+          "id": "fixture-phone",
+          "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
     },
     "phone_last_seen": 946684900,
     "settings_saved": true,

@@ -164,10 +164,9 @@ for line in sys.stdin:
         phone_host: None,
         local: None,
         workspace_config_root: Some(config.clone()),
-        tasks: None,
-        task_host_error: String::new(),
         #[cfg(target_os = "macos")]
         catalog: None,
+        task_status: Arc::default(),
         preview_session: None,
         summary_reads: Arc::default(),
     }
