@@ -1,21 +1,33 @@
 # TRU-150 · Stage 9 implementation: agent speech-to-text and the final client guard
 
-**Implementation plan, revision 2 (plan only).**
+**Implementation plan, revision 3 (plan only).**
 
-Revision 2 answers the plan review (PROCEED WITH CHANGES) and the
-coordinator's decisions (§7, marked *decided*). It follows the revised
-Stage 8 plan (`f0751707`) wherever Stage 8 now places a row. Attachments,
-turn snapshots and Preview's normal start move to Stage 8. The inventory now
-scans `gpui/src/` as well as `gpui/crates/`, and it covers spawns and writes
-made through core wrappers, listeners, loops, threads, runtime builders and
-file watchers. Dictation streams f32 frames, runs one capture at a time and
-has no queue. The phase between the toggle and `Accepted` is defined, and so
-are the microphone permission prompt and denial. The final guard gates
-core's host entry points behind `agent-host`. G1 tells "absent" from an error,
-G2 has the full symbol list and rejects broad allows, G4 checks the GPUI
-binary's imports on every PR, and G5 runs eslogger before merge. Slice 0 has
-an inventory test that fails on an unowned row. The slices are re-derived
-from the corrected inventory.
+Revision 3 answers the re-check of revision 2 (PROCEED WITH CHANGES) and the
+coordinator's revision 3 decisions (§7, marked *decided*). It is re-pinned to
+the **final** Stage 8 plan, `4f1c37e1` (revision 2 followed `f0751707`). The
+changes:
+
+- Preview: both Stage 8 compatibility spawns (P1 and P2) and both branches
+  that choose them (no agent installed; a `Handshake` without
+  `preview_agent_v1`) are deleted in slice 5. Preview below the floor shows
+  Stage 8's read-only panel and offers no **Update agent** (§6.13).
+- The GPUI single-instance lock is not a client file. What it guards today is
+  written out in row W3; its jobs go to 1(b), Stage 4, Stage 6 and the agent
+  (§2.12). `CLIENT_OWNED` matches Stage 8's two files.
+- A Stage 9 client keeps sending the legacy read shape to an older remote
+  host (row R1).
+- G1 is an edge check on `gitterm-core` and `gitterm-browser`.
+  `gitterm-browser` is inside the guard. A core-side scan pins every spawn,
+  listen, watch and write site outside `agent-host` items, and §1.2's list of
+  core wrappers is derived from it. G2 covers the async-std-family crates and
+  `open`. G4 watches only watcher, listener, XPC and LaunchServices imports.
+  G5 filters eslogger by PID after capture, fails on dropped events and
+  states its run time. The dictation scenario runs only in the release proof,
+  on the mini. G1–G4 run in the local mini gate, because CI runs only after
+  merge.
+- Dictation: the window from `Accepted` to `Started` is defined. Microphone
+  permission is read in process. Muted and virtual devices are handled, and
+  the latency bar runs from the toggle to the first captured sample.
 
 The source of record is "Stage 9 · Agent speech-to-text and final client
 guard" in the agent-only master plan (`AGENT-ONLY-master-plan.md` at
@@ -27,11 +39,14 @@ and Release proof. This plan also builds on:
   STT consumption to this stage. Its local client floor (`stage4-floor.json`,
   "every handoff raises the local client floor") is the mechanism the
   Stage 9 floor uses;
-- the Stage 8 plan, revision 2 (`f0751707`): `PrepareImage` (D8), agent
+- the final Stage 8 plan (`4f1c37e1`): `PrepareImage` (D8), agent
   turn-snapshot maintenance (M1, D10), `S/os_activation.rs` (D1, §3.3), the
-  local-owner `PreviewAgent` stream (D11, §3.6), `gpui.stderr.log` kept (D9),
-  the Safe Mode marker kept (W7), the recovery marker given to Stage 6 (W6),
-  and the `STAGE9-FLOOR` markers its guard counts (§5.6);
+  local-owner `PreviewAgent` stream (D11, §3.6) and the Preview
+  compatibility spawn of exactly two argument vectors (P1, P2, §3.6), the
+  two client files (`gpui.stderr.log`, D9; the Safe Mode marker, W7; §2.7),
+  the recovery marker given to Stage 6 (W6), the legacy read shapes kept for
+  older remote Macs (§2.2), and the `STAGE9-FLOOR` markers its guard counts
+  (slice 6, `legacy_handlers_listed`);
 - the Stage 5 (`bee9f193`), Stage 6 (`ea0c76ae`) and Stage 7 (`7a4009f5`)
   plans for the rows they own and the guards they add;
 - the owner decisions IPHONE-DICTATION (keep Apple's on-phone recognizer as an
@@ -56,9 +71,12 @@ head contains 1(b) and 1(d). `S/` is `gpui/crates/shell/src/`, `CH/` is
   - Stage 8: `Lifecycle.Watch` and `AgentHealth`, `S/os_activation.rs`
     within its §3.3 bounds, the local agent's `PreviewAgent` stream
     (`preview_agent_v1`), and the `STAGE9-FLOOR` markers on the Preview
-    compatibility spawn and the legacy `ReadFile`/`ListDir` handlers.
-    Preview has no service label of its own: Stage 8 runs it as a child of
-    the local agent;
+    compatibility spawn (both vectors, P1 and P2, and both branches that
+    choose it) and on the legacy `ReadFile`/`ListDir` handlers. Preview has
+    no service label of its own: Stage 8 runs it as a child of the local
+    agent. Record P2's literal argument vector as Stage 8 slice 0 wrote it
+    (Stage 8 §3.6 allows it to differ from `["serve", "--addr",
+    "127.0.0.1:0"]`);
   - the guards from Stages 1(b), 3, 4, 6, 7 and 8.
 - Run the inventory test (slice 0, below) on the merged head. A row this plan
   assigns to an earlier stage that is still reachable fails the test; it is
@@ -72,16 +90,16 @@ head contains 1(b) and 1(d). `S/` is `gpui/crates/shell/src/`, `CH/` is
 | ID | Where | What it does today | Stage 9 destination |
 |---|---|---|---|
 | D1 | `S/dictation.rs:35-47` (`Engine`, `CoreEngine::start`; `:49` "CPAL requires stopping/dropping the stream on its starting thread"), `C/dictation.rs:118-189` (`Recorder::start`), `:191-225` (default input with a fallback to the first working device) | CPAL capture, started and stopped **on the UI thread**. Each callback downmixes into one growing `Arc<Mutex<Vec<f32>>>` at the device rate (about 192 kB/s at 48 kHz) | **Stays in the client**, on a dedicated capture thread that owns the stream (§2.4). Keeps device selection and fallback. Frames are streamed to the agent instead of buffered (§2.3) |
-| D2 | `C/dictation.rs:35-56` (`downmix_f32`, `downmix_i16`), `:58-79` (`resample`, linear, whole buffer), `:17-33` (`audio_stats`), `:82-86` (`should_transcribe`: 0.25 s minimum, near-silence by RMS and peak), `:90-114` (`recording_diagnostics`) | Framing and the silence filter. Resampling runs inside `Transcriber::transcribe` on the inference thread | **Client.** Downmix is kept. The resampler becomes incremental and runs per chunk, with output bitwise equal to `resample`. Samples stay f32 on the wire (decided). Statistics become running sums, so the filter needs no whole buffer |
+| D2 | `C/dictation.rs:35-56` (`downmix_f32`, `downmix_i16`), `:58-79` (`resample`, linear, whole buffer), `:17-33` (`audio_stats`, over the **device-rate** mono samples, f64 sum of squares), `:82-86` (`should_transcribe`: 0.25 s minimum, near-silence by RMS and peak), `:90-114` (`recording_diagnostics`) | Framing and the silence filter. Resampling runs inside `Transcriber::transcribe` on the inference thread | **Client.** Downmix stays in the cpal callback, as in v6. The resampler becomes incremental and runs on the capture thread, with output bitwise equal to `resample` (§2.3). Samples stay f32 on the wire (decided). Statistics become running sums over the same pre-resample samples, in the same order, so the filter needs no whole buffer |
 | D3 | `S/dictation.rs:48-67` (`CoreEngine::stop`): model path `desktop_config_dir()/models/ggml-base.en.bin` (`:58-60`), then `Transcriber::load` and `transcribe` in one background job (`:62-65`) | GPUI loads the 148 MB model **on every utterance** and runs Whisper in-process on the GPUI background executor. `stt_model_path` is ignored | **Agent.** Removed from GPUI |
 | D4 | `C/dictation.rs:240-308` (`Transcriber`): `load` (`:245-268`, missing-model text with a `curl` command `:246-254`); `transcribe` (`:270-307`, greedy, `language=en`, `no_speech_thold 0.6`, thread count left at whisper.cpp's default `min(4, hardware_concurrency)`) | Model load and inference | **Agent**, behind the new core feature `stt-inference`. Parameters are unchanged; the thread count is set explicitly to the same value (§3) |
 | D5 | none | No install. A missing model surfaces only as the stderr `curl` hint (D4). There is no UI | Agent model status (§2.6), with an Install action if decided (§7, O2) |
 | D6 | `src/config_import.rs:55` (`("models", Plan::Copy)`) | The V5 first-launch import copied `models/` into the desktop root. That copy is the only model source on an upgraded Mac | One-time verified transfer into the agent root (§2.7). The source stays historical |
-| D7 | `C/settings.rs:220,683-686,710-712` (`stt_enabled` defaults to true; `stt_model_path`); `S/lib.rs:887-888` (`Dictation::new(settings.stt_enabled)`, read once at startup) | Enable flag read once. Path never read | Agent reads both from the Stage 4 `HostSettings` snapshot. GPUI follows `stt_enabled` through `HostSettings.Watch` |
+| D7 | `C/settings.rs:220,683-686,710-712` (`stt_enabled` defaults to true; `stt_model_path`); `S/lib.rs:887-888` (`Dictation::new(settings.stt_enabled)`, read once at startup) | Enable flag read once. Path never read | Agent reads both from the Stage 4 `HostSettings` snapshot. GPUI follows `stt_enabled` live through `HostSettings.Watch` (§6.18) |
 | D8 | `S/dictation.rs:70-131` (`Origin`, `Phase`, `toggle`); `:134-152` (`dictation_origin`); `:236-257` (`dictation_target` rejects a closed, switched or replaced pane) | Destination binding by pane and view entity | **Client**, unchanged. A capture ID and a `Connecting` phase are added (§2.4) |
 | D9 | `S/dictation.rs:193-235` (`finish_dictation`): chat `insert_dictation` (`CH/view.rs:588-596`, `CH/composer.rs:371`) with focus only if still active; terminal raw bytes (`C/dictation.rs:9-11`) unless `pty_blocked` | Insertion | **Client**, unchanged |
 | D10 | `S/dictation.rs:173-190` (500 ms pulse calls `cx.notify()` on `Shell`); `:261-283` (indicator); `S/lib.rs:3945` (`mic:` in the workspace bar) | Each pulse re-renders the whole `Shell` view | A separate indicator entity. Pulse and progress notify only that entity (§3) |
-| D11 | `S/dictation.rs:153-157` (Preview refuses dictation); `S/lib.rs:5244-5246` (`IcedStt` menu context); `:5428-5430` (`SttToggle`); `S/app_menus.rs:62,232-233,872` | Entry points | Unchanged. Availability also follows agent status (§2.11) |
+| D11 | `S/dictation.rs:153-157` (Preview refuses dictation); `S/lib.rs:5244-5246` (`IcedStt` menu context); `:5428-5430` (`SttToggle`); `S/app_menus.rs:62,232-233,872` | Entry points | Unchanged, Preview refusal included (so a Preview bundle never opens the microphone; slice 0 uses a probe bundle, §2.5). Availability also follows agent status (§2.11) |
 | D12 | `crates/gitterm-core/Cargo.toml:10,35-36` (`stt = [whisper-rs, cpal]`); `gpui/crates/shell/Cargo.toml:9`; `gpui/Cargo.toml:15`; `Cargo.toml:86-87` (root `default = ["stt"]`) | A single feature links both capture and inference into GPUI and into the root crate (Iced and the agent) | Split into `stt-capture` (cpal) and `stt-inference` (whisper-rs). GPUI gets capture only. The agent gets inference (slice 1). The root crate drops `cpal` once Iced stops compiling (G3) |
 | D13 | `Info.plist:5-6`, embedded into both root binaries by `build.rs:19-28`; `scripts/bundle-gpui.sh:56-57`; `scripts/verify-gpui-bundle.sh:33`; `tests/gpui-bundle-scripts.sh:84,224` | Microphone usage strings | GPUI keeps its string because it captures. The agent keeps its embedded string (ICED-RETIRE-SCOPE) but never opens a microphone (G3) |
 | D14 | `src/main.rs:2039-2043` (Iced model path), `:2061`, `:7558-7562` (Iced keeps a loaded `Transcriber`) | The retired Iced path | Not a shipped client after Stage 2. The guard checks it stays out of packaging (G5) |
@@ -94,10 +112,27 @@ head contains 1(b) and 1(d). `S/` is `gpui/crates/shell/src/`, `CH/` is
 (it skips `#[cfg(test)]` items, `tests` and `*_tests` files), over
 `gpui/src/` **and** `gpui/crates/`. A site counts when GPUI code calls a
 spawn, write, listener, timer, thread, runtime or watcher API directly, **or
-calls a core function that does** (`git_status::git_command`,
-`attention_notifications::post_notification_script`, `preview::WriterLease`,
-`gh_identity`, `editor::launch_command`, `log_server`, `task_mcp`,
-`browser_mcp`, `codex_exec`, `turn_snapshots`, `atomic_file`, `merge_plan`).
+calls a core or browser function that does**.
+
+**The wrapper list is derived, not hand-written.** The core-side scan
+(§4, "Core-side scan") lists every spawn, listen, watch and write site in
+`crates/gitterm-core/src` and `crates/gitterm-browser/src` that is not inside
+an `agent-host` item, keyed by enclosing function, in the pinned
+`gpui/ownership-guard/core-allowlist.toml`. The GPUI scan counts a call to
+any function on that list, or to a function that reaches one, as a site. At
+`9a312379` the list includes, beyond the obvious ones
+(`git_status::git_command`, `attention_notifications::post_notification_script`,
+`preview::WriterLease`, `gh_identity`, `editor::launch_command`,
+`log_server`, `task_mcp`, `codex_exec`, `turn_snapshots`, `atomic_file`,
+`merge_plan`): `remote::token::resolve_token_ref` (`C/remote/token.rs:81`,
+`security find-generic-password`), `git_facts::{run_git_records, git_text}`,
+`review::collect` (`C/review/collect.rs:180-194`, `git`),
+`issues::fetch_round` (`C/issues.rs:599-610`, `linear`), and in
+`gitterm-browser` the Chrome launch and CDP listeners
+(`browser_control.rs`), the MCP child (`browser_mcp.rs`), the recording
+spawn and listener (`browser_recording.rs`), the agent browser launch
+(`agent_browser.rs`) and the profile writes. Slice 0 produces the full list
+from the scan; the rows below name the GPUI call sites it finds.
 
 Every row names an owner: an earlier stage plan (as Stage 8 revision 2 now
 places it), **client-owned** (allowed, with the reason that goes into the
@@ -109,7 +144,7 @@ guard's table), or **Stage 9** with its slice.
 |---|---|---|---|
 | P1 | `G/macos.rs:27-28` | `/usr/bin/open -- <url>` on a thread for URL clicks in the terminal window | Stage 8 E4 (`cx.open_url`) |
 | P2 | `S/agent_lifecycle.rs:148,170,202` | version probe, installer, `launchctl` | Stage 8 G4, G5 deleted; G6 becomes `S/os_activation.rs`: **client-owned**, `/bin/launchctl` `print`/`bootstrap`/`kickstart` only, within Stage 8 §3.3 |
-| P3 | `S/chat/preview_agent.rs:162-170` (`serve --preview-claude`, `kill_on_drop`) | Preview agent child | Stage 8 D11 moves Preview's normal start to the local agent's `PreviewAgent`. The compatibility spawn it keeps carries `STAGE9-FLOOR` → **Stage 9 slice 5** deletes it |
+| P3 | `S/chat/preview_agent.rs:129-173` (`bundled_agent`, `supervise`, `kill_on_drop`) | Preview's compatibility spawn after Stage 8 §3.6: **P1** `["serve", "--preview-claude", <root>, <cwd>, <uid>]` (Claude Preview chat) and **P2** `["serve", "--addr", "127.0.0.1:0"]` with only `GITTERM_V6_AGENT_CONFIG_DIR` set (Preview task agent, or the literal Stage 8 slice 0 recorded). Two branches choose it: **no agent installed** (§3.2 "Not installed"), and an agent whose `Handshake` lacks **`preview_agent_v1`** | Stage 8 D11 moves Preview's normal start to the local agent's `PreviewAgent`; both vectors and both branches carry `STAGE9-FLOOR` → **Stage 9 slice 5** deletes both spawns and both branches. In either case Preview then shows Stage 8's read-only panel and spawns nothing (decided, §6.13). Tests: `preview_without_agent_spawns_nothing`, `preview_with_pre_stage8_agent_spawns_nothing` |
 | P4 | `S/git_view.rs:916-920` → `C/git_status.rs:11-12` (`git_command` = `Command::new("git")`) | git for worktrees, branches and status | Stage 7 G8–G11 |
 | P5 | `S/notifications.rs:486` → `C/attention_notifications.rs:146-160` | `osascript -e 'display notification …'` on a thread, one process per notice | Stage 7 N1 and N12 (`UNUserNotificationCenter` in process, its D8) |
 | P6 | `S/work_sidebar.rs:2448` → `C/gh_identity.rs:215-216` | `repository_slug_for` spawns **`git`** (not `gh`) to read the origin remote, inside the PR review checkout job | **Stage 9 slice 4b.** No stage plan names it. The agent resolves the review checkout in its PR review action and returns the directory |
@@ -118,6 +153,10 @@ guard's table), or **Stage 9** with its slice.
 | P9 | `S/content/actions.rs:170-191` → `C/editor.rs:82-110` | **Open in editor** | Stage 8 E1 (`OpenInEditor`) |
 | P10 | `CH/view/attachments.rs:84-91,226-262` | `/usr/bin/sips`, `/usr/bin/base64`, scratch files | Stage 8 W3, D8 (`PrepareImage` keeps `sips`; decided) |
 | P11 | `S/chat/external.rs:10-45` | 5 s process-tree observation of a local chat's PID (`codex_exec::Libproc`, `runtime.local_pid()`) for codex-exec runs | **Stage 9 slice 4b.** After 1(a) a local chat has no client PID, so it is expected to be dead. Slice 0 checks; deleted, or moved to the agent's chat runtime if reachable |
+| P12 | `S/remote_client.rs:321` (`PreviewSourceHost::backend` passes `remote::token::resolve_token_ref`) → `C/remote/token.rs:81` | `/usr/bin/security find-generic-password … -w` for a `keychain:` token ref when a remote backend connects | Stage 4 slice 3 (handoff N: "`resolve_token_ref` reachable only from agent code"; the relay resolves credentials). Slice 0 confirms no GPUI path reaches it |
+| P13 | `S/data.rs:1229,1604,1656` (`WorkGit` → `git_facts::run_git_records`, `git_text`) | `git worktree list` and other git reads while building the Work overview | Stage 7 G14 (Work overview from the agent) |
+| P14 | `gpui/crates/review/src/repo.rs:100` → `C/review/collect.rs:180-194` (`load_review_source`) | `git` for the review source | Stage 7 `Repo.Review` (Stage 8 §1.7 confirms the snapshot reads go there too) |
+| P15 | `S/work_background.rs:306` → `C/issues.rs:599-610,643,683` (`fetch_round` → `run_linear`) | `linear` CLI for issue titles | Stage 4 T2 (issue poller, handoff K) |
 
 **Writes**
 
@@ -125,7 +164,7 @@ guard's table), or **Stage 9** with its slice.
 |---|---|---|---|
 | W1 | `G/stderr_log.rs:36-81` (`create_dir_all`, `remove_file` and `rename` for rotation, append open 0600, `set_permissions`) | GPUI's own `gpui.stderr.log` | **Client-owned** (Stage 8 W4, D9) |
 | W2 | `S/safe_mode.rs:33-56` | Safe Mode launch marker `startup-launch` | **Client-owned** (Stage 8 W7) |
-| W3 | `S/lifetime.rs:70-79` | client single-instance lock on the GPUI root (Stage 4 keeps it as the GPUI root fence) | **Client-owned** |
+| W3 | `S/lifetime.rs:73-84` (`Lifetime::acquire`: `Preview::create_private_dir` on the GPUI root, then core `StateLock::acquire` of `.task-host.lock` there; `hold_source` takes the same lock on the desktop root, called from `S/lib.rs:6550`) | GPUI lifetime lock. **What it prevents today** (read at `9a312379`): (a) a second GPUI on the same GPUI root, which fails with `LockError::Busy` "GitTerm state root is already in use" (Live and Preview have different roots and run side by side, `S/task_host_tests.rs:593`); (b) the Stage 4 GPUI root fence: the requester's held lease stops another GPUI writing that root while the agent reads it for `ActivateDesktopState` (Stage 4 §2.2); (c) the recovery-marker check runs under it (W4); (d) on the desktop root, Iced and GPUI Live exclude each other, and the lease is passed to the desktop store (`S/lib.rs:6552`), the connect form's writer (`S/connect_form.rs:27,62`) and the task host (`TaskHostOwner::start_locked`, `S/lib.rs:6707`); the agent's Iced probe reads its holders (`src/iced_retirement.rs:187-215`) | **Not client-owned, and not a client file** (decided: Stage 8 allows two). It guards more than task hosting, so it is split: (d) goes with 1(b) (task host, Stage 8 W8/W9), Stage 4 I11 (desktop store) and Stage 4 slice 3 (connect form); the Stage 3 plan already says a current GPUI takes neither source lock. (c) goes with W4 to Stage 6. (b) and (a) move to the agent in **Stage 9 slice 5** (§2.12): the agent takes the GPUI root lock itself for `ActivateDesktopState`, and it refuses a second local-owner GPUI session. Slice 5 deletes `Lifetime::acquire`'s directory creation and lock |
 | W4 | `S/lifetime.rs:143-196` | recovery marker `.gpui-shutdown-pending` | Stage 6 (Stage 8 W6). **Not an exception** (decided) |
 | W5 | `S/preview.rs:138-145` (writer thread) → `C/preview.rs:400` (`WriterLease::replace_layout`) | Preview layout writer | Stage 4 I11 (no layout writer in GPUI) |
 | W6 | `S/chat/lease.rs:18-28` (used by `S/chat/provider.rs:242`) | Preview provider `.writer` lease | 1(a), with the GPUI provider |
@@ -145,6 +184,12 @@ guard's table), or **Stage 9** with its slice.
 | L1 | `S/task_host.rs:836-846` | log server (`log_server::start_server`, `start_server_on`) | Stage 8 L1 |
 | L2 | `S/task_host.rs:787,809` | task and browser MCP backends | 1(b), Stage 6 slice 7 (Stage 8 L5) |
 | L3 | `S/task_host_mirror.rs:505,609` (`task_mcp::prepare_on`, `browser_mcp::prepare_scoped`) | mirror re-hosting, `cfg(test)` today | 1(b), Stage 6 slice 7 (Stage 8 L6). The guard fails if either leaves `cfg(test)` |
+
+**Protocol compatibility kept (decided)**
+
+| ID | Where | What | Owner |
+|---|---|---|---|
+| R1 | the Stage 8 content client (Stage 8 §2.2: the `workspace_uid` shape to hosts with `content_v1`, the legacy `ReadFile`/`ListDir` shape to remote hosts without it) | A Stage 9 client still **sends** the legacy read shape to a remote host whose agent lacks `content_v1`. The remote agent does the read, so no client reads a file | **Client-owned protocol compatibility**, kept as v6 behaves. Slice 5 deletes only the agent's legacy **handlers** (no Stage 9 agent serves the legacy shape); the client's sender for older remote hosts stays. Test: `legacy_shape_sent_only_to_remote_without_content_v1` (a fixture remote without `content_v1` receives the legacy shape and the client opens no file; a local or `content_v1` host never receives it) |
 
 **Loops, timers and threads that do background work**
 
@@ -184,8 +229,13 @@ is a row of the guard's allowlist with this reason)
 or `kqueue` in `G/` or `gpui/crates` production code. The only watcher is the
 agent's `C/find_watch.rs` (Stage 7 F3). But GPUI enables core `runtime`,
 which pulls `notify` (`crates/gitterm-core/Cargo.toml:11`), so nothing stops
-a GPUI watcher today. Slice 5 moves `notify` and `find_watch` behind
-`agent-host`; G1, G2 and G4 then check that no watcher reaches GPUI.
+a GPUI watcher today. `notify` also reaches the GPUI graph through
+`gpui-component`, and `axum` through `tonic` and `gitterm-browser`, so the
+crates' presence in the graph proves nothing. Slice 5 moves `notify` and
+`find_watch` behind core's `agent-host`. G1 then checks that `gitterm-core`
+and `gitterm-browser` have no edge to `notify`, `warp` or `axum` in the GPUI
+graph; G2 and the core-side scan check calls; G4 checks the linked binary
+for `FSEventStreamCreate`.
 
 Checked against Done checklist §1–5: every row of §1 (process hosting), §3
 (writes), §4 (background) and §5 (creation) maps to an earlier stage, a
@@ -224,7 +274,7 @@ No existing field, number or RPC changes.
 |---|---|
 | `Status(DictationStatusRequest) → DictationStatus` | `{revision, state, detail, model{file_name, sha256, bytes}, limits{sample_rate=16000, channels=1, encoding=F32_LE, max_frame_bytes, max_duration_ms}, install{received, total}?}`. `state` ∈ `READY`, `ACTIVE` (a capture is in progress), `DISABLED` (`stt_enabled` false), `MODEL_MISSING`, `MODEL_INCOMPATIBLE`, `PREPARING` (transfer, install or verification in progress) |
 | `WatchStatus(DictationStatusRequest) → stream DictationStatus` | A snapshot, then one event per state, model or limit change. `install` progress is coalesced to 1 % steps |
-| `Dictate(stream DictationClient) → stream DictationServer` | Client messages: `Start{capture_id, encoding, sample_rate, channels, language}`, `Audio{seq, data}`, `Finish{samples}`, `Cancel{}`. Server messages: `Accepted{capture_id, limits}`, `Progress{phase: RECEIVING / TRANSCRIBING, received_ms, percent}`, `Result{capture_id, text}`, `Failed{code, message}` |
+| `Dictate(stream DictationClient) → stream DictationServer` | Client messages: `Start{capture_id, encoding, sample_rate, channels, language}`, `Started{}` (the microphone delivered its first callback), `Audio{seq, data}`, `Finish{samples}`, `Cancel{}`. Server messages: `Accepted{capture_id, limits}`, `Progress{phase: RECEIVING / TRANSCRIBING, received_ms, percent}`, `Result{capture_id, text}`, `Failed{code, message}` |
 | `InstallModel{request_id}` → receipt; `CancelInstall` | Only if the owner approves O2. Local owner only |
 
 Rules:
@@ -242,19 +292,41 @@ Rules:
 - `capture_id` is a client UUID. Results are not durable. A capture whose
   stream is gone has its buffer and result dropped. Nothing is retried,
   because audio is not kept anywhere for a retry.
+- **Opening the microphone.** After `Accepted` the client opens the device
+  (§2.4). It sends `Started{}` when the first cpal callback has delivered
+  samples, or `Cancel` if the open failed or the user aborted. The agent
+  waits up to 10 s (`OPEN_TIMEOUT`, long enough for a Bluetooth headset that
+  switches profile) and otherwise fails the capture with `MIC_TIMEOUT`.
+  `Audio` before `Started` is `INVALID_AUDIO`. The 3 s `STALLED` clock and the
+  real-time rate quota start at `Started`, never at `Accepted`, so a slow
+  device cannot be mistaken for a stall.
 - `seq` must increase by exactly 1. `data` must have a length that is a
   multiple of 4 and no larger than `max_frame_bytes`. A violation fails the
   capture with `INVALID_AUDIO`.
 
 ### 2.3 Audio framing and limits
 
-- **Client framing.** The capture thread downmixes (D2), resamples
-  incrementally to 16 kHz and sends a frame every 100 ms (1,600 f32 samples,
-  6,400 bytes, little-endian). The cpal callback only pushes into a bounded
-  channel of 20 frames (2 s). A sender task on the GPUI background executor
-  writes frames to the stream. If the channel is full for 2 s of audio, the
-  agent or link has stalled: capture stops, the client sends `Cancel` and the
-  indicator shows "Dictation stalled · retry" (§6).
+- **Where each step runs.** cpal calls its data callback on CoreAudio's
+  I/O thread, not on the capture thread that built the stream.
+  1. **cpal callback (CoreAudio I/O thread):** downmix to mono f32 at the
+     device rate (`downmix_f32` / `downmix_i16`, as v6 does in its callback)
+     and `try_send` the chunk into a bounded device channel holding 2 s at
+     the device rate. It never blocks and takes no lock (v6 locks a `Mutex`
+     here). A full device channel means the capture thread has stopped; the
+     chunk is counted as dropped and the capture fails as stalled.
+  2. **Capture thread (`gpui-dictation-capture`, §2.4):** receives chunks;
+     updates the running statistics on these **pre-resample** device-rate
+     samples, in order, with v6's f64 sum of squares (so `should_transcribe`
+     gives v6's answer); resamples incrementally to 16 kHz; cuts 100 ms
+     frames (1,600 f32 samples, 6,400 bytes, little-endian); pushes each
+     frame into the send queue.
+  3. **Sender task (GPUI background executor):** takes frames from the send
+     queue and writes them to the `Dictate` stream.
+- **Client stall rule (the one "2 s").** The send queue holds 20 frames,
+  2 s of audio. When the capture thread finds the queue full for a new
+  frame, 2 s of audio is waiting unsent, so the link or the agent has
+  stalled: capture stops, the client sends `Cancel`, and the indicator shows
+  "Dictation stalled · retry" (§6.7).
 - **Wire format (decided).** Mono, 16 kHz, **f32**: 64 kB per captured
   second over loopback. The samples Whisper receives are bit-for-bit the ones
   v6 passed to `state.full` (the incremental resampler is bitwise equal to
@@ -264,7 +336,8 @@ Rules:
   stops capture at the limit and sends `Finish`. The agent refuses bytes past
   the limit with `TOO_LONG`. v6 has no limit (§6).
 - **Silence filter.** At stop the client applies `should_transcribe` to its
-  running statistics, with the exact v6 thresholds (`C/dictation.rs:13-15`).
+  running statistics (pre-resample, as above), with the exact v6 thresholds
+  (`C/dictation.rs:13-15`).
   A recording that fails the filter sends `Cancel`, not `Finish`, so the agent
   never runs inference on it. `recording_diagnostics` keeps its text, in
   `gpui.stderr.log`; the indicator shows the short reason (§2.5).
@@ -276,26 +349,49 @@ Rules:
 
 ### 2.4 Client phases, from toggle to insertion
 
-`Phase` (D8) gains `Connecting{capture_id, origin}` between `Idle` and
+`Phase` (D8) gains `Connecting{capture_id, origin, step}` between `Idle` and
 `Recording`. The origin is bound at the toggle, as v6 binds it at start.
+`step` is **AwaitingAccess** (only when the microphone authorization is not
+determined: from the toggle until macOS answers its prompt, §2.5; no stream
+is open yet), **AwaitingAccept** (from `Start` until `Accepted`) or
+**OpeningMic** (from `Accepted` until the capture thread reports `Started`,
+which is the first cpal callback). `Recording` begins at `Started`.
+AwaitingAccess follows the AwaitingAccept column below, except that no
+stream exists, so nothing is sent to the agent.
 
-| Event | In `Connecting` | In `Recording` | In `Transcribing` |
-|---|---|---|---|
-| Toggle (shortcut or menu) | Abort: close the stream (sending `Cancel` if `Start` was sent), back to `Idle`. No microphone was opened | Stop: `Finish` or, below the silence filter, `Cancel` (v6 semantics) | As v6: ignored while transcribing |
-| Focus moves to another pane or view | Nothing. The origin stays bound | Nothing (v6) | Nothing (v6) |
-| Origin pane closed, switched or replaced (`dictation_target` fails) | Abort as above. When `Accepted` arrives the client checks `dictation_target` again and sends `Cancel` instead of opening the microphone | Stop capture, `Cancel`, discard | `Cancel`; the agent aborts Whisper (§2.5) |
-| No `Accepted` within 2 s of `Start` (client timeout) | Close the stream; indicator "Agent didn't answer · retry". No microphone opened | — | — |
-| `Failed{…}` | Indicator shows the reason (§2.11), back to `Idle` | Stop capture, discard, show reason | Show reason |
-| Link lost | As the timeout | §2.11 | §2.11 |
+**Indicator in Connecting.** The mic item shows a dim, non-pulsing glyph with
+"Starting…" (tooltip: "Connecting to the agent" in AwaitingAccept, "Opening
+‹device›" in OpeningMic). It turns into v6's recording state only at
+`Started`, so the user is not invited to speak before audio is captured.
+AwaitingAccess shows "Waiting for microphone access".
+
+| Event | Connecting · AwaitingAccept | Connecting · OpeningMic | Recording | Transcribing |
+|---|---|---|---|---|
+| Toggle (shortcut or menu) | Abort: close the stream (sending `Cancel` if `Start` was sent), back to `Idle`. No microphone opened | Abort: tell the capture thread `Stop` (it drops the stream, or abandons the open when it returns), send `Cancel`, back to `Idle`. Nothing is sent as audio | Stop: `Finish` or, below the silence filter, `Cancel` (v6 semantics) | Ignored while transcribing (v6) |
+| Focus moves to another pane or view | Nothing; the origin stays bound | Nothing | Nothing (v6) | Nothing (v6) |
+| Origin pane closed, switched or replaced | Abort as the toggle. When `Accepted` arrives the client re-checks `dictation_target` and sends `Cancel` instead of opening the microphone | Abort as the toggle | Stop capture, `Cancel`, discard (§6.19; v6 kept recording) | `Cancel`; the agent aborts Whisper (§2.5) |
+| Client timeout | No `Accepted` within 2 s of `Start`: close the stream; "Agent didn't answer · retry" | No `Started` within 10 s of `Accepted` (the agent's `OPEN_TIMEOUT` applies too): `Stop`, `Cancel`; "Microphone didn't start · retry" | — | Result timeout (§2.5) |
+| `Failed{…}` | Show the reason (§2.11), `Idle` | `Stop`, show the reason | Stop capture, discard, show the reason | Show the reason |
+| Link lost | As the timeout | `Stop`; "Dictation interrupted · retry" | §2.11 | §2.11 |
+| Quit (`lifetime::quit`) | Close the stream | `Stop`, `Cancel` | `Stop`, `Cancel`; the recording is discarded, never transcribed or inserted | `Cancel`; the agent aborts Whisper. Quit does not wait for a result |
+
+The origin-closed rule is event-driven: the dictation state observes the
+release of the origin view entity (`cx.observe_release`) and the pane's
+replace and switch events that `dictation_target` already checks. Nothing
+polls. **Quit** registers a `dictation` drain on the lifetime barrier
+(`S/lifetime.rs`, `Barrier::register`): it sends `Stop`, waits at most 1 s
+for the capture thread's `Ended` (the thread drops the stream itself), and
+sends `Cancel` if the stream is still open. It never delays quit beyond that
+second.
 
 **Where cpal runs.** v6 starts and stops the cpal stream on the UI thread
 (D1), because a stream must be stopped and dropped on the thread that started
 it. Stage 9 gives each capture one named thread (`gpui-dictation-capture`,
 `std::thread::Builder`) that builds, plays, stops and drops the stream. The
-UI thread sends it `Stop` and receives `Started`, `Failed` or `Ended`. The
-device open, which can block, and the first-start permission prompt (§2.5)
-then never block the UI thread. The thread exists only while a capture
-runs. It is a T7 allowlist row.
+UI thread sends it `Open` and `Stop` and receives `Started`, `Failed` or
+`Ended`. The device open, which can block (and which shows the permission
+prompt in §2.5's fallback), then never blocks the UI thread. The thread exists only while a
+capture runs. It is a T7 allowlist row.
 
 **Insertion binding.** `Result` carries `capture_id`. The client inserts only
 if the phase is still `Transcribing` with that ID and `dictation_target` still
@@ -304,30 +400,67 @@ semantics (D9). Submission still needs its own action.
 
 ### 2.5 Microphone permission, progress and cancel
 
-**Permission (macOS TCC).** GPUI holds the microphone permission (D13). The
-first time it opens an input stream, macOS shows the permission prompt. While
-the prompt is up, and for as long as access is denied, CoreAudio delivers
-**digital-silence frames** (every sample 0.0) instead of an error. Slice 0
-confirms this on the gate machine with a Preview bundle identifier reset with
-`tccutil reset Microphone <preview bundle id>`, never the installed app's.
+**Permission (macOS TCC).** GPUI holds the microphone permission (D13).
 
-- **Frames still flow**, so the agent's 3 s `STALLED` rule does not fire and
-  the capture runs normally. `STALLED` means the callback stopped (device
-  removed) or the link stalled, never denial.
-- **While samples are exactly 0.0 for more than 1 s**, the indicator shows
-  "Waiting for microphone access". When non-zero audio arrives (the user
-  granted access during the prompt), it returns to the normal recording
-  state, and the capture continues. Speech after the grant is transcribed.
-- **Denied.** All frames are exactly 0.0, so at stop the silence filter
-  fails (peak 0.0 < `MIN_PEAK`) and the client sends `Cancel`. The indicator
-  shows "No microphone input · check Privacy & Security › Microphone" with
-  an **Open settings** action (`cx.open_url` on the System Settings
-  microphone pane). v6 printed only the stderr note at `C/dictation.rs:109`.
-- **A quiet but allowed microphone** is never exactly 0.0 (noise floor), so
-  it gets v6's near-silence `Cancel` with the plain "Nothing heard" reason.
+- **The status is read in process.** At the toggle, GPUI reads
+  `AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio` through
+  `objc2` (`class!` and `msg_send!`, linking AVFoundation; `objc2` is already
+  in `gpui/Cargo.lock`, so no crate is added). It is a fast in-process call:
+  no spawn, no file, no wait. The status chooses the path and the text:
+  - **Authorized:** `Start` at once.
+  - **Denied or Restricted:** no stream, no device open. The indicator
+    shows "Microphone access is off for GitTerm" with **Open settings**
+    (`cx.open_url` on the System Settings › Privacy & Security ›
+    Microphone pane). v6 opened the device, recorded silence and printed only
+    the stderr note at `C/dictation.rs:109`.
+  - **Not determined:** phase AwaitingAccess. GPUI calls
+    `requestAccessForMediaType:completionHandler:`, which shows the macOS
+    prompt, and the indicator shows "Waiting for microphone access". No
+    `Dictate` stream is open, so no agent capture slot is held and no agent
+    clock runs during the prompt. A grant moves on to `Start`; a refusal
+    shows the denied text. A toggle while the prompt is up returns to `Idle`;
+    macOS keeps the answer for next time.
+- **Zero detection is only a fallback.** If the status read fails (class
+  missing, unknown value), or the status is Authorized and every sample is
+  exactly 0.0 for more than 1 s after `Started`, the indicator shows "No
+  sound from ‹device› · it may be muted, or a virtual device with nothing
+  playing into it" with **Open Sound settings**. This covers a hardware-muted
+  input, a virtual device (a loopback or meeting-app device) with no source,
+  and an unreadable status. When the status could not be read, the text adds
+  "or microphone access is off". At stop such a recording fails the silence
+  filter and gets `Cancel` with the same reason. Frames still flow, so
+  `STALLED` does not fire.
+- **No assumption about sample values.** A denied, a muted and a virtual
+  device can all deliver exact zeros, and a quiet allowed one can deliver
+  near-silence. The status read, not the samples, tells denial apart.
+  Near-silence that is not exact zero gets v6's "Nothing heard" reason.
 - **cpal open failure** (no device, device busy): the capture thread reports
   `Failed`; the client sends `Cancel`; the indicator shows "Microphone
   unavailable".
+
+**Slice 0 check, on the gate machine (the mini), never the laptop.** Preview
+refuses dictation (`S/dictation.rs:153-157`), so a Preview bundle never opens
+the microphone and cannot be used. Slice 0 builds a **probe bundle**: a
+minimal signed app with its own bundle identifier
+(`com.cree8.gitterm.mic-probe`), GPUI's `NSMicrophoneUsageDescription`, the
+slice 1 `stt-capture` code and the status read and request, run with an
+isolated `HOME`. `tccutil reset Microphone com.cree8.gitterm.mic-probe`
+resets only that identifier. Input is the loopback device slice 0 names for
+G5. For not determined, denied (one owner click on **Don't Allow** on the
+mini) and authorized it records: the status value, whether the request
+shows the prompt, and, for a forced device open, whether frames flow and
+whether they are exactly 0.0.
+
+- **If slice 0 disproves the assumption** that the status read reflects this
+  bundle's TCC state (for example it reports Authorized while frames are
+  exact zeros after a denial): dictation stays correct, because silence is
+  never sent to Whisper (the filter cancels it). Only the text is less
+  precise: the zero-detection fallback shows its "or microphone access is
+  off" form for every exact-zero recording. Slice 0 reports this to the
+  coordinator, and §6.8 is reworded before slice 3 ships. If the request
+  call shows no prompt, slice 3 opens the device directly (which shows the
+  prompt) and treats exact zeros during OpeningMic as "Waiting for
+  microphone access".
 
 **Progress.** `Progress{RECEIVING}` is sent at most once per second during
 capture. `TRANSCRIBING{percent}` comes from whisper-rs 0.15.1
@@ -343,8 +476,10 @@ two cases:
   within one decoder step and the result is discarded. The test counts
   abort-callback hits.
 
-**Stalls.** During `RECEIVING`, no `Audio` for 3 s fails the capture with
-`STALLED`. After `Finish`, the client waits for `Result` for up to the
+**Stalls.** The agent's 3 s clock starts at `Started` (§2.2). From then,
+no `Audio` for 3 s fails the capture with `STALLED`: the callback stopped
+(device removed) or the link stalled. A device that is slow to open is
+covered by `OPEN_TIMEOUT` instead, and a muted device still sends frames. After `Finish`, the client waits for `Result` for up to the
 measured inference p99 at that length plus 10 s (slice 0 fixes the
 constants), then cancels with "Dictation timed out · retry".
 
@@ -404,9 +539,11 @@ atomically activated, with the source kept historical.
    uses Install (O2) or a file the owner places at the agent path. It is never
    a second import.
 7. **Adoption.** A model file at the agent path whose size or mtime does not
-   match the receipt (the owner placed or replaced it) is verified once like
-   a transfer (steps 3–4 on the file in place) and gets a new receipt with
-   `origin: placed`. Until then the status is `PREPARING`.
+   match the receipt (the owner placed or replaced it) counts as an install
+   (decided, C6). It is a one-time copy: the file is copied into the staging
+   name, steps 3–5 run on the staged copy (so the file cannot change between
+   check and use), and the copy is renamed over the placed file with a new
+   receipt, `origin: placed`. Until then the status is `PREPARING`.
 
 **Model install (owner decision O2).** If approved, `InstallModel` downloads
 the pinned upstream URL, the same one v6's error text prints
@@ -424,8 +561,8 @@ clicks, never automatically.
 | Inference | on one dedicated blocking thread, never the tonic runtime; Whisper's own worker count fixed (§3) | — |
 | Capture duration and bytes | 300 s, 19,200,000 bytes | `TOO_LONG` |
 | Frame size | 32,000 bytes, a multiple of 4 | `INVALID_AUDIO` |
-| Rate | `received_ms ≤ elapsed_since_Accepted + 2,000 ms` | `INVALID_AUDIO`. This stops a client pushing faster than real time |
-| Start and stall | `Start` within 2 s; no 3 s gap while receiving | `InvalidArgument`, `STALLED` |
+| Rate | `received_ms ≤ elapsed_since_Started + 2,000 ms` | `INVALID_AUDIO`. This stops a client pushing faster than real time |
+| Start, open and stall | `Start` within 2 s of the stream opening; `Started` within 10 s of `Accepted`; after `Started`, no 3 s gap | `InvalidArgument`, `MIC_TIMEOUT`, `STALLED` |
 
 There is no time-window quota, because the only admitted principal is the
 host's own owner and only one capture runs at a time (O8).
@@ -466,6 +603,71 @@ change it.
   recording is needed. The original origin is not reused.
 - If the link is lost while transcribing, the agent drops the job because the
   stream is gone. The client returns to idle with the same retry message.
+- **`stt_enabled` is live.** GPUI follows it through `HostSettings.Watch`
+  and the agent through its settings snapshot (v6 read it once at startup).
+  Turning it off makes the next toggle show "Dictation off". A capture the
+  agent has already accepted runs to its outcome. Turning it on makes
+  dictation available without a restart.
+
+### 2.12 One GPUI per root, without a client lock file (decided)
+
+Row W3 lists what the GPUI lifetime lock does today. After Stage 9 GPUI
+writes no lock file and creates no root directory. Its four jobs go as
+follows:
+
+- **Desktop-root lease (W3 d).** This goes with the writers it fences: the
+  task host (1(b), Stage 8 W8/W9), the desktop store (Stage 4 I11) and the
+  connect form (Stage 4 slice 3). The agent holds the source
+  `.task-host.lock` from activation on (Stage 4 §2.2), so Iced stays fenced.
+  Slice 0 reports a surviving `hold_source` as a Stage 4 or 1(b) gap.
+- **Recovery marker (W3 c).** Stage 6, with W4.
+- **GPUI root fence for `ActivateDesktopState` (W3 b).** The agent takes it.
+  For that one call it acquires the GPUI root's `.task-host.lock` itself
+  (`StateLock::acquire_named_in_existing_root`, on a blocking thread, held
+  only while it reads and hashes the files). The only programs that write
+  the GPUI root are GPUI builds older than Stage 4, and those hold that lock.
+  So a busy lock means an older GitTerm is running, and activation is
+  refused with "An older GitTerm is still running; quit it and retry". A
+  Stage 9 GPUI holds no lease and writes nothing there, so it needs no
+  fence. The agent advertises `desktop_fence_v1`. A Stage 9 GPUI that must
+  send `ActivateDesktopState` to an agent without it shows **Update agent**
+  and does not mount. That case only arises on a Mac that skipped Stage 4's
+  activation.
+- **Single instance (W3 a).** Normal launches (Dock, Finder, `open`, opening
+  a URL or a file) go through LaunchServices, which activates the running
+  GPUI instead of starting a second one. That is unchanged and needs no
+  code. A second **process** (running the binary directly, `open -n`, a
+  second copy of the bundle) is refused **by the agent**:
+  - Each GPUI sends `gitterm-gpui-instance: <uuid>`, its pid and its root
+    key (`live`, or `preview:<canonical Preview root>`) on its local-owner
+    `Lifecycle.Watch`, the stream Stage 8's `AgentHealth` holds open for
+    GPUI's whole life.
+  - The agent keeps one in-memory claim per root key while that stream is
+    open. A second instance with the same key gets
+    `FailedPrecondition{GPUI_ALREADY_RUNNING, pid}` on its `Handshake` and on
+    every local-owner call. It shows "GitTerm is already running", activates
+    the other process (`NSRunningApplication`, in process, by pid) and quits
+    without mounting.
+  - The claim ends when the stream ends. The kernel closes the socket when
+    the holder quits or crashes, so a relaunch is admitted at once.
+  - Live and Preview have different keys and still run side by side, as
+    today. After an agent restart the first instance to reconnect gets the
+    claim, and the other is refused on its reconnect.
+  - With the agent down, a second instance can start (today it could not;
+    §6.20). It mounts nothing that writes, because no client writer is left,
+    and the agent refuses it once the agent is back. Both processes may
+    append to `gpui.stderr.log` in that window. Rotation is a rename, so the
+    worst case is a lost log line.
+  - Capability `gpui_claim_v1`. Stage 9 GPUIs need the Stage 9 agent anyway
+    (the floor, §5 slice 5).
+- **Tests (slice 5):** `second_gpui_instance_refused_by_agent` (two fixture
+  clients with the same key: the second is refused; after the first stream
+  closes a new one is admitted; a Live and a Preview key are both admitted);
+  `gpui_creates_no_lock_file` (an isolated launch and quit leaves no
+  `.task-host.lock` and creates no directory except the `gpui.stderr.log`
+  directory); `activate_desktop_state_fenced_by_agent` (a fixture holding the
+  GPUI root lock as an older GPUI gets the refusal; with none, the agent
+  takes and releases the lock).
 
 ## 3. R4: bounded processing, latency and memory
 
@@ -476,7 +678,8 @@ chat):
 |---|---|---|
 | Chat or terminal event | Zero dictation work | 0 |
 | Idle, dictation enabled | No STT timers, threads or waits. One `WatchStatus` stream per installation, silent until a state change | 0 renders |
-| Captured audio | Per cpal callback, on the capture thread: downmix, resample and one bounded channel push, O(samples). Per 100 ms: one 6.4 kB gRPC message over loopback. Agent: one `Vec` append | 0 renders per frame |
+| Captured audio | Per cpal callback, on CoreAudio's I/O thread: downmix and one `try_send`, O(samples). On the capture thread: running statistics, incremental resample, framing, one queue push, O(samples) (§2.3). Per 100 ms: one 6.4 kB gRPC message over loopback. Agent: one `Vec` append | 0 renders per frame |
+| Connecting | One status read at the toggle (and one prompt request when not determined); one stream open | Only the indicator entity: one render per step change (at most 3) |
 | Recording indicator | 500 ms pulse | Only the indicator entity (today the whole `Shell`, D10). No pane renders |
 | Transcription | Agent: one job on the inference thread. Client: at most 10 progress events | Only the indicator entity, at most 10 renders |
 | Result | One insertion into the originating composer or PTY | That pane only |
@@ -512,8 +715,15 @@ the repository is public.
   length.
 - **Bar at each length:**
   - agent p50 ≤ baseline p50 + 100 ms, and agent p95 ≤ baseline p95 + 250 ms;
-  - `Start` → `Accepted` ≤ 20 ms p95, because the microphone opens after it
-    and a slow `Accepted` would clip the first word;
+  - **toggle to first captured sample**, compared with v6: the time from
+    the `SttToggle` action to the first cpal callback that delivers samples.
+    v6 measures `Recorder::start` on the UI thread to its first callback;
+    Stage 9 measures toggle → `Start` → `Accepted` → capture-thread spawn →
+    device open → first callback. Bar: Stage 9 p95 ≤ v6 p95 + 30 ms, with
+    authorization already granted, 20 runs on the same input device (the
+    loopback device slice 0 names; the mini has no built-in microphone).
+    Anything said before the first sample is lost in both builds, so this is
+    the number that decides whether the first word is clipped;
   - transcripts byte-identical to the baseline's;
   - **no starvation:** during a 60 s inference, the round trip of a byte
     through an agent PTY running `cat` stays within its idle p95 + 10 ms at
@@ -529,7 +739,9 @@ the repository is public.
 
 **Memory.**
 
-- **Client:** at most 2 s of frames queued (128 kB), plus cpal's own buffer.
+- **Client:** at most 2 s of 16 kHz frames in the send queue (128 kB) and
+  2 s of device-rate mono samples in the device channel (384 kB at 48 kHz),
+  plus cpal's own buffer.
   The v6 whole-recording f32 buffer goes: 57.6 MB at 300 s and 48 kHz today
   becomes about 0 MB. The silence statistics are three running numbers.
 - **Agent:** one capture at a time: at most 19.2 MB of f32, passed to Whisper
@@ -548,7 +760,11 @@ renders in 10 s, no pane renders.
 
 ## 4. The final client guard
 
-These checks run in CI unless marked gate machine. Each has a negative control
+**Where the checks run (decided).** CI runs only after merge, so it cannot
+gate a PR. G1–G4 are steps of `scripts/check-client-ownership.sh`, which the
+**local mini gate** (the root and GPUI gate run the coordinator starts on the
+mini before every PR) calls. CI runs the same script after merge as a
+second line. G5 runs on the mini (below). Each check has a negative control
 that proves it detects a violation.
 
 **Structure (decided).** Core's spawn, listen, watch and write entry points
@@ -561,39 +777,81 @@ the file page and artifact writers). Stage 9 adds the rest (slice 5):
 `preview::WriterLease::{claim_writer, replace_layout}`,
 `atomic_file::write_atomically`, `merge_plan::write_atomically`,
 `codex_exec::{Watcher, Libproc}`, `task_mcp::prepare_on`, the harness launch
-entry points, `find_watch`, and the `notify`, `warp` and `axum`
-dependencies, which move from `runtime` to `agent-host`. GPUI then cannot
-call them without enabling `agent-host`, and G1 proves it does not. G2 covers
-calls written directly in GPUI, and G4 the linked result.
+entry points, `remote::token::resolve_token_ref`,
+`git_facts::{run_git_records, git_text}`, `review::collect`'s git spawn,
+`issues::fetch_round`, `find_watch`, and the `notify`, `warp` and `axum`
+dependencies, which move from `runtime` to `agent-host`.
+**`gitterm-browser` gets the same structure** behind its existing
+`agent-host` feature (`crates/gitterm-browser/Cargo.toml`, which enables
+`gitterm-core/agent-host`): the Chrome launch, CDP and recording listeners,
+the MCP child, the recording spawn, the agent browser launch and the profile
+writes, and its direct `axum` dependency (`crates/gitterm-browser/Cargo.toml`,
+`axum = "0.8"`), which becomes optional under that feature. Whatever GPUI
+still needs from that crate (types and read-only
+helpers) stays outside the feature. GPUI then cannot call any of these
+without enabling `agent-host` on either crate, and G1 proves it does not.
+The core-side scan pins what is left outside the feature; G2 covers calls
+written directly in GPUI, and G4 the linked result.
 
-**G1 · Dependency graph** (`scripts/check-client-ownership.sh`, a CI step on
-macOS):
+**Core-side scan** (`tests/client_ownership_core_scan.rs`, slice 0, part
+of the guard from slice 6). It uses the same production-only parser as the
+§1.2 scan, over `crates/gitterm-core/src` and `crates/gitterm-browser/src`.
+It finds every spawn, listen, watch and write site, using G2's symbol list
+(processes, files, listeners, watchers, the async crates and `open`). A site
+inside an item or module gated by `#[cfg(feature = "agent-host")]` (or a
+feature that implies it) is skipped. Every other site must be a row of
+`gpui/ownership-guard/core-allowlist.toml`, keyed by file, enclosing
+function and pattern, with a reason. The reason is either "agent only, not
+yet gated" (it names the slice 5 move) or "reachable from GPUI" (it names the
+§1.2 row that owns the GPUI call). After slice 5 only the second kind may
+remain, and each of those rows must name a client-owned row. A site with no
+row fails, and so does a row with no site. The list of functions in this
+file is the §1.2 wrapper list. Negative control: a fixture source string
+with an ungated `tokio::process::Command::new` in a core function that has
+no row.
+
+**G1 · Dependency edges** (`scripts/check-client-ownership.sh`):
 
 - `cargo tree -i` cannot be used: on this lockfile, a package that is absent
   from the selected graph and a name that does not exist both exit 101 with
   "package ID specification … did not match any packages", the same code as
-  a real failure (checked on `9a312379`). G1 therefore runs the **whole**
-  graph and searches it:
-  `scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --workspace --locked --features stt -e normal,build --prefix none -f '{p}|{f}'`.
-  The command must exit 0 and its output must contain the `gitterm-gpui`
+  a real failure (checked on `9a312379`). A presence check is no good
+  either. `axum` reaches the GPUI graph through `tonic` and `gitterm-browser`,
+  and `notify` through `gpui-component`, so "no `axum` or `notify` line"
+  could never pass. Real use is G4's job and the core-side scan's.
+- G1 is therefore an **edge check**. It prints the whole graph with depth
+  prefixes:
+  `scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --workspace --locked --features stt -e normal,build --prefix depth -f '{p}|{f}'`.
+  The command must exit 0, and its output must contain the `gitterm-gpui`
   package line (a sanity check that the graph was printed). Any other exit
-  fails G1 as an error, distinct from a violation.
-- The output has no `whisper-rs`, `whisper-rs-sys`, `notify`, `warp` or
-  `axum` line, and the `gitterm-core` line's feature list has none of
+  fails G1 as an error, distinct from a violation. In a workspace each
+  package has one unified feature set, so its children are the same at every
+  occurrence. The parser reads them at the expanded occurrence (the lines at
+  depth d+1 after it, up to the next line at depth ≤ d).
+- **Edges:** neither `gitterm-core` nor `gitterm-browser` has a direct child
+  named `notify`, `warp`, `axum`, `whisper-rs` or `whisper-rs-sys`.
+- **Features:** the `gitterm-core` line's feature list has none of
   `agent-host`, `claude-native-host`, `acp-host`, `legacy-iced-host` or
-  `stt-inference`. The GPUI dev-dependencies enable some of these for tests;
-  `-e normal,build` excludes them (checked: today the line shows
+  `stt-inference`, and the `gitterm-browser` line's has no `agent-host`. The
+  GPUI dev-dependencies enable some of these for tests; `-e normal,build`
+  excludes them (checked: today the core line shows
   `codex-trust,default,runtime`).
+- **Crates GPUI must never link:** no `whisper-rs` or `whisper-rs-sys` line
+  anywhere in the GPUI graph. Nothing else in the graph pulls these, so
+  presence is the right check for them.
 - The `gitterm-terminal` line has no `test-local-pty` (P8).
 - The same full-graph search for `-p gitterm-mobile` finds no `cpal` or
   `whisper-rs`.
-- **Negative controls:** a fixture manifest with `gitterm-core/agent-host`
-  enabled, and one with `stt-inference`, must each fail as a violation; a
-  manifest path that does not exist must fail as an error.
+- **Negative controls:** fixture manifests with `gitterm-core/agent-host`
+  enabled, with `gitterm-browser/agent-host` enabled, with `stt-inference`,
+  and with a direct `notify` dependency added to a fixture copy of
+  `gitterm-core` must each fail as a violation. A manifest path that does not
+  exist must fail as an error.
 
 **G2 · Disallowed calls in shipped GPUI code.** This check is aware of cfg and
 resolves paths. Put `gpui/ownership-guard/clippy.toml` outside the default
-lookup, so normal `--all-targets` Clippy and tests are unaffected. CI runs:
+lookup, so normal `--all-targets` Clippy and tests are unaffected. The
+mini gate (and CI after merge) runs:
 
 ```
 CLIPPY_CONF_DIR=gpui/ownership-guard scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml \
@@ -608,7 +866,12 @@ That command covers lib and bin targets only, which is the shipped code,
   - processes: `std::process::Command::new`, `tokio::process::Command::new`,
     `std::os::unix::process::CommandExt::exec`, `libc::fork`, `libc::vfork`,
     `libc::posix_spawn`, `libc::posix_spawnp`, `libc::execve`,
-    `libc::execvp`;
+    `libc::execvp`, `async_process::Command::new`,
+    `smol::process::Command::new`;
+  - opening with the platform's opener as a process: `open::that`,
+    `open::that_detached`, `open::that_in_background`, `open::with`,
+    `open::with_detached` (`open` is in `gpui/Cargo.lock`; GPUI uses
+    `cx.open_url`, Stage 8 E3/E4);
   - providers (PI-CHATS): the provider and launch entry points in
     `gitterm_core::harness::local_launch`, `gitterm_core::harness::claude`,
     `gitterm_core::codex_runner`, `gitterm_core::codex_exec`, and the Pi
@@ -618,7 +881,11 @@ That command covers lib and bin targets only, which is the shipped code,
     `std::fs::File::set_permissions`,
     `std::fs::OpenOptions::{write, append, create, create_new, truncate}`,
     `std::fs::{create_dir, create_dir_all, rename, copy, hard_link, set_permissions, remove_file, remove_dir, remove_dir_all}`,
-    `std::os::unix::fs::symlink`, `libc::open`, `libc::openat`;
+    `std::fs::DirBuilder::create`, `std::os::unix::fs::symlink`,
+    `libc::open`, `libc::openat`;
+  - files (async-fs, smol): `async_fs::{write, copy, rename, create_dir, create_dir_all, hard_link, remove_file, remove_dir, remove_dir_all}`,
+    `async_fs::File::create`, `async_fs::OpenOptions::new`,
+    `async_fs::DirBuilder::create`, and their `smol::fs::` re-exports;
   - files (tokio): `tokio::fs::{write, copy, rename, create_dir, create_dir_all, hard_link, symlink, set_permissions, remove_file, remove_dir, remove_dir_all}`,
     `tokio::fs::File::create`, `tokio::fs::OpenOptions::new`;
   - files (tempfile): `tempfile::tempfile`, `tempfile::tempfile_in`,
@@ -633,7 +900,9 @@ That command covers lib and bin targets only, which is the shipped code,
   - listeners: `std::net::TcpListener::bind`, `tokio::net::TcpListener::bind`,
     `std::net::UdpSocket::bind`, `tokio::net::UdpSocket::bind`,
     `std::os::unix::net::UnixListener::bind`,
-    `tokio::net::UnixListener::bind`, `warp::serve`, `axum::serve`,
+    `tokio::net::UnixListener::bind`, `async_net::TcpListener::bind`,
+    `async_net::UdpSocket::bind`, `async_net::unix::UnixListener::bind`,
+    their `smol::net::` re-exports, `warp::serve`, `axum::serve`,
     `gitterm_core::log_server::start_server`,
     `gitterm_core::log_server::start_server_on`;
   - watchers: `notify::recommended_watcher`,
@@ -643,9 +912,13 @@ That command covers lib and bin targets only, which is the shipped code,
   - every writer, launcher and timer symbol already listed by the 1(b), 3, 4,
     6, 7 and 8 guards, so one list covers them all.
 - **`disallowed-types`:** `whisper_rs::WhisperContext`,
-  `std::process::Command`, `tokio::process::Command`, `std::net::TcpListener`,
-  `std::net::UdpSocket`, `tokio::fs::File`, `tempfile::NamedTempFile`,
-  `tempfile::TempDir`.
+  `std::process::Command`, `tokio::process::Command`,
+  `async_process::Command`, `std::net::TcpListener`, `std::net::UdpSocket`,
+  `async_net::TcpListener`, `tokio::fs::File`, `async_fs::File`,
+  `std::fs::DirBuilder`, `tempfile::NamedTempFile`, `tempfile::TempDir`.
+- **`gitterm-browser`** is a GPUI dependency, so its callable entry points
+  are on the list too: the functions the core-side scan pins for that crate
+  and every item behind its `agent-host`.
 - **The list is pinned.** `client_ownership_clippy_list_is_complete` parses
   `gpui/ownership-guard/clippy.toml` and fails unless it contains every path
   above plus the earlier guards' lists, held as a constant in the test.
@@ -663,10 +936,13 @@ That command covers lib and bin targets only, which is the shipped code,
   `disallowed_types`) directly on a function or a statement.
   `tests/client_ownership_guard.rs` lists every such attribute and fails on
   any whose row is not in its reviewed `CLIENT_OWNED` table (file, symbol,
-  reason). The initial table is: `S/os_activation.rs` (`/bin/launchctl`,
-  `print`/`bootstrap`/`kickstart` only, Stage 8 §3.3), `G/stderr_log.rs`
-  (W1), the Safe Mode marker in `S/safe_mode.rs` (W2) and the single-instance
-  lock in `S/lifetime.rs` (W3). The recovery marker is not in it (W4). The
+  reason). The table matches Stage 8's: **one call**, `S/os_activation.rs`
+  (`/bin/launchctl`, `print`/`bootstrap`/`kickstart` only, Stage 8 §3.3),
+  and **two files**, `G/stderr_log.rs` (W1, `gpui.stderr.log` and its
+  rotation) and the Safe Mode marker in `S/safe_mode.rs` (W2). There is no
+  third file: the lifetime lock is gone (W3, §2.12) and the recovery marker
+  is Stage 6's (W4). The Preview compatibility spawn is not in it either
+  (slice 5 deletes it). The
   test also fails if a table row no longer exists, so the table cannot go
   stale. It **rejects** any other way of silencing the lints in production
   code: an inner `#![allow(…)]`, an `allow` on a `mod`, `impl` or `use`
@@ -676,8 +952,10 @@ That command covers lib and bin targets only, which is the shipped code,
 - **Negative controls:** a fixture crate,
   `tests/fixtures/ownership-guard-negative`, with one planted
   `Command::new`, one `tokio::fs::write`, one `NamedTempFile::persist`, one
-  `UdpSocket::bind` and one `Transcriber::load`, linted with the same
-  `CLIPPY_CONF_DIR`, must report all five. Fixture source strings for the
+  `UdpSocket::bind`, one `Transcriber::load`, one
+  `async_process::Command::new`, one `async_fs::write`, one `open::that` and
+  one `std::fs::DirBuilder::create`, linted with the same `CLIPPY_CONF_DIR`,
+  must report all nine. Fixture source strings for the
   exception and timer checks (a module-level allow, a `cfg_attr` allow, an
   `expect`, an `allow(clippy::all)`, a timer loop not in the table) must each
   fail.
@@ -704,20 +982,29 @@ That command covers lib and bin targets only, which is the shipped code,
 
 **G4 · Shipped binary and bundle.**
 
-- **Every PR** (CI, on the binary from the existing "GPUI release and
-  bundle (macOS only)" step, `.github/workflows/ci.yml:56`):
-  `nm -u` on `gitterm-gpui` lists its imported symbols. Against a reviewed
-  allowlist (`gpui/ownership-guard/imports.txt`), the check fails on any
-  import from the watched set: `posix_spawn`, `posix_spawnp`, `fork`,
-  `vfork`, `execve`, `execvp`, `FSEventStreamCreate`, `kqueue`, `bind`,
-  `listen`, `xpc_connection_create`, `LSOpenCFURLRef`. std's
-  `process::Command` imports the spawn family together, so while
-  `S/os_activation.rs` exists the allowlist keeps `posix_spawnp` and the
-  symbols that come with it, with that reason; G4 cannot tell launchctl from
-  another spawn, and G2 and G5 do. It catches a new kind of call (a watcher,
-  a listener, an XPC launch) that reaches the binary by any path, including a
-  dependency. Slice 0 records today's import set; slice 6 pins the reduced
-  one.
+- **Imports** (mini gate on every PR, on the release binary the gate builds
+  with `scripts/bundle-gpui.sh`; CI repeats it after merge on the binary
+  from the "GPUI release and bundle (macOS only)" step,
+  `.github/workflows/ci.yml:56`): `nm -u` on `gitterm-gpui` lists its
+  imported symbols. The check fails on any import from the **watched set**:
+  `FSEventStreamCreate` (and `FSEventStreamCreateRelativeToDevice`),
+  `listen`, `accept` (and `accept$NOCANCEL`), the `xpc_connection_create`
+  family (`xpc_connection_create`, `xpc_connection_create_mach_service`,
+  `xpc_connection_create_from_endpoint`), and the LaunchServices open family
+  (`LSOpenCFURLRef`, `LSOpenFromURLSpec`, `LSOpenFromRefSpec`,
+  `LSOpenURLsWithRole`), unless the symbol is in the reviewed allowlist
+  `gpui/ownership-guard/imports.txt` with a reason.
+- **Not watched:** `kqueue` and the spawn family (`posix_spawn`,
+  `posix_spawnp`, `fork`, `vfork`, `execve`, `execvp`). Today's binary
+  imports them through std, tokio and GPUI's own run loop, so an import
+  check cannot tell a new use from an old one. G2, the core-side scan and G5
+  cover them. `bind` is not watched either, because outbound sockets import
+  it too; `listen` and `accept` mark a listener.
+- G4 catches a new kind of call (a watcher, a listener, an XPC launch, a
+  LaunchServices open outside `NSWorkspace`) that reaches the binary by any
+  path, including a dependency. Slice 0 records today's import set, and any
+  watched symbol it already contains becomes an allowlist row with its
+  owner, or a finding for the coordinator. Slice 6 pins the list.
 - **Bundle** (an extension of `scripts/verify-gpui-bundle.sh`):
   - `nm -a "$APP/Contents/MacOS/gitterm-gpui"` has no `whisper_init`,
     `whisper_full` or `ggml_init` symbols. The bundled agent binary must have
@@ -726,33 +1013,52 @@ That command covers lib and bin targets only, which is the shipped code,
   - `codesign -d --entitlements -` shows no entitlement beyond today's.
   - No `*.bin` model file in the bundle.
 - **Negative controls:** the import check on a fixture binary that calls
-  `FSEventStreamCreate`, and the bundle check on the last pre-Stage-9 bundle
-  (whisper symbols), must fail.
+  `FSEventStreamCreate`, and one that calls `listen` and `accept`, must fail.
+  The bundle check on the last pre-Stage-9 bundle (whisper symbols) must
+  fail.
 
 **G5 · Runtime process audit** (`scripts/audit-client-runtime.sh`).
 
-- **When (decided).** On the gate machine, as a **pre-merge step for every
-  PR touching `gpui/`, `crates/gitterm-core/` or `Cargo.lock`**, and for the
-  release proof. The coordinator runs it and acts on failures. eslogger needs
-  root and Full Disk Access for the terminal, which the owner grants once
-  (O9).
+- **When (decided).** On the gate machine (the mini), once per batch gate
+  for PRs touching `gpui/`, `crates/gitterm-core/`, `crates/gitterm-browser/`,
+  `proto/` or `Cargo.lock` (those are the trigger paths), and for the release
+  proof. The coordinator runs it and acts on failures. eslogger needs root
+  and Full Disk Access. The owner grants Full Disk Access to the gate
+  terminal once, and adds a passwordless sudoers entry on the mini that is
+  limited to `/usr/bin/eslogger` (O9). The script runs `sudo -n eslogger` and
+  fails as an error, not a pass, if sudo asks for a password.
+- **Run time.** The per-PR run is 13 scenarios × 4 agent states, at about
+  20 s each (launch to ready about 5 s, scenario about 10 s, quit about 3 s,
+  post-filter about 2 s), plus a 10 s idle phase per state: about 18 minutes.
+  The script has a hard cap of 30 minutes and fails as an error past it. The
+  release proof adds the dictation scenario (4 states, about 40 s each) and
+  the 65 s idle phase per state: about 25 minutes in all. Slice 6 records the
+  measured times in its PR.
 - **Setup.** It launches the **shipped** GPUI binary with isolated `HOME`,
   `GITTERM_V6_CONFIG_DIR`, `GITTERM_GPUI_CONFIG_DIR`,
   `GITTERM_V6_AGENT_CONFIG_DIR` and `TMPDIR` under `$D`. The audit, standing
   in for the OS supervisor, starts an isolated agent; GPUI does not. The UI is
   driven with the existing isolated-HOME, AX and CGEvent-by-PID recipe.
 - **Processes and files (authoritative).** Run
-  `sudo eslogger exec fork create rename unlink close open` filtered to the
-  GPUI PID and its descendants. The audit fails on:
+  `sudo -n eslogger exec fork create rename unlink close open link clone copyfile truncate --format json`
+  for the whole scenario. eslogger has no PID filter, so it records every
+  process. **After capture** the script keeps the events whose process is the
+  GPUI PID or a descendant (the descendant set is built from the captured
+  `fork` and `exec` events, by audit token, so a reused PID is not
+  confused). **Dropped events are an error:** a gap in the messages'
+  `global_seq_num` (or in a process's `seq_num`) fails the run as an error,
+  not a pass, because a dropped event could be the violation. The audit fails
+  on:
   - any `exec` or `fork` whose parent is GPUI, except the fixture
     `launchctl` that `S/os_activation.rs` runs (its path and arguments are
     checked against the three allowed vectors);
-  - **any** `create`, `rename`, `unlink` or `close`-with-modification by
-    GPUI outside the framework allowlist, wherever it is. The allowlist is
-    path prefixes, each with a reason: `~/Library/Caches/com.cree8.gitterm.gpui`,
-    `~/Library/WebKit/…`, Saved Application State, and under `$D` exactly
-    `gpui.stderr.log` (and its rotation), the Safe Mode marker and the
-    single-instance lock. Keychain writes run in `securityd`, not GPUI;
+  - **any** `create`, `rename`, `unlink`, `link`, `clone`, `copyfile`,
+    `truncate` or `close`-with-modification by GPUI outside the framework
+    allowlist, wherever it is. The allowlist is path prefixes, each with a
+    reason: `~/Library/Caches/com.cree8.gitterm.gpui`, `~/Library/WebKit/…`,
+    Saved Application State, and under `$D` exactly `gpui.stderr.log` (and
+    its rotation) and the Safe Mode marker. There is no lock file (§2.12).
+    Keychain writes run in `securityd`, not GPUI;
   - any GPUI `open` of a `models/*.bin` file.
 - **Launches through LaunchServices or XPC.** `cx.open_url` (a URL or file
   click, Stage 8 E3) asks LaunchServices, and launchd runs the target, so
@@ -761,11 +1067,11 @@ That command covers lib and bin targets only, which is the shipped code,
   ES `responsible_audit_token`; slice 0 confirms eslogger prints it on the
   gate machine) and fails on any that is not the scenario's own click target.
   Where the OS does not report a responsible process, such launches are out
-  of the audit's reach; G2 (no direct spawn) and G4 (no
-  `xpc_connection_create` or `LSOpenCFURLRef` import beyond the allowlist)
-  cover them.
-- **Cross-check without root**, in CI on every PR touching `gpui/`,
-  `crates/gitterm-core/` or `Cargo.lock`:
+  of the audit's reach; G2 (no direct spawn) and G4 (no XPC or LaunchServices
+  open import beyond the allowlist) cover them.
+- **Cross-check without root, in CI after merge.** Hosted runners give no
+  Accessibility permission, so the UI cannot be driven there. The CI
+  cross-check is reduced to **launch, idle and quit**:
   - sample GPUI's descendants every 25 ms (`proc_listchildpids` through a
     small `examples/process_audit.rs`);
   - snapshot and diff the whole isolated `HOME` tree before and after;
@@ -777,12 +1083,16 @@ That command covers lib and bin targets only, which is the shipped code,
 - **Scenarios**, each with the agent enabled, unavailable, outdated and
   restarted mid-run: startup; open a workspace; new chat; terminal; Find; open
   a file and an artifact; Open in browser; Open in editor; attach an image;
-  Preview mode; Safe Mode; Start agent (fake activation); dictation; quit.
-  - The dictation scenario on the gate machine plays a `say` phrase through
-    the speakers while the AX driver presses the shortcut. It asserts that the
-    only `Dictate` stream reaches the loopback endpoint, that a remote
-    workspace's fake remote agent receives no `Dictation` call, and that the
-    text lands in the composer.
+  Preview mode (with the agent unavailable or outdated it must show the
+  read-only panel and spawn nothing); Safe Mode; Start agent (fake
+  activation); quit. That is the per-PR set.
+- **Dictation scenario (decided): release proof only, on the mini, never on
+  the laptop.** The mini plays a `say` phrase into the loopback device slice
+  0 names (a virtual output looped to the default input; the speakers stay
+  muted) while the AX driver presses the shortcut. It asserts that the only
+  `Dictate` stream reaches the loopback endpoint, that a remote workspace's
+  fake remote agent receives no `Dictation` call, and that the text lands in
+  the composer.
 - **Idle phase:** 10 s with zero GPUI file events, zero children and zero
   listeners, and GPUI CPU time within the desktop budget. A 10 s window
   cannot see loops with a longer period: the 15 s loops (B2, B9) and the
@@ -792,16 +1102,20 @@ That command covers lib and bin targets only, which is the shipped code,
 - **Negative control:** the same matrix run against the last v6 release
   bundle must report its known violations, which the script names: it opens
   the model file, starts the Preview agent child, spawns `osascript` for a
-  notification, and writes `settings.json` on a theme change. If it reports
-  none, the audit is broken.
+  notification, writes `settings.json` on a theme change, and creates
+  `.task-host.lock`. If it reports none, the audit is broken. A second
+  control truncates a captured log to make a `global_seq_num` gap and must
+  fail as an error.
 
 **Release proof** (master plan, run and recorded in the Stage 9 PR):
 
-1. G1–G4 pass in CI on the merged head for every supported client, including
-   Preview and Safe Mode builds, and the 1(b)–8 guards still pass. The
+1. G1–G4 and the core-side scan pass in the local mini gate on the release
+   head, and again in CI after merge, for every supported client, including
+   Preview and Safe Mode builds. The 1(b)–8 guards still pass. The
    Stage 2 packaging guard confirms that no Iced entry point (D14) ships.
-2. G5 passes for the full scenario matrix, with the 65 s idle phase. Its
-   negative control fails as expected. Allowed exceptions are only the
+2. G5 passes on the mini for the full scenario matrix, the dictation
+   scenario included, with the 65 s idle phase and no dropped events. Its
+   negative controls fail as expected. Allowed exceptions are only the
    `CLIENT_OWNED` rows, OS-protected connect credentials, framework caches
    and the iOS OS input path.
 3. **Client-closed proof.** With every client closed, restart the agent
@@ -827,21 +1141,22 @@ its slice is reverted.
 
 | # | Slice | Contents | Tests that fail on revert |
 |---|---|---|---|
-| 0 | Precondition, measurement and inventory test | Merge `origin/v6`; the precondition checks above; measure the in-process latency and memory baseline (§3, `examples/stt_bench.rs`, development only) and the launchd-started candidate's environment; confirm the TCC silence behaviour (§2.5); pin the `ggml-base.en.bin` digest; record the iOS recognizer configuration; resolve G2's symbol paths; record G4's current import set; check whether `src/main.rs` still compiles (G3); check P11 and W12 reachability. Add `tests/client_ownership_inventory.rs`: it runs the §1.2 scan and compares the sites with `gpui/ownership-guard/inventory.toml` (one row per site, keyed by file, enclosing function and pattern, with its owner) | `client_ownership_inventory_has_an_owner_for_every_site`: fails on a site with no row, on a row with no site, and on a row whose owner is an earlier stage (reported as that stage's gap). Its negative control plants an unlisted `Command::new` in a fixture source string |
+| 0 | Precondition, measurement and inventory test | Merge `origin/v6`; the precondition checks above (P2's recorded vector included); measure the in-process latency and memory baseline (§3, `examples/stt_bench.rs`, development only), v6's toggle-to-first-sample time, and the launchd-started candidate's environment; name the mini's loopback input device for §3 and G5; build the microphone probe bundle and record the TCC results (§2.5); pin the `ggml-base.en.bin` digest; record the iOS recognizer configuration; resolve G2's symbol paths; record G4's current import set; check whether `src/main.rs` still compiles (G3); check P11 and W12 reachability, and whether `hold_source` and the recovery marker survive (W3, W4). Add `tests/client_ownership_inventory.rs`: it runs the §1.2 scan and compares the sites with `gpui/ownership-guard/inventory.toml` (one row per site, keyed by file, enclosing function and pattern, with its owner). Add `tests/client_ownership_core_scan.rs` and `core-allowlist.toml` (§4), from which the §1.2 wrapper list is derived | `client_ownership_inventory_has_an_owner_for_every_site`: fails on a site with no row, on a row with no site, and on a row whose owner is an earlier stage (reported as that stage's gap). Its negative control plants an unlisted `Command::new` in a fixture source string. `core_scan_pins_every_ungated_site` (negative control: an ungated `tokio::process::Command::new` with no row) |
 | 1 | Core feature split and streaming framing | `gitterm-core`: `stt-capture = [cpal]` (`Recorder`, downmix, incremental resampler, f32 framer, running stats) and `stt-inference = [whisper-rs]` (`Transcriber`, with progress and abort hooks and the explicit thread count). `stt` = both, kept only while Iced compiles. No behaviour change | `chunked_resampler_matches_whole_buffer` (random input at 44.1/48/16 kHz, arbitrary chunk splits, bitwise-equal f32); `running_stats_match_should_transcribe` (the threshold edge cases from `C/dictation.rs:347-358`); `f32_framer_emits_100ms_frames_and_flushes_tail`; `transcriber_sets_v6_thread_count`; `capture_feature_builds_without_whisper` (CI `cargo check -p gitterm-core --no-default-features --features stt-capture`) |
 | 2 | Agent `Dictation` service (additive) | Proto, service, status and watch, admission, quotas, the inference thread at `USER_INITIATED`, the one-time transfer and adoption, capability `dictation_v1`. No client uses it yet | `dictation_admits_only_local_owner` (shared bearer on loopback and remote, phone, wrong token); `start_refused_before_accept_when_disabled_missing_incompatible_preparing`; `second_start_gets_already_active` (while receiving and while transcribing); `limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long_and_faster_than_realtime`; `stall_fails_capture_after_3s`; `cancel_aborts_inference` (abort-callback count > 0, no `Result`); `dropped_stream_frees_buffer`; transfer: `transfer_refuses_symlink_hardlink_wrong_owner_bad_magic`, `transfer_resumes_after_interrupt`, `receipt_prevents_second_import`, `deleted_agent_model_is_missing_not_reimported`, `placed_model_adopted_once`; `status_start_loads_no_model` (instrumented load count 0 across 10 service starts with a receipt); `audio_never_persisted` (scan the agent root and log for a fixture byte signature after 20 captures); `transcript_text_not_logged`; `rss_returns_after_jobs`; `status_watch_emits_only_on_change`; `transcript_matches_in_process` (the §3 fixtures, byte-identical) |
 | 2i | Model install (only if O2 is approved) | `InstallModel` and `CancelInstall`: pinned URL and digest, staging, trial load, resume, progress | `install_refuses_digest_mismatch`; `install_resumes_partial`; `install_cancel_leaves_inactive`; `install_requires_local_owner`. All use a local HTTP fixture with no external network |
-| 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase (§2.4); the microphone opens after `Accepted`; capture ID binding; the permission states (§2.5); `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (second toggle aborts, focus change keeps the origin, closed origin cancels on `Accepted`, no `Accepted` in 2 s times out; engine `start` count 0 in each); `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `denied_microphone_zero_frames_cancel_and_show_reason`; `permission_prompt_zero_prefix_then_speech_transcribes`; `client_stall_cancels_after_2s_of_frames`; `link_loss_stops_capture_discards_and_offers_retry`; `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `late_or_duplicate_result_inserted_once`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_300s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
+| 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase with its three steps (§2.4) and `Started`; the microphone opens after `Accepted`; capture ID binding; the in-process authorization status and request, and the zero-frame fallback (§2.5); the origin-release observation; the quit drain; `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (in each step: a second toggle aborts, focus change keeps the origin, a closed origin cancels, no `Accepted` in 2 s and no `Started` in 10 s time out; engine `start` count 0 before `Accepted`, stream dropped on its thread after); `agent_stall_clock_starts_at_started` (a fake device that takes 5 s to deliver its first callback is not `STALLED`; one that stops after `Started` is, after 3 s); `indicator_text_per_connecting_step`; `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `running_stats_use_pre_resample_samples`; `denied_status_never_opens_device` (Denied and Restricted: engine `start` count 0, settings action shown); `not_determined_requests_before_start` (no `Start` until the fake request answers; a grant then records; a refusal shows the denied text; a toggle during the prompt returns to `Idle`); `muted_or_virtual_device_zero_frames_show_device_text` (Authorized, exact zeros: the fallback text, `Cancel` at stop, no `STALLED`); `unreadable_status_falls_back_to_zero_detection`; `client_stall_cancels_when_send_queue_full`; `link_loss_stops_capture_discards_and_offers_retry`; `closing_origin_during_recording_stops_capture`; `quit_during_capture_cancels_within_1s`; `stt_enabled_follows_host_settings_live` (off: next toggle shows "Dictation off"; an accepted capture finishes; on again: available without restart); `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `late_or_duplicate_result_inserted_once`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_300s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
 | 4a | Recreate directory and resume (W11) | `RecreateDirectory` becomes a flag on the agent's resume request. The agent runs `create_dir_all` on the recorded cwd, as GPUI does today; no new catalog containment (decided) | `recreate_resume_creates_dir_in_agent_only` (GPUI under an isolated `TMPDIR` and `HOME` creates nothing; the fixture agent records the create); `recreate_resume_needs_agent` |
 | 4b | Unowned client work (P6, P11, B3) | P6: the agent's PR review action returns the review checkout directory; GPUI no longer calls `gh_identity`. P11: the external-run watch is deleted, or moved to the agent's chat runtime if slice 0 found it reachable. B3: run-tab URL detection runs on the tab's terminal output change and notifies the bottom panel only; the 2 s poll goes | `review_checkout_resolved_by_agent` (GPUI spawns nothing; fixture agent records the request); `gpui_has_no_external_run_watch` (or `codex_exec_runs_observed_by_agent` if moved); `run_tab_url_detected_on_output_without_poll` (no timer; one bottom-panel render per detection, zero `Shell` renders) |
-| 5 | Stage 9 floor and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: the Preview compatibility spawn in `S/chat/preview_agent.rs` (P3) and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). Move core's spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure) | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_preview_agent_v1_shows_update_agent` (no child process; descendant sampling); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `no_stage9_floor_markers_remain` (counts 0); `core_host_entry_points_need_agent_host` (compile probes: each gated function fails to build in a fixture crate without `agent-host`) |
-| 6 | Final guard | G1–G4 in CI, with negative controls; G5 script and its cross-check; the `CLIENT_OWNED` table; the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
+| 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
+| 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 script on the mini (sudoers check, PID filter, drop detection, run-time cap) and its CI launch, idle and quit cross-check; the `CLIENT_OWNED` table (one call, two files); the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
 | 7 | Release proof | Run and record §4 "Release proof" 1–6 | (evidence, recorded in the PR) |
 
 Slices 1, 2 and 2i are additive. Slice 3 is the dictation cutover. Slices
-4a, 4b and 5 are independent of slice 3 and of each other, and each is a
-separate PR; they touch different files and can run in parallel. Slice 6
-needs 3, 4a, 4b and 5. Attachments and turn snapshots are Stage 8's (D8, M1),
+4a, 4b and 5 are independent of slice 3 and of each other in content, and
+each is a separate PR. Slices 3, 4b and 5 all edit `S/lib.rs` (the
+dictation setup, the run-tab poll, the lifetime startup), so no two of them
+run at once; 4a can run beside any of them. Slice 6 needs 3, 4a, 4b and 5. Attachments and turn snapshots are Stage 8's (D8, M1),
 so no Stage 9 slice touches them.
 
 ## 6. Behaviour changes versus v6
@@ -863,18 +1178,22 @@ so no Stage 9 slice touches them.
    grew with the recording.
 6. **Link loss discards the recording.** An interrupted capture or
    transcription shows "retry", and the audio is gone. v6 had no link to lose.
-7. **A stalled agent cancels the recording after 2 s.** When 2 s of frames
-   cannot be sent, capture stops with "Dictation stalled · retry". v6
-   buffered locally and never stalled.
-8. **Microphone permission is explained.** While the macOS prompt is up the
-   indicator says it is waiting for access; a denied microphone ends with
-   "No microphone input" and **Open settings**. v6 printed a stderr note.
+7. **A stalled agent cancels the recording.** When the send queue is full,
+   2 s of audio is waiting unsent, and capture stops with "Dictation stalled
+   · retry". v6 buffered locally and never stalled.
+8. **Microphone permission is explained.** GPUI reads the authorization
+   status itself. The first time, it asks for access before recording, and
+   the indicator says it is waiting for access. When access is off, nothing
+   records, and the indicator says so with **Open settings**. v6 recorded
+   silence and printed a stderr note.
 9. **Progress while transcribing.** The indicator shows a percentage instead
    of v6's static "…". Cancelling (closing the target pane) stops Whisper
    instead of letting it finish.
-10. **The microphone opens after the agent accepts.** This adds at most 20 ms
-    (p95 bar) before capture starts. A toggle during that moment cancels
-    without opening the microphone.
+10. **The microphone opens after the agent accepts.** From the toggle to the
+    first captured sample takes at most 30 ms longer than v6 at p95 (the §3
+    bar). Until the first sample the indicator shows "Starting…" rather than
+    the recording state. A toggle during that moment cancels, and no audio is
+    sent.
 11. **Pulse redraws.** The recording pulse no longer redraws the whole window.
 12. **Recreate directory & resume** is done by the agent, so it needs the
     agent. Which directories it recreates is unchanged.
@@ -882,17 +1201,47 @@ so no Stage 9 slice touches them.
     agent ("Update GitTerm"). The legacy `ReadFile` and file-listing shapes
     are refused for every caller, so an older GitTerm on another Mac can no
     longer read this host's files; only the folder picker's directory
-    listing stays. A Stage 9 Preview never starts its own agent: an installed
-    agent without `PreviewAgent` shows **Update agent**.
+    listing stays. In the other direction nothing changes: a Stage 9 GitTerm
+    still reads files on an older remote Mac through that Mac's agent (R1).
+    **Preview stops working on a Mac with no agent installed, or with an
+    agent older than Stage 8.** A Stage 9 Preview never starts its own
+    agents. In both cases it shows Stage 8's read-only panel ("Preview needs
+    the GitTerm agent. Start it from GitTerm.", with **Show agent log**), and
+    it offers no **Start agent**, **Update agent** or **Update now** in any
+    state. The fix is to install or update GitTerm itself. With Stage 8,
+    Preview started its own bundle's agents in both cases.
 14. **URL clicks in the terminal window open through the platform**, not a
     `/usr/bin/open` process (Stage 8 E4). The guard keeps it so.
 15. **Notifications no longer spawn `osascript`** (Stage 7 N12, its behaviour
     change 5). The guard keeps it so.
 16. **`gpui.stderr.log` stays** as GPUI's one diagnostic file (Stage 8 D9),
-    now named in the guard's client-owned table, with the Safe Mode marker
-    and the single-instance lock.
+    now named in the guard's client-owned table, with the Safe Mode marker.
+    GPUI writes no lock file (§2.12).
 17. **Bottom run tabs find their URL without a 2 s poll**, and finding it no
     longer redraws the whole window.
+18. **`stt_enabled` takes effect live.** Turning dictation off or on in
+    settings applies at once, with no restart. v6 read it once at startup. A
+    recording already accepted when it is turned off still finishes.
+19. **Closing the origin pane during recording stops capture.** The
+    microphone closes at once and nothing is sent. v6 kept recording until
+    the toggle, transcribed, and then dropped the text because the pane was
+    gone.
+20. **A second GitTerm process is refused by the agent, not by a lock
+    file.** Normal launches still bring the running window forward. A second
+    process started directly shows "GitTerm is already running", brings the
+    first forward and quits. With the agent down a second process can start
+    (v6 refused it with "GitTerm state root is already in use"). It can do
+    nothing without the agent, and it is refused once the agent is back.
+21. **A slow microphone is not a stall.** A device that takes several
+    seconds to start (a Bluetooth headset switching profile) shows
+    "Starting…" for up to 10 s, then "Microphone didn't start · retry".
+    `STALLED` applies only after audio has started and then stops for 3 s.
+    v6 had no timeout and blocked the UI thread during the open.
+22. **A muted or silent device is named.** When the device delivers exact
+    silence (a hardware mute, or a virtual device with nothing playing into
+    it), the indicator says "No sound from ‹device› · it may be muted, or a
+    virtual device with nothing playing into it". v6 printed a generic
+    stderr note about microphone permission.
 
 ## 7. Decisions
 
@@ -903,19 +1252,24 @@ so no Stage 9 slice touches them.
 | O3 | Maximum recording length | **300 s** (19.2 MB of f32). Long enough not to cut normal dictation, and it bounds agent memory. v6 had no limit | Owner |
 | O4 | `stt_model_path` | **Keep it ignored, as v6 is**, and keep round-tripping it (Stage 4). Honouring it now would change which model loads | Coordinator |
 | O5 | Transfer acceptance | **Format check plus trial load. Record the digest; do not require the known one.** A custom Whisper model at the v6 path keeps working. Install alone pins the digest | Coordinator |
-| O6 | Preview's agent | *Decided:* follow Stage 8's local-owner `PreviewAgent` stream (D11). Stage 9 deletes the `STAGE9-FLOOR` compatibility spawn and the legacy read handlers (slice 5) | Coordinator, decided |
-| O7 | Client runtime files and calls | *Decided:* the Safe Mode marker, the single-instance lock, `gpui.stderr.log` (Stage 8 D9) and `S/os_activation.rs` (launchctl `print`/`bootstrap`/`kickstart`, Stage 8 §3.3) are the `CLIENT_OWNED` table, allowed in G2 and G5. The recovery marker follows Stage 8 W6 (Stage 6) and is not an exception | Coordinator, decided |
+| O6 | Preview's agent | *Decided:* follow Stage 8's local-owner `PreviewAgent` stream (D11). Stage 9 deletes both `STAGE9-FLOOR` compatibility spawns (P1, P2), both branches that choose them, and the legacy read handlers (slice 5) | Coordinator, decided |
+| O7 | Client runtime files and calls | *Decided:* `CLIENT_OWNED` matches Stage 8: `S/os_activation.rs` (launchctl `print`/`bootstrap`/`kickstart`, Stage 8 §3.3) and two files, `gpui.stderr.log` (Stage 8 D9) and the Safe Mode marker (W7). The recovery marker follows Stage 8 W6 (Stage 6) and is not an exception. There is no lock file (C9) | Coordinator, decided |
 | O8 | A time-window STT quota | **None.** Only the host's own owner is admitted, and one capture runs at a time | Coordinator |
-| O9 | Run eslogger (root, Full Disk Access) on the gate machine for G5 | **Yes.** It is the only check that catches short-lived spawns and writes made by dependencies. The owner grants Full Disk Access once. CI runs the non-root cross-check | Owner (one-time action) |
+| O9 | Run eslogger on the mini for G5 | **Yes.** It is the only check that catches short-lived spawns and writes made by dependencies. It needs two one-time owner actions on the mini: Full Disk Access for the gate terminal, **and** a passwordless sudoers entry limited to `/usr/bin/eslogger` (for example `/etc/sudoers.d/gitterm-eslogger`, edited with `visudo`). CI runs only the launch, idle and quit cross-check | Owner (one-time action) |
 | O11 | If the latency bar fails only under launchd | **Measure first; do not pre-empt.** If it fails, the options are a lower Whisper thread count, or `ProcessType` in the plist the installer writes (`Interactive` lifts launchd's limits for the whole agent, so it needs the owner). Slice 0's numbers decide | Coordinator; owner if `ProcessType` |
 | C1 | Attachments | *Decided:* Stage 8 D8. The agent's `PrepareImage` keeps `sips`, so output bytes match v6. Former slice 5a and O10 are deleted | Coordinator, decided |
 | C2 | Turn snapshots | *Decided:* Stage 8 M1. Former slice 5b's snapshot part is deleted | Coordinator, decided |
 | C3 | Recreate directory | *Decided:* keep today's behaviour: any recorded cwd is recreated, and the agent does the create. No new catalog containment | Coordinator, decided |
 | C4 | Dictation concurrency | *Decided:* concurrency 1 with `ALREADY_ACTIVE`; no queue, no `BUSY`, no `QUEUED` | Coordinator, decided |
 | C5 | Sample format | *Decided:* f32 frames (about 64 kB/s over loopback), so transcripts can match v6 exactly. The former "PCM16 on the wire" behaviour change is deleted | Coordinator, decided |
-| C6 | Model trial load | *Decided:* only at transfer, install or adoption; the receipt is trusted afterwards; no load at service start | Coordinator, decided |
-| C7 | G5 authority | *Decided:* eslogger on the gate machine as a pre-merge step for PRs touching `gpui/`, `crates/gitterm-core/` or `Cargo.lock`, plus the release proof. The coordinator acts on failures. O9 stays the owner's | Coordinator, decided |
-| C8 | Guard structure | *Decided:* core's spawn, listen, watch and write entry points behind `agent-host`; G1 proves the feature absent from the GPUI graph; G4 checks the GPUI binary's imports on every PR against a reviewed allowlist | Coordinator, decided |
+| C6 | Model trial load | *Decided:* only at transfer, install or adoption. Adoption of an existing model file counts as an install, because it is a one-time copy (§2.7 step 7). These three are the only triggers. The receipt is trusted afterwards; no load at service start | Coordinator, decided |
+| C7 | G5 authority | *Decided:* eslogger on the mini, once per batch gate for PRs touching `gpui/`, `crates/gitterm-core/`, `crates/gitterm-browser/`, `proto/` or `Cargo.lock`, plus the release proof. The per-PR run takes about 18 minutes, capped at 30. The coordinator acts on failures. O9 stays the owner's | Coordinator, decided |
+| C8 | Guard structure | *Decided:* the spawn, listen, watch and write entry points of core and `gitterm-browser` go behind their `agent-host` features. G1 checks features and edges, not crate presence. The core-side scan pins what stays outside. G4 checks the GPUI binary's watched imports on every PR against a reviewed allowlist | Coordinator, decided |
+| C9 | Single-instance lock | *Decided:* no third client file. The lifetime lock's jobs go to 1(b), Stage 4, Stage 6 and the agent (W3, §2.12): the agent refuses a second local-owner GPUI session per root, and LaunchServices keeps handling normal relaunches. User-visible differences are in §6.20 | Coordinator, decided |
+| C10 | Legacy read shape to older remote hosts | *Decided:* keep v6 behaviour. A Stage 9 client still sends the legacy shape to a remote host whose agent lacks `content_v1`; that agent does the read (R1). Only the agent's legacy handlers are deleted | Coordinator, decided |
+| C11 | Preview below the floor | *Decided:* with no agent installed, or an agent older than Stage 8, Preview shows Stage 8's read-only panel, with no **Start agent**, **Update agent** or **Update now** in any state. Preview stops working on such a Mac (§6.13) | Coordinator, decided |
+| C12 | G5 dictation scenario | *Decided:* release proof only, on the mini, with audio played into a muted or loopback output that slice 0 names. Never on the laptop. The per-PR G5 runs every other scenario | Coordinator, decided |
+| C13 | Where G1–G4 run | *Decided:* CI runs only after merge, so G1–G4 and the core-side scan run in the local mini gate on every PR. CI repeats them after merge | Coordinator, decided |
 
 Skipped as out of scope:
 
