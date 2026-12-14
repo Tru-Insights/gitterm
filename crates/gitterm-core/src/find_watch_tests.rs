@@ -74,7 +74,7 @@ fn file_and_leaf_domains_stay_independent_and_project_noise_is_counted() {
     layout(&home, &config);
     let epochs = Epochs::default();
     let mut slots = source_slots(&home);
-    slots.extend(config_slots(&config));
+    slots.extend(config_slots(&config, true));
     let roots = read_roots(&slots, &epochs);
     handle_event(&epochs, &roots, Ok(changed(&config.join("pr-watch.json"))));
     assert_eq!(epochs.token(Domain::Index), Token::default());
@@ -628,7 +628,7 @@ fn partial_add_error_and_vanished_slot_are_degraded_and_absence_is_never_added()
     let config = root.path().join("config");
     layout(&home, &config);
     let epochs = Epochs::default();
-    let slots = config_slots(&config);
+    let slots = config_slots(&config, true);
     let roots = read_roots(&slots, &epochs);
     std::fs::remove_file(config.join("github-accounts.json")).unwrap();
     let mut added = Vec::new();
@@ -850,4 +850,20 @@ fn probe_queued_behind_slow_configure_gets_its_own_execution_budget() {
     assert!(inputs.counts().probes > 0, "queued Probe must execute");
     inputs.stop().unwrap();
     controller.join().unwrap();
+}
+
+#[test]
+fn catalog_config_watch_excludes_the_historical_workspace_file() {
+    let root = Path::new("/fixture");
+    let legacy = config_slots(root, true);
+    let current = config_slots(root, false);
+    assert!(legacy
+        .iter()
+        .any(|slot| slot.logical == root.join("workspaces.json")));
+    assert!(!current
+        .iter()
+        .any(|slot| slot.logical == root.join("workspaces.json")));
+    assert!(current
+        .iter()
+        .any(|slot| slot.logical == root.join("tasks.json")));
 }

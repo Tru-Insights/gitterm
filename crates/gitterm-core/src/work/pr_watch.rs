@@ -66,6 +66,7 @@ impl Snapshot {
 }
 #[derive(Clone)]
 pub struct LivePrs {
+    catalog_source: Option<CatalogSource>,
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
     pub services: Arc<crate::preview::service::ServiceContext>,
@@ -94,6 +95,9 @@ pub struct LivePrs {
     background_owner: Arc<Mutex<Option<Arc<crate::find::SharedLocalIndex>>>>,
     input_gates: Arc<Mutex<InputGates>>,
 }
+type CatalogSource =
+    Arc<dyn Fn() -> Result<Arc<crate::workspace_config::WorkspacesFile>, String> + Send + Sync>;
+
 #[derive(Default)]
 struct InputGates {
     discovery: crate::find::watch::Gate,
@@ -130,14 +134,13 @@ impl DiscoveryInputs {
         root: &std::path::Path,
         generation: u64,
         transcripts: &[PathBuf],
+        legacy_workspaces: bool,
     ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut fallback = false;
-        for path in [
-            root.join("tasks.json"),
-            root.join("workspaces.json"),
-            root.join("github-accounts.json"),
-        ] {
+        let inputs = [root.join("tasks.json"), root.join("github-accounts.json")];
+        let legacy_workspace_file = legacy_workspaces.then(|| root.join("workspaces.json"));
+        for path in inputs.into_iter().chain(legacy_workspace_file) {
             let stamp = crate::file_read_cache::stamp(&path)
                 .map_err(|e| format!("Stat PR discovery input {}: {e}", path.display()))?;
             files.insert(path, stamp);
@@ -262,6 +265,7 @@ impl LivePrs {
     ) -> Self {
         Self {
             root: services.state_root().into(),
+            catalog_source: None,
             services,
             home,
             client,
@@ -289,12 +293,43 @@ impl LivePrs {
             input_gates: Default::default(),
         }
     }
+    pub fn with_catalog_source(
+        mut self,
+        source: impl Fn() -> Result<Arc<crate::workspace_config::WorkspacesFile>, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.catalog_source = Some(Arc::new(source));
+        self
+    }
+
+    pub fn catalog_changed(&self) {
+        self.discovery_dirty.store(true, Ordering::SeqCst);
+        self.worker_requested.store(true, Ordering::SeqCst);
+        if let Some(owner) = self.background_owner.lock().unwrap().as_ref() {
+            owner.inputs.catalog_changed();
+        }
+        self.wake.notify_one();
+    }
+
+    fn read_catalog(&self) -> Result<Catalog, String> {
+        if let Some(source) = &self.catalog_source {
+            let file = source()?;
+            let (workspaces, closed) = file.workspaces.iter().cloned().partition(|w| w.active);
+            Ok(Catalog { workspaces, closed })
+        } else {
+            Catalog::read(&self.root)
+        }
+    }
+
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
         self.worker_requested.store(true, Ordering::SeqCst);
         let Some(delegation) = store.delegation(id) else {
             return;
         };
-        let uid_to_chat = Catalog::read(&self.root)
+        let uid_to_chat = self
+            .read_catalog()
             .map(|catalog| {
                 catalog
                     .workspaces
@@ -375,7 +410,11 @@ impl LivePrs {
         }
         if let Some(home) = &self.home {
             let owner = crate::find::shared_local_index(home);
-            owner.register_background(&self.root)?;
+            if self.catalog_source.is_some() {
+                owner.register_background_catalog(&self.root)?;
+            } else {
+                owner.register_background(&self.root)?;
+            }
             if self.stopped.load(Ordering::SeqCst) {
                 owner.release_background()?;
                 return Err("PR watch owner stopped".into());
@@ -604,15 +643,20 @@ impl LivePrs {
                 .iter()
                 .flat_map(|inputs| inputs.transcripts.keys().cloned())
                 .collect();
-            let mut inputs = DiscoveryInputs::read(&self.root, index.generation, &transcripts)
-                .inspect_err(|_| {
-                    if owner.is_none() {
-                        self.discovery_dirty.store(true, Ordering::SeqCst);
-                    }
-                    if explicit_refresh && owner.is_none() {
-                        self.refresh_requested.store(true, Ordering::SeqCst);
-                    }
-                })?;
+            let mut inputs = DiscoveryInputs::read(
+                &self.root,
+                index.generation,
+                &transcripts,
+                self.catalog_source.is_none(),
+            )
+            .inspect_err(|_| {
+                if owner.is_none() {
+                    self.discovery_dirty.store(true, Ordering::SeqCst);
+                }
+                if explicit_refresh && owner.is_none() {
+                    self.refresh_requested.store(true, Ordering::SeqCst);
+                }
+            })?;
             if let Some(owner) = &owner {
                 owner
                     .inputs
@@ -919,7 +963,9 @@ impl LivePrs {
             drop(workers);
             None
         };
-        let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
+        let catalog = self
+            .read_catalog()
+            .map_err(|e| format!("PR workspaces: {e:#}"))?;
         let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
@@ -1190,7 +1236,7 @@ impl LivePrs {
         {
             self.input_gates.lock().unwrap().worker_reads += 1;
         }
-        let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
+        let catalog = self.read_catalog().map_err(|e| e.to_string())?;
         let store = crate::tasks::TaskStore::load_shared(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
@@ -1226,6 +1272,9 @@ impl LivePrs {
         drop(gates);
         let mut files = [None, None];
         for (i, name) in ["tasks.json", "workspaces.json"].iter().enumerate() {
+            if i == 1 && self.catalog_source.is_some() {
+                break;
+            }
             let path = self.root.join(name);
             files[i] = crate::file_read_cache::stamp(&path)
                 .map_err(|e| format!("Stat worker PR input {}: {e}", path.display()))?;

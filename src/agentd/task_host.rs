@@ -198,11 +198,19 @@ impl AgentTaskHost {
         let pr_home = dirs::home_dir();
         #[cfg(test)]
         let pr_home = None;
-        let prs = Arc::new(gitterm_core::work::pr_watch::LivePrs::new(
-            services.clone(),
-            pr_home,
-            pr_client,
-        ));
+        let prs = gitterm_core::work::pr_watch::LivePrs::new(services.clone(), pr_home, pr_client);
+        #[cfg(target_os = "macos")]
+        let prs = if let Some(catalog) = local.workspace_catalog().cloned() {
+            prs.with_catalog_source(move || {
+                catalog
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.task_workspaces.clone())
+                    .map_err(|error| format!("workspace catalog unavailable: {error:?}"))
+            })
+        } else {
+            prs
+        };
+        let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let browser = super::browser_host::BrowserHost::start(

@@ -202,6 +202,36 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
 }
 
 #[tokio::test]
+async fn stale_durable_edits_cannot_overwrite_new_tab_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    assert_eq!(
+        writer
+            .patch_tab(patch("0", "fresh"))
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
+    assert_eq!(
+        writer
+            .set_open("owner".into(), "stale".into(), 1, open("row-0", false))
+            .await,
+        Err(CatalogError::Conflict { revision: 2 }),
+    );
+    writer
+        .set_open("owner".into(), "unrelated".into(), 1, open("row-1", true))
+        .await
+        .unwrap();
+    let snapshot = writer.snapshot().unwrap();
+    assert_eq!(
+        snapshot.document["workspaces"][0]["tabs"][0]["chat_session_id"],
+        "fresh"
+    );
+}
+
+#[tokio::test]
 async fn busy_document_lock_rejects_edit_without_publication_and_allows_retry() {
     let root = tempfile::tempdir().unwrap();
     let catalog = initialize(root.path(), activation(root.path()), fixture()).unwrap();
@@ -302,7 +332,7 @@ async fn durable_intents_check_the_row_and_reorder_sends_its_own_delta() {
     ));
     let snapshot = writer.snapshot().unwrap();
     let mut order = workspace_order(snapshot.document["workspaces"].as_array().unwrap()).unwrap();
-    order.swap(2, 3);
+    order.swap(9, 12);
     writer
         .mutate(
             None,
@@ -320,7 +350,7 @@ async fn durable_intents_check_the_row_and_reorder_sends_its_own_delta() {
     let delta = deltas.try_recv().unwrap();
     assert!(delta.rows.is_empty());
     assert_eq!(delta.order, Some(order));
-    assert_eq!(delta.active_workspace, Some(2));
+    assert_eq!(delta.active_workspace, Some(4));
 }
 
 #[test]
@@ -401,7 +431,7 @@ fn coalesces_owner_selection_without_discarding_per_workspace_fields() {
     assert_eq!(first.workspace_uid.as_deref(), Some("row-0"));
     assert_eq!(second.workspace_uid.as_deref(), Some("row-6"));
     let delta = events.try_recv().unwrap();
-    assert_eq!(delta.active_workspace, Some(6));
+    assert_eq!(delta.active_workspace, Some(2));
     assert_eq!(delta.rows.len(), 2);
     assert_eq!(delta.rows[0].workspace_uid, "row-0");
     assert_eq!(delta.rows[1].workspace_uid, "row-6");

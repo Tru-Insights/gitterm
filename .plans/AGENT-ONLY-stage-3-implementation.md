@@ -136,6 +136,12 @@ resolved there.
 
 ## D. Client entry points
 
+The Live startup conversion follows stage 1(b)'s agent-only task mode. On
+the pre-1(b) base, GPUI's local task writer and mirror fallback still require
+the historical lifetime lease. Stage 1(d) supplies the agent-owned PTY path
+for terminal entry points. The catalog can be registered and verified
+independently of those startup and runtime changes.
+
 | Entry point | File-level change |
 | --- | --- |
 | + → Create | Route `workspace_config.rs` draft and preselected/decisions repos to Create, including directory and initial tab intent. Mount only after the receipt. |

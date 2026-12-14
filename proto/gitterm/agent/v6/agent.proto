@@ -664,6 +664,7 @@ service WorkspaceCatalog {
   rpc Mutate(CatalogMutationRequest) returns (CatalogMutationReceipt);
   rpc ListHostRows(CatalogHostRowsRequest) returns (CatalogHostRows);
   rpc Admit(CatalogAdmissionRequest) returns (CatalogAdmission);
+  rpc ResolveCheckout(CatalogResolveCheckoutRequest) returns (CatalogAdmission);
 }
 
 message CatalogActivateRequest {
@@ -711,6 +712,11 @@ message CatalogAdmissionRequest {
   string catalog_id = 1;
   string workspace_uid = 2;
   string cwd = 3;
+}
+
+message CatalogResolveCheckoutRequest {
+  string catalog_id = 1;
+  string cwd = 2;
 }
 
 message CatalogAdmission {

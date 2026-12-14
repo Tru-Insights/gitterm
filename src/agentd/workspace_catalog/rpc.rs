@@ -6,7 +6,8 @@ use gitterm_core::remote::{
         catalog_watch_event::Event, workspace_catalog_server::WorkspaceCatalog,
         CatalogActivateRequest, CatalogAdmission, CatalogAdmissionRequest, CatalogDocument,
         CatalogHostRows, CatalogHostRowsRequest, CatalogHostWorkspace, CatalogMutationReceipt,
-        CatalogMutationRequest, CatalogSnapshotRequest, CatalogWatchEvent,
+        CatalogMutationRequest, CatalogResolveCheckoutRequest, CatalogSnapshotRequest,
+        CatalogWatchEvent,
     },
 };
 use tokio::sync::{broadcast, mpsc};
@@ -504,6 +505,32 @@ impl WorkspaceCatalog for CatalogService {
             catalog_id,
             revision,
             workspace_uid: workspace.workspace_uid.expect("matched uid"),
+            workspace_name: workspace.name,
+            cwd,
+        }))
+    }
+
+    async fn resolve_checkout(
+        &self,
+        request: Request<CatalogResolveCheckoutRequest>,
+    ) -> Result<Response<CatalogAdmission>, Status> {
+        self.desktop(&request).ok_or_else(|| {
+            Status::permission_denied("workspace resolution requires a desktop credential")
+        })?;
+        let CatalogResolveCheckoutRequest { catalog_id, cwd } = request.into_inner();
+        let snapshot = self.writer.snapshot().map_err(status)?;
+        let revision = snapshot.revision;
+        let (catalog_id, workspace, cwd) = tokio::task::spawn_blocking(move || {
+            admission::resolve_checkout(&snapshot, &catalog_id, &cwd)
+                .map(|(row, cwd)| (catalog_id, row, cwd))
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(status)?;
+        Ok(Response::new(CatalogAdmission {
+            catalog_id,
+            revision,
+            workspace_uid: workspace.workspace_uid.expect("resolved workspace UID"),
             workspace_name: workspace.name,
             cwd,
         }))

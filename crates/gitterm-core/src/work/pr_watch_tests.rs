@@ -768,10 +768,10 @@ fn tru150_discovery_reuses_unchanged_inputs_and_shared_tasks_reparse_changes() {
         chat_facts::facts_dir(dir.path()).join("fixture.json"),
         merge_plan::plans_dir(dir.path()).join("fixture.json"),
     ] {
-        let inputs = DiscoveryInputs::read(dir.path(), generation, &[]).unwrap();
+        let inputs = DiscoveryInputs::read(dir.path(), generation, &[], true).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{}").unwrap();
-        assert!(DiscoveryInputs::read(dir.path(), generation, &[]).unwrap() != inputs);
+        assert!(DiscoveryInputs::read(dir.path(), generation, &[], true).unwrap() != inputs);
     }
 }
 

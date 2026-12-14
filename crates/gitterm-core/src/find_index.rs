@@ -81,6 +81,14 @@ impl SharedLocalIndex {
     }
     /// Agent service lifetime, shared across config interests for this home.
     pub fn register_background(&self, config: &Path) -> Result<(), String> {
+        self.register_background_source(config, false)
+    }
+
+    pub(crate) fn register_background_catalog(&self, config: &Path) -> Result<(), String> {
+        self.register_background_source(config, true)
+    }
+
+    fn register_background_source(&self, config: &Path, from_catalog: bool) -> Result<(), String> {
         {
             let mut state = self
                 .state
@@ -94,7 +102,12 @@ impl SharedLocalIndex {
             }
             state.background_consumers += 1;
         }
-        if let Err(error) = self.inputs.register(config) {
+        let registered = if from_catalog {
+            self.inputs.register_catalog(config)
+        } else {
+            self.inputs.register(config)
+        };
+        if let Err(error) = registered {
             self.release_background()?;
             return Err(error);
         }

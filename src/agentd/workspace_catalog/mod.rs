@@ -62,11 +62,37 @@ pub struct Snapshot {
     // values so opaque fields nested inside older DTOs survive the cutover.
     pub document: Map<String, Value>,
     #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) row_positions: Arc<BTreeMap<String, Option<usize>>>,
+    #[cfg(target_os = "macos")]
     #[serde(skip, default = "unpublished_phone_rows")]
     pub(crate) phone_rows: PhoneRows,
     #[cfg(target_os = "macos")]
     #[serde(skip, default = "unpublished_task_workspaces")]
     pub(crate) task_workspaces: TaskWorkspaces,
+}
+
+#[cfg(target_os = "macos")]
+impl Snapshot {
+    pub(crate) fn workspace_row(&self, uid: &str) -> Option<&Value> {
+        let position = self.row_positions.get(uid).copied().flatten()?;
+        self.document.get("workspaces")?.as_array()?.get(position)
+    }
+
+    pub(crate) fn index_workspace_rows(&mut self) {
+        let mut positions = BTreeMap::new();
+        if let Some(rows) = self.document.get("workspaces").and_then(Value::as_array) {
+            for (position, row) in rows.iter().enumerate() {
+                if let Some(uid) = row["workspace_uid"].as_str() {
+                    positions
+                        .entry(uid.to_owned())
+                        .and_modify(|current| *current = None)
+                        .or_insert(Some(position));
+                }
+            }
+        }
+        self.row_positions = Arc::new(positions);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -169,12 +195,17 @@ impl Catalog {
             .ok_or_else(|| CatalogError::Invalid("legacy workspaces has no row array".into()))?;
         let mut retained = Vec::with_capacity(rows.len());
         let mut legacy_views = Vec::new();
-        let mut active_workspace = 0;
-        for (index, (mut row, typed_row)) in std::mem::take(rows)
-            .into_iter()
-            .zip(typed.workspaces)
-            .enumerate()
-        {
+        let mut active_workspace = typed.active_workspace;
+        let mut prior_open = 0;
+        let mut retained_open = 0;
+        for (mut row, typed_row) in std::mem::take(rows).into_iter().zip(typed.workspaces) {
+            let selected = typed_row.active && prior_open == typed.active_workspace;
+            if typed_row.active {
+                prior_open += 1;
+            }
+            if selected {
+                active_workspace = retained_open;
+            }
             use gitterm_core::remote::config::WorkspaceLocationConfig;
             if let Some(WorkspaceLocationConfig::RemoteAgent {
                 remote_id,
@@ -188,12 +219,12 @@ impl Catalog {
                     "root": root,
                     "name": typed_row.name,
                     "open": typed_row.active,
-                    "selected": typed.active_workspace == index,
+                    "selected": selected,
                 }));
                 continue;
             }
-            if typed.active_workspace == index {
-                active_workspace = retained.len();
+            if typed_row.active {
+                retained_open += 1;
             }
             if typed_row
                 .workspace_uid
@@ -214,17 +245,17 @@ impl Catalog {
             retained.push(row);
         }
         *rows = retained;
-        document.insert(
-            "active_workspace".into(),
-            serde_json::json!(active_workspace),
-        );
         if !legacy_views.is_empty() {
+            document.insert(
+                "active_workspace".into(),
+                serde_json::json!(active_workspace.min(retained_open.saturating_sub(1))),
+            );
             document.insert("legacy_host_views".into(), Value::Array(legacy_views));
         }
         if let Some(Value::Array(repos)) = document.get_mut("repos") {
             repos.retain(|repo| repo["location"]["kind"] != "remote_agent");
         }
-        Ok(Self {
+        let catalog = Self {
             schema: SCHEMA,
             snapshot: Snapshot {
                 catalog_id: uuid::Uuid::new_v4().to_string(),
@@ -232,13 +263,22 @@ impl Catalog {
                 activation,
                 document,
                 #[cfg(target_os = "macos")]
+                row_positions: Arc::default(),
+                #[cfg(target_os = "macos")]
                 phone_rows: unpublished_phone_rows(),
                 #[cfg(target_os = "macos")]
                 task_workspaces: unpublished_task_workspaces(),
             },
             intents: BTreeMap::new(),
             row_revisions: BTreeMap::new(),
-        })
+        };
+        #[cfg(target_os = "macos")]
+        let catalog = {
+            let mut catalog = catalog;
+            catalog.snapshot.index_workspace_rows();
+            catalog
+        };
+        Ok(catalog)
     }
 
     fn rows(&mut self) -> Result<&mut Vec<Value>> {
@@ -340,6 +380,7 @@ impl Catalog {
                 ))
             };
         }
+        let selection = self.selected_row();
         let mut order = None;
         let mut active_workspace = None;
         let mut phone_allow_auto_mode = None;
@@ -388,14 +429,28 @@ impl Catalog {
                 )
             }
         };
+        if let Some((selected_row, previous_ordinal)) =
+            selection.filter(|_| order.is_none() && changed.is_some())
+        {
+            let rows = self.rows()?;
+            let ordinal = open_ordinal(rows, selected_row).unwrap_or_else(|| {
+                previous_ordinal.min(
+                    rows.iter()
+                        .filter(|row| row_is_open(row))
+                        .count()
+                        .saturating_sub(1),
+                )
+            });
+            active_workspace = self.select(ordinal);
+        }
         let delta = self.delta(
             changed.into_iter().collect(),
             order,
             active_workspace,
             phone_allow_auto_mode,
         )?;
-        if let Some((delta, uid)) = delta.as_ref().zip(workspace_uid.as_ref()) {
-            self.row_revisions.insert(uid.clone(), delta.revision);
+        if let Some(delta) = &delta {
+            self.mark_row_revisions(delta);
         }
         let receipt = Receipt {
             workspace_uid,
@@ -424,6 +479,13 @@ impl Catalog {
         Ok((receipt, delta, true))
     }
 
+    fn mark_row_revisions(&mut self, delta: &Delta) {
+        for row in &delta.rows {
+            self.row_revisions
+                .insert(row.workspace_uid.clone(), delta.revision);
+        }
+    }
+
     fn select(&mut self, index: usize) -> Option<usize> {
         let position = serde_json::json!(index);
         if self.snapshot.document.get("active_workspace") == Some(&position) {
@@ -435,13 +497,20 @@ impl Catalog {
         Some(index)
     }
 
-    fn reorder(&mut self, order: &[String]) -> Result<(Option<Vec<String>>, Option<usize>)> {
-        let active = self
+    fn selected_row(&self) -> Option<(usize, usize)> {
+        let rows = self.snapshot.document.get("workspaces")?.as_array()?;
+        let ordinal = self
             .snapshot
             .document
-            .get("active_workspace")
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok());
+            .get("active_workspace")?
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())?;
+        let mut opened = rows.iter().enumerate().filter(|(_, row)| row_is_open(row));
+        opened.nth(ordinal).map(|(index, _)| (index, ordinal))
+    }
+
+    fn reorder(&mut self, order: &[String]) -> Result<(Option<Vec<String>>, Option<usize>)> {
+        let active = self.selected_row().map(|(index, _)| index);
         let rows = self.rows()?;
         let before = workspace_order(rows)?;
         if order == before {
@@ -454,20 +523,34 @@ impl Catalog {
         {
             return Err(CatalogError::Target);
         }
-        let active = active
-            .and_then(|index| before.get(index))
-            .and_then(|uid| order.iter().position(|candidate| candidate == uid));
+        let selected = active.and_then(|index| before.get(index)).cloned();
         let mut by_uid: BTreeMap<_, _> = before.into_iter().zip(std::mem::take(rows)).collect();
         rows.extend(
             order
                 .iter()
                 .map(|uid| by_uid.remove(uid).expect("validated workspace order")),
         );
+        let active = selected.and_then(|uid| {
+            rows.iter()
+                .filter(|row| row_is_open(row))
+                .position(|row| row["workspace_uid"] == uid)
+        });
         Ok((
             Some(order.to_vec()),
-            active.and_then(|index| self.select(index)),
+            active.and_then(|ordinal| self.select(ordinal)),
         ))
     }
+}
+
+fn row_is_open(row: &Value) -> bool {
+    row["active"].as_bool().unwrap_or(true)
+}
+
+// The legacy presentation field counts open rows, including when closed rows
+// are interleaved in the document.
+fn open_ordinal(rows: &[Value], index: usize) -> Option<usize> {
+    row_is_open(rows.get(index)?)
+        .then(|| rows[..index].iter().filter(|row| row_is_open(row)).count())
 }
 
 fn workspace_order(rows: &[Value]) -> Result<Vec<String>> {
@@ -690,11 +773,13 @@ impl WriterState {
             #[cfg(target_os = "macos")]
             recover_activation: false,
         };
-        state.publish_snapshot();
+        state.publish_snapshot(None);
         state
     }
 
-    fn publish_snapshot(&self) {
+    fn publish_snapshot(&self, delta: Option<&Delta>) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = delta;
         let _ = self.published.send_replace(
             self.catalog
                 .as_ref()
@@ -702,6 +787,21 @@ impl WriterState {
                     #[cfg(target_os = "macos")]
                     {
                         let mut snapshot = catalog.snapshot.clone();
+                        let prior = self.published.borrow();
+                        let reuse = prior.as_ref().ok().zip(delta).filter(|(prior, change)| {
+                            prior.catalog_id == snapshot.catalog_id
+                                && change.order.is_none()
+                                && change.removed.is_empty()
+                                && change
+                                    .rows
+                                    .iter()
+                                    .all(|row| prior.row_positions.contains_key(&row.workspace_uid))
+                        });
+                        if let Some((prior, _)) = reuse {
+                            snapshot.row_positions = prior.row_positions.clone();
+                        } else {
+                            snapshot.index_workspace_rows();
+                        }
                         snapshot.phone_rows = admission::owned_rows(&snapshot).map(Arc::from);
                         snapshot.task_workspaces =
                             admission::task_workspaces(&snapshot).map(Arc::new);
@@ -725,7 +825,7 @@ impl WriterState {
                 .pending_publication
                 .take()
                 .expect("pending publication");
-            self.publish_snapshot();
+            self.publish_snapshot(delta.as_ref());
             publish(deltas, delta);
         }
         #[cfg(target_os = "macos")]
@@ -775,15 +875,13 @@ impl WriterState {
 
     #[cfg(target_os = "macos")]
     fn install_activation(&mut self, catalog: Result<Catalog>, deltas: &broadcast::Sender<Delta>) {
-        let reset = self
-            .catalog
-            .as_ref()
-            .ok()
-            .zip(catalog.as_ref().ok())
-            .and_then(|(prior, next)| {
-                (prior.snapshot.catalog_id != next.snapshot.catalog_id).then(|| Delta {
+        let reset = catalog.as_ref().ok().and_then(|next| {
+            let prior = self.catalog.as_ref().ok();
+            prior
+                .is_none_or(|prior| prior.snapshot.catalog_id != next.snapshot.catalog_id)
+                .then(|| Delta {
                     catalog_id: next.snapshot.catalog_id.clone(),
-                    from_revision: prior.snapshot.revision,
+                    from_revision: prior.map_or(0, |prior| prior.snapshot.revision),
                     revision: next.snapshot.revision,
                     rows: vec![],
                     removed: vec![],
@@ -791,9 +889,9 @@ impl WriterState {
                     active_workspace: None,
                     phone_allow_auto_mode: None,
                 })
-            });
+        });
         self.catalog = catalog;
-        self.publish_snapshot();
+        self.publish_snapshot(None);
         publish(deltas, reset);
     }
 
@@ -832,7 +930,7 @@ impl WriterState {
             Ok(()) => {
                 self.catalog = Ok(catalog);
                 if delta.is_some() {
-                    self.publish_snapshot();
+                    self.publish_snapshot(delta.as_ref());
                     publish(deltas, delta);
                 }
             }
@@ -949,7 +1047,17 @@ fn write_metadata(
                 .collect()
         };
         let delta = catalog.delta(changed, None, None, None);
+        let mut previous_row_revisions = Vec::new();
         let saved = delta.and_then(|delta| {
+            if let Some(delta) = &delta {
+                for change in &delta.rows {
+                    let uid = change.workspace_uid.clone();
+                    previous_row_revisions.push((
+                        uid.clone(),
+                        catalog.row_revisions.insert(uid, delta.revision),
+                    ));
+                }
+            }
             let saved = if delta.is_some() {
                 disk::save(lock, catalog)
             } else {
@@ -968,7 +1076,7 @@ fn write_metadata(
             Ok(delta) => {
                 let receipt = catalog.receipt();
                 if delta.is_some() {
-                    state.publish_snapshot();
+                    state.publish_snapshot(delta.as_ref());
                     publish(deltas, delta);
                 }
                 Ok(receipt)
@@ -976,6 +1084,13 @@ fn write_metadata(
             Err(error) => {
                 if !matches!(error, CatalogError::Uncertain(_)) {
                     catalog.snapshot.revision = prior_revision;
+                    for (uid, revision) in previous_row_revisions {
+                        if let Some(revision) = revision {
+                            catalog.row_revisions.insert(uid, revision);
+                        } else {
+                            catalog.row_revisions.remove(&uid);
+                        }
+                    }
                     let rows = catalog.rows()?;
                     for ((row, tab, key), old) in original {
                         let fields = rows[row]["tabs"][tab].as_object_mut().expect("patched tab");

@@ -11,7 +11,8 @@ use super::{
     protocol::v6::{
         workspace_catalog_client::WorkspaceCatalogClient, CatalogActivateRequest, CatalogAdmission,
         CatalogAdmissionRequest, CatalogDocument, CatalogHostRows, CatalogHostRowsRequest,
-        CatalogMutationReceipt, CatalogMutationRequest, CatalogSnapshotRequest, CatalogWatchEvent,
+        CatalogMutationReceipt, CatalogMutationRequest, CatalogResolveCheckoutRequest,
+        CatalogSnapshotRequest, CatalogWatchEvent,
     },
 };
 use crate::workspace_config::{WorkspaceConfig, WorkspacesFile};
@@ -327,6 +328,20 @@ impl RemoteAgentBackend {
             .await
             .map(tonic::Response::into_inner)
             .map_err(|err| catalog_error("admit workspace checkout", err))
+    }
+
+    pub async fn resolve_catalog_checkout(
+        &self,
+        catalog_id: String,
+        cwd: String,
+    ) -> Result<CatalogAdmission, RemoteAgentClientError> {
+        let mut request = Request::new(CatalogResolveCheckoutRequest { catalog_id, cwd });
+        self.authorize(&mut request)?;
+        WorkspaceCatalogClient::new(connect_channel(&self.config().endpoint).await?)
+            .resolve_checkout(request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|err| catalog_error("resolve host workspace", err))
     }
 
     pub async fn catalog_host_rows(&self) -> Result<CatalogHostRows, RemoteAgentClientError> {

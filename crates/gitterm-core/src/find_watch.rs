@@ -148,17 +148,12 @@ fn source_slots(home: &Path) -> Vec<Slot> {
     })
     .collect()
 }
-fn config_slots(root: &Path) -> Vec<Slot> {
-    [
+fn config_slots(root: &Path, legacy_workspaces: bool) -> Vec<Slot> {
+    let mut slots: Vec<_> = [
         ("chat-meta", true, bit(Domain::Discovery)),
         ("merge-plans", true, bit(Domain::Discovery)),
         (
             "tasks.json",
-            false,
-            bit(Domain::Discovery) | bit(Domain::Workers),
-        ),
-        (
-            "workspaces.json",
             false,
             bit(Domain::Discovery) | bit(Domain::Workers),
         ),
@@ -171,8 +166,17 @@ fn config_slots(root: &Path) -> Vec<Slot> {
         recursive,
         domains,
     })
-    .collect()
+    .collect();
+    if legacy_workspaces {
+        slots.push(Slot {
+            logical: root.join("workspaces.json"),
+            recursive: false,
+            domains: bit(Domain::Discovery) | bit(Domain::Workers),
+        });
+    }
+    slots
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootState {
     physical: Option<PathBuf>,
@@ -331,12 +335,25 @@ impl Inputs {
     }
     /// Blocking-worker API, called solely by an agent background loop.
     pub(crate) fn register(&self, root: &Path) -> Result<(), String> {
+        self.register_source(root, true)
+    }
+
+    pub(crate) fn register_catalog(&self, root: &Path) -> Result<(), String> {
+        self.register_source(root, false)
+    }
+
+    pub(crate) fn catalog_changed(&self) {
+        self.epochs
+            .dirty(bit(Domain::Discovery) | bit(Domain::Workers), true);
+    }
+
+    fn register_source(&self, root: &Path, legacy_workspaces: bool) -> Result<(), String> {
         self.check_running()?;
         let mut controller = self.controller.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let added = !slots.iter().any(|s| s.logical == root.join("tasks.json"));
         if added {
-            slots.extend(config_slots(root));
+            slots.extend(config_slots(root, legacy_workspaces));
         }
         if controller.is_some() && !added {
             return Ok(());
@@ -348,7 +365,7 @@ impl Inputs {
             // alias even when native setup is disabled and cannot update routes.
             if let Ok(physical) = std::fs::canonicalize(root) {
                 if physical != root {
-                    routing.extend(config_slots(&physical));
+                    routing.extend(config_slots(&physical, legacy_workspaces));
                 }
             }
             let mut routes = ROUTES.lock().unwrap();

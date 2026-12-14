@@ -4,7 +4,7 @@ use gitterm_core::{issues::IssueGroup, state_lock::StateLock};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 
-use super::{disk, unique_index, CatalogError, Delta, Receipt, Result, WriterState};
+use super::{disk, open_ordinal, unique_index, CatalogError, Delta, Receipt, Result, WriterState};
 
 pub(super) struct Request {
     pub catalog_id: Option<String>,
@@ -63,9 +63,11 @@ pub(super) fn commit(
             processed.push((request.reply, result));
         }
         updates.retain(|&(index, key), next| rows[index].get(key) != Some(next));
-        let active = active.filter(|index| {
-            snapshot.document.get("active_workspace") != Some(&serde_json::json!(index))
-        });
+        let active = active
+            .and_then(|index| open_ordinal(rows, index))
+            .filter(|index| {
+                snapshot.document.get("active_workspace") != Some(&serde_json::json!(index))
+            });
         if updates.is_empty() && active.is_none() {
             return Ok(catalog.receipt());
         }
@@ -83,6 +85,9 @@ pub(super) fn commit(
             next.select(active);
         }
         let delta = next.delta(changed, None, active, None)?;
+        if let Some(delta) = &delta {
+            next.mark_row_revisions(delta);
+        }
         let receipt = next.receipt();
         state.commit(lock, deltas, next, delta)?;
         Ok(receipt)

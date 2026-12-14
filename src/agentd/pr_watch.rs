@@ -26,6 +26,12 @@ pub(super) async fn run(
             return Err(error);
         }
     }
+    #[cfg(target_os = "macos")]
+    let catalog = local
+        .upgrade()
+        .and_then(|local| local.workspace_catalog().cloned());
+    #[cfg(target_os = "macos")]
+    let _catalog_watch = tokio::spawn(catalog_changes(live.clone(), catalog, stopped.clone()));
     tokio::join!(
         watch(live.clone(), local, snapshots, stopped.clone()),
         workers(live.clone(), stopped)
@@ -34,6 +40,70 @@ pub(super) async fn run(
         .await
         .map_err(|e| format!("Finish PR owner: {e}"))?
 }
+#[cfg(target_os = "macos")]
+async fn catalog_changes(
+    live: Arc<LivePrs>,
+    catalog: Option<super::workspace_catalog::CatalogWriter>,
+    stopped: tokio_util::sync::CancellationToken,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let Some(catalog) = catalog else {
+        return;
+    };
+    let mut changes = catalog.subscribe();
+    let mut prior = catalog.snapshot().ok();
+    loop {
+        let event = tokio::select! {
+            _ = stopped.cancelled() => break,
+            event = changes.recv() => event,
+        };
+        let next = catalog.snapshot().ok();
+        let affects_work = match event {
+            Err(RecvError::Closed) => break,
+            Err(RecvError::Lagged(_)) => true,
+            Ok(delta) => catalog_change_affects_work(prior.as_deref(), next.as_deref(), &delta),
+        };
+        prior = next;
+        if affects_work {
+            live.catalog_changed();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn catalog_change_affects_work(
+    prior: Option<&super::workspace_catalog::Snapshot>,
+    next: Option<&super::workspace_catalog::Snapshot>,
+    delta: &super::workspace_catalog::Delta,
+) -> bool {
+    let Some((prior, next)) = prior.zip(next) else {
+        return true;
+    };
+    if prior.catalog_id == next.catalog_id && prior.revision == next.revision {
+        return false;
+    }
+    if prior.catalog_id != delta.catalog_id
+        || prior.revision != delta.from_revision
+        || next.catalog_id != delta.catalog_id
+        || next.revision != delta.revision
+    {
+        return true;
+    }
+    delta.order.is_some()
+        || !delta.removed.is_empty()
+        || delta.rows.iter().any(|change| {
+            let before = prior.workspace_row(&change.workspace_uid);
+            before.is_none_or(|before| {
+                [
+                    "name", "dir", "repos", "home", "active", "parked", "done_at", "chats", "tabs",
+                ]
+                .into_iter()
+                .any(|field| before.get(field) != change.row.get(field))
+            })
+        })
+}
+
 async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToken) {
     loop {
         if stopped.is_cancelled() {
@@ -135,3 +205,62 @@ async fn watch(
 #[cfg(test)]
 #[path = "pr_watch_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod catalog_tests {
+    use super::*;
+    use crate::agentd::workspace_catalog::{Activation, CatalogError, Delta, Snapshot};
+    use gitterm_core::remote::catalog::ChangedRow;
+    use serde_json::json;
+
+    fn snapshot(revision: u64) -> Snapshot {
+        let document =
+            json!({"workspaces": [{"workspace_uid": "w", "name": "Work", "active": true}]});
+        let mut snapshot = Snapshot {
+            catalog_id: "host".into(),
+            revision,
+            activation: Activation {
+                source: "/source".into(),
+                source_identity: None,
+                backup: None,
+                source_file: None,
+                replaces: None,
+            },
+            document: document.as_object().unwrap().clone(),
+            row_positions: Arc::default(),
+            phone_rows: Err(CatalogError::Inactive),
+            task_workspaces: Err(CatalogError::Inactive),
+        };
+        snapshot.index_workspace_rows();
+        snapshot
+    }
+
+    #[test]
+    fn catalog_work_refresh_uses_attribution_changes_and_skips_selection_changes() {
+        let prior = snapshot(1);
+        let next = snapshot(2);
+        let delta = |row| Delta {
+            catalog_id: "host".into(),
+            from_revision: 1,
+            revision: 2,
+            rows: vec![ChangedRow {
+                workspace_uid: "w".into(),
+                row,
+            }],
+            order: None,
+            removed: vec![],
+            active_workspace: Some(0),
+            phone_allow_auto_mode: None,
+        };
+        assert!(!catalog_change_affects_work(
+            Some(&prior),
+            Some(&next),
+            &delta(json!({"workspace_uid": "w", "name": "Work", "active": true, "active_tab": 1})),
+        ));
+        assert!(catalog_change_affects_work(
+            Some(&prior),
+            Some(&next),
+            &delta(json!({"workspace_uid": "w", "name": "Work", "active": false})),
+        ));
+    }
+}
