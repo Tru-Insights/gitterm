@@ -87,9 +87,73 @@ pub fn recorded_launch_info(pid: u32) -> Result<Option<ProcInfo>, String> {
 /// A reused PID is distinct from an absent leader whose group may survive.
 pub(super) fn recorded_launch_matches(pid: u32, birth: &str) -> Result<Option<bool>, String> {
     match info_or_errno(pid) {
-        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(Some(false)),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            // Short BSD info is readable across UIDs even when obtaining the
+            // birth stamp is denied. A bare EPERM has no reuse authority.
+            let uid = unsafe { libc::geteuid() };
+            match short_info(pid) {
+                Ok(Some(short)) if short.uid != uid && short.ruid != uid => return Ok(Some(false)),
+                Ok(None) => return Ok(None),
+                _ => {}
+            }
+            Err(format!(
+                "cannot verify ownership of worker PID {pid}: {error}"
+            ))
+        }
         Ok(info) => Ok(info.map(|process| process.start_us.to_string() == birth)),
         Err(error) => Err(format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}")),
+    }
+}
+
+/// The Darwin SDK's `struct proc_bsdshortinfo` in sys/proc_info.h.
+/// The root workspace's libc version has no bindings for this flavor.
+#[repr(C)]
+#[derive(Default)]
+pub struct ShortProcInfo {
+    pid: u32,
+    _ppid: u32,
+    pub pgid: u32,
+    status: u32,
+    _comm: [libc::c_char; 16],
+    _flags: u32,
+    uid: libc::uid_t,
+    _gid: libc::gid_t,
+    ruid: libc::uid_t,
+    _rgid: libc::gid_t,
+    _svuid: libc::uid_t,
+    _svgid: libc::gid_t,
+    _reserved: u32,
+}
+
+impl ShortProcInfo {
+    pub fn is_zombie(&self) -> bool {
+        const SZOMB: u32 = 5; // sys/proc.h
+        self.status == SZOMB
+    }
+}
+
+pub fn short_info(pid: u32) -> std::io::Result<Option<ShortProcInfo>> {
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info = ShortProcInfo::default();
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: libproc writes this SDK layout into the supplied buffer.
+    let read = unsafe {
+        *libc::__error() = 0;
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut info as *mut ShortProcInfo).cast(),
+            size,
+        )
+    };
+    if read == size && info.pid == pid {
+        return Ok(Some(info));
+    }
+    match errno().raw_os_error() {
+        Some(libc::ESRCH) => Ok(None),
+        Some(0) | None => Err(std::io::Error::other("incomplete proc_bsdshortinfo")),
+        Some(number) => Err(std::io::Error::from_raw_os_error(number)),
     }
 }
 

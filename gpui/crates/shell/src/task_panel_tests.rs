@@ -80,6 +80,7 @@ fn task(id: &str, lifecycle: TaskLifecycle) -> TaskRecord {
             state,
             started_at: task.created_at.clone(),
             ended_at: None,
+            extra: Default::default(),
             session_ref: None,
             failure: None,
         });
@@ -812,6 +813,8 @@ fn rail_state_label_reads_open_sessions() {
         harness: None,
         conversation: None,
         objective_delivery: delivery,
+        worker: None,
+        extra: Default::default(),
         launch_identity: None,
         created_at: ready.created_at.clone(),
         updated_at: ready.created_at.clone(),

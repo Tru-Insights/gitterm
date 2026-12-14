@@ -16,6 +16,8 @@ pub struct TaskStoreDocument {
     pub delegations: Vec<Delegation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_outbox: Vec<AgentDelivery>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for TaskStoreDocument {
@@ -25,6 +27,7 @@ impl Default for TaskStoreDocument {
             tasks: Vec::new(),
             delegations: Vec::new(),
             agent_outbox: Vec::new(),
+            extra: Default::default(),
         }
     }
 }
@@ -96,6 +99,8 @@ pub struct TaskRecord {
     pub delivery: DeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl TaskRecord {
@@ -135,6 +140,7 @@ impl TaskRecord {
             verification: VerificationSummary::default(),
             delivery: DeliveryState::default(),
             archived_at: None,
+            extra: Default::default(),
         }
     }
 
@@ -323,8 +329,74 @@ pub struct TaskSessionRecord {
     /// Captured by the launch wrapper, never inferred from a PID at shutdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_identity: Option<LaunchIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Box<WorkerSessionFacts>>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Durable facts for an agent-owned worker. Report acceptance and process
+/// drain are separate events and either may be restored after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkerSessionFacts {
+    /// A guarded launch records the session leader in `launch_identity`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<WorkerReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<WorkerExitDisposition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerReport {
+    pub status: WorkerReportStatus,
+    pub handoff: TaskHandoff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerReportStatus {
+    Done,
+    Blocked,
+}
+
+impl WorkerReportStatus {
+    pub fn as_handoff_status(self) -> HandoffStatus {
+        match self {
+            Self::Done => HandoffStatus::Done,
+            Self::Blocked => HandoffStatus::Blocked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerExitDisposition {
+    Exited,
+    Stopped,
+    TimedOut,
+    Interrupted,
+}
+
+/// The guard creates this record only after its session has drained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerExitReceipt {
+    pub session_id: String,
+    pub leader: LaunchIdentity,
+    pub disposition: WorkerExitDisposition,
+    pub code: Option<i32>,
+}
+
+impl WorkerExitReceipt {
+    pub fn matches(&self, session: &TaskSessionRecord) -> bool {
+        session.worker.as_ref().is_some_and(|worker| worker.guarded)
+            && session.task_session_id == self.session_id
+            && session.launch_identity.as_ref() == Some(&self.leader)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -502,6 +574,8 @@ pub struct TaskExecutionAttempt {
     pub session_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +1013,21 @@ pub struct Delegation {
     /// recovery establishes its identity or the worker reports a finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_recovery_required: bool,
+    #[serde(flatten, deserialize_with = "delegation_extensions")]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn delegation_extensions<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut extensions =
+        std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    // delegation_get computes this presentation field from the local root.
+    extensions.remove("log_path");
+    Ok(extensions)
 }
 
 /// A session-bound timer identity, stable across app restarts.
@@ -1025,6 +1114,7 @@ impl Delegation {
             options: input.options,
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            extra: Default::default(),
             worker_recovery_required: false,
         }
     }

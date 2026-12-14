@@ -183,10 +183,32 @@ pub fn task_control_value(task: &TaskRecord, sessions: &[OpenSession]) -> Result
             task.task_id
         )
     })?;
-    value
+    let record = value
         .as_object_mut()
-        .ok_or_else(|| format!("task {} did not serialize as an object", task.task_id))?
-        .insert("open_sessions".to_string(), sessions);
+        .ok_or_else(|| format!("task {} did not serialize as an object", task.task_id))?;
+    // Migration keeps opaque data on disk without widening the tool payload.
+    for key in task.extra.keys() {
+        record.remove(key);
+    }
+    if let Some(rows) = record.get_mut("sessions").and_then(Value::as_array_mut) {
+        for (row, session) in rows.iter_mut().zip(&task.sessions) {
+            if let Some(row) = row.as_object_mut() {
+                for key in session.extra.keys() {
+                    row.remove(key);
+                }
+            }
+        }
+    }
+    if let Some(rows) = record.get_mut("attempts").and_then(Value::as_array_mut) {
+        for (row, attempt) in rows.iter_mut().zip(&task.attempts) {
+            if let Some(row) = row.as_object_mut() {
+                for key in attempt.extra.keys() {
+                    row.remove(key);
+                }
+            }
+        }
+    }
+    record.insert("open_sessions".to_string(), sessions);
     Ok(value)
 }
 

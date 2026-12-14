@@ -937,6 +937,8 @@ done
             session_id: "conversation-1".into(),
         }),
         objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
         launch_identity: None,
         created_at: "t1".into(),
         updated_at: "t1".into(),

@@ -1825,6 +1825,8 @@ fn shutdown_worker_identity_io_is_tracked_and_cannot_block_the_poll_deadline() {
                 harness: None,
                 conversation: None,
                 objective_delivery: gitterm::tasks::ObjectiveDeliveryState::Delivered,
+                worker: None,
+                extra: Default::default(),
                 launch_identity: None,
                 created_at: "t1".into(),
                 updated_at: "t1".into(),

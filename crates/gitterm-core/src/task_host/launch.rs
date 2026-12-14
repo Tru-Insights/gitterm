@@ -432,6 +432,8 @@ impl TaskHost {
                         harness: session.harness,
                         conversation: session.conversation,
                         objective_delivery: session.objective_delivery,
+                        worker: None,
+                        extra: Default::default(),
                         launch_identity: None,
                         created_at: session.timestamp.clone(),
                         updated_at: session.timestamp.clone(),

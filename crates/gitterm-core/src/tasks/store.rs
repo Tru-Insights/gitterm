@@ -433,7 +433,7 @@ impl TaskStore {
     pub fn upsert_session(
         &mut self,
         task_id: &str,
-        session: TaskSessionRecord,
+        mut session: TaskSessionRecord,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
         let mut task = self.get(task_id).cloned().ok_or_else(|| {
@@ -451,6 +451,12 @@ impl TaskStore {
             .iter_mut()
             .find(|existing| existing.task_session_id == session.task_session_id)
         {
+            if session.worker.is_none() {
+                session.worker = existing.worker.take();
+            }
+            let mut extra = std::mem::take(&mut existing.extra);
+            extra.append(&mut session.extra);
+            session.extra = extra;
             *existing = session;
         } else {
             task.sessions.push(session);
@@ -522,7 +528,7 @@ impl TaskStore {
         handoff: TaskHandoff,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
-        self.update_handoff_and_report(task_id, handoff, timestamp, None)
+        self.update_handoff_and_report(task_id, handoff, timestamp, None, None)
     }
 
     /// Persist the task's handoff and its delegation result in the same commit.
@@ -530,9 +536,10 @@ impl TaskStore {
     pub(crate) fn update_handoff_and_report(
         &mut self,
         task_id: &str,
-        handoff: TaskHandoff,
+        mut handoff: TaskHandoff,
         timestamp: &str,
         report: Option<(&str, HandoffStatus)>,
+        worker_report: Option<(&str, WorkerReportStatus)>,
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "update handoff in";
         let mut candidate = self.document.clone();
@@ -553,6 +560,32 @@ impl TaskStore {
                 &self.path,
                 format!("task {task_id} handoff summary is empty"),
             ));
+        }
+        if let Some((session_id, status)) = worker_report {
+            let session = task
+                .sessions
+                .iter_mut()
+                .find(|session| session.task_session_id == session_id)
+                .ok_or_else(|| {
+                    TaskStoreError::new(
+                        OPERATION,
+                        &self.path,
+                        format!("task {task_id} has no session {session_id}"),
+                    )
+                })?;
+            let worker = session.worker.get_or_insert_with(Default::default);
+            if worker.report.is_some() || worker.exit.is_some() {
+                return Err(TaskStoreError::new(
+                    OPERATION,
+                    &self.path,
+                    format!("task {task_id} session {session_id} is already finished"),
+                ));
+            }
+            handoff.updated_by_session_id = Some(session_id.to_owned());
+            worker.report = Some(WorkerReport {
+                status,
+                handoff: handoff.clone(),
+            });
         }
         if let Some((id, status)) = report {
             let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
@@ -708,6 +741,7 @@ impl TaskStore {
                         state,
                         started_at: timestamp.to_string(),
                         ended_at: None,
+                        extra: Default::default(),
                         session_ref: None,
                         failure: None,
                     });
@@ -733,6 +767,7 @@ impl TaskStore {
                         state,
                         started_at: timestamp.to_string(),
                         ended_at: Some(timestamp.to_string()),
+                        extra: Default::default(),
                         session_ref: None,
                         failure: (state == AttemptState::Failed)
                             .then(|| last_error.clone())
@@ -1423,6 +1458,19 @@ impl TaskStore {
                 && matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, .. }
                     if child == task_id)
         })
+    }
+
+    /// Persisted finality for the agent's authenticated worker session,
+    /// including sessions that have no delegation.
+    pub fn worker_session_report(&self, task_id: &str, session_id: &str) -> Option<&WorkerReport> {
+        self.get(task_id)?
+            .sessions
+            .iter()
+            .find(|session| session.task_session_id == session_id)?
+            .worker
+            .as_ref()?
+            .report
+            .as_ref()
     }
 
     /// Match the session, not the whole task: user-opened siblings restore.

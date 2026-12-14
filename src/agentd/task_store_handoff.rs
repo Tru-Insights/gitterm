@@ -537,6 +537,8 @@ mod tests {
                 harness: None,
                 conversation: None,
                 objective_delivery: Default::default(),
+                worker: None,
+                extra: Default::default(),
                 launch_identity: Some(gitterm_core::tasks::LaunchIdentity {
                     pid: 1,
                     birth: "1".into(),

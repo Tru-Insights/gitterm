@@ -184,6 +184,8 @@ async fn phone_and_worker_launch_only_under_serve() {
             session_id: "pi-recorded-session".into(),
         }),
         objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
         launch_identity: None,
         created_at: time.into(),
         updated_at: time.into(),

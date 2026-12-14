@@ -70,9 +70,13 @@ Use the latest task, session and delegation associations available after 1(b).
 | Host unavailable, unsupported probe or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
 
 Per round 4 item 1, a birth lookup's `EPERM` for a positively identified
-foreign-user PID means the PID was reused. The five December reused-PID
-rows (1156, 12785, 17107, 19140, 68605) must reach **Interrupted**. A bare
-`killpg` `EPERM` or generic inspection error provides no such proof.
+foreign-user PID means the PID was reused. The unresolved December-shaped
+rows for 1156, 12785, 17107, 19140 and 68605 must reach **Interrupted**.
+A bare `killpg` `EPERM` or generic inspection error provides no such proof.
+In the 23,767,548-byte rehearsal copy, the exact sessions for 1156, 17107,
+19140 and 68605 already have delivered reports. Preserve those reports.
+The 68605 task has a separate, later running session, which needs its own
+launch proof. Exercise all five PID values with unresolved fixture rows.
 
 Commit the interruption, matching delegation result and existing notice/delivery
 identity before releasing the checkout. Repeated startup keeps the same

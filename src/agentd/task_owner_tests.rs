@@ -252,6 +252,8 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
         harness: None,
         conversation: None,
         objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
         launch_identity: Some(
             gitterm_core::worker_process::capture_identity(std::process::id()).unwrap(),
         ),
@@ -400,6 +402,8 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
                     harness: None,
                     conversation: None,
                     objective_delivery: Default::default(),
+                    worker: None,
+                    extra: Default::default(),
                     launch_identity: identity,
                     created_at: time.into(),
                     updated_at: time.into(),
