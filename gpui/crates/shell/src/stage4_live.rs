@@ -566,18 +566,44 @@ impl Stage4Live {
         Ok(())
     }
 
-    /// The previous run's unsent presentation, replayed first.
+    /// The previous run's unsent presentation, replayed first. Called
+    /// before anything mounts, so its fields are what the app reads: a
+    /// replay the agent will apply (its revision still matches) is laid
+    /// over the snapshot now, whether or not the agent answers. One that
+    /// no longer matches was applied already (by request ID) or will be
+    /// dropped, and the agent's shard stands.
     fn restore_outbox(&self) {
         if !self.presentation_saved() {
             return;
         }
         match outbox::read(&self.0.gpui_root) {
             Ok(patches) if !patches.is_empty() => {
-                self.0
-                    .outbox
-                    .lock()
-                    .expect("stage 4 outbox poisoned")
-                    .restore(patches);
+                let mut outbox = self.0.outbox.lock().expect("stage 4 outbox poisoned");
+                let mut snapshot = self.0.snapshot.lock().expect("stage 4 snapshot poisoned");
+                let global = snapshot.shards.get(GLOBAL_SHARD).cloned();
+                for patch in &patches {
+                    if patch.expected_revision == outbox.revision(&patch.shard) {
+                        snapshot
+                            .shards
+                            .entry(patch.shard.clone())
+                            .or_default()
+                            .extend(patch.fields.clone());
+                    }
+                }
+                if snapshot.shards.get(GLOBAL_SHARD) != global.as_ref() {
+                    match snapshot.rebuild() {
+                        Ok(()) => self.publish(&snapshot),
+                        Err(error) => {
+                            // Unreadable settings fields: keep the agent's.
+                            eprintln!("[stage4] presentation outbox: {error}");
+                            match global {
+                                Some(global) => snapshot.shards.insert(GLOBAL_SHARD.into(), global),
+                                None => snapshot.shards.remove(GLOBAL_SHARD),
+                            };
+                        }
+                    }
+                }
+                outbox.restore(patches);
                 self.0.wake.notify_one();
             }
             Ok(_) => {}

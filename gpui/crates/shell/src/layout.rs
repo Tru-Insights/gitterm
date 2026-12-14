@@ -895,6 +895,75 @@ mod tests {
         assert_eq!(agent.applied.lock().unwrap().len(), 1);
         assert!(!path.exists());
     }
+    /// Review fix 1: changes saved to the outbox at quit (the agent down)
+    /// are what the next launch reads, before anything mounts and whether
+    /// or not the agent is back: the reopened layout, the device views'
+    /// `global` shard and the settings view.
+    #[test]
+    fn the_next_launch_reads_the_outbox_replay() {
+        use crate::stage4_live::fake::{FakeAgent, live};
+        use gitterm_core::stage4_settings::{DeviceShard as _, GLOBAL_SHARD};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let agent = Arc::new(FakeAgent::default());
+        agent.shards.lock().unwrap().insert(
+            GLOBAL_SHARD.into(),
+            (
+                3,
+                serde_json::json!({"theme": "dark", "selected_workspace": {"workspace_uid": "a"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        );
+        let path = dirs.1.path().join("layout-w.json");
+        let first = live(
+            agent.clone(),
+            dirs.0.path(),
+            dirs.1.path(),
+            serde_json::json!({}),
+        );
+        agent.down.store(true, Ordering::SeqCst);
+        first.start();
+        let mut store = LayoutStore::presented(path.clone(), first.clone(), Some("ws-w".into()));
+        store.regions.bottom_height = 321.;
+        store.save_async(&fixture()).unwrap();
+        first.stage_global(
+            serde_json::json!({"theme": "light", "selected_workspace": {"workspace_uid": "b"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        first.flush_outbox();
+        drop(store);
+        drop(first);
+
+        // Relaunch, the agent still down: nothing is sent yet.
+        let second = live(
+            agent.clone(),
+            dirs.0.path(),
+            dirs.1.path(),
+            serde_json::json!({}),
+        );
+        let mut restored =
+            LayoutStore::presented(path.clone(), second.clone(), Some("ws-w".into()));
+        assert!(
+            restored
+                .load(&HashSet::from(["session-11".into()]))
+                .unwrap()
+                .is_some(),
+            "the replayed dock tree"
+        );
+        assert_eq!(restored.regions.bottom_height, 321.);
+        assert_eq!(
+            second.global()["selected_workspace"],
+            serde_json::json!({"workspace_uid": "b"})
+        );
+        assert_eq!(second.settings().theme, "light");
+        assert!(agent.applied.lock().unwrap().is_empty());
+        assert!(!path.exists());
+    }
     #[test]
     fn region_settings_round_trip_in_existing_layout_store() {
         let dir = tempfile::tempdir().unwrap();
