@@ -79,6 +79,9 @@ impl TaskAuthority {
         match mutation {
             TaskMutation::Close { task_id } => {
                 let task = task_for(&task_id)?;
+                if !task.worker_recovery_fences.is_empty() {
+                    return Err("Worker recovery is required before archiving this task".into());
+                }
                 let mut archived = task.clone();
                 archived.lifecycle = TaskLifecycle::Archived;
                 validate_task_transition(task, &archived)?;
@@ -163,9 +166,11 @@ impl TaskAuthority {
                                 .into(),
                         );
                     }
-                    if store.is_some_and(|store| {
-                        store.worker_session_is_final(&task_id, Some(&session.task_session_id))
-                    }) {
+                    if session.worker.is_none()
+                        && store.is_some_and(|store| {
+                            store.worker_session_is_final(&task_id, Some(&session.task_session_id))
+                        })
+                    {
                         session.task_session_id = uuid::Uuid::new_v4().to_string();
                         session.launch_identity = None;
                         session.created_at = timestamp.clone();
@@ -796,6 +801,13 @@ impl TaskAuthority {
             return Err(format!("checkout {} is the worktree of archived task \"{}\" ({}); delegate to another checkout", checkout.display(), task.title, task.task_id));
         }
         check_destination(checkout, &task.repository, facts)?;
+        if let Some(fence) = task.worker_recovery_fences.first() {
+            return Err(format!(
+                "Worker recovery required before using checkout {}: {}",
+                checkout.display(),
+                fence.reason.summary()
+            ));
+        }
         if let Some(worker) = store.worker_requiring_recovery(task_id) {
             return Err(format!(
                 "Worker recovery required for delegation {} before using checkout {}",

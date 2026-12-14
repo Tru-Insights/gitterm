@@ -871,6 +871,8 @@ impl TaskHostOwner {
         let published = self.host.publish_launch(
             ticket,
             LaunchedSession {
+                guarded_identity: None,
+                worker_launch_command: None,
                 label: child_label.clone(),
                 harness,
                 conversation,

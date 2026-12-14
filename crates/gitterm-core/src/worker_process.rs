@@ -26,8 +26,9 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
     })
 }
 
-/// Checks restart evidence without accepting an inspection error as an exit.
-pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+/// A missing leader can still have live processes in its group or session.
+/// A birth mismatch proves the recorded leader's numeric ID was reused.
+pub fn recorded_launch_matches(identity: &LaunchIdentity) -> Result<Option<bool>, String> {
     if identity.pid == 0
         || identity.pid > i32::MAX as u32
         || identity
@@ -41,32 +42,119 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
         ));
     }
     #[cfg(target_os = "macos")]
-    if let Some(matches) = macos::recorded_launch_matches(identity.pid, &identity.birth)? {
-        return Ok(identity.pid > 1 && matches);
+    {
+        macos::recorded_launch_matches(identity.pid, &identity.birth)
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(process) = SystemProcesses.current(identity.pid)? {
-        return Ok(identity.pid > 1 && process.birth == identity.birth);
+    #[cfg(target_os = "linux")]
+    {
+        Ok(
+            linux_process_stat(identity.pid)?.and_then(|(process, zombie)| {
+                let matches = process.birth == identity.birth;
+                (!matches || !zombie).then_some(matches)
+            }),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Ok(SystemProcesses
+            .current(identity.pid)?
+            .map(|process| process.birth == identity.birth))
+    }
+}
+
+/// Checks restart evidence without accepting an inspection error as an exit.
+pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+    if let Some(matches) = recorded_launch_matches(identity)? {
+        return Ok(identity.pid > 1 && matches);
     }
     #[cfg(unix)]
     if identity.pid > 1 {
         // Agent worker children start a new process group. A surviving group
         // can keep working in the checkout after its original leader exits.
-        if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {
-            return Ok(true);
-        }
-        return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
+        return recorded_group_is_live(identity.pid);
     }
     Ok(false)
 }
 
 #[cfg(unix)]
+pub fn recorded_group_is_live(pgid: u32) -> Result<bool, String> {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return Err(format!("invalid worker process group {pgid}"));
+    }
+    if unsafe { libc::killpg(pgid as i32, 0) } != 0 {
+        return vanished_leader_group(pgid, std::io::Error::last_os_error());
+    }
+    // Linux also reports success for a group containing only zombies. macOS
+    // reports EPERM for that case. Re-listing there would add a handoff race.
+    #[cfg(target_os = "linux")]
+    return recorded_group_has_live_members(pgid);
+    #[cfg(not(target_os = "linux"))]
+    Ok(true)
+}
+
+#[cfg(unix)]
 fn vanished_leader_group(pid: u32, error: std::io::Error) -> Result<bool, String> {
     match error.raw_os_error() {
-        // A group we cannot signal after losing the leader is not ours.
-        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        Some(libc::ESRCH) => Ok(false),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(libc::EPERM) => recorded_group_has_live_members(pid),
         _ => Err(format!("inspect worker group {pid}: {error}")),
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recorded_group_has_live_members(pgid: u32) -> Result<bool, String> {
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "macos")]
+    let result = macos::group_has_live_members(pgid, Some(uid));
+    #[cfg(target_os = "linux")]
+    let result = linux_group_has_live_members(pgid, uid);
+    result.map_err(|error| format!("inspect worker group {pgid}: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_has_live_members(pgid: u32, uid: libc::uid_t) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Result};
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if unsafe { libc::getpgid(pid) } != pgid as libc::pid_t {
+            continue;
+        }
+        let status = match std::fs::read(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let status = String::from_utf8_lossy(&status);
+        let field = |key| -> Result<_> {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .ok_or_else(|| std::io::Error::other(format!("missing {key} for PID {pid}")))
+        };
+        let state = field("State:")?.trim_start();
+        let mut uids = field("Uid:")?
+            .split_whitespace()
+            .map(str::parse::<libc::uid_t>);
+        let ids = (uids.next(), uids.next());
+        let (Some(Ok(real)), Some(Ok(effective))) = ids else {
+            return Err(std::io::Error::other(format!("invalid Uid for PID {pid}")));
+        };
+        if !state.starts_with(['Z', 'X'])
+            && (real == uid || effective == uid)
+            && unsafe { libc::getpgid(pid) } == pgid as libc::pid_t
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A process identity that can survive an agent crash and a machine reboot.
@@ -774,6 +862,11 @@ impl ProcessControl for SystemProcesses {
 
 #[cfg(target_os = "linux")]
 fn linux_process(pid: u32) -> Result<Option<Process>, String> {
+    Ok(linux_process_stat(pid)?.map(|(process, _)| process))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_stat(pid: u32) -> Result<Option<(Process, bool)>, String> {
     let path = format!("/proc/{pid}/stat");
     match std::fs::read_to_string(&path) {
         Ok(stat) => parse_linux_process(pid, &stat).map(Some),
@@ -783,7 +876,7 @@ fn linux_process(pid: u32) -> Result<Option<Process>, String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_process(pid: u32, stat: &str) -> Result<Process, String> {
+fn parse_linux_process(pid: u32, stat: &str) -> Result<(Process, bool), String> {
     // proc_pid_stat(5): comm can contain spaces and parentheses; fields 4
     // and 22 are ppid and native start ticks, never the rounded ps time.
     let fields = stat
@@ -801,7 +894,8 @@ fn parse_linux_process(pid: u32, stat: &str) -> Result<Process, String> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| format!("missing worker start ticks for PID {pid}"))?
         .to_string();
-    Ok(Process { pid, parent, birth })
+    let zombie = fields[0] == "Z";
+    Ok((Process { pid, parent, birth }, zombie))
 }
 
 /// A process as discovery sees it.

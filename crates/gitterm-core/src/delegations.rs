@@ -445,6 +445,54 @@ pub fn record_handoff(
             handoff,
             timestamp,
             report_to.as_deref().map(|id| (id, status)),
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(report_to)
+}
+
+/// Commit an authenticated agent worker's report on its own session,
+/// along with the parent result when it has a delegation. Session ownership
+/// is taken from the caller registry, never from the tool's session_id field.
+pub fn record_agent_worker_report(
+    store: &mut TaskStore,
+    task_id: &str,
+    handoff: TaskHandoff,
+    status: crate::tasks::WorkerReportStatus,
+    hosted_session: &str,
+    timestamp: &str,
+) -> Result<Option<String>, String> {
+    let session = store
+        .get(task_id)
+        .and_then(|task| {
+            task.sessions
+                .iter()
+                .find(|session| session.task_session_id == hosted_session)
+        })
+        .ok_or_else(|| format!("task {task_id} has no session {hosted_session}"))?;
+    if session
+        .worker
+        .as_ref()
+        .is_some_and(|worker| worker.report.is_some() || worker.exit.is_some())
+    {
+        return Err(format!(
+            "task {task_id} session {hosted_session} is already finished"
+        ));
+    }
+    let report_to = worker_report_target(
+        &store.open_worker_delegations(task_id),
+        task_id,
+        Some(hosted_session),
+    )?;
+    store
+        .update_handoff_and_report(
+            task_id,
+            handoff,
+            timestamp,
+            report_to
+                .as_deref()
+                .map(|id| (id, status.as_handoff_status())),
+            Some((hosted_session, status)),
         )
         .map_err(|error| error.to_string())?;
     Ok(report_to)
@@ -1246,6 +1294,11 @@ pub fn delegation_record(delegation: &Delegation, config_root: &Path) -> Result<
             delegation.delegation_id
         )
     })?;
+    if let Some(record) = value.as_object_mut() {
+        for key in delegation.extra.keys() {
+            record.remove(key);
+        }
+    }
     if delegation.codex_child().is_some() {
         value["log_path"] = Value::String(
             log_path(config_root, &delegation.delegation_id)
@@ -1393,7 +1446,7 @@ pub fn compose_send_message(
     if DELIVERY_SOURCE_LINE.len() + 1 + DELIVERY_FOOTER_PREFIX.len() + id.len() > MAX_SEND_BYTES {
         return Err(format!("delegation {id} id is too long to send"));
     }
-    if !delegation.status.is_sendable() {
+    if !delegation.is_sendable() {
         return Err(format!(
             "delegation {id} is {}; only a final outcome can be sent",
             delegation.status.label()
@@ -1610,10 +1663,10 @@ fn with_delivery_source(message: String, id: &str) -> String {
 /// what, on which task and branch.
 fn worker_send_header(delegation: &Delegation) -> String {
     let id = &delegation.delegation_id;
-    let outcome = if delegation.status == DelegationStatus::Blocked {
-        "is blocked"
-    } else {
-        "reports done"
+    let outcome = match delegation.status {
+        DelegationStatus::Interrupted => "was interrupted",
+        DelegationStatus::Blocked => "is blocked",
+        _ => "reports done",
     };
     let (task_id, who) = match &delegation.child {
         DelegationChild::TaskSession {
@@ -1690,7 +1743,7 @@ pub fn queue_auto_sends(
         return Ok(());
     }
     for delegation in delegations {
-        if !delegation.status.is_sendable()
+        if !delegation.is_sendable()
             || delegation.is_delivered()
             || held
                 .iter()
@@ -2977,10 +3030,188 @@ mod tests {
             harness: None,
             conversation: None,
             objective_delivery: crate::tasks::ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "t".to_string(),
             updated_at: "t".to_string(),
         }
+    }
+
+    #[test]
+    fn agent_worker_report_survives_store_reopen_and_rejects_a_replacement() {
+        use crate::tasks::{WorkerReport, WorkerReportStatus};
+
+        for status in [WorkerReportStatus::Done, WorkerReportStatus::Blocked] {
+            for delegated in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("tasks.json");
+                let mut store = TaskStore::load(&path).unwrap();
+                let mut task = crate::delegation_test_support::test_task("task-1", root.path());
+                task.lifecycle = crate::tasks::TaskLifecycle::Ready;
+                task.sessions.push(session("session-1"));
+                store.insert(task).unwrap();
+                store
+                    .record_lifecycle_signal(
+                        "task-1",
+                        crate::tasks::TaskLifecycle::Running,
+                        None,
+                        "t0",
+                    )
+                    .unwrap();
+                let delegation_id = delegated.then(|| {
+                    let delegation = Delegation::new_requested(
+                        worker_delegation(
+                            &caller(),
+                            "task-1",
+                            "Run the job",
+                            "Exit with a report",
+                            &worker_choice(),
+                            &DelegationRunOptions::default(),
+                        )
+                        .unwrap(),
+                        "t1",
+                    );
+                    let id = delegation.delegation_id.clone();
+                    store.insert_delegation(delegation).unwrap();
+                    store
+                        .attach_worker_session(&id, "session-1", None, "t2")
+                        .unwrap();
+                    id
+                });
+
+                let mut raw: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                raw["future_document_field"] = serde_json::json!({"keep":[1, null, 2]});
+                raw["tasks"][0]["future_task_field"] = serde_json::json!(true);
+                raw["tasks"][0]["sessions"][0]["future_session_field"] = serde_json::json!("kept");
+                if delegated {
+                    raw["delegations"][0]["future_delegation_field"] = serde_json::json!(42);
+                }
+                std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+                let mut store = TaskStore::load(&path).unwrap();
+
+                let accepted = handoff("Committed before exit", &[]);
+                assert_eq!(
+                    record_agent_worker_report(
+                        &mut store,
+                        "task-1",
+                        accepted.clone(),
+                        status,
+                        "session-1",
+                        "t3",
+                    )
+                    .unwrap(),
+                    delegation_id,
+                );
+                drop(store);
+                let mut reopened = TaskStore::load(&path).unwrap();
+                assert!(reopened
+                    .worker_session_report("task-1", "session-1")
+                    .is_some());
+                let task = reopened.get("task-1").unwrap();
+                assert_eq!(task.handoff.as_ref(), Some(&accepted));
+                let value = crate::task_host::task_control_value(task, &[]).unwrap();
+                assert!(value.get("future_task_field").is_none());
+                assert!(value["sessions"][0].get("future_session_field").is_none());
+                let worker = task.sessions[0].worker.as_ref().unwrap();
+                assert_eq!(
+                    worker.report.as_ref(),
+                    Some(&WorkerReport {
+                        status,
+                        handoff: accepted.clone()
+                    })
+                );
+                assert_eq!(worker.exit, None);
+                if let Some(id) = delegation_id {
+                    let delegation = reopened.delegation(&id).unwrap();
+                    assert!(delegation_record(delegation, root.path())
+                        .unwrap()
+                        .get("future_delegation_field")
+                        .is_none());
+                    assert_eq!(
+                        delegation.status,
+                        match status {
+                            WorkerReportStatus::Done => DelegationStatus::Completed,
+                            WorkerReportStatus::Blocked => DelegationStatus::Blocked,
+                        },
+                    );
+                    assert_eq!(
+                        delegation.result.as_ref().unwrap().handoff.as_ref(),
+                        Some(&accepted)
+                    );
+                }
+                let before = std::fs::read(&path).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&before).unwrap();
+                assert_eq!(saved["future_document_field"], raw["future_document_field"]);
+                assert_eq!(
+                    saved["tasks"][0]["future_task_field"],
+                    raw["tasks"][0]["future_task_field"]
+                );
+                assert_eq!(
+                    saved["tasks"][0]["sessions"][0]["future_session_field"],
+                    raw["tasks"][0]["sessions"][0]["future_session_field"],
+                );
+                if delegated {
+                    assert_eq!(
+                        saved["delegations"][0]["future_delegation_field"],
+                        raw["delegations"][0]["future_delegation_field"],
+                    );
+                }
+                assert!(record_agent_worker_report(
+                    &mut reopened,
+                    "task-1",
+                    handoff("Replacement", &[]),
+                    WorkerReportStatus::Done,
+                    "session-1",
+                    "t4",
+                )
+                .is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn agent_worker_guard_receipt_requires_exact_session_and_native_birth() {
+        use crate::tasks::{
+            LaunchIdentity, WorkerExitDisposition, WorkerExitReceipt, WorkerSessionFacts,
+        };
+
+        let mut worker = session("session-1");
+        let leader = LaunchIdentity {
+            pid: 1234,
+            birth: "56789".into(),
+        };
+        worker.launch_identity = Some(leader.clone());
+        let mut receipt = WorkerExitReceipt {
+            session_id: "session-1".into(),
+            leader,
+            disposition: WorkerExitDisposition::Interrupted,
+            code: None,
+            groups: None,
+            tracking_failed: false,
+            tracking: None,
+            checkout_busy: false,
+        };
+        assert!(!receipt.matches(&worker));
+        worker.worker = Some(Box::new(WorkerSessionFacts {
+            guarded: true,
+            ..Default::default()
+        }));
+        assert!(receipt.matches(&worker));
+        worker.worker.as_mut().unwrap().tracks_groups = true;
+        assert!(!receipt.matches(&worker));
+        receipt.tracking = Some(crate::tasks::WorkerProcessTracking {
+            marker: uuid::Uuid::new_v4().to_string(),
+            groups: Default::default(),
+        });
+        assert!(receipt.matches(&worker));
+        receipt.session_id = "session-2".into();
+        assert!(!receipt.matches(&worker));
+        receipt.session_id = "session-1".into();
+        receipt.leader.birth = "10000".into();
+        assert!(!receipt.matches(&worker));
     }
 
     #[test]

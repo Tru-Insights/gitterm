@@ -254,6 +254,17 @@ impl TaskHostOwner {
             .map_err(|e| e.notice().to_owned())
     }
 
+    pub(crate) fn release_worker_folder(
+        &mut self,
+        action: gitterm_core::remote::client::ReleaseWorkerFolderAction,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<(), String>>, String> {
+        self.mirror_action(
+            gitterm_core::remote::client::HostAction::ReleaseWorkerFolder(action),
+            cx,
+        )
+    }
+
     /// Only the UI calls this: control callers keep their issued-caller gate.
     pub(crate) fn execute_panel_action(
         &mut self,
