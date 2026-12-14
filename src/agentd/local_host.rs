@@ -13,8 +13,11 @@ use super::protocol::v6::{
 };
 use crate::harness::{claude::RemoteClaudeChatStart, HarnessEvent};
 use gitterm_core::chat::runtime::DeliveryOutcome;
+use gitterm_core::chats::ClaudeLaunchSettings;
 use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig};
+use gitterm_core::remote::phone::agent_host::PhoneStart;
 use gitterm_core::remote::phone::claude_chats::{ChatEventWatcher, ChatMetadata};
+use gitterm_core::remote::phone::settings::{admit_start_mode, StartReceipt, StartSelection};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -27,6 +30,19 @@ struct Record {
     confirmed: bool,
     #[serde(default = "Record::legacy_allowed_tools_set")]
     allowed_tools_set: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phone_start: Option<PhoneStartRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PhoneStartRecord {
+    pairing: String,
+    selection: StartSelection,
+    settings: ClaudeLaunchSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_uid: Option<String>,
+    #[serde(default)]
+    terminal: bool,
 }
 
 impl Record {
@@ -36,7 +52,24 @@ impl Record {
     }
 
     fn is_persistable(&self) -> bool {
-        self.start.persist && self.confirmed && self.start.resume.is_some()
+        self.start.persist
+            && self.confirmed
+            && self.start.resume.is_some()
+            && !self.is_phone_terminal()
+    }
+
+    fn is_phone_terminal(&self) -> bool {
+        self.phone_start
+            .as_ref()
+            .is_some_and(|phone| phone.terminal)
+    }
+
+    fn phone_terminal(&self) -> Option<Self> {
+        self.phone_start.as_ref()?;
+        let mut terminal = self.clone();
+        terminal.phone_start.as_mut()?.terminal = true;
+        terminal.start.gitterm_tools = false;
+        Some(terminal)
     }
 }
 #[derive(Default)]
@@ -192,10 +225,19 @@ impl LocalHost {
         let before = records.len();
         let records: Vec<_> = records
             .into_iter()
-            .filter(|r| !closed.contains_key(&r.start.session_uid))
+            .filter_map(|mut record| {
+                if closed.contains_key(&record.start.session_uid) {
+                    record = record.phone_terminal()?;
+                }
+                Some(record)
+            })
             .collect();
         // Commit recovery before pruning: even an expired intent must not resurrect a chat.
-        if records.len() != before {
+        if records.len() != before
+            || records
+                .iter()
+                .any(|r| closed.contains_key(&r.start.session_uid))
+        {
             let bytes = serde_json::to_vec_pretty(&records)
                 .map_err(|e| format!("encode chat registry recovery: {e}"))?;
             atomic_write(&path, &bytes)?;
@@ -252,6 +294,13 @@ impl LocalHost {
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
             validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
+            if record.phone_start.is_some() && !record.is_persistable() {
+                host.records
+                    .lock()
+                    .expect("registry poisoned")
+                    .insert(record.chat_id.clone(), record);
+                continue;
+            }
             if !record.start.persist || record.start.resume.is_none() {
                 return Err("registry contains a non-resumable chat".into());
             }
@@ -290,7 +339,11 @@ impl LocalHost {
         }
         closed
             .keys()
-            .filter(|uid| !records.values().any(|r| &r.start.session_uid == *uid))
+            .filter(|uid| {
+                !records
+                    .values()
+                    .any(|r| &r.start.session_uid == *uid && !r.is_phone_terminal())
+            })
             .cloned()
             .collect()
     }
@@ -637,6 +690,126 @@ impl LocalHost {
     }
 
     #[allow(clippy::result_large_err)]
+    pub(super) fn start_phone(&self, request: PhoneStart<'_>) -> Result<StartReceipt, Status> {
+        let chats = self
+            .chats
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("agent shutting down"))?;
+        let workspace = request.admit()?;
+        let mut prepared: Option<Result<(RemoteClaudeChatStart, ClaudeSessionConfig), Status>> =
+            None;
+        let (link, mut records, start, config) =
+            loop {
+                let allow_auto = request.allows_auto();
+                let link = self.link.lock().expect("task link poisoned");
+                let records = self.records.lock().expect("registry poisoned");
+                let phone = request.admit_phone()?;
+                let closed = self
+                    .closed
+                    .lock()
+                    .expect("requested closes poisoned")
+                    .contains_key(&request.session_uid);
+                let mut matching = records
+                    .values()
+                    .filter(|r| r.start.session_uid == request.session_uid);
+                if let Some(record) = matching
+                    .clone()
+                    .find(|r| r.phone_start.is_some())
+                    .or_else(|| matching.next())
+                {
+                    let original = record
+                        .phone_start
+                        .as_ref()
+                        .filter(|start| {
+                            start.pairing == request.pairing
+                                && record.start.workspace == request.workspace
+                                && start
+                                    .workspace_uid
+                                    .as_ref()
+                                    .is_none_or(|id| workspace.workspace_uid.as_ref() == Some(id))
+                                && start.selection == request.selection
+                        })
+                        .ok_or_else(|| {
+                            Status::already_exists("session_uid already belongs to another chat")
+                        })?;
+                    admit_start_mode(&phone, &original.settings.permission_mode, allow_auto)?;
+                    if closed || original.terminal {
+                        return Err(Status::already_exists("this start already ended"));
+                    }
+                    if !record.is_persistable()
+                        && chats
+                            .get(&record.chat_id)
+                            .and_then(|chat| chat.info())
+                            .is_none()
+                    {
+                        return Err(Status::unknown("start outcome is uncertain"));
+                    }
+                    return Ok(StartReceipt {
+                        chat_id: record.chat_id.clone(),
+                        session_uid: record.start.session_uid.clone(),
+                        settings: original.settings.clone(),
+                    });
+                }
+                if closed {
+                    return Err(Status::already_exists("this session_uid was closed"));
+                }
+                if let Some(result) = prepared.take() {
+                    let (start, config) = result?;
+                    admit_start_mode(&phone, &start.permission_mode, allow_auto)?;
+                    break (link, records, start, config);
+                }
+                drop(records);
+                drop(link);
+                // Read defaults and guidelines outside the watcher locks. The next
+                // pass can return a receipt if another caller reserved the UID first.
+                prepared = Some(request.resolve(&phone, &workspace, allow_auto).and_then(
+                    |start| {
+                        let config = self.config(&start)?;
+                        Ok((start, config))
+                    },
+                ));
+            };
+        let metadata = metadata(&start);
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let settings = ClaudeLaunchSettings {
+            model: start.model.clone(),
+            effort: start.effort.clone(),
+            permission_mode: start.permission_mode.clone(),
+        };
+        let record = Record {
+            chat_id: chat_id.clone(),
+            start,
+            confirmed: false,
+            allowed_tools_set: false,
+            phone_start: Some(PhoneStartRecord {
+                pairing: request.pairing.to_owned(),
+                selection: request.selection,
+                settings: settings.clone(),
+                workspace_uid: workspace.workspace_uid,
+                terminal: false,
+            }),
+        };
+        records.insert(chat_id.clone(), record);
+        if let Err(error) = self.write_records(&records) {
+            records.remove(&chat_id);
+            return Err(Status::internal(error));
+        }
+        let allowed = self.owns_tasks() || link.sender.is_none();
+        let attachment = chats
+            .start_reserved_local(chat_id.clone(), config, metadata, allowed)
+            .map_err(Status::already_exists)?;
+        drop(records);
+        drop(link);
+        self.registered(&chat_id);
+        drop(attachment);
+        Ok(StartReceipt {
+            chat_id,
+            session_uid: request.session_uid,
+            settings,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
     pub fn start_anonymous(
         &self,
         config: ClaudeSessionConfig,
@@ -680,6 +853,18 @@ impl LocalHost {
         let link = self.link.lock().expect("task link poisoned");
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let mut records = self.records.lock().expect("registry poisoned");
+        if records.values().any(|record| {
+            record.start.session_uid == start.session_uid
+                && record.phone_start.is_some()
+                && chats.get(&record.chat_id).is_none()
+                && !(record.is_phone_terminal()
+                    && record.start.resume.is_some()
+                    && record.start.resume == start.resume)
+        }) {
+            return Err(Status::already_exists(
+                "session_uid already belongs to a phone start",
+            ));
+        }
         if from_workspace
             && self
                 .closed
@@ -704,6 +889,7 @@ impl LocalHost {
                         start,
                         confirmed,
                         allowed_tools_set: !from_workspace,
+                        phone_start: None,
                     })
                     .is_persistable()
             }
@@ -1186,7 +1372,10 @@ impl LocalHost {
         self.write_records(&records)
     }
     fn write_records(&self, records: &HashMap<String, Record>) -> Result<(), String> {
-        let rows: Vec<_> = records.values().filter(|r| r.is_persistable()).collect();
+        let rows: Vec<_> = records
+            .values()
+            .filter(|r| r.is_persistable() || r.phone_start.is_some())
+            .collect();
         let bytes =
             serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
         atomic_write(&self.path, &bytes)
@@ -1197,7 +1386,11 @@ fn resumable_chat_id(records: &HashMap<String, Record>, resume: Option<&str>) ->
     let resume = resume?;
     records
         .values()
-        .find(|record| record.start.persist && record.start.resume.as_deref() == Some(resume))
+        .find(|record| {
+            record.start.persist
+                && record.start.resume.as_deref() == Some(resume)
+                && !record.is_phone_terminal()
+        })
         .map(|record| record.chat_id.clone())
 }
 
@@ -1216,13 +1409,21 @@ impl ChatEventWatcher for LocalHost {
         };
         let mut changed = false;
         match event {
-            HarnessEvent::Ready { session_id, .. } => {
+            HarnessEvent::Ready {
+                session_id,
+                permission_mode,
+                ..
+            } => {
                 if let Some(id) = session_id {
                     changed = record.start.resume.as_ref() != Some(id);
                     record.start.resume = Some(id.clone());
                 }
                 changed |= !record.confirmed;
                 record.confirmed = true;
+                if let (Some(mode), Some(_)) = (permission_mode, &record.phone_start) {
+                    changed |= record.start.permission_mode != *mode;
+                    record.start.permission_mode.clone_from(mode);
+                }
             }
             HarnessEvent::TurnStarted {
                 session_id: Some(id),
@@ -1248,7 +1449,10 @@ impl ChatEventWatcher for LocalHost {
         let uid = record.start.session_uid.clone();
         let tools = record.start.gitterm_tools;
         let persistable = record.is_persistable();
-        if matches!(event, HarnessEvent::ProcessExited { .. }) && !persistable {
+        if matches!(event, HarnessEvent::ProcessExited { .. })
+            && !persistable
+            && record.phone_start.is_none()
+        {
             rows.remove(chat_id);
         }
         let write_error = if changed && persistable {
@@ -1331,6 +1535,9 @@ impl ChatEventWatcher for LocalHost {
         }
         drop(closed);
         let record = rows.remove(chat_id).expect("record checked above");
+        if let Some(terminal) = record.phone_terminal() {
+            rows.insert(chat_id.into(), terminal);
+        }
         if let Err(error) = self.write_records(&rows) {
             rows.insert(chat_id.into(), record);
             return Err(error);
@@ -1349,6 +1556,9 @@ impl ChatEventWatcher for LocalHost {
         let Some(record) = rows.remove(chat_id) else {
             return Ok(());
         };
+        if let Some(terminal) = record.phone_terminal() {
+            rows.insert(chat_id.into(), terminal);
+        }
         if let Err(error) = self.write_records(&rows) {
             rows.insert(chat_id.into(), record);
             return Err(error);
@@ -1556,6 +1766,273 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    // The fixture closure returns tonic::Status, as the production API does.
+    #[allow(clippy::result_large_err)]
+    async fn phone_start_reauthorizes_durable_receipts_and_resolves_host_defaults_once() {
+        use gitterm_core::remote::phone::{
+            agent_host::AgentPhoneHost,
+            phone_http::{routes, PhoneState},
+            phones::{PhoneRegistry, PhoneScope},
+            settings::CAPABILITIES_HEADER,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let policy_path = directory.join("config.json");
+        let allow_auto = |allow| {
+            std::fs::write(
+                &policy_path,
+                json!({"phone_allow_auto_mode":allow}).to_string(),
+            )
+            .unwrap();
+        };
+        allow_auto(true);
+        let workspace = json!({"name":"fixture","dir":directory,"abbrev":"F","color":"blue","tabs":[],"run_chats_in_agent":true});
+        let save_workspace = |workspaces| {
+            std::fs::write(
+                directory.join("workspaces.json"),
+                json!({"active_workspace":0, "workspaces":workspaces}).to_string(),
+            )
+            .unwrap();
+        };
+        save_workspace(vec![workspace.clone()]);
+        let save_settings = |model: &str| {
+            std::fs::write(
+                directory.join("settings.json"),
+                json!({"chat":{"last":{"model":model,"effort":"high"}}}).to_string(),
+            )
+            .unwrap();
+        };
+        let phones = PhoneRegistry::load(directory).unwrap();
+        let pair = |scope, grant| {
+            let code = phones
+                .create_pairing_with_grant("Fixture", scope, grant)
+                .unwrap()
+                .code;
+            phones.redeem(&code).unwrap()
+        };
+        let phone = pair(PhoneScope::Act, true);
+        let other = pair(PhoneScope::Full, true);
+        let no_grant = pair(PhoneScope::Act, false);
+        let check_retry_locks = Arc::new(AtomicBool::new(false));
+        let attach_host = |chats: Arc<ClaudeChatRegistry>| {
+            let local = LocalHost::new(&chats, directory, "fixture".into()).unwrap();
+            chats.add_watcher(local.clone());
+            let policy_path = policy_path.clone();
+            let watcher = local.clone();
+            let check_retry_locks = check_retry_locks.clone();
+            let host = AgentPhoneHost::new(
+                (**chats).clone(),
+                directory.into(),
+                directory.into(),
+                directory.into(),
+            )
+            .with_phone_settings(
+                move |request| local.start_phone(request),
+                move || {
+                    if check_retry_locks.load(Ordering::Relaxed) {
+                        assert!(
+                            watcher.link.try_lock().is_ok(),
+                            "policy read with link locked"
+                        );
+                        assert!(
+                            watcher.records.try_lock().is_ok(),
+                            "policy read with records locked"
+                        );
+                    }
+                    super::super::config::AgentConfigFile::phone_allows_auto(&policy_path)
+                },
+            );
+            PhoneState::new("fixture".into(), phones.clone(), Arc::new(host)).unwrap()
+        };
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let original = registry(&state);
+        let http = routes(attach_host(original.clone()));
+        let authorization = |token: &str| format!("Bearer {token}");
+        let path = "/api/workspaces/fixture";
+        let options = || {
+            warp::test::request()
+                .path(&format!("{path}/chat-options"))
+                .header("authorization", authorization(&phone.token))
+                .header(CAPABILITIES_HEADER, "chat_start_v1")
+        };
+        for source in [
+            None,
+            Some("not JSON"),
+            Some(r#"{"chat":{"last":{"model":"opus","effort":"max"}}}"#),
+        ] {
+            if let Some(source) = source {
+                std::fs::write(directory.join("settings.json"), source).unwrap();
+            }
+            let response = options().reply(&http).await;
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(body["defaults"]["model"], "opus");
+            assert_eq!(
+                body["defaults"]["effort"],
+                if source.is_some_and(|text| text.starts_with('{')) {
+                    json!("max")
+                } else {
+                    serde_json::Value::Null
+                }
+            );
+            if let Some(source) = source {
+                assert_eq!(
+                    std::fs::read_to_string(directory.join("settings.json")).unwrap(),
+                    source
+                );
+            }
+        }
+        save_settings("sonnet");
+        let uid = uuid::Uuid::new_v4().to_string();
+        let request = json!({"session_uid":uid,"launch_overrides":{"effort":"auto","permission_mode":"auto"}});
+        let post = |token: &str, body: &serde_json::Value| {
+            warp::test::request()
+                .method("POST")
+                .path(&format!("{path}/chats"))
+                .header("authorization", authorization(token))
+                .header(CAPABILITIES_HEADER, "chat_start_v1")
+                .json(body)
+        };
+        assert_eq!(
+            post(&no_grant.token, &request).reply(&http).await.status(),
+            403
+        );
+        let (first, second) = tokio::join!(
+            post(&phone.token, &request).reply(&http),
+            post(&phone.token, &request).reply(&http)
+        );
+        assert_eq!(first.status(), 200, "{:?}", first.body());
+        assert_eq!(first.body(), second.body());
+        let receipt: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
+        assert_eq!(
+            receipt["settings"],
+            json!({"model":"sonnet","effort":null,"permission_mode":"auto"})
+        );
+        assert_eq!(state.lock().unwrap().configs.len(), 1);
+        save_settings("haiku");
+        check_retry_locks.store(true, Ordering::Relaxed);
+        assert_eq!(
+            post(&phone.token, &request).reply(&http).await.body(),
+            first.body()
+        );
+        check_retry_locks.store(false, Ordering::Relaxed);
+        assert_eq!(
+            post(&other.token, &request).reply(&http).await.status(),
+            409
+        );
+        let different = json!({"session_uid":uid,"launch_overrides":{}});
+        assert_eq!(
+            post(&phone.token, &different).reply(&http).await.status(),
+            409
+        );
+
+        let recovered = Arc::new(Mutex::new(Spawned::default()));
+        let pending = registry(&recovered);
+        let recovered_http = routes(attach_host(pending.clone()));
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&recovered_http)
+                .await
+                .status(),
+            503
+        );
+        allow_auto(false);
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&recovered_http)
+                .await
+                .status(),
+            403
+        );
+        std::fs::write(&policy_path, "invalid config").unwrap();
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&recovered_http)
+                .await
+                .status(),
+            403
+        );
+        allow_auto(true);
+        save_workspace(Vec::<serde_json::Value>::new());
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&recovered_http)
+                .await
+                .status(),
+            404
+        );
+        save_workspace(vec![workspace]);
+        assert!(recovered.lock().unwrap().configs.is_empty());
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: Some("fixture-session".into()),
+                permission_mode: Some("auto".into()),
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let records: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(directory.join("chats.json")).unwrap())
+                        .unwrap();
+                if records[0]["confirmed"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let restored = registry(&recovered);
+        let restored_http = routes(attach_host(restored.clone()));
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&restored_http)
+                .await
+                .body(),
+            first.body()
+        );
+        assert!(recovered.lock().unwrap().configs.is_empty());
+        allow_auto(false);
+        let chat_id = receipt["chat_id"].as_str().unwrap();
+        let mut socket = warp::test::ws()
+            .path("/api/ws")
+            .handshake(restored_http.clone())
+            .await
+            .unwrap();
+        socket
+            .send_text(json!({"type":"hello","token":no_grant.token,"chat_id":chat_id}).to_string())
+            .await;
+        let opened: serde_json::Value =
+            serde_json::from_str(socket.recv().await.unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(opened["type"], "opened");
+        assert_eq!(opened["claude_session_id"], "fixture-session");
+        assert_eq!(recovered.lock().unwrap().configs[0].permission_mode, "auto");
+        assert_eq!(
+            restored
+                .attach(chat_id, None)
+                .unwrap()
+                .opened
+                .claude_session_id
+                .as_deref(),
+            Some("fixture-session")
+        );
+        assert_eq!(recovered.lock().unwrap().configs.len(), 1);
+        phones.revoke(&phone.phone.id).unwrap();
+        assert_eq!(
+            post(&phone.token, &request)
+                .reply(&recovered_http)
+                .await
+                .status(),
+            401
+        );
     }
     fn event(state: &Arc<Mutex<Spawned>>, event: HarnessEvent) {
         state
@@ -2260,6 +2737,7 @@ mod tests {
                 start,
                 confirmed: true,
                 allowed_tools_set: true,
+                phone_start: None,
             }])
             .unwrap(),
         )
@@ -2419,7 +2897,7 @@ mod tests {
             &state,
             HarnessEvent::Ready {
                 session_id: None,
-                permission_mode: None,
+                permission_mode: Some("auto".into()),
                 models: vec![],
                 modes: vec![],
                 commands: vec![],
@@ -2452,6 +2930,7 @@ mod tests {
         let attached = restarted_chats.attach(&id, None).unwrap();
         let config = restarted_state.lock().unwrap().configs[0].clone();
         assert!(config.args().contains(&"--resume=claude-session".into()));
+        assert_eq!(config.permission_mode, "default");
         assert_eq!(
             config.mcp_servers[0].allowed_tools,
             ["mcp__gitterm_tasks__task_get"]
@@ -2874,6 +3353,7 @@ mod tests {
                 start: options,
                 confirmed: true,
                 allowed_tools_set: true,
+                phone_start: None,
             }])
             .unwrap(),
         )

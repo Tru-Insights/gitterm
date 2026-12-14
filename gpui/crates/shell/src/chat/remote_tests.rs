@@ -383,6 +383,9 @@ fn event(call: &Call, event: HarnessEvent, seq: u64, redelivered: bool) {
     }
 }
 fn send(pane: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| !pane.defaults_loading)
+    });
     pane.update(cx, |pane, cx| {
         assert_eq!(
             pane.submit_prompt("synthetic prompt".into(), cx).state,
@@ -691,6 +694,53 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
 #[gpui::test]
 fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::TestAppContext) {
     picker_new_remote_chat(cx, true);
+}
+
+#[gpui::test]
+fn remote_fresh_start_uses_the_queued_desktop_settings(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let (release, pending) = mpsc::channel();
+    let write = f.store.edit_settings(move |settings| {
+        pending
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("release the settings update");
+        settings.chat.remember_model("sonnet");
+        settings.chat.remember_effort(None);
+    });
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        let mut pane = ChatPane::new(
+            f.shutdown.clone(),
+            f.preview.clone(),
+            PathBuf::from(&f.workspace.dir),
+            window,
+            cx,
+        );
+        pane.bind_remote(
+            Some(remote::Binding {
+                agent_local: false,
+                tools_workspace: None,
+                agent: f.agent.clone(),
+                client: Arc::new(Client(f.fake.clone())),
+                running_chats: Default::default(),
+            }),
+            cx,
+        );
+        release.send(()).unwrap();
+        pane
+    });
+    write.wait().unwrap();
+    send(&pane, cx);
+    let mut stream = call(&f, cx);
+    let ClaudeChatOpen::Start { start_json } = &stream.open else {
+        panic!("start")
+    };
+    let config: serde_json::Value = serde_json::from_str(start_json).unwrap();
+    assert_eq!(config["model"], "sonnet");
+    assert_eq!(config.get("effort"), Some(&serde_json::Value::Null));
+    assert_eq!(config["permission_mode"], "default");
+    opened(&stream, 0, false);
+    receive_command(&mut stream, cx);
+    detach(&pane, stream, &f, cx);
 }
 
 fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {

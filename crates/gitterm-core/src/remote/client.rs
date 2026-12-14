@@ -267,7 +267,21 @@ impl RemoteAgentBackend {
         device_name: String,
         scope: String,
     ) -> Result<PhonePairing, RemoteAgentClientError> {
-        let mut request = Request::new(CreatePhonePairingRequest { device_name, scope });
+        self.create_phone_pairing_with_grant(device_name, scope, false)
+            .await
+    }
+
+    pub async fn create_phone_pairing_with_grant(
+        &self,
+        device_name: String,
+        scope: String,
+        chat_start_grant: bool,
+    ) -> Result<PhonePairing, RemoteAgentClientError> {
+        let mut request = Request::new(CreatePhonePairingRequest {
+            device_name,
+            scope,
+            chat_start_grant,
+        });
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config().endpoint).await?;
         let response = GitTermAgentClient::new(channel)
@@ -308,6 +322,7 @@ impl RemoteAgentBackend {
                 id: phone.id,
                 name: phone.name,
                 scope: phone.scope,
+                chat_start_grant: phone.chat_start_grant,
                 created_unix_secs: phone.created_unix_secs,
                 last_seen_unix_secs: phone.last_seen_unix_secs,
             })
