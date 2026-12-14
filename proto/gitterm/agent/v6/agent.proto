@@ -74,6 +74,114 @@ message HandshakeResponse {
   uint64 task_activity = 7;
   // Empty for intentional switch-off or busy ownership. No credentials.
   string task_host_error = 8;
+  // The agent installation this connection proved, sent only on the
+  // local-owner listener once its OS binding is verified (capability
+  // "desktop_identity"). A client trusts it only when it matches the
+  // installation ID the mutual proof covered. Empty everywhere else and from
+  // older agents.
+  string installation_id = 9;
+}
+
+// Local desktop identity (TRU-150). Served only on the agent's local-owner
+// listener, after the mutual owner-token proof, and advertised there by the
+// Handshake capability "desktop_identity" ("desktop_identity_setup_required"
+// while the installation's OS binding is missing or belongs to another root).
+// The agent decides every identity: a device proves itself with the
+// `x-gitterm-device` metadata (`<device id>:<base64url secret>`), and no
+// request names the device it acts as.
+service DesktopIdentity {
+  // Owner proof. Mint a desktop device for a fresh 32-byte secret the client
+  // saved before calling. A retry with the same request_id and secret
+  // returns the original receipt.
+  rpc EnrollDevice(EnrollDeviceRequest) returns (DeviceReceipt);
+  // Device proof. Replace the device's secret; its ID stays and its
+  // generation advances, ending streams of the old generation. After a lost
+  // reply, retry with the new secret as proof and the same request.
+  rpc RotateDevice(RotateDeviceRequest) returns (DeviceReceipt);
+  // Owner proof plus a device proof. Revoke one desktop device's view
+  // enrollment. Other credentials keep their own grants.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+  // Owner proof. Safe metadata of devices an owner may rebind.
+  rpc ListRecoverableDevices(ListRecoverableDevicesRequest) returns (ListRecoverableDevicesResponse);
+  // Owner proof plus proof of a fresh secret. Bind a recoverable device to
+  // a new credential after the old one was lost.
+  rpc RebindDevice(RebindDeviceRequest) returns (DeviceReceipt);
+  // Owner proof. Allocate a fresh installation ID and OS binding for a
+  // root whose binding is missing or belongs elsewhere.
+  rpc InitializeInstallation(InitializeInstallationRequest) returns (InitializeInstallationResponse);
+  // Device proof. The device's current state; ends with UNAUTHENTICATED
+  // once the device is revoked or rotated past this generation.
+  rpc WatchDevice(WatchDeviceRequest) returns (stream DeviceStatus);
+}
+
+message EnrollDeviceRequest {
+  string request_id = 1;
+  bytes secret = 2;
+  string label = 3;
+}
+
+message DeviceReceipt {
+  string device_id = 1;
+  uint64 generation = 2;
+  string installation_id = 3;
+  string request_id = 4;
+}
+
+message RotateDeviceRequest {
+  string request_id = 1;
+  bytes new_secret = 2;
+}
+
+message RevokeDeviceRequest {
+  string device_id = 1;
+}
+
+message RevokeDeviceResponse {
+  // False when the device was already revoked durably.
+  bool revoked = 1;
+}
+
+message ListRecoverableDevicesRequest {}
+
+message RecoverableDevice {
+  string device_id = 1;
+  string label = 2;
+  uint64 generation = 3;
+  uint64 created_unix_secs = 4;
+  // "active": an enrolled device of this installation, rebind keeps its ID.
+  // "quarantined": a device copied from an unverified root, rebind moves it
+  // to a fresh ID.
+  string state = 5;
+}
+
+message ListRecoverableDevicesResponse {
+  repeated RecoverableDevice devices = 1;
+}
+
+message RebindDeviceRequest {
+  string request_id = 1;
+  string device_id = 2;
+  // The generation ListRecoverableDevices returned; a different current
+  // generation means another recovery won.
+  uint64 generation = 3;
+  bytes new_secret = 4;
+  string label = 5;
+}
+
+message InitializeInstallationRequest {}
+
+message InitializeInstallationResponse {
+  string installation_id = 1;
+  // Devices of the previous identity moved to recovery data.
+  uint32 quarantined = 2;
+}
+
+message WatchDeviceRequest {}
+
+message DeviceStatus {
+  string device_id = 1;
+  uint64 generation = 2;
+  string installation_id = 3;
 }
 
 message ListDirRequest {
