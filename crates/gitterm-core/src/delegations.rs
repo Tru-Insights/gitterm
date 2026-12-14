@@ -3189,6 +3189,8 @@ mod tests {
             leader,
             disposition: WorkerExitDisposition::Interrupted,
             code: None,
+            groups: None,
+            tracking_failed: false,
         };
         assert!(!receipt.matches(&worker));
         worker.worker = Some(Box::new(WorkerSessionFacts {

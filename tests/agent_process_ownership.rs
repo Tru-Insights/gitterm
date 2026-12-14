@@ -1180,6 +1180,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
             previous: None,
             options: gitterm_core::tasks::DelegationRunOptions {
                 time_limit_minutes: deadline.then_some(1),
+                effort: Some(gitterm_core::workers::ReasoningEffort::Low),
                 ..Default::default()
             },
         },
@@ -1239,6 +1240,10 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         &root.join("claude"),
         include_str!("fixtures/stage5/claude.py"),
     );
+    let preset_bin = root.join("preset-bin");
+    std::fs::create_dir(&preset_bin).unwrap();
+    let preset = preset_bin.join("claude");
+    grant_executable(&preset, include_str!("fixtures/stage5/claude.py"));
     std::fs::write(
         home.join(".bash_profile"),
         "export PATH=\"$HOME/..:$PATH\"\n",
@@ -1253,7 +1258,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         desktop.join("settings.json"),
         json!({
             "max_concurrent_local_tasks":3,
-            "agent_presets":[{"name":"Fixture Claude","command":root.join("claude")}],
+            "agent_presets":[{"name":"Fixture Claude","command":format!("{} --model haiku --allowedTools=Read", preset.display())}],
         })
         .to_string(),
     )
@@ -1412,8 +1417,17 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .clone();
     let guard = guard_identity.pid;
     assert_ne!(guard, first_pid);
-    assert_eq!(unsafe { libc::getsid(descendant) }, guard as i32);
+    assert_eq!(unsafe { libc::getsid(descendant) }, descendant);
     assert_eq!(unsafe { libc::getpgid(descendant) }, descendant);
+    let escaped_writes = checkout.join("launch-writes.txt");
+    stage5_wait(
+        "escaped descendant keeps writing across a guard scan",
+        || {
+            let writes = std::fs::read_to_string(&escaped_writes).ok()?;
+            (writes.lines().count() >= 25).then_some(())
+        },
+    )
+    .await;
     if deadline {
         let end = tokio::time::Instant::now() + Duration::from_secs(75);
         tokio::time::timeout_at(end, async {
@@ -1439,7 +1453,8 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .await
         .expect("real guarded time limit");
         stage5_wait("deadline drained the descendant", || {
-            (unsafe { libc::getsid(descendant) } != guard as i32).then_some(())
+            (gitterm_core::worker_process::recorded_group_is_live(descendant as u32) == Ok(false))
+                .then_some(())
         })
         .await;
         // Let the remaining scratch guards drain before discarding the fixture.
@@ -1552,10 +1567,16 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     // launchd can start the replacement after the guard's grace has already
     // elapsed. Hold the recorded guard so this run must exercise a late receipt.
     let paused = use_launchd.then(|| PausedFixtureGuard::pause(guard_identity));
+    // The persisted launch must win even if the named preset is edited later.
+    std::fs::write(
+        desktop.join("settings.json"),
+        json!({"agent_presets":[{"name":"Fixture Claude","command":"claude --model opus --effort medium"}]}).to_string(),
+    )
+    .unwrap();
     let restarted_at = std::time::Instant::now();
     if let Stage5Serve::Child(child) = &mut serve {
         child.kill().await.unwrap();
-        stage5_wait("guard published while serve was down", || {
+        let receipt = stage5_wait("guard published while serve was down", || {
             std::fs::read_dir(agent.join("worker-exit-receipts"))
                 .ok()?
                 .filter_map(Result::ok)
@@ -1566,6 +1587,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
                 .find(|receipt| receipt.session_id == original_session)
         })
         .await;
+        assert!(receipt.groups.unwrap().contains(&(descendant as u32)));
         let response = hyper::Client::new()
             .request(
                 hyper::Request::post(original["url"].as_str().unwrap())
@@ -1626,6 +1648,16 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
             .then_some(())
     })
     .await;
+    assert_eq!(
+        gitterm_core::worker_process::recorded_group_is_live(descendant as u32),
+        Ok(false)
+    );
+    let drained_length = std::fs::metadata(&escaped_writes).unwrap().len();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        std::fs::metadata(&escaped_writes).unwrap().len(),
+        drained_length
+    );
     eprintln!(
         "scratch agent cleared the checkout after {:?}",
         restarted_at.elapsed()
@@ -1694,6 +1726,34 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     })
     .await;
     assert_eq!(resumed_trace["conversation"], conversation);
+    assert_eq!(
+        resumed_trace["executable"],
+        preset.to_string_lossy().as_ref()
+    );
+    let argv = |trace: &Value| {
+        trace["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for trace in [&original, &resumed_trace] {
+        let args = argv(trace);
+        assert!(
+            args.windows(2).any(|pair| pair == ["--model", "haiku"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--effort", "low"]),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--allowedTools=Read"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(argv(&resumed_trace).last().unwrap(), "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.");
     let stale = TaskControlOperation::UpdateHandoff(
         serde_json::from_value(json!({
             "task_id":task_id,"summary":"stale session must not report again","status":"done"

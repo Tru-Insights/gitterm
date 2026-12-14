@@ -63,6 +63,36 @@ fn birth(info: &libc::proc_bsdinfo) -> i64 {
 
 const SZOMB: u32 = 5; // sys/proc.h
 
+/// Native PID, parent, group, and start time used by the headless guard.
+pub struct GuardProcessInfo {
+    pub parent: u32,
+    pub group: u32,
+    pub birth: Option<u64>,
+    pub live: bool,
+}
+
+pub fn guard_process_info(pid: u32) -> std::io::Result<Option<GuardProcessInfo>> {
+    match bsd_info(pid) {
+        Ok(info) => Ok(info.map(|info| GuardProcessInfo {
+            parent: info.pbi_ppid,
+            group: info.pbi_pgid,
+            birth: Some(birth(&info) as u64),
+            live: info.pbi_status != SZOMB,
+        })),
+        // A setuid process can retain our real UID while libproc denies its
+        // birth stamp. Preserve its parent and group for ownership detection.
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            Ok(short_info(pid)?.map(|info| GuardProcessInfo {
+                parent: info.ppid,
+                group: info.pgid,
+                birth: None,
+                live: !info.is_zombie(),
+            }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn bsd_info(pid: u32) -> std::io::Result<Option<libc::proc_bsdinfo>> {
     // SAFETY: proc_bsdinfo is plain data; zeroed is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -131,7 +161,7 @@ fn birth_stamp_matches(info: &libc::proc_bsdinfo, expected: &str) -> bool {
 #[derive(Default)]
 pub struct ShortProcInfo {
     pid: u32,
-    _ppid: u32,
+    ppid: u32,
     pub pgid: u32,
     status: u32,
     _comm: [libc::c_char; 16],

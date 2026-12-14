@@ -71,19 +71,25 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
     if identity.pid > 1 {
         // Agent worker children start a new process group. A surviving group
         // can keep working in the checkout after its original leader exits.
-        if unsafe { libc::killpg(identity.pid as i32, 0) } != 0 {
-            return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
-        }
-        // Linux can also report success for a group containing only zombies.
-        // macOS reports EPERM for that case (handled above), so success there
-        // already proves a live member; re-listing would only add a race where
-        // a member forks a successor and exits between the two reads.
-        #[cfg(target_os = "linux")]
-        return recorded_group_has_live_members(identity.pid);
-        #[cfg(not(target_os = "linux"))]
-        return Ok(true);
+        return recorded_group_is_live(identity.pid);
     }
     Ok(false)
+}
+
+#[cfg(unix)]
+pub fn recorded_group_is_live(pgid: u32) -> Result<bool, String> {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return Err(format!("invalid worker process group {pgid}"));
+    }
+    if unsafe { libc::killpg(pgid as i32, 0) } != 0 {
+        return vanished_leader_group(pgid, std::io::Error::last_os_error());
+    }
+    // Linux also reports success for a group containing only zombies. macOS
+    // reports EPERM for that case. Re-listing there would add a handoff race.
+    #[cfg(target_os = "linux")]
+    return recorded_group_has_live_members(pgid);
+    #[cfg(not(target_os = "linux"))]
+    Ok(true)
 }
 
 #[cfg(unix)]

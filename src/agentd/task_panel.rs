@@ -533,23 +533,49 @@ pub(super) async fn release_worker_folder(
         .store_mut()
         .take()
         .ok_or("Task store is unavailable")?;
+    let receipts = exec.terminals.receipt_dir().map(Path::to_path_buf);
     let (returned, result) = tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
         let actor = format!("local-owner:uid:{}", unsafe { libc::geteuid() });
         #[cfg(not(unix))]
         let actor = "local-owner".to_string();
-        if fence.reason == gitterm_core::tasks::WorkerRecoveryReason::InspectionUnavailable {
+        use gitterm_core::tasks::WorkerRecoveryReason::{
+            InspectionUnavailable, LiveWorker, TrackedGroupsLive,
+        };
+        if matches!(fence.reason, InspectionUnavailable | TrackedGroupsLive) {
             let session = store.get(&request.task_id).and_then(|task| {
                 task.sessions.iter().find(|session| {
                     Some(session.task_session_id.as_str()) == fence.session_id.as_deref()
                 })
             });
-            if session.is_some_and(|session| {
-                session.launch_identity.as_ref().is_some_and(|identity| {
-                    let guarded = session.worker.as_ref().is_some_and(|worker| worker.guarded);
-                    super::worker_recovery::inspect_launch(identity, guarded) == Ok(true)
-                })
-            }) {
+            let guarded_evidence = receipts
+                .as_deref()
+                .zip(fence.session_id.as_deref())
+                .and_then(|(receipts, session)| {
+                    let target =
+                        store.worker_recovery_target_for_session(&request.task_id, session)?;
+                    Some(super::worker_recovery::inspect(
+                        receipts, &target, false, false,
+                    ))
+                });
+            use gitterm_core::tasks::WorkerRecoveryEvidence;
+            let guarded_block = matches!(
+                guarded_evidence,
+                Some(WorkerRecoveryEvidence::Fenced(
+                    LiveWorker | TrackedGroupsLive
+                ))
+            ) || (fence.reason == TrackedGroupsLive
+                && !matches!(guarded_evidence, Some(WorkerRecoveryEvidence::Drained(_))));
+            if guarded_block
+                || (guarded_evidence.is_none()
+                    && session.is_some_and(|session| {
+                        session.launch_identity.as_ref().is_some_and(|identity| {
+                            let guarded =
+                                session.worker.as_ref().is_some_and(|worker| worker.guarded);
+                            super::worker_recovery::inspect_launch(identity, guarded) == Ok(true)
+                        })
+                    }))
+            {
                 return (
                     store,
                     Err("A worker still owns this task's checkout".into()),

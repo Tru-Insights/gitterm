@@ -37,7 +37,9 @@ pub(super) fn reconcile(
                 consume_committed_receipt(store, receipts, &target)
             }
             WorkerRecoveryEvidence::Fenced(
-                WorkerRecoveryReason::LiveWorker | WorkerRecoveryReason::InspectionUnavailable,
+                WorkerRecoveryReason::LiveWorker
+                | WorkerRecoveryReason::TrackedGroupsLive
+                | WorkerRecoveryReason::InspectionUnavailable,
             ) if store.has_worker_recovery_fence(&target) => {
                 pending.push(target);
             }
@@ -71,6 +73,27 @@ pub(super) fn inspect(
     if target.guarded {
         match receipt_for(receipts, target) {
             Ok(Some(receipt)) if receipt.leader == *identity => {
+                match receipt_groups_live(&receipt) {
+                    Ok(true) => {
+                        return WorkerRecoveryEvidence::Fenced(
+                            WorkerRecoveryReason::TrackedGroupsLive,
+                        )
+                    }
+                    Err(error) => {
+                        if log_failures {
+                            eprintln!("[agent] worker {}: {error}", target.task_id);
+                        }
+                        return WorkerRecoveryEvidence::Fenced(
+                            WorkerRecoveryReason::InspectionUnavailable,
+                        );
+                    }
+                    Ok(false) => (),
+                }
+                if receipt.tracking_failed || (target.tracks_groups && receipt.groups.is_none()) {
+                    return WorkerRecoveryEvidence::Fenced(
+                        WorkerRecoveryReason::InspectionUnavailable,
+                    );
+                }
                 if receipt.disposition.proves_drain() {
                     return WorkerRecoveryEvidence::Drained(receipt.disposition);
                 }
@@ -81,6 +104,10 @@ pub(super) fn inspect(
         }
     }
     match inspect_launch(identity, target.guarded) {
+        Ok(false) if target.tracks_groups && disposition != WorkerExitDisposition::DrainFailed => {
+            // A dead session leader alone says nothing about detached groups.
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+        }
         Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => {
@@ -89,6 +116,29 @@ pub(super) fn inspect(
             }
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
         }
+    }
+}
+
+pub(super) fn receipt_groups_live(receipt: &WorkerExitReceipt) -> Result<bool, String> {
+    let Some(groups) = &receipt.groups else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        let mut failure = None;
+        for &group in groups {
+            match gitterm_core::worker_process::recorded_group_is_live(group) {
+                Ok(true) => return Ok(true),
+                Ok(false) => (),
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(false), Err)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = groups;
+        Err("worker group probing is unsupported on this platform".into())
     }
 }
 
@@ -286,6 +336,8 @@ mod tests {
             leader: target.identity.as_ref().unwrap().clone(),
             disposition: WorkerExitDisposition::DrainFailed,
             code: Some(1),
+            groups: None,
+            tracking_failed: false,
         };
         std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         for file in [&temporary, &orphan, &stray] {
@@ -295,6 +347,13 @@ mod tests {
         assert!(path.exists() && temporary.exists());
         assert!(!orphan.exists() && !stray.exists());
         let with_failed_drain = inspect(root.path(), &target, true, false);
+        let tracked = WorkerExitReceipt {
+            disposition: WorkerExitDisposition::Interrupted,
+            groups: Some(vec![child.id()]),
+            ..receipt
+        };
+        std::fs::write(&path, serde_json::to_vec(&tracked).unwrap()).unwrap();
+        let with_live_group = inspect(root.path(), &target, true, true);
         child.kill().unwrap();
         // Observe the owned child without reaping it. On macOS the old
         // group can return EPERM until wait() releases the zombie.
@@ -311,7 +370,11 @@ mod tests {
         );
         assert_eq!(
             before_reap,
-            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::DrainFailed)
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
+        );
+        assert_eq!(
+            with_live_group,
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::TrackedGroupsLive)
         );
         std::fs::remove_file(path).unwrap();
         assert_eq!(
@@ -325,6 +388,12 @@ mod tests {
         assert_eq!(
             inspect(root.path(), &target, true, true),
             WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
+        );
+        let mut target = target;
+        target.tracks_groups = true;
+        assert_eq!(
+            inspect(root.path(), &target, true, true),
+            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
         );
     }
 }

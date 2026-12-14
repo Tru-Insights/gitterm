@@ -3,8 +3,11 @@ import json
 import os
 import signal
 import sys
+import time
 
 root = os.path.dirname(os.path.realpath(sys.argv[0]))
+if os.path.basename(root) == "preset-bin":
+    root = os.path.dirname(root)
 argv = sys.argv[1:]
 
 def argument(name):
@@ -34,18 +37,31 @@ if argument("--output-format") == "stream-json":
 conversation = argument("--resume") or argument("--session-id")
 child = os.fork()
 if child == 0:
-    os.setpgid(0, 0)
+    kind = os.path.basename(os.getcwd())
+    escaped = kind == "checkout"
+    if escaped:
+        os.setsid()
+    else:
+        os.setpgid(0, 0)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     stage = "resume" if argument("--resume") is not None else "launch"
-    kind = os.path.basename(os.getcwd())
     prefix = "" if kind == "checkout" else kind + "-"
     path = os.path.join(root, prefix + stage + ".json")
     with open(path + ".tmp", "w") as out:
         json.dump({"child":os.getpid(), "provider":os.getppid(), "conversation":conversation,
+                   "executable":sys.argv[0], "argv":argv,
                    "url":os.environ["GITTERM_V6_TASK_MCP_URL"],
                    "token":os.environ["GITTERM_V6_TASK_MCP_TOKEN"]},out)
     os.rename(path + ".tmp", path)
+    if escaped:
+        filename = stage + "-writes.txt"
+        until = time.monotonic() + 90
+        while time.monotonic() < until:
+            with open(filename, "a") as out:
+                out.write("worker write\n")
+            time.sleep(0.05)
+        sys.exit(0)
     while True:
         signal.pause()
 while True:

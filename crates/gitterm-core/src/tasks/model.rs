@@ -377,6 +377,8 @@ pub struct WorkerSessionFacts {
     /// A guarded launch records the session leader in `launch_identity`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guarded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_groups: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<WorkerReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,6 +438,7 @@ pub struct WorkerRecoveryFence {
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRecoveryReason {
     LiveWorker,
+    TrackedGroupsLive,
     InspectionUnavailable,
     MissingIdentity,
     MissingSession,
@@ -445,6 +448,7 @@ impl WorkerRecoveryReason {
     pub fn summary(self) -> &'static str {
         match self {
             Self::LiveWorker => "The recorded worker or its process group may still be live",
+            Self::TrackedGroupsLive => "A tracked worker process group is still live",
             Self::InspectionUnavailable => "The owning agent could not verify process exit",
             Self::MissingIdentity => "The worker has no recorded launch identity",
             Self::MissingSession => "The task has no verified worker session or pending launch",
@@ -454,7 +458,10 @@ impl WorkerRecoveryReason {
     pub fn owner_release_allowed(self) -> bool {
         matches!(
             self,
-            Self::InspectionUnavailable | Self::MissingIdentity | Self::MissingSession
+            Self::TrackedGroupsLive
+                | Self::InspectionUnavailable
+                | Self::MissingIdentity
+                | Self::MissingSession
         )
     }
 }
@@ -483,12 +490,18 @@ pub struct WorkerExitReceipt {
     pub leader: LaunchIdentity,
     pub disposition: WorkerExitDisposition,
     pub code: Option<i32>,
+    /// Absent on older guards, which could prove only their own PTY session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracking_failed: bool,
 }
 
 impl WorkerExitReceipt {
     pub fn matches(&self, session: &TaskSessionRecord) -> bool {
-        session.worker.as_ref().is_some_and(|worker| worker.guarded)
-            && session.task_session_id == self.session_id
+        session.worker.as_ref().is_some_and(|worker| {
+            worker.guarded && (!worker.tracks_groups || self.groups.is_some())
+        }) && session.task_session_id == self.session_id
             && session.launch_identity.as_ref() == Some(&self.leader)
     }
 }

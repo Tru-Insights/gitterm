@@ -12,6 +12,7 @@ pub struct WorkerRecoveryTarget {
     pub delegation_id: Option<String>,
     pub identity: Option<LaunchIdentity>,
     pub guarded: bool,
+    pub tracks_groups: bool,
     // An otherwise settled session needs a fence only when drain is unproven.
     fence_if_unproven: bool,
 }
@@ -86,6 +87,10 @@ impl TaskStore {
             delegation_id,
             identity: session.launch_identity.clone(),
             guarded: true,
+            tracks_groups: session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.tracks_groups),
             fence_if_unproven: false,
         })
     }
@@ -138,6 +143,7 @@ impl TaskStore {
                     delegation_id: delegation_id.map(str::to_owned),
                     identity: None,
                     guarded: false,
+                    tracks_groups: false,
                     fence_if_unproven: false,
                 };
 
@@ -279,6 +285,10 @@ impl TaskStore {
                 if let Some(session) = item.session_id.as_deref().and_then(|id| sessions.get(id)) {
                     item.identity.clone_from(&session.launch_identity);
                     item.guarded = session.worker.as_ref().is_some_and(|worker| worker.guarded);
+                    item.tracks_groups = session
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.tracks_groups);
                 }
             }
         }
@@ -733,13 +743,14 @@ impl TaskStore {
                 "task {task_id} still has an active or queued launch"
             )));
         }
-        if expected.reason != WorkerRecoveryReason::InspectionUnavailable
-            && expected.session_id.as_ref().is_some_and(|id| {
-                task.sessions.iter().any(|session| {
-                    session.task_session_id == *id && session.launch_identity.is_some()
-                })
-            })
-        {
+        if !matches!(
+            expected.reason,
+            WorkerRecoveryReason::InspectionUnavailable | WorkerRecoveryReason::TrackedGroupsLive
+        ) && expected.session_id.as_ref().is_some_and(|id| {
+            task.sessions
+                .iter()
+                .any(|session| session.task_session_id == *id && session.launch_identity.is_some())
+        }) {
             return Err(error(format!(
                 "task {task_id} now has a launch identity to verify"
             )));

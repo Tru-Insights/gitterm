@@ -22,10 +22,15 @@ const GRACE: Duration = Duration::from_secs(2);
 const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 // Include both drain phases and allow for receipt publication and PTY EOF.
 pub(super) const STOP_DEADLINE: Duration = Duration::from_secs(8);
-const POLL: Duration = Duration::from_millis(25);
+const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const EXIT_POLL: Duration = Duration::from_millis(25);
 const STOP: u8 = b's';
 const GO: u8 = b'g';
 pub const ENTRY: &str = "--internal-worker-guard";
+
+mod processes;
+pub(super) use processes::session_has_live_members;
+use processes::TrackedGroups;
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -55,7 +60,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     if unsafe { libc::getsid(0) } != identity.pid as libc::pid_t {
         return Err("worker guard is not the PTY session leader".into());
     }
-    let (disposition, code) = guard_provider(parent, program, args);
+    let mut tracked = TrackedGroups::new(identity.pid as libc::pid_t);
+    let (disposition, code) = guard_provider(parent, program, args, &mut tracked);
     write_receipt(
         &receipt_path,
         &WorkerExitReceipt {
@@ -63,6 +69,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
             leader: identity,
             disposition,
             code,
+            tracking_failed: tracked.tracking_failed,
+            groups: Some(tracked.into_groups()),
         },
     )?;
     Ok(code.unwrap_or(1))
@@ -72,6 +80,7 @@ fn guard_provider(
     parent: libc::pid_t,
     program: String,
     args: impl Iterator<Item = String>,
+    tracked: &mut TrackedGroups,
 ) -> (WorkerExitDisposition, Option<i32>) {
     use WorkerExitDisposition::{
         DrainFailed, Exited, GuardFailed, Interrupted, LaunchFailed, Stopped,
@@ -82,7 +91,9 @@ fn guard_provider(
         Ok(Control::Go) => match spawn_provider(program, args) {
             Ok(provider) => provider,
             Err(error) => {
-                eprintln!("[worker guard] start worker provider: {error}");
+                log(format_args!(
+                    "[worker guard] start worker provider: {error}"
+                ));
                 return (LaunchFailed, Some(1));
             }
         },
@@ -90,38 +101,44 @@ fn guard_provider(
         Ok(Control::ParentGone) => return (Interrupted, None),
         Ok(Control::Pending) => unreachable!("blocking admission wait returned Pending"),
         Err(error) => {
-            eprintln!("[worker guard] {error}");
+            log(format_args!("[worker guard] {error}"));
             return (GuardFailed, Some(1));
         }
     };
-    let (disposition, commanded_stop) = match run_provider(&mut input, parent, &provider) {
+    let (disposition, commanded_stop) = match run_provider(&mut input, parent, &provider, tracked) {
         Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("[worker guard] {error}");
+            log(format_args!("[worker guard] {error}"));
             (GuardFailed, false)
         }
     };
-    match drain(
-        &mut provider,
-        std::process::id() as libc::pid_t,
-        disposition == Exited,
-    ) {
+    match drain(&mut provider, tracked) {
         Ok(code)
-            if matches!(disposition, Exited | Stopped)
+            if !tracked.tracking_failed
+                && matches!(disposition, Exited | Stopped)
                 && !commanded_stop
                 && unsafe { libc::getppid() } != parent =>
         {
             (Interrupted, code)
         }
+        Ok(code) if tracked.tracking_failed => (DrainFailed, code),
         Ok(code) => (disposition, code),
         Err(error) => {
-            eprintln!("[worker guard] drain worker session: {error}");
+            log(format_args!("[worker guard] drain worker session: {error}"));
             (DrainFailed, Some(1))
         }
     }
 }
 
 fn install_handlers() -> Result<(), String> {
+    // Adopt Linux orphans even if they were reparented between snapshots.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
+        return Err(format!(
+            "become worker subreaper: {}",
+            io::Error::last_os_error()
+        ));
+    }
     // SAFETY: the handler only sets a lock-free flag. The provider resets
     // these dispositions before exec.
     unsafe {
@@ -252,7 +269,9 @@ fn run_provider(
     input: &mut io::StdinLock<'_>,
     parent: libc::pid_t,
     provider: &Child,
+    tracked: &mut TrackedGroups,
 ) -> Result<(WorkerExitDisposition, bool), String> {
+    let mut next_scan = Instant::now();
     loop {
         if unsafe { libc::getppid() } != parent {
             return Ok((WorkerExitDisposition::Interrupted, false));
@@ -261,6 +280,17 @@ fn run_provider(
             .map_err(|error| format!("observe provider exit: {error}"))?
         {
             return Ok((WorkerExitDisposition::Exited, false));
+        }
+        if Instant::now() >= next_scan {
+            let had_failed = tracked.tracking_failed;
+            if let Err(error) = tracked.scan(provider.id() as libc::pid_t, false) {
+                if !had_failed {
+                    log(format_args!(
+                        "[worker guard] inspect worker descendants: {error}"
+                    ));
+                }
+            }
+            next_scan = Instant::now() + SCAN_INTERVAL;
         }
         match command(input, parent, 100)? {
             Control::Stop { commanded } => {
@@ -273,163 +303,78 @@ fn run_provider(
     }
 }
 
-fn drain(provider: &mut Child, sid: libc::pid_t, already_exited: bool) -> io::Result<Option<i32>> {
-    let owned_pgid = provider.id() as libc::pid_t;
-    // Keep the owned child unreaped while sending to its process group.
-    if !already_exited {
-        send_group(owned_pgid, libc::SIGTERM)?;
-        let deadline = Instant::now() + GRACE;
-        while !super::worker_terminals::child_exited(provider.id()).map_err(io::Error::other)? {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(POLL.min(remaining));
-        }
-    }
-    send_group(owned_pgid, libc::SIGKILL)?;
-    // Every other group was created inside the guard's still-owned session.
-    // Take a fresh snapshot after each sweep so forks during the sweep are seen.
-    let deadline = Instant::now() + DRAIN_DEADLINE;
+fn drain(provider: &mut Child, tracked: &mut TrackedGroups) -> io::Result<Option<i32>> {
+    let guard = std::process::id() as libc::pid_t;
+    let provider_pid = provider.id() as libc::pid_t;
+    let force_at = Instant::now() + GRACE;
+    let deadline = force_at + DRAIN_DEADLINE;
     let mut code = None;
-    let mut clear = false;
+    let mut next_scan = Instant::now();
     loop {
-        if let Some(status) = provider.try_wait()? {
-            use std::os::unix::process::ExitStatusExt;
-            code = Some(
-                status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-            );
-        }
-        let remaining = live_session_members(sid)?;
-        let drained = remaining.is_empty() && code.is_some();
-        if drained && clear {
-            return Ok(code);
-        }
-        clear = drained;
-        for (pid, pgid) in remaining {
-            // Recheck membership before signaling the group seen in the snapshot.
-            if unsafe { libc::getsid(pid) == sid && libc::getpgid(pid) == pgid } {
-                if pgid == unsafe { libc::getpgrp() } {
-                    if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
-                        let error = io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            return Err(error);
+        // Enumerate immediately on drain, then sweep once per second so a
+        // process that forks during TERM or KILL cannot leave a known group live.
+        if Instant::now() >= next_scan {
+            match tracked.scan(provider_pid, true) {
+                Ok(snapshot) => {
+                    if snapshot.clear && code.is_some() {
+                        match tracked.groups_drained() {
+                            Ok(true) => return Ok(code),
+                            Ok(false) => (),
+                            Err(error) => log(format_args!("[worker guard] {error}")),
                         }
                     }
-                } else {
-                    send_group(pgid, libc::SIGKILL)?;
+                    let signal = if Instant::now() >= force_at {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    if let Err(error) = snapshot.signal(guard, signal) {
+                        log(format_args!(
+                            "[worker guard] signal worker descendants: {error}"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    log(format_args!(
+                        "[worker guard] inspect draining worker descendants: {error}"
+                    ));
                 }
             }
+            next_scan = Instant::now() + SCAN_INTERVAL;
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("worker session still has live members"));
-        }
-        std::thread::sleep(POLL);
-    }
-}
-
-fn send_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-    if group <= 1 || group == unsafe { libc::getpgrp() } {
-        return Err(io::Error::other(
-            "refuse to signal the guard's process group",
-        ));
-    }
-    if unsafe { libc::killpg(group, signal) } != 0 {
-        let error = io::Error::last_os_error();
-        // XNU reports EPERM for a group containing only a zombie. The
-        // session scan still has to prove every member is gone or a zombie.
-        if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-// On both supported kernels, other processes cannot join an existing
-// session. A descendant that creates a new session is outside this scope.
-pub(super) fn session_has_live_members(sid: u32) -> Result<bool, String> {
-    if sid <= 1 || sid > libc::pid_t::MAX as u32 {
-        return Err(format!("invalid worker session ID {sid}"));
-    }
-    live_session_members(sid as libc::pid_t)
-        .map(|members| !members.is_empty())
-        .map_err(|error| format!("inspect worker session {sid}: {error}"))
-}
-
-fn live_session_members(sid: libc::pid_t) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
-    let me = std::process::id() as libc::pid_t;
-    let mut members = Vec::new();
-    for pid in process_ids()? {
-        if pid > 1 && pid != me && unsafe { libc::getsid(pid) } == sid {
-            if let Some(pgid) = live_group(pid)? {
-                members.push((pid, pgid));
+        if code.is_none() {
+            if let Some(status) = provider.try_wait()? {
+                use std::os::unix::process::ExitStatusExt;
+                code = Some(
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                );
+                // A clean provider exit can finish drain early. Recheck once
+                // at that transition instead of waiting out its TERM grace.
+                next_scan = Instant::now();
+                continue;
             }
         }
-    }
-    Ok(members)
-}
-
-#[cfg(target_os = "macos")]
-fn process_ids() -> io::Result<Vec<libc::pid_t>> {
-    // PROC_ALL_PIDS from sys/proc_info.h. Result and capacity are byte counts.
-    let mut pids = vec![0; 512];
-    loop {
-        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-        let written = unsafe { libc::proc_listpids(1, 0, pids.as_mut_ptr().cast(), bytes) };
-        if written <= 0 {
-            return Err(io::Error::last_os_error());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::other(
+                "could not verify that all worker groups drained",
+            ));
         }
-        let count = written as usize / std::mem::size_of::<libc::pid_t>();
-        if count < pids.len() {
-            pids.truncate(count);
-            return Ok(pids);
-        }
-        pids.resize(pids.len() * 2, 0);
+        let poll = if code.is_some() {
+            SCAN_INTERVAL
+        } else {
+            EXIT_POLL
+        };
+        std::thread::sleep(
+            poll.min(remaining)
+                .min(next_scan.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
-#[cfg(target_os = "macos")]
-fn live_group(pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
-    Ok(gitterm_core::worker_process::macos::short_info(pid as u32)?
-        .filter(|info| !info.is_zombie())
-        .map(|info| info.pgid as libc::pid_t))
-}
-
-#[cfg(target_os = "linux")]
-fn process_ids() -> io::Result<Vec<libc::pid_t>> {
-    let mut pids = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        if let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        {
-            pids.push(pid);
-        }
-    }
-    Ok(pids)
-}
-
-#[cfg(target_os = "linux")]
-fn live_group(pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
-    let line = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(line) => line,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let fields = line
-        .rsplit_once(") ")
-        .ok_or_else(|| io::Error::other("invalid process stat"))?
-        .1;
-    let mut fields = fields.split_whitespace();
-    if fields.next() == Some("Z") {
-        return Ok(None);
-    }
-    fields
-        .nth(1)
-        .and_then(|group| group.parse().ok())
-        .map(Some)
-        .ok_or_else(|| io::Error::other("missing process group in stat"))
+// The PTY master can be gone by the time a guard diagnoses a drain error.
+fn log(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
 }

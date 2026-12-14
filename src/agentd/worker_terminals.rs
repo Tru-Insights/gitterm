@@ -48,6 +48,10 @@ struct WorkerRegistry {
 }
 
 impl AgentWorkerTerminals {
+    pub(super) fn receipt_dir(&self) -> Option<&std::path::Path> {
+        self.receipt_dir.as_deref()
+    }
+
     pub fn new(sessions: Arc<SessionManager>) -> Self {
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
         Self {
@@ -341,6 +345,13 @@ impl WorkerTerminals for AgentWorkerTerminals {
                 if receipt.session_id != session {
                     return Err(format!(
                         "worker receipt names another session: {}",
+                        path.display()
+                    ));
+                }
+                if receipt.tracking_failed || super::worker_recovery::receipt_groups_live(&receipt)?
+                {
+                    return Err(format!(
+                        "worker receipt has unverified process groups: {}",
                         path.display()
                     ));
                 }

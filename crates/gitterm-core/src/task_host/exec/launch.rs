@@ -6,8 +6,8 @@ use crate::{
     settings::DesktopSettings,
     task_commands::{SessionLaunch, TaskMutationFacts, TaskPreset},
     task_host::{
-        LaunchAdmission, LaunchPolicy, LaunchRequest, LaunchedSession, LinkedSession, Promotion,
-        TaskSessionLiveState, TaskSessionOutcome,
+        launch::WORKER_LAUNCH_COMMAND, LaunchAdmission, LaunchPolicy, LaunchRequest,
+        LaunchedSession, LinkedSession, Promotion, TaskSessionLiveState, TaskSessionOutcome,
     },
     tasks::{
         ExecutorTarget, HarnessConversationBackend, HarnessConversationRef, HarnessKind,
@@ -46,8 +46,10 @@ pub enum Started {
 
 enum WorkerObjective<'a> {
     New(Option<&'a str>),
-    Resume,
+    Resume { interrupted: bool },
 }
+
+const RESUME_PROMPT: &str = "The GitTerm agent restarted while you were working. Continue the task from where you stopped and report back as before.";
 
 impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     /// Must run before any worker is spawned. Repeated initialization preserves
@@ -339,6 +341,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             LaunchAdmission::Open(ticket) => ticket,
         };
         let session_id = ticket.session_id().to_string();
+        let guarded = self.terminals.uses_worker_guard();
+        let worker_launch_command = if guarded { command.clone() } else { None };
         let prepared = self.prepare_worker_command(
             command,
             backend,
@@ -399,7 +403,6 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         // Capture the spawn identity before any async continuation. Never read
         // a stored launch_identity (or a later replacement identity) for signals.
         let mut identity = self.terminals.child_identity(&id);
-        let guarded = self.terminals.uses_worker_guard();
         if guarded && matches!(identity, Ok(None)) {
             identity = Err("worker guard exited before launch was committed".into());
         }
@@ -436,6 +439,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     } else {
                         None
                     },
+                    worker_launch_command,
                 },
                 (),
             ),
@@ -613,17 +617,26 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         };
         let mut session = *session;
         let guarded = self.terminals.uses_worker_guard();
-        let previous =
-            if guarded {
-                store.delegations().iter().rev().find(|delegation|
-                delegation.status == crate::tasks::DelegationStatus::Interrupted
-                    && matches!(&delegation.child, crate::tasks::DelegationChild::TaskSession {
+        let linked = if guarded {
+            store.delegations().iter().rev().find(|delegation| {
+                matches!(&delegation.child, crate::tasks::DelegationChild::TaskSession {
                         task_id: child, task_session_id: Some(id), ..
                     } if child == task_id && id == &session.task_session_id)
-            ).map(|delegation| delegation.delegation_id.clone())
-            } else {
-                None
-            };
+            })
+        } else {
+            None
+        };
+        let previous = linked
+            .filter(|delegation| delegation.status == crate::tasks::DelegationStatus::Interrupted)
+            .map(|delegation| delegation.delegation_id.clone());
+        let interrupted = guarded
+            && (previous.is_some()
+                || session
+                    .worker
+                    .as_ref()
+                    .map_or(task.lifecycle == TaskLifecycle::Interrupted, |worker| {
+                        worker.exit == Some(crate::tasks::WorkerExitDisposition::Interrupted)
+                    }));
         if guarded && (session.worker.is_some() || previous.is_some()) {
             session.task_session_id = uuid::Uuid::new_v4().to_string();
             session.created_at = timestamp.clone();
@@ -645,9 +658,28 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .ok_or("This task has no prepared worktree")?
             .clone();
         let session_id = session.task_session_id.clone();
-        let command = crate::task_host::conversation_resume_command(conversation);
+        let launch_command = if guarded {
+            original_worker_command(&session, linked, context.settings)?
+        } else {
+            None
+        };
+        let (command, add_dirs) = match launch_command.as_deref() {
+            Some(preset) => {
+                let dirs = if preset.contains("--add-dir") || preset.contains("writable_roots") {
+                    crate::workers::launch_add_dirs(preset)?
+                } else {
+                    Vec::new()
+                };
+                (worker_resume_command(preset, conversation)?, dirs)
+            }
+            None => (
+                crate::task_host::conversation_resume_command(conversation),
+                Vec::new(),
+            ),
+        };
         let backend = Some(conversation.backend);
         let provider = crate::task_host::launch_provider(&command);
+        let targets: Vec<_> = std::iter::once(worktree.clone()).chain(add_dirs).collect();
         let authorized = self
             .host
             .services()
@@ -656,14 +688,14 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     label: "Resume task worker",
                     access: Access::Process,
                 },
-                std::slice::from_ref(&worktree),
+                &targets,
             )
             .map_err(|error| error.notice().to_owned())?;
         let (terminal, _) = self.prepare_worker_command(
             Some(command),
             backend,
             &session_id,
-            WorkerObjective::Resume,
+            WorkerObjective::Resume { interrupted },
             &task,
             context,
         )?;
@@ -692,8 +724,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 }
                 session.worker = Some(Box::new(crate::tasks::WorkerSessionFacts {
                     guarded: true,
+                    tracks_groups: true,
                     ..Default::default()
                 }));
+                if let Some(command) = launch_command {
+                    session.extra.insert(
+                        WORKER_LAUNCH_COMMAND.into(),
+                        serde_json::Value::String(command),
+                    );
+                }
                 store.publish_guarded_worker(
                     task_id,
                     session,
@@ -861,6 +900,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     }
                 }
             }
+            (Some(command), WorkerObjective::Resume { interrupted: true }) => (
+                Some(format!(
+                    "{command} {}",
+                    crate::workers::shell_word(RESUME_PROMPT)
+                )),
+                ObjectiveDeliveryState::NotDelivered,
+            ),
             (other, _) => (other, ObjectiveDeliveryState::NotDelivered),
         };
         let roots: Vec<_> = file
@@ -1494,6 +1540,103 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             chrono::Utc::now().timestamp(),
         );
     }
+}
+
+fn original_worker_command(
+    session: &crate::tasks::TaskSessionRecord,
+    delegation: Option<&crate::tasks::Delegation>,
+    settings: &DesktopSettings,
+) -> Result<Option<String>, String> {
+    if let Some(value) = session.extra.get(WORKER_LAUNCH_COMMAND) {
+        return value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_owned()))
+            .ok_or_else(|| "The saved worker launch command is invalid".into());
+    }
+    // Older sessions recorded a preset name and separate delegation options.
+    let Some(HarnessSelection {
+        kind: HarnessKind::TerminalPreset { preset_name },
+        model,
+    }) = &session.harness
+    else {
+        return Ok(None);
+    };
+    let preset = settings
+        .agent_presets
+        .iter()
+        .find(|preset| &preset.name == preset_name)
+        .ok_or_else(|| format!("The recorded worker preset {preset_name:?} is unavailable"))?;
+    let mut command = preset.command.clone();
+    if let Some(model) = model {
+        command = crate::workers::with_model_flag(&command, model)?;
+    }
+    if let Some(delegation) = delegation {
+        command = crate::workers::with_launch_options(
+            &command,
+            delegation.options.effort,
+            &delegation.options.add_dirs,
+        )?;
+    }
+    Ok(Some(command))
+}
+
+fn worker_resume_command(
+    preset: &str,
+    conversation: &HarnessConversationRef,
+) -> Result<String, String> {
+    use HarnessConversationBackend::{Claude, Codex, Pi};
+    let id = &conversation.session_id;
+    let quoted_id = crate::workers::shell_word(id);
+    // New Claude workers normally end in the exact suffix GitTerm assigned.
+    // Retain the original command's spelling and any shell quoting in its preset.
+    if conversation.backend == Claude {
+        if let Some(command) = preset.strip_suffix(&format!(" --session-id {quoted_id}")) {
+            return Ok(format!("{command} --resume {quoted_id}"));
+        }
+    }
+    let argv = crate::workers::plain_shell_words(preset)
+        .map_err(|error| format!("Cannot resume with the recorded worker preset: {error}"))?;
+    let mut argv = argv.into_iter();
+    let mut words = vec![argv.next().ok_or("The worker preset is empty")?];
+    if conversation.backend == Codex {
+        words.push("resume".into());
+        if argv.as_slice().first().is_some_and(|word| word == "resume") {
+            argv.next();
+        }
+    }
+    while let Some(word) = argv.next() {
+        let option = word.split_once('=').map_or(word.as_str(), |(flag, _)| flag);
+        match (conversation.backend, option) {
+            (Claude, "--resume" | "-r" | "--session-id") | (Pi, "--session") => {
+                if word == option
+                    && argv
+                        .as_slice()
+                        .first()
+                        .is_some_and(|value| !value.starts_with('-'))
+                {
+                    argv.next();
+                }
+            }
+            (Claude, "--continue" | "-c")
+            | (Codex, "--last")
+            | (Pi, "--continue" | "-c" | "--resume" | "-r") => (),
+            (_, "--") if argv.as_slice().is_empty() => (),
+            (_, "--") => return Err("The worker preset already supplies positional input".into()),
+            _ => words.push(word),
+        }
+    }
+    match conversation.backend {
+        Claude => words.push("--resume".into()),
+        Pi => words.push("--session".into()),
+        Codex => (),
+    }
+    words.push(id.clone());
+    Ok(words
+        .iter()
+        .map(|word| crate::workers::shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {

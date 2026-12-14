@@ -25,6 +25,8 @@ use crate::workers::{provider_for_command, WorkerProvider};
 use std::path::PathBuf;
 
 const STORE_GONE: &str = "GitTerm's task store became unavailable";
+/// Private saved launch data. Session extras are omitted from task tool responses.
+pub(crate) const WORKER_LAUNCH_COMMAND: &str = "worker_launch_command";
 
 /// A launch the local concurrency limit or plan policy deferred: the task
 /// sits in the store as `Queued`; this remembers which preset to start when
@@ -243,6 +245,7 @@ pub struct LaunchedSession {
     pub objective_delivery: ObjectiveDeliveryState,
     pub timestamp: String,
     pub guarded_identity: Option<crate::tasks::LaunchIdentity>,
+    pub worker_launch_command: Option<String>,
 }
 
 /// One step of queue promotion.
@@ -435,9 +438,19 @@ impl TaskHost {
                             launch_identity: Some(guard),
                             worker: Some(Box::new(crate::tasks::WorkerSessionFacts {
                                 guarded: true,
+                                tracks_groups: true,
                                 ..Default::default()
                             })),
-                            extra: Default::default(),
+                            extra: session
+                                .worker_launch_command
+                                .into_iter()
+                                .map(|command| {
+                                    (
+                                        WORKER_LAUNCH_COMMAND.into(),
+                                        serde_json::Value::String(command),
+                                    )
+                                })
+                                .collect(),
                             created_at: session.timestamp.clone(),
                             updated_at: session.timestamp.clone(),
                         },

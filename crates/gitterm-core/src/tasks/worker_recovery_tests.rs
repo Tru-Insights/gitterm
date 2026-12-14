@@ -320,6 +320,8 @@ fn guarded_exit_resolves_an_unreported_worker_and_preserves_a_known_timeout() {
                 leader: session.launch_identity.clone().unwrap(),
                 disposition: WorkerExitDisposition::Exited,
                 code: None,
+                groups: None,
+                tracking_failed: false,
             },
         ));
         store.replace(row).unwrap();
@@ -580,6 +582,8 @@ fn measure_worker_commit_edges_on_copied_store() {
                     leader: leader.clone(),
                     disposition: WorkerExitDisposition::Stopped,
                     code: None,
+                    groups: None,
+                    tracking_failed: false,
                 },
                 RESTART,
             )
@@ -649,6 +653,8 @@ fn attempt_owners_guard_sets_the_task_outcome_in_both_exit_orders() {
                         },
                         disposition,
                         code: Some(1),
+                        groups: None,
+                        tracking_failed: false,
                     },
                     RESTART,
                 )

@@ -529,6 +529,8 @@ async fn refused_guard_stop_is_forgotten_after_its_exit_is_committed() {
         leader: worker.identity.clone().unwrap(),
         disposition: WorkerExitDisposition::Stopped,
         code: Some(0),
+        groups: Some(Vec::new()),
+        tracking_failed: false,
     });
     state
         .sender
@@ -1111,6 +1113,7 @@ async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
             ticket,
             LaunchedSession {
                 guarded_identity: None,
+                worker_launch_command: None,
                 label: if agent { "Worker" } else { "Terminal" }.into(),
                 harness,
                 conversation: None,
