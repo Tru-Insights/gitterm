@@ -58,6 +58,80 @@ Implementation starts only after these are on `v6`:
 - Line references below are still pinned to `b5564416` and `4983e0e0`;
   each slice re-checks the rows it changes against the build branch.
 
+**Slice 1–2 record (same branch).**
+
+- Slice 1 (`cac60057`): contracts and the store kernel, dormant.
+- Slice 2 part A (`09d1f7a1`): handoff D, the host settings store and the
+  agent readers (S8–S12, S17) on the agent's snapshot through
+  `gitterm_core::host_view`.
+- Slice 2 part B (`43e57681`): handoff P, device presentation (seed claim), the
+  HostSettings, DevicePresentation and Stage4Activation services on the
+  local-owner listener, server start and resume, and
+  `gitterm-v6-agent state-activate [--gpui-root PATH --yes]`.
+- Decisions taken while building (each is in its commit message):
+  - Store layout: `stage4-d/` (`host-settings.json`,
+    `presentation-desktop.json` = §2.1's `presentation-parts/desktop.json`,
+    `recovery-focus.json`), `stage4-p/` (`presentation-seed/` with shards,
+    `host-tab-imports/`, `recovery/`, and `catalog-tabs.json`),
+    `stage4-presentation/<device>/` (shards, `seed-claim.json` in the
+    claimant's), `stage4-sources/<sha256>.json`, staging under
+    `stage4-staging/<handoff>-<id>/`. Every store directory has its own
+    `.stage4-store.lock`, so the atomic writes stay inside a locked root.
+  - P's local orphan terminals go through `ImportLegacyTabs` (one intent
+    per workspace, `import_id` = the handoff ID), not `EditDesktopTabs`,
+    which carries neither `startup_command` nor the bottom flag.
+  - "Unique match" for a layout file not matched by key or alias: every
+    saved terminal's cwd lies inside exactly one local workspace's
+    checkouts. Files with no terminals, or matching several, go to
+    recovery, as does a second file for the same workspace.
+  - Resume publishes the agent's settings before taking the desktop
+    fence. If an old desktop still holds the root, that is logged and the
+    agent keeps serving its own settings; it never falls back to the
+    historical files. With a handoff active and the Stage 4 stores
+    unusable, the agent refuses to start.
+  - The catalog's legacy-writer scan ignores the agent's own PID (the
+    agent holds the desktop lock as its fence from D).
+  - `ActivateDesktopStateRequest.confirmed` (field 3) tells an
+    owner-confirmed `--gpui-root` apart from a GPUI's own root.
+- **Not built yet (slice 2 part C, the GPUI cutover).** Until it lands,
+  `CLIENT_STORES` stays empty, so running `state-activate` makes the
+  current GPUI show "Update app". Nothing else triggers a handoff.
+  Part C needs:
+  1. GPUI half of enrollment: dial `local-owner-addr` with the agent-root
+     `token` through `local_owner::channel`, check `installation_id`,
+     enroll (`DesktopIdentity.EnrollDevice`, retried with the same request
+     ID), keep the secret in the Keychain under the installation ID, and
+     send `x-gitterm-device` on every Stage 4 call. A second, separate
+     channel from the existing bearer one; nothing on the bearer path
+     changes.
+  2. `CLIENT_STORES = ["d", "p"]`, sent on both handshakes. First proven
+     handshake: `ActivateDesktopState{gpui_root}` and a "Moving settings"
+     window with retry, modelled on `live_catalog_startup.rs`
+     (MovingWorkspaces). Launcher: `stage4::launcher_check`.
+  3. Settings: S1–S7 and S17 read one `HostSettings` snapshot held in
+     memory and updated from `Watch`; edits go through `Patch` (owner
+     groups) or presentation; picks through `RememberChatPick`. Delete
+     `desktop_store::edit_settings` use from GPUI, `save_view_preferences`,
+     `save_global_geometry`, the `console_expanded` side write, and
+     `load_iced_settings` (65 call sites in 21 files under `S/`).
+  4. Presentation: `LayoutStore::save_async` for Live becomes a shard patch
+     on settle (mouse-up), through an outbox under the GPUI root
+     (`presentation-outbox.json`, 64 KB cap, request-ID replay, `Aborted`
+     drops the entry). Remove `remember_live_source`, the
+     `live-activation.json` writer and the `DeviceViews` writer for Live.
+  5. Stop taking the desktop `.task-host.lock` in
+     `S/lifetime.rs::CheckedLifetime::hold_source` once D is active (the
+     agent holds it).
+  6. Preview keeps its isolated root, with an in-memory presentation.
+  7. Guard test `tests/stage4_state_guard.rs` (no GPUI symbol for the
+     writers listed in the slice 2 row), `presentation_no_write_on_resize`,
+     `presentation_outbox`, `settled_selection_skips_catalog`,
+     `old_writers_fenced` (GPUI half) and the idle budget with the Stage 4
+     assertion.
+  8. A per-path try-list for the user: first launch, "Moving settings"
+     retry, settings edits, theme and fonts, resize, quit with the agent
+     down, Preview.
+
 ## 1. Inventory (done is measured against this list)
 
 `S/` is `gpui/crates/shell/src/` and `C/` is `crates/gitterm-core/src/`. "Desktop

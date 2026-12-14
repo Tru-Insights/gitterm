@@ -628,7 +628,12 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
     pub(super) fn settings(&self) -> crate::settings::DesktopSettings {
-        let path = self.host.services().state_root().join("settings.json");
+        let root = self.host.services().state_root();
+        // After Stage 4 handoff D the agent's snapshot is the source (S11).
+        if let Some(view) = crate::host_view::current(root) {
+            return (*view.settings).clone();
+        }
+        let path = root.join("settings.json");
         std::fs::read(&path)
             .map_err(|error| format!("read settings {}: {error}", path.display()))
             .and_then(|bytes| {
