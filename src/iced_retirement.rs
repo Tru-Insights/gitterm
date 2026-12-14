@@ -707,21 +707,21 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
 
 fn parse_process(line: &str) -> Option<Process> {
     let mut rest = line.trim_start();
-    let mut field = || {
+    let mut number = || {
         let (value, tail) = rest.split_once(char::is_whitespace)?;
         rest = tail.trim_start();
-        Some(value)
+        value.parse::<i64>().ok()
     };
-    // macOS ps can print uid_t as signed decimal, such as -2 for nobody.
-    let uid = field()?;
-    let uid = uid
-        .parse()
-        .or_else(|_| uid.parse::<i32>().map(|uid| uid as libc::uid_t))
-        .ok()?;
+    // ps prints UIDs above i32::MAX as negative numbers: "nobody"
+    // (4294967294) appears as -2, so read the value as a 32-bit uid_t.
+    let uid = number()?;
+    let uid = u32::try_from(uid)
+        .ok()
+        .or_else(|| i32::try_from(uid).ok().map(|uid| uid as u32))?;
     Some(Process {
         uid,
-        pid: field()?.parse().ok()?,
-        parent: field()?.parse().ok()?,
+        pid: u32::try_from(number()?).ok()?,
+        parent: u32::try_from(number()?).ok()?,
         executable: PathBuf::from(rest),
     })
 }
@@ -1221,6 +1221,14 @@ mod tests {
         .unwrap();
         assert_eq!(process.pid, 333);
         assert!(process.is_iced());
+        // A system daemon running as "nobody" must not break the inventory.
+        let nobody = parse_process("   -2   487     1 /usr/sbin/distnoted").unwrap();
+        assert_eq!(
+            (nobody.uid, nobody.pid, nobody.parent),
+            (u32::MAX - 1, 487, 1)
+        );
+        assert!(!nobody.is_iced());
+        assert!(parse_process(" 501   -3     1 /bin/zsh").is_none());
         let netstat = "Active Internet connections (including servers)\n\
             Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat process:pid state options gencnt flags flags1 usecnt rtncnt fltrs\n\
             tcp4 0 0 127.0.0.1.35030 *.* LISTEN 0 0 131072 131072 GitTerm V6:333 00000 00000002 1 0 0 1 0 0\n\
