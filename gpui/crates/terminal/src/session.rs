@@ -154,7 +154,7 @@ impl Session {
         let io = control.clone();
         crate::agent::runtime()?.spawn(async move {
             if let Err(error) = terminal.run(term, &events, &io, size).await {
-                events.record_error(error);
+                events.record_transport_error(error);
             }
             io.finish();
         });

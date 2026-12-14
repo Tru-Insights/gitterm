@@ -138,6 +138,21 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
     }
 }
 
+pub(crate) fn remote_pty(
+    source: AgentTerminalSource,
+    config: gitterm_core::remote::config::RemoteAgentConfig,
+) -> AgentTerminal {
+    use gitterm_core::remote::source::SourceHost;
+    AgentTerminal {
+        backend: Box::new(move || {
+            Ok(crate::remote_client::PreviewSourceHost::backend(
+                config.into(),
+            ))
+        }),
+        source,
+    }
+}
+
 pub(crate) fn managed_start(
     launch: TerminalLaunch,
     workspace: String,

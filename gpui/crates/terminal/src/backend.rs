@@ -247,7 +247,9 @@ impl Backend {
             size.into(),
         ) {
             Ok(session) => backend.session = Some(session),
-            Err(error) => backend.record_error(format!("Start agent terminal client: {error}")),
+            Err(error) => backend
+                .events
+                .record_transport_error(format!("Start agent terminal client: {error}")),
         }
         backend
     }

@@ -107,14 +107,18 @@ impl EventProxy {
         self.0.state.lock().clone()
     }
     pub fn set_state(&self, state: SessionState) {
+        if self.transition_state(state) {
+            self.queue_effect(|pending| pending.exited = true);
+            self.mark_dirty();
+        }
+    }
+    fn transition_state(&self, state: SessionState) -> bool {
         let mut current = self.0.state.lock();
         if *current != SessionState::Running {
-            return;
+            return false;
         }
         *current = state;
-        drop(current);
-        self.queue_effect(|pending| pending.exited = true);
-        self.mark_dirty();
+        true
     }
     pub fn reject_input(&self, rejected: bool) {
         self.0.input_rejected.store(rejected, Ordering::Release);
@@ -157,6 +161,14 @@ impl EventProxy {
     }
     pub fn record_error(&self, error: String) {
         self.set_state(SessionState::Error(error.clone()));
+        self.record_failure(error);
+    }
+    pub(crate) fn record_transport_error(&self, error: String) {
+        // Losing the attachment does not tell us that the agent PTY exited.
+        self.transition_state(SessionState::Error(error.clone()));
+        self.record_failure(error);
+    }
+    fn record_failure(&self, error: String) {
         if let Some(control) = self.0.control.get() {
             control.stop();
         }

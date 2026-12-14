@@ -72,8 +72,7 @@ impl RemoteClient for BarRemote {
         self.0.list_chats(remote)
     }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
-        // This is Iced's collector, executing only the subprocess's fake ssh.
-        gitterm_core::remote::ssh_sessions::collect_remote_sessions(host)
+        crate::remote_client::AgentClient.list_sessions(host)
     }
     fn list_phones(&self, remote: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
         self.0.list_phones(remote)
@@ -264,10 +263,8 @@ fn workspace_bar_live_reconnect_retries_handshake_without_ssh_or_writes(cx: &mut
 }
 
 #[gpui::test]
-fn workspace_bar_live_remote_session_opens_and_refreshes_with_iced_ssh_argv(
-    cx: &mut TestAppContext,
-) {
-    if child("workspace_bar_live_remote_session_opens_and_refreshes_with_iced_ssh_argv") {
+fn workspace_bar_live_remote_session_opens_and_requires_agent(cx: &mut TestAppContext) {
+    if child("workspace_bar_live_remote_session_opens_and_requires_agent") {
         return;
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
@@ -296,27 +293,21 @@ fn workspace_bar_live_remote_session_opens_and_refreshes_with_iced_ssh_argv(
     assert_eq!(value["workspaces"][0], before["workspaces"][0]);
     assert_eq!(value["workspaces"][1], before["workspaces"][1]);
     assert_eq!(value["future_top"], before["future_top"]);
-    let argv = std::fs::read_to_string(std::env::var_os("GITTERM_BAR_SSH_LOG").unwrap()).unwrap();
-    assert_eq!(
-        argv.lines().collect::<Vec<_>>(),
-        [
-            "-i",
-            "/tmp/placeholder-key",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "dev@box.example",
-            "/opt/bin/tmux list-sessions -F '#{session_name}\t#{session_windows}\t#{session_attached}' 2>/dev/null || true"
-        ]
-    );
+    assert!(!PathBuf::from(std::env::var_os("GITTERM_BAR_SSH_LOG").unwrap()).exists());
     shell.read_with(cx, |shell, cx| {
         assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(3)));
         assert!(shell.bar_input(cx).remote_workspaces.is_empty());
         assert_eq!(shell.owner.read(cx).iced_catalog().unwrap().repos.len(), 2);
-        assert_eq!(shell.remote.sessions.sessions[0].name, "box-app");
+        assert!(shell.remote.sessions.sessions.is_empty());
+        assert!(
+            shell
+                .remote
+                .sessions
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Configure a GitTerm agent")
+        );
     });
     outcome(&shell, Outcome::OpenRemoteWorkspace("box-app".into()), cx);
     assert_eq!(saved(root.path()).workspaces.len(), 3);

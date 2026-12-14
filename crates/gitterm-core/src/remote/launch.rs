@@ -1,5 +1,4 @@
-//! Iced's remote terminal launch contract. Saved commands are replayed verbatim;
-//! attaching is a local PTY bridge, never a request to start another agent session.
+//! Remote terminal launch contracts and compatibility with Iced's saved commands.
 use super::{
     config::{RemoteAgentAuthConfig, RemoteAgentConfig, WorkspaceLocationConfig},
     ssh_sessions::RemoteHostConfig,
@@ -59,12 +58,14 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-pub fn remote_attach_command(
+/// Shell code that runs on the remote host, either over SSH in Iced or in an
+/// agent PTY in GPUI. An existing named tmux session keeps its workload.
+pub fn tmux_session_script(
     session: &RemoteSessionDefinition,
     tmux_session_name: &str,
     startup_command: &str,
 ) -> String {
-    let remote_script = format!(
+    format!(
         "SESSION={}; DIR={}; {} has-session -t \"$SESSION\" 2>/dev/null || {} new-session -d -s \"$SESSION\" -c \"$DIR\" {}; {} set-option -t \"$SESSION\" mouse on >/dev/null 2>&1 || true; exec {} attach -t \"$SESSION\"",
         shell_quote(tmux_session_name),
         shell_quote(&session.remote_dir),
@@ -73,8 +74,15 @@ pub fn remote_attach_command(
         shell_quote(startup_command),
         shell_quote(&session.host.tmux_path),
         shell_quote(&session.host.tmux_path),
-    );
+    )
+}
 
+pub fn remote_attach_command(
+    session: &RemoteSessionDefinition,
+    tmux_session_name: &str,
+    startup_command: &str,
+) -> String {
+    let remote_script = tmux_session_script(session, tmux_session_name, startup_command);
     format!(
         "exec ssh -t -i {} -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 {} {}",
         shell_quote(session.host.identity_file.to_string_lossy().as_ref()),

@@ -1465,43 +1465,40 @@ impl TaskHostOwner {
             .map_err(|error| error.notice().to_string())
     }
 
-    /// A remote attach is an ordinary Iced terminal bridge. Never infer a
-    /// local harness or rewrite the saved command into a fresh remote launch.
+    /// Mount the owning agent's PTY without executing the saved bridge command.
     pub(crate) fn open_remote_terminal(
         &mut self,
-        workspace: &str,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
         cwd: PathBuf,
+        source: gitterm_terminal::AgentTerminal,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
-        if !self.is_live() {
-            return Err(preview_notice("Remote terminal"));
-        }
+        self.authorize_remote_session()?;
         let target = session::Target {
             session_uid: tab
                 .session_identity()
-                .open(|| crate::sessions::fresh_target().session_uid)
+                .open(crate::terminal_setup::fresh_terminal_uid)
                 .identity
                 .session_uid,
             ..crate::sessions::fresh_target()
         };
         let session_id = target.session_uid.clone();
-        let authorized = self.authorize_process("Launch session", std::slice::from_ref(&cwd))?;
-        let env = self.live_terminal_env(workspace, &cwd, &session_id)?;
-        self.host
-            .services()
-            .recheck(&authorized)
-            .map_err(|error| error.notice().to_string())?;
-        let terminal = self.spawn_live_terminal(
-            &cwd,
-            tab.startup_command.as_deref(),
-            env,
+        let view = make_host_terminal(
+            |cx| {
+                crate::terminal_setup::launch_agent(
+                    source,
+                    crate::terminal_setup::Placement::Main,
+                    cx,
+                )
+            },
+            cx.weak_entity(),
             &session_id,
             &Arc::new(AtomicBool::new(false)),
             cx,
-        )?;
+        );
         self.host.issue_caller(&session_id);
-        self.terminals.insert(session_id.clone(), terminal);
+        self.terminals
+            .insert(session_id.clone(), HostTerminal { view, group: None });
         Ok(TerminalLaunched {
             worker_attach: false,
             focus: true,

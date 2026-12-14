@@ -2679,6 +2679,20 @@ impl crate::Shell {
         if self.launch_remote_agent_terminal(Some(&preset.name), window, cx) {
             return;
         }
+        if self
+            .active_workspace(cx)
+            .and_then(|id| self.owner.read(cx).iced_workspace(id))
+            .is_some_and(|saved| saved.is_legacy_remote())
+        {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(format!(
+                    "Configure a GitTerm agent for this host to open {}",
+                    preset.name
+                ));
+                cx.notify();
+            });
+            return;
+        }
         let Some(host) = cx
             .try_global::<crate::task_host::GpuiTaskHost>()
             .map(|h| h.0.clone())
