@@ -1342,17 +1342,11 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
                     match client.request(request).await {
                         Ok(response) if response.status().is_success() => return,
                         Ok(response)
-                            if response.status() == hyper::StatusCode::SERVICE_UNAVAILABLE =>
-                        {
-                            ()
-                        }
+                            if response.status() == hyper::StatusCode::SERVICE_UNAVAILABLE => {}
                         Err(error)
                             if error.is_connect()
                                 || error.is_closed()
-                                || error.is_incomplete_message() =>
-                        {
-                            ()
-                        }
+                                || error.is_incomplete_message() => {}
                         other => panic!("open scratch parent: {other:?}"),
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
