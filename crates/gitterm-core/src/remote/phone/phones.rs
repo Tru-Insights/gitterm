@@ -157,6 +157,8 @@ pub struct PhoneRecord {
     pub id: String,
     pub name: String,
     pub scope: PhoneScope,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_start_grant: bool,
     /// Hex SHA-256 of the device token.
     pub token_sha256: String,
     pub created_unix_secs: u64,
@@ -181,6 +183,7 @@ pub struct PhoneInfo {
     pub id: String,
     pub name: String,
     pub scope: PhoneScope,
+    pub chat_start_grant: bool,
     pub created_unix_secs: u64,
     pub last_seen_unix_secs: u64,
 }
@@ -191,6 +194,7 @@ impl From<&PhoneRecord> for PhoneInfo {
             id: record.id.clone(),
             name: record.name.clone(),
             scope: record.scope,
+            chat_start_grant: record.chat_start_grant,
             created_unix_secs: record.created_unix_secs,
             last_seen_unix_secs: record.last_seen_unix_secs,
         }
@@ -234,6 +238,7 @@ struct PendingCode {
     short_digest: [u8; 32],
     device_name: String,
     scope: PhoneScope,
+    chat_start_grant: bool,
     expires: SystemTime,
 }
 
@@ -306,7 +311,8 @@ impl PhoneRegistry {
             Err(e) => return Err(format!("read desktop phone list {}: {e}", path.display())),
         };
         let mut merged = inner.phones.clone();
-        for phone in source.phones {
+        for mut phone in source.phones {
+            phone.chat_start_grant = false;
             if !merged.iter().any(|p| p.id == phone.id) {
                 merged.push(phone);
             }
@@ -332,6 +338,18 @@ impl PhoneRegistry {
         device_name: &str,
         requested: PhoneScope,
     ) -> Result<NewPairing, String> {
+        self.create_pairing_with_grant(device_name, requested, false)
+    }
+
+    pub fn create_pairing_with_grant(
+        &self,
+        device_name: &str,
+        requested: PhoneScope,
+        chat_start_grant: bool,
+    ) -> Result<NewPairing, String> {
+        if chat_start_grant {
+            requested.may_send_commands().map_err(str::to_owned)?;
+        }
         let device_name = validate_device_name(device_name)?;
         let code = self.random_secret(CODE_BYTES)?;
         let now = (self.clock)();
@@ -360,6 +378,7 @@ impl PhoneRegistry {
             short_digest,
             device_name,
             scope,
+            chat_start_grant,
             expires,
         });
         Ok(NewPairing {
@@ -406,6 +425,7 @@ impl PhoneRegistry {
             id: uuid::Uuid::new_v4().to_string(),
             name: pending.device_name,
             scope: pending.scope,
+            chat_start_grant: pending.chat_start_grant,
             token_sha256: hex(&sha256(&token)),
             created_unix_secs: created,
             last_seen_unix_secs: created,
@@ -460,6 +480,14 @@ impl PhoneRegistry {
 
     pub fn list(&self) -> Vec<PhoneInfo> {
         self.lock().phones.iter().map(PhoneInfo::from).collect()
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<PhoneInfo> {
+        self.lock()
+            .phones
+            .iter()
+            .find(|p| p.id == id)
+            .map(PhoneInfo::from)
     }
 
     /// Save only after validating; a failed write leaves the live registration intact.
@@ -792,8 +820,11 @@ mod tests {
     fn desktop_import_merges_once_preserves_tokens_and_leaves_source_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let desktop = PhoneRegistry::load(&dir.path().join("desktop")).unwrap();
-        let code = desktop.create_pairing("desktop", PhoneScope::Act).unwrap();
+        let code = desktop
+            .create_pairing_with_grant("desktop", PhoneScope::Act, true)
+            .unwrap();
         let imported = desktop.redeem(&code.code).unwrap();
+        assert!(imported.phone.chat_start_grant);
         let agent_dir = dir.path().join("agent");
         let agent = PhoneRegistry::load(&agent_dir).unwrap();
         let code = agent.create_pairing("agent", PhoneScope::View).unwrap();
@@ -814,7 +845,18 @@ mod tests {
         agent.import_desktop(&dir.path().join("desktop")).unwrap();
         assert_eq!(agent.list().len(), 2);
         assert_eq!(agent.authenticate(&existing.token).unwrap().name, "agent");
-        assert!(agent.authenticate(&imported.token).is_some());
+        assert!(
+            !agent
+                .authenticate(&existing.token)
+                .unwrap()
+                .chat_start_grant
+        );
+        assert!(
+            !agent
+                .authenticate(&imported.token)
+                .unwrap()
+                .chat_start_grant
+        );
         agent.revoke(&imported.phone.id).unwrap();
         drop(agent);
         let agent = PhoneRegistry::load(&agent_dir).unwrap();

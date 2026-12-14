@@ -99,6 +99,16 @@ impl ClaudeSession {
     pub fn close_turn_snapshots(&self) {
         self.inner.as_ref().unwrap().close_turn_snapshots();
     }
+    pub(crate) fn send_chat_setting(
+        &self,
+        command: HarnessCommand,
+        correlation: gitterm_core::chat::types::CommandCorrelation,
+    ) -> Result<(), String> {
+        self.inner
+            .as_ref()
+            .unwrap()
+            .send_setting_correlated(command, correlation)
+    }
     pub fn send(&self, command: HarnessCommand) -> Result<(), String> {
         self.inner.as_ref().unwrap().send(command)
     }

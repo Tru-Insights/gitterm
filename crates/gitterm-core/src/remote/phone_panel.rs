@@ -30,6 +30,7 @@ pub struct PairedPhoneInfo {
     pub id: String,
     pub name: String,
     pub scope: String,
+    pub chat_start_grant: bool,
     pub created_unix_secs: u64,
     /// 0: not used since pairing.
     pub last_seen_unix_secs: u64,
@@ -71,6 +72,7 @@ pub enum PhoneRequest {
     Create {
         device_name: String,
         scope: &'static str,
+        chat_start_grant: bool,
     },
     /// `revoke_phone(id)`.
     Revoke { id: String },
@@ -169,7 +171,7 @@ impl<Q> PhonePanel<Q> {
         &mut self,
         resolve: impl FnOnce(&str) -> Result<C, String>,
     ) -> Option<PhoneCall<C>> {
-        self.create_with_scope(requested_scope(self.allow_act), resolve)
+        self.create_with_scope(requested_scope(self.allow_act), false, resolve)
     }
 
     /// A host with explicit scope choices uses the same name/busy/call rules.
@@ -177,6 +179,7 @@ impl<Q> PhonePanel<Q> {
     pub fn create_with_scope<C>(
         &mut self,
         scope: &'static str,
+        chat_start_grant: bool,
         resolve: impl FnOnce(&str) -> Result<C, String>,
     ) -> Option<PhoneCall<C>> {
         if self.busy {
@@ -188,7 +191,14 @@ impl<Q> PhonePanel<Q> {
             return None;
         }
         let client = self.start(resolve)?;
-        Some(self.call(PhoneRequest::Create { device_name, scope }, client))
+        Some(self.call(
+            PhoneRequest::Create {
+                device_name,
+                scope,
+                chat_start_grant,
+            },
+            client,
+        ))
     }
 
     /// Revoke the phone `id`. The view disables Revoke while busy; this
@@ -355,6 +365,7 @@ mod tests {
                     request: PhoneRequest::Create {
                         device_name: "Work phone".into(),
                         scope,
+                        chat_start_grant: false,
                     },
                     client: "client",
                 }

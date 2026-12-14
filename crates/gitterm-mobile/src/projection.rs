@@ -19,6 +19,8 @@ pub(crate) struct Projection {
     pub cursor: u64,
     pub connected: bool,
     pub stopped: bool,
+    pub settings: Option<LiveClaudeSettings>,
+    settings_seq: u64,
     scope: Option<Scope>,
     questions: QuestionSequence,
 }
@@ -26,6 +28,9 @@ impl Projection {
     pub fn opened(&mut self, value: &Value, fresh: bool) -> Result<()> {
         check_protocol(value)?;
         self.scope = Some(Scope::parse(&value["scope"])?);
+        self.settings = None;
+        self.settings_seq = 0;
+        self.update_settings(value, "head_seq")?;
         if fresh {
             self.cursor = value["head_seq"]
                 .as_u64()
@@ -35,6 +40,24 @@ impl Projection {
             self.connected = true;
         }
         Ok(())
+    }
+
+    pub fn update_settings(&mut self, frame: &Value, sequence: &str) -> Result<bool> {
+        let Some(settings) = frame.get("settings") else {
+            return Ok(false);
+        };
+        let seq = frame[sequence]
+            .as_u64()
+            .ok_or_else(|| protocol("missing settings sequence"))?;
+        if self.settings.is_some() && seq <= self.settings_seq {
+            return Ok(false);
+        }
+        let next = serde_json::from_value(settings.clone())
+            .map_err(|_| protocol("invalid Claude settings snapshot"))?;
+        let changed = self.settings.as_ref() != Some(&next);
+        self.settings_seq = seq;
+        self.settings = Some(next);
+        Ok(changed)
     }
     pub fn history(&mut self, value: &Value) -> Result<()> {
         let events = value

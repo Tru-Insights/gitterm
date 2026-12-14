@@ -23,10 +23,8 @@
 //! commands ride the same socket the way the desktop's gRPC stream carries
 //! them. After its hello, a phone paired with act scope may send exactly
 //! three commands (`PhoneCommand`): a message, an answer to a permission
-//! prompt or question, and an interrupt. It can never stop the chat,
-//! change its model or mode, or start one. Every message from a view-scope
-//! phone, and anything else from an act-scope one, is refused here,
-//! server-side, and never reaches Claude.
+//! prompt or question, and an interrupt. New chats and setting changes
+//! use separately negotiated HTTP capabilities with agent-side admission.
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -44,6 +42,7 @@ use warp::Filter;
 
 use super::claude_chats::{Chat, ChatActivity, ChatAttachment, Gap, SeqEvent};
 use super::phones::{PairError, PhoneInfo, PhoneRegistry, Throttle};
+use super::settings::{self, CAPABILITIES_HEADER, SETTINGS_CAPABILITY, START_CAPABILITY};
 use crate::chat::types::{HarnessCommand, RuntimeDecision, UserPrompt};
 
 /// Where the phone server listens and keeps its paired phones.
@@ -352,6 +351,7 @@ fn routes_with_remote(
 ) -> impl Filter<Extract = (Response<Body>,), Error = warp::Rejection> + Clone {
     let with_state = warp::any().map(move || state.clone());
     let auth = warp::header::optional::<String>("authorization");
+    let capabilities = warp::header::optional::<String>(CAPABILITIES_HEADER);
 
     let index = warp::get()
         .and(warp::path::end())
@@ -394,9 +394,27 @@ fn routes_with_remote(
     let chats = warp::get()
         .and(warp::path!("api" / "chats"))
         .and(auth)
+        .and(capabilities)
         .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_chats);
+    let options = warp::get()
+        .and(warp::path!("api" / "workspaces" / String / "chat-options"))
+        .and(auth)
+        .and(capabilities)
+        .and(remote.clone())
+        .and(with_state.clone())
+        .and_then(handle_launch_options);
+    let start_chat = warp::post()
+        .and(warp::path!("api" / "workspaces" / String / "chats"))
+        .and(warp::body::content_length_limit(MAX_PAIR_BODY_BYTES))
+        .and(warp::body::bytes())
+        .and(auth)
+        .and(capabilities)
+        .and(remote.clone())
+        .and(with_state.clone())
+        .and_then(handle_start_chat)
+        .boxed();
     let history = warp::get()
         .and(warp::path!("api" / "history"))
         .and(warp::query::<HistoryQuery>())
@@ -426,6 +444,7 @@ fn routes_with_remote(
         ))
         .and(warp::body::bytes())
         .and(auth)
+        .and(capabilities)
         .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_action);
@@ -443,7 +462,7 @@ fn routes_with_remote(
         )
         .map(warp::reply::Reply::into_response);
 
-    index
+    let pages = index
         .or(pair_page)
         .unify()
         .or(chat_page)
@@ -452,10 +471,17 @@ fn routes_with_remote(
         .unify()
         .or(icons)
         .unify()
+        .boxed();
+    pages
         .or(pair)
         .unify()
         .or(chats)
         .unify()
+        .or(options)
+        .unify()
+        .or(start_chat)
+        .unify()
+        .boxed()
         .or(history)
         .unify()
         .or(recording)
@@ -464,6 +490,7 @@ fn routes_with_remote(
         .unify()
         .or(action)
         .unify()
+        .boxed()
         .or(socket)
         .unify()
 }
@@ -579,11 +606,16 @@ async fn handle_action(
     action: String,
     body: warp::hyper::body::Bytes,
     authorization: Option<String>,
+    capabilities: Option<String>,
     remote: Option<SocketAddr>,
     state: PhoneState,
 ) -> Result<Response<Body>, Infallible> {
     let result = (async {
         let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        if action == "change_setting" {
+            require_capability(&state, capabilities.as_deref(), SETTINGS_CAPABILITY)?;
+            return change_setting(state, phone, chat_id, &body).await;
+        }
         phone
             .scope
             .may_send_commands()
@@ -591,15 +623,20 @@ async fn handle_action(
         if !matches!(action.as_str(), "send" | "answer") {
             return Err(ApiError::NotFound("unknown phone action".into()));
         }
-        let attachment = state
-            .host
-            .attach(&chat_id, None)
-            .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
         let mut command: Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError::BadRequest("a command must be a JSON object".into()))?;
         let object = command
             .as_object_mut()
             .ok_or_else(|| ApiError::BadRequest("a command must be a JSON object".into()))?;
+        if object.contains_key("permission_mode") {
+            return Err(ApiError::BadRequest(
+                "permission_mode is unavailable when opening an existing chat".into(),
+            ));
+        }
+        let attachment = state
+            .host
+            .attach(&chat_id, None)
+            .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
         object.insert("type".into(), json!(action));
         if action == "send" {
             object.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
@@ -610,7 +647,7 @@ async fn handle_action(
             biased;
             _ = state.shutdown.cancelled() => return Err(ApiError::Conflict("Phone access stopped".into())),
             _ = revoked.cancelled() => return Err(ApiError::Unauthorized("this phone was revoked")),
-            reply = act(&phone, &attachment.chat, &message, state.host.as_ref()) => reply,
+            reply = act_device(&phone, &attachment.chat, &message, state.host.as_ref(), Some(&state.phones)) => reply,
         };
         match reply {
             None => Ok(json_response(StatusCode::OK, &json!({"ok": true}))),
@@ -629,6 +666,161 @@ async fn handle_action(
             }
         }
     })
+    .await;
+    Ok(result.unwrap_or_else(ApiError::into_response))
+}
+
+fn requested_capabilities(header: Option<&str>) -> impl Iterator<Item = &str> {
+    header
+        .into_iter()
+        .flat_map(|header| header.split(',').map(str::trim))
+}
+
+fn require_capability(state: &PhoneState, header: Option<&str>, key: &str) -> Result<(), ApiError> {
+    if state.host.capabilities().contains(&key)
+        && requested_capabilities(header).any(|id| id == key)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("phone capability is unavailable".into()))
+    }
+}
+
+fn status_response(status: tonic::Status) -> Response<Body> {
+    use tonic::Code;
+    let code = match status.code() {
+        Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        Code::PermissionDenied => StatusCode::FORBIDDEN,
+        Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        Code::AlreadyExists => StatusCode::CONFLICT,
+        Code::NotFound | Code::Unimplemented => StatusCode::NOT_FOUND,
+        Code::Unknown | Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_response(code, &json!({"error":status.message()}))
+}
+
+async fn change_setting(
+    state: PhoneState,
+    phone: PhoneInfo,
+    chat_id: String,
+    body: &[u8],
+) -> Result<Response<Body>, ApiError> {
+    let request: settings::ChangeRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid setting request: {e}")))?;
+    let request_id = request.request_id.to_string();
+    let pending = tokio::task::spawn_blocking(move || {
+        let phone = state
+            .phones
+            .get(&phone.id)
+            .ok_or_else(|| "this phone was revoked".to_owned())?;
+        let chat = state
+            .host
+            .running_chat(&chat_id)
+            .ok_or_else(|| "chat is not running".to_owned())?;
+        let change = request.change();
+        phone.scope.may_send_commands()?;
+        if let crate::chat::types::SettingChange::Mode(mode) = &change {
+            settings::admit_mode(&phone, mode, mode == "auto" && state.host.allow_auto_mode())?;
+        }
+        if state.shutdown.is_cancelled() || state.phones.get(&phone.id).is_none() {
+            return Err("this phone can no longer act".into());
+        }
+        chat.change_setting(change).inspect_err(|e| {
+            eprintln!("[phone] change setting on {chat_id}: {e}");
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("dispatch setting: {e}")))?;
+    use crate::chat::types::DeliveryOutcome;
+    let (status, reason) = match pending {
+        Err(reason) => ("refused", Some(reason)),
+        Ok(reply) => match tokio::time::timeout(Duration::from_secs(10), reply).await {
+            Ok(Ok(DeliveryOutcome::Written)) => ("applied", None),
+            Ok(Ok(DeliveryOutcome::Rejected(reason))) => ("refused", Some(reason)),
+            Ok(Ok(DeliveryOutcome::Uncertain(reason))) => ("uncertain", Some(reason)),
+            _ => (
+                "uncertain",
+                Some("Claude has not confirmed this change".into()),
+            ),
+        },
+    };
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({"request_id":request_id, "status":status, "reason":reason}),
+    ))
+}
+
+async fn settings_frame(
+    state: &PhoneState,
+    phone: &PhoneInfo,
+    snapshot: Arc<super::claude_chats::ChatSettings>,
+) -> Result<Value, String> {
+    let phone = phone.clone();
+    let host = state.host.clone();
+    tokio::task::spawn_blocking(move || snapshot.phone_view(&phone, host.allow_auto_mode()))
+        .await
+        .map_err(|err| format!("read phone setting options: {err}"))
+}
+
+async fn handle_launch_options(
+    workspace: String,
+    authorization: Option<String>,
+    capabilities: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    let result = async {
+        let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        require_capability(&state, capabilities.as_deref(), START_CAPABILITY)?;
+        let options = tokio::task::spawn_blocking(move || {
+            state
+                .host
+                .launch_options(&phone, &workspace)
+                .map_err(Box::new)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("load launch options: {e}")))?;
+        Ok(match options {
+            Ok(value) => json_response(StatusCode::OK, &value),
+            Err(status) => status_response(*status),
+        })
+    }
+    .await;
+    Ok(result.unwrap_or_else(ApiError::into_response))
+}
+
+async fn handle_start_chat(
+    workspace: String,
+    body: warp::hyper::body::Bytes,
+    authorization: Option<String>,
+    capabilities: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    let result = async {
+        let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        require_capability(&state, capabilities.as_deref(), START_CAPABILITY)?;
+        let request = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid chat start: {e}")))?;
+        let receipt = tokio::task::spawn_blocking(move || {
+            if state.shutdown.is_cancelled() {
+                return Err(Box::new(tonic::Status::unauthenticated(
+                    "Phone access stopped",
+                )));
+            }
+            state
+                .host
+                .start_chat(&state.phones, &phone.id, &workspace, request)
+                .map_err(Box::new)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("start chat: {e}")))?;
+        Ok(match receipt {
+            Ok(receipt) => json_response(StatusCode::OK, &json!(receipt)),
+            Err(status) => status_response(*status),
+        })
+    }
     .await;
     Ok(result.unwrap_or_else(ApiError::into_response))
 }
@@ -711,6 +903,7 @@ fn unix_secs(time: std::time::SystemTime) -> u64 {
 
 async fn handle_chats(
     authorization: Option<String>,
+    capabilities: Option<String>,
     remote: Option<SocketAddr>,
     state: PhoneState,
 ) -> Result<Response<Body>, Infallible> {
@@ -723,6 +916,19 @@ async fn handle_chats(
     let listing = tokio::task::spawn_blocking(move || host.listing()).await;
     match listing {
         Ok(Ok(mut listing)) => {
+            let negotiated: Vec<_> = state
+                .host
+                .capabilities()
+                .iter()
+                .copied()
+                .filter(|capability| {
+                    requested_capabilities(capabilities.as_deref())
+                        .any(|asked| asked == *capability)
+                })
+                .collect();
+            if capabilities.is_some() && !state.host.capabilities().is_empty() {
+                listing["capabilities"] = json!(negotiated);
+            }
             listing["protocol"] = json!(1);
             listing["agent"] = json!(state.agent_name);
             listing["phone"] = phone_json(&phone);
@@ -1027,6 +1233,10 @@ struct SocketHello {
     /// The last seq this page saw of the chat (a reconnect).
     #[serde(default)]
     after_seq: Option<u64>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
 }
 
 type SocketSink = futures_util::stream::SplitSink<WebSocket, Message>;
@@ -1052,7 +1262,9 @@ async fn close_with(sink: &mut SocketSink, notice: Value, code: u16, reason: &'s
 fn event_frame(event: &SeqEvent, redelivered: bool) -> String {
     format!(
         r#"{{"type":"event","seq":{},"redelivered":{},"event":{{"kind":"harness","event":{}}}}}"#,
-        event.seq, redelivered, event.json
+        event.seq,
+        redelivered,
+        event.phone_json.as_deref().unwrap_or(&event.json)
     )
 }
 
@@ -1114,7 +1326,7 @@ async fn serve_phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
     let revoked = state.phones.revocation(&phone.id);
     let who = format!("{} ({})", phone.name, phone.id);
 
-    let attachment = if valid_session_id(&hello.chat_id) {
+    let attachment = if hello.permission_mode.is_none() && valid_session_id(&hello.chat_id) {
         state.host.attach(&hello.chat_id, hello.after_seq)
     } else {
         None
@@ -1140,7 +1352,7 @@ async fn serve_phone_socket(state: PhoneState, socket: WebSocket, ip: IpAddr) {
         &mut attachment,
         &revoked,
         &phone,
-        hello.after_seq,
+        &hello,
         &state,
     )
     .await
@@ -1196,7 +1408,7 @@ async fn relay(
     attachment: &mut ChatAttachment,
     revoked: &tokio_util::sync::CancellationToken,
     phone: &PhoneInfo,
-    after_seq: Option<u64>,
+    hello: &SocketHello,
     state: &PhoneState,
 ) -> Result<Ended, String> {
     let gone = |_| "the phone went away".to_string();
@@ -1204,24 +1416,30 @@ async fn relay(
     if !state.host.chat_available(&attachment.chat) {
         return Ok(Ended::NotRunning);
     }
-    send_json(
-        sink,
-        json!({
-            "type": "opened",
-            "protocol": 1,
-            "chat_id": opened.chat_id,
-            "claude_session_id": opened.claude_session_id,
-            "head_seq": opened.head_seq,
-            "gap": opened.gap,
-            "scope": phone.scope.label(),
-        }),
-    )
-    .await
-    .map_err(gone)?;
+    let settings_enabled = state.host.capabilities().contains(&SETTINGS_CAPABILITY)
+        && hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == SETTINGS_CAPABILITY);
+    let mut frame = json!({
+        "type": "opened",
+        "protocol": 1,
+        "chat_id": opened.chat_id,
+        "claude_session_id": opened.claude_session_id,
+        "head_seq": opened.head_seq,
+        "gap": opened.gap,
+        "scope": phone.scope.label(),
+    });
+    if settings_enabled {
+        if let Some(snapshot) = attachment.settings.as_ref() {
+            frame["settings"] = settings_frame(state, phone, snapshot.clone()).await?;
+        }
+    }
+    send_json(sink, frame).await.map_err(gone)?;
 
     // A page with nothing to continue from (a first view, or a gap) gets
     // the history; live events follow it.
-    if after_seq.is_none() || opened.gap {
+    if hello.after_seq.is_none() || opened.gap {
         let history_host = state.host.clone();
         let events = if let Some(history) = attachment.history.take() {
             history
@@ -1311,7 +1529,7 @@ async fn relay(
                 let reply = tokio::select! {
                     biased;
                     _ = revoked.cancelled() => return Ok(Ended::Revoked),
-                    reply = act(phone, &attachment.chat, &message, state.host.as_ref()) => reply,
+                    reply = act_device(phone, &attachment.chat, &message, state.host.as_ref(), Some(&state.phones)) => reply,
                 };
                 if let Some(reply) = reply { send_json(sink, reply).await.map_err(gone)?; }
             }
@@ -1342,6 +1560,12 @@ async fn relay(
                     send(sink, Message::text(event_frame(&event, false)))
                         .await
                         .map_err(gone)?;
+                    if settings_enabled {
+                        if let Some(snapshot) = &event.settings {
+                            let settings = settings_frame(state, phone, snapshot.clone()).await?;
+                            send_json(sink, json!({"type":"settings","seq":event.seq,"settings":settings})).await.map_err(gone)?;
+                        }
+                    }
                     if event.exited {
                         return Ok(Ended::Exited);
                     }
@@ -1445,6 +1669,23 @@ fn phone_command(phone: &PhoneInfo, chat: &Chat, message: &Message) -> Result<Ph
             if request_id.is_empty() || request_id.chars().count() > MAX_REQUEST_ID_CHARS {
                 return Err(rejection("invalid", "invalid request id", None));
             }
+            if let PhoneCommand::Answer {
+                decision:
+                    RuntimeDecision::Allow {
+                        remember: Some(update),
+                        ..
+                    },
+                ..
+            } = &command
+            {
+                if is_set_mode(update) {
+                    return Err(rejection(
+                        "refused",
+                        "A phone cannot remember a permission mode",
+                        Some(("request_id", request_id)),
+                    ));
+                }
+            }
             // Answered already (here or on another client), or ended with
             // its turn: say so to this phone alone rather than have Claude
             // report it to every client.
@@ -1461,14 +1702,86 @@ fn phone_command(phone: &PhoneInfo, chat: &Chat, message: &Message) -> Result<Ph
     Ok(command)
 }
 
+fn is_set_mode(update: &Value) -> bool {
+    update["type"] == "setMode"
+}
+
+pub(super) fn filtered_event(event: &crate::chat::types::HarnessEvent) -> Option<Arc<str>> {
+    let filtered = without_mode_suggestions(event)?;
+    Some(
+        serde_json::to_string(&filtered)
+            .expect("permission event serializes")
+            .into(),
+    )
+}
+
+/// External hosts keep a frozen transcript alongside the numbered stream.
+/// Project each newly published history entry before storing the phone payload.
+pub fn history_payload(event: &crate::chat::state::AgentEvent) -> Option<Value> {
+    if let crate::chat::state::AgentEvent::Harness(event) = event {
+        if let Some(filtered) = without_mode_suggestions(event) {
+            return crate::chat::history::harness_payload(&filtered);
+        }
+    }
+    event.webview_payload()
+}
+
+fn without_mode_suggestions(
+    event: &crate::chat::types::HarnessEvent,
+) -> Option<crate::chat::types::HarnessEvent> {
+    use crate::chat::types::{HarnessEvent, RuntimeRequestKind};
+    let HarnessEvent::RuntimeRequest {
+        request_id,
+        tool_use_id,
+        kind:
+            RuntimeRequestKind::Permission {
+                tool_name,
+                input,
+                suggestions,
+                decision_reason,
+            },
+    } = event
+    else {
+        return None;
+    };
+    if !suggestions.iter().any(is_set_mode) {
+        return None;
+    }
+    Some(HarnessEvent::RuntimeRequest {
+        request_id: request_id.clone(),
+        tool_use_id: tool_use_id.clone(),
+        kind: RuntimeRequestKind::Permission {
+            tool_name: tool_name.clone(),
+            input: input.clone(),
+            suggestions: suggestions
+                .iter()
+                .filter(|entry| !is_set_mode(entry))
+                .cloned()
+                .collect(),
+            decision_reason: decision_reason.clone(),
+        },
+    })
+}
+
 /// Act on one message from a phone: pass an allowed command to the chat,
 /// or refuse it. `Some` is the frame to send the phone back; an accepted
 /// command needs none (its effects arrive as chat events).
+#[cfg(test)]
 async fn act(
     phone: &PhoneInfo,
     chat: &Arc<Chat>,
     message: &Message,
     host: &dyn super::PhoneHost,
+) -> Option<Value> {
+    act_device(phone, chat, message, host, None).await
+}
+
+async fn act_device(
+    phone: &PhoneInfo,
+    chat: &Arc<Chat>,
+    message: &Message,
+    host: &dyn super::PhoneHost,
+    registry: Option<&Arc<PhoneRegistry>>,
 ) -> Option<Value> {
     if !host.chat_available(chat) {
         return Some(json!({"type": "not_running", "chat_id": chat.chat_id()}));
@@ -1528,7 +1841,14 @@ async fn act(
             (HarnessCommand::Interrupt, None)
         }
     };
-    match host.command(chat.clone(), harness_command).await {
+    let outcome = match registry {
+        Some(phones) => {
+            host.device_command(phone.clone(), phones.clone(), chat.clone(), harness_command)
+                .await
+        }
+        None => host.command(chat.clone(), harness_command).await,
+    };
+    match outcome {
         Ok(()) => None,
         Err(err) if err == "chat is not running" => {
             Some(json!({"type": "not_running", "chat_id": chat.chat_id()}))
@@ -1572,8 +1892,9 @@ mod tests {
             command: HarnessCommand,
             correlation: crate::chat::runtime::CommandCorrelation,
         ) -> Result<(), String> {
+            let mut correlations = self.correlations.lock().unwrap();
             self.send(command)?;
-            self.correlations.lock().unwrap().push(correlation);
+            correlations.push(correlation);
             Ok(())
         }
 
@@ -1616,10 +1937,10 @@ mod tests {
 
     /// A phone app over a registry running one fake chat.
     fn fixture() -> Fixture {
-        fixture_with_workspace(None)
+        fixture_with_workspace(None, "default")
     }
 
-    fn fixture_with_workspace(workspace: Option<&str>) -> Fixture {
+    fn fixture_with_workspace(workspace: Option<&str>, mode: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let phones = PhoneRegistry::load(dir.path()).unwrap();
         let fakes: Arc<Mutex<Vec<FakeChannels>>> = Arc::default();
@@ -1652,7 +1973,7 @@ mod tests {
             snapshot_facts_dir: None,
             cwd: dir.path().to_path_buf(),
             model: None,
-            permission_mode: "default".into(),
+            permission_mode: mode.into(),
             effort: None,
             resume: None,
             wire_log_dir: None,
@@ -1700,6 +2021,13 @@ mod tests {
         let pairing = phones.create_pairing("phone", scope).unwrap();
         let paired = phones.redeem(&pairing.code).unwrap();
         (paired.token, paired.phone.id)
+    }
+
+    fn granted_token(phones: &PhoneRegistry) -> String {
+        let pairing = phones
+            .create_pairing_with_grant("Granted phone", PhoneScope::Act, true)
+            .unwrap();
+        phones.redeem(&pairing.code).unwrap().token
     }
 
     /// A socket that said hello to the fixture's chat with a phone of
@@ -1770,7 +2098,11 @@ mod tests {
     }
 
     fn agent_fixture() -> Fixture {
-        let mut fx = fixture_with_workspace(Some("fixture"));
+        agent_fixture_in_mode("default")
+    }
+
+    fn agent_fixture_in_mode(mode: &str) -> Fixture {
+        let mut fx = fixture_with_workspace(Some("fixture"), mode);
         agent_workspace(&fx, true);
         let project = fx._dir.path().join(".claude/projects/fixture");
         std::fs::create_dir_all(&project).unwrap();
@@ -1794,6 +2126,46 @@ mod tests {
             fx._dir.path().into(),
         ));
         fx
+    }
+
+    #[tokio::test]
+    async fn device_token_cannot_override_the_mode_when_opening_an_existing_chat() {
+        let fx = agent_fixture();
+        let token = granted_token(&fx.phones);
+        let filters = routes(fx.state.clone());
+        let mut phone = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters.clone())
+            .await
+            .unwrap();
+        phone
+            .send_text(json!({"type":"hello","token":token,"chat_id":fx.chat_id,"permission_mode":"acceptEdits"}).to_string())
+            .await;
+        assert_eq!(recv_json(&mut phone).await["type"], "not_running");
+
+        for (action, body) in [
+            (
+                "send",
+                json!({"text":"hello", "permission_mode":"acceptEdits"}),
+            ),
+            (
+                "answer",
+                json!({"request_id":"wake", "decision":{"kind":"allow"}, "permission_mode":"acceptEdits"}),
+            ),
+        ] {
+            if action == "answer" {
+                fx._desktop.chat.ingest(&request("wake"));
+            }
+            let response = warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{}/{action}", fx.chat_id))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&body)
+                .reply(&filters)
+                .await;
+            assert_eq!(response.status(), 400, "{action}: {:?}", response.body());
+        }
+        assert!(fx.commands.is_empty());
     }
 
     #[tokio::test]
@@ -1981,6 +2353,359 @@ mod tests {
         }
     }
 
+    // The fixture closure returns tonic::Status, as the production API does.
+    #[allow(clippy::result_large_err)]
+    fn agent_fixture_with_settings() -> Fixture {
+        let mut fx = agent_fixture();
+        fx.state.host = Arc::new(
+            super::super::agent_host::AgentPhoneHost::new(
+                fx.chats.clone(),
+                fx._dir.path().join("recordings"),
+                fx._dir.path().into(),
+                fx._dir.path().into(),
+            )
+            .with_phone_settings(
+                |_| Err(tonic::Status::unimplemented("fixture starts")),
+                || false,
+            ),
+        );
+        fx
+    }
+
+    #[tokio::test]
+    async fn negotiated_settings_wait_for_approval_and_refuse_modes_above_the_pairing() {
+        let mut fx = agent_fixture_with_settings();
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let filters = routes(fx.state.clone());
+        let id = fx.chat_id.clone();
+        let post = |field: &str, value: &str| {
+            warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{id}/change_setting"))
+                .header("authorization", format!("Bearer {token}"))
+                .header(CAPABILITIES_HEADER, SETTINGS_CAPABILITY)
+                .json(&json!({"request_id":uuid::Uuid::new_v4().to_string(),"field":field,"value":value}))
+        };
+        for mode in ["acceptEdits", "auto", "bypassPermissions", "dontAsk"] {
+            let response = post("permission_mode", mode).reply(&filters).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(response.body()).unwrap()["status"],
+                "refused"
+            );
+        }
+        assert!(fx.commands.try_recv().is_err());
+        let mut phone = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters.clone())
+            .await
+            .unwrap();
+        phone.send_text(json!({"type":"hello","token":token,"chat_id":id,"capabilities":[SETTINGS_CAPABILITY]}).to_string()).await;
+        assert_eq!(
+            recv_json(&mut phone).await["settings"]["launch"]["permission_mode"],
+            "default"
+        );
+        assert_eq!(recv_json(&mut phone).await["type"], "history");
+        assert_eq!(next_event(&mut phone).await["type"], "ready");
+
+        let (response, ()) = tokio::join!(post("permission_mode", "plan").reply(&filters), async {
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetPermissionMode("plan".into())
+            );
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged("plan".into()))
+                .unwrap();
+            let correlation = fx.correlations.lock().unwrap()[0];
+            fx.events
+                .outcome(correlation, crate::chat::runtime::DeliveryOutcome::Written);
+        });
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap()["status"],
+            "applied"
+        );
+        assert_eq!(next_event(&mut phone).await["data"], "plan");
+        assert_eq!(
+            recv_json(&mut phone).await["settings"]["permission_mode"],
+            "plan"
+        );
+
+        let (response, ()) = tokio::join!(post("model", "sonnet").reply(&filters), async {
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetModel("sonnet".into())
+            );
+            let correlation = fx.correlations.lock().unwrap()[1];
+            fx.events.outcome(
+                correlation,
+                crate::chat::runtime::DeliveryOutcome::Rejected("not available".into()),
+            );
+        });
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap()["status"],
+            "refused"
+        );
+        fx._desktop
+            .chat
+            .send(HarnessCommand::SetModel("opus".into()))
+            .unwrap();
+        assert_eq!(
+            next_command(&mut fx).await,
+            HarnessCommand::SetModel("opus".into())
+        );
+        fx.events
+            .send(HarnessEvent::ModelChanged("opus".into()))
+            .unwrap();
+        assert_eq!(next_event(&mut phone).await["data"], "opus");
+        assert_eq!(recv_json(&mut phone).await["settings"]["model"], "opus");
+        let mut reconnected = warp::test::ws()
+            .path("/api/ws")
+            .handshake(filters)
+            .await
+            .unwrap();
+        reconnected.send_text(json!({"type":"hello","token":token,"chat_id":id,"after_seq":999999,"capabilities":[SETTINGS_CAPABILITY]}).to_string()).await;
+        let opened = recv_json(&mut reconnected).await;
+        assert_eq!(opened["gap"], true);
+        assert_eq!(opened["settings"]["model"], "opus");
+    }
+
+    #[tokio::test]
+    async fn granted_phone_can_apply_accept_edits_but_auto_requires_host_opt_in() {
+        let mut fx = agent_fixture_with_settings();
+        let token = granted_token(&fx.phones);
+        let filters = routes(fx.state.clone());
+        let path = format!("/api/chats/{}/change_setting", fx.chat_id);
+        let post = |mode: &str| {
+            warp::test::request()
+                .method("POST")
+                .path(&path)
+                .header("authorization", format!("Bearer {token}"))
+                .header(CAPABILITIES_HEADER, SETTINGS_CAPABILITY)
+                .json(&json!({"request_id":uuid::Uuid::new_v4().to_string(),"field":"permission_mode","value":mode}))
+        };
+        let response = post("auto").reply(&filters).await;
+        let receipt: Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(receipt["status"], "refused");
+        assert!(receipt["reason"].as_str().unwrap().contains("disabled"));
+        assert!(fx.commands.try_recv().is_err());
+        let (response, ()) = tokio::join!(post("acceptEdits").reply(&filters), async {
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetPermissionMode("acceptEdits".into())
+            );
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged("acceptEdits".into()))
+                .unwrap();
+            let correlation = *fx.correlations.lock().unwrap().last().unwrap();
+            fx.events
+                .outcome(correlation, crate::chat::runtime::DeliveryOutcome::Written);
+        });
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap()["status"],
+            "applied"
+        );
+    }
+
+    fn plan_exit_request() -> HarnessEvent {
+        HarnessEvent::RuntimeRequest {
+            request_id: "leave-plan".into(),
+            tool_use_id: "tool".into(),
+            kind: crate::chat::types::RuntimeRequestKind::Permission {
+                tool_name: "ExitPlanMode".into(),
+                input: json!({}),
+                suggestions: vec![],
+                decision_reason: None,
+            },
+        }
+    }
+
+    async fn allow_plan_exit(fx: &mut Fixture, phone: &mut warp::test::WsClient) {
+        fx.events.send(plan_exit_request()).unwrap();
+        assert_eq!(next_event(phone).await["type"], "runtime_request");
+        phone
+            .send_text(
+                json!({"type":"answer","request_id":"leave-plan","decision":{"kind":"allow"}})
+                    .to_string(),
+            )
+            .await;
+        assert!(matches!(
+            next_command(fx).await,
+            HarnessCommand::Answer {
+                decision: RuntimeDecision::Allow { remember: None, .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn phone_plan_exit_without_mode_confirmation_releases_the_gate() {
+        use crate::chat::{runtime::DeliveryOutcome, types::TurnStatus};
+        for uncertain_answer in [false, true] {
+            let mut fx = agent_fixture();
+            let mut phone = open_socket(&fx, PhoneScope::Act).await;
+            assert_eq!(next_event(&mut phone).await["type"], "ready");
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged("plan".into()))
+                .unwrap();
+            assert_eq!(next_event(&mut phone).await["data"], "plan");
+            allow_plan_exit(&mut fx, &mut phone).await;
+            let correlation = fx.correlations.lock().unwrap()[0];
+            if uncertain_answer {
+                fx.events.outcome(
+                    correlation,
+                    DeliveryOutcome::Uncertain("partial write".into()),
+                );
+                fx.events
+                    .send(HarnessEvent::Error("partial write".into()))
+                    .unwrap();
+                assert_eq!(next_event(&mut phone).await["type"], "error");
+            } else {
+                fx.events.outcome(correlation, DeliveryOutcome::Written);
+                fx.events
+                    .send(HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Completed,
+                        usage: Value::Null,
+                        cost_usd: None,
+                        rate_limit: None,
+                    })
+                    .unwrap();
+                assert_eq!(next_event(&mut phone).await["type"], "turn_completed");
+            }
+            fx._desktop
+                .chat
+                .send(HarnessCommand::SetModel("sonnet".into()))
+                .unwrap();
+            assert_eq!(
+                next_command(&mut fx).await,
+                HarnessCommand::SetModel("sonnet".into())
+            );
+            phone
+                .send_text(json!({"type":"interrupt"}).to_string())
+                .await;
+            assert_eq!(next_command(&mut fx).await, HarnessCommand::Interrupt);
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_plan_exit_returns_to_confirmed_pre_plan_mode_before_publishing() {
+        for (before, result, correction) in [
+            (Some("default"), "auto", Some("default")),
+            (Some("default"), "default", None),
+            (Some("auto"), "auto", None),
+            (None, "auto", None),
+            (None, "bypassPermissions", Some("auto")),
+        ] {
+            let mut fx = agent_fixture_in_mode(if before.is_none() { "auto" } else { "default" });
+            let mut phone = open_socket(&fx, PhoneScope::Act).await;
+            assert_eq!(next_event(&mut phone).await["type"], "ready");
+            for mode in before.into_iter().chain(["plan"]) {
+                fx.events
+                    .send(HarnessEvent::PermissionModeChanged(mode.into()))
+                    .unwrap();
+                assert_eq!(next_event(&mut phone).await["data"], mode);
+            }
+            allow_plan_exit(&mut fx, &mut phone).await;
+            fx.events
+                .send(HarnessEvent::RuntimeRequestResolved {
+                    request_id: "leave-plan".into(),
+                })
+                .unwrap();
+            assert_eq!(
+                next_event(&mut phone).await["type"],
+                "runtime_request_resolved"
+            );
+            let prior = fx._desktop.chat.head_seq();
+            fx.events
+                .send(HarnessEvent::PermissionModeChanged(result.into()))
+                .unwrap();
+            if let Some(mode) = correction {
+                assert_eq!(
+                    next_command(&mut fx).await,
+                    HarnessCommand::SetPermissionMode(mode.into())
+                );
+                let refused = next_event(&mut phone).await;
+                assert_eq!(refused["type"], "error");
+                assert!(refused["data"].as_str().unwrap().contains("refused"));
+                fx.events
+                    .send(HarnessEvent::PermissionModeChanged(mode.into()))
+                    .unwrap();
+            }
+            assert_eq!(
+                next_event(&mut phone).await["data"],
+                correction.unwrap_or(result)
+            );
+            if correction.is_some() {
+                let buffered = fx._desktop.chat.events_after(prior).unwrap();
+                assert!(!buffered
+                    .iter()
+                    .any(|event| event.json.contains(&format!(r#""data":"{result}""#))));
+            }
+            assert!(fx.commands.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn set_mode_suggestions_are_hidden_and_cannot_claim_the_prompt() {
+        use crate::chat::types::RuntimeRequestKind;
+
+        let mut fx = fixture();
+        let mut phone = open_socket(&fx, PhoneScope::Act).await;
+        let mode = json!({"type":"setMode", "mode":"auto", "destination":"session"});
+        let rule = json!({"type":"addRules", "rules":[], "destination":"session"});
+        fx.events
+            .send(HarnessEvent::RuntimeRequest {
+                request_id: "choose".into(),
+                tool_use_id: "tool".into(),
+                kind: RuntimeRequestKind::Permission {
+                    tool_name: "Bash".into(),
+                    input: json!({}),
+                    suggestions: vec![mode.clone(), rule.clone()],
+                    decision_reason: None,
+                },
+            })
+            .unwrap();
+        let live = next_event(&mut phone).await;
+        assert_eq!(live["data"]["kind"]["suggestions"], json!([rule]));
+        let mut standing = open_socket(&fx, PhoneScope::Act).await;
+        let standing = recv_json(&mut standing).await;
+        assert_eq!(standing["redelivered"], true);
+        assert_eq!(standing["event"]["event"], live);
+        let desktop = fx._desktop.live.recv().await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&desktop.json).unwrap()["data"]["kind"]["suggestions"],
+            json!([mode, rule])
+        );
+
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let body = json!({"type":"answer", "request_id":"choose", "decision":{"kind":"allow", "remember":mode}});
+        let post = |body: Value| {
+            warp::test::request()
+                .method("POST")
+                .path(&format!("/api/chats/{}/answer", fx.chat_id))
+                .header("authorization", format!("Bearer {token}"))
+                .json(&body)
+        };
+        let filters = routes(fx.state.clone());
+        assert_eq!(post(body.clone()).reply(&filters).await.status(), 409);
+        phone.send_text(body.to_string()).await;
+        assert_eq!(recv_json(&mut phone).await["type"], "refused");
+        assert!(fx.commands.try_recv().is_err());
+        assert_eq!(
+            post(json!({"request_id":"choose", "decision":{"kind":"allow"}}))
+                .reply(&filters)
+                .await
+                .status(),
+            200
+        );
+        assert!(matches!(
+            next_command(&mut fx).await,
+            HarnessCommand::Answer {
+                decision: RuntimeDecision::Allow { remember: None, .. },
+                ..
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn http_actions_share_socket_validation_and_claim_answers_once() {
         let mut fx = fixture();
@@ -2107,7 +2832,7 @@ mod tests {
                     .header("authorization", format!("Bearer {token}"))
                     .json(&json!({"request_id":"retry", "decision":decision}))
             };
-            let invalid = json!({"kind":"allow","remember":{"type":"setMode","mode":"acceptEdits","destination":"session"}});
+            let invalid = json!({"kind":"allow","remember":{"type":"addRules","rules":[],"destination":"session"}});
             assert_eq!(post(invalid).reply(&filters).await.status(), 200);
             assert!(matches!(
                 next_command(&mut fx).await,
@@ -3036,6 +3761,9 @@ mod tests {
                 seq: 7,
                 json: r#"{"type":"text_delta","data":"hi"}"#.into(),
                 exited: false,
+                phone_json: None,
+                settings: None,
+                plan_exit: false,
             },
             true,
         );

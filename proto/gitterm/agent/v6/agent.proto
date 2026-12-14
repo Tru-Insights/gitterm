@@ -389,11 +389,13 @@ message ClaudeChatHistoryResponse {
 }
 
 message CreatePhonePairingRequest {
-  // Shown in the paired-phones list ("Tracey's iPhone").
+  // Shown in the paired-phones list.
   string device_name = 1;
   // "view" or "act" (empty: "view"). The agent may grant less than asked;
   // the response says what the phone will get.
   string scope = 2;
+  // Only the local owner can grant starts to an Act or Full phone.
+  bool chat_start_grant = 3;
 }
 
 message CreatePhonePairingResponse {
@@ -422,6 +424,7 @@ message PairedPhone {
   uint64 created_unix_secs = 4;
   // 0: never used since pairing.
   uint64 last_seen_unix_secs = 5;
+  bool chat_start_grant = 6;
 }
 
 message ListPhonesResponse {
