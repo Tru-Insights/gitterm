@@ -89,8 +89,8 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     fn phone_call(
         &self,
         _request: gitterm_core::remote::phone_panel::PhoneRequest,
-    ) -> crate::phone_host::PhoneReply {
-        crate::phone_host::PhoneReply::List(Err("Agent phone calls unavailable".into()))
+    ) -> crate::phone::PhoneReply {
+        crate::phone::PhoneReply::List(Err("Agent phone calls unavailable".into()))
     }
 
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
@@ -206,6 +206,23 @@ pub(crate) use TransportLink as SystemLink;
 
 /// Production transport, also used by explicit isolated headless probes.
 pub(crate) struct TransportLink;
+
+#[cfg(test)]
+pub(crate) struct FixtureLink(pub RemoteAgentConfig);
+
+#[cfg(test)]
+impl LocalAgentLink for FixtureLink {
+    fn connect(&self, mut hello: Hello) -> Result<Connection, String> {
+        // The fixture may retain local test services, but the real agent accepts
+        // only a desktop that leaves MCP ownership with the agent.
+        hello.task_mcp_url.clear();
+        hello.task_mcp_token.clear();
+        hello.browser_mcp_url.clear();
+        hello.browser_mcp_token.clear();
+        connect_system(self.0.clone(), hello).map_err(|e| e.to_string())
+    }
+}
+
 // Tests install their own link. The automatic connector must never read the
 // user's agent credentials or supersede a fake connection's generation.
 #[cfg(test)]
@@ -226,8 +243,8 @@ impl LocalAgentLink for TransportLink {
     fn phone_call(
         &self,
         request: gitterm_core::remote::phone_panel::PhoneRequest,
-    ) -> crate::phone_host::PhoneReply {
-        use crate::phone_host::PhoneReply;
+    ) -> crate::phone::PhoneReply {
+        use crate::phone::PhoneReply;
         use gitterm_core::remote::phone_panel::PhoneRequest;
         match request {
             PhoneRequest::List => PhoneReply::List(system_call(|b| {
@@ -255,15 +272,26 @@ impl LocalAgentLink for TransportLink {
         })
     }
     fn connect_mirror(&self, hello: Hello) -> Result<Connection, LinkError> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| LinkError::Other("Local agent home is unavailable".into()))?;
-        connect_system(agent_under(&home).map_err(LinkError::Other)?, hello)
+        let handshake = self.handshake().map_err(LinkError::Other)?;
+        if !handshake
+            .capabilities
+            .iter()
+            .any(|cap| cap == gitterm_core::remote::client::AGENT_TASK_STORE_CAPABILITY)
+        {
+            return Err(LinkError::Other(
+                "Update the GitTerm agent to use tasks".into(),
+            ));
+        }
+        connect_system(system_agent().map_err(LinkError::Other)?, hello)
     }
     fn host_action(
         &self,
         action: gitterm_core::remote::client::HostAction,
     ) -> Result<serde_json::Value, String> {
-        system_call(move |backend| {
+        use gitterm_core::remote::client::HostAction;
+        let timeout =
+            (!matches!(action, HostAction::IndexOlderChats(_))).then_some(REQUEST_TIMEOUT);
+        system_call_with_timeout(timeout, move |backend| {
             Box::pin(async move {
                 let result = backend
                     .host_action(action)
@@ -358,23 +386,54 @@ impl LocalAgentLink for TransportLink {
         })
     }
     fn connect(&self, hello: Hello) -> Result<Connection, String> {
-        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
-        connect_system(agent_under(&home)?, hello).map_err(|e| e.to_string())
+        connect_system(system_agent()?, hello).map_err(|e| e.to_string())
     }
 }
-fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+
+pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
+
+fn system_agent() -> Result<RemoteAgentConfig, String> {
+    use gitterm_core::{config_paths, state_lock};
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+    let desktop = config_paths::desktop_config_dir().map_err(|e| e.to_string())?;
+    let default_desktop = state_lock::resolve_root(&config_paths::default_config_dir(&home))
+        .map_err(|e| e.to_string())?;
+    let default_agent = state_lock::resolve_root(&home.join(".config/gitterm-v6-agent"))
+        .map_err(|e| e.to_string())?;
+    let agent =
+        config_paths::resolve_dir_override(AGENT_ROOT_ENV, std::env::var_os(AGENT_ROOT_ENV))
+            .unwrap_or_else(|| default_agent.clone());
+    let agent = state_lock::separate_agent_root(&agent, desktop).map_err(|e| e.to_string())?;
+    if desktop != default_desktop && agent == default_agent {
+        return Err(format!(
+            "An isolated desktop requires a separate {AGENT_ROOT_ENV}"
+        ));
+    }
+    agent_from_config_dir(&agent)
+}
+
+fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
     Ok(crate::remote_client::PreviewSourceHost::backend_local(
-        agent_under(&home)?,
+        system_agent()?,
     ))
 }
 // These synchronous transport methods run on background workers (startup is
 // before publishing the UI). No GPUI handle enters a Tokio runtime.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+type SystemFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>;
+
 fn system_call<T: Send + 'static>(
-    call: impl FnOnce(
-        gitterm_core::remote::client::RemoteAgentBackend,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>
+    call: impl FnOnce(gitterm_core::remote::client::RemoteAgentBackend) -> SystemFuture<T>
+    + Send
+    + 'static,
+) -> Result<T, String> {
+    system_call_with_timeout(Some(REQUEST_TIMEOUT), call)
+}
+
+fn system_call_with_timeout<T: Send + 'static>(
+    timeout: Option<std::time::Duration>,
+    call: impl FnOnce(gitterm_core::remote::client::RemoteAgentBackend) -> SystemFuture<T>
     + Send
     + 'static,
 ) -> Result<T, String> {
@@ -385,9 +444,13 @@ fn system_call<T: Send + 'static>(
             .build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), call(backend))
-                .await
-                .map_err(|_| "Local agent request timed out".to_string())?
+            let request = call(backend);
+            match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, request)
+                    .await
+                    .map_err(|_| "Local agent request timed out".to_string())?,
+                None => request.await,
+            }
         })
     })
     .join()

@@ -29,6 +29,9 @@ pub trait PhoneHost: Send + Sync {
     }
     fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
     fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
+    fn attach_for_command(&self, chat_id: &str) -> Option<ChatAttachment> {
+        self.attach(chat_id, None)
+    }
     fn capabilities(&self) -> &[&str] {
         &[]
     }
@@ -50,6 +53,18 @@ pub trait PhoneHost: Send + Sync {
     ) -> Result<settings::StartReceipt, tonic::Status> {
         Err(tonic::Status::unimplemented("new chats are unavailable"))
     }
+    #[allow(clippy::result_large_err)]
+    fn continue_chat(
+        &self,
+        _phones: &phones::PhoneRegistry,
+        _pairing: &str,
+        _id: &str,
+        _target: agent_host::ContinueTarget,
+    ) -> Result<String, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "chat continuation is unavailable",
+        ))
+    }
     fn running_chat(&self, _id: &str) -> Option<Arc<Chat>> {
         None
     }
@@ -63,7 +78,7 @@ pub trait PhoneHost: Send + Sync {
     }
     /// Complete admission through the host's authoritative command/permission path.
     fn command(&self, chat: Arc<Chat>, command: HarnessCommand) -> CommandFuture {
-        if chat.is_acp() || !self.chat_available(&chat) {
+        if !self.chat_available(&chat) {
             return Box::pin(async { Err("chat is not running".into()) });
         }
         let request = chat.phone_request_instance(&command);

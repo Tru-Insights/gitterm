@@ -202,6 +202,9 @@ pub fn start(phones: Arc<PhoneRegistry>, sender: Arc<dyn PushSender>) -> Arc<Pho
     let (tx, mut rx) = mpsc::unbounded_channel::<PushNotice>();
     tokio::spawn(async move {
         while let Some(notice) = rx.recv().await {
+            if !phones.migration_complete() {
+                continue;
+            }
             for (id, registration) in phones.push_targets(notice.kind) {
                 let revoked = phones.revocation(&id);
                 tokio::select! {
@@ -613,6 +616,7 @@ mod tests {
     async fn delivery_uses_fake_sender_and_respects_preferences_and_revoke() {
         let dir = tempfile::tempdir().unwrap();
         let phones = PhoneRegistry::load(dir.path()).unwrap();
+        phones.import_desktop(&dir.path().join("desktop")).unwrap();
         let paired = phones
             .redeem(
                 &phones
@@ -671,6 +675,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let phones = PhoneRegistry::load(dir.path()).unwrap();
+        phones.import_desktop(&dir.path().join("desktop")).unwrap();
         let paired = phones
             .redeem(
                 &phones

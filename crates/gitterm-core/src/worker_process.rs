@@ -26,6 +26,49 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
     })
 }
 
+/// Checks restart evidence without accepting an inspection error as an exit.
+pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+    if identity.pid == 0
+        || identity.pid > i32::MAX as u32
+        || identity
+            .birth
+            .parse::<u64>()
+            .map_or(true, |birth| birth == 0)
+    {
+        return Err(format!(
+            "invalid recorded worker identity for PID {}",
+            identity.pid
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(matches) = macos::recorded_launch_matches(identity.pid, &identity.birth)? {
+        return Ok(identity.pid > 1 && matches);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(process) = SystemProcesses.current(identity.pid)? {
+        return Ok(identity.pid > 1 && process.birth == identity.birth);
+    }
+    #[cfg(unix)]
+    if identity.pid > 1 {
+        // Agent worker children start a new process group. A surviving group
+        // can keep working in the checkout after its original leader exits.
+        if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {
+            return Ok(true);
+        }
+        return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn vanished_leader_group(pid: u32, error: std::io::Error) -> Result<bool, String> {
+    match error.raw_os_error() {
+        // A group we cannot signal after losing the leader is not ours.
+        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        _ => Err(format!("inspect worker group {pid}: {error}")),
+    }
+}
+
 /// A process identity that can survive an agent crash and a machine reboot.
 #[cfg(feature = "acp-host")]
 pub fn capture_recoverable_child(pid: u32) -> Result<LaunchIdentity, String> {
@@ -378,6 +421,7 @@ pub struct WorkerProcess {
 }
 
 impl WorkerProcess {
+    #[cfg(any(feature = "agent-host", test))]
     pub fn new() -> Result<Self, String> {
         let dir = std::env::temp_dir().join(format!("gitterm-v6-worker-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)

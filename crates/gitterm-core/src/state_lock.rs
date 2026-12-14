@@ -9,6 +9,8 @@ use std::{
 pub const LOCK_FILE: &str = ".task-host.lock";
 /// Task files have a separate owner from desktop settings/layout.
 pub const TASK_LOCK_FILE: &str = ".agent-tasks.lock";
+/// One-way source fence written before the legacy task file is archived.
+pub const TASK_CUTOVER_FILE: &str = ".agent-task-cutover";
 
 #[derive(Debug)]
 pub enum LockError {
@@ -304,6 +306,27 @@ fn check_regular(meta: &fs::Metadata) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Open an existing state file without following links or accepting aliases.
+pub fn checked_state_file(path: &Path) -> io::Result<File> {
+    check_regular(&fs::symlink_metadata(path)?)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    check_identity(&file, path)?;
+    Ok(file)
+}
+
 fn check_identity(file: &File, path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     check_regular(&meta)?;

@@ -1,6 +1,15 @@
 use super::*;
 use std::cell::RefCell;
 
+#[cfg(unix)]
+#[test]
+fn vanished_leader_ignores_foreign_and_missing_groups_but_reports_probe_errors() {
+    let probe = |errno| vanished_leader_group(27, std::io::Error::from_raw_os_error(errno));
+    assert_eq!(probe(libc::EPERM), Ok(false));
+    assert_eq!(probe(libc::ESRCH), Ok(false));
+    assert!(probe(libc::EINVAL).unwrap_err().contains("worker group 27"));
+}
+
 #[test]
 fn linux_identity_uses_native_start_ticks_and_handles_process_names() {
     let stat = "10 (a name ) with (parens)) S 7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234567 0";

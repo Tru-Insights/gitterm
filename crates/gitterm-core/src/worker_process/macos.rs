@@ -84,6 +84,15 @@ pub fn recorded_launch_info(pid: u32) -> Result<Option<ProcInfo>, String> {
     }
 }
 
+/// A reused PID is distinct from an absent leader whose group may survive.
+pub(super) fn recorded_launch_matches(pid: u32, birth: &str) -> Result<Option<bool>, String> {
+    match info_or_errno(pid) {
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(Some(false)),
+        Ok(info) => Ok(info.map(|process| process.start_us.to_string() == birth)),
+        Err(error) => Err(format!("proc_pidinfo({pid}, PROC_PIDTBSDINFO): {error}")),
+    }
+}
+
 pub fn child_info(parent: u32, pid: u32) -> Result<Option<ProcInfo>, String> {
     // The enumerated pid may have exited and been reused before info().
     Ok(info(pid)?.filter(|child| child.ppid == parent))
@@ -182,6 +191,13 @@ mod recorded_launch_tests {
         let error = info(1).unwrap_err();
         assert!(error.contains("Operation not permitted"), "{error}");
         assert_eq!(recorded_launch_info(1).unwrap(), None);
+        assert!(
+            !super::super::recorded_launch_is_live(&super::super::LaunchIdentity {
+                pid: 1,
+                birth: "1".into(),
+            })
+            .unwrap()
+        );
         let me = recorded_launch_info(std::process::id()).unwrap().unwrap();
         assert_eq!(me.pid, std::process::id());
     }

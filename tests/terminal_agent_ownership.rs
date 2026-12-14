@@ -53,14 +53,21 @@ exit 7
     drop(listener);
     let executable = std::env::var_os("GITTERM_TERMINAL_TEST_AGENT")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_gitterm-v6-agent").into());
+    let task_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        agent.join("config.json"),
+        serde_json::json!({
+            "phone_addr": "off",
+            "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop((task_mcp, browser_mcp));
     let mut serve = Command::new(executable)
-        .args([
-            "serve",
-            "--addr",
-            &address.to_string(),
-            "--phone-addr",
-            "off",
-        ])
+        .args(["serve", "--addr", &address.to_string()])
         .env_clear()
         .env("HOME", root.path())
         .env("TMPDIR", root.path())

@@ -534,6 +534,7 @@ message TaskHostEvent {
     DeliverToPane deliver_to_pane = 6;
     TaskMcp task_mcp = 7;
     ChatClosed chat_closed = 8;
+    string task_recovery_notice = 9;
   }
 }
 // Agent -> app, before ReplayDone on every link while the agent owns tasks:
@@ -609,6 +610,13 @@ message HostActionRequest {
     DismissDelegationAction dismiss_delegation = 4;
     LaunchFromUiAction launch_from_ui = 5;
     PrWatchAction pr_watch = 6;
+    ArchiveTaskAction archive_task = 7;
+    CancelTaskQueueAction cancel_task_queue = 8;
+    PublishTaskAction publish_task = 9;
+    CleanupTaskWorktreeAction cleanup_task_worktree = 10;
+    ResumeTaskWorkerAction resume_task_worker = 11;
+    SetRoutingPinAction set_routing_pin = 12;
+    IndexOlderChatsAction index_older_chats = 13;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -622,6 +630,28 @@ message DismissDelegationAction { string session_uid = 1; string delegation_id =
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
 // JSON encoding of core work::pr_watch::Command; local owner only.
 message PrWatchAction { string command_json = 1; }
+// JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
+message SetRoutingPinAction { string pin_json = 1; }
+message IndexOlderChatsAction {}
+message ArchiveTaskAction { string task_id = 1; }
+message CancelTaskQueueAction { string task_id = 1; }
+message PublishTaskAction {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    PUSH_BRANCH = 1;
+    OPEN_DRAFT_PR = 2;
+  }
+  string task_id = 1;
+  Kind kind = 2;
+  string expected_worktree = 3;
+  string expected_branch = 4;
+}
+message CleanupTaskWorktreeAction {
+  string task_id = 1;
+  string expected_worktree = 2;
+  bool remove_checkout = 3;
+}
+message ResumeTaskWorkerAction { string task_id = 1; string conversation_id = 2; }
 message HostActionResponse { string result_json = 1; }
 
 message WatchTasksRequest {}
@@ -632,6 +662,9 @@ message WatchTasksEvent {
   repeated TaskWorkerRow workers = 2;
   // Full core PR snapshot, replaced on reconnect; absent on older agents.
   optional string pr_watch_json = 3;
+  // Local owner only. Load a read-only view when the durable revision changes.
+  string store_path = 4;
+  uint64 store_revision = 5;
 }
 message TaskWorkerRow {
   string task_id = 1;

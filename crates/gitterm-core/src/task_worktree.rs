@@ -723,12 +723,20 @@ pub async fn push_task_branch(
 ) -> Result<DeliveryDiscovery, TaskWorktreeError> {
     let error_path = worktree_path.clone();
     tokio::task::spawn_blocking(move || {
-        let identity = resolve_gh_identity(&worktree_path, gh_account.as_deref())?;
-        push_branch_as(&worktree_path, &branch, &identity)?;
-        discover_delivery_blocking(&worktree_path, &branch, &identity)
+        push_task_branch_blocking(&worktree_path, &branch, gh_account.as_deref())
     })
     .await
     .map_err(|error| TaskWorktreeError::new("join push worker", error_path, error.to_string()))?
+}
+
+pub fn push_task_branch_blocking(
+    worktree_path: &Path,
+    branch: &str,
+    gh_account: Option<&str>,
+) -> Result<DeliveryDiscovery, TaskWorktreeError> {
+    let identity = resolve_gh_identity(worktree_path, gh_account)?;
+    push_branch_as(worktree_path, branch, &identity)?;
+    discover_delivery_blocking(worktree_path, branch, &identity)
 }
 
 /// Pushes the branch, opens a draft pull request via `gh pr create`, and
@@ -745,23 +753,41 @@ pub async fn open_task_draft_pr(
 ) -> Result<DeliveryDiscovery, TaskWorktreeError> {
     let error_path = worktree_path.clone();
     tokio::task::spawn_blocking(move || {
-        let identity = resolve_gh_identity(&worktree_path, gh_account.as_deref())?;
-        push_branch_as(&worktree_path, &branch, &identity)?;
-        run_gh(
+        open_task_draft_pr_blocking(
             &worktree_path,
-            &identity,
-            "open draft pull request",
-            &[
-                "pr", "create", "--draft", "--head", &branch, "--base", &base, "--title", &title,
-                "--body", &body,
-            ],
-        )?;
-        discover_delivery_blocking(&worktree_path, &branch, &identity)
+            &branch,
+            &base,
+            &title,
+            &body,
+            gh_account.as_deref(),
+        )
     })
     .await
     .map_err(|error| {
         TaskWorktreeError::new("join draft PR worker", error_path, error.to_string())
     })?
+}
+
+pub fn open_task_draft_pr_blocking(
+    worktree_path: &Path,
+    branch: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+    gh_account: Option<&str>,
+) -> Result<DeliveryDiscovery, TaskWorktreeError> {
+    let identity = resolve_gh_identity(worktree_path, gh_account)?;
+    push_branch_as(worktree_path, branch, &identity)?;
+    run_gh(
+        worktree_path,
+        &identity,
+        "open draft pull request",
+        &[
+            "pr", "create", "--draft", "--head", branch, "--base", base, "--title", title,
+            "--body", body,
+        ],
+    )?;
+    discover_delivery_blocking(worktree_path, branch, &identity)
 }
 
 /// The branch name `gh pr create --base` expects: a stored base reference may

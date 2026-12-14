@@ -99,14 +99,21 @@ fn launch_agent(
     let token = config.join("token");
     std::fs::write(&token, "disposable-pty-benchmark-token").unwrap();
     std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let task_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        config.join("config.json"),
+        serde_json::json!({
+            "phone_addr": "off",
+            "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop((task_mcp, browser_mcp));
     let child = Command::new(executable)
-        .args([
-            "serve",
-            "--addr",
-            &address.to_string(),
-            "--phone-addr",
-            "off",
-        ])
+        .args(["serve", "--addr", &address.to_string()])
         .env_clear()
         .env("HOME", root)
         .env("TMPDIR", root)

@@ -47,6 +47,7 @@ pub enum PhonePanelOutcome {
     /// name is already copied into the rules.
     Create,
     Revoke(String),
+    SetEnabled(bool),
 }
 
 /// `HH:MM` on this Mac's clock, as Iced's `local_clock_time`.
@@ -78,6 +79,8 @@ pub struct PhonePanel {
     pub(crate) local: bool,
     pub(crate) full: bool,
     pub(crate) chat_start_grant: bool,
+    host_status: Option<gitterm_core::remote::client::PhoneHostResponse>,
+    host_loading: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,17 +115,10 @@ impl PhonePanel {
             full: false,
             chat_start_grant: false,
             name,
+            host_status: None,
+            host_loading: false,
             _subscriptions: vec![subscription],
         }
-    }
-
-    pub(crate) fn observe_access(
-        &mut self,
-        service: &Entity<crate::phone_host::Service>,
-        cx: &mut Context<Self>,
-    ) {
-        self._subscriptions
-            .push(cx.observe(service, |_, _, cx| cx.notify()));
     }
 
     pub fn device_name(&self, cx: &App) -> String {
@@ -133,12 +129,8 @@ impl PhonePanel {
         self.panel.allow_act
     }
 
-    pub(crate) fn offers_chat_start_grant(&self, cx: &App) -> bool {
-        self.local
-            && self.panel.allow_act
-            && cx
-                .try_global::<crate::phone_host::PhoneAccess>()
-                .is_some_and(|access| access.0.read(cx).agent.is_some())
+    fn offers_chat_start_grant(&self) -> bool {
+        self.local && self.panel.allow_act && self.host_status.is_some()
     }
 
     pub fn notice(&self) -> Option<&str> {
@@ -313,7 +305,7 @@ impl Render for PhonePanel {
                 .gap(px(6.))
                 .child(text("Access for this phone".into(), 11., p.subtext0))
                 .child(scopes);
-            if self.offers_chat_start_grant(cx) {
+            if self.offers_chat_start_grant() {
                 allow = allow.child(
                     div()
                         .self_start()
@@ -359,24 +351,19 @@ impl Render for PhonePanel {
             .child(allow);
 
         if self.local {
-            if let Some(service) = cx
-                .try_global::<crate::phone_host::PhoneAccess>()
-                .map(|s| s.0.clone())
-            {
-                let state = service.read(cx);
-                let enabled = state.config.enabled;
-                let status = state.status.clone();
+            if let Some(state) = &self.host_status {
                 card = card
                     .child(
                         Checkbox::new("phone-access-enabled")
                             .label("Phone access")
-                            .checked(enabled)
-                            .on_click(move |checked, _, cx| {
-                                service.update(cx, |service, cx| service.set_enabled(*checked, cx));
-                            }),
+                            .checked(state.enabled)
+                            .disabled(self.host_loading)
+                            .on_click(cx.listener(|_, checked: &bool, _, cx| {
+                                cx.emit(PhonePanelOutcome::SetEnabled(*checked));
+                            })),
                     )
-                    .child(text(status.into(), 11., p.subtext0));
-            } else {
+                    .child(text(state.status.clone().into(), 11., p.subtext0));
+            } else if !crate::chat::policy::is_live(cx) {
                 card = card.child(text(
                     "Phone access is available in Live mode.".into(),
                     11.,
@@ -517,5 +504,134 @@ impl Render for PhonePanel {
                 }
             }))
             .child(card)
+    }
+}
+
+pub(crate) enum PhoneReply {
+    List(Result<Vec<PairedPhoneInfo>, String>),
+    Pair(Result<PhonePairing, String>),
+    Revoke(Result<bool, String>),
+}
+
+impl crate::Shell {
+    pub(crate) fn open_local_phone_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = gitterm_core::workspace::LOCAL_GROUP;
+        let panel = cx.new(|cx| {
+            let mut panel = PhonePanel::new(key.into(), "This Mac".into(), window, cx);
+            panel.local = true;
+            panel
+        });
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |shell, _, outcome: &PhonePanelOutcome, window, cx| {
+                match outcome {
+                    PhonePanelOutcome::Close => {
+                        shell.remote.phone = None;
+                        shell.cover_sheet(
+                            shell.new_work_sheet.is_some() || shell.folder_picker().is_some(),
+                            window,
+                            cx,
+                        );
+                    }
+                    PhonePanelOutcome::SetEnabled(enabled) => {
+                        shell.local_phone_status(Some(*enabled), cx)
+                    }
+                    _ => shell.local_phone_call(Some(outcome.clone()), cx),
+                }
+                cx.notify();
+            },
+        );
+        self.remote.phone = Some((panel, subscription));
+        self.cover_sheet(true, window, cx);
+        if crate::chat::policy::is_live(cx) {
+            self.local_phone_status(None, cx);
+            self.local_phone_call(None, cx);
+        }
+        cx.notify();
+    }
+
+    fn local_phone_status(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
+        use crate::local_agent::{LocalAgentLink, SystemLink};
+        let Some(panel) = self.phone_panel().cloned() else {
+            return;
+        };
+        panel.update(cx, |panel, cx| {
+            panel.host_loading = true;
+            cx.notify();
+        });
+        let status = cx.background_spawn(async move { SystemLink.phone_host(enabled) });
+        cx.spawn(async move |_, cx| {
+            let status = status.await;
+            panel.update(cx, |panel, cx| {
+                panel.host_loading = false;
+                match status {
+                    Ok(status) => panel.host_status = Some(status),
+                    Err(error) => panel.refused(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn local_phone_call(&mut self, outcome: Option<PhonePanelOutcome>, cx: &mut Context<Self>) {
+        use crate::local_agent::{LocalAgentLink, SystemLink};
+        let Some(panel) = self.phone_panel().cloned() else {
+            return;
+        };
+        let call = panel.update(cx, |panel, cx| {
+            let resolve = |_: &str| {
+                crate::chat::policy::is_live(cx)
+                    .then_some(SystemLink)
+                    .ok_or_else(|| "Phone access is available in Live mode.".to_string())
+            };
+            let scope = if panel.full {
+                "full"
+            } else if panel.panel.allow_act {
+                "act"
+            } else {
+                "view"
+            };
+            panel.panel.set_device_name(panel.device_name(cx));
+            let call = match outcome {
+                Some(PhonePanelOutcome::Create) => {
+                    let grant = panel.chat_start_grant && panel.offers_chat_start_grant();
+                    panel.panel.create_with_scope(scope, grant, resolve)
+                }
+                Some(PhonePanelOutcome::Revoke(id)) => panel.panel.revoke(id, resolve),
+                _ => panel.panel.list(resolve),
+            };
+            cx.notify();
+            call
+        });
+        let Some(call) = call else {
+            return;
+        };
+        let result =
+            cx.background_spawn(
+                async move { (call.remote_id, call.client.phone_call(call.request)) },
+            );
+        cx.spawn(async move |shell, cx| {
+            let (key, result) = result.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if !shell.phone_panel().is_some_and(|current| current == &panel) {
+                    return;
+                }
+                let revoked = matches!(result, PhoneReply::Revoke(_));
+                panel.update(cx, |panel, cx| match result {
+                    PhoneReply::List(result) => panel.phones_loaded(&key, result, cx),
+                    PhoneReply::Pair(result) => panel.pairing_created(&key, result, cx),
+                    PhoneReply::Revoke(result) => {
+                        panel.panel.revoked(&key, result, |_| Ok(()));
+                        cx.notify();
+                    }
+                });
+                if revoked {
+                    shell.local_phone_call(None, cx);
+                }
+            });
+        })
+        .detach();
     }
 }

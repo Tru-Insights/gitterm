@@ -1,4 +1,5 @@
 use super::*;
+use gitterm_core::state_lock::{StateLock, TASK_LOCK_FILE};
 use std::net::TcpListener;
 
 fn addresses(agent: &Path) -> (std::net::SocketAddr, std::net::SocketAddr) {
@@ -8,7 +9,6 @@ fn addresses(agent: &Path) -> (std::net::SocketAddr, std::net::SocketAddr) {
     std::fs::write(
         agent.join("config.json"),
         serde_json::to_vec(&serde_json::json!({
-            "agent_owns_tasks": true,
             "task_mcp_bind_addr": addresses.0.to_string(),
             "browser_mcp_bind_addr": addresses.1.to_string(),
         }))
@@ -88,7 +88,6 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
             Arc::new(SessionManager::default()),
             &local,
         )
-        .unwrap()
         .unwrap()
     };
     let first = start();
@@ -217,7 +216,7 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
             assert!(TcpListener::bind(task).is_ok());
         }
         drop(busy);
-        let retry = start().unwrap().unwrap();
+        let retry = start().unwrap();
         assert_eq!(endpoints(&retry).0, format!("http://{task}/mcp"));
         assert_eq!(endpoints(&retry).2, format!("http://{browser}/mcp"));
         retry.shutdown().await.unwrap();

@@ -67,6 +67,42 @@ pub(crate) fn news(live: &LivePrs, key: &str) {
         .unwrap();
 }
 #[test]
+fn agent_indexes_older_claude_chats_without_rescanning_hosted_chats() {
+    use crate::chats::ChatBackend;
+    let (dir, mut live) = fixture();
+    let home = dir.path().join("home");
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    live.home = Some(home);
+    let line = serde_json::json!({
+        "type": "user", "cwd": dir.path(), "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"content": "Implement TRU-150 fixture"}
+    });
+    for id in ["older", "hosted"] {
+        std::fs::write(projects.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+    }
+    let hosted = HashSet::from(["hosted".to_owned()]);
+    let report = live.index_older_chats(hosted.clone()).unwrap();
+    assert_eq!(report.summary(), "Indexed 1 older chats");
+    assert_eq!(report.hosted, 1);
+    let facts_dir = chat_facts::facts_dir(dir.path());
+    let saved = chat_facts::load_facts(
+        &chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "older").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(saved.backfilled && saved.documents_backfilled);
+    assert_eq!(saved.issue_keys, ["TRU-150"]);
+    assert!(
+        !chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "hosted")
+            .unwrap()
+            .exists()
+    );
+    let next = live.index_older_chats(hosted).unwrap();
+    assert_eq!((next.scanned, next.already, next.hosted), (0, 1, 1));
+}
+
+#[test]
 fn agent_pr_watch_polls_saves_live_overlay_and_stream_roundtrips() {
     let (dir, live) = fixture();
     live.refresh().unwrap();
@@ -768,10 +804,14 @@ fn tru150_discovery_reuses_unchanged_inputs_and_shared_tasks_reparse_changes() {
         chat_facts::facts_dir(dir.path()).join("fixture.json"),
         merge_plan::plans_dir(dir.path()).join("fixture.json"),
     ] {
-        let inputs = DiscoveryInputs::read(dir.path(), generation, &[]).unwrap();
+        let inputs =
+            DiscoveryInputs::read(dir.path(), &live.task_store_path, generation, &[]).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{}").unwrap();
-        assert!(DiscoveryInputs::read(dir.path(), generation, &[]).unwrap() != inputs);
+        assert!(
+            DiscoveryInputs::read(dir.path(), &live.task_store_path, generation, &[]).unwrap()
+                != inputs
+        );
     }
 }
 
@@ -1377,4 +1417,32 @@ fn watcher_timeout_does_not_skip_pr_finish_barriers() {
         .unwrap_err()
         .contains("teardown incomplete"));
     thread.join().unwrap();
+}
+
+#[test]
+fn discovery_and_worker_admission_stamp_the_agent_task_store() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let desktop = root.path().join("desktop");
+    let agent = root.path().join("agent");
+    for directory in [&home, &desktop, &agent] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let path = agent.join("tasks.json");
+    std::fs::write(&path, b"{}").unwrap();
+    let services =
+        Arc::new(crate::preview::service::ServiceContext::production(&desktop, "stamps").unwrap());
+    let live = LivePrs::new(services, Some(home), Arc::new(|| Ok(Box::new(FakeGh))))
+        .with_task_store_path(path.clone());
+    live.register_background().unwrap();
+    let (_, before) = live.admit_workers().unwrap();
+    let before = before.unwrap();
+    assert_eq!(
+        before.files[0],
+        crate::file_read_cache::stamp(&path).unwrap()
+    );
+    let discovery = DiscoveryInputs::read(&desktop, &path, 0, &[]).unwrap();
+    assert!(discovery.files.contains_key(&path));
+    assert!(!discovery.files.contains_key(&desktop.join("tasks.json")));
+    live.finish().unwrap();
 }

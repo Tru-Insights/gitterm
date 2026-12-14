@@ -601,6 +601,12 @@ async fn handle_push(
     Ok(result.unwrap_or_else(ApiError::into_response))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinueBody {
+    target: super::agent_host::ContinueTarget,
+}
+
 async fn handle_action(
     chat_id: String,
     action: String,
@@ -612,6 +618,22 @@ async fn handle_action(
 ) -> Result<Response<Body>, Infallible> {
     let result = (async {
         let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
+        if action == "continue" {
+            require_capability(&state, capabilities.as_deref(), super::agent_host::CONTINUE_CAPABILITY)?;
+            let request: ContinueBody = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::BadRequest(format!("invalid chat continuation: {error}")))?;
+            let continued = tokio::task::spawn_blocking(move || {
+                if state.shutdown.is_cancelled() {
+                    return Err(Box::new(tonic::Status::unauthenticated("Phone access stopped")));
+                }
+                state.host.continue_chat(&state.phones, &phone.id, &chat_id, request.target)
+                    .map_err(Box::new)
+            }).await.map_err(|error| ApiError::Internal(format!("continue chat: {error}")))?;
+            return Ok(match continued {
+                Ok(chat_id) => json_response(StatusCode::OK, &json!({"chat_id": chat_id})),
+                Err(status) => status_response(*status),
+            });
+        }
         if action == "change_setting" {
             require_capability(&state, capabilities.as_deref(), SETTINGS_CAPABILITY)?;
             return change_setting(state, phone, chat_id, &body).await;
@@ -635,7 +657,7 @@ async fn handle_action(
         }
         let attachment = state
             .host
-            .attach(&chat_id, None)
+            .attach_for_command(&chat_id)
             .ok_or_else(|| ApiError::NotFound("chat is not running".into()))?;
         object.insert("type".into(), json!(action));
         if action == "send" {
@@ -965,15 +987,16 @@ pub fn chats_listing_from_index(
     let mut running_rows: Vec<(u64, Value)> = running
         .into_iter()
         .map(|chat| {
-            let entry = chat.claude_session_id.as_deref().and_then(by_session);
+            let session = chat.phone_claude_session_id();
+            let entry = session.and_then(by_session);
             let repo = match entry {
                 Some(entry) => entry.group_name(),
                 None => repo_name_for(std::path::Path::new(&chat.cwd)),
             };
             let row = json!({
-                "backend": "claude",
+                "backend": if chat.is_acp { "acp" } else { "claude" },
                 "chat_id": chat.chat_id,
-                "claude_session_id": chat.claude_session_id,
+                "claude_session_id": session,
                 "state": activity_label(chat.activity),
                 "cwd": chat.cwd,
                 "repo": repo,
@@ -1441,7 +1464,12 @@ async fn relay(
     // the history; live events follow it.
     if hello.after_seq.is_none() || opened.gap {
         let history_host = state.host.clone();
-        let events = if let Some(history) = attachment.history.take() {
+        let events = if attachment.chat.is_acp() {
+            let buffered = std::mem::take(&mut attachment.replay);
+            tokio::task::spawn_blocking(move || acp_phone_history(buffered))
+                .await
+                .map_err(|error| format!("project ACP phone history: {error}"))??
+        } else if let Some(history) = attachment.history.take() {
             history
         } else {
             match opened.claude_session_id.clone() {
@@ -1575,6 +1603,31 @@ async fn relay(
     }
 }
 
+fn acp_phone_history(buffered: Vec<SeqEvent>) -> Result<Vec<Value>, String> {
+    use crate::chat::{state::AgentEvent, types::HarnessEvent};
+    use crate::harness::transcript::TranscriptEntry;
+
+    let mut history = Vec::with_capacity(buffered.len());
+    for event in buffered {
+        let json = event.phone_json.as_deref().unwrap_or(&event.json);
+        let event = serde_json::from_str::<HarnessEvent>(json)
+            .map_err(|error| format!("decode ACP phone history: {error}"))?;
+        match event {
+            HarnessEvent::HistoryReplayed { entries } => {
+                history.clear();
+                history.extend(entries.into_iter().filter_map(|entry| match entry {
+                    TranscriptEntry::UserPrompt(text) => {
+                        Some(crate::chat::history::user_prompt_payload(&text))
+                    }
+                    TranscriptEntry::Harness(event) => history_payload(&AgentEvent::Harness(event)),
+                }));
+            }
+            event => history.extend(history_payload(&AgentEvent::Harness(event))),
+        }
+    }
+    Ok(history)
+}
+
 /// The commands an act-scope phone may send on its socket.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1668,6 +1721,24 @@ fn phone_command(phone: &PhoneInfo, chat: &Chat, message: &Message) -> Result<Ph
         PhoneCommand::Answer { request_id, .. } => {
             if request_id.is_empty() || request_id.chars().count() > MAX_REQUEST_ID_CHARS {
                 return Err(rejection("invalid", "invalid request id", None));
+            }
+            if chat.is_acp()
+                && matches!(
+                    &command,
+                    PhoneCommand::Answer {
+                        decision: RuntimeDecision::Allow {
+                            updated_input: Some(_),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            {
+                return Err(rejection(
+                    "refused",
+                    "Editing tool input is unavailable in ACP",
+                    Some(("request_id", request_id)),
+                ));
             }
             if let PhoneCommand::Answer {
                 decision:
@@ -2085,18 +2156,19 @@ mod tests {
         }
     }
 
-    fn agent_workspace(fx: &Fixture, present: bool) {
-        let workspaces = if present {
-            json!([{
-                "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
-                "run_chats_in_agent":false, "tabs":[]
-            }])
+    fn agent_workspace(fx: &Fixture, eligible: bool) {
+        let location = if eligible {
+            Value::Null
         } else {
-            json!([])
+            json!({"kind":"remote_agent","remote_id":"elsewhere","workspace_id":"fixture","root":"/remote"})
         };
         std::fs::write(
             fx._dir.path().join("workspaces.json"),
-            json!({"active_workspace":0, "workspaces":workspaces}).to_string(),
+            json!({"active_workspace":0, "workspaces":[{
+                "name":"fixture", "abbrev":"F", "color":"blue", "dir":fx._dir.path(),
+                "run_chats_in_agent":false, "location":location, "tabs":[]
+            }]})
+            .to_string(),
         )
         .unwrap();
     }
@@ -3604,6 +3676,7 @@ mod tests {
         warp::hyper::body::to_bytes(response.into_body())
             .await
             .unwrap();
+        let listener = server.task.abort_handle();
         drop(server);
         let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request()))
             .await
@@ -3620,6 +3693,15 @@ mod tests {
             .authorize(Some(&format!("Bearer {token}")), address.ip())
             .is_err());
         assert!(fx.phones.authenticate(&token).is_some());
+        // Connection shutdown and listener-task teardown can complete on
+        // different turns. Verify the port after the listener finishes.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !listener.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(std::net::TcpListener::bind(address).is_ok());
     }
 

@@ -91,8 +91,6 @@ async fn rehearse(root: &Path, question: bool) {
     for dir in [&desktop, &agent, &repo] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::write(agent.join("config.json"), r#"{"agent_owns_tasks":true}"#).unwrap();
-    assert!(gitterm_core::remote::config::agent_owns_tasks(&agent.join("config.json")).unwrap());
     git(&repo, &["init", "--initial-branch=main"]);
     git(
         &repo,
@@ -155,7 +153,6 @@ async fn rehearse(root: &Path, question: bool) {
         Arc::new(SessionManager::default()),
         &local,
     )
-    .unwrap()
     .unwrap();
     let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
     let attachment = local.start(start, None, true).unwrap();
@@ -219,7 +216,7 @@ async fn rehearse(root: &Path, question: bool) {
     })
     .await;
     let expected_path = root.join("shell-tasks.json");
-    std::fs::copy(desktop.join("tasks.json"), &expected_path).unwrap();
+    std::fs::copy(agent.join("tasks.json"), &expected_path).unwrap();
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
     wait(|| root.join("consult-ran").exists()).await;
@@ -230,7 +227,7 @@ async fn rehearse(root: &Path, question: bool) {
     );
     std::fs::write(root.join("allow-consult-done"), "done").unwrap();
     wait(|| {
-        let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+        let store = TaskStore::load(agent.join("tasks.json")).unwrap();
         store.delegations().len() == 2
             && store
                 .delegations()
@@ -333,7 +330,7 @@ async fn rehearse(root: &Path, question: bool) {
             .count(),
         1
     );
-    let store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    let store = TaskStore::load(agent.join("tasks.json")).unwrap();
     let saved = store.get(task).unwrap();
     assert_eq!(saved.lifecycle, TaskLifecycle::Completed);
     assert_eq!(saved.sessions.len(), 1);
@@ -389,7 +386,7 @@ async fn rehearse(root: &Path, question: bool) {
             .unwrap(),
     )
     .await;
-    let after_actions = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    let after_actions = TaskStore::load(agent.join("tasks.json")).unwrap();
     assert_eq!(
         serde_json::to_value(after_actions.get(task).unwrap()).unwrap(),
         serde_json::to_value(saved).unwrap()
@@ -418,6 +415,64 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
         .await
         .unwrap();
     let id = task["task_id"].as_str().unwrap();
+    let worktree = PathBuf::from(task["worktree"]["path"].as_str().unwrap());
+    let now = chrono::Utc::now().to_rfc3339();
+    let queued = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: uid.into(),
+                chat_session_id: None,
+                workspace: "fixture".into(),
+                cwd: repo.into(),
+            },
+            child: DelegationChild::TaskSession {
+                task_id: id.into(),
+                task_session_id: None,
+                conversation: None,
+                preset_name: Some("Codex".into()),
+                model: None,
+                role: None,
+            },
+            brief: "Queued fixture".into(),
+            target: None,
+            previous: None,
+            options: Default::default(),
+        },
+        &now,
+    );
+    {
+        let mut exec = owner.executor.lock().await;
+        let store = exec.host.store_mut().as_mut().unwrap();
+        store.insert_delegation(queued.clone()).unwrap();
+        store
+            .record_lifecycle_signal(id, TaskLifecycle::Queued, None, &now)
+            .unwrap();
+    }
+    owner
+        .action(HostActionRequest {
+            action: Some(Action::CancelTaskQueue(CancelTaskQueueAction {
+                task_id: id.into(),
+            })),
+        })
+        .await
+        .unwrap();
+    {
+        let exec = owner.executor.lock().await;
+        let store = TaskStore::load(exec.host.store().as_ref().unwrap().path()).unwrap();
+        assert_eq!(store.get(id).unwrap().lifecycle, TaskLifecycle::Ready);
+        assert_eq!(
+            store.delegation(&queued.delegation_id).unwrap().status,
+            DelegationStatus::Cancelled
+        );
+    }
+    let cleanup = || HostActionRequest {
+        action: Some(Action::CleanupTaskWorktree(CleanupTaskWorktreeAction {
+            task_id: id.into(),
+            expected_worktree: worktree.to_string_lossy().into_owned(),
+            remove_checkout: true,
+        })),
+    };
     let launch = || HostActionRequest {
         action: Some(Action::LaunchFromUi(LaunchFromUiAction {
             task_id: id.into(),
@@ -426,6 +481,11 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
     };
     let started = owner.action(launch()).await.unwrap();
     let session = started["session_id"].as_str().unwrap();
+    assert!(owner
+        .action(cleanup())
+        .await
+        .unwrap_err()
+        .contains("active work"));
     assert!(owner
         .action(HostActionRequest {
             action: Some(Action::CloseWorker(CloseWorkerAction {
@@ -467,6 +527,54 @@ async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {
         TaskLifecycle::Stopped
     );
     drop(exec);
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let home = dirs::home_dir().unwrap();
+    let transcripts = home.join(".claude/projects/mismatched-worktree");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(
+        transcripts.join(format!("{chat_id}.jsonl")),
+        json!({"type":"user","cwd":repo,"message":{"content":"fixture conversation"}}).to_string(),
+    )
+    .unwrap();
+    {
+        let mut exec = owner.executor.lock().await;
+        let store = exec.host.store_mut().as_mut().unwrap();
+        let mut session = store.get(id).unwrap().sessions.last().unwrap().clone();
+        session.conversation = Some(gitterm_core::tasks::HarnessConversationRef {
+            backend: HarnessConversationBackend::Claude,
+            session_id: chat_id.clone(),
+        });
+        store.upsert_session(id, session, &now).unwrap();
+    }
+    let error = owner
+        .action(HostActionRequest {
+            action: Some(Action::ResumeTaskWorker(ResumeTaskWorkerAction {
+                task_id: id.into(),
+                conversation_id: chat_id,
+            })),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("recorded directory") && error.contains("does not match task worktree"),
+        "{error}"
+    );
+    owner.action(cleanup()).await.unwrap();
+    assert!(!worktree.exists());
+    assert!(owner
+        .executor
+        .lock()
+        .await
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get(id)
+        .unwrap()
+        .worktree
+        .path
+        .is_none());
+
     assert!(owner
         .action(HostActionRequest {
             action: Some(Action::SendDelegation(SendDelegationAction {

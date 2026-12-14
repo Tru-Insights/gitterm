@@ -268,6 +268,38 @@ fn labels_and_defaults_match_iced(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn new_chat_grant_requires_local_agent_phone_access(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (f, cx) = fixture_with(serving(Ok(fixture_phones())), cx);
+    let remote = open(&f, cx);
+    remote.update(cx, |panel, cx| {
+        panel.panel.set_allow_act(true);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("phone-allow-new-chats").is_none());
+
+    f.shell.update_in(cx, |shell, window, cx| {
+        shell.open_local_phone_panel(window, cx)
+    });
+    let local = panel(&f, cx);
+    local.update(cx, |panel, cx| {
+        panel.host_status = Some(Default::default());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("phone-allow-new-chats").is_none());
+    local.update(cx, |panel, cx| {
+        panel.panel.set_allow_act(true);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(!local.read_with(cx, |panel, _| panel.chat_start_grant));
+    click("phone-allow-new-chats", cx);
+    assert!(local.read_with(cx, |panel, _| panel.chat_start_grant));
+}
+
+#[gpui::test]
 fn the_name_field_and_checkbox_are_local_only(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (f, cx) = fixture(cx);

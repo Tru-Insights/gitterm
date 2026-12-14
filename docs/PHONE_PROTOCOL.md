@@ -1,25 +1,18 @@
 # Phone server protocol 1 (TRU-296)
 
-The agent phone listener is off by default (`phone_addr` absent or `"off"`).
-To move this Mac's phone service from GPUI to the per-user agent, set
-`"phone_addr": "app"` in the agent configuration and restart the agent. It uses
-GPUI's `phone-host.json` enabled flag and port and the same assigned Tailscale
-IPv4 address. The additive `phone_host` capability transfers ownership even
-while access is off or waiting for Tailscale. GPUI releases its listener and
-routes its phone panel through the agent. Bind failures retry with backoff
-(1 second to 30 seconds), logging once while waiting.
+The per-user agent owns the phone listener. On first startup it imports the
+desktop phone policy and pairings into its private state. Existing agent records
+win on matching phone IDs, existing device tokens stay valid, and a durable
+import marker prevents revoked phones from being imported again. Legacy
+`phone_addr` in the agent configuration can supply an explicit bind address
+during that one-time import.
 
-The agent copies desktop pairings once into its private `phones.json`, merging
-by phone id with existing agent records winning. Device tokens do not change.
-The source file is untouched for rollback; the durable import marker prevents
-revoked phones from being imported again. Rollback is `"phone_addr": "off"`
-and an agent restart; GPUI resumes local serving after the next handshake.
-Pairing/revocation changes made on the agent do not update the rollback file.
-The agent serves its own Claude chats only, within enabled local workspaces;
-app-hosted chats and other Macs' mirrors are excluded.
+GPUI routes its phone panel through the agent even while access is off or
+waiting for Tailscale. Bind failures retry with backoff from 1 to 30 seconds,
+logging once while waiting. The agent serves Claude chats in local workspaces
+within their checkout grants.
 
-`--phone-addr HOST:PORT` remains available for an explicit address (for example,
-an isolated loopback test). Pairing is unchanged: redeem a one-time code via
+Redeem a one-time pairing code via
 `POST /api/pair`, then send `Authorization: Bearer <device token>` on API calls.
 The WebSocket at `/api/ws` receives the token in its first `hello` frame.
 Never put a device token in a URL. View pairings may read; act pairings may also
@@ -31,44 +24,30 @@ chat actions as `act`; future host-management routes will require `full`. The lo
 `"protocol": 1`. These version the existing history payloads and native actions.
 The browser continues to use its existing pages and socket commands.
 
-## GPUI host
+## Agent host and GPUI controls
 
 Core owns the server, registry, replay buffer and optional push watcher under
-`remote::phone` (`runtime` feature). Hosts implement `PhoneHost` for discovery,
+`remote::phone` (`agent-host` feature). Hosts implement `PhoneHost` for discovery,
 history, attachment and command admission. Running and recent entries add a
 `backend` field without changing protocol 1 (`claude`, `acp`, or native `pi`).
 Existing state labels remain `idle`, `turn_running` and `awaiting_input`.
 
-GPUI's `GET /api/chats` also includes `"workspaces":[{"id":1,"name":"Example"}]`
-in the current workspace-bar order. Each running/recent entry includes
-`"workspace":{"id":1,"name":"Example"}` from its native tab's owning workspace
-in the core catalog (not inferred from its working directory). IDs are GPUI's
-runtime workspace IDs and names follow renames; clients must refresh after a
-host restart. A recent chat may belong to a workspace currently off the bar.
-The agent includes uniquely named local workspaces and uses their names as IDs.
-Saved Claude history requires an `agent_local` tab within the workspace's
-checkout grants. Running chats belong to the agent registry.
+`GET /api/chats` includes `"workspaces":[{"id":"Example","name":"Example"}]`
+in the host's workspace order. The agent includes uniquely named local
+workspaces and uses their names as IDs. Running chats come from the agent
+registry. Saved Claude history requires an agent-owned tab within the
+workspace's checkout grants.
 
 In GPUI Live mode, use **This Mac → Pair a phone… → Phone access**. Access is
-off by default. GPUI stores the flag and port in `phone-host.json`, and paired
-phones in `phones.json`, in its V6 configuration root. It never stores these
-options in `settings.json`. When enabled it binds only an assigned Tailscale
-IPv4 address in `100.64.0.0/10`, on port 17778 by default. Without that address
-it stays stopped and the panel explains why. Toggle access to retry after
-connecting Tailscale. Disabling access closes the listener and attached sockets.
+off by default on a fresh install. The agent stores the flag and port in
+`phone-host.json` and paired phones in `phones.json`. With the default policy it
+binds an assigned Tailscale IPv4 address in `100.64.0.0/10` on port 17778.
+Without that address it stays stopped and the panel explains why. Disabling
+access closes the listener and attached sockets.
 
-The panel offers `view`, `act` and `full`, the same URL/QR and short code as the
-agent panel, and device listing/revocation. GPUI serves only its local native
-chat runtimes. Terminal-backed sessions, including Codex CLI, CLI presets and
-pi resumed in a terminal, are absent from listings, history and input targets.
-Recent indexed history requires a saved native tab identity. ACP's active
-history comes from the same native transcript used by GPUI.
-
-Phone send, answer and interrupt use GPUI's composer and identity-bound
-Allow/Deny admission, including their validation and delivery outcomes. Edited
-tool inputs are refused because the native Allow path does not offer input
-editing. GPUI sends no APNs requests; the shared ingestion watcher remains
-available for a later configured sender.
+The panel offers `view`, `act` and `full` pairings, a URL or QR code and a short
+code, and device listing and revocation. Phone sends, answers and interrupts
+go through the agent's Claude registry and its command admission checks.
 
 ## History schema
 
@@ -181,12 +160,13 @@ text, repository names or paths, prompts, questions, tool inputs, or error detai
 
 ## HTTPS with Tailscale Serve (manual)
 
-For a tailnet HTTPS origin, bind the phone server to loopback
-(`--phone-addr 127.0.0.1:8798`), enable HTTPS certificates for the tailnet, then
-run these commands yourself on the agent host:
+For a tailnet HTTPS origin, bind the phone server to loopback. On a fresh agent
+phone policy, set `"phone_addr": "127.0.0.1:17778"` in the agent `config.json`
+before the first start. Enable HTTPS certificates for the tailnet, then run
+these commands on the agent host:
 
 ```sh
-tailscale serve --bg http://127.0.0.1:8798
+tailscale serve --bg http://127.0.0.1:17778
 tailscale serve status
 ```
 

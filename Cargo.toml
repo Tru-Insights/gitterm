@@ -25,8 +25,8 @@ path = "src/bin/gitterm-agent/main.rs"
 
 [dependencies]
 anyhow = "1"
-gitterm-core = { path = "crates/gitterm-core", features = ["runtime", "codex-trust", "claude-native-host", "acp-host", "legacy-iced-host"] }
-gitterm-browser = { path = "crates/gitterm-browser" }
+gitterm-core = { path = "crates/gitterm-core", features = ["agent-host", "codex-trust", "claude-native-host", "acp-host", "legacy-iced-host"] }
+gitterm-browser = { path = "crates/gitterm-browser", features = ["agent-host"] }
 iced = { version = "0.14", features = ["tokio", "image"] }
 iced_term = { path = "../iced_term_fork" }
 muda = "0.17"
