@@ -220,6 +220,10 @@ fn shell_with_chats(
         file.workspaces.push(peer);
         std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     }
+    std::fs::create_dir_all(base.join("home/.local/bin")).unwrap();
+    std::fs::copy(base.join("bin/claude"), base.join("home/.local/bin/claude")).unwrap();
+    let agent = super::agent_fixture::AgentFixture::start(&base.join("home"), &config, &base);
+    cx.update(|cx| cx.set_global(super::agent_fixture::AgentFixtureOwner { _process: agent }));
     let preview = Arc::new(
         gitterm_core::preview::Preview::validate(
             &base.join("preview"),
@@ -254,10 +258,6 @@ fn shell_with_chats(
         policy::install_live((*services).clone(), cx).unwrap();
         host
     });
-    std::fs::create_dir_all(base.join("home/.local/bin")).unwrap();
-    std::fs::copy(base.join("bin/claude"), base.join("home/.local/bin/claude")).unwrap();
-    let agent = super::agent_fixture::AgentFixture::start(&base.join("home"), &config, &base);
-    cx.update(|cx| cx.set_global(super::agent_fixture::AgentFixtureOwner { _process: agent }));
     let mut store = crate::preview::tests::guarded_store(&base.join("preview"));
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &config);
     let (shell, cx) = cx.add_window_view(|window, cx| {

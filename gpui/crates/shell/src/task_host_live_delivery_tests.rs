@@ -363,6 +363,16 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     .unwrap();
     d.stop(cx);
     wait_until(cx, |_| HostLock::acquire(&d.fixture.iced).is_ok());
+    let temporary = d.fixture.iced.parent().unwrap();
+    let program = super::delivery_tests::fake_claude(temporary);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let bin = home.join(".local/bin/claude");
+    std::fs::copy(program, bin).unwrap();
+    let mut agent = Some(crate::chat::agent_fixture::AgentFixture::start(
+        &home,
+        &d.fixture.iced,
+        temporary,
+    ));
     cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(safe)));
     let (restarted, _) = start(&d.fixture, cx);
     d.owner = restarted;
@@ -401,12 +411,6 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         .expect("restored background parent must be registered before any selection");
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
-    let temporary = d.fixture.iced.parent().unwrap();
-    let program = super::delivery_tests::fake_claude(temporary);
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let bin = home.join(".local/bin/claude");
-    std::fs::copy(program, bin).unwrap();
-    let mut agent = Some(crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary));
     let connect = |cx: &mut gpui::VisualTestContext| {
         d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(cx));
         let timeout = Instant::now() + Duration::from_secs(8);

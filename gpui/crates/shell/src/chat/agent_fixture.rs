@@ -1,6 +1,9 @@
 //! Starts the matching test agent against disposable desktop and provider state.
 use crate::remote_client::{AgentClient, RemoteClient};
-use gitterm_core::remote::config::RemoteAgentConfig;
+use gitterm_core::remote::{
+    catalog::OWNER_TOKEN_FILE,
+    config::{RemoteAgentAuthConfig, RemoteAgentConfig},
+};
 use std::{
     fs,
     net::TcpListener,
@@ -95,6 +98,28 @@ wait "$child"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let mut owner = fixture.config.clone();
+        owner.auth = RemoteAgentAuthConfig::Token {
+            token_ref: format!(
+                "file:{}",
+                fixture.state_dir.join(OWNER_TOKEN_FILE).display()
+            ),
+        };
+        let source = desktop.canonicalize().unwrap();
+        let backend = crate::remote_client::PreviewSourceHost::backend_local(owner);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    backend.activate_catalog(source.to_str().unwrap().into(), false, false, None),
+                )
+                .await
+                .expect("fixture catalog activation timed out")
+                .expect("activate disposable catalog as local owner");
+            });
         fixture
     }
 }
